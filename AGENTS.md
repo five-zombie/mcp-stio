@@ -32,3 +32,30 @@
 - **YAGNI (You Aren't Gonna Need It):** Do not build features, configuration, or extension points before a concrete need exists. Add capability only when a real requirement or failing test demands it.
 
 When in doubt, make the smallest change that solves the problem and leave the codebase easier to change than you found it.
+
+## Build Quality Gate (wajib sebelum setiap commit)
+
+Ketiga perintah ini harus lulus tanpa error — gagal satu = **tidak boleh commit**:
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+CI (`.github/workflows/ci.yml`) menjalankan gate yang sama; pelanggaran lokal
+berarti CI merah. Gate ini adalah definisi "selesai" untuk setiap sub-fase
+(lihat `.knowledges/roadmap/execution-plan.md`).
+
+## Code Rules (ditegakkan compiler, bukan disiplin)
+
+- **Zero `unwrap()` / `expect()` di kode produksi** — hanya boleh di dalam
+  `#[cfg(test)]`. Penegakan: tiap crate root memuat
+  `#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]`,
+  jadi unwrap baru langsung gagal compile saat `cargo clippy`.
+- **Pola pengganti:**
+  - Mutex poison → `mcp_studio_core::lock(&mutex)` (pulihkan via `into_inner`).
+  - Operasi yang bisa gagal → `Result<T, E>` bertipe per modul.
+  - Startup (runtime, bind, config) → `match` + log + `exit(2)`.
+- **Detail dan daftar pola lengkap:** `.knowledges/coding-rules.md`
+  (seksi "Zero unwrap()/expect()").

@@ -68,6 +68,9 @@ Aturan ini mengikat seluruh implementasi MCP Studio.
 
 ## Testing
 
+- **Build Quality Gate** — tiga perintah wajib lulus sebelum commit:
+  `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
+  `cargo test --workspace`. CI menjalankan gate yang sama.
 - Unit test untuk logika murni; integration test untuk alur queue, tiket, dan commit.
 - Sertakan test isolasi workspace/listener dan test konflik edit.
 - Test queue harus deterministik: seed tetap, tanpa ketergantungan timing longgar.
