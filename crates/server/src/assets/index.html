@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MCP Studio</title>
+  <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+  <header class="top">
+    <span class="brand">MCP Studio</span>
+    <span id="whoami" class="muted"></span>
+  </header>
+
+  <main>
+    <section id="view-setup" hidden>
+      <h1>Setup awal</h1>
+      <p class="muted">Buat satu akun operator. Setup menutup permanen setelah selesai.</p>
+      <form id="setup-form" autocomplete="off">
+        <label>Setup token (dari console)
+          <input name="setup_token" required>
+        </label>
+        <label>Username
+          <input name="username" required minlength="3" maxlength="32" pattern="[A-Za-z0-9_-]+">
+        </label>
+        <label>Nama tampilan
+          <input name="display_name">
+        </label>
+        <label>Password (minimal 12 karakter)
+          <input name="password" type="password" required minlength="12">
+        </label>
+        <button type="submit">Buat akun</button>
+      </form>
+      <p id="setup-msg" class="err" role="alert"></p>
+    </section>
+
+    <section id="view-login" hidden>
+      <h1>Masuk</h1>
+      <form id="login-form" autocomplete="off">
+        <label>Username
+          <input name="username" required>
+        </label>
+        <label>Password
+          <input name="password" type="password" required>
+        </label>
+        <button type="submit">Masuk</button>
+      </form>
+      <p id="login-msg" class="err" role="alert"></p>
+    </section>
+
+    <section id="view-dashboard" hidden>
+      <h1>Dashboard</h1>
+      <div class="grid">
+        <article>
+          <h2>Akun</h2>
+          <form id="account-form">
+            <label>Nama tampilan
+              <input name="display_name">
+            </label>
+            <button type="submit">Simpan</button>
+          </form>
+          <p id="account-msg" class="ok" role="status"></p>
+        </article>
+        <article>
+          <h2>Sesi aktif</h2>
+          <ul id="session-list"></ul>
+          <button id="logout-all" type="button">Logout semua sesi</button>
+        </article>
+        <article>
+          <h2>Instance settings <span class="muted">(read-only)</span></h2>
+          <dl id="settings"></dl>
+        </article>
+      </div>
+      <button id="logout" type="button">Logout</button>
+    </section>
+  </main>
+
+  <script src="/assets/app.js"></script>
+</body>
+</html>

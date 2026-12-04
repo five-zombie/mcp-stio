@@ -11,6 +11,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 mod config;
+mod control;
 mod http;
 mod logging;
 mod mcp;
@@ -140,37 +141,31 @@ async fn run(cfg: config::Config, env: EnvLookup) {
     let runtime = tools::ToolRuntime::new(database, i64::from(cfg.mcp_timeout_ms));
     runtime.start_queue();
 
-    // state + routers
-    let state = http::build_state(&cfg, runtime);
-
-    let control_addr = match config::bind_address(&cfg.control_plane_host, cfg.control_plane_port) {
-        Ok(a) => a,
-        Err(e) => {
-            logger.error(
-                "control plane bind address tidak valid",
-                &[field("error", &e)],
-            );
-            std::process::exit(2);
-        }
+    // setup token (F4a): hanya saat belum ada akun dan control plane aktif.
+    let setup_token = if cfg.control_plane_enabled && control::setup_required(&runtime) {
+        let t = control::new_setup_token();
+        logger.info(
+            "setup awal terbuka — masukkan setup token di dashboard",
+            &[field("setup_token", &t)],
+        );
+        Some(t)
+    } else {
+        None
     };
+
+    // state + routers
+    let state = http::build_state(
+        &cfg,
+        &data_dir.to_string_lossy(),
+        runtime,
+        setup_token.as_deref(),
+        logger.clone(),
+    );
+
     let mcp_addr = match config::bind_address(&cfg.mcp_host, cfg.mcp_port) {
         Ok(a) => a,
         Err(e) => {
             logger.error("mcp bind address tidak valid", &[field("error", &e)]);
-            std::process::exit(2);
-        }
-    };
-
-    let control_listener = match TcpListener::bind(control_addr).await {
-        Ok(l) => l,
-        Err(e) => {
-            logger.error(
-                "control plane gagal bind",
-                &[
-                    field("error", &e.to_string()),
-                    field("addr", &control_addr.to_string()),
-                ],
-            );
             std::process::exit(2);
         }
     };
@@ -187,9 +182,56 @@ async fn run(cfg: config::Config, env: EnvLookup) {
             std::process::exit(2);
         }
     };
+    let mcp_app: Router = http::mcp_router().with_state(state.clone());
 
-    let control_app: Router = http::control_router().with_state(state.clone());
-    let mcp_app: Router = http::mcp_router().with_state(state);
+    // Mode headless: control plane dimatikan, listener MCP tetap melayani.
+    if !cfg.control_plane_enabled {
+        logger.info(
+            "mcp-studio berjalan (headless; control plane mati)",
+            &[
+                field("version", VERSION),
+                field(
+                    "mcp",
+                    &mcp_listener
+                        .local_addr()
+                        .map(|a| a.to_string())
+                        .unwrap_or_default(),
+                ),
+                field("data_dir", &data_dir.to_string_lossy()),
+            ],
+        );
+        if let Err(e) = axum::serve(mcp_listener, mcp_app).await {
+            logger.error("mcp listener berhenti", &[field("error", &e.to_string())]);
+            std::process::exit(2);
+        }
+        return;
+    }
+
+    let control_addr = match config::bind_address(&cfg.control_plane_host, cfg.control_plane_port) {
+        Ok(a) => a,
+        Err(e) => {
+            logger.error(
+                "control plane bind address tidak valid",
+                &[field("error", &e)],
+            );
+            std::process::exit(2);
+        }
+    };
+    let control_listener = match TcpListener::bind(control_addr).await {
+        Ok(l) => l,
+        Err(e) => {
+            logger.error(
+                "control plane gagal bind",
+                &[
+                    field("error", &e.to_string()),
+                    field("addr", &control_addr.to_string()),
+                ],
+            );
+            std::process::exit(2);
+        }
+    };
+
+    let control_app: Router = control::router(state);
 
     logger.info(
         "mcp-studio berjalan",
@@ -214,7 +256,10 @@ async fn run(cfg: config::Config, env: EnvLookup) {
     );
 
     tokio::select! {
-        r = axum::serve(control_listener, control_app) => {
+        r = axum::serve(
+            control_listener,
+            control_app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        ) => {
             if let Err(e) = r {
                 logger.error("control plane berhenti", &[field("error", &e.to_string())]);
                 std::process::exit(2);

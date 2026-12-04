@@ -7,7 +7,7 @@ use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::post;
 use axum::{Json, Router};
 
 use crate::VERSION;
@@ -20,23 +20,32 @@ pub struct AppState {
     pub sessions: Sessions,
     pub max_body: usize,
     pub runtime: Arc<ToolRuntime>,
+    pub control: crate::control::ControlState,
 }
 
 pub type SharedState = Arc<AppState>;
 
-pub fn build_state(cfg: &Config, runtime: Arc<ToolRuntime>) -> SharedState {
+pub fn build_state(
+    cfg: &Config,
+    data_dir: &str,
+    runtime: Arc<ToolRuntime>,
+    setup_token: Option<&str>,
+    logger: Arc<crate::logging::Logger>,
+) -> SharedState {
+    let started_at_ms = now_ms();
+    let instance = crate::control::InstanceView::from_config(cfg, data_dir);
     Arc::new(AppState {
         sessions: Sessions::new(30 * 60 * 1000), // idle 30 menit
         max_body: cfg.max_body_bytes,
         runtime,
+        control: crate::control::ControlState::new(
+            instance,
+            started_at_ms,
+            started_at_ms,
+            setup_token,
+            logger,
+        ),
     })
-}
-
-/// Control plane: GET /healthz (tanpa auth) + metrics, sisanya 404 JSON.
-pub fn control_router() -> Router<SharedState> {
-    Router::new()
-        .route("/healthz", get(healthz))
-        .fallback(not_found)
 }
 
 /// MCP listener: POST /mcp; GET /mcp → 405; sisanya 404 JSON.
@@ -46,20 +55,11 @@ pub fn mcp_router() -> Router<SharedState> {
         .fallback(mcp_fallback)
 }
 
-async fn healthz(State(state): State<SharedState>) -> impl IntoResponse {
-    let metrics = state.runtime.metrics.snapshot(state.runtime.queue_depth());
-    Json(serde_json::json!({
-        "status": "ok",
-        "version": VERSION,
-        "metrics": metrics,
-    }))
-}
-
 async fn not_found() -> Response {
     (
         StatusCode::NOT_FOUND,
         Json(serde_json::json!({
-            "error": { "code": "not_found", "message": "endpoint belum tersedia pada Fase 1" }
+            "error": { "code": "not_found", "message": "endpoint MCP tidak dikenal" }
         })),
     )
         .into_response()

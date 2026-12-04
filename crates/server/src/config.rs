@@ -43,6 +43,8 @@ impl Level {
 pub struct Config {
     pub control_plane_host: String,
     pub control_plane_port: u16,
+    /// Control plane dapat dimatikan (mode headless); listener MCP tetap jalan.
+    pub control_plane_enabled: bool,
     pub mcp_host: String,
     pub mcp_port: u16,
     pub data_dir: Option<PathBuf>, // None → defaultDataDir()
@@ -56,6 +58,7 @@ impl Default for Config {
         Config {
             control_plane_host: "127.0.0.1".into(),
             control_plane_port: 8787,
+            control_plane_enabled: true,
             mcp_host: "127.0.0.1".into(),
             mcp_port: 9845, // dev listener Fase 0; port per workspace mulai F3/F7
             data_dir: None,
@@ -144,6 +147,7 @@ Opsi:
   --config <path>      file konfigurasi JSON (layer antara default dan env)
   --host <ip>          host control plane   (default 127.0.0.1)
   --port <n>           port control plane   (default 8787)
+  --no-control-plane   matikan control plane (mode headless; listener MCP tetap)
   --mcp-host <ip>      host MCP listener    (default 127.0.0.1)
   --mcp-port <n>       port MCP listener    (default 9845)
   --data-dir <path>    direktori data (default ~/.local/share/mcp-studio)
@@ -151,7 +155,8 @@ Opsi:
   -h, --help           tampilkan bantuan
 
 Env: MCP_STUDIO_CONTROL_PLANE_HOST/PORT, MCP_STUDIO_MCP_HOST/PORT,
-     MCP_STUDIO_DATA_DIR, MCP_STUDIO_LOG_LEVEL, MCP_STUDIO_MCP_TIMEOUT_MS,
+     MCP_STUDIO_CONTROL_PLANE_ENABLED, MCP_STUDIO_DATA_DIR,
+     MCP_STUDIO_LOG_LEVEL, MCP_STUDIO_MCP_TIMEOUT_MS,
      MCP_STUDIO_MAX_BODY_BYTES, MCP_STUDIO_MASTER_KEY
 ";
 
@@ -213,6 +218,9 @@ fn apply_file(cfg: &mut Config, path: &Path) -> Result<(), LoadError> {
         if let Some(v) = cp.get("port") {
             cfg.control_plane_port = v.as_u64().filter(|p| *p <= 65535).ok_or_else(invalid)? as u16;
         }
+        if let Some(v) = cp.get("enabled") {
+            cfg.control_plane_enabled = v.as_bool().ok_or_else(invalid)?;
+        }
     }
     if let Some(m) = obj.get("mcp").and_then(|v| v.as_object()) {
         if let Some(v) = m.get("host") {
@@ -252,6 +260,7 @@ fn apply_env(cfg: &mut Config, env: &EnvLookup, diag: &mut Diag) -> Result<(), L
     let kind_env = [
         ("MCP_STUDIO_CONTROL_PLANE_HOST", Kind::HostCp),
         ("MCP_STUDIO_CONTROL_PLANE_PORT", Kind::PortCp),
+        ("MCP_STUDIO_CONTROL_PLANE_ENABLED", Kind::CpEnabled),
         ("MCP_STUDIO_MCP_HOST", Kind::HostMcp),
         ("MCP_STUDIO_MCP_PORT", Kind::PortMcp),
         ("MCP_STUDIO_DATA_DIR", Kind::DataDir),
@@ -263,6 +272,7 @@ fn apply_env(cfg: &mut Config, env: &EnvLookup, diag: &mut Diag) -> Result<(), L
     enum Kind {
         HostCp,
         PortCp,
+        CpEnabled,
         HostMcp,
         PortMcp,
         DataDir,
@@ -276,6 +286,13 @@ fn apply_env(cfg: &mut Config, env: &EnvLookup, diag: &mut Diag) -> Result<(), L
         let raw = raw.to_string();
         match kind {
             Kind::HostCp => cfg.control_plane_host = raw,
+            Kind::CpEnabled => match parse_bool(&raw) {
+                Some(b) => cfg.control_plane_enabled = b,
+                None => {
+                    diag.set(format!("env {key}: bukan boolean '{raw}'"));
+                    return Err(LoadError::Invalid);
+                }
+            },
             Kind::HostMcp => cfg.mcp_host = raw,
             Kind::DataDir => cfg.data_dir = Some(PathBuf::from(raw)),
             Kind::PortCp => match raw.parse::<u16>() {
@@ -334,6 +351,7 @@ fn apply_cli(cfg: &mut Config, args: &[String], diag: &mut Diag) -> Result<(), L
                 value(&mut i, "--config")?; // sudah diproses di layer file
             }
             "--host" => cfg.control_plane_host = value(&mut i, "--host")?,
+            "--no-control-plane" => cfg.control_plane_enabled = false,
             "--mcp-host" => cfg.mcp_host = value(&mut i, "--mcp-host")?,
             "--data-dir" => cfg.data_dir = Some(PathBuf::from(value(&mut i, "--data-dir")?)),
             "--port" => {
@@ -419,6 +437,14 @@ pub fn bind_address(host: &str, port: u16) -> Result<std::net::SocketAddr, Strin
             .map_err(|e: std::net::AddrParseError| format!("host '{host}' bukan IP literal: {e}"))?
     };
     Ok(std::net::SocketAddr::new(ip, port))
+}
+
+pub fn parse_bool(text: &str) -> Option<bool> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
 }
 
 pub fn parse_duration_ms(text: &str) -> Option<u32> {
@@ -618,6 +644,48 @@ mod tests {
         assert!(valid_host("::1"));
         assert!(!valid_host("example.com"));
         assert!(!valid_host(""));
+    }
+
+    #[test]
+    fn parse_bool_varian() {
+        for t in ["1", "true", "TRUE", " yes ", "on"] {
+            assert_eq!(parse_bool(t), Some(true), "input {t}");
+        }
+        for f in ["0", "false", "no", "off"] {
+            assert_eq!(parse_bool(f), Some(false), "input {f}");
+        }
+        assert_eq!(parse_bool("mungkin"), None);
+    }
+
+    #[test]
+    fn control_plane_enabled_lewat_cli_dan_env() {
+        let mut diag = Diag::default();
+        let cfg = load_ok(
+            &["--no-control-plane"],
+            &EnvLookup::from_pairs(&[]),
+            &mut diag,
+        );
+        assert!(!cfg.control_plane_enabled);
+
+        // env mematikan
+        let env_off = EnvLookup::from_pairs(&[("MCP_STUDIO_CONTROL_PLANE_ENABLED", "false")]);
+        let mut diag = Diag::default();
+        assert!(!load_ok(&[], &env_off, &mut diag).control_plane_enabled);
+
+        // env menyalakan
+        let env_on = EnvLookup::from_pairs(&[("MCP_STUDIO_CONTROL_PLANE_ENABLED", "on")]);
+        let mut diag = Diag::default();
+        assert!(load_ok(&[], &env_on, &mut diag).control_plane_enabled);
+
+        // CLI menang atas env
+        let mut diag = Diag::default();
+        assert!(!load_ok(&["--no-control-plane"], &env_on, &mut diag).control_plane_enabled);
+
+        // env bukan boolean ditolak
+        let env_bad = EnvLookup::from_pairs(&[("MCP_STUDIO_CONTROL_PLANE_ENABLED", "mungkin")]);
+        let mut diag = Diag::default();
+        let err = load(&[], &env_bad, &mut diag).unwrap_err();
+        assert!(matches!(err, LoadError::Invalid));
     }
 
     #[test]
