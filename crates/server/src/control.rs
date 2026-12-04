@@ -62,6 +62,7 @@ pub struct InstanceView {
     pub log_level: String,
     pub mcp_timeout_ms: u32,
     pub max_body_bytes: usize,
+    pub trusted_dir_projects: Vec<String>,
 }
 
 impl InstanceView {
@@ -76,6 +77,11 @@ impl InstanceView {
             log_level: cfg.log_level.label().to_string(),
             mcp_timeout_ms: cfg.mcp_timeout_ms,
             max_body_bytes: cfg.max_body_bytes,
+            trusted_dir_projects: cfg
+                .trusted_dir_projects
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect(),
         }
     }
 
@@ -90,7 +96,7 @@ impl InstanceView {
             "log_level": self.log_level,
             "mcp_timeout_ms": self.mcp_timeout_ms,
             "max_body_bytes": self.max_body_bytes,
-            "trusted_dir_projects": Vec::<String>::new(),
+            "trusted_dir_projects": self.trusted_dir_projects,
         })
     }
 }
@@ -1534,6 +1540,18 @@ async fn ws_diagnostics(
             "name": "project_dir",
             "status": status,
             "detail": ws.project_dir
+        }));
+        let trusted_ok =
+            mcp_studio_core::policy::validate_project_dir(dir, &state.runtime.trusted_dir_projects)
+                .is_ok();
+        checks.push(json!({
+            "name": "trusted_dir",
+            "status": if trusted_ok { "ok" } else { "warn" },
+            "detail": if trusted_ok {
+                "di dalam trusted_dir_projects"
+            } else {
+                "di luar trusted_dir_projects (mutasi ditolak)"
+            }
         }));
         let git = dir.join(".git").exists();
         checks.push(json!({

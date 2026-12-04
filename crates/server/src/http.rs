@@ -117,6 +117,21 @@ async fn mcp_post(
         AuthResult::Allowed(p) => p,
         AuthResult::Denied(d) => return auth_denied(d),
     };
+    // Header wajib masuk & header response per workspace (F3b: T-3.7/T-3.8).
+    let (require_headers, response_headers) =
+        workspace_headers(&state.runtime, &principal.workspace_id);
+    if let Some(missing) = check_required_headers(&headers, &require_headers) {
+        return apply_response_headers(
+            to_response(mcp::HandleResult::error(
+                400,
+                None,
+                -32600,
+                &format!("header wajib tidak ada: {missing}"),
+            )),
+            &response_headers,
+        );
+    }
+
     let binding = format!(
         "{}:{}:{:?}",
         principal.workspace_id, principal.subject, principal.kind
@@ -124,59 +139,86 @@ async fn mcp_post(
 
     let parsed = match mcp::parse(&body) {
         Ok(p) => p,
-        Err(e) => return to_response(e),
+        Err(e) => return apply_response_headers(to_response(e), &response_headers),
     };
 
     // initialize: buat sesi terikat ke workspace+token.
     if parsed.method == "initialize" {
         if parsed.is_notification {
-            return to_response(mcp::HandleResult::error(
-                400,
-                None,
-                -32600,
-                "initialize wajib punya id",
-            ));
+            return apply_response_headers(
+                to_response(mcp::HandleResult::error(
+                    400,
+                    None,
+                    -32600,
+                    "initialize wajib punya id",
+                )),
+                &response_headers,
+            );
         }
-        return to_response(mcp::initialize(
-            &state.sessions,
-            VERSION,
-            now,
-            parsed.req_id.unwrap_or(serde_json::Value::Null),
-            &binding,
-        ));
+        return apply_response_headers(
+            to_response(mcp::initialize(
+                &state.sessions,
+                VERSION,
+                now,
+                parsed.req_id.unwrap_or(serde_json::Value::Null),
+                &binding,
+            )),
+            &response_headers,
+        );
     }
 
     // notification (tanpa id) → 202 kosong.
     if parsed.is_notification {
-        return to_response(mcp::HandleResult {
-            status: 202,
-            body: serde_json::json!({}),
-            session_id: None,
-        });
+        return apply_response_headers(
+            to_response(mcp::HandleResult {
+                status: 202,
+                body: serde_json::json!({}),
+                session_id: None,
+            }),
+            &response_headers,
+        );
     }
 
     // Semua request lain wajib sesi valid (terikat token yang sama).
     if let Err(e) = mcp::check_session(&state.sessions, &headers, now, &binding) {
-        return to_response(e);
+        return apply_response_headers(to_response(e), &response_headers);
     }
 
-    match parsed.method.as_str() {
+    let resp = match parsed.method.as_str() {
         "ping" => to_response(mcp::ping_result(parsed.req_id)),
         "tools/list" => {
             if let Err(d) = auth::check_scope(&principal, "tools:read") {
-                return auth_denied(d);
+                return apply_response_headers(auth_denied(d), &response_headers);
             }
             to_response(mcp::HandleResult::ok(
                 parsed.req_id.as_ref(),
-                tools::tools_list_json_filtered(&principal.scopes),
+                tools::tools_list_json_filtered(
+                    &state.runtime,
+                    &principal.workspace_id,
+                    &principal.scopes,
+                ),
             ))
         }
         "tools/call" => {
-            // Scope dicek sebelum queue; tool di luar scope tidak pernah dieksekusi.
-            if let Some(name) = tool_name(&body)
-                && let Err(d) = auth::check_scope(&principal, auth::required_scope(&name))
-            {
-                return auth_denied(d);
+            // Scope + allowlist/denylist tool dicek SEBELUM queue.
+            if let Some(name) = tool_name(&body) {
+                if let Err(d) = auth::check_scope(&principal, auth::required_scope(&name)) {
+                    return apply_response_headers(auth_denied(d), &response_headers);
+                }
+                if !state
+                    .runtime
+                    .is_tool_allowed(&principal.workspace_id, &name)
+                {
+                    return apply_response_headers(
+                        auth_denied(AuthDenied {
+                            status: 403,
+                            code: "tool_denied",
+                            message: "tool tidak diizinkan oleh kebijakan workspace".into(),
+                            challenge: None,
+                        }),
+                        &response_headers,
+                    );
+                }
             }
             let agent_id = headers
                 .get("x-agent-id")
@@ -185,8 +227,20 @@ async fn mcp_post(
                 .to_string();
             match crate::mcp::extract_params(&body) {
                 Ok(params) => {
-                    let res = tools::call_agent(&state.runtime, &agent_id, &params).await;
-                    to_response_with_notices(parsed.req_id, res, &state.runtime, &agent_id)
+                    let res = tools::call_agent_in_workspace(
+                        &state.runtime,
+                        &principal.workspace_id,
+                        &agent_id,
+                        &params,
+                    )
+                    .await;
+                    to_response_with_notices(
+                        parsed.req_id,
+                        res,
+                        &state.runtime,
+                        &principal.workspace_id,
+                        &agent_id,
+                    )
                 }
                 Err(e) => to_response(e),
             }
@@ -197,7 +251,8 @@ async fn mcp_post(
             -32601,
             &format!("method '{other}' tidak dikenal (tool registry: tools/list)"),
         )),
-    }
+    };
+    apply_response_headers(resp, &response_headers)
 }
 
 /// Nama tool pada `tools/call` (None bila params tidak valid).
@@ -281,14 +336,58 @@ fn to_response(res: mcp::HandleResult) -> Response {
         })
 }
 
+fn workspace_headers(
+    runtime: &ToolRuntime,
+    workspace_id: &str,
+) -> (Vec<String>, Vec<(String, String)>) {
+    let db = mcp_studio_core::lock(&runtime.db);
+    let Ok(Some(ws)) = mcp_studio_storage::workspaces::get(db.conn(), workspace_id) else {
+        return (Vec::new(), Vec::new());
+    };
+    let req: Vec<String> = serde_json::from_str(&ws.require_headers_json).unwrap_or_default();
+    let resp: Vec<(String, String)> = serde_json::from_str::<
+        std::collections::HashMap<String, String>,
+    >(&ws.response_headers_json)
+    .unwrap_or_default()
+    .into_iter()
+    .collect();
+    (req, resp)
+}
+
+fn check_required_headers<'a>(headers: &HeaderMap, required: &'a [String]) -> Option<&'a str> {
+    for name in required {
+        let present = headers
+            .get(name.as_str())
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| !v.trim().is_empty());
+        if !present {
+            return Some(name.as_str());
+        }
+    }
+    None
+}
+
+fn apply_response_headers(mut resp: Response, extra: &[(String, String)]) -> Response {
+    for (k, v) in extra {
+        if let (Ok(name), Ok(val)) = (
+            axum::http::header::HeaderName::from_bytes(k.as_bytes()),
+            axum::http::header::HeaderValue::from_str(v),
+        ) {
+            resp.headers_mut().insert(name, val);
+        }
+    }
+    resp
+}
+
 /// tools/call: hasil dibungkus envelope MCP + notice piggyback (D23).
 fn to_response_with_notices(
     req_id: Option<serde_json::Value>,
     result: Result<serde_json::Value, mcp_studio_core::queue::ToolFailure>,
     runtime: &ToolRuntime,
+    workspace_id: &str,
     agent_id: &str,
 ) -> Response {
-    let notices = tools::pending_notices_for(runtime, agent_id);
+    let notices = tools::pending_notices_for_workspace(runtime, workspace_id, agent_id);
     let (body, _is_error) = match result {
         Ok(v) => (
             serde_json::json!({
@@ -538,5 +637,51 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn mcp_require_headers_dan_response_headers_ditegakkan() {
+        let (state, token) = bearer_state(&["tools:read"]);
+        {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            mcp_studio_storage::workspaces::set_headers(
+                db.conn(),
+                auth::default_workspace(),
+                Some(r#"{"X-Studio-Ws":"dev"}"#),
+                Some(r#"["X-Client-Key"]"#),
+                10,
+            )
+            .unwrap();
+        }
+        let app = mcp_router().with_state(state);
+
+        // Tanpa header wajib → 400 + tetap membawa response header workspace
+        let res = app
+            .clone()
+            .oneshot(request(Method::POST, "/mcp", Some(&token), None))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            res.headers()
+                .get("x-studio-ws")
+                .and_then(|v| v.to_str().ok()),
+            Some("dev")
+        );
+
+        // Dengan header wajib → 200 OK
+        let mut req = request(Method::POST, "/mcp", Some(&token), None);
+        req.headers_mut().insert(
+            axum::http::header::HeaderName::from_static("x-client-key"),
+            axum::http::header::HeaderValue::from_static("ok-1"),
+        );
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers()
+                .get("x-studio-ws")
+                .and_then(|v| v.to_str().ok()),
+            Some("dev")
+        );
     }
 }

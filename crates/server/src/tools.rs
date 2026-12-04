@@ -1,16 +1,21 @@
 //! Tool registry (T-1.1), admission + queue (T-1.2–T-1.4), dispatcher tiket
 //! (T-1.5), plan hidup (T-1.9/D23), anti-livelock (T-1.10/D24), metrics (T-1.7).
 
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rusqlite::params;
 use serde_json::{Value, json};
 
+use mcp_studio_core::policy::ToolPolicy;
 use mcp_studio_core::queue::{Job, Queue, QueueConfig, ToolFailure};
 use mcp_studio_core::tickets as domain;
 use mcp_studio_storage::tickets as repo;
-use mcp_studio_storage::tickets::{DEFAULT_WORKSPACE, TicketError};
+#[cfg(test)]
+use mcp_studio_storage::tickets::DEFAULT_WORKSPACE;
+use mcp_studio_storage::tickets::TicketError;
 
 /// Registry: tool yang terekspos lewat `tools/list` (Fase 1 = domain tiket).
 pub const TOOLS: &[ToolDef] = &[
@@ -77,7 +82,8 @@ pub struct ToolDef {
     pub description: &'static str,
 }
 
-/// Wrapper async untuk axum handler.
+/// Wrapper async untuk axum handler (default workspace).
+#[cfg(test)]
 pub async fn call_agent(
     rt: &Arc<ToolRuntime>,
     agent_id: &str,
@@ -86,16 +92,27 @@ pub async fn call_agent(
     rt.call(agent_id, params).await
 }
 
-/// `tools/list` difilter sesuai scope token (F3c): tool di luar scope tidak
-/// pernah terlihat (mcp-protocol.md §8).
-pub fn tools_list_json_filtered(scopes: &[String]) -> Value {
+/// Wrapper async untuk axum handler dengan isolasi workspace (F3b).
+pub async fn call_agent_in_workspace(
+    rt: &Arc<ToolRuntime>,
+    workspace_id: &str,
+    agent_id: &str,
+    params: &Value,
+) -> Result<Value, ToolFailure> {
+    rt.call_in_workspace(workspace_id, agent_id, params).await
+}
+
+/// `tools/list` difilter sesuai scope token (F3c) dan policy tool workspace (F3b):
+/// tool di luar scope atau policy tidak pernah terlihat (mcp-protocol.md §8).
+pub fn tools_list_json_filtered(rt: &ToolRuntime, workspace_id: &str, scopes: &[String]) -> Value {
     json!({
         "tools": TOOLS.iter()
             .filter(|t| {
-                mcp_studio_storage::auth::has_scope(
-                    scopes,
-                    crate::auth::required_scope(t.name),
-                )
+                rt.is_tool_allowed(workspace_id, t.name)
+                    && mcp_studio_storage::auth::has_scope(
+                        scopes,
+                        crate::auth::required_scope(t.name),
+                    )
             })
             .map(tool_json)
             .collect::<Vec<_>>()
@@ -133,10 +150,25 @@ impl Metrics {
     }
 }
 
+/// Metrik terisolasi per workspace (T-3.9).
+#[derive(Debug, Default, Clone)]
+pub struct WorkspaceMetrics {
+    pub tools_total: u64,
+    pub tools_succeeded: u64,
+    pub tools_failed: u64,
+    pub policy_denied: u64,
+}
+
 /// Konteks eksekusi tool (dibagikan ke worker queue).
 pub struct ToolRuntime {
     pub db: Mutex<mcp_studio_storage::db::Db>,
     pub metrics: Metrics,
+    /// Metrik per-workspace agar workspace A dan B terisolasi (T-3.9).
+    pub ws_metrics: Mutex<HashMap<String, WorkspaceMetrics>>,
+    /// Allowlist/denylist tool per-workspace sebelum queue (T-3.8).
+    pub tool_policies: Mutex<HashMap<String, ToolPolicy>>,
+    /// Direktori proyek yang diizinkan untuk mutasi (T-3.8; deny by default).
+    pub trusted_dir_projects: Vec<PathBuf>,
     pub max_contract_mutations: u32,
     pub lease_ms: i64,
     pub timeout_ms: i64,
@@ -157,14 +189,27 @@ impl ToolRuntime {
         Self::new_with_pepper(db, timeout_ms, DEV_PEPPER.to_vec())
     }
 
+    #[cfg(test)]
     pub fn new_with_pepper(
         db: mcp_studio_storage::db::Db,
         timeout_ms: i64,
         token_pepper: Vec<u8>,
     ) -> Arc<ToolRuntime> {
+        Self::new_with_options(db, timeout_ms, token_pepper, Vec::new())
+    }
+
+    pub fn new_with_options(
+        db: mcp_studio_storage::db::Db,
+        timeout_ms: i64,
+        token_pepper: Vec<u8>,
+        trusted_dir_projects: Vec<PathBuf>,
+    ) -> Arc<ToolRuntime> {
         Arc::new(ToolRuntime {
             db: Mutex::new(db),
             metrics: Metrics::default(),
+            ws_metrics: Mutex::new(HashMap::new()),
+            tool_policies: Mutex::new(HashMap::new()),
+            trusted_dir_projects,
             max_contract_mutations: 2,
             lease_ms: 30 * 60 * 1000,
             timeout_ms,
@@ -173,6 +218,28 @@ impl ToolRuntime {
             token_pepper,
             queue: OnceLock::new(),
         })
+    }
+
+    #[cfg(test)]
+    pub fn set_tool_policy(&self, workspace_id: &str, policy: ToolPolicy) {
+        let mut guard = mcp_studio_core::lock(&self.tool_policies);
+        guard.insert(workspace_id.to_string(), policy);
+    }
+
+    pub fn is_tool_allowed(&self, workspace_id: &str, tool: &str) -> bool {
+        let guard = mcp_studio_core::lock(&self.tool_policies);
+        guard.get(workspace_id).is_none_or(|p| p.is_allowed(tool))
+    }
+
+    #[cfg(test)]
+    pub fn metrics_for(&self, workspace_id: &str) -> WorkspaceMetrics {
+        let guard = mcp_studio_core::lock(&self.ws_metrics);
+        guard.get(workspace_id).cloned().unwrap_or_default()
+    }
+
+    fn record_ws_metric(&self, workspace_id: &str, f: impl FnOnce(&mut WorkspaceMetrics)) {
+        let mut guard = mcp_studio_core::lock(&self.ws_metrics);
+        f(guard.entry(workspace_id.to_string()).or_default());
     }
 
     pub fn start_queue(self: &Arc<Self>) {
@@ -204,12 +271,19 @@ impl ToolRuntime {
                 .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
         }
 
-        let result = self.dispatch_args(&job.tool, &job.agent_id, &job.args, &job.call_id);
+        let result = self.dispatch_args(
+            &job.workspace_id,
+            &job.tool,
+            &job.agent_id,
+            &job.args,
+            &job.call_id,
+        );
 
         let now2 = now_ms();
         match &result {
             Ok(_) => {
                 self.metrics.tools_succeeded.fetch_add(1, Ordering::Relaxed);
+                self.record_ws_metric(&job.workspace_id, |m| m.tools_succeeded += 1);
                 let conn = mcp_studio_core::lock(&self.db);
                 // Hasil tool sudah dieksekusi — kegagalan pencatatan riwayat
                 // tidak boleh mengubah jawaban agen, tetapi WAJIB terlihat:
@@ -221,6 +295,7 @@ impl ToolRuntime {
             }
             Err(f) => {
                 self.metrics.tools_failed.fetch_add(1, Ordering::Relaxed);
+                self.record_ws_metric(&job.workspace_id, |m| m.tools_failed += 1);
                 let state: &str = if f.code == "timed_out" || f.code == "expired" {
                     &f.code
                 } else {
@@ -237,15 +312,42 @@ impl ToolRuntime {
         result
     }
 
-    /// Entry point tools/call dari MCP (T-1.4 admission + idempotency).
+    /// Entry point tools/call dari MCP pada default workspace.
+    #[cfg(test)]
     pub async fn call(&self, agent_id: &str, args: &Value) -> Result<Value, ToolFailure> {
+        self.call_in_workspace(DEFAULT_WORKSPACE, agent_id, args)
+            .await
+    }
+
+    /// Entry point tools/call terisolasi per workspace (T-1.4, T-3.8, T-3.9).
+    pub async fn call_in_workspace(
+        &self,
+        workspace_id: &str,
+        agent_id: &str,
+        args: &Value,
+    ) -> Result<Value, ToolFailure> {
         self.metrics.tools_total.fetch_add(1, Ordering::Relaxed);
+        self.record_ws_metric(workspace_id, |m| m.tools_total += 1);
 
         let tool = args
             .get("name")
             .and_then(|v| v.as_str())
             .ok_or_else(|| ToolFailure::new("invalid_params", "field name wajib ada"))?
             .to_string();
+
+        // Allowlist/denylist tool diperiksa SEBELUM masuk queue (T-3.8).
+        if !self.is_tool_allowed(workspace_id, &tool) {
+            self.metrics.tools_failed.fetch_add(1, Ordering::Relaxed);
+            self.record_ws_metric(workspace_id, |m| {
+                m.tools_failed += 1;
+                m.policy_denied += 1;
+            });
+            return Err(ToolFailure::new(
+                "tool_denied",
+                format!("tool '{tool}' tidak diizinkan oleh kebijakan workspace"),
+            ));
+        }
+
         let tool_args = args.get("arguments").cloned().unwrap_or(json!({}));
         let idempotency_key = tool_args
             .get("idempotency_key")
@@ -259,11 +361,11 @@ impl ToolRuntime {
         let now = now_ms();
         let call_id = format!("c_{}", short_id());
 
-        // Idempotency (T-1.4): key sama → balas state pemanggilan pertama.
+        // Idempotency (T-1.4): terisolasi per workspace_id.
         if let Some(key) = &idempotency_key {
             let existing = {
                 let conn = mcp_studio_core::lock(&self.db);
-                repo::find_by_idempotency(conn.conn(), DEFAULT_WORKSPACE, key)
+                repo::find_by_idempotency(conn.conn(), workspace_id, key)
                     .map_err(|e| ToolFailure::new("db_error", e.to_string()))?
             };
             if let Some(prev) = existing {
@@ -279,7 +381,7 @@ impl ToolRuntime {
         // Persist + admission.
         let call_row = repo::ToolCall {
             id: call_id.clone(),
-            workspace_id: DEFAULT_WORKSPACE.into(),
+            workspace_id: workspace_id.into(),
             ticket_id: ticket_id.clone(),
             agent_id: Some(agent_id.to_string()),
             tool_name: tool.clone(),
@@ -304,6 +406,7 @@ impl ToolRuntime {
 
         let job = Job {
             call_id,
+            workspace_id: workspace_id.into(),
             tool,
             agent_id: agent_id.to_string(),
             ticket_id,
@@ -321,9 +424,10 @@ impl ToolRuntime {
             .unwrap_or_else(|_| Err(ToolFailure::new("cancelled", "worker hilang")))
     }
 
-    /// Router argumen → handler tiket (sync; SQLite ops cepat).
+    /// Router argumen → handler tiket (sync; SQLite ops cepat, terisolasi per workspace).
     fn dispatch_args(
         &self,
+        workspace_id: &str,
         tool: &str,
         agent_id: &str,
         args: &Value,
@@ -341,22 +445,15 @@ impl ToolRuntime {
                 let desc = arg("description").unwrap_or_default();
                 let scope = args.get("scope").cloned().unwrap_or(json!([])).to_string();
                 let expires = args.get("expires_at_ms").and_then(|v| v.as_i64());
-                let t = repo::create_ticket(
-                    conn,
-                    DEFAULT_WORKSPACE,
-                    &title,
-                    &desc,
-                    &scope,
-                    expires,
-                    now,
-                )
-                .map_err(fail)?;
+                let t =
+                    repo::create_ticket(conn, workspace_id, &title, &desc, &scope, expires, now)
+                        .map_err(fail)?;
                 Ok(json!({ "ticket_id": t.id, "state": t.state, "plan_version": t.plan_version }))
             }
             "ticket.claim" => {
                 let tid = arg("ticket_id")
                     .ok_or_else(|| ToolFailure::new("invalid_params", "ticket_id wajib"))?;
-                match repo::try_claim(conn, DEFAULT_WORKSPACE, &tid, agent_id, now, self.lease_ms)
+                match repo::try_claim(conn, workspace_id, &tid, agent_id, now, self.lease_ms)
                     .map_err(fail)?
                 {
                     Some(t) => {
@@ -374,7 +471,7 @@ impl ToolRuntime {
                 let reason = arg("reason").unwrap_or_default();
                 let t = repo::transition(
                     conn,
-                    DEFAULT_WORKSPACE,
+                    workspace_id,
                     &tid,
                     domain::TicketState::Open,
                     domain::Actor::Agent,
@@ -396,8 +493,8 @@ impl ToolRuntime {
 
                 // Commit (→ review) wajib base_versions (D24 optimistic locking).
                 if state == domain::TicketState::Review {
-                    let stale = repo::commit_stale_check(conn, DEFAULT_WORKSPACE, &tid, &[])
-                        .map_err(fail)?;
+                    let stale =
+                        repo::commit_stale_check(conn, workspace_id, &tid, &[]).map_err(fail)?;
                     // base_versions eksplisit divalidasi di bawah bila disertakan.
                     let bases: Vec<(String, i64)> = args
                         .get("base_versions")
@@ -411,8 +508,7 @@ impl ToolRuntime {
                     let stale = if bases.is_empty() && !args.get("base_versions").is_some() {
                         stale // tanpa base_versions → pakai baseline refs
                     } else {
-                        repo::commit_stale_check(conn, DEFAULT_WORKSPACE, &tid, &bases)
-                            .map_err(fail)?
+                        repo::commit_stale_check(conn, workspace_id, &tid, &bases).map_err(fail)?
                     };
                     if !stale.is_empty() {
                         return Err(ToolFailure::new(
@@ -428,7 +524,7 @@ impl ToolRuntime {
 
                 let t = repo::transition(
                     conn,
-                    DEFAULT_WORKSPACE,
+                    workspace_id,
                     &tid,
                     state,
                     domain::Actor::Agent,
@@ -442,7 +538,7 @@ impl ToolRuntime {
             "ticket.list" => {
                 let state = arg("state");
                 let list =
-                    repo::list_tickets(conn, DEFAULT_WORKSPACE, state.as_deref()).map_err(fail)?;
+                    repo::list_tickets(conn, workspace_id, state.as_deref()).map_err(fail)?;
                 Ok(json!(
                     list.iter()
                         .map(|t| json!({
@@ -464,7 +560,7 @@ impl ToolRuntime {
                     )
                     .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
                 let rows = stmt
-                    .query_map(params![DEFAULT_WORKSPACE, tid], |r| {
+                    .query_map(params![workspace_id, tid], |r| {
                         Ok(json!({
                             "actor": r.get::<_, Option<String>>(0)?,
                             "action": r.get::<_, String>(1)?,
@@ -518,10 +614,10 @@ impl ToolRuntime {
                 // tanpa propagasi, tanpa memakan budget mutasi.
                 if !explicit
                     && let Some(h) = &public_hash
-                    && repo::contract_hash_unchanged(conn, DEFAULT_WORKSPACE, &tid, &symbol, h)
+                    && repo::contract_hash_unchanged(conn, workspace_id, &tid, &symbol, h)
                         .map_err(fail)?
                 {
-                    let existing = repo::get_contract(conn, DEFAULT_WORKSPACE, &tid, &symbol)
+                    let existing = repo::get_contract(conn, workspace_id, &tid, &symbol)
                         .map_err(fail)?
                         .ok_or_else(|| ToolFailure::new("not_found", "kontrak hilang"))?;
                     return Ok(json!({
@@ -533,13 +629,8 @@ impl ToolRuntime {
                 }
 
                 // Anti-livelock: budget + frozen (D24).
-                repo::check_contract_budget(
-                    conn,
-                    DEFAULT_WORKSPACE,
-                    &tid,
-                    self.max_contract_mutations,
-                )
-                .map_err(fail)?;
+                repo::check_contract_budget(conn, workspace_id, &tid, self.max_contract_mutations)
+                    .map_err(fail)?;
 
                 // Upsert kontrak + propagasi (notice/`unfinished`) dalam satu
                 // transaksi (F2c): kegagalan di antaranya tidak boleh menaikkan
@@ -551,13 +642,13 @@ impl ToolRuntime {
                     public_hash: public_hash.as_deref().unwrap_or(""),
                 };
                 let (contract, notified) =
-                    repo::commit_contract_change(conn, DEFAULT_WORKSPACE, &tid, &write, now)
+                    repo::commit_contract_change(conn, workspace_id, &tid, &write, now)
                         .map_err(fail)?;
 
                 // Ping-pong breaker (D24).
                 let events = repo::recent_contract_mutations(
                     conn,
-                    DEFAULT_WORKSPACE,
+                    workspace_id,
                     self.ping_pong_window_ms,
                     now,
                 )
@@ -567,7 +658,7 @@ impl ToolRuntime {
                     self.ping_pong_window_ms,
                     self.ping_pong_threshold,
                 ) {
-                    repo::freeze_ping_pong(conn, DEFAULT_WORKSPACE, &a, &b, now).map_err(fail)?;
+                    repo::freeze_ping_pong(conn, workspace_id, &a, &b, now).map_err(fail)?;
                     return Ok(json!({
                         "contract_version": contract.version,
                         "version_bumped": true,
@@ -588,15 +679,14 @@ impl ToolRuntime {
                 let symbol = arg("symbol")
                     .ok_or_else(|| ToolFailure::new("invalid_params", "symbol wajib"))?;
                 let note = arg("note").unwrap_or_default();
-                repo::add_ref(conn, DEFAULT_WORKSPACE, &tid, &rt, &symbol, &note, now)
-                    .map_err(fail)?;
+                repo::add_ref(conn, workspace_id, &tid, &rt, &symbol, &note, now).map_err(fail)?;
                 Ok(json!({ "ok": true }))
             }
             "ticket.read" => {
                 let tid = arg("ticket_id")
                     .ok_or_else(|| ToolFailure::new("invalid_params", "ticket_id wajib"))?;
                 // reader = tiket aktif milik agen (claimed/in_progress/unfinished pertama)
-                let reader = repo::list_tickets(conn, DEFAULT_WORKSPACE, None)
+                let reader = repo::list_tickets(conn, workspace_id, None)
                     .map_err(fail)?
                     .into_iter()
                     .find(|t| {
@@ -608,23 +698,16 @@ impl ToolRuntime {
                     .map(|t| t.id);
                 let mut acked = 0;
                 if let Some(reader_id) = &reader {
-                    acked = repo::ack_by_reading(conn, DEFAULT_WORKSPACE, reader_id, &tid, now)
+                    acked = repo::ack_by_reading(conn, workspace_id, reader_id, &tid, now)
                         .map_err(fail)?;
                 } else {
-                    repo::record_read(
-                        conn,
-                        DEFAULT_WORKSPACE,
-                        &format!("agent:{agent_id}"),
-                        &tid,
-                        now,
-                    )
-                    .map_err(fail)?;
+                    repo::record_read(conn, workspace_id, &format!("agent:{agent_id}"), &tid, now)
+                        .map_err(fail)?;
                 }
-                let plan = repo::get_ticket(conn, DEFAULT_WORKSPACE, &tid)
+                let plan = repo::get_ticket(conn, workspace_id, &tid)
                     .map_err(fail)?
                     .ok_or_else(|| ToolFailure::new("not_found", "tiket tidak ditemukan"))?;
-                let contracts =
-                    repo::list_contracts(conn, DEFAULT_WORKSPACE, &tid).map_err(fail)?;
+                let contracts = repo::list_contracts(conn, workspace_id, &tid).map_err(fail)?;
                 Ok(json!({
                     "ticket_id": plan.id,
                     "plan_version": plan.plan_version,
@@ -639,18 +722,17 @@ impl ToolRuntime {
             }
             "ticket.check" => {
                 // notice pending milik agen + kestalenan referensi tiketnya
-                let owned: Vec<String> = repo::list_tickets(conn, DEFAULT_WORKSPACE, None)
+                let owned: Vec<String> = repo::list_tickets(conn, workspace_id, None)
                     .map_err(fail)?
                     .into_iter()
                     .filter(|t| t.owner_agent.as_deref() == Some(agent_id))
                     .map(|t| t.id)
                     .collect();
-                let notices =
-                    repo::pending_notices(conn, DEFAULT_WORKSPACE, &owned).map_err(fail)?;
+                let notices = repo::pending_notices(conn, workspace_id, &owned).map_err(fail)?;
                 let mut stale = Vec::new();
                 for t in &owned {
                     stale.extend(
-                        repo::commit_stale_check(conn, DEFAULT_WORKSPACE, t, &[]).map_err(fail)?,
+                        repo::commit_stale_check(conn, workspace_id, t, &[]).map_err(fail)?,
                     );
                 }
                 Ok(
@@ -658,21 +740,20 @@ impl ToolRuntime {
                 )
             }
             "ticket.notices" => {
-                let owned: Vec<String> = repo::list_tickets(conn, DEFAULT_WORKSPACE, None)
+                let owned: Vec<String> = repo::list_tickets(conn, workspace_id, None)
                     .map_err(fail)?
                     .into_iter()
                     .filter(|t| t.owner_agent.as_deref() == Some(agent_id))
                     .map(|t| t.id)
                     .collect();
-                let notices =
-                    repo::pending_notices(conn, DEFAULT_WORKSPACE, &owned).map_err(fail)?;
+                let notices = repo::pending_notices(conn, workspace_id, &owned).map_err(fail)?;
                 Ok(json!({ "notices": notices.iter().map(notice_json).collect::<Vec<_>>() }))
             }
             "ticket.freeze" => {
                 let tid = arg("ticket_id")
                     .ok_or_else(|| ToolFailure::new("invalid_params", "ticket_id wajib"))?;
                 let reason = arg("reason").unwrap_or_else(|| "manual".into());
-                let t = repo::get_ticket(conn, DEFAULT_WORKSPACE, &tid)
+                let t = repo::get_ticket(conn, workspace_id, &tid)
                     .map_err(fail)?
                     .ok_or_else(|| ToolFailure::new("not_found", "tiket tidak ditemukan"))?;
                 repo::audit(
@@ -680,7 +761,7 @@ impl ToolRuntime {
                     "oauth",
                     Some(agent_id),
                     "ticket.freeze",
-                    Some(DEFAULT_WORKSPACE),
+                    Some(workspace_id),
                     Some("ticket"),
                     Some(&t.id),
                     &json!({ "reason": reason }).to_string(),
@@ -691,7 +772,7 @@ impl ToolRuntime {
                 conn.execute(
                     "UPDATE tickets SET plan_frozen = 1, plan_frozen_reason = ?1, updated_at = ?2
                      WHERE workspace_id = ?3 AND id = ?4",
-                    rusqlite::params![reason, now, DEFAULT_WORKSPACE, t.id],
+                    rusqlite::params![reason, now, workspace_id, t.id],
                 )
                 .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
                 Ok(json!({ "ticket_id": t.id, "frozen": true }))
@@ -702,7 +783,7 @@ impl ToolRuntime {
                 let summary = arg("summary").unwrap_or_else(|| "(tanpa ringkasan)".into());
                 let id = repo::insert_notice_public(
                     conn,
-                    DEFAULT_WORKSPACE,
+                    workspace_id,
                     &tid,
                     &tid,
                     "",
@@ -721,16 +802,20 @@ impl ToolRuntime {
     }
 }
 
-/// Notice piggyback: kumpulkan notice pending milik agen (D23).
-pub fn pending_notices_for(rt: &ToolRuntime, agent_id: &str) -> Vec<Value> {
+/// Notice piggyback terisolasi per workspace (D23, T-3.9).
+pub fn pending_notices_for_workspace(
+    rt: &ToolRuntime,
+    workspace_id: &str,
+    agent_id: &str,
+) -> Vec<Value> {
     let conn = mcp_studio_core::lock(&rt.db);
-    let owned: Vec<String> = repo::list_tickets(conn.conn(), DEFAULT_WORKSPACE, None)
+    let owned: Vec<String> = repo::list_tickets(conn.conn(), workspace_id, None)
         .unwrap_or_default()
         .into_iter()
         .filter(|t| t.owner_agent.as_deref() == Some(agent_id))
         .map(|t| t.id)
         .collect();
-    repo::pending_notices(conn.conn(), DEFAULT_WORKSPACE, &owned)
+    repo::pending_notices(conn.conn(), workspace_id, &owned)
         .unwrap_or_default()
         .iter()
         .map(notice_json)
@@ -887,5 +972,125 @@ mod tests {
         )
         .await;
         assert_eq!(err.code, "symbol_not_found");
+    }
+
+    #[tokio::test]
+    async fn isolasi_dua_workspace_tiket_idempotency_dan_metrik() {
+        let rt = runtime();
+        let (ws_a, ws_b) = {
+            let db = mcp_studio_core::lock(&rt.db);
+            let spec = |slug: &str| mcp_studio_storage::workspaces::NewWorkspace {
+                slug: slug.into(),
+                title: slug.into(),
+                description: String::new(),
+                project_dir: format!("/tmp/{slug}"),
+                host: "127.0.0.1".into(),
+                preferred_port: None,
+                mcp_name: format!("mcp-{slug}"),
+                mcp_version: "0.1.0".into(),
+                mcp_instructions: String::new(),
+                auth_mode: "none".into(),
+                auto_start: false,
+                symbol_source: "auto".into(),
+                ignored_paths_json: "[]".into(),
+            };
+            let a =
+                mcp_studio_storage::workspaces::create(db.conn(), &spec("ws-alpha"), 100).unwrap();
+            let b =
+                mcp_studio_storage::workspaces::create(db.conn(), &spec("ws-beta"), 101).unwrap();
+            (a.id, b.id)
+        };
+
+        // Buat tiket di ws_a dengan idempotency_key "k1"
+        let created_a = rt
+            .call_in_workspace(
+                &ws_a,
+                "agent-1",
+                &json!({
+                    "name": "ticket.create",
+                    "arguments": { "title": "Tugas Alpha", "idempotency_key": "k1" }
+                }),
+            )
+            .await
+            .unwrap();
+        let tid_a = created_a["ticket_id"].as_str().unwrap().to_string();
+
+        // Idempotency key yang sama ("k1") di ws_b TIDAK bentrok / tidak me-replay ws_a
+        let created_b = rt
+            .call_in_workspace(
+                &ws_b,
+                "agent-1",
+                &json!({
+                    "name": "ticket.create",
+                    "arguments": { "title": "Tugas Beta", "idempotency_key": "k1" }
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(created_b.get("replay").is_none());
+        let tid_b = created_b["ticket_id"].as_str().unwrap().to_string();
+        assert_ne!(tid_a, tid_b);
+
+        // ticket.list di ws_a hanya melihat tiket ws_a, bukan ws_b
+        let list_a = rt
+            .call_in_workspace(
+                &ws_a,
+                "agent-1",
+                &json!({ "name": "ticket.list", "arguments": {} }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_a.as_array().unwrap().len(), 1);
+        assert_eq!(list_a[0]["id"], json!(tid_a));
+
+        // Agen di ws_b tidak dapat mengklaim tiket milik ws_a
+        let claim_cross = rt
+            .call_in_workspace(
+                &ws_b,
+                "agent-2",
+                &json!({ "name": "ticket.claim", "arguments": { "ticket_id": tid_a } }),
+            )
+            .await;
+        assert!(claim_cross.is_err());
+
+        // Metrik terisolasi per workspace
+        let ma = rt.metrics_for(&ws_a);
+        let mb = rt.metrics_for(&ws_b);
+        assert_eq!(ma.tools_total, 2);
+        assert_eq!(ma.tools_succeeded, 2);
+        assert_eq!(mb.tools_total, 2);
+        assert_eq!(mb.tools_succeeded, 1);
+        assert_eq!(mb.tools_failed, 1);
+    }
+
+    #[tokio::test]
+    async fn tool_policy_menolak_sebelum_queue_per_workspace() {
+        let rt = runtime();
+        rt.set_tool_policy(
+            DEFAULT_WORKSPACE,
+            ToolPolicy::with_allowlist(["ticket.list"]),
+        );
+
+        let err = rt
+            .call(
+                "agent-1",
+                &json!({ "name": "ticket.create", "arguments": { "title": "Ditolak" } }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "tool_denied");
+
+        let m = rt.metrics_for(DEFAULT_WORKSPACE);
+        assert_eq!(m.policy_denied, 1);
+        assert_eq!(m.tools_failed, 1);
+
+        // Tool dalam allowlist tetap berjalan
+        let ok = rt
+            .call(
+                "agent-1",
+                &json!({ "name": "ticket.list", "arguments": {} }),
+            )
+            .await;
+        assert!(ok.is_ok());
     }
 }

@@ -158,9 +158,26 @@ async fn run(cfg: config::Config, env: EnvLookup) {
     let token_pepper = mcp_studio_storage::auth::derive_pepper(&master_key.key[..]);
     drop(master_key);
 
-    // tool runtime + queue (T-1.1..T-1.4)
-    let runtime =
-        tools::ToolRuntime::new_with_pepper(database, i64::from(cfg.mcp_timeout_ms), token_pepper);
+    // Rekonsiliasi runtime workspace saat boot (F3b: data-model.md §3).
+    match mcp_studio_storage::workspaces::reconcile_runtime_on_boot(database.conn(), started_at) {
+        Ok(0) => {}
+        Ok(n) => logger.info(
+            "rekonsiliasi runtime workspace saat boot",
+            &[int_field("reset_to_stopped", n as i64)],
+        ),
+        Err(e) => logger.warn(
+            "rekonsiliasi runtime workspace gagal",
+            &[field("error", &e.to_string())],
+        ),
+    }
+
+    // tool runtime + queue (T-1.1..T-1.4, F3b isolasi)
+    let runtime = tools::ToolRuntime::new_with_options(
+        database,
+        i64::from(cfg.mcp_timeout_ms),
+        token_pepper,
+        cfg.trusted_dir_projects.clone(),
+    );
     runtime.start_queue();
 
     // setup token (F4a): hanya saat belum ada akun dan control plane aktif.

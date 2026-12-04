@@ -59,6 +59,8 @@ pub struct Config {
     pub log_level: Level,
     pub mcp_timeout_ms: u32,
     pub max_body_bytes: usize,
+    /// Direktori proyek yang dipercaya untuk operasi mutasi (T-3.8; deny by default).
+    pub trusted_dir_projects: Vec<PathBuf>,
     pub command: CliCommand,
 }
 
@@ -74,6 +76,7 @@ impl Default for Config {
             log_level: Level::Info,
             mcp_timeout_ms: 60_000,
             max_body_bytes: 1_048_576, // 1 MiB, sesuai batas mcp-protocol.md
+            trusted_dir_projects: Vec::new(),
             command: CliCommand::Serve,
         }
     }
@@ -161,6 +164,7 @@ Opsi:
   --mcp-host <ip>      host MCP listener    (default 127.0.0.1)
   --mcp-port <n>       port MCP listener    (default 9845)
   --data-dir <path>          direktori data (default ~/.local/share/mcp-studio)
+  --trusted-dir <path>       tambah direktori proyek tepercaya (dapat diulang)
   --log-level <level>        debug|info|warn|err  (default info)
   --reset-password <user>    reset password akun dashboard lewat CLI lokal
   --rotate-master-key        rotasi master key + re-enkripsi seluruh secret
@@ -266,6 +270,17 @@ fn apply_file(cfg: &mut Config, path: &Path) -> Result<(), LoadError> {
     if let Some(v) = obj.get("max_body_bytes") {
         cfg.max_body_bytes = v.as_u64().ok_or_else(invalid)? as usize;
     }
+    if let Some(v) = obj.get("trusted_dir_projects") {
+        let arr = v.as_array().ok_or_else(invalid)?;
+        let mut dirs = Vec::with_capacity(arr.len());
+        for item in arr {
+            let s = item.as_str().ok_or_else(invalid)?;
+            if !s.trim().is_empty() {
+                dirs.push(PathBuf::from(s.trim()));
+            }
+        }
+        cfg.trusted_dir_projects = dirs;
+    }
     Ok(())
 }
 
@@ -280,6 +295,7 @@ fn apply_env(cfg: &mut Config, env: &EnvLookup, diag: &mut Diag) -> Result<(), L
         ("MCP_STUDIO_LOG_LEVEL", Kind::LogLevel),
         ("MCP_STUDIO_MCP_TIMEOUT_MS", Kind::Timeout),
         ("MCP_STUDIO_MAX_BODY_BYTES", Kind::BodyMax),
+        ("MCP_STUDIO_TRUSTED_DIRS", Kind::TrustedDirs),
     ];
     #[derive(Clone, Copy)]
     enum Kind {
@@ -292,6 +308,7 @@ fn apply_env(cfg: &mut Config, env: &EnvLookup, diag: &mut Diag) -> Result<(), L
         LogLevel,
         Timeout,
         BodyMax,
+        TrustedDirs,
     }
 
     for (key, kind) in kind_env {
@@ -343,6 +360,11 @@ fn apply_env(cfg: &mut Config, env: &EnvLookup, diag: &mut Diag) -> Result<(), L
                     return Err(LoadError::Invalid);
                 }
             },
+            Kind::TrustedDirs => {
+                cfg.trusted_dir_projects = std::env::split_paths(&raw)
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .collect();
+            }
         }
     }
     Ok(())
@@ -367,6 +389,10 @@ fn apply_cli(cfg: &mut Config, args: &[String], diag: &mut Diag) -> Result<(), L
             "--no-control-plane" => cfg.control_plane_enabled = false,
             "--mcp-host" => cfg.mcp_host = value(&mut i, "--mcp-host")?,
             "--data-dir" => cfg.data_dir = Some(PathBuf::from(value(&mut i, "--data-dir")?)),
+            "--trusted-dir" => {
+                let d = value(&mut i, "--trusted-dir")?;
+                cfg.trusted_dir_projects.push(PathBuf::from(d));
+            }
             "--port" => {
                 let v = value(&mut i, "--port")?;
                 cfg.control_plane_port = v.parse().map_err(|_| {

@@ -575,8 +575,11 @@ LW+sxsD83UbTkMOaquwR5Ec=
     // ------------------------------------------------------------ auth wiring
 
     fn rt_with_auth_mode(mode: &str) -> (std::path::PathBuf, std::sync::Arc<ToolRuntime>) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "mcp-studio-srvauth-{}-{}",
+            "mcp-studio-srvauth-{}-{n}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

@@ -37,6 +37,7 @@ impl Default for QueueConfig {
 #[derive(Debug, Clone)]
 pub struct Job {
     pub call_id: String,
+    pub workspace_id: String,
     pub tool: String,
     pub agent_id: String,
     pub ticket_id: Option<String>,
@@ -246,6 +247,7 @@ mod tests {
     fn job(call_id: &str, agent: &str, deadline_ms: u64) -> Job {
         Job {
             call_id: call_id.to_string(),
+            workspace_id: "ws-dev-0001".into(),
             tool: "test.tool".into(),
             agent_id: agent.to_string(),
             ticket_id: None,
