@@ -184,6 +184,8 @@ pub fn migrate(
             now_ms
         ))
         .inspect_err(|_| {
+            // Rollback best-effort: koneksi sudah dalam state error; kegagalan
+            // rollback kedua tidak menambah informasi (transaksi auto-abort).
             let _ = db.exec("ROLLBACK;");
         })?;
 

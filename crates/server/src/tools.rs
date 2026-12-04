@@ -102,6 +102,9 @@ pub struct Metrics {
     pub tools_total: AtomicU64,
     pub tools_succeeded: AtomicU64,
     pub tools_failed: AtomicU64,
+    /// Kegagalan persistensi status `tool_calls` — NFR-4 mewajibkan setiap
+    /// request berakhir pada status eksplisit; lonjakan counter ini = alarm.
+    pub persist_errors: AtomicU64,
 }
 
 impl Metrics {
@@ -110,6 +113,7 @@ impl Metrics {
             "tools_total": self.tools_total.load(Ordering::Relaxed),
             "tools_succeeded": self.tools_succeeded.load(Ordering::Relaxed),
             "tools_failed": self.tools_failed.load(Ordering::Relaxed),
+            "persist_errors": self.persist_errors.load(Ordering::Relaxed),
             "queue_depth": queue_depth,
         })
     }
@@ -148,6 +152,8 @@ impl ToolRuntime {
             Box::pin(async move { rt.execute_sync(job).await })
         });
         let q = Queue::start(QueueConfig::default(), executor);
+        // Hanya dipanggil sekali di startup; set gagal = bug wiring, bukan
+        // kondisi runtime — queue kosong akan terlihat jelas di tools/call.
         let _ = self.queue.set(q);
     }
 }

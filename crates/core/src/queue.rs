@@ -170,6 +170,9 @@ impl Queue {
                         let mut g = crate::lock(&inner);
                         release_agent(&mut g, &agent_id);
                     }
+                    // Receiver bisa saja sudah pergi (agent disconnect):
+                    // hasil tetap tercatat oleh executor (tool_calls) —
+                    // kegagalan kirim hanya berarti tidak ada penerima.
                     let _ = done.send(result);
                 });
             }
