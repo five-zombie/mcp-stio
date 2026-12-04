@@ -25,4 +25,5 @@
 - `find_references` (function, line 239) calls 2 linked, 3 skipped (local-receiver 2, external-callee 1)
 - `enclosing_symbol` (function, line 246) calls 1 linked, 5 skipped (local-receiver 3, external-callee 2)
 - `ast_boundaries` (function, line 266) calls 2 linked, 6 skipped (local-receiver 5, external-callee 1)
-- `public_contract_hash` (function, line 282) calls 3 linked, 8 skipped (local-receiver 2, external-callee 5, ambiguous-callee 1)
+- `public_contract_hash_detail` (function, line 284) calls 3 linked, 8 skipped (local-receiver 2, external-callee 5, ambiguous-callee 1)
+- `public_contract_hash` (function, line 301) calls 1 linked, 2 skipped (external-callee 2)

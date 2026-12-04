@@ -67,3 +67,4 @@
 - `idempotency_key_unik` (function, line 1870) calls 14 linked, 16 skipped (local-receiver 13, external-callee 3)
 - `lintas_workspace_ditolak_fk` (function, line 1910) calls 5 linked, 5 skipped (local-receiver 5)
 - `semantic_gate_public_hash_menjaga_versi_saat_refactor_internal` (function, line 1939) calls 9 linked, 4 skipped (local-receiver 4)
+- `upsert_kontrak_atomik_rollback_saat_audit_gagal` (function, line 2020) calls 8 linked, 6 skipped (local-receiver 6)

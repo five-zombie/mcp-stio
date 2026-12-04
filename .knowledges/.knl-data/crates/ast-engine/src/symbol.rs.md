@@ -7,5 +7,6 @@
 - `Range` (struct, line 53)
 - `Symbol` (struct, line 66)
 - `Reference` (struct, line 75)
-- `AstError` (enum, line 82)
-- `AstError.fmt` (method, line 91)
+- `ContractHash` (enum, line 84)
+- `AstError` (enum, line 95)
+- `AstError.fmt` (method, line 104)

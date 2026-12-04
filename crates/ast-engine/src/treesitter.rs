@@ -9,7 +9,7 @@ use tree_sitter::{Node, Parser, Tree};
 
 use crate::contract::canonical_signature;
 use crate::source::SymbolSource;
-use crate::symbol::{AstError, Position, Range, Reference, Symbol, SymbolKind};
+use crate::symbol::{AstError, ContractHash, Position, Range, Reference, Symbol, SymbolKind};
 
 /// Sumber simbol berbasis tree-sitter. Saat ini hanya grammar Rust (D20);
 /// bahasa lain dimuat on-demand saat kebutuhan nyata muncul (YAGNI).
@@ -274,21 +274,33 @@ pub fn ast_boundaries(source: &str) -> Result<Vec<Range>, AstError> {
     Ok(out)
 }
 
-/// Hash kontrak publik satu simbol (D24 #3).
+/// Hash kontrak publik satu simbol (D24 #3), dengan pembeda publik/privat/
+/// tidak-ditemukan.
 ///
-/// - `Ok(None)` bila simbol tidak ada atau bukan `pub` (tidak ada kontrak
-///   publik yang perlu dijaga).
+/// - `Public(hash)` bila simbol `pub` ditemukan.
+/// - `NonPublic` bila simbol ada tetapi tidak `pub`.
+/// - `NotFound` bila simbol tidak ada (atau kind tanpa kontrak).
 /// - `Err` bila sumber tidak bisa diparse menjadi AST.
-pub fn public_contract_hash(source: &str, symbol: &str) -> Result<Option<String>, AstError> {
+pub fn public_contract_hash_detail(source: &str, symbol: &str) -> Result<ContractHash, AstError> {
     let tree = parse(source)?;
     let Some(node) = find_item_node(tree.root_node(), source, symbol) else {
-        return Ok(None);
+        return Ok(ContractHash::NotFound);
     };
     if !has_visibility(node) {
-        return Ok(None);
+        return Ok(ContractHash::NonPublic);
     }
-    let Some(canonical) = canonical_signature(node, source) else {
-        return Ok(None);
-    };
-    Ok(Some(crate::contract::hash_signature(&canonical)))
+    match canonical_signature(node, source) {
+        Some(canonical) => Ok(ContractHash::Public(crate::contract::hash_signature(
+            &canonical,
+        ))),
+        None => Ok(ContractHash::NotFound),
+    }
+}
+
+/// Versi ringkas: `Some(hash)` hanya bila simbol publik ada.
+pub fn public_contract_hash(source: &str, symbol: &str) -> Result<Option<String>, AstError> {
+    Ok(match public_contract_hash_detail(source, symbol)? {
+        ContractHash::Public(h) => Some(h),
+        ContractHash::NonPublic | ContractHash::NotFound => None,
+    })
 }

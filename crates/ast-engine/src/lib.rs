@@ -17,8 +17,8 @@ pub mod treesitter;
 
 pub use contract::hash_signature;
 pub use source::SymbolSource;
-pub use symbol::{AstError, Position, Range, Reference, Symbol, SymbolKind};
+pub use symbol::{AstError, ContractHash, Position, Range, Reference, Symbol, SymbolKind};
 pub use treesitter::{
     TreeSitterSource, ast_boundaries, enclosing_symbol, find_definition, find_references,
-    list_symbols, public_contract_hash,
+    list_symbols, public_contract_hash, public_contract_hash_detail,
 };

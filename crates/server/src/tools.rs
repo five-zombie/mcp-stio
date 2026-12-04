@@ -464,8 +464,23 @@ impl ToolRuntime {
                 // bila `source` diberi, versi hanya naik ketika permukaan publik AST berubah.
                 let explicit = tool == "ticket.propose_contract_change";
                 let public_hash = match arg("source") {
-                    Some(src) => mcp_studio_ast_engine::public_contract_hash(&src, &symbol)
-                        .map_err(|e| ToolFailure::new("ast_error", e.to_string()))?,
+                    Some(src) => {
+                        match mcp_studio_ast_engine::public_contract_hash_detail(&src, &symbol)
+                            .map_err(|e| ToolFailure::new("ast_error", e.to_string()))?
+                        {
+                            mcp_studio_ast_engine::ContractHash::Public(h) => Some(h),
+                            mcp_studio_ast_engine::ContractHash::NonPublic => None,
+                            mcp_studio_ast_engine::ContractHash::NotFound => {
+                                return Err(ToolFailure::new(
+                                    "symbol_not_found",
+                                    format!(
+                                        "simbol '{symbol}' tidak ditemukan di source \
+                                         (kind didukung: function/struct/enum/trait/module)"
+                                    ),
+                                ));
+                            }
+                        }
+                    }
                     None => None,
                 };
 
@@ -793,6 +808,16 @@ mod tests {
         .expect("tool call")
     }
 
+    async fn call_err(rt: &Arc<ToolRuntime>, tool: &str, arguments: Value) -> ToolFailure {
+        call_agent(
+            rt,
+            "agent-1",
+            &json!({ "name": tool, "arguments": arguments }),
+        )
+        .await
+        .expect_err("tool call harus gagal")
+    }
+
     async fn new_ticket(rt: &Arc<ToolRuntime>) -> String {
         let created = call(rt, "ticket.create", json!({ "title": "T", "scope": [] })).await;
         created["ticket_id"].as_str().unwrap().to_string()
@@ -852,5 +877,18 @@ mod tests {
         .await;
         assert_eq!(r["version_bumped"], json!(true));
         assert_eq!(r["contract_version"], json!(2));
+    }
+
+    #[tokio::test]
+    async fn contract_source_simbol_tidak_ditemukan_error_eksplisit() {
+        let rt = runtime();
+        let tid = new_ticket(&rt).await;
+        let err = call_err(
+            &rt,
+            "ticket.contract",
+            json!({ "ticket_id": tid, "symbol": "missing", "source": SRC_V1 }),
+        )
+        .await;
+        assert_eq!(err.code, "symbol_not_found");
     }
 }

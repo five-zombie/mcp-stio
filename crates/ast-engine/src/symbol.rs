@@ -77,6 +77,19 @@ pub struct Reference {
     pub range: Range,
 }
 
+/// Hasil pencarian hash kontrak publik sebuah simbol — membedakan simbol
+/// publik, simbol privat, dan simbol yang tidak ditemukan agar pemanggil bisa
+/// memberi error eksplisit alih-alih degradasi diam-diam.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContractHash {
+    /// Simbol publik ditemukan; berisi hash permukaan publik.
+    Public(String),
+    /// Simbol ada tetapi tidak `pub` → tidak ada kontrak publik yang dijaga.
+    NonPublic,
+    /// Simbol tidak ditemukan di AST (atau kind tanpa kontrak).
+    NotFound,
+}
+
 /// Error bertipe modul (tanpa `anyhow`; gaya crate lain di workspace).
 #[derive(Debug)]
 pub enum AstError {

@@ -1,7 +1,7 @@
 //! `public_contract_hash` (D24 #3): refactor internal tidak mengubah hash,
 //! perubahan permukaan publik mengubahnya.
 
-use mcp_studio_ast_engine::public_contract_hash;
+use mcp_studio_ast_engine::{ContractHash, public_contract_hash, public_contract_hash_detail};
 
 const BASE: &str = r#"
 pub struct Point {
@@ -31,6 +31,22 @@ fn hash(src: &str, symbol: &str) -> Option<String> {
 fn private_and_missing_symbols_have_no_public_contract() {
     assert_eq!(hash(BASE, "internal"), None);
     assert_eq!(hash(BASE, "tidak_ada"), None);
+}
+
+#[test]
+fn detail_membedakan_publik_privat_dan_tidak_ada() {
+    assert!(matches!(
+        public_contract_hash_detail(BASE, "add").unwrap(),
+        ContractHash::Public(_)
+    ));
+    assert_eq!(
+        public_contract_hash_detail(BASE, "internal").unwrap(),
+        ContractHash::NonPublic
+    );
+    assert_eq!(
+        public_contract_hash_detail(BASE, "tidak_ada").unwrap(),
+        ContractHash::NotFound
+    );
 }
 
 #[test]

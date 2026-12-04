@@ -2015,4 +2015,34 @@ mod tests {
             .unwrap()
         );
     }
+
+    #[test]
+    fn upsert_kontrak_atomik_rollback_saat_audit_gagal() {
+        let (_dir, db, now) = setup();
+        let t = with_conn(&db, |c| {
+            create_ticket(c, DEFAULT_WORKSPACE, "T", "", "[]", None, now)
+        })
+        .unwrap();
+
+        // Rusak `audit_log` agar tulis audit gagal di tengah transaksi.
+        with_conn(&db, |c| c.execute_batch("DROP TABLE audit_log;")).unwrap();
+
+        let err = with_conn(&db, |c| {
+            upsert_contract(c, DEFAULT_WORKSPACE, &t.id, "add", "function", "{}", now)
+        })
+        .unwrap_err();
+        assert!(matches!(&err, TicketError::Db(_)), "harus error DB: {err}");
+
+        // Rollback: kontrak tidak tersimpan, versi/mutasi tidak berubah.
+        assert!(
+            with_conn(&db, |c| get_contract(c, DEFAULT_WORKSPACE, &t.id, "add"))
+                .unwrap()
+                .is_none()
+        );
+        let tk = with_conn(&db, |c| get_ticket(c, DEFAULT_WORKSPACE, &t.id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(tk.plan_version, 1, "plan_version tidak naik");
+        assert_eq!(tk.contract_mutations, 0, "mutasi tidak tercatat");
+    }
 }

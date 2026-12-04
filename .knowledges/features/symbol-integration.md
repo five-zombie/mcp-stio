@@ -39,6 +39,7 @@ Implementasi wajib mematuhi kontrak yang sama agar tool MCP tidak tahu sumbernya
 - Kegagalan sumber eksternal tidak boleh menggagalkan request; fallback digunakan.
 - Hasil parsial diizinkan, tetapi harus ditandai agar pemanggil tahu cakupannya.
 - Simbol ambigu (nama sama di banyak tempat) tidak ditebak; kembalikan kandidat atau error jelas.
+- Validasi kontrak dari `source`: simbol tak ditemukan → error eksplisit `symbol_not_found` (bukan diam-diam tanpa hash); simbol privat → tanpa `public_hash` (tidak punya kontrak publik).
 - File yang di-ignore tidak di-scan.
 - Output dibatasi `symbol_info_budget`.
 
