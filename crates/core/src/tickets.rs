@@ -66,7 +66,6 @@ pub enum Actor {
 /// Tabel transisi valid (D23): `unfinished` hanya diset sistem.
 pub fn can_transition(from: TicketState, to: TicketState, actor: Actor) -> bool {
     use TicketState::*;
-    let _ = actor;
     match (from, to) {
         (Open, Claimed)
         | (Open, Blocked)

@@ -539,7 +539,12 @@ fn upsert_contract_inner(
     write: &ContractWrite<'_>,
     now: i64,
 ) -> Result<Contract, TicketError> {
-    conn.execute(
+    // Tiga tulis (kontrak, plan_version/mutasi, audit) harus atomik: kegagalan
+    // di tengah tidak boleh meninggalkan kontrak ter-update tanpa audit/versi.
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| from_db(db_err(e)))?;
+    tx.execute(
         "INSERT INTO ticket_contracts
              (workspace_id, ticket_id, symbol, kind, signature_json, public_hash, version)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)
@@ -555,7 +560,7 @@ fn upsert_contract_inner(
         ],
     )
     .map_err(|e| from_db(db_err(e)))?;
-    conn.execute(
+    tx.execute(
         "UPDATE tickets SET plan_version = plan_version + 1,
              contract_mutations = contract_mutations + 1, updated_at = ?1
          WHERE workspace_id = ?2 AND id = ?3",
@@ -563,7 +568,7 @@ fn upsert_contract_inner(
     )
     .map_err(|e| from_db(db_err(e)))?;
     audit(
-        conn,
+        &tx,
         "oauth",
         None,
         "ticket.contract_changed",
@@ -573,7 +578,10 @@ fn upsert_contract_inner(
         &serde_json::json!({ "symbol": write.symbol, "kind": write.kind }).to_string(),
         now,
     )?;
-    get_contract(conn, ws, ticket_id, write.symbol)?.ok_or(TicketError::ContractNotFound)
+    let contract =
+        get_contract(&tx, ws, ticket_id, write.symbol)?.ok_or(TicketError::ContractNotFound)?;
+    tx.commit().map_err(|e| from_db(db_err(e)))?;
+    Ok(contract)
 }
 
 /// True bila kontrak simbol sudah tersimpan dengan `public_hash` yang sama —

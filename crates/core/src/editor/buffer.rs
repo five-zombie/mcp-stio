@@ -14,7 +14,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -178,8 +178,11 @@ struct Op {
 #[derive(Debug)]
 struct FileBuffer {
     trunk_hash: String,
-    ops: Vec<Op>,
     /// `None` = ter-evict dari RAM (isi ada di trunk + journal).
+    ///
+    /// Op delta **tidak** dimirror di RAM: journal di disk adalah satu-satunya
+    /// sumber delta (menghindari representasi ganda; evict benar-benar melepas
+    /// memori). `next_seq` disimpan agar penomoran op berlanjut.
     content: Option<Vec<u8>>,
     next_seq: u64,
 }
@@ -267,14 +270,29 @@ fn parse_record(line: &str) -> Result<JournalRecord, BufferError> {
 }
 
 fn read_records(path: &Path) -> Result<Vec<JournalRecord>, BufferError> {
-    let file = File::open(path).map_err(io_err)?;
+    let raw = std::fs::read(path).map_err(io_err)?;
+    let text = std::str::from_utf8(&raw)
+        .map_err(|_| BufferError::CorruptJournal("journal bukan UTF-8 valid".into()))?;
+
+    // Journal append-only: crash di tengah `write_all` bisa menyisakan baris
+    // terakhir tanpa newline penutup (belum ter-fsync). Buang ekor tornado itu
+    // agar op yang sudah ter-fsync tetap bisa dipulihkan; korupsi di tengah
+    // (baris lengkap namun tidak valid) tetap ditolak.
+    let text = if !text.is_empty() && !text.ends_with('\n') {
+        match text.rfind('\n') {
+            Some(idx) => &text[..=idx],
+            None => "",
+        }
+    } else {
+        text
+    };
+
     let mut out = Vec::new();
-    for line in BufReader::new(file).lines() {
-        let line = line.map_err(io_err)?;
+    for line in text.lines() {
         if line.trim().is_empty() {
             continue;
         }
-        out.push(parse_record(&line)?);
+        out.push(parse_record(line)?);
     }
     Ok(out)
 }
@@ -395,16 +413,12 @@ impl BufferStore {
         }
         let records = read_records(&journal)?;
 
-        let mut paths: BTreeMap<String, FileBuffer> = BTreeMap::new();
+        // Kumpulkan base + op per path dari journal (dilepas setelah materialisasi).
+        let mut staged: BTreeMap<String, (String, Vec<Op>)> = BTreeMap::new();
         for record in records {
             match record {
                 JournalRecord::Base { path, hash } => {
-                    paths.entry(path).or_insert(FileBuffer {
-                        trunk_hash: hash,
-                        ops: Vec::new(),
-                        content: None,
-                        next_seq: 0,
-                    });
+                    staged.entry(path).or_insert((hash, Vec::new()));
                 }
                 JournalRecord::Op {
                     seq,
@@ -413,28 +427,37 @@ impl BufferStore {
                     end,
                     repl,
                 } => {
-                    let fb = paths.get_mut(&path).ok_or_else(|| {
+                    let entry = staged.get_mut(&path).ok_or_else(|| {
                         BufferError::CorruptJournal(format!("op untuk '{path}' tanpa base"))
                     })?;
-                    fb.ops.push(Op {
+                    entry.1.push(Op {
                         seq,
                         start,
                         end,
                         replacement: repl,
                     });
-                    fb.next_seq = fb.next_seq.max(seq + 1);
                 }
             }
         }
 
-        for (path, fb) in paths.iter_mut() {
+        let mut paths: BTreeMap<String, FileBuffer> = BTreeMap::new();
+        for (path, (hash, ops)) in staged {
             let trunk_bytes = trunk
-                .read(path)
+                .read(&path)
                 .ok_or_else(|| BufferError::TrunkMissing { path: path.clone() })?;
-            if hash_bytes(&trunk_bytes) != fb.trunk_hash {
+            if hash_bytes(&trunk_bytes) != hash {
                 return Err(BufferError::TrunkChanged { path: path.clone() });
             }
-            fb.content = Some(apply_ops(&trunk_bytes, &fb.ops)?);
+            let content = apply_ops(&trunk_bytes, &ops)?;
+            let next_seq = ops.iter().map(|o| o.seq + 1).max().unwrap_or(0);
+            paths.insert(
+                path,
+                FileBuffer {
+                    trunk_hash: hash,
+                    content: Some(content),
+                    next_seq,
+                },
+            );
         }
 
         self.buffers.insert(
@@ -476,7 +499,6 @@ impl BufferStore {
                 path.to_string(),
                 FileBuffer {
                     trunk_hash: hash.clone(),
-                    ops: Vec::new(),
                     content: Some(trunk.to_vec()),
                     next_seq: 0,
                 },
@@ -552,12 +574,6 @@ impl BufferStore {
 
         let seq = file.next_seq;
         file.next_seq += 1;
-        file.ops.push(Op {
-            seq,
-            start,
-            end,
-            replacement: replacement.to_string(),
-        });
         Ok(seq)
     }
 
@@ -837,6 +853,55 @@ mod tests {
         std::fs::write(root.join("ws").join("t1.journal"), b"{ bukan json\n").unwrap();
         let err = s.open("t1", &trunk).unwrap_err();
         assert!(matches!(err, BufferError::CorruptJournal(_)));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn journal_ekor_torn_diabaikan() {
+        let root = temp_root("torn");
+        let mut trunk = MapTrunk::new();
+        trunk.insert("src/a.rs", b"abc");
+        {
+            let mut s = store(&root, BufferConfig::default());
+            s.open("t1", &trunk).unwrap();
+            s.begin_file("t1", "src/a.rs", b"abc").unwrap();
+            s.patch("t1", "src/a.rs", 0, 1, "X").unwrap();
+            s.checkpoint("t1").unwrap();
+        }
+        // Simulasikan crash: baris op terpotong tanpa newline penutup.
+        let journal = root.join("ws").join("t1.journal");
+        let mut f = OpenOptions::new().append(true).open(&journal).unwrap();
+        f.write_all(b"{\"t\":\"op\",\"seq\":99,\"path\":\"src/a.rs\",\"start\":0")
+            .unwrap();
+        drop(f);
+
+        // Op yang sudah ter-fsync tetap pulih; ekor tornado diabaikan.
+        let mut s2 = store(&root, BufferConfig::default());
+        s2.open("t1", &trunk).unwrap();
+        assert_eq!(s2.preview("t1", "src/a.rs").unwrap(), b"Xbc");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn seq_berlanjut_setelah_reload() {
+        let root = temp_root("seq");
+        let mut trunk = MapTrunk::new();
+        trunk.insert("src/a.rs", b"abcdef");
+        let mut s = store(&root, BufferConfig::default());
+        s.open("t1", &trunk).unwrap();
+        s.begin_file("t1", "src/a.rs", b"abcdef").unwrap();
+        assert_eq!(s.patch("t1", "src/a.rs", 0, 1, "A").unwrap(), 0);
+        s.checkpoint("t1").unwrap();
+
+        let mut s2 = store(&root, BufferConfig::default());
+        s2.open("t1", &trunk).unwrap();
+        assert_eq!(s2.patch("t1", "src/a.rs", 1, 2, "B").unwrap(), 1);
+        s2.checkpoint("t1").unwrap();
+        assert_eq!(s2.preview("t1", "src/a.rs").unwrap(), b"ABcdef");
+
+        let mut s3 = store(&root, BufferConfig::default());
+        s3.open("t1", &trunk).unwrap();
+        assert_eq!(s3.preview("t1", "src/a.rs").unwrap(), b"ABcdef");
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -48,7 +48,7 @@ Modul `mcp-studio-core::editor::buffer`:
 - `evict_idle()` / `enforce_ram_budget()` — lepas isi RAM (LRU); `set_pinned` melindungi buffer quiesce dari evict.
 - `discard(ticket)` — buang buffer + journal tanpa residu (dipakai setelah commit sukses).
 
-Format journal: NDJSON append-only, permission `0600`. Record `base` menyimpan `path` + hash trunk; record `op` menyimpan `seq`, `path`, `start`, `end`, `repl`. Isi RAM = trunk + op yang diterapkan berurutan; di disk hanya delta — tidak ada dua sumber kebenaran. Trunk berubah (hash beda) → `TrunkChanged`; baris tidak valid → `CorruptJournal`; kombinasi mana pun tidak pernah menyentuh trunk.
+Format journal: NDJSON append-only, permission `0600`. Record `base` menyimpan `path` + hash trunk; record `op` menyimpan `seq`, `path`, `start`, `end`, `repl`. Isi RAM = trunk + op yang diterapkan berurutan; di disk hanya delta — tidak ada dua sumber kebenaran. Op delta **tidak** dimirror di RAM (journal = satu-satunya sumber delta), sehingga `evict` benar-benar melepas memori; hanya `next_seq` yang disimpan untuk kelanjutan penomoran. Trunk berubah (hash beda) → `TrunkChanged`. Ekor tornado (baris terakhir tanpa newline penutup akibat crash di tengah `write_all`) diabaikan saat muat agar op yang sudah ter-fsync tetap pulih; baris lengkap yang tidak valid → `CorruptJournal`. Kombinasi mana pun tidak pernah menyentuh trunk.
 
 ## Siklus commit (quiesce)
 
@@ -106,7 +106,7 @@ commit.request → waiting (idle) → quiesce (hold edit/read) → preflight
 - [x] Restart di tengah pekerjaan: buffer di-rekonstruksi dari trunk + journal; tidak ada edit hilang. _(F2b)_
 - [x] Buffer idle di-evict lalu dimuat ulang; hasil edit identik, tidak ada perubahan diam-diam. _(F2b)_
 - [x] Anggaran RAM terlampaui → evict LRU; buffer quiesce tidak pernah di-evict (pin). _(F2b)_
-- [x] Journal korup/truncated ditolak dengan error jelas; trunk tidak pernah tersentuh. _(F2b)_
+- [x] Journal korup ditolak dengan error jelas; ekor tornado (baris terakhir tanpa newline) diabaikan agar op ter-fsync tetap pulih; trunk tidak pernah tersentuh. _(F2b)_
 - [x] Commit sukses → journal tiket dibuang tanpa sisa file. _(F2b: `discard`; pemanggilan dari commit di F2c)_
 
 ## Telemetri

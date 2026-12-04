@@ -86,6 +86,13 @@ selesai → commit → gate kecil → baru lanjut. Gate G2 dipecah mengikuti ini
 
 **DoD:** preflight mencegah kode invalid; branch gagal tanpa sisa; rename/hapus aman; test konflik deterministik lulus.
 
+**Gap audit F2a/F2b (dicatat dengan rencana, bukan setengah jadi):**
+
+- Propagasi kontrak (`apply_propagation`) belum satu transaksi dengan `upsert_contract`; kegagalan di antara keduanya bisa menaikkan versi tanpa notice → dibungkus saat F2c (commit pipeline).
+- Metrik buffer (aktif vs evicted, ukuran journal, latensi restore) belum ada → F4 (observability).
+- `ticket.contract` dengan `source` untuk simbol tak ditemukan/privat diam-diam tanpa `public_hash` → error eksplisit di F2d (symbol editing).
+- Benchmark buffer/anggaran RAM (NFR-2) belum dijalankan → F8 (hardening).
+
 ### Fase 3 — Akun, Auth & Workspace
 
 | ID | Task | Output |
