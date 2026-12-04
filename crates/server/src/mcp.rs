@@ -98,8 +98,9 @@ pub fn initialize(
     server_version: &str,
     now_ms: i64,
     req_id: Value,
+    binding: &str,
 ) -> HandleResult {
-    let session = sessions.create(now_ms);
+    let session = sessions.create_bound(now_ms, binding);
     HandleResult {
         status: 200,
         body: serde_json::json!({
@@ -120,6 +121,7 @@ pub fn check_session(
     sessions: &Sessions,
     headers: &HeaderMap,
     now_ms: i64,
+    binding: &str,
 ) -> Result<(), HandleResult> {
     let Some(sid) = headers
         .get(SESSION_HEADER)
@@ -133,12 +135,12 @@ pub fn check_session(
             "sesi tidak ditemukan: kirim initialize dulu",
         ));
     };
-    if !sessions.touch(&sid, now_ms) {
+    if !sessions.touch_bound(&sid, binding, now_ms) {
         return Err(HandleResult::error(
             404,
             None,
             -32001,
-            "sesi tidak valid atau kedaluwarsa",
+            "sesi tidak valid, kedaluwarsa, atau milik token lain",
         ));
     }
     Ok(())
@@ -189,6 +191,7 @@ mod tests {
             "0.1.0",
             1_796_371_200_000,
             parsed.req_id.unwrap(),
+            "ws:token",
         );
         assert_eq!(res.status, 200);
         let sid = res.session_id.as_ref().unwrap();
@@ -205,15 +208,15 @@ mod tests {
     fn request_tanpa_sesi_ditolak_404() {
         let sessions = Sessions::new(30_000);
         let h = headers_with(&[]);
-        assert!(check_session(&sessions, &h, 0).is_err());
+        assert!(check_session(&sessions, &h, 0, "ws:token").is_err());
     }
 
     #[test]
     fn sesi_kedaluwarsa_ditolak() {
         let sessions = Sessions::new(100);
-        let sid = sessions.create(1000);
+        let sid = sessions.create_bound(1000, "ws:token");
         let h = headers_with(&[("Mcp-Session-Id", &sid)]);
-        assert!(!check_session(&sessions, &h, 2000).is_ok());
+        assert!(check_session(&sessions, &h, 2000, "ws:token").is_err());
     }
 
     #[test]

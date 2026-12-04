@@ -1,6 +1,7 @@
 "use strict";
-// Dashboard control plane F4a: setup first-run, login, sesi, instance settings
-// read-only. Tanpa dependensi/CDN; hanya fetch ke origin sendiri.
+// Dashboard control plane: setup first-run, login, sesi, instance settings,
+// serta editor workspace F4c (auth mode, token, header, diagnostik, snippet).
+// Tanpa dependensi/CDN; hanya fetch ke origin sendiri.
 const api = {
   csrf: "",
   async req(method, path, body, csrf) {
@@ -19,6 +20,7 @@ const api = {
   },
   get(p) { return this.req("GET", p); },
   post(p, b, c) { return this.req("POST", p, b, c); },
+  put(p, b, c) { return this.req("PUT", p, b, c); },
   patch(p, b, c) { return this.req("PATCH", p, b, c); },
   del(p, c) { return this.req("DELETE", p, undefined, c); },
 };
@@ -30,6 +32,14 @@ function show(which) {
 function errMsg(data, fallback) {
   return (data && data.error && data.error.message) || fallback;
 }
+function wsMsg(text, ok) {
+  const el = $("ws-msg");
+  el.textContent = text;
+  el.className = ok ? "ok" : "err";
+}
+
+let ws = null;
+let responseHeaders = {};
 
 async function loadDashboard() {
   const me = await api.get("/api/v1/auth/me");
@@ -40,6 +50,7 @@ async function loadDashboard() {
   $("account-form").display_name.value = user ? user.display_name : "";
   await refreshSessions();
   await refreshSettings();
+  await refreshWorkspace();
   show("view-dashboard");
 }
 
@@ -65,6 +76,110 @@ async function refreshSettings() {
     const dt = document.createElement("dt"); dt.textContent = k;
     const dd = document.createElement("dd"); dd.textContent = String(v);
     dl.append(dt, dd);
+  }
+}
+
+// ---------------------------------------------------------------- workspace
+
+async function refreshWorkspace() {
+  const res = await api.get("/api/v1/workspaces");
+  const panel = $("workspace-panel");
+  if (!res.ok || !res.data.data.length) { panel.hidden = true; return; }
+  ws = res.data.data[0];
+  panel.hidden = false;
+  $("ws-title").textContent = `${ws.title} (${ws.slug})`;
+  $("auth-form").mode.value = ws.auth_mode;
+  await Promise.all([loadTokens(), loadHeaders(), loadSnippet()]);
+}
+
+async function loadTokens() {
+  const res = await api.get(`/api/v1/workspaces/${ws.id}/tokens`);
+  const list = $("token-list");
+  list.textContent = "";
+  if (!res.ok) return;
+  for (const t of res.data.data) {
+    const li = document.createElement("li");
+    const revoked = t.revoked_at ? " (dicabut)" : "";
+    li.textContent = `${t.prefix}… [${t.scopes.join(", ") || "tanpa scope"}]${revoked}`;
+    if (!t.revoked_at) {
+      const rot = document.createElement("button");
+      rot.type = "button"; rot.textContent = "Rotasi";
+      rot.addEventListener("click", async () => {
+        const r = await api.post(`/api/v1/tokens/${t.id}/rotate`, {}, api.csrf);
+        if (r.ok) { showTokenOnce(r.data.data.token); wsMsg("token dirotasi", true); }
+        else wsMsg(errMsg(r.data, "rotasi gagal"));
+        loadTokens();
+      });
+      const rev = document.createElement("button");
+      rev.type = "button"; rev.textContent = "Cabut";
+      rev.addEventListener("click", async () => {
+        const r = await api.del(`/api/v1/tokens/${t.id}`, api.csrf);
+        if (r.ok) wsMsg("token dicabut", true); else wsMsg(errMsg(r.data, "gagal mencabut"));
+        loadTokens();
+      });
+      li.append(" ", rot, " ", rev);
+    }
+    list.appendChild(li);
+  }
+}
+
+function showTokenOnce(token) {
+  const el = $("token-once");
+  el.hidden = false;
+  el.textContent = `Token (hanya tampil sekali):\n${token}`;
+}
+
+async function loadHeaders() {
+  const res = await api.get(`/api/v1/workspaces/${ws.id}/headers`);
+  responseHeaders = res.ok ? (res.data.data.response_headers || {}) : {};
+  renderHeaders();
+}
+
+function renderHeaders() {
+  const list = $("header-list");
+  list.textContent = "";
+  for (const [name, value] of Object.entries(responseHeaders)) {
+    const li = document.createElement("li");
+    li.textContent = `${name}: ${value} `;
+    const rm = document.createElement("button");
+    rm.type = "button"; rm.textContent = "Hapus";
+    rm.addEventListener("click", () => {
+      delete responseHeaders[name];
+      saveHeaders();
+    });
+    li.appendChild(rm);
+    list.appendChild(li);
+  }
+}
+
+async function saveHeaders() {
+  const res = await api.put(
+    `/api/v1/workspaces/${ws.id}/headers`,
+    { response_headers: responseHeaders },
+    api.csrf,
+  );
+  if (res.ok) { responseHeaders = res.data.data.response_headers || {}; wsMsg("header tersimpan", true); }
+  else wsMsg(errMsg(res.data, "header gagal disimpan"));
+  renderHeaders();
+}
+
+async function loadSnippet() {
+  const res = await api.get(`/api/v1/workspaces/${ws.id}/snippets`);
+  if (!res.ok) { $("snippet").textContent = ""; return; }
+  $("snippet").textContent = JSON.stringify({
+    mcpServers: res.data.data.mcp_servers,
+  }, null, 2);
+}
+
+async function runDiagnostics() {
+  const res = await api.post(`/api/v1/workspaces/${ws.id}/diagnostics`, {}, api.csrf);
+  const list = $("diag-list");
+  list.textContent = "";
+  if (!res.ok) { wsMsg(errMsg(res.data, "diagnostik gagal")); return; }
+  for (const c of res.data.data.checks) {
+    const li = document.createElement("li");
+    li.textContent = `${c.status.toUpperCase()} — ${c.name}: ${c.detail}`;
+    list.appendChild(li);
   }
 }
 
@@ -109,6 +224,42 @@ function bind() {
     e.preventDefault();
     const res = await api.patch("/api/v1/account", { display_name: e.target.display_name.value }, api.csrf);
     $("account-msg").textContent = res.ok ? "tersimpan" : errMsg(res.data, "gagal menyimpan");
+  });
+
+  $("auth-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const res = await api.put(`/api/v1/workspaces/${ws.id}/auth`, { mode: e.target.mode.value }, api.csrf);
+    wsMsg(res.ok ? "mode auth tersimpan" : errMsg(res.data, "gagal menyimpan mode"), res.ok);
+  });
+
+  $("token-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const f = e.target;
+    const body = { scopes: f.scopes.value.split(/\s+/).filter(Boolean) };
+    const days = parseInt(f.days.value, 10);
+    if (days > 0) body.expires_in_days = days;
+    const res = await api.post(`/api/v1/workspaces/${ws.id}/tokens`, body, api.csrf);
+    if (res.ok) { showTokenOnce(res.data.data.token); wsMsg("token dibuat", true); }
+    else wsMsg(errMsg(res.data, "gagal membuat token"));
+    loadTokens();
+  });
+
+  $("header-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const f = e.target;
+    if (!f.name.value || !f.value.value) return;
+    responseHeaders[f.name.value] = f.value.value;
+    f.name.value = ""; f.value.value = "";
+    saveHeaders();
+  });
+
+  $("diag-btn").addEventListener("click", runDiagnostics);
+
+  $("snippet-copy").addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText($("snippet").textContent);
+      wsMsg("snippet disalin", true);
+    } catch { wsMsg("gagal menyalin"); }
   });
 }
 

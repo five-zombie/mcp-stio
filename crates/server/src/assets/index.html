@@ -70,6 +70,50 @@
           <h2>Instance settings <span class="muted">(read-only)</span></h2>
           <dl id="settings"></dl>
         </article>
+        <article id="workspace-panel" hidden>
+          <h2>Workspace <span id="ws-title" class="muted"></span></h2>
+
+          <h3>Auth mode</h3>
+          <form id="auth-form">
+            <select name="mode">
+              <option value="bearer">bearer</option>
+              <option value="oauth">oauth</option>
+              <option value="none">none (loopback)</option>
+            </select>
+            <button type="submit">Simpan mode</button>
+          </form>
+
+          <h3>Token</h3>
+          <ul id="token-list"></ul>
+          <form id="token-form">
+            <label>Scope (pisah spasi)
+              <input name="scopes" value="tools:read tickets:read">
+            </label>
+            <label>Kedaluwarsa (hari, kosong = tanpa expiry)
+              <input name="days" type="number" min="1">
+            </label>
+            <button type="submit">Buat token</button>
+          </form>
+          <pre id="token-once" class="ok" hidden></pre>
+
+          <h3>Header response</h3>
+          <ul id="header-list"></ul>
+          <form id="header-form">
+            <input name="name" placeholder="X-Frame-Options">
+            <input name="value" placeholder="DENY">
+            <button type="submit">Tambah header</button>
+          </form>
+
+          <h3>Diagnostik</h3>
+          <button id="diag-btn" type="button">Jalankan diagnostik</button>
+          <ul id="diag-list"></ul>
+
+          <h3>Snippet klien</h3>
+          <pre id="snippet"></pre>
+          <button id="snippet-copy" type="button">Salin snippet</button>
+
+          <p id="ws-msg" class="err" role="alert"></p>
+        </article>
       </div>
       <button id="logout" type="button">Logout</button>
     </section>

@@ -7,10 +7,11 @@ use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 
 use crate::VERSION;
+use crate::auth::{self, AuthDenied, AuthResult};
 use crate::config::Config;
 use crate::mcp::{self, SESSION_HEADER};
 use crate::tools::{self, ToolRuntime};
@@ -48,11 +49,30 @@ pub fn build_state(
     })
 }
 
-/// MCP listener: POST /mcp; GET /mcp → 405; sisanya 404 JSON.
+/// MCP listener: POST /mcp; metadata OAuth publik; sisanya 404 JSON.
 pub fn mcp_router() -> Router<SharedState> {
     Router::new()
         .route("/mcp", post(mcp_post))
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(protected_resource),
+        )
         .fallback(mcp_fallback)
+}
+
+/// Metadata resource server RFC 9728 (tanpa auth; hanya memuat info publik).
+async fn protected_resource(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+    let base = resource_base(&state, &headers);
+    match auth::protected_resource_metadata(&state.runtime, auth::default_workspace(), &base) {
+        Some(v) => (StatusCode::OK, Json(v)).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "error": { "code": "not_found", "message": "OAuth workspace belum dikonfigurasi" }
+            })),
+        )
+            .into_response(),
+    }
 }
 
 async fn not_found() -> Response {
@@ -83,12 +103,31 @@ async fn mcp_post(
     }
 
     let now = now_ms();
+    let base = resource_base(&state, &headers);
+    // Auth sebelum menyentuh core (F3c): semua request, termasuk initialize.
+    let principal = match auth::authenticate(
+        &state.runtime,
+        auth::default_workspace(),
+        &headers,
+        now,
+        &base,
+    )
+    .await
+    {
+        AuthResult::Allowed(p) => p,
+        AuthResult::Denied(d) => return auth_denied(d),
+    };
+    let binding = format!(
+        "{}:{}:{:?}",
+        principal.workspace_id, principal.subject, principal.kind
+    );
+
     let parsed = match mcp::parse(&body) {
         Ok(p) => p,
         Err(e) => return to_response(e),
     };
 
-    // initialize: buat sesi (tidak butuh sesi sebelumnya).
+    // initialize: buat sesi terikat ke workspace+token.
     if parsed.method == "initialize" {
         if parsed.is_notification {
             return to_response(mcp::HandleResult::error(
@@ -103,6 +142,7 @@ async fn mcp_post(
             VERSION,
             now,
             parsed.req_id.unwrap_or(serde_json::Value::Null),
+            &binding,
         ));
     }
 
@@ -115,22 +155,33 @@ async fn mcp_post(
         });
     }
 
-    // Semua request lain wajib sesi valid.
-    if let Err(e) = mcp::check_session(&state.sessions, &headers, now) {
+    // Semua request lain wajib sesi valid (terikat token yang sama).
+    if let Err(e) = mcp::check_session(&state.sessions, &headers, now, &binding) {
         return to_response(e);
     }
 
     match parsed.method.as_str() {
         "ping" => to_response(mcp::ping_result(parsed.req_id)),
-        "tools/list" => to_response(mcp::HandleResult::ok(
-            parsed.req_id.as_ref(),
-            tools::tools_list_json(),
-        )),
+        "tools/list" => {
+            if let Err(d) = auth::check_scope(&principal, "tools:read") {
+                return auth_denied(d);
+            }
+            to_response(mcp::HandleResult::ok(
+                parsed.req_id.as_ref(),
+                tools::tools_list_json_filtered(&principal.scopes),
+            ))
+        }
         "tools/call" => {
+            // Scope dicek sebelum queue; tool di luar scope tidak pernah dieksekusi.
+            if let Some(name) = tool_name(&body)
+                && let Err(d) = auth::check_scope(&principal, auth::required_scope(&name))
+            {
+                return auth_denied(d);
+            }
             let agent_id = headers
                 .get("x-agent-id")
                 .and_then(|v| v.to_str().ok())
-                .unwrap_or("agent-1")
+                .unwrap_or(principal.subject.as_str())
                 .to_string();
             match crate::mcp::extract_params(&body) {
                 Ok(params) => {
@@ -147,6 +198,61 @@ async fn mcp_post(
             &format!("method '{other}' tidak dikenal (tool registry: tools/list)"),
         )),
     }
+}
+
+/// Nama tool pada `tools/call` (None bila params tidak valid).
+fn tool_name(body: &[u8]) -> Option<String> {
+    let root: serde_json::Value = serde_json::from_slice(body).ok()?;
+    root.get("params")?
+        .get("name")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// Basis URL listener untuk `resource_metadata` (dari Host, fallback config).
+fn resource_base(state: &AppState, headers: &HeaderMap) -> String {
+    if let Some(host) = headers.get("host").and_then(|v| v.to_str().ok())
+        && !host.is_empty()
+    {
+        return format!("http://{host}");
+    }
+    format!(
+        "http://{}:{}",
+        state.control.instance.mcp_host, state.control.instance.mcp_port
+    )
+}
+
+/// Respons 401/403 dengan `WWW-Authenticate` (bila ada) + envelope JSON-RPC.
+fn auth_denied(d: AuthDenied) -> Response {
+    let AuthDenied {
+        status,
+        code,
+        message,
+        challenge,
+    } = d;
+    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": serde_json::Value::Null,
+        "error": { "code": -32001, "message": message, "data": { "code": code } }
+    });
+    let mut builder = Response::builder()
+        .status(status)
+        .header("content-type", "application/json");
+    if let Some(ch) = challenge
+        && let Ok(v) = axum::http::HeaderValue::from_str(&ch)
+    {
+        builder = builder.header("www-authenticate", v);
+    }
+    builder
+        .body(Body::from(body.to_string()))
+        .unwrap_or_else(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"internal error\"}}",
+            )
+                .into_response()
+        })
 }
 
 async fn mcp_fallback(request: Request) -> Response {
@@ -216,4 +322,221 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------- tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Method, Request};
+    use http_body_util::BodyExt;
+    use rusqlite::params;
+    use tower::ServiceExt;
+
+    const HOST: &str = "127.0.0.1:9845";
+
+    fn bearer_state(scopes: &[&str]) -> (SharedState, String) {
+        let dir = std::env::temp_dir().join(format!(
+            "mcp-studio-http-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("t.db");
+        let db = mcp_studio_storage::db::Db::open(&db_path).unwrap();
+        mcp_studio_storage::db::migrate(&db, &db_path, &dir.join("b"), 1).unwrap();
+        let runtime = crate::tools::ToolRuntime::new(db, 60_000);
+        let cfg = crate::config::Config::default();
+        let state = build_state(
+            &cfg,
+            "/tmp/mcp-studio-http-test",
+            runtime.clone(),
+            None,
+            Arc::new(crate::logging::Logger::new(crate::config::Level::Error)),
+        );
+        let scopes: Vec<String> = scopes.iter().map(|s| s.to_string()).collect();
+        let token = {
+            let conn = mcp_studio_core::lock(&runtime.db);
+            conn.conn()
+                .execute(
+                    "UPDATE workspaces SET auth_mode = 'bearer' WHERE id = ?1",
+                    params![auth::default_workspace()],
+                )
+                .unwrap();
+            mcp_studio_storage::auth::create_token(
+                conn.conn(),
+                auth::default_workspace(),
+                &scopes,
+                None,
+                1,
+                &runtime.token_pepper,
+            )
+            .unwrap()
+            .plaintext
+        };
+        (state, token)
+    }
+
+    fn request(
+        method: Method,
+        path: &str,
+        token: Option<&str>,
+        session: Option<&str>,
+    ) -> Request<Body> {
+        let body = if method == Method::POST {
+            Body::from(
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+            )
+        } else {
+            Body::empty()
+        };
+        let mut b = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", HOST)
+            .header("content-type", "application/json");
+        if let Some(t) = token {
+            b = b.header("authorization", format!("Bearer {t}"));
+        }
+        if let Some(s) = session {
+            b = b.header(mcp::SESSION_HEADER, s);
+        }
+        b.body(body).unwrap()
+    }
+
+    fn initialize_body() -> Body {
+        Body::from(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+        )
+    }
+
+    async fn json_body(res: Response) -> serde_json::Value {
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
+    }
+
+    #[tokio::test]
+    async fn mcp_tanpa_token_401_dengan_www_authenticate() {
+        let (state, _token) = bearer_state(&["tools:read"]);
+        let app = mcp_router().with_state(state);
+        let r = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp")
+            .header("host", HOST)
+            .header("content-type", "application/json")
+            .body(initialize_body())
+            .unwrap();
+        let res = app.oneshot(r).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        let ch = res
+            .headers()
+            .get("www-authenticate")
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        assert!(ch.starts_with("Bearer realm="), "{ch}");
+        let j = json_body(res).await;
+        assert_eq!(j["error"]["code"], -32001);
+    }
+
+    #[tokio::test]
+    async fn mcp_dengan_token_initialize_lalu_tools_list_terfilter() {
+        let (state, token) = bearer_state(&["tools:read"]);
+        let app = mcp_router().with_state(state);
+
+        // initialize dengan token → 200 + sesi
+        let res = app
+            .clone()
+            .oneshot(request(Method::POST, "/mcp", Some(&token), None))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let sid = res
+            .headers()
+            .get(mcp::SESSION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_string();
+
+        // tools/list dengan sesi+token → 200, terfilter ke scope tickets:read?
+        // Token hanya punya tools:read → tool tiket (butuh tickets:*) tersaring.
+        let body = Body::from(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#);
+        let r = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp")
+            .header("host", HOST)
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .header(mcp::SESSION_HEADER, &sid)
+            .body(body)
+            .unwrap();
+        let res = app.oneshot(r).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let j = json_body(res).await;
+        let tools = j["result"]["tools"].as_array().unwrap();
+        assert!(
+            tools.is_empty(),
+            "token tools:read tidak boleh melihat tool tiket"
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_token_scope_kurang_403() {
+        // token tanpa scope tools:read → tools/list ditolak 403
+        let (state, token) = bearer_state(&["tickets:read"]);
+        let app = mcp_router().with_state(state);
+        let res = app
+            .clone()
+            .oneshot(request(Method::POST, "/mcp", Some(&token), None))
+            .await
+            .unwrap();
+        let sid = res
+            .headers()
+            .get(mcp::SESSION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_string();
+
+        let body = Body::from(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#);
+        let r = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp")
+            .header("host", HOST)
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .header(mcp::SESSION_HEADER, &sid)
+            .body(body)
+            .unwrap();
+        let res = app.oneshot(r).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn mcp_sesi_terikat_token_lain_ditolak() {
+        let (state, token) = bearer_state(&["tools:read"]);
+        let app = mcp_router().with_state(state);
+        let res = app
+            .clone()
+            .oneshot(request(Method::POST, "/mcp", Some(&token), None))
+            .await
+            .unwrap();
+        let sid = res
+            .headers()
+            .get(mcp::SESSION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_string();
+
+        // sesi valid tapi tanpa token → 401 (auth dulu, sebelum sesi)
+        let res = app
+            .clone()
+            .oneshot(request(Method::POST, "/mcp", None, Some(&sid)))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
 }

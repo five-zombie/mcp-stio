@@ -3,12 +3,20 @@
 //! Sesi memang state memori — mati saat restart; klien MCP melakukan
 //! handshake ulang (lihat docs/mcp-protocol.md). Persistance sesi
 //! tidak direncanakan (D7: queue juga tidak direplay).
+//!
+//! Setiap sesi membawa `binding` (`workspace_id:subject` token pembuatnya, F3c)
+//! agar session tidak dapat dipakai lintas workspace/token.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+struct Entry {
+    last_seen: i64,
+    binding: String,
+}
+
 pub struct Sessions {
-    map: Mutex<HashMap<String, i64>>, // id → last_seen_ms
+    map: Mutex<HashMap<String, Entry>>, // id → entry
     ttl_ms: i64,
 }
 
@@ -20,21 +28,34 @@ impl Sessions {
         }
     }
 
-    /// Buat sesi baru; id acak 32-hex.
-    pub fn create(&self, now_ms: i64) -> String {
+    /// Buat sesi baru; id acak 32-hex. `binding` = identitas workspace+token.
+    pub fn create_bound(&self, now_ms: i64, binding: &str) -> String {
         let mut bytes = [0u8; 16];
         rand::RngCore::fill_bytes(&mut rand::rng(), &mut bytes);
         let id = hex::encode(bytes);
-        crate::lock(&self.map).insert(id.clone(), now_ms);
+        crate::lock(&self.map).insert(
+            id.clone(),
+            Entry {
+                last_seen: now_ms,
+                binding: binding.to_string(),
+            },
+        );
         id
     }
 
-    /// Validasi + perpanjang sesi; false bila tidak ada atau kedaluwarsa.
-    pub fn touch(&self, id: &str, now_ms: i64) -> bool {
+    /// Validasi + perpanjang sesi; false bila tidak ada, kedaluwarsa, atau
+    /// binding tidak cocok (workspace/token berbeda).
+    pub fn touch_bound(&self, id: &str, binding: &str, now_ms: i64) -> bool {
         let mut map = crate::lock(&self.map);
         match map.get(id) {
-            Some(&seen) if now_ms - seen <= self.ttl_ms => {
-                map.insert(id.to_string(), now_ms);
+            Some(e) if e.binding == binding && now_ms - e.last_seen <= self.ttl_ms => {
+                map.insert(
+                    id.to_string(),
+                    Entry {
+                        last_seen: now_ms,
+                        binding: binding.to_string(),
+                    },
+                );
                 true
             }
             _ => {
@@ -58,26 +79,35 @@ mod tests {
     #[test]
     fn create_dan_touch() {
         let s = Sessions::new(30_000);
-        let id = s.create(1000);
+        let id = s.create_bound(1000, "ws:token");
         assert_eq!(id.len(), 32);
         assert_eq!(s.count(), 1);
-        assert!(s.touch(&id, 2000));
-        assert!(!s.touch("tidak-ada", 2000));
+        assert!(s.touch_bound(&id, "ws:token", 2000));
+        assert!(!s.touch_bound("tidak-ada", "ws:token", 2000));
     }
 
     #[test]
     fn sesi_kedaluwarsa_ditolak_dan_dihapus() {
         let s = Sessions::new(100);
-        let id = s.create(1000);
-        assert!(!s.touch(&id, 2000)); // 1000ms > ttl 100ms
+        let id = s.create_bound(1000, "ws:token");
+        assert!(!s.touch_bound(&id, "ws:token", 2000)); // 1000ms > ttl 100ms
         assert_eq!(s.count(), 0); // dihapus saat dicek
+    }
+
+    #[test]
+    fn binding_beda_ditolak() {
+        let s = Sessions::new(30_000);
+        let id = s.create_bound(1000, "ws:a");
+        // token/workspace lain tidak boleh memakai sesi ini
+        assert!(!s.touch_bound(&id, "ws:b", 1100));
+        assert_eq!(s.count(), 0);
     }
 
     #[test]
     fn id_unik() {
         let s = Sessions::new(60_000);
-        let a = s.create(1);
-        let b = s.create(1);
+        let a = s.create_bound(1, "x");
+        let b = s.create_bound(1, "x");
         assert_ne!(a, b);
         assert_eq!(s.count(), 2);
     }

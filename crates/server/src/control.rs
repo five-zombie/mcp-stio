@@ -28,6 +28,8 @@ use crate::http::{AppState, SharedState};
 use crate::logging::{Logger, field};
 use crate::tools::ToolRuntime;
 use mcp_studio_storage::accounts;
+use mcp_studio_storage::auth as token_repo;
+use mcp_studio_storage::workspaces as ws_repo;
 
 pub const SESSION_COOKIE: &str = "mcp_studio_session";
 const SESSION_IDLE_MS: i64 = 30 * 60 * 1000; // idle 30 menit
@@ -191,6 +193,32 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/v1/sessions/{id}", delete(session_delete))
         .route("/api/v1/system/info", get(system_info))
         .route("/api/v1/system/settings", get(system_settings))
+        // F4c — editor config, auth UI, diagnostik, snippet (T-4.6–T-4.9)
+        .route("/api/v1/workspaces", get(workspaces_list))
+        .route(
+            "/api/v1/workspaces/{id}/headers",
+            get(ws_headers_get).put(ws_headers_put),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/cors",
+            get(ws_cors_get).put(ws_cors_put),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/auth",
+            get(ws_auth_get).put(ws_auth_put),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/tokens",
+            get(tokens_list).post(tokens_create),
+        )
+        .route("/api/v1/tokens/{id}/rotate", post(token_rotate))
+        .route("/api/v1/tokens/{id}", delete(token_revoke))
+        .route(
+            "/api/v1/workspaces/{id}/oauth",
+            get(ws_oauth_get).put(ws_oauth_put),
+        )
+        .route("/api/v1/workspaces/{id}/diagnostics", post(ws_diagnostics))
+        .route("/api/v1/workspaces/{id}/snippets", get(ws_snippets))
         .fallback(not_found)
         .layer(axum::extract::DefaultBodyLimit::max(max_body))
         .layer(axum::middleware::from_fn_with_state(state.clone(), guard))
@@ -826,6 +854,779 @@ async fn system_settings(
     let now = now_ms();
     session_from(&state, &headers, now)?;
     Ok(Json(json!({ "data": { "instance": state.control.instance.to_json() } })).into_response())
+}
+
+// ---------------------------------------------------------------- F4c workspaces
+
+/// Header hop-by-hop / yang dikelola server: tidak boleh diatur operator.
+const FORBIDDEN_HEADERS: &[&str] = &[
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "keep-alive",
+    "upgrade",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+];
+/// Header autentikasi tidak boleh dijadikan syarat masuk.
+const AUTH_HEADERS: &[&str] = &["authorization", "cookie"];
+
+fn invalid_header(msg: &'static str) -> ApiError {
+    ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_header", msg)
+}
+
+fn valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn check_response_header(name: &str, value: &str) -> Result<(), ApiError> {
+    if !valid_header_name(name) {
+        return Err(invalid_header("nama header response tidak sah"));
+    }
+    if FORBIDDEN_HEADERS.contains(&name.to_ascii_lowercase().as_str()) {
+        return Err(invalid_header("header terlarang untuk diatur operator"));
+    }
+    if value.contains('\r') || value.contains('\n') {
+        return Err(invalid_header("nilai header memuat CR/LF"));
+    }
+    if value.len() > 4096 {
+        return Err(invalid_header("nilai header terlalu panjang"));
+    }
+    Ok(())
+}
+
+fn workspace_or_404(state: &AppState, id: &str) -> Result<ws_repo::Workspace, ApiError> {
+    let conn = mcp_studio_core::lock(&state.runtime.db);
+    ws_repo::get(conn.conn(), id)
+        .map_err(|e| map_ws_err(state, &e))?
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "workspace_not_found",
+                "workspace tidak ada",
+            )
+        })
+}
+
+fn map_ws_err(state: &AppState, e: &mcp_studio_storage::db::DbError) -> ApiError {
+    state
+        .control
+        .logger
+        .error("workspace repo error", &[field("detail", &e.to_string())]);
+    ApiError::new(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "internal_error",
+        "kesalahan internal",
+    )
+}
+
+fn parse_json_or<'a>(raw: &'a str, fallback: &'a Value) -> Value {
+    serde_json::from_str(raw).unwrap_or_else(|_| fallback.clone())
+}
+
+async fn ws_headers_get(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    session_from(&state, &headers, now)?;
+    let ws = workspace_or_404(&state, &id)?;
+    let resp = parse_json_or(&ws.response_headers_json, &json!({}));
+    let req = parse_json_or(&ws.require_headers_json, &json!([]));
+    Ok(Json(json!({
+        "data": { "response_headers": resp, "require_headers": req }
+    }))
+    .into_response())
+}
+
+#[derive(Deserialize)]
+struct HeadersBody {
+    #[serde(default)]
+    response_headers: Option<Value>,
+    #[serde(default)]
+    require_headers: Option<Vec<String>>,
+}
+
+async fn ws_headers_put(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<HeadersBody>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+    let ws = workspace_or_404(&state, &id)?;
+
+    let resp_json = match &body.response_headers {
+        None => ws.response_headers_json.clone(),
+        Some(v) => {
+            let obj = v
+                .as_object()
+                .ok_or_else(|| invalid_header("response_headers harus object"))?;
+            for (k, val) in obj {
+                let s = val
+                    .as_str()
+                    .ok_or_else(|| invalid_header("nilai header harus string"))?;
+                check_response_header(k, s)?;
+            }
+            serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string())
+        }
+    };
+    let req_json = match &body.require_headers {
+        None => ws.require_headers_json.clone(),
+        Some(list) => {
+            for n in list {
+                if !valid_header_name(n) {
+                    return Err(invalid_header("nama header wajib tidak sah"));
+                }
+                if AUTH_HEADERS.contains(&n.to_ascii_lowercase().as_str()) {
+                    return Err(invalid_header("header auth tidak boleh diwajibkan"));
+                }
+            }
+            serde_json::to_string(list).unwrap_or_else(|_| "[]".to_string())
+        }
+    };
+
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        ws_repo::set_headers(conn.conn(), &id, Some(&resp_json), Some(&req_json), now)
+            .map_err(|e| map_ws_err(&state, &e))?;
+        audit_conn(
+            &state.control.logger,
+            conn.conn(),
+            "user",
+            Some("1"),
+            "workspace.headers.update",
+            now,
+        );
+    }
+    let resp = parse_json_or(&resp_json, &json!({}));
+    let req = parse_json_or(&req_json, &json!([]));
+    Ok(Json(json!({
+        "data": { "response_headers": resp, "require_headers": req }
+    }))
+    .into_response())
+}
+
+async fn ws_cors_get(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    session_from(&state, &headers, now)?;
+    let ws = workspace_or_404(&state, &id)?;
+    let cors = parse_json_or(&ws.cors_json, &json!({"mode": "auto"}));
+    Ok(Json(json!({ "data": { "cors": cors } })).into_response())
+}
+
+async fn ws_cors_put(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<Value>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+    workspace_or_404(&state, &id)?;
+
+    validate_cors(&body)?;
+    let cors_json =
+        serde_json::to_string(&body).unwrap_or_else(|_| "{\"mode\":\"auto\"}".to_string());
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        ws_repo::set_cors(conn.conn(), &id, &cors_json, now).map_err(|e| map_ws_err(&state, &e))?;
+        audit_conn(
+            &state.control.logger,
+            conn.conn(),
+            "user",
+            Some("1"),
+            "workspace.cors.update",
+            now,
+        );
+    }
+    Ok(Json(json!({ "data": { "cors": body } })).into_response())
+}
+
+/// Validasi CORS: mode dikenal; wildcard origin + credentials dilarang
+/// (control-plane-api.md §5.4, features/tunnel-domain.md).
+fn validate_cors(body: &Value) -> Result<(), ApiError> {
+    let obj = body.as_object().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_cors",
+            "cors harus object",
+        )
+    })?;
+    let mode = obj.get("mode").and_then(|v| v.as_str()).unwrap_or("auto");
+    if !["off", "auto", "custom"].contains(&mode) {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_cors",
+            "mode cors harus off/auto/custom",
+        ));
+    }
+    let creds = obj
+        .get("allow_credentials")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if creds {
+        let wildcard = obj
+            .get("allowed_origins")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().any(|x| x.as_str() == Some("*")))
+            .unwrap_or(false);
+        if wildcard {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_cors",
+                "origin '*' tidak boleh digabung allow_credentials",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn oauth_config_json(cfg: &token_repo::OAuthConfig) -> Value {
+    json!({
+        "issuer": cfg.issuer,
+        "client_id": cfg.client_id,
+        "scopes": cfg.scopes,
+        "audience": cfg.audience,
+        "resource": cfg.resource,
+        "pkce_required": cfg.pkce_required,
+        "jwks_cache_ttl_ms": cfg.jwks_cache_ttl_ms,
+        "introspection": cfg.introspection,
+        "updated_at": cfg.updated_at,
+    })
+}
+
+fn token_json(t: &token_repo::ApiToken) -> Value {
+    json!({
+        "id": t.id,
+        "prefix": t.prefix,
+        "scopes": t.scopes,
+        "expires_at": t.expires_at,
+        "last_used_at": t.last_used_at,
+        "revoked_at": t.revoked_at,
+        "created_at": t.created_at,
+    })
+}
+
+fn workspace_json(w: &ws_repo::Workspace) -> Value {
+    json!({
+        "id": w.id,
+        "slug": w.slug,
+        "title": w.title,
+        "auth_mode": w.auth_mode,
+        "project_dir": w.project_dir,
+        "host": w.host,
+        "preferred_port": w.preferred_port,
+    })
+}
+
+async fn workspaces_list(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    session_from(&state, &headers, now)?;
+    let list = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        ws_repo::list(conn.conn()).map_err(|e| map_ws_err(&state, &e))?
+    };
+    Ok(
+        Json(json!({ "data": list.iter().map(workspace_json).collect::<Vec<_>>() }))
+            .into_response(),
+    )
+}
+
+async fn ws_auth_get(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    session_from(&state, &headers, now)?;
+    let ws = workspace_or_404(&state, &id)?;
+    let (tokens, oauth) = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let tokens =
+            token_repo::list_tokens(conn.conn(), &id).map_err(|e| map_auth_err(&state, &e))?;
+        let oauth =
+            token_repo::get_oauth_config(conn.conn(), &id).map_err(|e| map_auth_err(&state, &e))?;
+        (tokens, oauth)
+    };
+    Ok(Json(json!({
+        "data": {
+            "mode": ws.auth_mode,
+            "tokens": tokens.iter().map(token_json).collect::<Vec<_>>(),
+            "oauth": oauth.as_ref().map(oauth_config_json),
+        }
+    }))
+    .into_response())
+}
+
+#[derive(Deserialize)]
+struct AuthModeBody {
+    mode: String,
+}
+
+async fn ws_auth_put(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<AuthModeBody>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+    let ws = workspace_or_404(&state, &id)?;
+    let mode = body.mode.as_str();
+    if !["bearer", "oauth", "none"].contains(&mode) {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_config",
+            "auth_mode harus bearer/oauth/none",
+        ));
+    }
+    if mode == "none" && !is_loopback(&ws.host) {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_config",
+            "auth 'none' hanya untuk host loopback",
+        ));
+    }
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        ws_repo::set_auth_mode(conn.conn(), &id, mode, now).map_err(|e| map_ws_err(&state, &e))?;
+        audit_conn(
+            &state.control.logger,
+            conn.conn(),
+            "user",
+            Some("1"),
+            "workspace.auth_mode",
+            now,
+        );
+    }
+    Ok(Json(json!({ "data": { "mode": mode } })).into_response())
+}
+
+fn is_loopback(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+fn map_auth_err(state: &AppState, e: &mcp_studio_storage::auth::AuthError) -> ApiError {
+    use mcp_studio_storage::auth::AuthError;
+    match e {
+        AuthError::InvalidScope(_) => ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_config",
+            "scope tidak dikenal",
+        ),
+        AuthError::TokenNotFound => {
+            ApiError::new(StatusCode::NOT_FOUND, "not_found", "token tidak ditemukan")
+        }
+        AuthError::TokenRevoked | AuthError::TokenExpired => ApiError::new(
+            StatusCode::CONFLICT,
+            "invalid_state",
+            "token sudah tidak aktif",
+        ),
+        AuthError::Db(e) => {
+            state
+                .control
+                .logger
+                .error("auth repo error", &[field("detail", &e.to_string())]);
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "kesalahan internal",
+            )
+        }
+    }
+}
+
+async fn tokens_list(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    session_from(&state, &headers, now)?;
+    workspace_or_404(&state, &id)?;
+    let list = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        token_repo::list_tokens(conn.conn(), &id).map_err(|e| map_auth_err(&state, &e))?
+    };
+    Ok(Json(json!({ "data": list.iter().map(token_json).collect::<Vec<_>>() })).into_response())
+}
+
+#[derive(Deserialize)]
+struct TokenCreateBody {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    scopes: Vec<String>,
+    #[serde(default)]
+    expires_in_days: Option<i64>,
+}
+
+fn expires_at_from(now: i64, days: Option<i64>) -> Result<Option<i64>, ApiError> {
+    match days {
+        None => Ok(None),
+        Some(d) if d <= 0 => Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_config",
+            "expires_in_days harus > 0",
+        )),
+        Some(d) => Ok(Some(now.saturating_add(d.saturating_mul(86_400_000)))),
+    }
+}
+
+async fn tokens_create(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<TokenCreateBody>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+    workspace_or_404(&state, &id)?;
+    let expires_at = expires_at_from(now, body.expires_in_days)?;
+    let created = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let c = token_repo::create_token(
+            conn.conn(),
+            &id,
+            &body.scopes,
+            expires_at,
+            now,
+            &state.runtime.token_pepper,
+        )
+        .map_err(|e| map_auth_err(&state, &e))?;
+        audit_conn(
+            &state.control.logger,
+            conn.conn(),
+            "user",
+            Some("1"),
+            "token.create",
+            now,
+        );
+        c
+    };
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "data": {
+                "id": created.token.id,
+                "prefix": created.token.prefix,
+                "token": created.plaintext,
+                "scopes": created.token.scopes,
+                "expires_at": created.token.expires_at,
+            },
+            "meta": { "name": body.name }
+        })),
+    )
+        .into_response())
+}
+
+async fn token_rotate(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+    let created = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let c = token_repo::rotate_token(conn.conn(), &id, now, &state.runtime.token_pepper)
+            .map_err(|e| map_auth_err(&state, &e))?;
+        audit_conn(
+            &state.control.logger,
+            conn.conn(),
+            "user",
+            Some("1"),
+            "token.rotate",
+            now,
+        );
+        c
+    };
+    Ok(Json(json!({
+        "data": {
+            "id": created.token.id,
+            "prefix": created.token.prefix,
+            "token": created.plaintext,
+            "scopes": created.token.scopes,
+            "expires_at": created.token.expires_at,
+        }
+    }))
+    .into_response())
+}
+
+async fn token_revoke(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+    let removed = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let r = token_repo::revoke_token(conn.conn(), &id, now)
+            .map_err(|e| map_auth_err(&state, &e))?;
+        if r {
+            audit_conn(
+                &state.control.logger,
+                conn.conn(),
+                "user",
+                Some("1"),
+                "token.revoke",
+                now,
+            );
+        }
+        r
+    };
+    if !removed {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "token tidak ditemukan atau sudah dicabut",
+        ));
+    }
+    Ok((StatusCode::NO_CONTENT, Json(json!({}))).into_response())
+}
+
+async fn ws_oauth_get(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    session_from(&state, &headers, now)?;
+    workspace_or_404(&state, &id)?;
+    let cfg = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        token_repo::get_oauth_config(conn.conn(), &id).map_err(|e| map_auth_err(&state, &e))?
+    };
+    Ok(Json(json!({ "data": cfg.as_ref().map(oauth_config_json) })).into_response())
+}
+
+#[derive(Deserialize)]
+struct OAuthBody {
+    issuer: String,
+    #[serde(default)]
+    client_id: Option<String>,
+    #[serde(default)]
+    scopes: Vec<String>,
+    #[serde(default)]
+    audience: Option<String>,
+    #[serde(default)]
+    resource: Option<String>,
+    #[serde(default)]
+    pkce_required: Option<bool>,
+    #[serde(default)]
+    jwks_cache_ttl_ms: Option<i64>,
+    #[serde(default)]
+    introspection: Option<bool>,
+}
+
+fn valid_url(u: &str) -> bool {
+    u.starts_with("https://") || u.starts_with("http://")
+}
+
+async fn ws_oauth_put(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<OAuthBody>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+    workspace_or_404(&state, &id)?;
+
+    if !valid_url(&body.issuer) {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_config",
+            "issuer harus http(s)",
+        ));
+    }
+    if let Some(r) = &body.resource
+        && !valid_url(r)
+    {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_config",
+            "resource harus http(s)",
+        ));
+    }
+    // Validasi scope token agar salah ketik tidak lolos (fail early).
+    token_repo::normalize_scopes(&body.scopes).map_err(|e| map_auth_err(&state, &e))?;
+    let ttl = body.jwks_cache_ttl_ms.unwrap_or(600_000);
+    if ttl < 1000 {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_config",
+            "jwks_cache_ttl_ms minimal 1000",
+        ));
+    }
+
+    let cfg = token_repo::OAuthConfig {
+        workspace_id: id.clone(),
+        issuer: body.issuer.clone(),
+        client_id: body.client_id.clone(),
+        scopes: body.scopes.clone(),
+        audience: body.audience.clone(),
+        resource: body.resource.clone(),
+        pkce_required: body.pkce_required.unwrap_or(true),
+        jwks_cache_ttl_ms: ttl,
+        introspection: body.introspection.unwrap_or(false),
+        updated_at: now,
+    };
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        token_repo::upsert_oauth_config(conn.conn(), &cfg, now)
+            .map_err(|e| map_auth_err(&state, &e))?;
+        audit_conn(
+            &state.control.logger,
+            conn.conn(),
+            "user",
+            Some("1"),
+            "workspace.oauth.update",
+            now,
+        );
+    }
+    Ok(Json(json!({ "data": oauth_config_json(&cfg) })).into_response())
+}
+
+async fn ws_diagnostics(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    session_from(&state, &headers, now)?;
+    let ws = workspace_or_404(&state, &id)?;
+
+    let mut checks: Vec<Value> = Vec::new();
+
+    // Direktori proyek
+    if ws.project_dir.is_empty() {
+        checks.push(json!({"name": "project_dir", "status": "warn", "detail": "belum di-set"}));
+    } else {
+        let dir = std::path::Path::new(&ws.project_dir);
+        let status = if dir.is_dir() { "ok" } else { "error" };
+        checks.push(json!({
+            "name": "project_dir",
+            "status": status,
+            "detail": ws.project_dir
+        }));
+        let git = dir.join(".git").exists();
+        checks.push(json!({
+            "name": "git",
+            "status": if git { "ok" } else { "warn" },
+            "detail": if git { "repo git terdeteksi" } else { "bukan repo git" }
+        }));
+    }
+
+    // Port
+    match ws.preferred_port {
+        None => checks.push(json!({"name": "port", "status": "ok", "detail": "auto-assign"})),
+        Some(p) if !(1024..=65535).contains(&p) => checks
+            .push(json!({"name": "port", "status": "error", "detail": "port di luar 1024-65535"})),
+        Some(p) => {
+            let bind = tokio::net::TcpListener::bind((ws.host.as_str(), p as u16)).await;
+            checks.push(match bind {
+                Ok(l) => {
+                    drop(l);
+                    json!({"name": "port", "status": "ok", "detail": p})
+                }
+                Err(_) => {
+                    json!({"name": "port", "status": "error", "detail": "port tidak dapat di-bind"})
+                }
+            });
+        }
+    }
+
+    // Grammar Rust (tree-sitter)
+    let grammar = mcp_studio_ast_engine::check_syntax("fn _diagnostic() {}");
+    checks.push(match grammar {
+        Ok(()) => json!({"name": "grammar", "status": "ok", "detail": "tree-sitter Rust"}),
+        Err(e) => json!({"name": "grammar", "status": "error", "detail": e.to_string()}),
+    });
+
+    // Self-test wiring MCP: parse + versi protokol.
+    let handshake = crate::mcp::parse(
+        br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+    );
+    checks.push(match handshake {
+        Ok(p) if p.method == "initialize" => json!({
+            "name": "mcp_initialize",
+            "status": "ok",
+            "detail": crate::mcp::PROTOCOL_VERSION
+        }),
+        _ => {
+            json!({"name": "mcp_initialize", "status": "error", "detail": "handshake tidak valid"})
+        }
+    });
+
+    let ok = checks
+        .iter()
+        .all(|c| c.get("status").and_then(|s| s.as_str()) != Some("error"));
+    Ok(Json(json!({ "data": { "ok": ok, "checks": checks } })).into_response())
+}
+
+async fn ws_snippets(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    session_from(&state, &headers, now)?;
+    let ws = workspace_or_404(&state, &id)?;
+    let port = ws
+        .preferred_port
+        .unwrap_or(i64::from(state.control.instance.mcp_port));
+    let base = format!("http://{}:{}", ws.host, port);
+
+    Ok(Json(json!({
+        "data": {
+            "base_url": base,
+            "auth_mode": ws.auth_mode,
+            "streamable": {
+                "transport": "streamable-http",
+                "url": format!("{base}/mcp"),
+                "headers": { "Accept": "application/json, text/event-stream" }
+            },
+            "sse": {
+                "transport": "sse",
+                "url": format!("{base}/sse"),
+                "available": false,
+                "note": "HTTP+SSE legacy belum dilayani listener (F4c)"
+            },
+            "mcp_servers": {
+                ws.slug.clone(): {
+                    "url": format!("{base}/mcp"),
+                    "transport": "streamable-http"
+                }
+            }
+        }
+    }))
+    .into_response())
 }
 
 // ---------------------------------------------------------------- helpers
@@ -1691,5 +2492,385 @@ mod tests {
         );
         let (_, j) = cookie_and_json(res).await;
         assert_eq!(j["error"]["code"], "invalid_json");
+    }
+
+    // ---------------------------------------------------------- F4c
+
+    async fn setup_operator(app: &Router, setup_token: &str) -> (String, String) {
+        let r = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/setup")
+            .header("host", HOST)
+            .header("content-type", "application/json")
+            .header("x-setup-token", setup_token)
+            .body(Body::from(
+                json!({"username": "operator", "display_name": "Op", "password": "password-kuat"})
+                    .to_string(),
+            ))
+            .unwrap();
+        let res = app
+            .clone()
+            .oneshot(with_peer(r, [127, 0, 0, 1]))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let (cookie, j) = cookie_and_json(res).await;
+        (
+            cookie.unwrap(),
+            j["data"]["csrf_token"].as_str().unwrap().to_string(),
+        )
+    }
+
+    fn ws_id() -> &'static str {
+        mcp_studio_storage::tickets::DEFAULT_WORKSPACE
+    }
+
+    #[tokio::test]
+    async fn f4c_header_editor_validasi_dan_persist() {
+        let app = router(test_state(Some("tok-f4c-h")));
+        let (cookie, csrf) = setup_operator(&app, "tok-f4c-h").await;
+        let url = format!("/api/v1/workspaces/{}/headers", ws_id());
+
+        // header terlarang → 422
+        let res = app
+            .clone()
+            .oneshot(req(
+                Method::PUT,
+                &url,
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({"response_headers": {"Host": "x"}})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        // CR/LF → 422
+        let res = app
+            .clone()
+            .oneshot(req(
+                Method::PUT,
+                &url,
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({"response_headers": {"X-A": "a\r\nb"}})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        // header auth tidak boleh diwajibkan → 422
+        let res = app
+            .clone()
+            .oneshot(req(
+                Method::PUT,
+                &url,
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({"require_headers": ["Authorization"]})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        // mutasi tanpa CSRF ditolak
+        let res = app
+            .clone()
+            .oneshot(req(
+                Method::PUT,
+                &url,
+                Some(&cookie),
+                None,
+                Some(json!({"response_headers": {"X-A": "1"}})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        // valid → 200
+        let res = app
+            .clone()
+            .oneshot(req(
+                Method::PUT,
+                &url,
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({
+                    "response_headers": {"X-Frame-Options": "DENY"},
+                    "require_headers": ["X-Api-Version"]
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // persist
+        let res = app
+            .clone()
+            .oneshot(req(Method::GET, &url, Some(&cookie), None, None))
+            .await
+            .unwrap();
+        let (_, j) = cookie_and_json(res).await;
+        assert_eq!(j["data"]["response_headers"]["X-Frame-Options"], "DENY");
+        assert_eq!(j["data"]["require_headers"][0], "X-Api-Version");
+    }
+
+    #[tokio::test]
+    async fn f4c_tokens_create_list_rotate_revoke() {
+        let app = router(test_state(Some("tok-f4c-t")));
+        let (cookie, csrf) = setup_operator(&app, "tok-f4c-t").await;
+        let url = format!("/api/v1/workspaces/{}/tokens", ws_id());
+
+        // create
+        let res = app
+            .clone()
+            .oneshot(req(
+                Method::POST,
+                &url,
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({"name": "ci", "scopes": ["tickets:read"], "expires_in_days": 30})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let (_, j) = cookie_and_json(res).await;
+        let token_id = j["data"]["id"].as_str().unwrap().to_string();
+        let plaintext = j["data"]["token"].as_str().unwrap().to_string();
+        assert!(plaintext.starts_with("mcs_"));
+        assert!(j["data"]["expires_at"].is_number());
+
+        // list: prefix tampil, plaintext tidak
+        let res = app
+            .clone()
+            .oneshot(req(Method::GET, &url, Some(&cookie), None, None))
+            .await
+            .unwrap();
+        let (_, j) = cookie_and_json(res).await;
+        let list = j["data"].as_array().unwrap();
+        assert_eq!(list.len(), 1);
+        assert!(list[0]["token"].is_null());
+        assert!(list[0]["prefix"].as_str().unwrap().starts_with("mcs_"));
+
+        // scope tidak dikenal → 422
+        let res = app
+            .clone()
+            .oneshot(req(
+                Method::POST,
+                &url,
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({"scopes": ["admin"]})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        // rotate
+        let res = app
+            .clone()
+            .oneshot(req(
+                Method::POST,
+                &format!("/api/v1/tokens/{token_id}/rotate"),
+                Some(&cookie),
+                Some(&csrf),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let (_, j) = cookie_and_json(res).await;
+        assert_ne!(j["data"]["token"].as_str().unwrap(), plaintext);
+        let rotated_id = j["data"]["id"].as_str().unwrap().to_string();
+
+        // revoke token hasil rotasi
+        let res = app
+            .clone()
+            .oneshot(req(
+                Method::DELETE,
+                &format!("/api/v1/tokens/{rotated_id}"),
+                Some(&cookie),
+                Some(&csrf),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+
+        // revoke kedua → 404
+        let res = app
+            .clone()
+            .oneshot(req(
+                Method::DELETE,
+                &format!("/api/v1/tokens/{rotated_id}"),
+                Some(&cookie),
+                Some(&csrf),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn f4c_auth_mode_dan_oauth_config() {
+        let app = router(test_state(Some("tok-f4c-a")));
+        let (cookie, csrf) = setup_operator(&app, "tok-f4c-a").await;
+        let auth_url = format!("/api/v1/workspaces/{}/auth", ws_id());
+        let oauth_url = format!("/api/v1/workspaces/{}/oauth", ws_id());
+
+        // mode awal none
+        let res = app
+            .clone()
+            .oneshot(req(Method::GET, &auth_url, Some(&cookie), None, None))
+            .await
+            .unwrap();
+        let (_, j) = cookie_and_json(res).await;
+        assert_eq!(j["data"]["mode"], "none");
+
+        // mode tidak sah → 422
+        let res = app
+            .clone()
+            .oneshot(req(
+                Method::PUT,
+                &auth_url,
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({"mode": "keren"})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        // pilih oauth → 200
+        let res = app
+            .clone()
+            .oneshot(req(
+                Method::PUT,
+                &auth_url,
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({"mode": "oauth"})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // issuer bukan http(s) → 422
+        let res = app
+            .clone()
+            .oneshot(req(
+                Method::PUT,
+                &oauth_url,
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({"issuer": "ftp://x"})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        // upsert config
+        let res = app
+            .clone()
+            .oneshot(req(
+                Method::PUT,
+                &oauth_url,
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({
+                    "issuer": "https://idp.example",
+                    "audience": "mcp-studio",
+                    "scopes": ["tools:read", "tickets:write"]
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let res = app
+            .clone()
+            .oneshot(req(Method::GET, &oauth_url, Some(&cookie), None, None))
+            .await
+            .unwrap();
+        let (_, j) = cookie_and_json(res).await;
+        assert_eq!(j["data"]["issuer"], "https://idp.example");
+        assert_eq!(j["data"]["pkce_required"], true);
+
+        // auth GET menggabungkan mode + oauth
+        let res = app
+            .clone()
+            .oneshot(req(Method::GET, &auth_url, Some(&cookie), None, None))
+            .await
+            .unwrap();
+        let (_, j) = cookie_and_json(res).await;
+        assert_eq!(j["data"]["mode"], "oauth");
+        assert_eq!(j["data"]["oauth"]["issuer"], "https://idp.example");
+    }
+
+    #[tokio::test]
+    async fn f4c_diagnostics_dan_snippets() {
+        let app = router(test_state(Some("tok-f4c-d")));
+        let (cookie, _csrf) = setup_operator(&app, "tok-f4c-d").await;
+
+        let res = app
+            .clone()
+            .oneshot(req(
+                Method::POST,
+                &format!("/api/v1/workspaces/{}/diagnostics", ws_id()),
+                Some(&cookie),
+                None,
+                Some(json!({})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let (_, j) = cookie_and_json(res).await;
+        let checks = j["data"]["checks"].as_array().unwrap();
+        assert!(
+            checks
+                .iter()
+                .any(|c| c["name"] == "mcp_initialize" && c["status"] == "ok")
+        );
+
+        let res = app
+            .clone()
+            .oneshot(req(
+                Method::GET,
+                &format!("/api/v1/workspaces/{}/snippets", ws_id()),
+                Some(&cookie),
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let (_, j) = cookie_and_json(res).await;
+        assert!(
+            j["data"]["streamable"]["url"]
+                .as_str()
+                .unwrap()
+                .ends_with("/mcp")
+        );
+    }
+
+    #[tokio::test]
+    async fn f4c_workspace_tidak_ada_404() {
+        let app = router(test_state(Some("tok-f4c-404")));
+        let (cookie, _csrf) = setup_operator(&app, "tok-f4c-404").await;
+        let res = app
+            .clone()
+            .oneshot(req(
+                Method::GET,
+                "/api/v1/workspaces/tidak-ada/tokens",
+                Some(&cookie),
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        let (_, j) = cookie_and_json(res).await;
+        assert_eq!(j["error"]["code"], "workspace_not_found");
     }
 }

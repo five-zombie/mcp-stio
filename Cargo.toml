@@ -28,6 +28,9 @@ sha2 = "0.10"
 rand = "0.9"
 hex = "0.4"
 zeroize = "1"
+# OAuth resource server (F3c): verifikasi JWT (JWKS) + fetch JWKS.
+jsonwebtoken = "9"
+ureq = "2"
 # util
 
 [profile.release]

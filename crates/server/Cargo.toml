@@ -19,6 +19,8 @@ serde_json = { workspace = true }
 rusqlite = { workspace = true }
 rand = { workspace = true }
 hex = { workspace = true }
+jsonwebtoken = { workspace = true }
+ureq = { workspace = true }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

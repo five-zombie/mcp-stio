@@ -10,6 +10,7 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+mod auth;
 mod config;
 mod control;
 mod http;
@@ -135,10 +136,14 @@ async fn run(cfg: config::Config, env: EnvLookup) {
         ],
     );
     // Fase 1: AEAD dipakai mulai F3 untuk secret tabel; skema sudah siap.
+    // Pepper token workspace diturunkan dari master key (F3c) — bukan key itu
+    // sendiri, agar tidak ada pemakaian ulang kunci.
+    let token_pepper = mcp_studio_storage::auth::derive_pepper(&master_key.key[..]);
     drop(master_key);
 
     // tool runtime + queue (T-1.1..T-1.4)
-    let runtime = tools::ToolRuntime::new(database, i64::from(cfg.mcp_timeout_ms));
+    let runtime =
+        tools::ToolRuntime::new_with_pepper(database, i64::from(cfg.mcp_timeout_ms), token_pepper);
     runtime.start_queue();
 
     // setup token (F4a): hanya saat belum ada akun dan control plane aktif.

@@ -86,13 +86,27 @@ pub async fn call_agent(
     rt.call(agent_id, params).await
 }
 
-pub fn tools_list_json() -> Value {
+/// `tools/list` difilter sesuai scope token (F3c): tool di luar scope tidak
+/// pernah terlihat (mcp-protocol.md §8).
+pub fn tools_list_json_filtered(scopes: &[String]) -> Value {
     json!({
-        "tools": TOOLS.iter().map(|t| json!({
-            "name": t.name,
-            "description": t.description,
-            "inputSchema": { "type": "object" }
-        })).collect::<Vec<_>>()
+        "tools": TOOLS.iter()
+            .filter(|t| {
+                mcp_studio_storage::auth::has_scope(
+                    scopes,
+                    crate::auth::required_scope(t.name),
+                )
+            })
+            .map(tool_json)
+            .collect::<Vec<_>>()
+    })
+}
+
+fn tool_json(t: &ToolDef) -> Value {
+    json!({
+        "name": t.name,
+        "description": t.description,
+        "inputSchema": { "type": "object" }
     })
 }
 
@@ -128,11 +142,26 @@ pub struct ToolRuntime {
     pub timeout_ms: i64,
     pub ping_pong_window_ms: i64,
     pub ping_pong_threshold: u32,
+    /// Pepper untuk hashing token workspace (F3c). Default dev; di produksi
+    /// diturunkan dari master key.
+    pub token_pepper: Vec<u8>,
     pub queue: OnceLock<Arc<Queue>>,
 }
 
+#[cfg(test)]
+pub const DEV_PEPPER: &[u8] = b"mcp-studio-dev-pepper";
+
 impl ToolRuntime {
+    #[cfg(test)]
     pub fn new(db: mcp_studio_storage::db::Db, timeout_ms: i64) -> Arc<ToolRuntime> {
+        Self::new_with_pepper(db, timeout_ms, DEV_PEPPER.to_vec())
+    }
+
+    pub fn new_with_pepper(
+        db: mcp_studio_storage::db::Db,
+        timeout_ms: i64,
+        token_pepper: Vec<u8>,
+    ) -> Arc<ToolRuntime> {
         Arc::new(ToolRuntime {
             db: Mutex::new(db),
             metrics: Metrics::default(),
@@ -141,6 +170,7 @@ impl ToolRuntime {
             timeout_ms,
             ping_pong_window_ms: 180_000,
             ping_pong_threshold: 3,
+            token_pepper,
             queue: OnceLock::new(),
         })
     }
