@@ -39,6 +39,14 @@ impl Level {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliCommand {
+    Serve,
+    ResetPassword { username: String },
+    RotateMasterKey,
+    ResetSecrets,
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub control_plane_host: String,
@@ -51,6 +59,7 @@ pub struct Config {
     pub log_level: Level,
     pub mcp_timeout_ms: u32,
     pub max_body_bytes: usize,
+    pub command: CliCommand,
 }
 
 impl Default for Config {
@@ -65,6 +74,7 @@ impl Default for Config {
             log_level: Level::Info,
             mcp_timeout_ms: 60_000,
             max_body_bytes: 1_048_576, // 1 MiB, sesuai batas mcp-protocol.md
+            command: CliCommand::Serve,
         }
     }
 }
@@ -150,9 +160,12 @@ Opsi:
   --no-control-plane   matikan control plane (mode headless; listener MCP tetap)
   --mcp-host <ip>      host MCP listener    (default 127.0.0.1)
   --mcp-port <n>       port MCP listener    (default 9845)
-  --data-dir <path>    direktori data (default ~/.local/share/mcp-studio)
-  --log-level <level>  debug|info|warn|err  (default info)
-  -h, --help           tampilkan bantuan
+  --data-dir <path>          direktori data (default ~/.local/share/mcp-studio)
+  --log-level <level>        debug|info|warn|err  (default info)
+  --reset-password <user>    reset password akun dashboard lewat CLI lokal
+  --rotate-master-key        rotasi master key + re-enkripsi seluruh secret
+  --reset-secrets            hapus secret tak terbaca & buat master key baru
+  -h, --help                 tampilkan bantuan
 
 Env: MCP_STUDIO_CONTROL_PLANE_HOST/PORT, MCP_STUDIO_MCP_HOST/PORT,
      MCP_STUDIO_CONTROL_PLANE_ENABLED, MCP_STUDIO_DATA_DIR,
@@ -374,6 +387,16 @@ fn apply_cli(cfg: &mut Config, args: &[String], diag: &mut Diag) -> Result<(), L
                     diag.set(format!("CLI --log-level: level tidak dikenal '{v}'"));
                     LoadError::Invalid
                 })?;
+            }
+            "--reset-password" => {
+                let u = value(&mut i, "--reset-password")?;
+                cfg.command = CliCommand::ResetPassword { username: u };
+            }
+            "--rotate-master-key" => {
+                cfg.command = CliCommand::RotateMasterKey;
+            }
+            "--reset-secrets" => {
+                cfg.command = CliCommand::ResetSecrets;
             }
             other => {
                 diag.set(format!("CLI: opsi tidak dikenal '{other}'"));
@@ -693,5 +716,26 @@ mod tests {
         let a = bind_address("localhost", 8787).unwrap();
         assert_eq!(a.port(), 8787);
         assert!(a.ip().is_loopback());
+    }
+
+    #[test]
+    fn cli_maintenance_commands_terparsing() {
+        let env = EnvLookup::from_pairs(&[]);
+        let mut diag = Diag::default();
+        assert_eq!(load_ok(&[], &env, &mut diag).command, CliCommand::Serve);
+        assert_eq!(
+            load_ok(&["--reset-password", "admin"], &env, &mut diag).command,
+            CliCommand::ResetPassword {
+                username: "admin".into()
+            }
+        );
+        assert_eq!(
+            load_ok(&["--rotate-master-key"], &env, &mut diag).command,
+            CliCommand::RotateMasterKey
+        );
+        assert_eq!(
+            load_ok(&["--reset-secrets"], &env, &mut diag).command,
+            CliCommand::ResetSecrets
+        );
     }
 }

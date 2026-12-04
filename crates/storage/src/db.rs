@@ -35,6 +35,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "fase3c",
         sql: include_str!("migrations/0005_fase3c.sql"),
     },
+    Migration {
+        version: 6,
+        name: "fase3a",
+        sql: include_str!("migrations/0006_fase3a.sql"),
+    },
 ];
 
 pub struct Migration {
@@ -262,25 +267,25 @@ mod tests {
 
         let db = Db::open(&db_path).unwrap();
 
-        // migrasi pertama: applied 5 (baseline + phase1 + phase2a + fase4a + fase3c), tanpa backup (DB baru)
+        // migrasi pertama: applied 6, tanpa backup (DB baru)
         let r1 = migrate(&db, &db_path, &backup_dir, 1_796_342_400_000).unwrap();
-        assert_eq!(r1.applied, 5);
+        assert_eq!(r1.applied, 6);
         assert_eq!(r1.from_version, 0);
-        assert_eq!(r1.to_version, 5);
+        assert_eq!(r1.to_version, 6);
         assert_eq!(r1.backup_path, None);
 
         // idempoten: kedua kali tidak melakukan apa-apa
         let r2 = migrate(&db, &db_path, &backup_dir, 1_796_342_400_001).unwrap();
         assert_eq!(r2.applied, 0);
-        assert_eq!(r2.from_version, 5);
-        assert_eq!(r2.to_version, 5);
+        assert_eq!(r2.from_version, 6);
+        assert_eq!(r2.to_version, 6);
 
-        // app_meta terisi oleh baseline migration
+        // app_meta terisi oleh baseline + fase3a (key_version)
         let v = db
             .query_int("SELECT COUNT(*) FROM app_meta;")
             .unwrap()
             .unwrap();
-        assert_eq!(v, 2);
+        assert_eq!(v, 3);
 
         // foreign_keys memang aktif
         let fk = db.query_int("PRAGMA foreign_keys;").unwrap().unwrap();
@@ -312,7 +317,7 @@ mod tests {
             .query_int("SELECT COUNT(*) FROM app_meta;")
             .unwrap()
             .unwrap();
-        assert_eq!(n, 3);
+        assert_eq!(n, 4);
 
         std::fs::remove_dir_all(&dir).ok();
     }

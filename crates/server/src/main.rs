@@ -119,6 +119,23 @@ async fn run(cfg: config::Config, env: EnvLookup) {
         ],
     );
 
+    // Perintah CLI maintenance (F3a: T-3.3, T-3.12) berjalan tanpa menyalakan listener.
+    match &cfg.command {
+        config::CliCommand::Serve => {}
+        config::CliCommand::ResetPassword { username } => {
+            run_reset_password(&database, username, &env, started_at, &logger);
+            return;
+        }
+        config::CliCommand::RotateMasterKey => {
+            run_rotate_master_key(&database, &data_dir, &env, started_at, &logger);
+            return;
+        }
+        config::CliCommand::ResetSecrets => {
+            run_reset_secrets(&database, &data_dir, &env, started_at, &logger);
+            return;
+        }
+    }
+
     // master key (nilai TIDAK pernah di-log)
     let master_key = match secrets::resolve_master_key(&data_dir, env.get("MCP_STUDIO_MASTER_KEY"))
     {
@@ -277,6 +294,209 @@ async fn run(cfg: config::Config, env: EnvLookup) {
             }
         }
     }
+}
+
+fn run_reset_password(
+    database: &db::Db,
+    username: &str,
+    env: &EnvLookup,
+    now: i64,
+    logger: &Logger,
+) {
+    let password = match env.get("MCP_STUDIO_NEW_PASSWORD") {
+        Some(p) if !p.is_empty() => p.to_string(),
+        _ => {
+            eprintln!("Masukkan password baru (minimal 12 karakter) lalu tekan Enter:");
+            let mut line = String::new();
+            if let Err(e) = std::io::stdin().read_line(&mut line) {
+                logger.error(
+                    "gagal membaca password dari stdin",
+                    &[field("error", &e.to_string())],
+                );
+                std::process::exit(2);
+            }
+            line.trim_end_matches(['\r', '\n']).to_string()
+        }
+    };
+
+    if !mcp_studio_storage::accounts::valid_password(&password) {
+        logger.error(
+            "password tidak memenuhi syarat keamanan (min 12 karakter, bukan sandi umum)",
+            &[],
+        );
+        std::process::exit(2);
+    }
+
+    let hash = match mcp_studio_storage::accounts::hash_password(&password) {
+        Ok(h) => h,
+        Err(e) => {
+            logger.error("hash password gagal", &[field("error", &e.to_string())]);
+            std::process::exit(2);
+        }
+    };
+
+    match mcp_studio_storage::accounts::reset_password_cli(database.conn(), username, &hash, now) {
+        Ok(revoked) => {
+            logger.info(
+                "password akun berhasil direset via CLI",
+                &[
+                    field("username", username),
+                    int_field("sessions_revoked", revoked as i64),
+                ],
+            );
+        }
+        Err(e) => {
+            logger.error("reset password gagal", &[field("error", &e.to_string())]);
+            std::process::exit(2);
+        }
+    }
+}
+
+fn run_rotate_master_key(
+    database: &db::Db,
+    data_dir: &std::path::Path,
+    env: &EnvLookup,
+    now: i64,
+    logger: &Logger,
+) {
+    let current = match secrets::resolve_master_key(data_dir, env.get("MCP_STUDIO_MASTER_KEY")) {
+        Ok(k) => k,
+        Err(e) => {
+            logger.error(
+                "master key lama gagal dibaca",
+                &[field("error", &e.to_string())],
+            );
+            std::process::exit(2);
+        }
+    };
+    if current.source == secrets::KeySource::Env {
+        logger.error(
+            "rotasi master key otomatis hanya didukung untuk key berbasis file (<data_dir>/master.key)",
+            &[],
+        );
+        std::process::exit(2);
+    }
+
+    let old_version = match secrets::current_key_version(database.conn()) {
+        Ok(v) => v,
+        Err(e) => {
+            logger.error(
+                "gagal membaca key_version",
+                &[field("error", &e.to_string())],
+            );
+            std::process::exit(2);
+        }
+    };
+    let new_version = old_version.saturating_add(1);
+    let new_key = secrets::generate_key();
+
+    let rotated = match secrets::rotate_all_secrets(
+        database.conn(),
+        &current.key,
+        &new_key,
+        new_version,
+        now,
+    ) {
+        Ok(n) => n,
+        Err(e) => {
+            logger.error(
+                "re-enkripsi secret gagal (rollback)",
+                &[field("error", &e.to_string())],
+            );
+            std::process::exit(2);
+        }
+    };
+
+    if let Err(e) = secrets::write_master_key_file(data_dir, &new_key) {
+        logger.error(
+            "gagal menulis file master key baru",
+            &[field("error", &e.to_string())],
+        );
+        std::process::exit(2);
+    }
+
+    if let Err(e) = mcp_studio_storage::accounts::insert_audit(
+        database.conn(),
+        "cli",
+        None,
+        "secret.master_key_rotated",
+        Some("secrets"),
+        None,
+        None,
+        &format!(r#"{{"key_version":{new_version},"rotated":{rotated}}}"#),
+        now,
+    ) {
+        logger.warn(
+            "audit rotasi gagal ditulis",
+            &[field("error", &e.to_string())],
+        );
+    }
+
+    logger.info(
+        "master key berhasil dirotasi",
+        &[
+            int_field("key_version", i64::from(new_version)),
+            int_field("secrets_rotated", rotated as i64),
+        ],
+    );
+}
+
+fn run_reset_secrets(
+    database: &db::Db,
+    data_dir: &std::path::Path,
+    env: &EnvLookup,
+    now: i64,
+    logger: &Logger,
+) {
+    let old_version = secrets::current_key_version(database.conn()).unwrap_or(1);
+    let new_version = old_version.saturating_add(1);
+
+    let cleared = match secrets::reset_all_secrets(database.conn(), new_version, now) {
+        Ok(n) => n,
+        Err(e) => {
+            logger.error("reset secrets gagal", &[field("error", &e.to_string())]);
+            std::process::exit(2);
+        }
+    };
+
+    if env
+        .get("MCP_STUDIO_MASTER_KEY")
+        .is_none_or(|v| v.is_empty())
+    {
+        let new_key = secrets::generate_key();
+        if let Err(e) = secrets::write_master_key_file(data_dir, &new_key) {
+            logger.error(
+                "gagal menulis master key baru",
+                &[field("error", &e.to_string())],
+            );
+            std::process::exit(2);
+        }
+    }
+
+    if let Err(e) = mcp_studio_storage::accounts::insert_audit(
+        database.conn(),
+        "cli",
+        None,
+        "secret.reset_all",
+        Some("secrets"),
+        None,
+        None,
+        &format!(r#"{{"key_version":{new_version},"cleared":{cleared}}}"#),
+        now,
+    ) {
+        logger.warn(
+            "audit reset secrets gagal ditulis",
+            &[field("error", &e.to_string())],
+        );
+    }
+
+    logger.info(
+        "seluruh secret direset dan master key diperbarui",
+        &[
+            int_field("key_version", i64::from(new_version)),
+            int_field("secrets_cleared", cleared as i64),
+        ],
+    );
 }
 
 fn now_ms() -> i64 {

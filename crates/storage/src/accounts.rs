@@ -90,10 +90,33 @@ pub fn valid_username(username: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
-/// Panjang password minimum mengikuti `features/accounts-auth.md` (12).
-/// Pemeriksaan "password umum/lemah" lanjutan tetap milik F3a.
+/// Panjang password minimum 12 (`features/accounts-auth.md`) + tolak password
+/// umum/lemah (F3a: T-3.1/T-3.3).
 pub fn valid_password(password: &str) -> bool {
-    (12..=1024).contains(&password.chars().count())
+    let chars: Vec<char> = password.chars().collect();
+    if !(12..=1024).contains(&chars.len()) {
+        return false;
+    }
+    // Tolak seluruh karakter identik (mis. "aaaaaaaaaaaa")
+    if chars.iter().all(|&c| c == chars[0]) {
+        return false;
+    }
+    let lower = password.to_ascii_lowercase();
+    const COMMON: &[&str] = &[
+        "password1234",
+        "password12345",
+        "password123456",
+        "123456789012",
+        "1234567890123",
+        "qwertyuiopas",
+        "qwerty123456",
+        "admin1234567",
+        "admin12345678",
+        "letmein12345",
+        "welcome12345",
+        "changeme1234",
+    ];
+    !COMMON.contains(&lower.as_str())
 }
 
 /// Hash password Argon2id. Panggil dari `spawn_blocking` di jalur async.
@@ -247,6 +270,53 @@ pub fn update_password(
         return Err(AccountError::NotFound);
     }
     Ok(())
+}
+
+/// Reset password lewat CLI lokal (T-3.3): ubah hash, cabut seluruh sesi aktif,
+/// dan catat di audit_log secara atomik.
+pub fn reset_password_cli(
+    conn: &Connection,
+    username: &str,
+    new_password_hash: &str,
+    now: i64,
+) -> Result<usize, AccountError> {
+    conn.execute_batch("BEGIN IMMEDIATE;").map_err(sql)?;
+    let res = (|| -> Result<usize, AccountError> {
+        let n = conn
+            .execute(
+                "UPDATE users SET password_hash = ?1, updated_at = ?2 WHERE id = 1 AND username = ?3",
+                params![new_password_hash, now, username.trim()],
+            )
+            .map_err(sql)?;
+        if n == 0 {
+            return Err(AccountError::NotFound);
+        }
+        let revoked = conn
+            .execute("DELETE FROM sessions WHERE user_id = 1", [])
+            .map_err(sql)?;
+        insert_audit(
+            conn,
+            "cli",
+            Some(username.trim()),
+            "account.password_reset_cli",
+            Some("user"),
+            Some("1"),
+            None,
+            "{}",
+            now,
+        )?;
+        Ok(revoked)
+    })();
+    match res {
+        Ok(revoked) => {
+            conn.execute_batch("COMMIT;").map_err(sql)?;
+            Ok(revoked)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
 }
 
 /// Parameter sesi baru (dibundel agar signature tetap ringkas).
@@ -516,7 +586,8 @@ mod tests {
         assert!(!valid_username("ab")); // terlalu pendek
         assert!(!valid_username("spasi ada"));
         assert!(!valid_username("tanda!"));
-        assert!(valid_password("123456789012"));
+        assert!(valid_password("kobar-123456"));
+        assert!(!valid_password("123456789012")); // sandi umum ditolak (F3a)
         assert!(!valid_password("12345678901"));
     }
 
@@ -699,5 +770,63 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM audit_log", [], |r| r.get::<_, i64>(0))
             .unwrap();
         assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn valid_password_menolak_lemah_dan_umum() {
+        assert!(!valid_password("short123456")); // 11 char
+        assert!(!valid_password("aaaaaaaaaaaa")); // karakter identik
+        assert!(!valid_password("Password1234")); // umum (case-insensitive)
+        assert!(!valid_password("123456789012")); // umum
+        assert!(valid_password("kobar-aspal-merah-2026"));
+    }
+
+    #[test]
+    fn reset_password_cli_ubah_hash_cabut_sesi_dan_audit() {
+        let db = temp_db("reset-cli");
+        let conn = db.conn();
+        let h1 = hash_password("sandi-lama-yang-kuat").unwrap();
+        let u = create_user(conn, "admin", "Admin", &h1, NOW).unwrap();
+        let th = token_hash("sesi-1");
+        let ch = token_hash("csrf-1");
+        insert_session(
+            conn,
+            &NewSession {
+                token_hash: &th,
+                csrf_hash: &ch,
+                user_id: u.id,
+                now: NOW,
+                expires_at: NOW + 1000,
+                ip: None,
+                user_agent: None,
+            },
+        )
+        .unwrap();
+
+        let h2 = hash_password("sandi-baru-yang-kuat").unwrap();
+        // username salah → NotFound, sesi tetap
+        assert_eq!(
+            reset_password_cli(conn, "bukan-admin", &h2, NOW + 10).unwrap_err(),
+            AccountError::NotFound
+        );
+        assert_eq!(list_sessions(conn, u.id).unwrap().len(), 1);
+
+        // username benar → sesi tercabut, password berubah, audit tertulis
+        let revoked = reset_password_cli(conn, "admin", &h2, NOW + 20).unwrap();
+        assert_eq!(revoked, 1);
+        assert!(list_sessions(conn, u.id).unwrap().is_empty());
+
+        let (_, stored) = password_hash_for_username(conn, "admin").unwrap().unwrap();
+        assert!(verify_password(&stored, "sandi-baru-yang-kuat"));
+        assert!(!verify_password(&stored, "sandi-lama-yang-kuat"));
+
+        let audit_n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM audit_log WHERE actor_type = 'cli' AND action = 'account.password_reset_cli'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(audit_n, 1);
     }
 }
