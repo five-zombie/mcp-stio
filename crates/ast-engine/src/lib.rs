@@ -5,6 +5,8 @@
 //! tidak ada fungsi publik selain penanda ini. Jangan tambahkan logika sebelum
 //! T-1.6 tiba (YAGNI).
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 /// Penanda versi crate; dihapus saat T-1.6 diimplementasi.
 pub const PLACEHOLDER: &str = "ast-engine: menunggu T-1.6 (tree-sitter)";
 

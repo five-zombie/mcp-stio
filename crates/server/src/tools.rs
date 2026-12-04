@@ -163,7 +163,7 @@ impl ToolRuntime {
     async fn execute_sync(&self, job: Job) -> Result<Value, ToolFailure> {
         let now = now_ms();
         {
-            let conn = self.db.lock().unwrap();
+            let conn = mcp_studio_core::lock(&self.db);
             repo::mark_tool_call(conn.conn(), &job.call_id, "running", None, now)
                 .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
         }
@@ -174,7 +174,7 @@ impl ToolRuntime {
         match &result {
             Ok(_) => {
                 self.metrics.tools_succeeded.fetch_add(1, Ordering::Relaxed);
-                let conn = self.db.lock().unwrap();
+                let conn = mcp_studio_core::lock(&self.db);
                 let _ = repo::mark_tool_call(conn.conn(), &job.call_id, "succeeded", None, now2);
             }
             Err(f) => {
@@ -184,7 +184,7 @@ impl ToolRuntime {
                 } else {
                     "failed"
                 };
-                let conn = self.db.lock().unwrap();
+                let conn = mcp_studio_core::lock(&self.db);
                 let _ = repo::mark_tool_call(conn.conn(), &job.call_id, state, Some(&f.code), now2);
             }
         }
@@ -216,7 +216,7 @@ impl ToolRuntime {
         // Idempotency (T-1.4): key sama → balas state pemanggilan pertama.
         if let Some(key) = &idempotency_key {
             let existing = {
-                let conn = self.db.lock().unwrap();
+                let conn = mcp_studio_core::lock(&self.db);
                 repo::find_by_idempotency(conn.conn(), DEFAULT_WORKSPACE, key)
                     .map_err(|e| ToolFailure::new("db_error", e.to_string()))?
             };
@@ -246,7 +246,7 @@ impl ToolRuntime {
             error_code: None,
         };
         {
-            let conn = self.db.lock().unwrap();
+            let conn = mcp_studio_core::lock(&self.db);
             repo::insert_tool_call(conn.conn(), &call_row).map_err(|e| match e {
                 TicketError::Duplicate(_) => ToolFailure::new(
                     "idempotency_conflict",
@@ -283,7 +283,7 @@ impl ToolRuntime {
         args: &Value,
         _call_id: &str,
     ) -> Result<Value, ToolFailure> {
-        let conn = self.db.lock().unwrap();
+        let conn = mcp_studio_core::lock(&self.db);
         let conn = conn.conn();
         let now = now_ms();
         let arg = |k: &str| args.get(k).and_then(|v| v.as_str()).map(String::from);
@@ -651,7 +651,7 @@ impl ToolRuntime {
 
 /// Notice piggyback: kumpulkan notice pending milik agen (D23).
 pub fn pending_notices_for(rt: &ToolRuntime, agent_id: &str) -> Vec<Value> {
-    let conn = rt.db.lock().unwrap();
+    let conn = mcp_studio_core::lock(&rt.db);
     let owned: Vec<String> = repo::list_tickets(conn.conn(), DEFAULT_WORKSPACE, None)
         .unwrap_or_default()
         .into_iter()

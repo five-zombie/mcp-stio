@@ -174,11 +174,13 @@ fn parse_hex_key(s: &str) -> Result<[u8; KEY_LEN], ResolveError> {
 }
 
 /// Enkripsi: keluaran = "v1" || nonce || ct||tag. AAD mengikat blob ke owner.
-pub fn encrypt(key: &[u8; KEY_LEN], aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
+pub fn encrypt(key: &[u8; KEY_LEN], aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
     let mut nonce_bytes = [0u8; NONCE_LEN];
     rand::rng().fill_bytes(&mut nonce_bytes);
 
     let cipher = XChaCha20Poly1305::new(key.into());
+    // Aead::encrypt untuk backend in-memory tidak punya jalur gagal selain bug
+    // internal; tetap kembalikan Result agar kode produksi bebas `expect`.
     let ct = cipher
         .encrypt(
             XNonce::from_slice(&nonce_bytes),
@@ -187,13 +189,13 @@ pub fn encrypt(key: &[u8; KEY_LEN], aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
                 aad,
             },
         )
-        .expect("XChaCha20Poly1305 encrypt gagal hanya bila panjang melebihi batas aead");
+        .map_err(|_| CryptoError)?;
 
     let mut out = Vec::with_capacity(BLOB_HEADER.len() + NONCE_LEN + ct.len());
     out.extend_from_slice(BLOB_HEADER);
     out.extend_from_slice(&nonce_bytes);
     out.extend_from_slice(&ct);
-    out
+    Ok(out)
 }
 
 /// Dekripsi balik; error bila header/nonce/tag/AAD tidak cocok.
@@ -328,7 +330,7 @@ mod tests {
         }
 
         let aad = build_aad("upstream", "ws-1", "authorization");
-        let blob = encrypt(&key, aad.as_bytes(), b"Bearer rahasia");
+        let blob = encrypt(&key, aad.as_bytes(), b"Bearer rahasia").unwrap();
 
         // header + nonce + tag: panjang minimal tepat
         assert_eq!(

@@ -25,13 +25,13 @@ impl Sessions {
         let mut bytes = [0u8; 16];
         rand::RngCore::fill_bytes(&mut rand::rng(), &mut bytes);
         let id = hex::encode(bytes);
-        self.map.lock().unwrap().insert(id.clone(), now_ms);
+        crate::lock(&self.map).insert(id.clone(), now_ms);
         id
     }
 
     /// Validasi + perpanjang sesi; false bila tidak ada atau kedaluwarsa.
     pub fn touch(&self, id: &str, now_ms: i64) -> bool {
-        let mut map = self.map.lock().unwrap();
+        let mut map = crate::lock(&self.map);
         match map.get(id) {
             Some(&seen) if now_ms - seen <= self.ttl_ms => {
                 map.insert(id.to_string(), now_ms);
@@ -45,7 +45,7 @@ impl Sessions {
     }
 
     pub fn count(&self) -> usize {
-        self.map.lock().unwrap().len()
+        crate::lock(&self.map).len()
     }
 }
 

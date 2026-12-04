@@ -8,7 +8,7 @@
 - `int_field` (function, line 43) calls 0 linked, 1 skipped (external-callee 1)
 - `Logger` (struct, line 50)
 - `Logger.new` (method, line 56) calls 0 linked, 1 skipped (external-callee 1)
-- `Logger.log` (method, line 63) calls 8 linked, 19 skipped (local-receiver 18, ambiguous-callee 1)
+- `Logger.log` (method, line 63) calls 8 linked, 18 skipped (local-receiver 17, ambiguous-callee 1)
 - `Logger.info` (method, line 95) calls 1 linked, 0 skipped
 - `Logger.warn` (method, line 100) calls 1 linked, 0 skipped
 - `Logger.error` (method, line 104) calls 1 linked, 0 skipped

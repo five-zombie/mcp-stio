@@ -134,7 +134,7 @@ impl Queue {
                     // sudah dihapus cancel(); depth sudah dikoreksi di sana)
                     // → receiver mendapat Err karena channel ditutup di sini.
                     let Some(job) = ({
-                        let mut g = inner.lock().unwrap();
+                        let mut g = crate::lock(&inner);
                         let job = g.pending.remove(&call_id);
                         if job.is_some() {
                             g.depth = g.depth.saturating_sub(1);
@@ -167,7 +167,7 @@ impl Queue {
 
                     // Selesai: lepaskan batas in-flight per agen.
                     {
-                        let mut g = inner.lock().unwrap();
+                        let mut g = crate::lock(&inner);
                         release_agent(&mut g, &agent_id);
                     }
                     let _ = done.send(result);
@@ -188,7 +188,7 @@ impl Queue {
         let agent_id = job.agent_id.clone();
         let (done_tx, done_rx) = oneshot::channel();
         {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = crate::lock(&self.inner);
             if g.depth >= self.cfg.max_depth {
                 return Err(EnqueueError::QueueFull);
             }
@@ -209,7 +209,7 @@ impl Queue {
 
     /// Cancel job yang masih antre (belum diambil worker).
     pub fn cancel(&self, call_id: &str) -> bool {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = crate::lock(&self.inner);
         if let Some(job) = g.pending.remove(call_id) {
             g.depth = g.depth.saturating_sub(1);
             release_agent(&mut g, &job.agent_id);
@@ -221,7 +221,7 @@ impl Queue {
 
     /// Depth saat ini (telemetri T-1.7).
     pub fn depth(&self) -> usize {
-        self.inner.lock().unwrap().depth
+        crate::lock(&self.inner).depth
     }
 }
 

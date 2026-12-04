@@ -5,6 +5,8 @@
 //! FK aktif default; extension loading dimatikan oleh rusqlite `bundled`
 //! build (SQLITE_OMIT_LOAD_EXTENSION).
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 pub mod db;
 pub mod secrets;
 pub mod tickets;

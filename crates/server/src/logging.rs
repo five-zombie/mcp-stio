@@ -86,7 +86,7 @@ impl Logger {
         }
         out.push_str("}\n");
 
-        let _guard = self.mutex.lock().unwrap();
+        let _guard = mcp_studio_core::lock(&self.mutex);
         let stderr = std::io::stderr();
         let mut lock = stderr.lock();
         let _ = lock.write_all(out.as_bytes());

@@ -16,12 +16,27 @@ Aturan ini mengikat seluruh implementasi MCP Studio.
 - Dependensi dipin via `Cargo.lock` (commit); SQLite via `rusqlite` feature `bundled`; catat dan audit lisensi setiap crate.
 - Kode Zig Fase 0 di `archive/zig-phase0/` adalah referensi desain, bukan kode hidup — tidak ikut build/test.
 
-## Memori
+## Memori & Concurrency
 
 - Manajemen memori ditangani compiler (ownership/borrow); tidak ada `unsafe` di Fase 0-6 tanpa keputusan tertulis + test.
 - Gunakan arena/pooling hanya di hot path yang terbukti lewat benchmark; tidak ada micro-optimization spekulatif.
 - Hindari alokasi di hot path queue; prioritaskan buffer reuse dengan batas ukuran yang jelas.
-- `unwrap()`/`expect()` hanya di test dan saat startup (config divalidasi sebelum masuk request path).
+
+## Zero unwrap()/expect() di kode produksi (ditegakkan compiler)
+
+- **Aturan:** `unwrap()`/`expect()` hanya boleh ada di dalam `#[cfg(test)]`.
+- **Penegakan:** tiap crate root memuat
+  `#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]` —
+  `cargo clippy` otomatis gagal bila unwrap baru muncul di kode produksi.
+  CI (`clippy --all-targets -D warnings`) menjalankan ini di setiap PR.
+- **Pola pengganti:**
+  - Mutex poison → pulihkan dengan `mcp_studio_core::lock(&mutex)` (`into_inner`);
+    invariant lanjutan dijaga transaksi SQLite + state machine eksplisit.
+  - Operasi yang "tidak mungkin gagal" tetap kembalikan `Result`
+    (contoh: `secrets::encrypt` → `Result<Vec<u8>, CryptoError>`).
+  - Startup (runtime, bind) → `match` + log + `exit(2)`, bukan `expect`.
+  - Konversi yang bisa gagal → `ok_or_else`/`unwrap_or` dengan nilai aman.
+- **Pengecualian:** `#[cfg(test)]` bebas unwrap; `unwrap_or`/`unwrap_or_else`/`unwrap_or_default` tidak terkena lint (bukan unwrapping).
 
 ## Error & Ketahanan
 
