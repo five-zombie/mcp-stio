@@ -1,10 +1,11 @@
 # Virtual Editor
 
-- **Status:** Draft — F2c (stitcher + quiesce + commit pipeline) selesai
+- **Status:** Draft — F2d (preflight + CoW branch + symbol editing) selesai
 - **PRD:** FR-2, FR-4
 - **Fase:** 2
 - **Implementasi F2b:** `mcp-studio-core::editor::buffer` (`BufferStore`, D18)
 - **Implementasi F2c:** `mcp-studio-core::editor::{stitcher, gate, commit}` (`BlockEdit`, `QuiesceGate`, `CommitPipeline`, D17)
+- **Implementasi F2d:** `mcp-studio-core::editor::{preflight, symbol}`, `buffer::branch`, `ast-engine::{check_syntax, definition_name_range}`
 
 Editor in-memory berbasis AST yang menggabungkan perubahan agen secara aman.
 
@@ -60,6 +61,14 @@ Format journal: NDJSON append-only, permission `0600`. Record `base` menyimpan `
 
 Validasi G2c: `crates/core/tests/two_agent_commit.rs` menjalankan dua agen pada satu berkas — simbol berbeda tergabung (hasil tidak bergantung urutan), simbol sama ditolak dengan delta, replay 100× deterministik, serta quiesce menahan baca berkas yang sama tanpa memblokir commit berkas lain.
 
+## Implementasi F2d (preflight, CoW branch, symbol editing)
+
+- `ast-engine`: `check_syntax` (node `ERROR`/`MISSING` → `SyntaxError` berposisi) untuk preflight; `definition_name_range` (rentang token nama item) untuk rename.
+- `mcp-studio-core::editor::preflight` — `syntax_preflight(bytes)` memvalidasi UTF-8 + sintaks Rust; dipasang sebagai `preflight` di `CommitPipeline` sehingga kode invalid ditolak sebelum publish.
+- `mcp-studio-core::editor::symbol` — operasi simbol → `BlockEdit` trunk-relatif: `plan_replace` (ganti isi unit), `plan_insert` (sebelum/sesudah, offset nol), `plan_rename` (nama definisi + seluruh referensi; tolak ambigu/kata kunci/nama invalid), `plan_delete` (tolak bila masih direferensikan kecuali `force`).
+- `mcp-studio-core::editor::buffer::branch(src, dst)` — cabang copy-on-write: isi RAM dibagi (`Arc`) sampai patch pertama pada cabang, journal disalin agar reload setara; `discard` membuang cabang tanpa residu dan tidak menyentuh sumber.
+- Crate `core` kini bergantung pada `ast-engine` (DAG tetap asiklik: ast-engine → core → storage/server).
+
 ## Siklus commit (quiesce)
 
 Commit bukan tulis langsung; ia melewati state tunggu agar gabungan atomik dan konsisten:
@@ -106,9 +115,9 @@ commit.request → waiting (idle) → quiesce (hold edit/read) → preflight
 
 - [x] Dua simbol berbeda di satu file tergabung benar. _(F2c: `stitcher::stitch`)_
 - [x] Konflik simbol yang sama menghasilkan penolakan yang jelas. _(F2c: `StitchError::Conflict` + delta rebase)_
-- [ ] Preflight mencegah kode tidak valid masuk trunk. _(hook `CommitPipeline` ada di F2c; validasi nyata di F2d)_
-- [ ] Branch gagal dibuang tanpa residu.
-- [ ] Rename memperbarui referensi dan menolak jika ambigu.
+- [x] Preflight mencegah kode tidak valid masuk trunk. _(F2d: `syntax_preflight` via `CommitPipeline`)_
+- [x] Branch gagal dibuang tanpa residu. _(F2d: `BufferStore::branch` + `discard`)_
+- [x] Rename memperbarui referensi dan menolak jika ambigu. _(F2d: `symbol::plan_rename`)_
 - [x] Commit bersifat atomik: sukses semua atau tidak sama sekali. _(F2c: temp+rename; preflight/konflik batal tanpa menyentuh trunk)_
 - [x] Edit/read pada file terdampak ditahan selama quiesce dan dilanjutkan setelah publish; tidak ada yang melihat trunk setengah jadi. _(F2c: `QuiesceGate`)_
 - [x] Hold berdeadline; melebihi deadline menghasilkan error, bukan deadlock. _(F2c: `QuiesceGate::expire`)_

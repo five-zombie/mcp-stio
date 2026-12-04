@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
@@ -62,6 +63,8 @@ pub enum BufferError {
         ticket: String,
     },
     InvalidTicket(String),
+    /// Id cabang sudah dipakai (branch tidak menimpa buffer yang ada).
+    BranchExists(String),
 }
 
 impl std::fmt::Display for BufferError {
@@ -90,6 +93,7 @@ impl std::fmt::Display for BufferError {
                 )
             }
             BufferError::InvalidTicket(t) => write!(f, "id tiket '{t}' tidak valid"),
+            BufferError::BranchExists(t) => write!(f, "cabang buffer '{t}' sudah ada"),
         }
     }
 }
@@ -182,8 +186,9 @@ struct FileBuffer {
     ///
     /// Op delta **tidak** dimirror di RAM: journal di disk adalah satu-satunya
     /// sumber delta (menghindari representasi ganda; evict benar-benar melepas
-    /// memori). `next_seq` disimpan agar penomoran op berlanjut.
-    content: Option<Vec<u8>>,
+    /// memori). `next_seq` disimpan agar penomoran op berlanjut. `Arc` agar
+    /// branch copy-on-write berbagi isi sampai patch pertama (T-2.5).
+    content: Option<Arc<Vec<u8>>>,
     next_seq: u64,
 }
 
@@ -454,7 +459,7 @@ impl BufferStore {
                 path,
                 FileBuffer {
                     trunk_hash: hash,
-                    content: Some(content),
+                    content: Some(Arc::new(content)),
                     next_seq,
                 },
             );
@@ -499,7 +504,7 @@ impl BufferStore {
                 path.to_string(),
                 FileBuffer {
                     trunk_hash: hash.clone(),
-                    content: Some(trunk.to_vec()),
+                    content: Some(Arc::new(trunk.to_vec())),
                     next_seq: 0,
                 },
             );
@@ -566,6 +571,8 @@ impl BufferStore {
                 len: content.len(),
             });
         }
+        // Copy-on-write: clone isi hanya bila cabang berbagi `Arc` (branch).
+        let content = Arc::make_mut(content);
         let mut next = Vec::with_capacity(content.len() + replacement.len());
         next.extend_from_slice(&content[..start]);
         next.extend_from_slice(replacement.as_bytes());
@@ -591,9 +598,12 @@ impl BufferStore {
                 ticket: ticket.to_string(),
                 path: path.to_string(),
             })?;
-        file.content.clone().ok_or_else(|| BufferError::Evicted {
-            ticket: ticket.to_string(),
-        })
+        file.content
+            .as_ref()
+            .map(|c| c.as_ref().clone())
+            .ok_or_else(|| BufferError::Evicted {
+                ticket: ticket.to_string(),
+            })
     }
 
     pub fn is_materialized(&self, ticket: &str, path: &str) -> bool {
@@ -702,6 +712,47 @@ impl BufferStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(io_err(e)),
         }
+    }
+
+    /// Buat cabang copy-on-write dari buffer `src` menjadi `dst` (T-2.5).
+    /// Isi RAM dibagi (`Arc`) sampai patch pertama pada cabang; journal
+    /// disalin agar reload cabang setara. `dst` harus belum ada.
+    pub fn branch(&mut self, src: &str, dst: &str) -> Result<(), BufferError> {
+        self.journal_path(dst)?; // validasi id
+        if self.buffers.contains_key(dst) {
+            return Err(BufferError::BranchExists(dst.to_string()));
+        }
+        let now = self.now;
+        let src_buf = self
+            .buffers
+            .get(src)
+            .ok_or_else(|| BufferError::UnknownTicket(src.to_string()))?;
+        let mut paths = BTreeMap::new();
+        for (path, f) in &src_buf.paths {
+            paths.insert(
+                path.clone(),
+                FileBuffer {
+                    trunk_hash: f.trunk_hash.clone(),
+                    content: f.content.clone(),
+                    next_seq: f.next_seq,
+                },
+            );
+        }
+        let src_journal = self.journal_path(src)?;
+        let dst_journal = self.journal_path(dst)?;
+        if src_journal.exists() {
+            std::fs::copy(&src_journal, &dst_journal).map_err(io_err)?;
+        }
+        self.buffers.insert(
+            dst.to_string(),
+            TicketBuffer {
+                paths,
+                last_access: now,
+                pinned: false,
+                handle: None,
+            },
+        );
+        Ok(())
     }
 }
 
@@ -942,6 +993,55 @@ mod tests {
         s.discard("t1").unwrap();
         assert!(!journal.exists(), "journal dibuang tanpa residu");
         assert!(s.preview("t1", "src/a.rs").is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn branch_cow_terisolasi_dan_discard_tanpa_residu() {
+        let root = temp_root("branch");
+        let mut trunk = MapTrunk::new();
+        trunk.insert("src/a.rs", b"hello world");
+        let mut s = store(&root, BufferConfig::default());
+
+        s.open("src", &trunk).unwrap();
+        s.begin_file("src", "src/a.rs", b"hello world").unwrap();
+        s.patch("src", "src/a.rs", 0, 5, "HELLO").unwrap();
+        s.checkpoint("src").unwrap();
+
+        s.branch("src", "dst").unwrap();
+        assert_eq!(s.preview("dst", "src/a.rs").unwrap(), b"HELLO world");
+
+        // Patch cabang → sumber tetap (copy-on-write).
+        s.patch("dst", "src/a.rs", 6, 11, "there").unwrap();
+        assert_eq!(s.preview("dst", "src/a.rs").unwrap(), b"HELLO there");
+        assert_eq!(s.preview("src", "src/a.rs").unwrap(), b"HELLO world");
+
+        // Reload cabang dari journal hasil salinan.
+        s.checkpoint("dst").unwrap();
+        let mut s2 = store(&root, BufferConfig::default());
+        s2.open("dst", &trunk).unwrap();
+        assert_eq!(s2.preview("dst", "src/a.rs").unwrap(), b"HELLO there");
+
+        // Drop cabang tanpa residu; sumber utuh.
+        let dst_journal = root.join("ws").join("dst.journal");
+        let src_journal = root.join("ws").join("src.journal");
+        assert!(dst_journal.exists());
+        s.discard("dst").unwrap();
+        assert!(!dst_journal.exists());
+        assert!(src_journal.exists(), "journal sumber tidak tersentuh");
+        assert_eq!(s.preview("src", "src/a.rs").unwrap(), b"HELLO world");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn branch_id_sudah_ada_ditolak() {
+        let root = temp_root("branchexists");
+        let mut s = store(&root, BufferConfig::default());
+        let trunk = MapTrunk::new();
+        s.open("src", &trunk).unwrap();
+        s.open("dst", &trunk).unwrap();
+        let err = s.branch("src", "dst").unwrap_err();
+        assert!(matches!(err, BufferError::BranchExists(_)));
         let _ = std::fs::remove_dir_all(&root);
     }
 

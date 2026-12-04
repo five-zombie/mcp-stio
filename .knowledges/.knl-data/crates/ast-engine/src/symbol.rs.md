@@ -10,3 +10,5 @@
 - `ContractHash` (enum, line 84)
 - `AstError` (enum, line 95)
 - `AstError.fmt` (method, line 104)
+- `SyntaxError` (struct, line 118)
+- `SyntaxError.fmt` (method, line 125)

@@ -110,3 +110,25 @@ impl std::fmt::Display for AstError {
 }
 
 impl std::error::Error for AstError {}
+
+/// Kesalahan sintaks: posisi node `ERROR`/`MISSING` pertama dari hasil parse
+/// (tree-sitter memulihkan diri, jadi sintaks rusak tampak sebagai node, bukan
+/// `Err`). Dipakai preflight commit (F2d) agar kode invalid tak masuk trunk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyntaxError {
+    pub message: String,
+    pub start_byte: usize,
+    pub end_byte: usize,
+}
+
+impl std::fmt::Display for SyntaxError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "sintaks tidak valid pada [{}..{}]: {}",
+            self.start_byte, self.end_byte, self.message
+        )
+    }
+}
+
+impl std::error::Error for SyntaxError {}

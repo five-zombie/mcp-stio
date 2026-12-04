@@ -219,6 +219,8 @@ Gate yang gagal menghentikan fase berikutnya dan memicu revisi desain, bukan men
 
 **Status gate:** G2c (F2c) **lulus** — divalidasi `crates/core/tests/two_agent_commit.rs`: simbol berbeda di satu berkas tergabung (urutan commit independen), simbol sama ditolak first-committer-wins dengan delta rebase, replay 100× deterministik, dan quiesce menahan baca berkas yang sama tanpa memblokir commit berkas lain (trunk tidak setengah jadi).
 
+**Status gate:** G2d (F2d) **lulus** — `crates/core/tests/f2d_symbol_commit.rs` (preflight menolak kode rusak tanpa menyentuh trunk; replace/insert/rename commit valid; delete ditolak saat direferensikan) + unit `buffer::branch` (CoW terisolasi, drop tanpa residu) dan `symbol::plan_rename` (referensi diperbarui, ambigu ditolak). Zero-conflict DoD Fase 2 tertutup bersama G2c.
+
 ## 5. Risiko utama
 
 | Risiko | Dampak | Mitigasi |

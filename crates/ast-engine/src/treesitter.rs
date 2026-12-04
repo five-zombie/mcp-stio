@@ -9,7 +9,9 @@ use tree_sitter::{Node, Parser, Tree};
 
 use crate::contract::canonical_signature;
 use crate::source::SymbolSource;
-use crate::symbol::{AstError, ContractHash, Position, Range, Reference, Symbol, SymbolKind};
+use crate::symbol::{
+    AstError, ContractHash, Position, Range, Reference, Symbol, SymbolKind, SyntaxError,
+};
 
 /// Sumber simbol berbasis tree-sitter. Saat ini hanya grammar Rust (D20);
 /// bahasa lain dimuat on-demand saat kebutuhan nyata muncul (YAGNI).
@@ -149,6 +151,15 @@ pub fn find_definition(source: &str, name: &str) -> Result<Option<Symbol>, AstEr
     Ok(list_symbols(source)?.into_iter().find(|s| s.name == name))
 }
 
+/// Rentang token nama item `symbol` (mendukung `Type::method`) untuk operasi
+/// rename berbasis simbol (T-2.7). `None` bila item tidak ditemukan.
+pub fn definition_name_range(source: &str, symbol: &str) -> Result<Option<Range>, AstError> {
+    let tree = parse(source)?;
+    Ok(find_item_node(tree.root_node(), source, symbol)
+        .and_then(|n| n.child_by_field_name("name"))
+        .map(range_of))
+}
+
 /// Cari node item untuk `name` (mendukung `Type::method`).
 fn find_item_node<'t>(root: Node<'t>, source: &str, name: &str) -> Option<Node<'t>> {
     let mut cursor = root.walk();
@@ -272,6 +283,44 @@ pub fn ast_boundaries(source: &str) -> Result<Vec<Range>, AstError> {
         out.push(range_of(child));
     }
     Ok(out)
+}
+
+/// Cek sintaks Rust: `Err(SyntaxError)` bila AST memuat node `ERROR`/`MISSING`
+/// (tree-sitter memulihkan diri sehingga sintaks rusak tampak sebagai node,
+/// bukan `Err` parse). Dipakai preflight commit (T-2.4).
+pub fn check_syntax(source: &str) -> Result<(), SyntaxError> {
+    let tree = parse(source).map_err(|e| SyntaxError {
+        message: e.to_string(),
+        start_byte: 0,
+        end_byte: 0,
+    })?;
+    match first_syntax_error(tree.root_node()) {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+fn first_syntax_error(node: Node<'_>) -> Option<SyntaxError> {
+    if node.is_error() || node.is_missing() {
+        let kind = node.kind();
+        let message = if node.is_missing() {
+            format!("token wajib hilang: {kind}")
+        } else {
+            format!("node error: {kind}")
+        };
+        return Some(SyntaxError {
+            message,
+            start_byte: node.start_byte(),
+            end_byte: node.end_byte(),
+        });
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if let Some(e) = first_syntax_error(child) {
+            return Some(e);
+        }
+    }
+    None
 }
 
 /// Hash kontrak publik satu simbol (D24 #3), dengan pembeda publik/privat/

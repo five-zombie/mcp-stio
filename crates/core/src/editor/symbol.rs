@@ -1,0 +1,343 @@
+//! Editing berbasis simbol (T-2.6 replace/insert, T-2.7 rename/delete, F2d):
+//! menerjemahkan operasi simbol menjadi `BlockEdit` trunk-relatif yang
+//! dikonsumsi stitcher/commit pipeline.
+//!
+//! Murni terhadap AST trunk (tanpa I/O, tanpa menulis disk). Rebase/deteksi
+//! konflik ditangani stitcher. Catatan MVP: pencarian referensi memakai nama
+//! sederhana; simbol method berkualifikasi (`Type::method`) memakai segmen
+//! terakhirnya.
+
+use std::fmt;
+
+use mcp_studio_ast_engine::{Symbol, definition_name_range, find_references, list_symbols};
+
+use super::stitcher::BlockEdit;
+
+/// Titik sisip relatif unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsertPosition {
+    Before,
+    After,
+}
+
+/// Error bertipe operasi simbol.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SymbolEditError {
+    NotFound { symbol: String },
+    Ambiguous { symbol: String, count: usize },
+    ReferencesExist { symbol: String, count: usize },
+    InvalidName { name: String },
+    Ast(String),
+}
+
+impl fmt::Display for SymbolEditError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SymbolEditError::NotFound { symbol } => write!(f, "simbol '{symbol}' tidak ditemukan"),
+            SymbolEditError::Ambiguous { symbol, count } => {
+                write!(f, "simbol '{symbol}' ambigu ({count} definisi)")
+            }
+            SymbolEditError::ReferencesExist { symbol, count } => write!(
+                f,
+                "simbol '{symbol}' masih dipakai {count} referensi; hapus butuh force eksplisit"
+            ),
+            SymbolEditError::InvalidName { name } => {
+                write!(f, "nama '{name}' tidak valid untuk rename")
+            }
+            SymbolEditError::Ast(m) => write!(f, "parse AST gagal: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for SymbolEditError {}
+
+fn ast(e: mcp_studio_ast_engine::AstError) -> SymbolEditError {
+    SymbolEditError::Ast(e.to_string())
+}
+
+/// Identitas unit untuk blok kontrak stitch.
+fn unit_key(name: &str) -> String {
+    format!("sym::{name}")
+}
+
+/// Nama sederhana untuk pencarian referensi (buang kualifikasi `Type::`).
+fn search_name(name: &str) -> &str {
+    name.rsplit("::").next().unwrap_or(name)
+}
+
+/// Simbol exact-name yang unik di berkas.
+fn resolve_unique(trunk: &str, symbol: &str) -> Result<Symbol, SymbolEditError> {
+    let matches: Vec<Symbol> = list_symbols(trunk)
+        .map_err(ast)?
+        .into_iter()
+        .filter(|s| s.name == symbol)
+        .collect();
+    match matches.len() {
+        0 => Err(SymbolEditError::NotFound {
+            symbol: symbol.to_string(),
+        }),
+        1 => matches.into_iter().next().ok_or(SymbolEditError::NotFound {
+            symbol: symbol.to_string(),
+        }),
+        count => Err(SymbolEditError::Ambiguous {
+            symbol: symbol.to_string(),
+            count,
+        }),
+    }
+}
+
+fn is_identifier(s: &str) -> bool {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_keyword(s: &str) -> bool {
+    matches!(
+        s,
+        "as" | "async"
+            | "await"
+            | "break"
+            | "const"
+            | "continue"
+            | "crate"
+            | "dyn"
+            | "else"
+            | "enum"
+            | "extern"
+            | "false"
+            | "fn"
+            | "for"
+            | "if"
+            | "impl"
+            | "in"
+            | "let"
+            | "loop"
+            | "match"
+            | "mod"
+            | "move"
+            | "mut"
+            | "pub"
+            | "ref"
+            | "return"
+            | "self"
+            | "Self"
+            | "static"
+            | "struct"
+            | "super"
+            | "trait"
+            | "true"
+            | "type"
+            | "unsafe"
+            | "use"
+            | "where"
+            | "while"
+    )
+}
+
+/// Ganti seluruh isi unit `symbol` dengan `new_content`.
+pub fn plan_replace(
+    trunk: &str,
+    symbol: &str,
+    new_content: &str,
+    ticket: &str,
+) -> Result<BlockEdit, SymbolEditError> {
+    let def = resolve_unique(trunk, symbol)?;
+    Ok(BlockEdit {
+        ticket_id: ticket.to_string(),
+        block: unit_key(&def.name),
+        start: def.range.start_byte,
+        end: def.range.end_byte,
+        replacement: new_content.to_string(),
+    })
+}
+
+/// Sisipkan `text` tepat sebelum/sesudah unit `symbol`.
+pub fn plan_insert(
+    trunk: &str,
+    symbol: &str,
+    position: InsertPosition,
+    text: &str,
+    ticket: &str,
+) -> Result<BlockEdit, SymbolEditError> {
+    let def = resolve_unique(trunk, symbol)?;
+    let (offset, marker) = match position {
+        InsertPosition::Before => (def.range.start_byte, "pre"),
+        InsertPosition::After => (def.range.end_byte, "post"),
+    };
+    Ok(BlockEdit {
+        ticket_id: ticket.to_string(),
+        block: format!("{}#{marker}", unit_key(&def.name)),
+        start: offset,
+        end: offset,
+        replacement: text.to_string(),
+    })
+}
+
+/// Hapus unit `symbol`; ditolak bila masih direferensikan kecuali `force`.
+pub fn plan_delete(
+    trunk: &str,
+    symbol: &str,
+    force: bool,
+    ticket: &str,
+) -> Result<BlockEdit, SymbolEditError> {
+    let def = resolve_unique(trunk, symbol)?;
+    let refs = find_references(trunk, search_name(&def.name)).map_err(ast)?;
+    if !refs.is_empty() && !force {
+        return Err(SymbolEditError::ReferencesExist {
+            symbol: symbol.to_string(),
+            count: refs.len(),
+        });
+    }
+    Ok(BlockEdit {
+        ticket_id: ticket.to_string(),
+        block: format!("{}#delete", unit_key(&def.name)),
+        start: def.range.start_byte,
+        end: def.range.end_byte,
+        replacement: String::new(),
+    })
+}
+
+/// Rename definisi `old` → `new` dan perbarui seluruh referensinya. Menolak
+/// nama tidak valid/kata kunci atau simbol yang ambigu.
+pub fn plan_rename(
+    trunk: &str,
+    old: &str,
+    new: &str,
+    ticket: &str,
+) -> Result<Vec<BlockEdit>, SymbolEditError> {
+    if old == new || !is_identifier(new) || is_keyword(new) {
+        return Err(SymbolEditError::InvalidName {
+            name: new.to_string(),
+        });
+    }
+    let def = resolve_unique(trunk, old)?;
+    let name_range = definition_name_range(trunk, old)
+        .map_err(ast)?
+        .ok_or_else(|| SymbolEditError::NotFound {
+            symbol: old.to_string(),
+        })?;
+    let refs = find_references(trunk, search_name(&def.name)).map_err(ast)?;
+
+    let mut edits = Vec::with_capacity(1 + refs.len());
+    edits.push(BlockEdit {
+        ticket_id: ticket.to_string(),
+        block: format!("{}#name", unit_key(&def.name)),
+        start: name_range.start_byte,
+        end: name_range.end_byte,
+        replacement: new.to_string(),
+    });
+    for r in refs {
+        edits.push(BlockEdit {
+            ticket_id: ticket.to_string(),
+            block: format!("ref::{}@{}", def.name, r.range.start_byte),
+            start: r.range.start_byte,
+            end: r.range.end_byte,
+            replacement: new.to_string(),
+        });
+    }
+    Ok(edits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editor::stitcher::apply_edits;
+
+    const TRUNK: &str =
+        "pub fn add(a: i32, b: i32) -> i32 { a + b }\n\nfn helper() {\n    let _ = add(1, 2);\n}\n";
+
+    fn apply(trunk: &str, edits: &[BlockEdit]) -> String {
+        String::from_utf8(apply_edits(trunk.as_bytes(), edits).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn replace_isi_unit() {
+        let new = "pub fn add(a: i32, b: i32) -> i32 { a + b + 1 }";
+        let e = plan_replace(TRUNK, "add", new, "t1").unwrap();
+        let out = apply(TRUNK, &[e]);
+        assert!(out.contains(new));
+        assert!(out.contains("fn helper()"), "unit lain tidak tersentuh");
+    }
+
+    #[test]
+    fn insert_sebelum_dan_sesudah() {
+        let before =
+            plan_insert(TRUNK, "add", InsertPosition::Before, "// header\n", "t1").unwrap();
+        assert!(apply(TRUNK, &[before]).starts_with("// header\n"));
+
+        let after = plan_insert(
+            TRUNK,
+            "helper",
+            InsertPosition::After,
+            "\nfn extra() {}\n",
+            "t1",
+        )
+        .unwrap();
+        let out = apply(TRUNK, &[after]);
+        assert!(out.contains("fn extra() {}"));
+        assert!(
+            out.find("fn extra").unwrap() > out.find("fn helper").unwrap(),
+            "extra disisip setelah helper"
+        );
+    }
+
+    #[test]
+    fn delete_ditolak_bila_masih_dipakai() {
+        let err = plan_delete(TRUNK, "add", false, "t1").unwrap_err();
+        assert!(matches!(
+            err,
+            SymbolEditError::ReferencesExist { count: 1, .. }
+        ));
+
+        // force → diizinkan.
+        let e = plan_delete(TRUNK, "add", true, "t1").unwrap();
+        let out = apply(TRUNK, &[e]);
+        assert!(!out.contains("fn add"));
+
+        // tanpa referensi → boleh tanpa force.
+        let e = plan_delete(TRUNK, "helper", false, "t1").unwrap();
+        assert!(!apply(TRUNK, &[e]).contains("fn helper"));
+    }
+
+    #[test]
+    fn rename_memperbarui_definisi_dan_referensi() {
+        let edits = plan_rename(TRUNK, "add", "plus", "t1").unwrap();
+        assert_eq!(edits.len(), 2, "nama + 1 referensi");
+        let out = apply(TRUNK, &edits);
+        assert!(out.contains("fn plus(a: i32, b: i32)"));
+        assert!(out.contains("plus(1, 2)"));
+        assert!(!out.contains("add"));
+    }
+
+    #[test]
+    fn rename_menolak_ambigu_dan_nama_invalid() {
+        let dup = "fn dup() {}\nfn dup() {}\n";
+        let err = plan_rename(dup, "dup", "x", "t1").unwrap_err();
+        assert!(matches!(err, SymbolEditError::Ambiguous { count: 2, .. }));
+
+        assert!(matches!(
+            plan_rename(TRUNK, "add", "1bad", "t1").unwrap_err(),
+            SymbolEditError::InvalidName { .. }
+        ));
+        assert!(matches!(
+            plan_rename(TRUNK, "add", "fn", "t1").unwrap_err(),
+            SymbolEditError::InvalidName { .. }
+        ));
+        assert!(matches!(
+            plan_rename(TRUNK, "add", "add", "t1").unwrap_err(),
+            SymbolEditError::InvalidName { .. }
+        ));
+    }
+
+    #[test]
+    fn simbol_tidak_ditemukan() {
+        assert!(matches!(
+            plan_replace(TRUNK, "missing", "x", "t1").unwrap_err(),
+            SymbolEditError::NotFound { .. }
+        ));
+    }
+}
