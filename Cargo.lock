@@ -509,6 +509,7 @@ dependencies = [
  "hex",
  "rand",
  "serde_json",
+ "sha2",
  "tokio",
 ]
 

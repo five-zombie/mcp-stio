@@ -1,8 +1,9 @@
 # Virtual Editor
 
-- **Status:** Draft
+- **Status:** Draft — F2b (buffer + journal SSD) selesai
 - **PRD:** FR-2, FR-4
 - **Fase:** 2
+- **Implementasi F2b:** `mcp-studio-core::editor::buffer` (`BufferStore`, D18)
 
 Editor in-memory berbasis AST yang menggabungkan perubahan agen secara aman.
 
@@ -33,6 +34,21 @@ Buffer aktif tinggal di RAM, tetapi SSD dipakai sebagai lapisan tahanan agar pek
 - Restart proses tidak menghilangkan pekerjaan yang belum commit: journal dimuat ulang saat boot dan buffer di-rekonstruksi. Queue tetap tidak direplay (D7 tetap berlaku).
 - SSD endurance: journal append-only delta dipangkas saat commit; tidak ada penulisan ulang file penuh tiap edit.
 - Isolasi tetap: satu journal per tiket, permission `0600`, tidak pernah berisi secret.
+
+## Implementasi F2b (buffer + journal)
+
+Modul `mcp-studio-core::editor::buffer`:
+
+- `BufferStore::new(root, workspace, config)` — `root` = `data_dir/buffers`; direktori `<root>/<ws>` dibuat; id tiket/workspace divalidasi (tanpa separator/path traversal).
+- `open(ticket, trunk)` — muat/rekonstruksi dari trunk + journal (idempoten; dipakai juga untuk reload setelah evict).
+- `begin_file(ticket, path, trunk)` — daftarkan berkas dengan hash trunk sebagai basis.
+- `patch(ticket, path, start, end, repl)` — ganti rentang byte `[start,end)`; tulis op ke journal (append + flush).
+- `preview(ticket, path)` — isi gabungan tanpa menulis disk.
+- `checkpoint(ticket)` — `fsync` journal.
+- `evict_idle()` / `enforce_ram_budget()` — lepas isi RAM (LRU); `set_pinned` melindungi buffer quiesce dari evict.
+- `discard(ticket)` — buang buffer + journal tanpa residu (dipakai setelah commit sukses).
+
+Format journal: NDJSON append-only, permission `0600`. Record `base` menyimpan `path` + hash trunk; record `op` menyimpan `seq`, `path`, `start`, `end`, `repl`. Isi RAM = trunk + op yang diterapkan berurutan; di disk hanya delta — tidak ada dua sumber kebenaran. Trunk berubah (hash beda) → `TrunkChanged`; baris tidak valid → `CorruptJournal`; kombinasi mana pun tidak pernah menyentuh trunk.
 
 ## Siklus commit (quiesce)
 
@@ -87,11 +103,11 @@ commit.request → waiting (idle) → quiesce (hold edit/read) → preflight
 - [ ] Edit/read pada file terdampak ditahan selama quiesce dan dilanjutkan setelah publish; tidak ada yang melihat trunk setengah jadi.
 - [ ] Hold berdeadline; melebihi deadline menghasilkan error, bukan deadlock.
 - [ ] Commit file berbeda berjalan paralel tanpa saling menahan.
-- [ ] Restart di tengah pekerjaan: buffer di-rekonstruksi dari trunk + journal; tidak ada edit hilang.
-- [ ] Buffer idle di-evict lalu dimuat ulang; hasil edit identik, tidak ada perubahan diam-diam.
-- [ ] Anggaran RAM terlampaui → evict LRU; buffer quiesce tidak pernah di-evict.
-- [ ] Journal korup/truncated ditolak dengan error jelas; trunk tidak pernah tersentuh.
-- [ ] Commit sukses → journal tiket dibuang tanpa sisa file.
+- [x] Restart di tengah pekerjaan: buffer di-rekonstruksi dari trunk + journal; tidak ada edit hilang. _(F2b)_
+- [x] Buffer idle di-evict lalu dimuat ulang; hasil edit identik, tidak ada perubahan diam-diam. _(F2b)_
+- [x] Anggaran RAM terlampaui → evict LRU; buffer quiesce tidak pernah di-evict (pin). _(F2b)_
+- [x] Journal korup/truncated ditolak dengan error jelas; trunk tidak pernah tersentuh. _(F2b)_
+- [x] Commit sukses → journal tiket dibuang tanpa sisa file. _(F2b: `discard`; pemanggilan dari commit di F2c)_
 
 ## Telemetri
 
