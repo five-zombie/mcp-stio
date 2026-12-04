@@ -1,0 +1,20 @@
+# Zig
+.zig-cache/
+zig-out/
+
+# Rust
+/target/
+**/*.rs.bk
+
+# Runtime data (lokal, bukan source)
+*.db
+*.db-wal
+*.db-shm
+backups/
+data/
+master.key
+
+# OS / editor
+.DS_Store
+Thumbs.db
+*.swp

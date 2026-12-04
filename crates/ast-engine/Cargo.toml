@@ -1,0 +1,8 @@
+[package]
+name = "mcp-studio-ast-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# tree-sitter + grammar Zig ditambahkan di T-1.6 / Fase 2 (lihat roadmap).
+[dependencies]

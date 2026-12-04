@@ -1,0 +1,12 @@
+[package]
+name = "mcp-studio-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rusqlite = { workspace = true }
+chacha20poly1305 = { workspace = true }
+rand = { workspace = true }
+hex = { workspace = true }
+zeroize = { workspace = true }

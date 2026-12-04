@@ -1,0 +1,9 @@
+[package]
+name = "mcp-studio-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rand = { workspace = true }
+hex = { workspace = true }

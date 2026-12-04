@@ -1,0 +1,20 @@
+[package]
+name = "mcp-studio-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "mcp-studio"
+path = "src/main.rs"
+
+[dependencies]
+mcp-studio-core = { path = "../core" }
+mcp-studio-storage = { path = "../storage" }
+tokio = { workspace = true }
+axum = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"

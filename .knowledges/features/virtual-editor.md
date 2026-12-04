@@ -1,0 +1,102 @@
+# Virtual Editor
+
+- **Status:** Draft
+- **PRD:** FR-2, FR-4
+- **Fase:** 2
+
+Editor in-memory berbasis AST yang menggabungkan perubahan agen secara aman.
+
+## Masalah
+
+Edit berbasis baris pada file utuh mudah bentrok dan boros konteks. Menulis langsung ke disk membuat kegagalan sulit dibatalkan.
+
+## Perilaku
+
+- File dipecah menjadi unit AST: fungsi, struct, method, modul.
+- Setiap tiket mendapat buffer virtual terisolasi di RAM.
+- Perubahan pada unit berbeda digabung otomatis ke trunk.
+- Perubahan pada unit yang sama ditolak dan agen diminta rebase berbasis delta.
+- Virtual branch copy-on-write dapat dibuat untuk eksperimen dan dibuang seketika.
+- Preflight (syntax/compile) berjalan sebelum commit.
+- Editing diarahkan ke simbol: ganti isi, sisip sebelum/sesudah, rename, hapus aman.
+- Dua agen boleh mengedit file yang sama selama unit AST-nya berbeda; studio menyatukan (stitch) bagian-bagian file saat commit.
+
+## Penyimpanan buffer: RAM + journal SSD
+
+Buffer aktif tinggal di RAM, tetapi SSD dipakai sebagai lapisan tahanan agar pekerjaan tidak hilang dan RAM tidak jadi batas keras:
+
+- Setiap patch ditulis sebagai **delta journal append-only** ke SSD (`data_dir/buffers/<workspace>/<ticket>.journal`); fsync dijalankan pada checkpoint, bukan tiap operasi mikro.
+- Buffer di-rekonstruksi dari trunk + journal; disk hanya menyimpan delta terhadap versi trunk tertentu — tidak ada dua sumber kebenaran.
+- **Evict:** buffer tanpa aktivitas melewati `editor.buffer.idle_evict_after`, atau anggaran `editor.buffer.ram_budget_mb` terlampaui → isi RAM dilepas, buffer tetap hidup secara logis; akses berikutnya memuat ulang dari trunk + journal (LRU).
+- Buffer yang sedang dalam quiesce commit tidak boleh di-evict.
+- Setelah commit sukses, buffer dan journal tiket dibuang — kerja sudah menjadi bagian trunk; tidak ada snapshot ganda.
+- Restart proses tidak menghilangkan pekerjaan yang belum commit: journal dimuat ulang saat boot dan buffer di-rekonstruksi. Queue tetap tidak direplay (D7 tetap berlaku).
+- SSD endurance: journal append-only delta dipangkas saat commit; tidak ada penulisan ulang file penuh tiap edit.
+- Isolasi tetap: satu journal per tiket, permission `0600`, tidak pernah berisi secret.
+
+## Siklus commit (quiesce)
+
+Commit bukan tulis langsung; ia melewati state tunggu agar gabungan atomik dan konsisten:
+
+```
+commit.request → waiting (idle) → quiesce (hold edit/read) → preflight
+             → stitch → publish (tulis atomik ke disk) → resume (lepas hold)
+```
+
+- **waiting:** request commit masuk antrean per file; commit lain pada file yang sama dieksekusi satu per satu.
+- **quiesce:** sebelum `execute`, semua edit dan read pada file terdampak **ditahan** (edit baru ditolak sementara, read diantrikan), tidak ada yang melihat setengah jadi.
+- **preflight + stitch + publish** berjalan tanpa interupsi; tulis ke disk memakai file sementara + rename atomik.
+- **resume:** hold dilepas; request yang ditahan dilanjutkan terhadap versi trunk baru; buffer tiket lain pada file yang sama menerima delta untuk rebase.
+- **Propagasi kontrak (D23):** setelah publish, studio memeriksa apakah commit mengubah kontrak simbol yang direferensikan tiket lain (`ticket_refs`/`ticket_contracts`); ya → notice ke agen pemakai yang sedang bekerja, atau tiket pemakai yang sudah commit ditandai `unfinished` dengan alasan.
+- Hold terbatas **per file terdampak**, bukan global; berdeadline (default dari config) dan melebihi itu mengembalikan error yang jelas.
+- Bila preflight gagal, commit dibatalkan, hold dilepas, dan trunk tidak berubah.
+
+## Antarmuka (indikatif)
+
+| Operasi | Deskripsi |
+| --- | --- |
+| `buffer.open` | Membuka buffer virtual untuk tiket. |
+| `buffer.patch` | Menerapkan patch ke unit simbol. |
+| `buffer.preview` | Menampilkan hasil gabungan tanpa menulis disk. |
+| `buffer.commit` | Commit atomik setelah preflight. |
+| `buffer.discard` | Membuang buffer/branch. |
+| `symbol.replace` | Mengganti isi simbol. |
+| `symbol.insert` | Menyisip sebelum/sesudah simbol. |
+| `symbol.rename` | Rename dengan pemeriksaan referensi. |
+| `symbol.delete` | Hapus aman; ditolak bila masih dipakai. |
+
+## Aturan & edge case
+
+- Dua edit pada unit berbeda harus dapat digabung tanpa intervensi.
+- Edit pada unit yang sama: commit pertama menang; yang kedua ditolak dengan delta.
+- Edit/read yang ditahan saat quiesce tidak boleh hilang; ia dilanjutkan atau ditolak eksplisit, tidak pernah diam-diam.
+- Commit pada file berbeda berjalan paralel; hold pada satu file tidak membekukan file lain.
+- Preflight gagal berarti commit ditolak; buffer tetap hidup untuk perbaikan.
+- Branch yang dibuang tidak boleh menyisakan file atau entri storage.
+- `symbol.delete` ditolak bila referensi masih ada, kecuali mode paksa eksplisit dengan audit.
+- File dengan sintaks rusak tidak boleh merusak trunk; buffer terisolasi.
+
+## Acceptance criteria
+
+- [ ] Dua simbol berbeda di satu file tergabung benar.
+- [ ] Konflik simbol yang sama menghasilkan penolakan yang jelas.
+- [ ] Preflight mencegah kode tidak valid masuk trunk.
+- [ ] Branch gagal dibuang tanpa residu.
+- [ ] Rename memperbarui referensi dan menolak jika ambigu.
+- [ ] Commit bersifat atomik: sukses semua atau tidak sama sekali.
+- [ ] Edit/read pada file terdampak ditahan selama quiesce dan dilanjutkan setelah publish; tidak ada yang melihat trunk setengah jadi.
+- [ ] Hold berdeadline; melebihi deadline menghasilkan error, bukan deadlock.
+- [ ] Commit file berbeda berjalan paralel tanpa saling menahan.
+- [ ] Restart di tengah pekerjaan: buffer di-rekonstruksi dari trunk + journal; tidak ada edit hilang.
+- [ ] Buffer idle di-evict lalu dimuat ulang; hasil edit identik, tidak ada perubahan diam-diam.
+- [ ] Anggaran RAM terlampaui → evict LRU; buffer quiesce tidak pernah di-evict.
+- [ ] Journal korup/truncated ditolak dengan error jelas; trunk tidak pernah tersentuh.
+- [ ] Commit sukses → journal tiket dibuang tanpa sisa file.
+
+## Telemetri
+
+- Jumlah commit sukses/gagal dan alasan.
+- Collision rate per file/simbol.
+- Ukuran delta/patch dan waktu stitching.
+- Durasi quiesce per commit dan jumlah request yang ditahan/dilanjutkan.
+- Jumlah buffer aktif vs evicted, ukuran journal per tiket, latensi restore dari journal.
