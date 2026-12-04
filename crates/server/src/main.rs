@@ -5,6 +5,10 @@
 //!   4. secret service: master key (env → file 0600 → create)
 //!   5. tool queue (T-1.2–T-1.4) + registry (T-1.1)
 //!   6. control plane :8787 (healthz + metrics) + MCP listener :9845
+//!
+//! Zero unwrap/expect di kode produksi — ditegakkan lint (coding-rules.md).
+
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 mod config;
 mod http;
@@ -42,10 +46,16 @@ fn main() {
         }
     };
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
+    let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .expect("tokio runtime gagal dibuat");
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("mcp-studio: tokio runtime gagal dibuat: {e}");
+            std::process::exit(2);
+        }
+    };
     rt.block_on(run(cfg, env));
 }
 
@@ -133,10 +143,23 @@ async fn run(cfg: config::Config, env: EnvLookup) {
     // state + routers
     let state = http::build_state(&cfg, runtime);
 
-    let control_addr = config::bind_address(&cfg.control_plane_host, cfg.control_plane_port)
-        .expect("control plane bind address tidak valid");
-    let mcp_addr =
-        config::bind_address(&cfg.mcp_host, cfg.mcp_port).expect("mcp bind address tidak valid");
+    let control_addr = match config::bind_address(&cfg.control_plane_host, cfg.control_plane_port) {
+        Ok(a) => a,
+        Err(e) => {
+            logger.error(
+                "control plane bind address tidak valid",
+                &[field("error", &e)],
+            );
+            std::process::exit(2);
+        }
+    };
+    let mcp_addr = match config::bind_address(&cfg.mcp_host, cfg.mcp_port) {
+        Ok(a) => a,
+        Err(e) => {
+            logger.error("mcp bind address tidak valid", &[field("error", &e)]);
+            std::process::exit(2);
+        }
+    };
 
     let control_listener = match TcpListener::bind(control_addr).await {
         Ok(l) => l,
