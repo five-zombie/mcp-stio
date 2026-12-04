@@ -11,7 +11,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::db::DbError;
 use mcp_studio_core::tickets::{
     Actor, CurrentContract, MutationEvent, NoticeKind, PropagationAction, ReadRow, RefRow,
-    TicketState, can_transition, stale_refs,
+    TicketState, can_transition, plan_propagation, stale_refs,
 };
 
 /// ID pendek: prefix + 12 byte random hex.
@@ -242,46 +242,60 @@ pub fn transition(
 ) -> Result<Ticket, TicketError> {
     conn.execute_batch("BEGIN IMMEDIATE;")
         .map_err(|e| from_db(db_err(e)))?;
-    let result = (|| {
-        let t = get_ticket(conn, ws, ticket_id)?.ok_or(TicketError::NotFound)?;
-        let from = TicketState::parse(&t.state).ok_or(TicketError::NotFound)?;
-        if !can_transition(from, to, actor) {
-            return Err(TicketError::InvalidTransition {
-                from: from.as_str().to_string(),
-                to: to.as_str().to_string(),
-            });
-        }
-        let owner = match to {
-            TicketState::Open => None,
-            _ => t.owner_agent.clone(),
-        };
-        conn.execute(
-            "UPDATE tickets SET state = ?1, owner_agent = ?2, updated_at = ?3
-             WHERE workspace_id = ?4 AND id = ?5",
-            params![to.as_str(), owner, now, ws, ticket_id],
-        )
-        .map_err(|e| from_db(db_err(e)))?;
-        audit(
-            conn,
-            if actor == Actor::System {
-                "system"
-            } else {
-                "oauth"
-            },
-            actor_id,
-            "ticket.transition",
-            Some(ws),
-            Some("ticket"),
-            Some(ticket_id),
-            &serde_json::json!({
-                "from": from.as_str(), "to": to.as_str(), "reason": reason
-            })
-            .to_string(),
-            now,
-        )?;
-        get_ticket(conn, ws, ticket_id)?.ok_or(TicketError::NotFound)
-    })();
+    let result = transition_inner(conn, ws, ticket_id, to, actor, actor_id, reason, now);
     commit_or_rollback(conn, result)
+}
+
+/// Inti transisi tanpa manajemen transaksi — dipakai ulang oleh propagasi
+/// agar bisa dibungkus satu transaksi dengan `upsert_contract` (F2c).
+#[allow(clippy::too_many_arguments)]
+fn transition_inner(
+    conn: &Connection,
+    ws: &str,
+    ticket_id: &str,
+    to: TicketState,
+    actor: Actor,
+    actor_id: Option<&str>,
+    reason: &str,
+    now: i64,
+) -> Result<Ticket, TicketError> {
+    let t = get_ticket(conn, ws, ticket_id)?.ok_or(TicketError::NotFound)?;
+    let from = TicketState::parse(&t.state).ok_or(TicketError::NotFound)?;
+    if !can_transition(from, to, actor) {
+        return Err(TicketError::InvalidTransition {
+            from: from.as_str().to_string(),
+            to: to.as_str().to_string(),
+        });
+    }
+    let owner = match to {
+        TicketState::Open => None,
+        _ => t.owner_agent.clone(),
+    };
+    conn.execute(
+        "UPDATE tickets SET state = ?1, owner_agent = ?2, updated_at = ?3
+         WHERE workspace_id = ?4 AND id = ?5",
+        params![to.as_str(), owner, now, ws, ticket_id],
+    )
+    .map_err(|e| from_db(db_err(e)))?;
+    audit(
+        conn,
+        if actor == Actor::System {
+            "system"
+        } else {
+            "oauth"
+        },
+        actor_id,
+        "ticket.transition",
+        Some(ws),
+        Some("ticket"),
+        Some(ticket_id),
+        &serde_json::json!({
+            "from": from.as_str(), "to": to.as_str(), "reason": reason
+        })
+        .to_string(),
+        now,
+    )?;
+    get_ticket(conn, ws, ticket_id)?.ok_or(TicketError::NotFound)
 }
 
 fn commit_or_rollback<T>(
@@ -544,7 +558,22 @@ fn upsert_contract_inner(
     let tx = conn
         .unchecked_transaction()
         .map_err(|e| from_db(db_err(e)))?;
-    tx.execute(
+    let contract = upsert_contract_tx(&tx, ws, ticket_id, write, now)?;
+    tx.commit().map_err(|e| from_db(db_err(e)))?;
+    Ok(contract)
+}
+
+/// Inti upsert kontrak + audit tanpa manajemen transaksi. Dipakai
+/// `upsert_contract_inner` dan `commit_contract_change` (upsert + propagasi
+/// dalam satu transaksi; F2c).
+fn upsert_contract_tx(
+    conn: &Connection,
+    ws: &str,
+    ticket_id: &str,
+    write: &ContractWrite<'_>,
+    now: i64,
+) -> Result<Contract, TicketError> {
+    conn.execute(
         "INSERT INTO ticket_contracts
              (workspace_id, ticket_id, symbol, kind, signature_json, public_hash, version)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)
@@ -560,7 +589,7 @@ fn upsert_contract_inner(
         ],
     )
     .map_err(|e| from_db(db_err(e)))?;
-    tx.execute(
+    conn.execute(
         "UPDATE tickets SET plan_version = plan_version + 1,
              contract_mutations = contract_mutations + 1, updated_at = ?1
          WHERE workspace_id = ?2 AND id = ?3",
@@ -568,7 +597,7 @@ fn upsert_contract_inner(
     )
     .map_err(|e| from_db(db_err(e)))?;
     audit(
-        &tx,
+        conn,
         "oauth",
         None,
         "ticket.contract_changed",
@@ -579,8 +608,7 @@ fn upsert_contract_inner(
         now,
     )?;
     let contract =
-        get_contract(&tx, ws, ticket_id, write.symbol)?.ok_or(TicketError::ContractNotFound)?;
-    tx.commit().map_err(|e| from_db(db_err(e)))?;
+        get_contract(conn, ws, ticket_id, write.symbol)?.ok_or(TicketError::ContractNotFound)?;
     Ok(contract)
 }
 
@@ -868,7 +896,7 @@ pub fn apply_propagation(
             }
             PropagationAction::MarkUnfinished { ticket_id, reason } => {
                 // sistem menyetel unfinished (dari review/done) + notice
-                transition(
+                transition_inner(
                     conn,
                     ws,
                     ticket_id,
@@ -903,6 +931,51 @@ pub fn apply_propagation(
         now,
     )?;
     Ok(())
+}
+
+// ---------------------------------------------------------------- commit kontrak (F2c)
+
+/// Commit perubahan kontrak tiket dalam **satu transaksi**: upsert kontrak +
+/// audit + propagasi (notice/`unfinished`) ke pemakai. Menutup celah audit
+/// F2c: kegagalan di antara upsert dan propagasi tidak lagi bisa menaikkan
+/// versi tanpa notice — keduanya atomik.
+///
+/// Mengembalikan kontrak hasil dan jumlah aksi propagasi (notice + unfinished).
+pub fn commit_contract_change(
+    conn: &Connection,
+    ws: &str,
+    ticket_id: &str,
+    write: &ContractWrite<'_>,
+    now: i64,
+) -> Result<(Contract, usize), TicketError> {
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|e| from_db(db_err(e)))?;
+    let result = (|| {
+        let contract = upsert_contract_tx(conn, ws, ticket_id, write, now)?;
+        let plan_version = get_ticket(conn, ws, ticket_id)?
+            .ok_or(TicketError::NotFound)?
+            .plan_version;
+        let refs = refs_to(conn, ws, ticket_id)?;
+        let readers = readers_of(conn, ws, ticket_id)?;
+        let actions = plan_propagation(
+            ticket_id,
+            write.symbol,
+            plan_version as u32,
+            &refs,
+            &readers,
+        );
+        apply_propagation(
+            conn,
+            ws,
+            ticket_id,
+            write.symbol,
+            plan_version,
+            &actions,
+            now,
+        )?;
+        Ok((contract, actions.len()))
+    })();
+    commit_or_rollback(conn, result)
 }
 
 // ---------------------------------------------------------------- notice
@@ -2044,5 +2117,84 @@ mod tests {
             .unwrap();
         assert_eq!(tk.plan_version, 1, "plan_version tidak naik");
         assert_eq!(tk.contract_mutations, 0, "mutasi tidak tercatat");
+    }
+
+    #[test]
+    fn commit_contract_change_satu_transaksi_dan_propagasi() {
+        let (_dir, db, now) = setup();
+        let a = with_conn(&db, |c| {
+            create_ticket(c, DEFAULT_WORKSPACE, "A", "", "[]", None, now)
+        })
+        .unwrap();
+        let b = with_conn(&db, |c| {
+            create_ticket(c, DEFAULT_WORKSPACE, "B", "", "[]", None, now)
+        })
+        .unwrap();
+
+        // B mereferensikan foo() milik A.
+        with_conn(&db, |c| {
+            upsert_contract(c, DEFAULT_WORKSPACE, &a.id, "foo", "function", "{}", now)
+        })
+        .unwrap();
+        with_conn(&db, |c| {
+            add_ref(c, DEFAULT_WORKSPACE, &b.id, &a.id, "foo", "", now)
+        })
+        .unwrap();
+
+        let write = ContractWrite {
+            symbol: "foo",
+            kind: "function",
+            signature_json: r#"{"return":"i64"}"#,
+            public_hash: "",
+        };
+        let (contract, notified) = with_conn(&db, |c| {
+            commit_contract_change(c, DEFAULT_WORKSPACE, &a.id, &write, now + 1)
+        })
+        .unwrap();
+        assert_eq!(contract.version, 2, "versi kontrak naik");
+        assert!(notified >= 1, "pemakai B dinotice");
+
+        let notices = with_conn(&db, |c| {
+            pending_notices(c, DEFAULT_WORKSPACE, std::slice::from_ref(&b.id))
+        })
+        .unwrap();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].kind, "plan_changed");
+    }
+
+    #[test]
+    fn commit_contract_change_rollback_atomik_saat_audit_gagal() {
+        let (_dir, db, now) = setup();
+        let a = with_conn(&db, |c| {
+            create_ticket(c, DEFAULT_WORKSPACE, "A", "", "[]", None, now)
+        })
+        .unwrap();
+
+        // Rusak audit_log agar tulis audit gagal di tengah transaksi gabungan.
+        with_conn(&db, |c| c.execute_batch("DROP TABLE audit_log;")).unwrap();
+
+        let write = ContractWrite {
+            symbol: "foo",
+            kind: "function",
+            signature_json: "{}",
+            public_hash: "",
+        };
+        let err = with_conn(&db, |c| {
+            commit_contract_change(c, DEFAULT_WORKSPACE, &a.id, &write, now)
+        })
+        .unwrap_err();
+        assert!(matches!(err, TicketError::Db(_)), "harus error DB: {err}");
+
+        // Rollback: kontrak tidak tersimpan, versi/mutasi tidak berubah.
+        assert!(
+            with_conn(&db, |c| get_contract(c, DEFAULT_WORKSPACE, &a.id, "foo"))
+                .unwrap()
+                .is_none()
+        );
+        let tk = with_conn(&db, |c| get_ticket(c, DEFAULT_WORKSPACE, &a.id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(tk.plan_version, 1);
+        assert_eq!(tk.contract_mutations, 0);
     }
 }

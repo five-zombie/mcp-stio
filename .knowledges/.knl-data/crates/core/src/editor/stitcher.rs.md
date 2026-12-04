@@ -1,0 +1,17 @@
+# crates/core/src/editor/stitcher.rs
+
+- imports: 0 exact, 0 lazy (2 specifiers unresolved)
+- `BlockEdit` (struct, line 20)
+- `StitchError` (enum, line 29)
+- `StitchError.fmt` (method, line 51)
+- `apply_edits` (function, line 82) calls 0 linked, 20 skipped (local-receiver 16, external-callee 4)
+- `stitch` (function, line 124) calls 4 linked, 29 skipped (external-callee 6, local-receiver 23)
+- `render_delta` (function, line 201)
+- `edit` (function, line 221) calls 0 linked, 6 skipped (local-receiver 6)
+- `unit_berbeda_digabung` (function, line 233) calls 1 linked, 2 skipped (local-receiver 2)
+- `unit_berbeda_tanpa_committed_sama_dengan_pending` (function, line 245) calls 1 linked, 2 skipped (local-receiver 2)
+- `unit_sama_ditolak_dengan_delta` (function, line 258) calls 1 linked, 2 skipped (local-receiver 2)
+- `offset_digeser_setelah_commit_sebelumnya` (function, line 279) calls 1 linked, 1 skipped (local-receiver 1)
+- `tumpang_tindih_unit_berbeda_ditolak` (function, line 301) calls 1 linked, 1 skipped (local-receiver 1)
+- `rentang_luar_batas_ditolak` (function, line 323) calls 1 linked, 1 skipped (local-receiver 1)
+- `apply_edits_menolak_tumpang_tindih` (function, line 336) calls 1 linked, 1 skipped (local-receiver 1)

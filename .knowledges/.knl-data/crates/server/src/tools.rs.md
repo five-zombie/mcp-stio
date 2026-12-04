@@ -12,16 +12,16 @@
 - `ToolRuntime.queue_depth` (method, line 163) calls 0 linked, 4 skipped (local-receiver 4)
 - `ToolRuntime.execute_sync` (method, line 169) calls 5 linked, 17 skipped (ambiguous-callee 2, local-receiver 14, external-callee 1)
 - `ToolRuntime.call` (method, line 211) calls 10 linked, 42 skipped (local-receiver 36, ambiguous-callee 1, external-callee 5)
-- `ToolRuntime.dispatch_args` (method, line 295) calls 66 linked, 184 skipped (local-receiver 130, ambiguous-callee 1, external-callee 53)
-- `pending_notices_for` (function, line 728) calls 2 linked, 14 skipped (local-receiver 13, external-callee 1)
-- `notice_json` (function, line 743)
-- `fail` (function, line 754) calls 2 linked, 1 skipped (local-receiver 1)
-- `short_id` (function, line 761) calls 0 linked, 3 skipped (local-receiver 3)
-- `now_ms` (function, line 768) calls 0 linked, 5 skipped (local-receiver 4, external-callee 1)
-- `runtime` (function, line 784) calls 2 linked, 14 skipped (local-receiver 13, external-callee 1)
-- `call` (function, line 801) calls 1 linked, 1 skipped (local-receiver 1)
-- `call_err` (function, line 811) calls 1 linked, 1 skipped (local-receiver 1)
-- `new_ticket` (function, line 821) calls 1 linked, 3 skipped (local-receiver 3)
-- `semantic_gate_menjaga_versi_saat_refactor_internal` (function, line 827) calls 5 linked, 0 skipped
-- `jalur_eksplisit_selalu_menaikkan_versi` (function, line 862) calls 4 linked, 0 skipped
-- `contract_source_simbol_tidak_ditemukan_error_eksplisit` (function, line 883) calls 3 linked, 0 skipped
+- `ToolRuntime.dispatch_args` (method, line 295) calls 59 linked, 180 skipped (local-receiver 126, ambiguous-callee 1, external-callee 53)
+- `pending_notices_for` (function, line 695) calls 2 linked, 14 skipped (local-receiver 13, external-callee 1)
+- `notice_json` (function, line 710)
+- `fail` (function, line 721) calls 2 linked, 1 skipped (local-receiver 1)
+- `short_id` (function, line 728) calls 0 linked, 3 skipped (local-receiver 3)
+- `now_ms` (function, line 735) calls 0 linked, 5 skipped (local-receiver 4, external-callee 1)
+- `runtime` (function, line 751) calls 2 linked, 14 skipped (local-receiver 13, external-callee 1)
+- `call` (function, line 768) calls 1 linked, 1 skipped (local-receiver 1)
+- `call_err` (function, line 778) calls 1 linked, 1 skipped (local-receiver 1)
+- `new_ticket` (function, line 788) calls 1 linked, 3 skipped (local-receiver 3)
+- `semantic_gate_menjaga_versi_saat_refactor_internal` (function, line 794) calls 5 linked, 0 skipped
+- `jalur_eksplisit_selalu_menaikkan_versi` (function, line 829) calls 4 linked, 0 skipped
+- `contract_source_simbol_tidak_ditemukan_error_eksplisit` (function, line 850) calls 3 linked, 0 skipped

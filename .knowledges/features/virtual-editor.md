@@ -1,9 +1,10 @@
 # Virtual Editor
 
-- **Status:** Draft — F2b (buffer + journal SSD) selesai
+- **Status:** Draft — F2c (stitcher + quiesce + commit pipeline) selesai
 - **PRD:** FR-2, FR-4
 - **Fase:** 2
 - **Implementasi F2b:** `mcp-studio-core::editor::buffer` (`BufferStore`, D18)
+- **Implementasi F2c:** `mcp-studio-core::editor::{stitcher, gate, commit}` (`BlockEdit`, `QuiesceGate`, `CommitPipeline`, D17)
 
 Editor in-memory berbasis AST yang menggabungkan perubahan agen secara aman.
 
@@ -50,6 +51,13 @@ Modul `mcp-studio-core::editor::buffer`:
 
 Format journal: NDJSON append-only, permission `0600`. Record `base` menyimpan `path` + hash trunk; record `op` menyimpan `seq`, `path`, `start`, `end`, `repl`. Isi RAM = trunk + op yang diterapkan berurutan; di disk hanya delta — tidak ada dua sumber kebenaran. Op delta **tidak** dimirror di RAM (journal = satu-satunya sumber delta), sehingga `evict` benar-benar melepas memori; hanya `next_seq` yang disimpan untuk kelanjutan penomoran. Trunk berubah (hash beda) → `TrunkChanged`. Ekor tornado (baris terakhir tanpa newline penutup akibat crash di tengah `write_all`) diabaikan saat muat agar op yang sudah ter-fsync tetap pulih; baris lengkap yang tidak valid → `CorruptJournal`. Kombinasi mana pun tidak pernah menyentuh trunk.
 
+## Implementasi F2c (stitcher + quiesce + commit)
+
+- `mcp-studio-core::editor::stitcher` — murni, tanpa I/O. `BlockEdit` menyatakan penggantian rentang byte trunk-relatif dengan `block` sebagai identitas unit AST. `stitch(base, committed, pending)` menggabungkan edit unit berbeda (offset digeser mengikuti insert/delete `committed`), menolak unit yang sama dengan `StitchError::Conflict { delta }` (materi rebase), dan menolak byte tumpang tindih antar unit (`Overlap`).
+- `mcp-studio-core::editor::gate` — `QuiesceGate` per berkas, state machine murni (waktu eksplisit). `begin` mengambil hold atau menunggu (`Deferred`); selama hold `access` edit/read → `Blocked` dan dicatat; `finish` melepas hold, melanjutkan akses tertahan, mempromosikan commit yang menunggu; `expire` melepas hold yang lewat deadline. Berkas berbeda independen.
+- `mcp-studio-core::editor::commit` — `CommitPipeline`: `begin` hold → `preflight` (closure; validasi nyata F2d) → `stitch` → `publish_atomic` (file sementara + `fsync` + `rename`, fsync direktori) → lepas hold → `discard` buffer tiket. Gagal preflight/stitch tunduk aturan: hold dilepas, trunk tidak tersentuh, buffer tetap. Path traversal (`..`, absolut) ditolak.
+- `commit_contract_change` (`mcp-studio-storage::tickets`) — upsert kontrak + audit + propagasi (`plan_propagation` → notice/`unfinished`) dalam **satu transaksi**; menutup celah audit F2a/F2b: kegagalan di antara keduanya tidak bisa lagi menaikkan versi tanpa notice.
+
 ## Siklus commit (quiesce)
 
 Commit bukan tulis langsung; ia melewati state tunggu agar gabungan atomik dan konsisten:
@@ -94,20 +102,20 @@ commit.request → waiting (idle) → quiesce (hold edit/read) → preflight
 
 ## Acceptance criteria
 
-- [ ] Dua simbol berbeda di satu file tergabung benar.
-- [ ] Konflik simbol yang sama menghasilkan penolakan yang jelas.
-- [ ] Preflight mencegah kode tidak valid masuk trunk.
+- [x] Dua simbol berbeda di satu file tergabung benar. _(F2c: `stitcher::stitch`)_
+- [x] Konflik simbol yang sama menghasilkan penolakan yang jelas. _(F2c: `StitchError::Conflict` + delta rebase)_
+- [ ] Preflight mencegah kode tidak valid masuk trunk. _(hook `CommitPipeline` ada di F2c; validasi nyata di F2d)_
 - [ ] Branch gagal dibuang tanpa residu.
 - [ ] Rename memperbarui referensi dan menolak jika ambigu.
-- [ ] Commit bersifat atomik: sukses semua atau tidak sama sekali.
-- [ ] Edit/read pada file terdampak ditahan selama quiesce dan dilanjutkan setelah publish; tidak ada yang melihat trunk setengah jadi.
-- [ ] Hold berdeadline; melebihi deadline menghasilkan error, bukan deadlock.
-- [ ] Commit file berbeda berjalan paralel tanpa saling menahan.
+- [x] Commit bersifat atomik: sukses semua atau tidak sama sekali. _(F2c: temp+rename; preflight/konflik batal tanpa menyentuh trunk)_
+- [x] Edit/read pada file terdampak ditahan selama quiesce dan dilanjutkan setelah publish; tidak ada yang melihat trunk setengah jadi. _(F2c: `QuiesceGate`)_
+- [x] Hold berdeadline; melebihi deadline menghasilkan error, bukan deadlock. _(F2c: `QuiesceGate::expire`)_
+- [x] Commit file berbeda berjalan paralel tanpa saling menahan. _(F2c: gate per berkas)_
 - [x] Restart di tengah pekerjaan: buffer di-rekonstruksi dari trunk + journal; tidak ada edit hilang. _(F2b)_
 - [x] Buffer idle di-evict lalu dimuat ulang; hasil edit identik, tidak ada perubahan diam-diam. _(F2b)_
 - [x] Anggaran RAM terlampaui → evict LRU; buffer quiesce tidak pernah di-evict (pin). _(F2b)_
 - [x] Journal korup ditolak dengan error jelas; ekor tornado (baris terakhir tanpa newline) diabaikan agar op ter-fsync tetap pulih; trunk tidak pernah tersentuh. _(F2b)_
-- [x] Commit sukses → journal tiket dibuang tanpa sisa file. _(F2b: `discard`; pemanggilan dari commit di F2c)_
+- [x] Commit sukses → journal tiket dibuang tanpa sisa file. _(F2c: `CommitPipeline` memanggil `discard` setelah publish)_
 
 ## Telemetri
 

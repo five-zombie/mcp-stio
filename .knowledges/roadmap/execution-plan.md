@@ -88,7 +88,7 @@ selesai → commit → gate kecil → baru lanjut. Gate G2 dipecah mengikuti ini
 
 **Gap audit F2a/F2b (dicatat dengan rencana, bukan setengah jadi):**
 
-- Propagasi kontrak (`apply_propagation`) belum satu transaksi dengan `upsert_contract`; kegagalan di antara keduanya bisa menaikkan versi tanpa notice → dibungkus saat F2c (commit pipeline).
+- Propagasi kontrak (`apply_propagation`) kini satu transaksi dengan `upsert_contract` lewat `commit_contract_change` (F2c) — kegagalan di antaranya tidak lagi bisa menaikkan versi tanpa notice.
 - Metrik buffer (aktif vs evicted, ukuran journal, latensi restore) belum ada → F4 (observability).
 - ~~`ticket.contract` dengan `source` untuk simbol tak ditemukan/privat diam-diam tanpa `public_hash`~~ → **selesai di audit F2**: simbol tak ditemukan → error `symbol_not_found`; simbol privat tetap tanpa hash (memang tak punya kontrak publik).
 - Benchmark buffer/anggaran RAM (NFR-2) belum dijalankan → F8 (hardening).

@@ -511,51 +511,18 @@ impl ToolRuntime {
                 )
                 .map_err(fail)?;
 
-                let contract = match &public_hash {
-                    Some(h) => repo::upsert_contract_hashed(
-                        conn,
-                        DEFAULT_WORKSPACE,
-                        &tid,
-                        &repo::ContractWrite {
-                            symbol: &symbol,
-                            kind: &kind,
-                            signature_json: &signature,
-                            public_hash: h,
-                        },
-                        now,
-                    )
-                    .map_err(fail)?,
-                    None => repo::upsert_contract(
-                        conn,
-                        DEFAULT_WORKSPACE,
-                        &tid,
-                        &symbol,
-                        &kind,
-                        &signature,
-                        now,
-                    )
-                    .map_err(fail)?,
+                // Upsert kontrak + propagasi (notice/`unfinished`) dalam satu
+                // transaksi (F2c): kegagalan di antaranya tidak boleh menaikkan
+                // versi tanpa notice.
+                let write = repo::ContractWrite {
+                    symbol: &symbol,
+                    kind: &kind,
+                    signature_json: &signature,
+                    public_hash: public_hash.as_deref().unwrap_or(""),
                 };
-                let plan_version = repo::get_ticket(conn, DEFAULT_WORKSPACE, &tid)
-                    .map_err(fail)?
-                    .ok_or_else(|| ToolFailure::new("not_found", "tiket hilang"))?
-                    .plan_version;
-
-                // Plan hidup: propagasi ke pemakai formal + read-edge (D23).
-                let refs = repo::refs_to(conn, DEFAULT_WORKSPACE, &tid).map_err(fail)?;
-                let readers = repo::readers_of(conn, DEFAULT_WORKSPACE, &tid).map_err(fail)?;
-                let actions =
-                    domain::plan_propagation(&tid, &symbol, plan_version as u32, &refs, &readers);
-                repo::apply_propagation(
-                    conn,
-                    DEFAULT_WORKSPACE,
-                    &tid,
-                    &symbol,
-                    plan_version,
-                    &actions,
-                    now,
-                )
-                .map_err(fail)?;
+                let (contract, notified) =
+                    repo::commit_contract_change(conn, DEFAULT_WORKSPACE, &tid, &write, now)
+                        .map_err(fail)?;
 
                 // Ping-pong breaker (D24).
                 let events = repo::recent_contract_mutations(
@@ -580,7 +547,7 @@ impl ToolRuntime {
                 }
 
                 Ok(
-                    json!({ "contract_version": contract.version, "version_bumped": true, "plan_version_propagated": true, "notified": actions.len() }),
+                    json!({ "contract_version": contract.version, "version_bumped": true, "plan_version_propagated": true, "notified": notified }),
                 )
             }
             "ticket.ref" => {
