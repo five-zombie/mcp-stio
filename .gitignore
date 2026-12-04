@@ -18,3 +18,8 @@ master.key
 .DS_Store
 Thumbs.db
 *.swp
+
+# Knowledge base & docs agen (lokal, tidak di-track)
+.knowledges/
+AGENTS.md
+.agents/skills/knl-view/
