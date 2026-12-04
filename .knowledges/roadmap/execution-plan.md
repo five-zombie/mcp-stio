@@ -217,6 +217,8 @@ selesai → commit → gate kecil → baru lanjut. Gate G2 dipecah mengikuti ini
 
 Gate yang gagal menghentikan fase berikutnya dan memicu revisi desain, bukan menunda tanpa keputusan.
 
+**Status gate:** G2c (F2c) **lulus** — divalidasi `crates/core/tests/two_agent_commit.rs`: simbol berbeda di satu berkas tergabung (urutan commit independen), simbol sama ditolak first-committer-wins dengan delta rebase, replay 100× deterministik, dan quiesce menahan baca berkas yang sama tanpa memblokir commit berkas lain (trunk tidak setengah jadi).
+
 ## 5. Risiko utama
 
 | Risiko | Dampak | Mitigasi |

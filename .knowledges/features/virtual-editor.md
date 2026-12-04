@@ -58,6 +58,8 @@ Format journal: NDJSON append-only, permission `0600`. Record `base` menyimpan `
 - `mcp-studio-core::editor::commit` — `CommitPipeline`: `begin` hold → `preflight` (closure; validasi nyata F2d) → `stitch` → `publish_atomic` (file sementara + `fsync` + `rename`, fsync direktori) → lepas hold → `discard` buffer tiket. Gagal preflight/stitch tunduk aturan: hold dilepas, trunk tidak tersentuh, buffer tetap. Path traversal (`..`, absolut) ditolak.
 - `commit_contract_change` (`mcp-studio-storage::tickets`) — upsert kontrak + audit + propagasi (`plan_propagation` → notice/`unfinished`) dalam **satu transaksi**; menutup celah audit F2a/F2b: kegagalan di antara keduanya tidak bisa lagi menaikkan versi tanpa notice.
 
+Validasi G2c: `crates/core/tests/two_agent_commit.rs` menjalankan dua agen pada satu berkas — simbol berbeda tergabung (hasil tidak bergantung urutan), simbol sama ditolak dengan delta, replay 100× deterministik, serta quiesce menahan baca berkas yang sama tanpa memblokir commit berkas lain.
+
 ## Siklus commit (quiesce)
 
 Commit bukan tulis langsung; ia melewati state tunggu agar gabungan atomik dan konsisten:
