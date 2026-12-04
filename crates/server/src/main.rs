@@ -1,18 +1,16 @@
-//! Entry point Fase 0 (T-0.1..T-0.6):
+//! Entry point Fase 1 (T-0.x + T-1.x):
 //!   1. load config (default → file → env → CLI) + validasi
 //!   2. logging terstruktur
 //!   3. SQLite: open WAL + migration runner + backup pra-migrasi
 //!   4. secret service: master key (env → file 0600 → create)
-//!   5. control plane :8787 dengan GET /healthz (tanpa auth)
-//!   6. MCP listener :9845 dengan POST /mcp initialize (JSON-RPC 2.0)
-//!
-//! DoD Fase 0: binary start, jawab initialize, tolak config tidak valid,
-//! migrasi berjalan dengan backup.
+//!   5. tool queue (T-1.2–T-1.4) + registry (T-1.1)
+//!   6. control plane :8787 (healthz + metrics) + MCP listener :9845
 
 mod config;
 mod http;
 mod logging;
 mod mcp;
+mod tools;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -29,7 +27,6 @@ pub const VERSION: &str = "0.1.0";
 fn main() {
     let owned_args: Vec<String> = std::env::args().skip(1).collect();
 
-    // --help
     if owned_args.iter().any(|a| a == "-h" || a == "--help") {
         print!("{USAGE}", USAGE = config::USAGE);
         return;
@@ -126,11 +123,15 @@ async fn run(cfg: config::Config, env: EnvLookup) {
             int_field("version", i64::from(master_key.version)),
         ],
     );
-    // Fase 0: AEAD siap dipakai; tabel secrets datang dengan migrasi F3.
+    // Fase 1: AEAD dipakai mulai F3 untuk secret tabel; skema sudah siap.
     drop(master_key);
 
+    // tool runtime + queue (T-1.1..T-1.4)
+    let runtime = tools::ToolRuntime::new(database, i64::from(cfg.mcp_timeout_ms));
+    runtime.start_queue();
+
     // state + routers
-    let state = http::build_state(&cfg);
+    let state = http::build_state(&cfg, runtime);
 
     let control_addr = config::bind_address(&cfg.control_plane_host, cfg.control_plane_port)
         .expect("control plane bind address tidak valid");
@@ -189,7 +190,6 @@ async fn run(cfg: config::Config, env: EnvLookup) {
         ],
     );
 
-    // Control plane dan data plane berjalan paralel; proses mati bersama.
     tokio::select! {
         r = axum::serve(control_listener, control_app) => {
             if let Err(e) = r {

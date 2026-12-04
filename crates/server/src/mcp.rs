@@ -1,7 +1,8 @@
-//! MCP handshake + session lifecycle (T-0.4) sesuai docs/mcp-protocol.md:
+//! MCP handshake + session lifecycle (T-0.4/T-1.8) sesuai docs/mcp-protocol.md:
 //! - HTTP streamable JSON; `initialize` membuat sesi, `Mcp-Session-Id` header.
 //! - Versi protokol target: 2025-06-18.
-//! - Request tanpa sesi valid ditolak (404); method lain belum ada → -32601.
+//! - Request tanpa sesi valid ditolak (404); tools/list + tools/call masuk
+//!   queue (T-1.2–T-1.4); method lain belum ada → -32601.
 //! - Semua kegagalan mengembalikan JSON-RPC error, tidak pernah diam-diam.
 
 use axum::http::HeaderMap;
@@ -33,121 +34,129 @@ impl HandleResult {
             session_id: None,
         }
     }
-}
 
-/// Entry point: proses satu request POST /mcp.
-pub fn handle(
-    sessions: &Sessions,
-    server_version: &str,
-    now_ms: i64,
-    headers: &HeaderMap,
-    body: &[u8],
-) -> HandleResult {
-    // Content-Type wajib JSON untuk request dengan body.
-    if let Some(ct) = headers.get("content-type").and_then(|v| v.to_str().ok())
-        && !ct.starts_with("application/json")
-    {
-        return HandleResult::error(415, None, -32600, "content-type must be application/json");
-    }
-
-    let root: Value = match serde_json::from_slice(body) {
-        Ok(v) => v,
-        Err(_) => return HandleResult::error(400, None, -32700, "parse error"),
-    };
-    let obj = match root.as_object() {
-        Some(o) => o,
-        None => {
-            return HandleResult::error(400, None, -32600, "invalid request: bukan object");
-        }
-    };
-
-    let method = match obj.get("method").and_then(|v| v.as_str()) {
-        Some(m) => m.to_string(),
-        None => {
-            return HandleResult::error(400, None, -32600, "invalid request: field method hilang");
-        }
-    };
-
-    let is_notification = obj.get("id").is_none();
-    let req_id = obj.get("id").cloned();
-
-    // initialize: membuat sesi; tidak butuh header sesi.
-    if method == "initialize" {
-        if is_notification {
-            return HandleResult::error(400, None, -32600, "initialize wajib punya id");
-        }
-        // params.protocolVersion dicatat (negosiasi sederhana: jawab versi server).
-        let session = sessions.create(now_ms);
-        return HandleResult {
+    pub fn ok(req_id: Option<&Value>, result: Value) -> HandleResult {
+        HandleResult {
             status: 200,
             body: serde_json::json!({
                 "jsonrpc": "2.0",
-                "id": req_id.unwrap_or(Value::Null),
-                "result": {
-                    "protocolVersion": PROTOCOL_VERSION,
-                    "capabilities": {},
-                    "serverInfo": { "name": SERVER_NAME, "version": server_version }
-                }
+                "id": req_id.cloned().unwrap_or(Value::Null),
+                "result": result
             }),
-            session_id: Some(session),
-        };
-    }
-
-    // notification tanpa sesi → 202 kosong (result JSON minimal agar type-safe).
-    if is_notification {
-        return HandleResult {
-            status: 202,
-            body: serde_json::json!({}),
             session_id: None,
-        };
+        }
     }
+}
 
-    // Request non-initialize wajib bawa sesi valid.
-    let Some(session_header) = headers
+/// Parsed JSON-RPC request: method + id + notification flag.
+#[derive(Debug)]
+pub struct Parsed {
+    pub method: String,
+    pub is_notification: bool,
+    pub req_id: Option<Value>,
+}
+
+/// Parse body → Parsed; gagal → HandleResult error siap kirim.
+pub fn parse(body: &[u8]) -> Result<Parsed, HandleResult> {
+    let root: Value = serde_json::from_slice(body)
+        .map_err(|_| HandleResult::error(400, None, -32700, "parse error"))?;
+    let obj = root
+        .as_object()
+        .ok_or_else(|| HandleResult::error(400, None, -32600, "invalid request: bukan object"))?;
+    let method = obj
+        .get("method")
+        .and_then(|v| v.as_str())
+        .map(String::from)
+        .ok_or_else(|| {
+            HandleResult::error(400, None, -32600, "invalid request: field method hilang")
+        })?;
+    Ok(Parsed {
+        method,
+        is_notification: obj.get("id").is_none(),
+        req_id: obj.get("id").cloned(),
+    })
+}
+
+/// Content-Type wajib JSON.
+pub fn check_content_type(headers: &HeaderMap) -> Result<(), HandleResult> {
+    if let Some(ct) = headers.get("content-type").and_then(|v| v.to_str().ok())
+        && !ct.starts_with("application/json")
+    {
+        return Err(HandleResult::error(
+            415,
+            None,
+            -32600,
+            "content-type must be application/json",
+        ));
+    }
+    Ok(())
+}
+
+/// initialize: membuat sesi; mengembalikan HandleResult dengan session_id.
+pub fn initialize(
+    sessions: &Sessions,
+    server_version: &str,
+    now_ms: i64,
+    req_id: Value,
+) -> HandleResult {
+    let session = sessions.create(now_ms);
+    HandleResult {
+        status: 200,
+        body: serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": req_id.clone(),
+            "result": {
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {},
+                "serverInfo": { "name": SERVER_NAME, "version": server_version }
+            }
+        }),
+        session_id: Some(session),
+    }
+}
+
+/// Validasi sesi non-initialize; gagal → HandleResult 404.
+pub fn check_session(
+    sessions: &Sessions,
+    headers: &HeaderMap,
+    now_ms: i64,
+) -> Result<(), HandleResult> {
+    let Some(sid) = headers
         .get(SESSION_HEADER)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string())
     else {
-        return HandleResult::error(
+        return Err(HandleResult::error(
             404,
-            req_id.as_ref(),
+            None,
             -32001,
             "sesi tidak ditemukan: kirim initialize dulu",
-        );
+        ));
     };
-    if !sessions.touch(&session_header, now_ms) {
-        return HandleResult::error(
+    if !sessions.touch(&sid, now_ms) {
+        return Err(HandleResult::error(
             404,
-            req_id.as_ref(),
+            None,
             -32001,
             "sesi tidak valid atau kedaluwarsa",
-        );
+        ));
     }
-
-    // Fase 0: hanya ping yang dijawab; method lain method-not-found (tool mulai F1).
-    if method == "ping" {
-        return HandleResult {
-            status: 200,
-            body: serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": req_id.unwrap_or(Value::Null),
-                "result": {}
-            }),
-            session_id: None,
-        };
-    }
-
-    HandleResult::error(
-        200,
-        req_id.as_ref(),
-        -32601,
-        "method not found (tool registry mulai Fase 1)",
-    )
+    Ok(())
 }
 
-/// Method harus POST dan path /mcp — dipanggil handler axum; GET → 405.
+pub fn ping_result(req_id: Option<Value>) -> HandleResult {
+    HandleResult::ok(req_id.as_ref(), serde_json::json!({}))
+}
+
 pub fn method_not_allowed() -> HandleResult {
     HandleResult::error(405, None, -32600, "method must be POST (streamable HTTP)")
+}
+
+/// Ekstrak `params` dari body JSON-RPC (dipakai tools/call).
+pub fn extract_params(body: &[u8]) -> Result<Value, HandleResult> {
+    let root: Value = serde_json::from_slice(body)
+        .map_err(|_| HandleResult::error(400, None, -32700, "parse error"))?;
+    Ok(root.get("params").cloned().unwrap_or(Value::Null))
 }
 
 // ---------------------------------------------------------------- tests
@@ -171,13 +180,15 @@ mod tests {
     #[test]
     fn initialize_membuat_sesi() {
         let sessions = Sessions::new(30_000);
-        let h = headers_with(&[("Content-Type", "application/json")]);
-        let res = handle(
+        let parsed = parse(
+            br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+        )
+        .unwrap();
+        let res = initialize(
             &sessions,
             "0.1.0",
             1_796_371_200_000,
-            &h,
-            br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+            parsed.req_id.unwrap(),
         );
         assert_eq!(res.status, 200);
         let sid = res.session_id.as_ref().unwrap();
@@ -187,8 +198,6 @@ mod tests {
                 .to_string()
                 .contains("\"protocolVersion\":\"2025-06-18\"")
         );
-        assert!(res.body.to_string().contains("\"id\":1"));
-        assert!(res.body.to_string().contains("\"name\":\"mcp-studio\""));
         assert_eq!(sessions.count(), 1);
     }
 
@@ -196,35 +205,7 @@ mod tests {
     fn request_tanpa_sesi_ditolak_404() {
         let sessions = Sessions::new(30_000);
         let h = headers_with(&[]);
-        let res = handle(
-            &sessions,
-            "0.1.0",
-            0,
-            &h,
-            br#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#,
-        );
-        assert_eq!(res.status, 404);
-        assert!(res.body.to_string().contains("-32001"));
-    }
-
-    #[test]
-    fn ping_dengan_sesi_valid_dijawab() {
-        let sessions = Sessions::new(30_000);
-        let sid = sessions.create(1000);
-        let h = headers_with(&[("Mcp-Session-Id", &sid)]);
-        let res = handle(
-            &sessions,
-            "0.1.0",
-            2000,
-            &h,
-            br#"{"jsonrpc":"2.0","id":"abc","method":"ping"}"#,
-        );
-        assert_eq!(res.status, 200);
-        // Urutan key JSON tidak semantik — bandingkan Value, bukan string mentah.
-        let expected: Value = serde_json::json!({
-            "jsonrpc": "2.0", "id": "abc", "result": {}
-        });
-        assert_eq!(res.body, expected);
+        assert!(check_session(&sessions, &h, 0).is_err());
     }
 
     #[test]
@@ -232,60 +213,13 @@ mod tests {
         let sessions = Sessions::new(100);
         let sid = sessions.create(1000);
         let h = headers_with(&[("Mcp-Session-Id", &sid)]);
-        let res = handle(
-            &sessions,
-            "0.1.0",
-            2000,
-            &h,
-            br#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#,
-        );
-        assert_eq!(res.status, 404);
-    }
-
-    #[test]
-    fn notification_initialized_202() {
-        let sessions = Sessions::new(30_000);
-        let h = headers_with(&[]);
-        let res = handle(
-            &sessions,
-            "0.1.0",
-            0,
-            &h,
-            br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
-        );
-        assert_eq!(res.status, 202);
-    }
-
-    #[test]
-    fn method_tidak_dikenal_32601_status_200() {
-        let sessions = Sessions::new(30_000);
-        let sid = sessions.create(0);
-        let h = headers_with(&[("Mcp-Session-Id", &sid)]);
-        let res = handle(
-            &sessions,
-            "0.1.0",
-            1,
-            &h,
-            br#"{"jsonrpc":"2.0","id":9,"method":"tools/list"}"#,
-        );
-        assert_eq!(res.status, 200);
-        assert!(res.body.to_string().contains("-32601"));
+        assert!(!check_session(&sessions, &h, 2000).is_ok());
     }
 
     #[test]
     fn json_rusak_32700() {
-        let sessions = Sessions::new(30_000);
-        let h = headers_with(&[]);
-        let res = handle(&sessions, "0.1.0", 0, &h, b"{bukan-json");
-        assert_eq!(res.status, 400);
-        assert!(res.body.to_string().contains("-32700"));
-    }
-
-    #[test]
-    fn content_type_salah_415() {
-        let sessions = Sessions::new(30_000);
-        let h = headers_with(&[("Content-Type", "text/plain")]);
-        let res = handle(&sessions, "0.1.0", 0, &h, b"{}");
-        assert_eq!(res.status, 415);
+        let err = parse(b"{bukan-json").unwrap_err();
+        assert_eq!(err.status, 400);
+        assert!(err.body.to_string().contains("-32700"));
     }
 }

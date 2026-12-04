@@ -1,6 +1,7 @@
-//! Core (graph-state): state machine tiket, queue, editor, anti-livelock.
-//!
-//! Fase 0: hanya sesi MCP. State machine tiket + plan-hidup (D23) dan
-//! anti-livelock (D24) masuk di Fase 1 (T-1.5, T-1.9, T-1.10).
+//! Core (graph-state): state machine tiket, plan hidup (D23), anti-livelock
+//! (D24), queue. Aturan murni (pure) ditaruh di sini agar mudah dites
+//! deterministik; akses SQLite ada di crate `storage`.
 
+pub mod queue;
 pub mod sessions;
+pub mod tickets;

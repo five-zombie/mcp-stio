@@ -1,0 +1,24 @@
+# crates/server/src/http.rs
+
+- imports: 2 exact, 0 lazy (17 specifiers unresolved)
+- `AppState` (struct, line 19)
+- `SharedState` (type, line 24)
+- `build_state` (function, line 26) calls 1 linked, 1 skipped (external-callee 1)
+- `control_router` (function, line 34) calls 0 linked, 4 skipped (local-receiver 2, external-callee 2)
+- `mcp_router` (function, line 41) calls 0 linked, 4 skipped (local-receiver 2, external-callee 2)
+- `healthz` (function, line 47) calls 0 linked, 1 skipped (external-callee 1)
+- `not_found` (function, line 54) calls 0 linked, 2 skipped (local-receiver 1, external-callee 1)
+- `mcp_post` (function, line 64) calls 3 linked, 3 skipped (local-receiver 2, ambiguous-callee 1)
+- `mcp_fallback` (function, line 84) calls 2 linked, 3 skipped (local-receiver 3)
+- `to_response` (function, line 93) calls 0 linked, 11 skipped (local-receiver 8, external-callee 3)
+- `now_ms` (function, line 111) calls 0 linked, 5 skipped (local-receiver 5)
+- `app` (function, line 127) calls 3 linked, 1 skipped (local-receiver 1)
+- `send` (function, line 132) calls 1 linked, 10 skipped (local-receiver 8, external-callee 2)
+- `body_string` (function, line 143) calls 0 linked, 6 skipped (local-receiver 6)
+- `initialize_membuat_header_sesi` (function, line 149) calls 2 linked, 0 skipped
+- `ping_tanpa_sesi_404` (function, line 164) calls 1 linked, 0 skipped
+- `notification_202` (function, line 176) calls 1 linked, 0 skipped
+- `get_mcp_405` (function, line 188) calls 1 linked, 0 skipped
+- `path_lain_404` (function, line 194) calls 1 linked, 0 skipped
+- `body_terlalu_besar_413` (function, line 200) calls 3 linked, 13 skipped (local-receiver 9, external-callee 4)
+- `healthz_ok` (function, line 219) calls 4 linked, 9 skipped (local-receiver 7, external-callee 2)

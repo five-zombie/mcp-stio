@@ -9,11 +9,18 @@ use std::path::Path;
 
 use rusqlite::Connection;
 
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "baseline",
-    sql: include_str!("migrations/0001_baseline.sql"),
-}];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "baseline",
+        sql: include_str!("migrations/0001_baseline.sql"),
+    },
+    Migration {
+        version: 2,
+        name: "phase1",
+        sql: include_str!("migrations/0002_phase1.sql"),
+    },
+];
 
 pub struct Migration {
     pub version: u32,
@@ -109,7 +116,7 @@ impl std::fmt::Display for DbError {
     }
 }
 
-fn map_sql_err(e: rusqlite::Error, _sql: &str) -> DbError {
+pub(crate) fn map_sql_err(e: rusqlite::Error, _sql: &str) -> DbError {
     match e {
         rusqlite::Error::SqliteFailure(ef, msg) => match ef.code {
             rusqlite::ErrorCode::ConstraintViolation => DbError::Constraint,
@@ -238,18 +245,18 @@ mod tests {
 
         let db = Db::open(&db_path).unwrap();
 
-        // migrasi pertama: applied 1, tanpa backup (DB baru)
+        // migrasi pertama: applied 2 (baseline + phase1), tanpa backup (DB baru)
         let r1 = migrate(&db, &db_path, &backup_dir, 1_796_342_400_000).unwrap();
-        assert_eq!(r1.applied, 1);
+        assert_eq!(r1.applied, 2);
         assert_eq!(r1.from_version, 0);
-        assert_eq!(r1.to_version, 1);
+        assert_eq!(r1.to_version, 2);
         assert_eq!(r1.backup_path, None);
 
         // idempoten: kedua kali tidak melakukan apa-apa
         let r2 = migrate(&db, &db_path, &backup_dir, 1_796_342_400_001).unwrap();
         assert_eq!(r2.applied, 0);
-        assert_eq!(r2.from_version, 1);
-        assert_eq!(r2.to_version, 1);
+        assert_eq!(r2.from_version, 2);
+        assert_eq!(r2.to_version, 2);
 
         // app_meta terisi oleh baseline migration
         let v = db

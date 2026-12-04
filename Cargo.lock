@@ -446,6 +446,8 @@ version = "0.1.0"
 dependencies = [
  "hex",
  "rand",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -453,9 +455,12 @@ name = "mcp-studio-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "hex",
  "http-body-util",
  "mcp-studio-core",
  "mcp-studio-storage",
+ "rand",
+ "rusqlite",
  "serde_json",
  "tokio",
  "tower",
@@ -467,8 +472,10 @@ version = "0.1.0"
 dependencies = [
  "chacha20poly1305",
  "hex",
+ "mcp-studio-core",
  "rand",
  "rusqlite",
+ "serde_json",
  "zeroize",
 ]
 
