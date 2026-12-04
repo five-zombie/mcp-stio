@@ -1,7 +1,7 @@
 # Audit Checklist
 
 - **Status:** Accepted
-- **Dokumen terkait:** `coding-rules.md`, `testing-strategy.md`, `../AGENTS.md`, `threat-model.md`
+- **Dokumen terkait:** `AGENTS.md`, `.knowledges/coding-rules.md`, `.knowledges/docs/testing-strategy.md`, `.knowledges/docs/threat-model.md`
 - **Kapan dijalankan:** (1) sebelum menutup setiap sub-fase, (2) sebelum commit besar, (3) saat ada perubahan aturan.
 
 Prosedur audit pekerjaan terhadap aturan proyek. Semua pemeriksaan bersifat
@@ -70,7 +70,7 @@ grep -rn "master_key.key\|plaintext\|secret_value\|token_value" crates/server/sr
 | Isolasi workspace (tulis lintas ditolak) | D21, T6 |
 
 Pemeriksaan keamanan perilaku (bukan statik) diuji oleh suite di
-`testing-strategy.md` §3.3/§3.8 — audit hanya memastikan suite-nya berjalan.
+`.knowledges/docs/testing-strategy.md` §3.3/§3.8 — audit hanya memastikan suite-nya berjalan.
 
 ## 4. Skill audit — audit mendalam per domain
 

@@ -164,7 +164,7 @@ pub fn create_ticket(
         Some(&id),
         &format!(r#"{{"title":{}}}"#, serde_json_string(title)),
         now,
-    );
+    )?;
     get_ticket(conn, ws, &id)?.ok_or(TicketError::NotFound)
 }
 
@@ -276,7 +276,7 @@ pub fn transition(
             })
             .to_string(),
             now,
-        );
+        )?;
         get_ticket(conn, ws, ticket_id)?.ok_or(TicketError::NotFound)
     })();
     commit_or_rollback(conn, result)
@@ -354,7 +354,7 @@ pub fn try_claim(
             Some(ticket_id),
             "{}",
             now,
-        );
+        )?;
         get_ticket(conn, ws, ticket_id)
     })();
     commit_or_rollback(conn, result)
@@ -525,7 +525,7 @@ pub fn upsert_contract(
         Some(ticket_id),
         &serde_json::json!({ "symbol": symbol, "kind": kind }).to_string(),
         now,
-    );
+    )?;
     get_contract(conn, ws, ticket_id, symbol)?.ok_or(TicketError::ContractNotFound)
 }
 
@@ -653,7 +653,7 @@ pub fn add_ref(
         &serde_json::json!({ "ref": ref_ticket_id, "symbol": symbol, "baseline": baseline })
             .to_string(),
         now,
-    );
+    )?;
     Ok(())
 }
 
@@ -826,7 +826,7 @@ pub fn apply_propagation(
         Some(changed_ticket),
         &serde_json::json!({ "symbol": changed_symbol, "new_version": new_version, "actions": actions.len() }).to_string(),
         now,
-    );
+    )?;
     Ok(())
 }
 
@@ -1058,7 +1058,7 @@ pub fn freeze_ping_pong(
         Some(a),
         &serde_json::json!({ "pair": [a, b] }).to_string(),
         now,
-    );
+    )?;
     Ok(())
 }
 
@@ -1173,13 +1173,17 @@ pub fn audit(
     target_id: Option<&str>,
     metadata_json: &str,
     now: i64,
-) {
+) -> Result<(), DbError> {
     let id = new_id("a");
-    let _ = conn.execute(
+    conn.execute(
         "INSERT INTO audit_log (id, actor_type, actor_id, action, workspace_id, target_type, target_id, ip, metadata_json, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9)",
         params![id, actor_type, actor_id, action, workspace_id, target_type, target_id, metadata_json, now],
-    );
+    )
+    .map(|_| ())
+    // Audit trail append-only (T10): kegagalan tulis TIDAK boleh ditelan —
+    // caller menyebarluaskan sebagai bagian dari operasi yang sedang berjalan.
+    .map_err(|e| crate::db::map_sql_err(e, "audit_log"))
 }
 
 // ---------------------------------------------------------------- tests
@@ -1743,7 +1747,8 @@ mod tests {
                     &serde_json::json!({ "triggered_by": trigger }).to_string(),
                     now + i,
                 )
-            });
+            })
+            .unwrap();
         }
         let events = with_conn(&db, |c| {
             recent_contract_mutations(c, DEFAULT_WORKSPACE, 10_000, now + 4)

@@ -6,16 +6,42 @@
       "order": 1,
       "meta": "PRD, arsitektur, konfigurasi",
       "docs": {
-        "prd.md": { "title": "PRD", "order": 1 },
-        "architecture.md": { "title": "Arsitektur", "order": 2 },
-        "mcp-protocol.md": { "title": "MCP Protocol", "order": 3 },
-        "data-model.md": { "title": "Data Model", "order": 4 },
-        "control-plane-api.md": { "title": "Control Plane API", "order": 5 },
-        "agent-interface-config.md": { "title": "Agent & Konfigurasi", "order": 6 },
-        "testing-strategy.md": { "title": "Testing Strategy", "order": 7 },
-        "threat-model.md": { "title": "Threat Model", "order": 8 },
-        "audit.md": { "title": "Audit Checklist", "order": 9 },
-        "decisions.md": { "title": "Catatan Keputusan", "order": 10 }
+        "prd.md": {
+          "title": "PRD",
+          "order": 1
+        },
+        "architecture.md": {
+          "title": "Arsitektur",
+          "order": 2
+        },
+        "mcp-protocol.md": {
+          "title": "MCP Protocol",
+          "order": 3
+        },
+        "data-model.md": {
+          "title": "Data Model",
+          "order": 4
+        },
+        "control-plane-api.md": {
+          "title": "Control Plane API",
+          "order": 5
+        },
+        "agent-interface-config.md": {
+          "title": "Agent & Konfigurasi",
+          "order": 6
+        },
+        "testing-strategy.md": {
+          "title": "Testing Strategy",
+          "order": 7
+        },
+        "threat-model.md": {
+          "title": "Threat Model",
+          "order": 8
+        },
+        "decisions.md": {
+          "title": "Catatan Keputusan",
+          "order": 9
+        }
       }
     },
     "roadmap": {
@@ -23,8 +49,14 @@
       "order": 2,
       "meta": "Arah, fase, dan exit criteria",
       "docs": {
-        "roadmap.md": { "title": "Roadmap", "order": 1 },
-        "execution-plan.md": { "title": "Execution Plan", "order": 2 }
+        "roadmap.md": {
+          "title": "Roadmap",
+          "order": 1
+        },
+        "execution-plan.md": {
+          "title": "Execution Plan",
+          "order": 2
+        }
       }
     },
     "features": {
@@ -32,23 +64,65 @@
       "order": 3,
       "meta": "Spesifikasi kapabilitas",
       "docs": {
-        "task-board.md": { "title": "Task Board", "order": 1 },
-        "virtual-editor.md": { "title": "Virtual Editor", "order": 2 },
-        "tool-call-queue.md": { "title": "Tool Call Queue", "order": 3 },
-        "symbol-integration.md": { "title": "Integrasi Simbol", "order": 4 },
-        "workspaces.md": { "title": "Workspaces", "order": 5 },
-        "dashboard-control-plane.md": { "title": "Dashboard Control Plane", "order": 6 },
-        "accounts-auth.md": { "title": "Akun & Auth", "order": 7 },
-        "security-routing.md": { "title": "Auth & Routing", "order": 8 },
-        "observability.md": { "title": "Observability", "order": 9 },
-        "tunnel-domain.md": { "title": "Tunnel & Domain", "order": 10 },
-        "proxy-gateway.md": { "title": "Proxy/Gateway", "order": 11 },
-        "multi-port-gui.md": { "title": "Multi-Port & GUI", "order": 12 }
+        "task-board.md": {
+          "title": "Task Board",
+          "order": 1
+        },
+        "virtual-editor.md": {
+          "title": "Virtual Editor",
+          "order": 2
+        },
+        "tool-call-queue.md": {
+          "title": "Tool Call Queue",
+          "order": 3
+        },
+        "symbol-integration.md": {
+          "title": "Integrasi Simbol",
+          "order": 4
+        },
+        "workspaces.md": {
+          "title": "Workspaces",
+          "order": 5
+        },
+        "dashboard-control-plane.md": {
+          "title": "Dashboard Control Plane",
+          "order": 6
+        },
+        "accounts-auth.md": {
+          "title": "Akun & Auth",
+          "order": 7
+        },
+        "security-routing.md": {
+          "title": "Auth & Routing",
+          "order": 8
+        },
+        "observability.md": {
+          "title": "Observability",
+          "order": 9
+        },
+        "tunnel-domain.md": {
+          "title": "Tunnel & Domain",
+          "order": 10
+        },
+        "proxy-gateway.md": {
+          "title": "Proxy/Gateway",
+          "order": 11
+        },
+        "multi-port-gui.md": {
+          "title": "Multi-Port & GUI",
+          "order": 12
+        }
       }
     }
   },
   "docs": {
-    "coding-rules.md": { "title": "Coding Rules", "order": 10 },
-    "documentation-rules.md": { "title": "Documentation Rules", "order": 11 }
+    "coding-rules.md": {
+      "title": "Coding Rules",
+      "order": 10
+    },
+    "documentation-rules.md": {
+      "title": "Documentation Rules",
+      "order": 11
+    }
   }
 }

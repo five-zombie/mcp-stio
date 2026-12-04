@@ -11,7 +11,6 @@ MCP Studio adalah server MCP native **Rust** untuk kolaborasi banyak agen AI pad
 - `docs/control-plane-api.md` — kontrak API dashboard/CLI: endpoint, auth, CSRF, error, operasi asinkron, idempotency.
 - `docs/decisions.md` — catatan keputusan arsitektur yang sudah dikunci dan item yang sengaja ditunda.
 - `docs/testing-strategy.md` — piramida uji, determinisme dua agen, isolasi, keamanan, fuzz, performa, dan CI matrix.
-- `docs/audit.md` — checklist audit pekerjaan: build gate, scan statik, keamanan, sinkronisasi docs, format laporan.
 - `docs/threat-model.md` — aset, trust boundary, ancaman, kontrol, dan risiko residual.
 - `docs/agent-interface-config.md` — kunci konfigurasi agen, akun, auth, secret, upstream, dan interaksinya dengan queue.
 - `roadmap/roadmap.md` — fase, deliverable, exit criteria, dan backlog.

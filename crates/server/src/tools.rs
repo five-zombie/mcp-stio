@@ -181,7 +181,13 @@ impl ToolRuntime {
             Ok(_) => {
                 self.metrics.tools_succeeded.fetch_add(1, Ordering::Relaxed);
                 let conn = mcp_studio_core::lock(&self.db);
-                let _ = repo::mark_tool_call(conn.conn(), &job.call_id, "succeeded", None, now2);
+                // Hasil tool sudah dieksekusi — kegagalan pencatatan riwayat
+                // tidak boleh mengubah jawaban agen, tetapi WAJIB terlihat:
+                // dihitung sebagai persist_errors (NFR-4 alarm), bukan ditelan.
+                if repo::mark_tool_call(conn.conn(), &job.call_id, "succeeded", None, now2).is_err()
+                {
+                    self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                }
             }
             Err(f) => {
                 self.metrics.tools_failed.fetch_add(1, Ordering::Relaxed);
@@ -191,7 +197,11 @@ impl ToolRuntime {
                     "failed"
                 };
                 let conn = mcp_studio_core::lock(&self.db);
-                let _ = repo::mark_tool_call(conn.conn(), &job.call_id, state, Some(&f.code), now2);
+                if repo::mark_tool_call(conn.conn(), &job.call_id, state, Some(&f.code), now2)
+                    .is_err()
+                {
+                    self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
         result
@@ -620,7 +630,8 @@ impl ToolRuntime {
                     Some(&t.id),
                     &json!({ "reason": reason }).to_string(),
                     now,
-                );
+                )
+                .map_err(|e| fail(TicketError::Db(e)))?;
                 // freeze via SQL langsung (state machine tidak mengatur frozen)
                 conn.execute(
                     "UPDATE tickets SET plan_frozen = 1, plan_frozen_reason = ?1, updated_at = ?2

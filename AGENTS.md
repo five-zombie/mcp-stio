@@ -62,7 +62,7 @@ berarti CI merah. Gate ini adalah definisi "selesai" untuk setiap sub-fase
 
 ## Audit (sebelum menutup sub-fase)
 
-Jalankan checklist lengkap di **`.knowledges/docs/audit.md`** — scan statik
+Jalankan checklist lengkap di **`audit.md`** (root) — scan statik
 (unwrap/panic/unsafe/`let _ =`), pemeriksaan keamanan, sinkronisasi
 dokumentasi, dan format laporan audit. Gate di atas adalah bagian pertama
 dari checklist itu.

@@ -183,7 +183,7 @@ fn to_response_with_notices(
     agent_id: &str,
 ) -> Response {
     let notices = tools::pending_notices_for(runtime, agent_id);
-    let (body, is_error) = match result {
+    let (body, _is_error) = match result {
         Ok(v) => (
             serde_json::json!({
                 "jsonrpc": "2.0",
@@ -204,7 +204,6 @@ fn to_response_with_notices(
             true,
         ),
     };
-    let _ = is_error;
     to_response(mcp::HandleResult {
         status: 200,
         body,
