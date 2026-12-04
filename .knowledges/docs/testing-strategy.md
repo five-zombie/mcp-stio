@@ -238,7 +238,10 @@ Hasil benchmark disimpan sebagai artefak CI dengan commit SHA agar regresi terli
 | --- | --- |
 | G0 | Build, config, logging, migrasi, secret, handshake lulus. |
 | G1 | Skenario dua agen deterministik dan isolasi workspace lulus. |
-| G2 | Queue, cancel, timeout, idempotency lulus. |
+| G2a | Slicing AST + kontrak per-simbol lulus (refactor internal tak menaikkan versi). |
+| G2b | Buffer restart-safe: journal → rekonstruksi tanpa kehilangan edit; evict idle benar. |
+| G2c | Stitch + quiesce deterministik: simbol beda tergabung, simbol sama ditolak, trunk tidak pernah setengah jadi. |
+| G2d | Preflight, CoW, symbol editing, reference safety lulus. |
 | G3 | Auth, bearer, OAuth PKCE, sesi, CSRF lulus. |
 | G4 | Control plane API, clone, settings read-only lulus. |
 | G5 | Tunnel/domain/CORS lulus tanpa membuka control plane. |

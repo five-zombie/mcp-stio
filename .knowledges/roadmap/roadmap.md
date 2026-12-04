@@ -9,6 +9,7 @@ Roadmap ini berorientasi fase yang dapat dikirim (shippable). Setiap fase punya 
 
 - **MVP dulu:** satu alur dua agen paralel harus terbukti sebelum fitur lanjutan.
 - **Setiap fase menghasilkan:** tidak ada fase yang hanya "infrastruktur tanpa nilai".
+- **Sub-fase kecil:** fase besar dipecah menjadi sub-fase shippable (≈ satu sesi kerja) dengan gate kecil — hasil retrospektif Fase 1.
 - **Exit criteria terukur:** bukan daftar niat.
 - **YAGNI:** fitur tanpa kebutuhan nyata tetap di backlog.
 
@@ -52,27 +53,61 @@ Roadmap ini berorientasi fase yang dapat dikirim (shippable). Setiap fase punya 
 - Queue tidak kehilangan request; semua berakhir pada status eksplisit.
 - Test integrasi dua agen lulus.
 
-## Fase 2 — Virtual Editor & Zero-Conflict
+## Fase 2 — Virtual Editor & Zero-Conflict (dipecah 4 sub-fase)
 
-**Tujuan:** mencegah konflik sebelum commit.
+**Tujuan:** mencegah konflik sebelum commit. Fase besar dipecah menjadi sub-fase
+yang masing-masing bisa di-commit dan diuji mandiri (konvensi: satu sub-fase ≈
+satu sesi kerja; gate kecil di akhir tiap sub-fase).
+
+### F2a — Slicing AST + kontrak per-simbol (T-1.6 + T-2.1)
 
 **Deliverable**
-- AST slicing untuk Zig.
-- Buffer virtual per tiket.
-- Journal delta SSD per tiket + evict buffer idle sesuai anggaran RAM (D18).
-- Stitcher: gabung blok berbeda, tolak blok sama.
-- Commit quiesce: hold edit/read per file terdampak hingga publish selesai (D17).
-- Preflight check pada buffer.
-- CoW virtual branch + drop cepat.
-- Editing berbasis simbol: ganti isi, sisip sebelum/sesudah.
-- Reference-aware safety untuk rename/hapus.
+- Binding tree-sitter (Rust) + grammar Zig; antarmuka `symbolSource`.
+- AST slicing: unit fungsi/struct/modul untuk Zig.
+- `public_contract_hash` (D24 #3): hash dari visibility pub, nama, params, return, field pub.
+- Integrasi: `ticket_contracts` kini tervalidasi terhadap AST; preflight per-simbol kena buffer.
 
 **Exit criteria**
-- Dua edit pada simbol berbeda di file yang sama tergabung benar.
-- Edit pada simbol yang sama ditolak dengan pesan rebase.
-- Tidak ada yang melihat trunk setengah jadi selama commit; hold berdeadline.
-- Branch yang gagal dibuang tanpa sisa file.
-- Test konflik deterministik lulus.
+- Simbol Zig terekstrak benar dari file uji (fungsi, struct, modul).
+- Refactor internal (hash sama) tidak menaikkan versi kontrak; ubah signature → naik.
+- Stale check commit kini per-simbol (bukan per-tiket).
+
+### F2b — Buffer virtual + journal SSD (T-2.2, D18)
+
+**Deliverable**
+- Buffer terisolasi per tiket (arena RAM).
+- Journal delta append-only ke SSD (`data_dir/buffers/<ws>/<ticket>.journal`), fsync per checkpoint.
+- Evict buffer idle (LRU) sesuai anggaran RAM; rekonstruksi trunk + journal.
+
+**Exit criteria**
+- Restart di tengah kerja: buffer di-rekonstruksi; tidak ada edit hilang.
+- Buffer idle di-evict dan dimuat ulang tanpa mengubah isi.
+- Commit sukses → journal tiket dibuang tanpa sisa file.
+
+### F2c — Commit pipeline: stitcher + quiesce (T-2.3, D17)
+
+**Deliverable**
+- Stitcher: gabung blok berbeda di file yang sama, tolak blok sama (first-committer-wins + delta rebase).
+- Quiesce per file terdampak: hold edit/read berdeadline → preflight → stitch → publish atomik (rename) → resume.
+- Propagasi kontrak kini otomatis dari hash commit (D23/D24 utuh).
+
+**Exit criteria**
+- Dua edit simbol berbeda di file sama tergabung benar.
+- Edit simbol sama ditolak dengan pesan rebase berbasis delta.
+- Tidak ada yang melihat trunk setengah jadi; hold berdeadline; commit file lain tidak tertahan.
+
+### F2d — Preflight, CoW, symbol editing, reference safety (T-2.4–T-2.7)
+
+**Deliverable**
+- Preflight syntax/compile sebelum commit; gagal → commit batal, hold lepas.
+- CoW virtual branch + drop tanpa residu.
+- Editing berbasis simbol: ganti isi, sisip sebelum/sesudah.
+- Reference-aware safety: rename memperbarui referensi; delete ditolak bila masih dipakai (kecuali force + audit).
+
+**Exit criteria**
+- Preflight mencegah kode tidak valid masuk trunk.
+- Branch gagal dibuang tanpa sisa file.
+- Rename/hapus aman terhadap referensi; test konflik deterministik lulus.
 
 ## Fase 3 — Akun, Auth & Workspace
 

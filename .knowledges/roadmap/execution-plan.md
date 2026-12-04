@@ -45,19 +45,46 @@ F4 boleh berjalan paralel dengan F3, tetapi dashboard final menunggu metrik dari
 
 **DoD fase:** dua agen bekerja paralel pada tiket berbeda; klaim ganda ditolak; perubahan plan memicu notice saat pemakai masih menulis; tidak ada request hilang; test integrasi lulus.
 
-### Fase 2 — Virtual Editor & Zero-Conflict
+### Fase 2 — Virtual Editor & Zero-Conflict (dipecah 4 sub-fase)
+
+Konvensi baru (hasil retrospektif Fase 1): satu sub-fase ≈ satu sesi kerja,
+selesai → commit → gate kecil → baru lanjut. Gate G2 dipecah mengikuti ini.
+
+#### F2a — Slicing AST + kontrak per-simbol (T-1.6 + T-2.1)
 
 | ID | Task | Output |
 | --- | --- | --- |
-| T-2.1 | AST slicing | Unit fungsi/struct/modul untuk Zig |
-| T-2.2 | Buffer per tiket | Isolasi per tiket, arena RAM, journal delta SSD, evict idle (D18) |
-| T-2.3 | Stitcher | Gabung blok berbeda, tolak blok sama, quiesce per file saat commit |
+| T-1.6 | Symbol source | Binding tree-sitter (Rust) + grammar Zig, antarmuka `symbolSource` |
+| T-2.1 | AST slicing | Unit fungsi/struct/modul untuk Zig + `public_contract_hash` (D24 #3 utuh) |
+
+**DoD:** simbol Zig terekstrak benar; refactor internal tidak menaikkan versi kontrak; stale check per-simbol aktif.
+
+#### F2b — Buffer virtual + journal SSD (T-2.2, D18)
+
+| ID | Task | Output |
+| --- | --- | --- |
+| T-2.2 | Buffer per tiket | Isolasi per tiket, arena RAM, journal delta SSD, evict idle LRU |
+
+**DoD:** restart tidak menghilangkan edit; evict/load benar; journal dibuang setelah commit.
+
+#### F2c — Commit pipeline: stitcher + quiesce (T-2.3, D17)
+
+| ID | Task | Output |
+| --- | --- | --- |
+| T-2.3 | Stitcher + quiesce | Gabung blok berbeda, tolak blok sama, quiesce per file berdeadline, publish atomik |
+
+**DoD:** edit simbol berbeda tergabung; simbol sama ditolak dengan delta; tidak ada trunk setengah jadi.
+
+#### F2d — Preflight, CoW, symbol editing, reference safety (T-2.4–T-2.7)
+
+| ID | Task | Output |
+| --- | --- | --- |
 | T-2.4 | Preflight | Syntax/compile check sebelum commit |
 | T-2.5 | CoW branch | Branch ringan + drop tanpa residu |
 | T-2.6 | Symbol editing | Ganti isi, sisip sebelum/sesudah |
 | T-2.7 | Reference safety | Rename/hapus dengan pemeriksaan referensi |
 
-**DoD fase:** edit pada simbol berbeda tergabung; edit simbol sama ditolak; branch gagal tidak meninggalkan sisa; test konflik deterministik.
+**DoD:** preflight mencegah kode invalid; branch gagal tanpa sisa; rename/hapus aman; test konflik deterministik lulus.
 
 ### Fase 3 — Akun, Auth & Workspace
 
@@ -172,7 +199,10 @@ F4 boleh berjalan paralel dengan F3, tetapi dashboard final menunggu metrik dari
 | --- | --- | --- |
 | G0 | F0 | Stack Rust (tokio/axum/rusqlite) final? HTTP/streamable cukup sebagai transport awal? |
 | G1 | F1 | Model klaim & queue tervalidasi untuk multi-agen? |
-| G2 | F2 | Pendekatan AST/stitcher aman untuk Zig? |
+| G2a | F2a | Slicing AST Zig benar; `public_contract_hash` stabil terhadap refactor internal? |
+| G2b | F2b | Restart-safe buffer terbukti; journal tidak pernah mengubah trunk? |
+| G2c | F2c | Stitch + quiesce aman untuk Zig? Dua agen file sama lolos deterministik? |
+| G2d | F2d | Preflight/CoW/rename aman? Zero-conflict DoD terpenuhi? |
 | G3 | F3 | Model single-user, auth workspace, dan OAuth + PKCE sudah final? |
 | G4 | F4 | Stack dashboard final (vanilla/Preact)? Apakah control plane aman dipisah? |
 | G5 | F5 | Provider tunnel pertama (Cloudflare vs generic)? CORS `auto` cukup aman? |
