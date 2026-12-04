@@ -1,0 +1,98 @@
+//! `public_contract_hash` (D24 #3): refactor internal tidak mengubah hash,
+//! perubahan permukaan publik mengubahnya.
+
+use mcp_studio_ast_engine::public_contract_hash;
+
+const BASE: &str = r#"
+pub struct Point {
+    pub x: i32,
+    y: i32,
+}
+
+pub fn add(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+fn internal(a: f64) -> f64 {
+    a * 2.0
+}
+
+pub trait Shape {
+    fn area(&self) -> f64;
+    fn name(&self) -> String;
+}
+"#;
+
+fn hash(src: &str, symbol: &str) -> Option<String> {
+    public_contract_hash(src, symbol).expect("parse")
+}
+
+#[test]
+fn private_and_missing_symbols_have_no_public_contract() {
+    assert_eq!(hash(BASE, "internal"), None);
+    assert_eq!(hash(BASE, "tidak_ada"), None);
+}
+
+#[test]
+fn internal_refactor_keeps_hash() {
+    let base = hash(BASE, "add").expect("add pub");
+
+    // Ganti nama parameter + badan, permukaan publik identik.
+    let refactored = BASE.replace(
+        "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}",
+        "pub fn add(first: i32, second: i32) -> i32 {\n    first + second + 1\n}",
+    );
+    assert_eq!(hash(&refactored, "add"), Some(base));
+}
+
+#[test]
+fn signature_change_changes_hash() {
+    let base = hash(BASE, "add").expect("add pub");
+
+    let diff_param = BASE.replace("pub fn add(a: i32, b: i32)", "pub fn add(a: i64, b: i32)");
+    assert_ne!(hash(&diff_param, "add"), Some(base.clone()));
+
+    let diff_return = BASE.replace(
+        "pub fn add(a: i32, b: i32) -> i32",
+        "pub fn add(a: i32, b: i32) -> i64",
+    );
+    assert_ne!(hash(&diff_return, "add"), Some(base.clone()));
+
+    let extra_param = BASE.replace(
+        "pub fn add(a: i32, b: i32)",
+        "pub fn add(a: i32, b: i32, c: i32)",
+    );
+    assert_ne!(hash(&extra_param, "add"), Some(base));
+}
+
+#[test]
+fn struct_hash_ignores_private_fields_but_not_public_ones() {
+    let base = hash(BASE, "Point").expect("Point pub");
+
+    // Ubah tipe field privat → tidak berubah.
+    let private_change = BASE.replace("    y: i32,\n", "    y: i64,\n");
+    assert_eq!(hash(&private_change, "Point"), Some(base.clone()));
+
+    // Ubah tipe field publik → berubah.
+    let public_change = BASE.replace("    pub x: i32,\n", "    pub x: i64,\n");
+    assert_ne!(hash(&public_change, "Point"), Some(base.clone()));
+
+    // Tambah field publik → berubah.
+    let add_public = BASE.replace("    y: i32,\n", "    y: i32,\n    pub z: bool,\n");
+    assert_ne!(hash(&add_public, "Point"), Some(base));
+}
+
+#[test]
+fn trait_methods_are_part_of_the_contract() {
+    let base = hash(BASE, "Shape").expect("Shape pub");
+    let changed = BASE.replace("fn name(&self) -> String;", "fn name(&self) -> &str;");
+    assert_ne!(hash(&changed, "Shape"), Some(base));
+}
+
+#[test]
+fn removing_visibility_removes_the_public_contract() {
+    let base = hash(BASE, "add").expect("add pub");
+    assert!(base.len() == 64, "sha256 hex");
+    let privatized = BASE.replace("pub fn add(", "fn add(");
+    assert_eq!(hash(&privatized, "add"), None);
+}

@@ -12,4 +12,4 @@
 - `mcp_fallback` (function, line 152) calls 2 linked, 3 skipped (local-receiver 3)
 - `to_response` (function, line 160) calls 0 linked, 11 skipped (local-receiver 8, external-callee 3)
 - `to_response_with_notices` (function, line 179) calls 1 linked, 1 skipped (local-receiver 1)
-- `now_ms` (function, line 215) calls 0 linked, 5 skipped (local-receiver 5)
+- `now_ms` (function, line 214) calls 0 linked, 5 skipped (local-receiver 5)

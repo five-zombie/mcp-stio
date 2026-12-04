@@ -50,6 +50,8 @@ pub struct Contract {
     pub kind: String,
     pub signature_json: String,
     pub version: i64,
+    /// Hash permukaan publik dari AST (D24 #3); kosong bila belum tervalidasi.
+    pub public_hash: String,
 }
 
 #[derive(Debug, Clone)]
@@ -491,6 +493,14 @@ pub fn add_lock(
 
 /// Set/ubah kontrak simbol. Menambah `plan_version` + `contract_mutations`
 /// tiket. Pemanggil wajib cek budget/frozen dulu (lihat `check_contract_budget`).
+/// Payload mutasi kontrak. `public_hash` kosong berarti belum tervalidasi AST.
+pub struct ContractWrite<'a> {
+    pub symbol: &'a str,
+    pub kind: &'a str,
+    pub signature_json: &'a str,
+    pub public_hash: &'a str,
+}
+
 pub fn upsert_contract(
     conn: &Connection,
     ws: &str,
@@ -500,12 +510,49 @@ pub fn upsert_contract(
     signature_json: &str,
     now: i64,
 ) -> Result<Contract, TicketError> {
+    let write = ContractWrite {
+        symbol,
+        kind,
+        signature_json,
+        public_hash: "",
+    };
+    upsert_contract_inner(conn, ws, ticket_id, &write, now)
+}
+
+/// Upsert kontrak dari AST: menaikkan versi **dan** menyimpan `public_hash`.
+/// Semantic gate (refactor internal tanpa bump) dikelola pemanggil lewat
+/// `contract_hash_unchanged` (D24 #3).
+pub fn upsert_contract_hashed(
+    conn: &Connection,
+    ws: &str,
+    ticket_id: &str,
+    write: &ContractWrite<'_>,
+    now: i64,
+) -> Result<Contract, TicketError> {
+    upsert_contract_inner(conn, ws, ticket_id, write, now)
+}
+
+fn upsert_contract_inner(
+    conn: &Connection,
+    ws: &str,
+    ticket_id: &str,
+    write: &ContractWrite<'_>,
+    now: i64,
+) -> Result<Contract, TicketError> {
     conn.execute(
-        "INSERT INTO ticket_contracts (workspace_id, ticket_id, symbol, kind, signature_json, version)
-         VALUES (?1, ?2, ?3, ?4, ?5, 1)
+        "INSERT INTO ticket_contracts
+             (workspace_id, ticket_id, symbol, kind, signature_json, public_hash, version)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)
          ON CONFLICT (workspace_id, ticket_id, symbol)
-         DO UPDATE SET kind = ?4, signature_json = ?5, version = version + 1",
-        params![ws, ticket_id, symbol, kind, signature_json],
+         DO UPDATE SET kind = ?4, signature_json = ?5, public_hash = ?6, version = version + 1",
+        params![
+            ws,
+            ticket_id,
+            write.symbol,
+            write.kind,
+            write.signature_json,
+            write.public_hash
+        ],
     )
     .map_err(|e| from_db(db_err(e)))?;
     conn.execute(
@@ -523,10 +570,28 @@ pub fn upsert_contract(
         Some(ws),
         Some("ticket"),
         Some(ticket_id),
-        &serde_json::json!({ "symbol": symbol, "kind": kind }).to_string(),
+        &serde_json::json!({ "symbol": write.symbol, "kind": write.kind }).to_string(),
         now,
     )?;
-    get_contract(conn, ws, ticket_id, symbol)?.ok_or(TicketError::ContractNotFound)
+    get_contract(conn, ws, ticket_id, write.symbol)?.ok_or(TicketError::ContractNotFound)
+}
+
+/// True bila kontrak simbol sudah tersimpan dengan `public_hash` yang sama —
+/// dasar semantic AST gate (D24 #3): refactor internal tidak menaikkan versi.
+pub fn contract_hash_unchanged(
+    conn: &Connection,
+    ws: &str,
+    ticket_id: &str,
+    symbol: &str,
+    public_hash: &str,
+) -> Result<bool, TicketError> {
+    if public_hash.is_empty() {
+        return Ok(false);
+    }
+    match get_contract(conn, ws, ticket_id, symbol)? {
+        Some(c) => Ok(c.public_hash == public_hash),
+        None => Ok(false),
+    }
 }
 
 pub fn get_contract(
@@ -536,7 +601,7 @@ pub fn get_contract(
     symbol: &str,
 ) -> Result<Option<Contract>, TicketError> {
     conn.query_row(
-        "SELECT ticket_id, symbol, kind, signature_json, version
+        "SELECT ticket_id, symbol, kind, signature_json, version, public_hash
          FROM ticket_contracts WHERE workspace_id = ?1 AND ticket_id = ?2 AND symbol = ?3",
         params![ws, ticket_id, symbol],
         |r| {
@@ -546,6 +611,7 @@ pub fn get_contract(
                 kind: r.get(2)?,
                 signature_json: r.get(3)?,
                 version: r.get(4)?,
+                public_hash: r.get(5)?,
             })
         },
     )
@@ -560,7 +626,7 @@ pub fn list_contracts(
 ) -> Result<Vec<Contract>, TicketError> {
     let mut stmt = conn
         .prepare(
-            "SELECT ticket_id, symbol, kind, signature_json, version
+            "SELECT ticket_id, symbol, kind, signature_json, version, public_hash
              FROM ticket_contracts WHERE workspace_id = ?1 AND ticket_id = ?2 ORDER BY symbol",
         )
         .map_err(|e| from_db(db_err(e)))?;
@@ -572,6 +638,7 @@ pub fn list_contracts(
                 kind: r.get(2)?,
                 signature_json: r.get(3)?,
                 version: r.get(4)?,
+                public_hash: r.get(5)?,
             })
         })
         .map_err(|e| from_db(db_err(e)))?;
@@ -1858,5 +1925,86 @@ mod tests {
         .unwrap_err();
         // FK komposit menuntut tiket di ws-x; gagal → constraint
         assert!(matches!(err, rusqlite::Error::SqliteFailure(..)));
+    }
+
+    #[test]
+    fn semantic_gate_public_hash_menjaga_versi_saat_refactor_internal() {
+        let (_dir, db, now) = setup();
+        let t = with_conn(&db, |c| {
+            create_ticket(c, DEFAULT_WORKSPACE, "T", "", "[]", None, now)
+        })
+        .unwrap();
+
+        let v1 = with_conn(&db, |c| {
+            upsert_contract_hashed(
+                c,
+                DEFAULT_WORKSPACE,
+                &t.id,
+                &ContractWrite {
+                    symbol: "add",
+                    kind: "function",
+                    signature_json: "{}",
+                    public_hash: "HASH_A",
+                },
+                now,
+            )
+        })
+        .unwrap();
+        assert_eq!(v1.version, 1);
+        assert_eq!(v1.public_hash, "HASH_A");
+
+        // hash sama → gate mendeteksi tidak berubah; hash beda → berubah.
+        assert!(
+            with_conn(&db, |c| {
+                contract_hash_unchanged(c, DEFAULT_WORKSPACE, &t.id, "add", "HASH_A")
+            })
+            .unwrap()
+        );
+        assert!(
+            !with_conn(&db, |c| {
+                contract_hash_unchanged(c, DEFAULT_WORKSPACE, &t.id, "add", "HASH_B")
+            })
+            .unwrap()
+        );
+
+        let v2 = with_conn(&db, |c| {
+            upsert_contract_hashed(
+                c,
+                DEFAULT_WORKSPACE,
+                &t.id,
+                &ContractWrite {
+                    symbol: "add",
+                    kind: "function",
+                    signature_json: "{}",
+                    public_hash: "HASH_B",
+                },
+                now + 1,
+            )
+        })
+        .unwrap();
+        assert_eq!(v2.version, 2);
+        assert_eq!(v2.public_hash, "HASH_B");
+
+        // Upsert tanpa hash (plan tanpa sumber) mereset gate → maujud kembali bump.
+        let v3 = with_conn(&db, |c| {
+            upsert_contract(
+                c,
+                DEFAULT_WORKSPACE,
+                &t.id,
+                "add",
+                "function",
+                "{}",
+                now + 2,
+            )
+        })
+        .unwrap();
+        assert_eq!(v3.version, 3);
+        assert_eq!(v3.public_hash, "");
+        assert!(
+            !with_conn(&db, |c| {
+                contract_hash_unchanged(c, DEFAULT_WORKSPACE, &t.id, "add", "HASH_B")
+            })
+            .unwrap()
+        );
     }
 }

@@ -1,6 +1,6 @@
 # crates/server/src/tools.rs
 
-- imports: 0 exact, 0 lazy (17 specifiers unresolved)
+- imports: 0 exact, 0 lazy (19 specifiers unresolved)
 - `ToolDef` (struct, line 75)
 - `call_agent` (function, line 81) calls 0 linked, 1 skipped (local-receiver 1)
 - `tools_list_json` (function, line 89)
@@ -10,11 +10,16 @@
 - `ToolRuntime.new` (method, line 135) calls 0 linked, 4 skipped (external-callee 4)
 - `ToolRuntime.start_queue` (method, line 148) calls 2 linked, 6 skipped (external-callee 2, local-receiver 4)
 - `ToolRuntime.queue_depth` (method, line 163) calls 0 linked, 4 skipped (local-receiver 4)
-- `ToolRuntime.execute_sync` (method, line 169) calls 5 linked, 13 skipped (ambiguous-callee 2, local-receiver 10, external-callee 1)
-- `ToolRuntime.call` (method, line 201) calls 10 linked, 42 skipped (local-receiver 36, ambiguous-callee 1, external-callee 5)
-- `ToolRuntime.dispatch_args` (method, line 285) calls 58 linked, 172 skipped (local-receiver 122, ambiguous-callee 1, external-callee 49)
-- `pending_notices_for` (function, line 659) calls 2 linked, 14 skipped (local-receiver 13, external-callee 1)
-- `notice_json` (function, line 674)
-- `fail` (function, line 685) calls 2 linked, 1 skipped (local-receiver 1)
-- `short_id` (function, line 692) calls 0 linked, 3 skipped (local-receiver 3)
-- `now_ms` (function, line 699) calls 0 linked, 5 skipped (local-receiver 5)
+- `ToolRuntime.execute_sync` (method, line 169) calls 5 linked, 17 skipped (ambiguous-callee 2, local-receiver 14, external-callee 1)
+- `ToolRuntime.call` (method, line 211) calls 10 linked, 42 skipped (local-receiver 36, ambiguous-callee 1, external-callee 5)
+- `ToolRuntime.dispatch_args` (method, line 295) calls 65 linked, 182 skipped (local-receiver 130, ambiguous-callee 1, external-callee 51)
+- `pending_notices_for` (function, line 713) calls 2 linked, 14 skipped (local-receiver 13, external-callee 1)
+- `notice_json` (function, line 728)
+- `fail` (function, line 739) calls 2 linked, 1 skipped (local-receiver 1)
+- `short_id` (function, line 746) calls 0 linked, 3 skipped (local-receiver 3)
+- `now_ms` (function, line 753) calls 0 linked, 5 skipped (local-receiver 4, external-callee 1)
+- `runtime` (function, line 769) calls 2 linked, 14 skipped (local-receiver 13, external-callee 1)
+- `call` (function, line 786) calls 1 linked, 1 skipped (local-receiver 1)
+- `new_ticket` (function, line 796) calls 1 linked, 3 skipped (local-receiver 3)
+- `semantic_gate_menjaga_versi_saat_refactor_internal` (function, line 802) calls 5 linked, 0 skipped
+- `jalur_eksplisit_selalu_menaikkan_versi` (function, line 837) calls 4 linked, 0 skipped

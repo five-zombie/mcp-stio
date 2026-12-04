@@ -4,5 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-# tree-sitter + grammar Zig ditambahkan di T-1.6 / Fase 2 (lihat roadmap).
 [dependencies]
+tree-sitter = "0.27"
+tree-sitter-rust = "0.24"
+sha2 = "0.10"
+hex = { workspace = true }

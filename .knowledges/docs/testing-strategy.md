@@ -100,7 +100,7 @@ Unit test tidak boleh menyentuh disk/network. Integration test boleh memakai SQL
 - Read-edge tercatat di `ticket_reads`; notice informasional sampai ke reader tanpa deklarasi formal.
 - `unfinished` diset sistem dengan alasan di riwayat/audit; freeze plan oleh planner teraudit.
 - Budget kontrak habis → Frozen + `ERR_CONTRACT_FROZEN` deterministik; eskalasi ke architect tercatat.
-- `base_versions` meleset → commit ditolak dengan structured diff terbaru di error.
+- `base_versions` per-simbol (`ticket::symbol`, F2a) diprioritaskan, fallback ke per-tiket; meleset → commit ditolak dengan structured diff terbaru di error.
 - Refactor internal (public hash sama) → tanpa bump versi/tanpa alert; `propose_contract_change` eksplisit selalu bump.
 - Ping-pong dua tiket melebihi ambang → keduanya dibekukan + eskalasi ke tiket induk.
 

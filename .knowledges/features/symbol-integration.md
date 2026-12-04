@@ -18,7 +18,7 @@ Sumber informasi simbol untuk pemahaman kode dan AST-aware slicing, tanpa menjad
 - Deteksi ketersediaan sumber eksternal saat startup atau on-demand.
 - Jika tersedia: delegasikan query dan konsumsi output terstruktur.
 - Jika tidak tersedia atau hasil tidak lengkap: fallback tree-sitter untuk simbol yang belum ter-cover.
-- Grammar Zig menjadi prioritas; bahasa lain dimuat on-demand.
+- Grammar Rust menjadi prioritas (D20/D25); bahasa lain dimuat on-demand.
 - Output hanya untuk kebutuhan sesi: definisi, posisi/rentang, batas AST.
 
 ## Antarmuka internal (indikatif)
@@ -44,11 +44,11 @@ Implementasi wajib mematuhi kontrak yang sama agar tool MCP tidak tahu sumbernya
 
 ## Acceptance criteria
 
-- [ ] Server berjalan penuh tanpa sumber eksternal.
-- [ ] Fallback tree-sitter mengekstrak simbol Zig dengan benar.
-- [ ] Sumber eksternal yang gagal tidak menjatuhkan request.
-- [ ] Kontrak `symbolSource` sama untuk kedua implementasi.
-- [ ] Query referensi tidak menghasilkan tebakan yang salah.
+- [x] Server berjalan penuh tanpa sumber eksternal.
+- [x] Fallback tree-sitter mengekstrak simbol Rust dengan benar (F2a: fungsi, struct, enum, trait, modul, method).
+- [ ] Sumber eksternal yang gagal tidak menjatuhkan request. _(implementasi `external` belum ada; masuk fase lanjut)_
+- [ ] Kontrak `symbolSource` sama untuk kedua implementasi. _(menunggu implementasi `external`)_
+- [x] Query referensi tidak menghasilkan tebakan yang salah (definisi tidak dihitung sebagai referensi; hanya satu berkas).
 
 ## Telemetri
 

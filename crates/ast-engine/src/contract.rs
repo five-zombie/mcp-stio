@@ -1,0 +1,165 @@
+//! Kanonikalisasi tanda tangan publik + hashing (D24 #3).
+//!
+//! Kanonik sengaja **hanya** memuat permukaan publik: visibilitas `pub`, nama,
+//! parameter (tipe saja — nama parameter bebas), tipe balikan, generic, dan
+//! field `pub` struct / varian enum / method trait. Badan fungsi dan field
+//! privat tidak ikut, sehingga refactor internal tidak mengubah hash.
+
+use sha2::{Digest, Sha256};
+use tree_sitter::Node;
+
+/// Hash SHA-256 heksadesimal dari string kanonik.
+pub fn hash_signature(canonical: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(canonical.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn norm(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn text_of(node: Node<'_>, source: &str) -> String {
+    source.get(node.byte_range()).map(norm).unwrap_or_default()
+}
+
+fn name_of(node: Node<'_>, source: &str) -> String {
+    node.child_by_field_name("name")
+        .map(|n| text_of(n, source))
+        .unwrap_or_default()
+}
+
+fn generics_of(node: Node<'_>, source: &str) -> String {
+    let mut cursor = node.walk();
+    node.children(&mut cursor)
+        .find(|c| c.kind() == "type_parameters")
+        .map(|c| format!(" {}", text_of(c, source)))
+        .unwrap_or_default()
+}
+
+fn params_of(node: Node<'_>, source: &str) -> String {
+    let Some(params) = node.child_by_field_name("parameters") else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    let mut cursor = params.walk();
+    for p in params.named_children(&mut cursor) {
+        match p.kind() {
+            "self_parameter" => parts.push(text_of(p, source)),
+            "parameter" => {
+                if let Some(t) = p.child_by_field_name("type") {
+                    parts.push(text_of(t, source));
+                }
+            }
+            _ => parts.push(text_of(p, source)),
+        }
+    }
+    parts.join(", ")
+}
+
+fn return_of(node: Node<'_>, source: &str) -> String {
+    node.child_by_field_name("return_type")
+        .map(|n| text_of(n, source))
+        .unwrap_or_else(|| "()".to_string())
+}
+
+fn fn_signature(node: Node<'_>, source: &str) -> String {
+    format!(
+        "fn {}{}({}) -> {}",
+        name_of(node, source),
+        generics_of(node, source),
+        params_of(node, source),
+        return_of(node, source)
+    )
+}
+
+fn struct_signature(node: Node<'_>, source: &str) -> String {
+    let mut fields = Vec::new();
+    if let Some(body) = node.child_by_field_name("body") {
+        let mut cursor = body.walk();
+        for field in body.named_children(&mut cursor) {
+            if field.kind() != "field_declaration" || !has_visibility(field) {
+                continue;
+            }
+            fields.push(format!(
+                "{}: {}",
+                name_of(field, source),
+                field
+                    .child_by_field_name("type")
+                    .map(|t| text_of(t, source))
+                    .unwrap_or_default()
+            ));
+        }
+    }
+    format!(
+        "struct {}{} {{ {} }}",
+        name_of(node, source),
+        generics_of(node, source),
+        fields.join(", ")
+    )
+}
+
+fn enum_signature(node: Node<'_>, source: &str) -> String {
+    let mut variants = Vec::new();
+    if let Some(body) = node.child_by_field_name("body") {
+        let mut cursor = body.walk();
+        for variant in body.named_children(&mut cursor) {
+            if variant.kind() != "enum_variant" {
+                continue;
+            }
+            let mut payload = String::new();
+            let mut vc = variant.walk();
+            if let Some(list) = variant
+                .children(&mut vc)
+                .find(|c| c.kind().ends_with("field_declaration_list"))
+            {
+                payload = format!("({})", text_of(list, source));
+            }
+            variants.push(format!("{}{}", name_of(variant, source), payload));
+        }
+    }
+    format!(
+        "enum {}{} {{ {} }}",
+        name_of(node, source),
+        generics_of(node, source),
+        variants.join(", ")
+    )
+}
+
+fn trait_signature(node: Node<'_>, source: &str) -> String {
+    let mut methods = Vec::new();
+    if let Some(body) = node.child_by_field_name("body") {
+        let mut cursor = body.walk();
+        for item in body.named_children(&mut cursor) {
+            if matches!(item.kind(), "function_signature_item" | "function_item") {
+                methods.push(fn_signature(item, source));
+            }
+        }
+    }
+    format!(
+        "trait {}{} {{ {} }}",
+        name_of(node, source),
+        generics_of(node, source),
+        methods.join("; ")
+    )
+}
+
+fn has_visibility(node: Node<'_>) -> bool {
+    let mut cursor = node.walk();
+    node.children(&mut cursor)
+        .any(|c| c.kind() == "visibility_modifier")
+}
+
+/// Kanonik permukaan publik untuk node item, atau `None` bila kind tidak
+/// punya kontrak (mis. `const_item`).
+pub(crate) fn canonical_signature(node: Node<'_>, source: &str) -> Option<String> {
+    let canonical = match node.kind() {
+        "function_item" => fn_signature(node, source),
+        "struct_item" | "union_item" => struct_signature(node, source),
+        "enum_item" => enum_signature(node, source),
+        "trait_item" => trait_signature(node, source),
+        "mod_item" => format!("mod {}", name_of(node, source)),
+        _ => return None,
+    };
+    Some(canonical)
+}

@@ -1,19 +1,24 @@
-//! AST engine: slicing AST (unit fungsi/struct/modul), `public_contract_hash`,
-//! preflight — T-1.6 / Fase 2, via binding resmi tree-sitter.
+//! AST engine (T-1.6 / T-2.1, Fase 2): slicing AST, antarmuka `SymbolSource`,
+//! dan `public_contract_hash` (D24 #3) via binding resmi tree-sitter.
 //!
-//! Placeholder Fase 0: crate ada supaya boundary workspace terbentuk sejak awal;
-//! tidak ada fungsi publik selain penanda ini. Jangan tambahkan logika sebelum
-//! T-1.6 tiba (YAGNI).
+//! Grammar prioritas adalah **Rust** (D20; core proyek ini Rust). Bahasa lain
+//! dimuat on-demand saat kebutuhan nyata muncul. Implementasi hanya menyentuh
+//! satu berkas sumber per query; pengindeksan lintas berkas ada di backlog.
+//!
+//! Sumber simbol eksternal (best-effort) belum diimplementasikan; `treesitter`
+//! adalah fallback wajib yang selalu berjalan (features/symbol-integration.md).
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-/// Penanda versi crate; dihapus saat T-1.6 diimplementasi.
-pub const PLACEHOLDER: &str = "ast-engine: menunggu T-1.6 (tree-sitter)";
+pub mod contract;
+pub mod source;
+pub mod symbol;
+pub mod treesitter;
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn placeholder() {
-        assert!(super::PLACEHOLDER.contains("tree-sitter"));
-    }
-}
+pub use contract::hash_signature;
+pub use source::SymbolSource;
+pub use symbol::{AstError, Position, Range, Reference, Symbol, SymbolKind};
+pub use treesitter::{
+    TreeSitterSource, ast_boundaries, enclosing_symbol, find_definition, find_references,
+    list_symbols, public_contract_hash,
+};

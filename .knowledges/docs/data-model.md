@@ -382,6 +382,8 @@ CREATE TABLE ticket_contracts (
   symbol         TEXT NOT NULL,
   kind           TEXT NOT NULL CHECK (kind IN ('function','struct','enum','trait','module')),
   signature_json TEXT NOT NULL DEFAULT '{}',
+  -- Hash SHA-256 permukaan publik dari AST (D24 #3); '' = belum tervalidasi AST.
+  public_hash    TEXT NOT NULL DEFAULT '',
   version        INTEGER NOT NULL DEFAULT 1,
   PRIMARY KEY (workspace_id, ticket_id, symbol),
   FOREIGN KEY (workspace_id, ticket_id)
@@ -450,7 +452,8 @@ CREATE INDEX idx_notices_pending  ON ticket_notices(workspace_id, ticket_id, sta
 - `ticket_reads` mencatat read-edge dinamis (siapa membaca tiket lain); notice informasional mengalir ke reader tanpa perlu deklarasi formal.
 - Preflight commit memverifikasi simbol yang disentuh buffer terhadap kontrak versi terbaru; stale → commit ditolak dengan pesan versi (`stale_ref`), notice di-ack saat agen membaca ulang plan versi baru.
 - Freeze plan (plan lock) hanya oleh planner/owner, teraudit; dashboard menampilkan churn rate per tiket.
-- **Anti-livelock (D24):** `contract_mutations` melampaui `ticket.max_contract_mutations` → kontrak Frozen + `ERR_CONTRACT_FROZEN` deterministik (jalur: logika internal atau `escalate_to_architect`). Tool mutasi wajib membawa `base_versions`; diverifikasi atomik dalam satu transaksi, stale → tolak + structured diff di error. Refactor internal dengan `public_contract_hash` sama tidak menaikkan versi/tidak mengirim alert; `propose_contract_change` eksplisit selalu menaikkan versi. Ping-pong mutasi dua arah (>3 dalam jendela default 3 menit) → kedua tiket dibekukan + eskalasi ke tiket induk. History mutasi di audit (SQLite), bukan in-memory.
+- **Anti-livelock (D24):** `contract_mutations` melampaui `ticket.max_contract_mutations` → kontrak Frozen + `ERR_CONTRACT_FROZEN` deterministik (jalur: logika internal atau `escalate_to_architect`). Tool mutasi wajib membawa `base_versions` (per-simbol `ticket::symbol` sejak F2a, fallback per-tiket); diverifikasi atomik dalam satu transaksi, stale → tolak + structured diff di error. Refactor internal dengan `public_contract_hash` sama tidak menaikkan versi/tidak mengirim alert; `propose_contract_change` eksplisit selalu menaikkan versi. Ping-pong mutasi dua arah (>3 dalam jendela default 3 menit) → kedua tiket dibekukan + eskalasi ke tiket induk. History mutasi di audit (SQLite), bukan in-memory.
+- `ticket_contracts.public_hash` (migrasi `0003_phase2a`, F2a) menyimpan hash AST permukaan publik (grammar Rust). `ticket.contract` dengan `source` bersifat **implicit**: versi naik hanya bila hash berubah; `ticket.propose_contract_change` bersifat **explicit**: selalu naik. Upsert tanpa `source` mereset hash ke `''` (gate nonaktif sampai divalidasi ulang).
 
 ```sql
 CREATE TABLE tool_calls (

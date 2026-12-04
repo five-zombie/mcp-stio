@@ -175,10 +175,10 @@ src/
     ast.rs
     stitcher.rs
     preflight.rs
-  symbols/
-    source.rs
-    treesitter.rs    # binding resmi tree-sitter
-    external.rs
+  symbols/           # di crate `ast-engine` (F2a)
+    source.rs        # trait `SymbolSource`
+    treesitter.rs    # binding resmi tree-sitter (grammar Rust)
+    external.rs      # best-effort, belum diimplementasikan
   upstream/
     manager.rs
     connection.rs
@@ -231,7 +231,7 @@ Diatur sebagai **Cargo workspace**: mulai dari empat crate — `server` (bin: wi
 | `tickets` | `id`, `workspace_id`, `title`, `state` (`open`/`claimed`/`in_progress`/`review`/`blocked`/`done`/`cancelled`/`unfinished`), `owner_agent`, `scope_json`, `claim_expires_at`, `expires_at`, `created_at`, `updated_at`; unik pada `(workspace_id, id)`. |
 | `ticket_dependencies` | `workspace_id`, `ticket_id`, `depends_on_id`; FK komposit memastikan dependency tidak lintas workspace. |
 | `ticket_locks` | `workspace_id`, `ticket_id`, `path`, `symbol` (NOT NULL, default `''`); unik per `(workspace_id, path, symbol)`. |
-| `ticket_contracts` | `workspace_id`, `ticket_id`, `symbol`, `kind`, `signature_json`; rencana kontrak simbol tiket. |
+| `ticket_contracts` | `workspace_id`, `ticket_id`, `symbol`, `kind`, `signature_json`, `public_hash` (hash permukaan publik dari AST, D24 #3); rencana kontrak simbol tiket. |
 | `ticket_refs` | `workspace_id`, `ticket_id`, `ref_ticket_id`, `symbol`, `note`; pemakaian simbol dari tiket lain, dipakai propagasi perubahan (D23). |
 | `tool_calls` | `id`, `workspace_id`, `ticket_id`, `agent_id`, `tool_name`, `state`, `idempotency_key`, `deadline_at`, `created_at`, `started_at`, `finished_at`, `error_code`. |
 | `metrics_rollup` | `bucket_start`, `bucket_size`, `workspace_id`, `metric`, `value`. |

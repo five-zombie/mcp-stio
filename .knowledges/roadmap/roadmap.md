@@ -38,7 +38,7 @@ Roadmap ini berorientasi fase yang dapat dikirim (shippable). Setiap fase punya 
 - Tool call queue: admission, worker pool, timeout, cancel, idempotency.
 - Task board SQLite: klaim atomik, dependency, scope lock.
 - Tool registry + schema dasar.
-- Ekstraksi simbol tree-sitter Zig (tanpa integrasi eksternal).
+- Ekstraksi simbol tree-sitter Rust (tanpa integrasi eksternal).
 - Metrik dasar queue/tool.
 - Transport HTTP dasar.
 - Enforcement tiket: mutasi wajib membawa tiket valid; lease klaim; janitor tiket expired (D16).
@@ -62,13 +62,13 @@ satu sesi kerja; gate kecil di akhir tiap sub-fase).
 ### F2a — Slicing AST + kontrak per-simbol (T-1.6 + T-2.1)
 
 **Deliverable**
-- Binding tree-sitter (Rust) + grammar Zig; antarmuka `symbolSource`.
-- AST slicing: unit fungsi/struct/modul untuk Zig.
+- Binding tree-sitter + grammar **Rust** (D20/D25); antarmuka `symbolSource`.
+- AST slicing: unit fungsi/struct/modul untuk Rust.
 - `public_contract_hash` (D24 #3): hash dari visibility pub, nama, params, return, field pub.
-- Integrasi: `ticket_contracts` kini tervalidasi terhadap AST; preflight per-simbol kena buffer.
+- Integrasi: `ticket_contracts.public_hash` kini divalidasi terhadap AST (semantic gate); preflight per-simbol kena buffer di F2b.
 
 **Exit criteria**
-- Simbol Zig terekstrak benar dari file uji (fungsi, struct, modul).
+- Simbol Rust terekstrak benar dari file uji (fungsi, struct, modul).
 - Refactor internal (hash sama) tidak menaikkan versi kontrak; ubah signature → naik.
 - Stale check commit kini per-simbol (bukan per-tiket).
 

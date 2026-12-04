@@ -245,6 +245,14 @@ Stack terpilih:
 
 **Konsekuensi:** Skema bertambah `contract_mutations`, `plan_frozen`(+`plan_frozen_reason`) di `tickets`; config baru `ticket.max_contract_mutations`, `ticket.ping_pong.window_ms`, `ticket.ping_pong.threshold`; tool baru `propose_contract_change`, `escalate_to_architect`; `ast-engine` bertugas menghitung `public_contract_hash`. Auto-freeze kini berlaku pada dua kondisi deterministik (budget habis, ping-pong) — revisi atas "manual freeze saja" di D23. History mutasi disimpan di SQLite (audit), bukan in-memory, agar bertahan restart.
 
+## D25 — Grammar AST pertama: Rust
+
+**Konteks:** Dokumen awal (era core Zig) menetapkan grammar Zig sebagai prioritas pertama AST engine. Setelah D20 mengganti core ke Rust, target parse perlu ditinjau: ikut bahasa awal (Zig) atau selaras dengan core (Rust) untuk self-hosting.
+
+**Keputusan:** Grammar pertama AST engine adalah **Rust** (`tree-sitter` 0.27 + `tree-sitter-rust`). Slicing unit dan `public_contract_hash` dihitung untuk item Rust; bahasa lain dimuat on-demand di balik antarmuka `symbolSource` yang sama.
+
+**Konsekuensi:** Studio dapat bekerja pada codebase Rust-nya sendiri (self-hosting); F2a hanya menguji satu bahasa. Dokumen yang menyebut "grammar Zig" diperbarui ke Rust (roadmap, execution-plan, symbol-integration, architecture, prd). Implementasi sumber eksternal `external` dan grammar tambahan masuk backlog.
+
 ## Ditunda (backlog)
 
 - Multi-domain per workspace dan riwayat domain.

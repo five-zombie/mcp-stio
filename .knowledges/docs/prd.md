@@ -112,7 +112,7 @@ MCP Studio adalah server MCP native Rust yang menjadi satu endpoint untuk banyak
 ### FR-4 Integrasi Simbol & Editing Berbasis Simbol
 
 - **FR-4.1** Satu antarmuka internal `symbolSource` dengan implementasi eksternal opsional dan tree-sitter.
-- **FR-4.2** Fallback tree-sitter selalu tersedia; grammar Zig menjadi prioritas pertama.
+- **FR-4.2** Fallback tree-sitter selalu tersedia; grammar Rust menjadi prioritas pertama (core proyek ini Rust, D20/D25); bahasa lain on-demand.
 - **FR-4.3** Editing diarahkan ke unit simbol: ganti isi, sisip sebelum/sesudah.
 - **FR-4.4** Rename/hapus memeriksa referensi; operasi destruktif ditolak bila simbol masih dipakai.
 - **FR-4.5** Output simbol dibatasi `symbol_info_budget`.
@@ -288,8 +288,8 @@ Target awal; angka final ditetapkan setelah benchmark.
 - Satu listener berjalan dengan transport HTTP/streamable dan HTTP+SSE.
 - Task board atomik dengan dependency dan scope lock.
 - Tool call queue dengan fairness, timeout, cancel, dan idempotency.
-- Virtual editor untuk Zig: slicing AST, buffer, stitch, dan penolakan konflik.
-- Ekstraksi simbol tree-sitter Zig berjalan tanpa integrasi eksternal.
+- Virtual editor untuk Rust: slicing AST, buffer, stitch, dan penolakan konflik.
+- Ekstraksi simbol tree-sitter Rust berjalan tanpa integrasi eksternal.
 - Dashboard control plane single-user dengan setup akun sekali, login, dan manajemen workspace.
 - Workspace dapat dibuat, di-start, di-stop, dan diubah port/header-nya dari dashboard.
 - Auth workspace mendukung bearer dan OAuth (OIDC) dengan PKCE untuk klien MCP.
@@ -304,7 +304,7 @@ Target awal; angka final ditetapkan setelah benchmark.
 
 ## 12. Pertanyaan terbuka
 
-1. Bahasa tree-sitter prioritas setelah Zig?
+1. Bahasa tree-sitter prioritas setelah Rust?
 2. Model kuota: per agen, per workspace, per listener, atau kombinasi?
 3. Apakah proxy/gateway menjadi bagian rilis 1.0 atau produk terpisah?
 4. Apakah introspection token opaque diperlukan, atau JWKS + PKCE cukup?

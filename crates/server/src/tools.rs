@@ -459,6 +459,33 @@ impl ToolRuntime {
                     .cloned()
                     .unwrap_or(json!({}))
                     .to_string();
+                // `ticket.propose_contract_change` adalah jalur eksplisit (D24 #3):
+                // selalu menaikkan versi. `ticket.contract` adalah jalur implicit:
+                // bila `source` diberi, versi hanya naik ketika permukaan publik AST berubah.
+                let explicit = tool == "ticket.propose_contract_change";
+                let public_hash = match arg("source") {
+                    Some(src) => mcp_studio_ast_engine::public_contract_hash(&src, &symbol)
+                        .map_err(|e| ToolFailure::new("ast_error", e.to_string()))?,
+                    None => None,
+                };
+
+                // Semantic AST gate (D24 #3): refactor internal → tanpa bump,
+                // tanpa propagasi, tanpa memakan budget mutasi.
+                if !explicit
+                    && let Some(h) = &public_hash
+                    && repo::contract_hash_unchanged(conn, DEFAULT_WORKSPACE, &tid, &symbol, h)
+                        .map_err(fail)?
+                {
+                    let existing = repo::get_contract(conn, DEFAULT_WORKSPACE, &tid, &symbol)
+                        .map_err(fail)?
+                        .ok_or_else(|| ToolFailure::new("not_found", "kontrak hilang"))?;
+                    return Ok(json!({
+                        "contract_version": existing.version,
+                        "version_bumped": false,
+                        "plan_version_propagated": false,
+                        "message": "public contract tidak berubah (refactor internal); versi dipertahankan",
+                    }));
+                }
 
                 // Anti-livelock: budget + frozen (D24).
                 repo::check_contract_budget(
@@ -469,16 +496,31 @@ impl ToolRuntime {
                 )
                 .map_err(fail)?;
 
-                let contract = repo::upsert_contract(
-                    conn,
-                    DEFAULT_WORKSPACE,
-                    &tid,
-                    &symbol,
-                    &kind,
-                    &signature,
-                    now,
-                )
-                .map_err(fail)?;
+                let contract = match &public_hash {
+                    Some(h) => repo::upsert_contract_hashed(
+                        conn,
+                        DEFAULT_WORKSPACE,
+                        &tid,
+                        &repo::ContractWrite {
+                            symbol: &symbol,
+                            kind: &kind,
+                            signature_json: &signature,
+                            public_hash: h,
+                        },
+                        now,
+                    )
+                    .map_err(fail)?,
+                    None => repo::upsert_contract(
+                        conn,
+                        DEFAULT_WORKSPACE,
+                        &tid,
+                        &symbol,
+                        &kind,
+                        &signature,
+                        now,
+                    )
+                    .map_err(fail)?,
+                };
                 let plan_version = repo::get_ticket(conn, DEFAULT_WORKSPACE, &tid)
                     .map_err(fail)?
                     .ok_or_else(|| ToolFailure::new("not_found", "tiket hilang"))?
@@ -516,13 +558,14 @@ impl ToolRuntime {
                     repo::freeze_ping_pong(conn, DEFAULT_WORKSPACE, &a, &b, now).map_err(fail)?;
                     return Ok(json!({
                         "contract_version": contract.version,
+                        "version_bumped": true,
                         "frozen": true,
                         "message": format!("ping-pong terdeteksi antara {a} dan {b}; keduanya dibekukan dan dieskalasi"),
                     }));
                 }
 
                 Ok(
-                    json!({ "contract_version": contract.version, "plan_version_propagated": true, "notified": actions.len() }),
+                    json!({ "contract_version": contract.version, "version_bumped": true, "plan_version_propagated": true, "notified": actions.len() }),
                 )
             }
             "ticket.ref" => {
@@ -712,4 +755,102 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const SRC_V1: &str = "pub fn add(a: i32, b: i32) -> i32 { a + b }";
+    const SRC_INTERNAL_REFACTOR: &str = "pub fn add(x: i32, y: i32) -> i32 { x + y + 1 }";
+    const SRC_SIGNATURE: &str = "pub fn add(a: i64, b: i64) -> i64 { a + b }";
+
+    fn runtime() -> Arc<ToolRuntime> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("mcp-studio-tools-{}-{}", std::process::id(), nanos));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("t.db");
+        let db = mcp_studio_storage::db::Db::open(&db_path).unwrap();
+        mcp_studio_storage::db::migrate(&db, &db_path, &dir.join("backups"), 1_796_342_400_000)
+            .unwrap();
+        let rt = ToolRuntime::new(db, 30_000);
+        rt.start_queue();
+        rt
+    }
+
+    async fn call(rt: &Arc<ToolRuntime>, tool: &str, arguments: Value) -> Value {
+        call_agent(
+            rt,
+            "agent-1",
+            &json!({ "name": tool, "arguments": arguments }),
+        )
+        .await
+        .expect("tool call")
+    }
+
+    async fn new_ticket(rt: &Arc<ToolRuntime>) -> String {
+        let created = call(rt, "ticket.create", json!({ "title": "T", "scope": [] })).await;
+        created["ticket_id"].as_str().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn semantic_gate_menjaga_versi_saat_refactor_internal() {
+        let rt = runtime();
+        let tid = new_ticket(&rt).await;
+
+        let r1 = call(
+            &rt,
+            "ticket.contract",
+            json!({ "ticket_id": tid, "symbol": "add", "kind": "function", "source": SRC_V1 }),
+        )
+        .await;
+        assert_eq!(r1["version_bumped"], json!(true));
+        assert_eq!(r1["contract_version"], json!(1));
+
+        // Refactor internal (params diganti nama, badan berubah) → tidak bump.
+        let r2 = call(
+            &rt,
+            "ticket.contract",
+            json!({ "ticket_id": tid, "symbol": "add", "kind": "function", "source": SRC_INTERNAL_REFACTOR }),
+        )
+        .await;
+        assert_eq!(r2["version_bumped"], json!(false));
+        assert_eq!(r2["contract_version"], json!(1));
+
+        // Ubah tanda tangan publik → bump.
+        let r3 = call(
+            &rt,
+            "ticket.contract",
+            json!({ "ticket_id": tid, "symbol": "add", "kind": "function", "source": SRC_SIGNATURE }),
+        )
+        .await;
+        assert_eq!(r3["version_bumped"], json!(true));
+        assert_eq!(r3["contract_version"], json!(2));
+    }
+
+    #[tokio::test]
+    async fn jalur_eksplisit_selalu_menaikkan_versi() {
+        let rt = runtime();
+        let tid = new_ticket(&rt).await;
+        let _ = call(
+            &rt,
+            "ticket.contract",
+            json!({ "ticket_id": tid, "symbol": "add", "source": SRC_V1 }),
+        )
+        .await;
+
+        let r = call(
+            &rt,
+            "ticket.propose_contract_change",
+            json!({ "ticket_id": tid, "symbol": "add", "source": SRC_INTERNAL_REFACTOR }),
+        )
+        .await;
+        assert_eq!(r["version_bumped"], json!(true));
+        assert_eq!(r["contract_version"], json!(2));
+    }
 }

@@ -1,0 +1,28 @@
+# crates/ast-engine/src/treesitter.rs
+
+- imports: 3 exact, 0 lazy (3 specifiers unresolved)
+- `TreeSitterSource` (struct, line 17)
+- `TreeSitterSource.new` (method, line 20)
+- `TreeSitterSource.list_symbols` (method, line 26) calls 1 linked, 0 skipped
+- `TreeSitterSource.find_definition` (method, line 30) calls 1 linked, 0 skipped
+- `TreeSitterSource.find_references` (method, line 34) calls 1 linked, 0 skipped
+- `TreeSitterSource.enclosing_symbol` (method, line 38) calls 1 linked, 0 skipped
+- `TreeSitterSource.ast_boundaries` (method, line 42) calls 1 linked, 0 skipped
+- `parse` (function, line 49) calls 0 linked, 8 skipped (external-callee 2, local-receiver 6)
+- `node_text` (function, line 57) calls 0 linked, 3 skipped (local-receiver 3)
+- `range_of` (function, line 61) calls 0 linked, 4 skipped (local-receiver 4)
+- `has_visibility` (function, line 78) calls 0 linked, 4 skipped (local-receiver 4)
+- `name_and_kind` (function, line 85) calls 1 linked, 4 skipped (local-receiver 3, external-callee 1)
+- `push_symbol` (function, line 98) calls 2 linked, 2 skipped (local-receiver 1, ambiguous-callee 1)
+- `collect_symbols` (function, line 114) calls 3 linked, 12 skipped (local-receiver 12)
+- `list_symbols` (function, line 143) calls 2 linked, 2 skipped (external-callee 1, local-receiver 1)
+- `find_definition` (function, line 148) calls 1 linked, 3 skipped (external-callee 1, local-receiver 2)
+- `find_item_node` (function, line 153) calls 3 linked, 16 skipped (local-receiver 13, external-callee 3)
+- `node_text_opt` (function, line 189) calls 1 linked, 3 skipped (local-receiver 3)
+- `is_identifier` (function, line 194)
+- `is_definition_name` (function, line 199) calls 0 linked, 6 skipped (local-receiver 6)
+- `collect_references` (function, line 226) calls 4 linked, 6 skipped (local-receiver 5, self-call 1)
+- `find_references` (function, line 239) calls 2 linked, 3 skipped (local-receiver 2, external-callee 1)
+- `enclosing_symbol` (function, line 246) calls 1 linked, 5 skipped (local-receiver 3, external-callee 2)
+- `ast_boundaries` (function, line 266) calls 2 linked, 6 skipped (local-receiver 5, external-callee 1)
+- `public_contract_hash` (function, line 282) calls 3 linked, 8 skipped (local-receiver 2, external-callee 5, ambiguous-callee 1)

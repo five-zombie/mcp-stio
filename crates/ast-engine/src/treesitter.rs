@@ -1,0 +1,294 @@
+//! Implementasi `SymbolSource` dengan binding resmi tree-sitter (grammar Rust)
+//! dan perhitungan `public_contract_hash` (D24 #3).
+//!
+//! Grammar dimuat sekali per pemanggilan parser; pemanggil (server) sudah
+//! menyerialkan dispatch tool lewat `Mutex<Db>`, jadi tidak ada state parser
+//! bersama yang perlu diproteksi.
+
+use tree_sitter::{Node, Parser, Tree};
+
+use crate::contract::canonical_signature;
+use crate::source::SymbolSource;
+use crate::symbol::{AstError, Position, Range, Reference, Symbol, SymbolKind};
+
+/// Sumber simbol berbasis tree-sitter. Saat ini hanya grammar Rust (D20);
+/// bahasa lain dimuat on-demand saat kebutuhan nyata muncul (YAGNI).
+#[derive(Debug, Default)]
+pub struct TreeSitterSource;
+
+impl TreeSitterSource {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl SymbolSource for TreeSitterSource {
+    fn list_symbols(&self, source: &str) -> Result<Vec<Symbol>, AstError> {
+        list_symbols(source)
+    }
+
+    fn find_definition(&self, source: &str, name: &str) -> Result<Option<Symbol>, AstError> {
+        find_definition(source, name)
+    }
+
+    fn find_references(&self, source: &str, name: &str) -> Result<Vec<Reference>, AstError> {
+        find_references(source, name)
+    }
+
+    fn enclosing_symbol(&self, source: &str, offset: usize) -> Result<Option<Symbol>, AstError> {
+        enclosing_symbol(source, offset)
+    }
+
+    fn ast_boundaries(&self, source: &str) -> Result<Vec<Range>, AstError> {
+        ast_boundaries(source)
+    }
+}
+
+// ------------------------------------------------------------------ parsing
+
+fn parse(source: &str) -> Result<Tree, AstError> {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&tree_sitter_rust::LANGUAGE.into())
+        .map_err(|e| AstError::Language(e.to_string()))?;
+    parser.parse(source, None).ok_or(AstError::ParseFailed)
+}
+
+fn node_text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
+    source.get(node.byte_range()).unwrap_or("")
+}
+
+fn range_of(node: Node<'_>) -> Range {
+    let start = node.start_position();
+    let end = node.end_position();
+    Range {
+        start_byte: node.start_byte(),
+        end_byte: node.end_byte(),
+        start: Position {
+            row: start.row,
+            column: start.column,
+        },
+        end: Position {
+            row: end.row,
+            column: end.column,
+        },
+    }
+}
+
+fn has_visibility(node: Node<'_>) -> bool {
+    let mut cursor = node.walk();
+    node.children(&mut cursor)
+        .any(|c| c.kind() == "visibility_modifier")
+}
+
+/// Nama + kind untuk item yang punya kontrak.
+fn name_and_kind(node: Node<'_>, source: &str) -> Option<(String, SymbolKind)> {
+    let kind = match node.kind() {
+        "function_item" => SymbolKind::Function,
+        "struct_item" | "union_item" => SymbolKind::Struct,
+        "enum_item" => SymbolKind::Enum,
+        "trait_item" => SymbolKind::Trait,
+        "mod_item" => SymbolKind::Module,
+        _ => return None,
+    };
+    let name = node_text(node.child_by_field_name("name")?, source);
+    Some((name.to_string(), kind))
+}
+
+fn push_symbol(out: &mut Vec<Symbol>, node: Node<'_>, source: &str, qualifier: Option<&str>) {
+    let Some((name, kind)) = name_and_kind(node, source) else {
+        return;
+    };
+    let name = match qualifier {
+        Some(q) => format!("{q}::{name}"),
+        None => name,
+    };
+    out.push(Symbol {
+        name,
+        kind,
+        is_public: has_visibility(node),
+        range: range_of(node),
+    });
+}
+
+fn collect_symbols(root: Node<'_>, source: &str) -> Vec<Symbol> {
+    let mut out = Vec::new();
+    let mut cursor = root.walk();
+    for child in root.named_children(&mut cursor) {
+        match child.kind() {
+            "impl_item" => {
+                let qualifier = child
+                    .child_by_field_name("type")
+                    .map(|n| node_text(n, source).to_string());
+                if let Some(body) = child.child_by_field_name("body") {
+                    let mut bc = body.walk();
+                    for method in body.named_children(&mut bc) {
+                        if method.kind() == "function_item" {
+                            push_symbol(&mut out, method, source, qualifier.as_deref());
+                        }
+                    }
+                }
+            }
+            "function_item" | "struct_item" | "union_item" | "enum_item" | "trait_item"
+            | "mod_item" => push_symbol(&mut out, child, source, None),
+            _ => {}
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- operasi
+
+/// Semua definisi simbol (top-level + method impl), terurut sesuai sumber.
+pub fn list_symbols(source: &str) -> Result<Vec<Symbol>, AstError> {
+    let tree = parse(source)?;
+    Ok(collect_symbols(tree.root_node(), source))
+}
+
+pub fn find_definition(source: &str, name: &str) -> Result<Option<Symbol>, AstError> {
+    Ok(list_symbols(source)?.into_iter().find(|s| s.name == name))
+}
+
+/// Cari node item untuk `name` (mendukung `Type::method`).
+fn find_item_node<'t>(root: Node<'t>, source: &str, name: &str) -> Option<Node<'t>> {
+    let mut cursor = root.walk();
+    for child in root.named_children(&mut cursor) {
+        match child.kind() {
+            "impl_item" => {
+                let qualifier = child
+                    .child_by_field_name("type")
+                    .map(|n| node_text(n, source).to_string());
+                if let Some(body) = child.child_by_field_name("body") {
+                    let mut bc = body.walk();
+                    for method in body.named_children(&mut bc) {
+                        if method.kind() != "function_item" {
+                            continue;
+                        }
+                        let simple = node_text_opt(method, source, "name");
+                        let full = match (&qualifier, &simple) {
+                            (Some(q), Some(n)) => format!("{q}::{n}"),
+                            (None, Some(n)) => n.clone(),
+                            _ => continue,
+                        };
+                        if full == name {
+                            return Some(method);
+                        }
+                    }
+                }
+            }
+            _ => {
+                if name_and_kind(child, source).map(|(n, _)| n).as_deref() == Some(name) {
+                    return Some(child);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn node_text_opt(node: Node<'_>, source: &str, field: &str) -> Option<String> {
+    node.child_by_field_name(field)
+        .map(|n| node_text(n, source).to_string())
+}
+
+fn is_identifier(kind: &str) -> bool {
+    matches!(kind, "identifier" | "type_identifier" | "field_identifier")
+}
+
+/// True bila node adalah node `name` milik deklarasi item — bukan referensi.
+fn is_definition_name(node: Node<'_>) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    let item = matches!(
+        parent.kind(),
+        "function_item"
+            | "struct_item"
+            | "union_item"
+            | "enum_item"
+            | "trait_item"
+            | "mod_item"
+            | "const_item"
+            | "static_item"
+            | "type_item"
+            | "field_declaration"
+            | "enum_variant"
+    );
+    if !item {
+        return false;
+    }
+    parent
+        .child_by_field_name("name")
+        .map(|n| n.id() == node.id())
+        .unwrap_or(false)
+}
+
+fn collect_references(node: Node<'_>, source: &str, name: &str, out: &mut Vec<Reference>) {
+    if is_identifier(node.kind()) && node_text(node, source) == name && !is_definition_name(node) {
+        out.push(Reference {
+            name: name.to_string(),
+            range: range_of(node),
+        });
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_references(child, source, name, out);
+    }
+}
+
+pub fn find_references(source: &str, name: &str) -> Result<Vec<Reference>, AstError> {
+    let tree = parse(source)?;
+    let mut out = Vec::new();
+    collect_references(tree.root_node(), source, name, &mut out);
+    Ok(out)
+}
+
+pub fn enclosing_symbol(source: &str, offset: usize) -> Result<Option<Symbol>, AstError> {
+    let mut best: Option<Symbol> = None;
+    for symbol in list_symbols(source)? {
+        let contains = symbol.range.start_byte <= offset && offset < symbol.range.end_byte;
+        if contains {
+            let smaller = best
+                .as_ref()
+                .map(|b| {
+                    symbol.range.end_byte - symbol.range.start_byte
+                        < b.range.end_byte - b.range.start_byte
+                })
+                .unwrap_or(true);
+            if smaller {
+                best = Some(symbol);
+            }
+        }
+    }
+    Ok(best)
+}
+
+pub fn ast_boundaries(source: &str) -> Result<Vec<Range>, AstError> {
+    let tree = parse(source)?;
+    let root = tree.root_node();
+    let mut out = Vec::new();
+    let mut cursor = root.walk();
+    for child in root.named_children(&mut cursor) {
+        out.push(range_of(child));
+    }
+    Ok(out)
+}
+
+/// Hash kontrak publik satu simbol (D24 #3).
+///
+/// - `Ok(None)` bila simbol tidak ada atau bukan `pub` (tidak ada kontrak
+///   publik yang perlu dijaga).
+/// - `Err` bila sumber tidak bisa diparse menjadi AST.
+pub fn public_contract_hash(source: &str, symbol: &str) -> Result<Option<String>, AstError> {
+    let tree = parse(source)?;
+    let Some(node) = find_item_node(tree.root_node(), source, symbol) else {
+        return Ok(None);
+    };
+    if !has_visibility(node) {
+        return Ok(None);
+    }
+    let Some(canonical) = canonical_signature(node, source) else {
+        return Ok(None);
+    };
+    Ok(Some(crate::contract::hash_signature(&canonical)))
+}

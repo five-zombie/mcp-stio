@@ -37,7 +37,7 @@ F4 boleh berjalan paralel dengan F3, tetapi dashboard final menunggu metrik dari
 | T-1.3 | Worker pool | Batas global/per-agen, fairness |
 | T-1.4 | Admission | Idempotency key, backpressure eksplisit |
 | T-1.5 | Ticket board | SQLite, klaim atomik + lease, dependency, scope, enforcement, janitor expired |
-| T-1.6 | Symbol source | Tree-sitter Zig, antarmuka `symbolSource` |
+| T-1.6 | Symbol source | Tree-sitter Rust, antarmuka `symbolSource` |
 | T-1.7 | Metrics dasar | Hitungan tool + queue wait |
 | T-1.8 | HTTP transport | Endpoint MCP dasar |
 | T-1.9 | Plan hidup & notice | `plan_version`, kontrak/referensi/read-edge, notice piggyback+SSE, commit stale check, `unfinished` (D23) |
@@ -54,10 +54,10 @@ selesai → commit → gate kecil → baru lanjut. Gate G2 dipecah mengikuti ini
 
 | ID | Task | Output |
 | --- | --- | --- |
-| T-1.6 | Symbol source | Binding tree-sitter (Rust) + grammar Zig, antarmuka `symbolSource` |
-| T-2.1 | AST slicing | Unit fungsi/struct/modul untuk Zig + `public_contract_hash` (D24 #3 utuh) |
+| T-1.6 | Symbol source | Binding tree-sitter + grammar Rust, antarmuka `symbolSource` |
+| T-2.1 | AST slicing | Unit fungsi/struct/modul untuk Rust + `public_contract_hash` (D24 #3 utuh) |
 
-**DoD:** simbol Zig terekstrak benar; refactor internal tidak menaikkan versi kontrak; stale check per-simbol aktif.
+**DoD:** simbol Rust terekstrak benar; refactor internal tidak menaikkan versi kontrak; stale check per-simbol aktif.
 
 #### F2b — Buffer virtual + journal SSD (T-2.2, D18)
 
@@ -199,9 +199,9 @@ selesai → commit → gate kecil → baru lanjut. Gate G2 dipecah mengikuti ini
 | --- | --- | --- |
 | G0 | F0 | Stack Rust (tokio/axum/rusqlite) final? HTTP/streamable cukup sebagai transport awal? |
 | G1 | F1 | Model klaim & queue tervalidasi untuk multi-agen? |
-| G2a | F2a | Slicing AST Zig benar; `public_contract_hash` stabil terhadap refactor internal? |
+| G2a | F2a | Slicing AST Rust benar; `public_contract_hash` stabil terhadap refactor internal? |
 | G2b | F2b | Restart-safe buffer terbukti; journal tidak pernah mengubah trunk? |
-| G2c | F2c | Stitch + quiesce aman untuk Zig? Dua agen file sama lolos deterministik? |
+| G2c | F2c | Stitch + quiesce aman untuk Rust? Dua agen file sama lolos deterministik? |
 | G2d | F2d | Preflight/CoW/rename aman? Zero-conflict DoD terpenuhi? |
 | G3 | F3 | Model single-user, auth workspace, dan OAuth + PKCE sudah final? |
 | G4 | F4 | Stack dashboard final (vanilla/Preact)? Apakah control plane aman dipisah? |
@@ -214,8 +214,8 @@ Gate yang gagal menghentikan fase berikutnya dan memicu revisi desain, bukan men
 
 | Risiko | Dampak | Mitigasi |
 | --- | --- | --- |
-| Grammar tree-sitter Zig belum matang | Ekstraksi simbol tidak lengkap | Pin versi grammar, fallback lexer sederhana, tandai hasil parsial |
-| Stitching AST kompleks | Konflik palsu atau merge salah | Mulai dari Zig saja, merge konservatif, tolak bila ragu |
+| Grammar tree-sitter Rust belum lengkap | Ekstraksi simbol tidak lengkap | Pin versi grammar, fallback lexer sederhana, tandai hasil parsial |
+| Stitching AST kompleks | Konflik palsu atau merge salah | Mulai dari Rust saja, merge konservatif, tolak bila ragu |
 | Kontensi SQLite | Latensi klaim naik | WAL, satu writer, klaim lewat queue |
 | Kebocoran antar workspace | Risiko keamanan | Test isolasi lebih dulu, deny by default, `workspace_id` wajib |
 | Bypass auth/CSRF di control plane | Takeover akun/workspace | Test keamanan, CSRF wajib, rate limit, cookie aman |

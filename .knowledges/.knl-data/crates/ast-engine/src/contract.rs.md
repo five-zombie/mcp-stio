@@ -1,0 +1,16 @@
+# crates/ast-engine/src/contract.rs
+
+- imports: 0 exact, 0 lazy (3 specifiers unresolved)
+- `hash_signature` (function, line 12) calls 0 linked, 5 skipped (external-callee 1, local-receiver 4)
+- `norm` (function, line 18) calls 0 linked, 2 skipped (local-receiver 2)
+- `text_of` (function, line 22) calls 0 linked, 4 skipped (local-receiver 4)
+- `name_of` (function, line 26) calls 1 linked, 3 skipped (local-receiver 3)
+- `generics_of` (function, line 32) calls 0 linked, 6 skipped (local-receiver 6)
+- `params_of` (function, line 40) calls 3 linked, 11 skipped (local-receiver 11)
+- `return_of` (function, line 60) calls 1 linked, 4 skipped (local-receiver 4)
+- `fn_signature` (function, line 66)
+- `struct_signature` (function, line 76) calls 0 linked, 7 skipped (local-receiver 6, ambiguous-callee 1)
+- `enum_signature` (function, line 102) calls 0 linked, 12 skipped (local-receiver 12)
+- `trait_signature` (function, line 129) calls 1 linked, 5 skipped (local-receiver 5)
+- `has_visibility` (function, line 147) calls 0 linked, 4 skipped (local-receiver 4)
+- `canonical_signature` (function, line 155) calls 4 linked, 2 skipped (local-receiver 1, external-callee 1)

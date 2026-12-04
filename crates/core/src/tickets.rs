@@ -313,7 +313,13 @@ pub fn detect_ping_pong(
 pub fn stale_refs(claimed: &HashMapLike, current: &[CurrentContract]) -> Vec<StaleRef> {
     let mut out = Vec::new();
     for c in current {
-        let expected = claimed.get(&c.ticket_id);
+        // F2a: kontrak berversi per-simbol, jadi baseline juga boleh per-simbol
+        // (`ticket::symbol`). Fallback ke key tiket (`{ticket_id → version}`
+        // sesuai D24 #2) agar pemanggil lama tetap kompatibel.
+        let symbol_key = format!("{}::{}", c.ticket_id, c.symbol);
+        let expected = claimed
+            .get(&symbol_key)
+            .or_else(|| claimed.get(&c.ticket_id));
         match expected {
             // Agen tidak menyertakan baseline → anggap stale agar wajib sadar.
             None => out.push(StaleRef {
@@ -670,5 +676,35 @@ mod tests {
         let stale = stale_refs(&bases, &current);
         assert_eq!(stale.len(), 2);
         assert_eq!(stale[0].expected_version, None);
+    }
+
+    #[test]
+    fn stale_refs_per_simbol_lebih_presisi() {
+        let current = vec![
+            CurrentContract {
+                ticket_id: "A".into(),
+                symbol: "foo".into(),
+                version: 3,
+            },
+            CurrentContract {
+                ticket_id: "A".into(),
+                symbol: "bar".into(),
+                version: 1,
+            },
+        ];
+
+        // baseline per-simbol: foo cocok, bar tidak disertakan → hanya bar stale.
+        let mut bases = HashMapLike::new();
+        bases.insert("A::foo", 3);
+        let stale = stale_refs(&bases, &current);
+        assert_eq!(stale.len(), 1);
+        assert_eq!(stale[0].symbol, "bar");
+        assert_eq!(stale[0].expected_version, None);
+
+        // baseline per-simbol lengkap → bersih.
+        let mut bases = HashMapLike::new();
+        bases.insert("A::foo", 3);
+        bases.insert("A::bar", 1);
+        assert!(stale_refs(&bases, &current).is_empty());
     }
 }
