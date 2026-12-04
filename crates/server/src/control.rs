@@ -108,6 +108,7 @@ pub struct ControlState {
     pub setup: Mutex<SetupState>,
     pub login: Mutex<LoginLimiter>,
     pub setup_limit: Mutex<LoginLimiter>,
+    pub oauth_states: Mutex<crate::dashboard_oauth::OauthStateStore>,
     pub logger: Arc<Logger>,
 }
 
@@ -159,6 +160,7 @@ impl ControlState {
             setup: Mutex::new(setup),
             login: Mutex::new(LoginLimiter::default()),
             setup_limit: Mutex::new(LoginLimiter::default()),
+            oauth_states: Mutex::new(crate::dashboard_oauth::OauthStateStore::default()),
             logger,
         }
     }
@@ -195,6 +197,28 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/v1/auth/me", get(me))
         .route("/api/v1/account", get(account_get).patch(account_patch))
         .route("/api/v1/account/password", post(account_password))
+        // F3d — OAuth dashboard (penautan akun tunggal, tanpa auto-provision)
+        .route(
+            "/api/v1/account/oauth",
+            get(crate::dashboard_oauth::account_oauth_get)
+                .put(crate::dashboard_oauth::account_oauth_put),
+        )
+        .route(
+            "/api/v1/account/oauth/link/start",
+            post(crate::dashboard_oauth::account_oauth_link_start),
+        )
+        .route(
+            "/api/v1/account/oauth/link",
+            delete(crate::dashboard_oauth::account_oauth_link_delete),
+        )
+        .route(
+            "/api/v1/auth/oauth/start",
+            post(crate::dashboard_oauth::auth_oauth_start),
+        )
+        .route(
+            "/api/v1/auth/oauth/callback",
+            get(crate::dashboard_oauth::auth_oauth_callback),
+        )
         .route("/api/v1/sessions", get(sessions_list))
         .route("/api/v1/sessions/{id}", delete(session_delete))
         .route("/api/v1/system/info", get(system_info))
@@ -1649,7 +1673,7 @@ async fn ws_snippets(
 
 // ---------------------------------------------------------------- helpers
 
-fn create_session(
+pub(crate) fn create_session(
     state: &AppState,
     user_id: i64,
     headers: &HeaderMap,
@@ -1682,7 +1706,7 @@ fn create_session(
     Ok((token, csrf))
 }
 
-fn session_from(
+pub(crate) fn session_from(
     state: &AppState,
     headers: &HeaderMap,
     now: i64,
@@ -1720,7 +1744,10 @@ fn unauthorized() -> ApiError {
     )
 }
 
-fn require_csrf(headers: &HeaderMap, auth: &accounts::SessionAuth) -> Result<(), ApiError> {
+pub(crate) fn require_csrf(
+    headers: &HeaderMap,
+    auth: &accounts::SessionAuth,
+) -> Result<(), ApiError> {
     let provided = headers
         .get("x-csrf-token")
         .and_then(|v| v.to_str().ok())
@@ -1779,7 +1806,7 @@ fn audit(state: &AppState, actor: &str, actor_id: Option<&str>, action: &str, no
     );
 }
 
-fn audit_conn(
+pub(crate) fn audit_conn(
     logger: &Logger,
     conn: &rusqlite::Connection,
     actor: &str,
@@ -1824,7 +1851,7 @@ fn rate_limited(retry_after_secs: i64) -> ApiError {
     .with_retry_after(retry_after_secs)
 }
 
-fn user_json(u: &accounts::User) -> Value {
+pub(crate) fn user_json(u: &accounts::User) -> Value {
     json!({ "id": u.id, "username": u.username, "display_name": u.display_name })
 }
 
@@ -1840,7 +1867,7 @@ fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     None
 }
 
-fn session_cookie(token: &str) -> String {
+pub(crate) fn session_cookie(token: &str) -> String {
     format!(
         "{SESSION_COOKIE}={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={}",
         SESSION_ABSOLUTE_MS / 1000
@@ -1851,7 +1878,11 @@ fn clear_cookie() -> String {
     format!("{SESSION_COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0")
 }
 
-fn json_with_cookie(status: StatusCode, body: Value, cookie: Option<String>) -> Response {
+pub(crate) fn json_with_cookie(
+    status: StatusCode,
+    body: Value,
+    cookie: Option<String>,
+) -> Response {
     let mut res = (status, Json(body)).into_response();
     if let Some(c) = cookie
         && let Ok(v) = HeaderValue::from_str(&c)
@@ -1872,7 +1903,7 @@ fn constant_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn map_err(state: &AppState, e: &accounts::AccountError) -> ApiError {
+pub(crate) fn map_err(state: &AppState, e: &accounts::AccountError) -> ApiError {
     match e {
         accounts::AccountError::InvalidUsername => ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -1908,7 +1939,7 @@ fn map_err(state: &AppState, e: &accounts::AccountError) -> ApiError {
     }
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)

@@ -243,6 +243,18 @@ pub fn generate_key() -> Zeroizing<[u8; KEY_LEN]> {
     Zeroizing::new(key)
 }
 
+impl MasterKey {
+    /// Master key in-memory untuk pengujian.
+    pub fn ephemeral(key: [u8; KEY_LEN], version: u32) -> Self {
+        MasterKey {
+            key: Zeroizing::new(key),
+            source: KeySource::Env,
+            version,
+            path: None,
+        }
+    }
+}
+
 /// Tulis master key baru secara atomik ke `<data_dir>/master.key` (mode 0600).
 pub fn write_master_key_file(
     data_dir: &Path,

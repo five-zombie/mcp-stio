@@ -510,6 +510,188 @@ pub fn insert_audit(
     Ok(())
 }
 
+// ---------------------------------------------------------------- Dashboard OAuth (F3d: T-3.10)
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DashboardOauthConfig {
+    pub enabled: bool,
+    pub issuer: Option<String>,
+    pub client_id: Option<String>,
+    pub scopes_json: String,
+    pub redirect_uri: Option<String>,
+    pub allow_email_link: bool,
+    pub allowed_domains_json: String,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OauthIdentity {
+    pub id: String,
+    pub user_id: i64,
+    pub issuer: String,
+    pub subject: String,
+    pub email: Option<String>,
+    pub linked_at: i64,
+    pub last_login_at: Option<i64>,
+}
+
+pub fn get_dashboard_oauth_config(
+    conn: &Connection,
+) -> Result<Option<DashboardOauthConfig>, AccountError> {
+    conn.query_row(
+        "SELECT enabled, issuer, client_id, scopes_json, redirect_uri,
+                allow_email_link, allowed_domains_json, updated_at
+           FROM dashboard_oauth_config WHERE id = 1",
+        [],
+        |r| {
+            Ok(DashboardOauthConfig {
+                enabled: r.get::<_, i64>(0)? != 0,
+                issuer: r.get(1)?,
+                client_id: r.get(2)?,
+                scopes_json: r.get(3)?,
+                redirect_uri: r.get(4)?,
+                allow_email_link: r.get::<_, i64>(5)? != 0,
+                allowed_domains_json: r.get(6)?,
+                updated_at: r.get(7)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(sql)
+}
+
+pub fn upsert_dashboard_oauth_config(
+    conn: &Connection,
+    cfg: &DashboardOauthConfig,
+    now: i64,
+) -> Result<(), AccountError> {
+    conn.execute(
+        "INSERT INTO dashboard_oauth_config (
+            id, enabled, issuer, client_id, scopes_json, redirect_uri,
+            allow_email_link, allowed_domains_json, updated_at
+         ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(id) DO UPDATE SET
+            enabled              = excluded.enabled,
+            issuer               = excluded.issuer,
+            client_id            = excluded.client_id,
+            scopes_json          = excluded.scopes_json,
+            redirect_uri         = excluded.redirect_uri,
+            allow_email_link     = excluded.allow_email_link,
+            allowed_domains_json = excluded.allowed_domains_json,
+            updated_at           = excluded.updated_at",
+        params![
+            i64::from(cfg.enabled),
+            cfg.issuer,
+            cfg.client_id,
+            cfg.scopes_json,
+            cfg.redirect_uri,
+            i64::from(cfg.allow_email_link),
+            cfg.allowed_domains_json,
+            now,
+        ],
+    )
+    .map_err(sql)?;
+    Ok(())
+}
+
+/// Tautkan `(issuer, subject)` ke akun tunggal yang sudah ada (id=1).
+/// Tidak pernah membuat akun baru; menolak bila akun belum ada.
+pub fn link_oauth_identity(
+    conn: &Connection,
+    user_id: i64,
+    issuer: &str,
+    subject: &str,
+    email: Option<&str>,
+    now: i64,
+) -> Result<OauthIdentity, AccountError> {
+    if count_users(conn)? == 0 {
+        return Err(AccountError::NotFound);
+    }
+    let id = format!("oid-{}", new_id());
+    conn.execute(
+        "INSERT INTO oauth_identities (id, user_id, issuer, subject, email, linked_at, last_login_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)
+         ON CONFLICT(issuer, subject) DO UPDATE SET
+           email = COALESCE(excluded.email, oauth_identities.email)",
+        params![id, user_id, issuer, subject, email, now],
+    )
+    .map_err(sql)?;
+
+    find_oauth_identity(conn, issuer, subject)?.ok_or(AccountError::NotFound)
+}
+
+pub fn find_oauth_identity(
+    conn: &Connection,
+    issuer: &str,
+    subject: &str,
+) -> Result<Option<OauthIdentity>, AccountError> {
+    conn.query_row(
+        "SELECT id, user_id, issuer, subject, email, linked_at, last_login_at
+           FROM oauth_identities WHERE issuer = ?1 AND subject = ?2",
+        params![issuer, subject],
+        |r| {
+            Ok(OauthIdentity {
+                id: r.get(0)?,
+                user_id: r.get(1)?,
+                issuer: r.get(2)?,
+                subject: r.get(3)?,
+                email: r.get(4)?,
+                linked_at: r.get(5)?,
+                last_login_at: r.get(6)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(sql)
+}
+
+pub fn list_oauth_identities(
+    conn: &Connection,
+    user_id: i64,
+) -> Result<Vec<OauthIdentity>, AccountError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, user_id, issuer, subject, email, linked_at, last_login_at
+               FROM oauth_identities WHERE user_id = ?1 ORDER BY linked_at ASC",
+        )
+        .map_err(sql)?;
+    let rows = stmt
+        .query_map(params![user_id], |r| {
+            Ok(OauthIdentity {
+                id: r.get(0)?,
+                user_id: r.get(1)?,
+                issuer: r.get(2)?,
+                subject: r.get(3)?,
+                email: r.get(4)?,
+                linked_at: r.get(5)?,
+                last_login_at: r.get(6)?,
+            })
+        })
+        .map_err(sql)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(sql)?);
+    }
+    Ok(out)
+}
+
+pub fn touch_oauth_login(conn: &Connection, id: &str, now: i64) -> Result<(), AccountError> {
+    conn.execute(
+        "UPDATE oauth_identities SET last_login_at = ?1 WHERE id = ?2",
+        params![now, id],
+    )
+    .map_err(sql)?;
+    Ok(())
+}
+
+pub fn unlink_oauth_identities(conn: &Connection, user_id: i64) -> Result<usize, AccountError> {
+    conn.execute(
+        "DELETE FROM oauth_identities WHERE user_id = ?1",
+        params![user_id],
+    )
+    .map_err(sql)
+}
+
 // ---------------------------------------------------------------- tests
 
 #[cfg(test)]
@@ -828,5 +1010,63 @@ mod tests {
             )
             .unwrap();
         assert_eq!(audit_n, 1);
+    }
+
+    #[test]
+    fn dashboard_oauth_config_dan_identitas_tanpa_auto_provision() {
+        let db = temp_db("dash-oauth");
+        let conn = db.conn();
+
+        // Tanpa akun lokal → link ditolak (tidak ada auto-provision)
+        assert_eq!(
+            link_oauth_identity(conn, 1, "https://idp.example", "sub-1", None, NOW).unwrap_err(),
+            AccountError::NotFound
+        );
+
+        // Konfigurasi OAuth dashboard
+        let cfg = DashboardOauthConfig {
+            enabled: true,
+            issuer: Some("https://idp.example".into()),
+            client_id: Some("studio-client".into()),
+            scopes_json: r#"["openid","profile","email"]"#.into(),
+            redirect_uri: Some("https://control.example/api/v1/auth/oauth/callback".into()),
+            allow_email_link: false,
+            allowed_domains_json: "[]".into(),
+            updated_at: NOW,
+        };
+        upsert_dashboard_oauth_config(conn, &cfg, NOW).unwrap();
+        let loaded = get_dashboard_oauth_config(conn).unwrap().unwrap();
+        assert!(loaded.enabled);
+        assert_eq!(loaded.issuer.as_deref(), Some("https://idp.example"));
+
+        // Buat akun tunggal lalu tautkan identitas
+        let h = hash_password("kobar-rahasia-2026").unwrap();
+        let u = create_user(conn, "admin", "Admin", &h, NOW).unwrap();
+        let linked = link_oauth_identity(
+            conn,
+            u.id,
+            "https://idp.example",
+            "sub-1",
+            Some("admin@example.com"),
+            NOW + 5,
+        )
+        .unwrap();
+        assert_eq!(linked.user_id, 1);
+        assert_eq!(linked.subject, "sub-1");
+
+        touch_oauth_login(conn, &linked.id, NOW + 20).unwrap();
+        let found = find_oauth_identity(conn, "https://idp.example", "sub-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.last_login_at, Some(NOW + 20));
+        assert_eq!(list_oauth_identities(conn, 1).unwrap().len(), 1);
+
+        // Lepas tautan
+        assert_eq!(unlink_oauth_identities(conn, 1).unwrap(), 1);
+        assert!(
+            find_oauth_identity(conn, "https://idp.example", "sub-1")
+                .unwrap()
+                .is_none()
+        );
     }
 }

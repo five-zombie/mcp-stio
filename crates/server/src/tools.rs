@@ -177,6 +177,8 @@ pub struct ToolRuntime {
     /// Pepper untuk hashing token workspace (F3c). Default dev; di produksi
     /// diturunkan dari master key.
     pub token_pepper: Vec<u8>,
+    /// Master key AEAD untuk tabel `secrets` (F3a/F3d/F5/F6).
+    pub master_key: mcp_studio_storage::secrets::MasterKey,
     pub queue: OnceLock<Arc<Queue>>,
 }
 
@@ -195,13 +197,20 @@ impl ToolRuntime {
         timeout_ms: i64,
         token_pepper: Vec<u8>,
     ) -> Arc<ToolRuntime> {
-        Self::new_with_options(db, timeout_ms, token_pepper, Vec::new())
+        Self::new_with_options(
+            db,
+            timeout_ms,
+            token_pepper,
+            mcp_studio_storage::secrets::MasterKey::ephemeral([0x5Au8; 32], 1),
+            Vec::new(),
+        )
     }
 
     pub fn new_with_options(
         db: mcp_studio_storage::db::Db,
         timeout_ms: i64,
         token_pepper: Vec<u8>,
+        master_key: mcp_studio_storage::secrets::MasterKey,
         trusted_dir_projects: Vec<PathBuf>,
     ) -> Arc<ToolRuntime> {
         Arc::new(ToolRuntime {
@@ -216,6 +225,7 @@ impl ToolRuntime {
             ping_pong_window_ms: 180_000,
             ping_pong_threshold: 3,
             token_pepper,
+            master_key,
             queue: OnceLock::new(),
         })
     }

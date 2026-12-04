@@ -13,6 +13,7 @@
 mod auth;
 mod config;
 mod control;
+mod dashboard_oauth;
 mod http;
 mod logging;
 mod mcp;
@@ -152,11 +153,9 @@ async fn run(cfg: config::Config, env: EnvLookup) {
             int_field("version", i64::from(master_key.version)),
         ],
     );
-    // Fase 1: AEAD dipakai mulai F3 untuk secret tabel; skema sudah siap.
     // Pepper token workspace diturunkan dari master key (F3c) — bukan key itu
     // sendiri, agar tidak ada pemakaian ulang kunci.
     let token_pepper = mcp_studio_storage::auth::derive_pepper(&master_key.key[..]);
-    drop(master_key);
 
     // Rekonsiliasi runtime workspace saat boot (F3b: data-model.md §3).
     match mcp_studio_storage::workspaces::reconcile_runtime_on_boot(database.conn(), started_at) {
@@ -171,11 +170,12 @@ async fn run(cfg: config::Config, env: EnvLookup) {
         ),
     }
 
-    // tool runtime + queue (T-1.1..T-1.4, F3b isolasi)
+    // tool runtime + queue (T-1.1..T-1.4, F3b isolasi, F3d master_key)
     let runtime = tools::ToolRuntime::new_with_options(
         database,
         i64::from(cfg.mcp_timeout_ms),
         token_pepper,
+        master_key,
         cfg.trusted_dir_projects.clone(),
     );
     runtime.start_queue();
