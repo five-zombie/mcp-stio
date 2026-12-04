@@ -59,3 +59,10 @@ berarti CI merah. Gate ini adalah definisi "selesai" untuk setiap sub-fase
   - Startup (runtime, bind, config) → `match` + log + `exit(2)`.
 - **Detail dan daftar pola lengkap:** `.knowledges/coding-rules.md`
   (seksi "Zero unwrap()/expect()").
+
+## Audit (sebelum menutup sub-fase)
+
+Jalankan checklist lengkap di **`.knowledges/docs/audit.md`** — scan statik
+(unwrap/panic/unsafe/`let _ =`), pemeriksaan keamanan, sinkronisasi
+dokumentasi, dan format laporan audit. Gate di atas adalah bagian pertama
+dari checklist itu.

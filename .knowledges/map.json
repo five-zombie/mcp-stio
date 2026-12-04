@@ -14,7 +14,8 @@
         "agent-interface-config.md": { "title": "Agent & Konfigurasi", "order": 6 },
         "testing-strategy.md": { "title": "Testing Strategy", "order": 7 },
         "threat-model.md": { "title": "Threat Model", "order": 8 },
-        "decisions.md": { "title": "Catatan Keputusan", "order": 9 }
+        "audit.md": { "title": "Audit Checklist", "order": 9 },
+        "decisions.md": { "title": "Catatan Keputusan", "order": 10 }
       }
     },
     "roadmap": {
