@@ -73,22 +73,47 @@ fn fn_signature(node: Node<'_>, source: &str) -> String {
     )
 }
 
+fn type_of(node: Node<'_>, source: &str) -> String {
+    node.child_by_field_name("type")
+        .map(|t| text_of(t, source))
+        .unwrap_or_default()
+}
+
 fn struct_signature(node: Node<'_>, source: &str) -> String {
     let mut fields = Vec::new();
     if let Some(body) = node.child_by_field_name("body") {
         let mut cursor = body.walk();
-        for field in body.named_children(&mut cursor) {
-            if field.kind() != "field_declaration" || !has_visibility(field) {
-                continue;
+        match body.kind() {
+            // Struct tuple: `struct S(pub i32, bool)`. Grammar tidak membungkus
+            // tiap field dalam node; `visibility_modifier` dan `type` bersaudara
+            // berurutan, jadi pub "menempel" pada tipe setelahnya.
+            "ordered_field_declaration_list" => {
+                let mut is_public = false;
+                for child in body.named_children(&mut cursor) {
+                    match child.kind() {
+                        "visibility_modifier" => is_public = true,
+                        "attribute_item" => {}
+                        _ => {
+                            if is_public {
+                                fields.push(text_of(child, source));
+                            }
+                            is_public = false;
+                        }
+                    }
+                }
             }
-            fields.push(format!(
-                "{}: {}",
-                name_of(field, source),
-                field
-                    .child_by_field_name("type")
-                    .map(|t| text_of(t, source))
-                    .unwrap_or_default()
-            ));
+            // Struct bernama: hanya field `pub` yang masuk kontrak publik.
+            _ => {
+                for field in body.named_children(&mut cursor) {
+                    if field.kind() == "field_declaration" && has_visibility(field) {
+                        fields.push(format!(
+                            "{}: {}",
+                            name_of(field, source),
+                            type_of(field, source)
+                        ));
+                    }
+                }
+            }
         }
     }
     format!(

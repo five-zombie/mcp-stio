@@ -243,6 +243,8 @@ Stack terpilih:
 
 4. **Ping-pong detector.** Mutasi kontrak lintas tiket yang saling terhubung dicatat di audit; melebihi ambang dalam jendela waktu (default: >3 mutasi dua arah dalam 3 menit) → kedua tiket dibekukan (`BlockedConflict`/plan freeze) dan ringkasan konflik dilempar ke tiket induk/planner untuk diputuskan sekali jalan.
 
+   **Revisi (audit F2):** sinyal `triggered_by` semula hanya diisi artefak uji; jalur produksi menulis audit `ticket.contract_changed` tanpa `triggered_by`, sehingga breaker tak pernah aktif (temuan audit F2). Kini `triggered_by` diturunkan dari riwayat audit: mutator kontrak terakhir **selain** tiket yang sedang berubah. Deteksi jadi berbasis alternasi temporal dua tiket, bukan notice (notice bisa di-ack sebelum mutasi sehingga tak andal). Trade-off: dua tiket tak-terkait yang bermutasi cepat bergantian bisa terdeteksi sebagai ping-pong — diterima karena ambang default (4+ mutasi bergantian dalam 3 menit) sudah sangat spesifik.
+
 **Konsekuensi:** Skema bertambah `contract_mutations`, `plan_frozen`(+`plan_frozen_reason`) di `tickets`; config baru `ticket.max_contract_mutations`, `ticket.ping_pong.window_ms`, `ticket.ping_pong.threshold`; tool baru `propose_contract_change`, `escalate_to_architect`; `ast-engine` bertugas menghitung `public_contract_hash`. Auto-freeze kini berlaku pada dua kondisi deterministik (budget habis, ping-pong) — revisi atas "manual freeze saja" di D23. History mutasi disimpan di SQLite (audit), bukan in-memory, agar bertahan restart.
 
 ## D25 — Grammar AST pertama: Rust

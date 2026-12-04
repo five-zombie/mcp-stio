@@ -114,6 +114,9 @@ impl CommitPipeline {
         }
 
         // Buffer tiket (bila ada) di-pin selama quiesce agar tidak di-evict.
+        // `has_buffer` menjamin tiket ada, jadi kegagalan pin di sini hanya
+        // bisa berasal dari kondisi balapan; commit yang sudah lolos quiesce
+        // tidak dibatalkan karenanya (best-effort).
         let has_buffer = store.paths(req.ticket_id).is_ok();
         if has_buffer {
             let _ = store.set_pinned(req.ticket_id, true);
@@ -144,6 +147,8 @@ impl CommitPipeline {
             }
             Err(e) => {
                 // Gagal: lepas hold, unpin, trunk tidak berubah, buffer hidup.
+                // `finish`/`set_pinned(false)` best-effort saat cleanup error:
+                // kegagalannya tidak boleh menggantikan error asli commit.
                 let _ = self.gate.finish(req.path, req.ticket_id, now_ms);
                 if has_buffer {
                     let _ = store.set_pinned(req.ticket_id, false);
@@ -180,11 +185,11 @@ pub fn publish_atomic(root: &Path, rel_path: &str, bytes: &[u8]) -> Result<(), C
         Ok(())
     })();
     if let Err(e) = write {
-        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(&tmp); // cleanup best-effort; error asli dipropagasi
         return Err(CommitError::Publish(e.to_string()));
     }
     if let Err(e) = std::fs::rename(&tmp, &target) {
-        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(&tmp); // cleanup best-effort; error asli dipropagasi
         return Err(CommitError::Publish(e.to_string()));
     }
     // fsync direktori agar rename tahan crash (best-effort).

@@ -490,7 +490,7 @@ impl BufferStore {
         {
             let buf = self
                 .buffers
-                .get_mut(ticket)
+                .get(ticket)
                 .ok_or_else(|| BufferError::UnknownTicket(ticket.to_string()))?;
             if let Some(existing) = buf.paths.get(path) {
                 if existing.trunk_hash != hash {
@@ -500,24 +500,36 @@ impl BufferStore {
                 }
                 return Ok(());
             }
-            buf.paths.insert(
-                path.to_string(),
-                FileBuffer {
-                    trunk_hash: hash.clone(),
-                    content: Some(Arc::new(trunk.to_vec())),
-                    next_seq: 0,
-                },
-            );
         }
+        // Journal-first: tulis record `base` sebelum RAM memuat berkas ini.
+        // Bila I/O gagal, RAM tidak berisi berkas yang basisnya tak tercatat
+        // (mencegah op lanjutan error "tanpa base" saat reload).
         self.append_record(
             ticket,
-            &serde_json::json!({ "t": "base", "path": path, "hash": hash }),
+            &serde_json::json!({ "t": "base", "path": path, "hash": &hash }),
         )?;
+        let buf = self
+            .buffers
+            .get_mut(ticket)
+            .ok_or_else(|| BufferError::UnknownTicket(ticket.to_string()))?;
+        buf.paths.insert(
+            path.to_string(),
+            FileBuffer {
+                trunk_hash: hash,
+                content: Some(Arc::new(trunk.to_vec())),
+                next_seq: 0,
+            },
+        );
         self.mark_access(ticket)
     }
 
     /// Terapkan patch `[start, end)` → `replacement` pada isi berjalan; menulis
     /// op ke journal dan mengembalikan `seq`.
+    ///
+    /// Urutan durabilitas: op ditulis ke journal (append + flush) **sebelum**
+    /// isi RAM diubah. Bila penulisan journal gagal, RAM tidak boleh lebih maju
+    /// dari journal — jika tidak, op lanjutan akan memakai offset terhadap isi
+    /// yang tak dapat dipulihkan (delta hilang saat evict/restart).
     pub fn patch(
         &mut self,
         ticket: &str,
@@ -526,7 +538,7 @@ impl BufferStore {
         end: usize,
         replacement: &str,
     ) -> Result<u64, BufferError> {
-        let seq = self.apply_patch(ticket, path, start, end, replacement)?;
+        let seq = self.validate_patch(ticket, path, start, end)?;
         self.append_record(
             ticket,
             &serde_json::json!({
@@ -538,18 +550,52 @@ impl BufferStore {
                 "repl": replacement,
             }),
         )?;
+        self.apply_patch_memory(ticket, path, start, end, replacement)?;
         self.mark_access(ticket)?;
         Ok(seq)
     }
 
-    fn apply_patch(
+    /// Validasi patch dan kembalikan `seq` berikutnya tanpa mengubah state.
+    fn validate_patch(
+        &self,
+        ticket: &str,
+        path: &str,
+        start: usize,
+        end: usize,
+    ) -> Result<u64, BufferError> {
+        let buf = self
+            .buffers
+            .get(ticket)
+            .ok_or_else(|| BufferError::UnknownTicket(ticket.to_string()))?;
+        let file = buf
+            .paths
+            .get(path)
+            .ok_or_else(|| BufferError::UnknownPath {
+                ticket: ticket.to_string(),
+                path: path.to_string(),
+            })?;
+        let content = file.content.as_ref().ok_or_else(|| BufferError::Evicted {
+            ticket: ticket.to_string(),
+        })?;
+        if start > end || end > content.len() {
+            return Err(BufferError::BadRange {
+                start,
+                end,
+                len: content.len(),
+            });
+        }
+        Ok(file.next_seq)
+    }
+
+    /// Terapkan patch ke RAM (setelah op tercatat di journal); naikkan `next_seq`.
+    fn apply_patch_memory(
         &mut self,
         ticket: &str,
         path: &str,
         start: usize,
         end: usize,
         replacement: &str,
-    ) -> Result<u64, BufferError> {
+    ) -> Result<(), BufferError> {
         let buf = self
             .buffers
             .get_mut(ticket)
@@ -564,13 +610,6 @@ impl BufferStore {
         let content = file.content.as_mut().ok_or_else(|| BufferError::Evicted {
             ticket: ticket.to_string(),
         })?;
-        if start > end || end > content.len() {
-            return Err(BufferError::BadRange {
-                start,
-                end,
-                len: content.len(),
-            });
-        }
         // Copy-on-write: clone isi hanya bila cabang berbagi `Arc` (branch).
         let content = Arc::make_mut(content);
         let mut next = Vec::with_capacity(content.len() + replacement.len());
@@ -579,9 +618,8 @@ impl BufferStore {
         next.extend_from_slice(&content[end..]);
         *content = next;
 
-        let seq = file.next_seq;
         file.next_seq += 1;
-        Ok(seq)
+        Ok(())
     }
 
     /// Isi gabungan (trunk + seluruh op) untuk ditampilkan tanpa menulis disk.

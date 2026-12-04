@@ -93,6 +93,21 @@ selesai → commit → gate kecil → baru lanjut. Gate G2 dipecah mengikuti ini
 - ~~`ticket.contract` dengan `source` untuk simbol tak ditemukan/privat diam-diam tanpa `public_hash`~~ → **selesai di audit F2**: simbol tak ditemukan → error `symbol_not_found`; simbol privat tetap tanpa hash (memang tak punya kontrak publik).
 - Benchmark buffer/anggaran RAM (NFR-2) belum dijalankan → F8 (hardening).
 
+**Audit F2 (F2a–F2d) per `audit.md`:**
+
+| # | Aturan | Metode | Hasil |
+| --- | --- | --- | --- |
+| 1 | Build gate | `fmt` + `clippy -D warnings` + `test` | ✅ (semua hijau, +3 test) |
+| 2 | Zero unwrap/expect | scan statik produksi | ✅ |
+| 3 | Panic/unsafe/`let _ =` | scan + klasifikasi | ✅ (justifikasi di `CommitPipeline` dilengkapi) |
+| 4 | Secret tidak di log/error | grep + review | ✅ |
+| 5 | CVE dependensi | `cargo audit` | ✅ (0 advisory) |
+| 6 | Skill domain | concurrency, security, data-integrity | ✅ + temuan |
+
+Temuan yang **diperbaiki**: (a) ping-pong breaker mati — audit `ticket.contract_changed` tak pernah memuat `triggered_by`; kini diturunkan dari riwayat mutasi audit (D24 revisi); (b) field `pub` struct tuple tidak ikut `public_contract_hash` (signature berubah tak terdeteksi); (c) urutan durabilitas journal-vs-RAM di `BufferStore::patch`/`begin_file` (kegagalan I/O bisa mendesinkronkan RAM dengan journal); (d) justifikasi `let _ =` pada `editor::commit`.
+
+Gap tersisa (dengan rencana): metrik buffer (aktif/evicted, ukuran journal, latensi restore) → F4; benchmark NFR-2 → F8; guard symlink path proyek → T-3.8; `check_contract_budget` masih memakai waktu sistem (deterministik dirapikan saat F3/F4 menyentuh berkas itu).
+
 ### Fase 3 — Akun, Auth & Workspace
 
 | ID | Task | Output |

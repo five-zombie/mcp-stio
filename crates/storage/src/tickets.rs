@@ -604,12 +604,38 @@ fn upsert_contract_tx(
         Some(ws),
         Some("ticket"),
         Some(ticket_id),
-        &serde_json::json!({ "symbol": write.symbol, "kind": write.kind }).to_string(),
+        &serde_json::json!({
+            "symbol": write.symbol,
+            "kind": write.kind,
+            "triggered_by": last_contract_mutator(conn, ws, ticket_id)?,
+        })
+        .to_string(),
         now,
     )?;
     let contract =
         get_contract(conn, ws, ticket_id, write.symbol)?.ok_or(TicketError::ContractNotFound)?;
     Ok(contract)
+}
+
+/// Tiket yang terakhir mengubah kontrak selain `ticket_id` — dipakai sebagai
+/// `triggered_by` oleh ping-pong breaker (D24). Deteksi berbasis riwayat audit
+/// (bukan notice, yang bisa di-ack sebelum agen sempat bermutasi): mutasi
+/// bergantian cepat antar dua tiket = indikasi ping-pong.
+fn last_contract_mutator(
+    conn: &Connection,
+    ws: &str,
+    ticket_id: &str,
+) -> Result<Option<String>, TicketError> {
+    conn.query_row(
+        "SELECT target_id FROM audit_log
+         WHERE workspace_id = ?1 AND action = 'ticket.contract_changed'
+           AND target_id IS NOT NULL AND target_id != ?2
+         ORDER BY created_at DESC, rowid DESC LIMIT 1",
+        params![ws, ticket_id],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(|e| from_db(db_err(e)))
 }
 
 /// True bila kontrak simbol sudah tersimpan dengan `public_hash` yang sama —
@@ -1918,6 +1944,48 @@ mod tests {
         let ta = with_conn(&db, |c| get_ticket(c, DEFAULT_WORKSPACE, &a.id).unwrap()).unwrap();
         let tb = with_conn(&db, |c| get_ticket(c, DEFAULT_WORKSPACE, &b.id).unwrap()).unwrap();
         assert!(ta.plan_frozen && tb.plan_frozen);
+    }
+
+    #[test]
+    fn ping_pong_terdeteksi_dari_jalur_produksi_commit_contract_change() {
+        let (_dir, db, now) = setup();
+        let a = with_conn(&db, |c| {
+            create_ticket(c, DEFAULT_WORKSPACE, "A", "", "[]", None, now)
+        })
+        .unwrap();
+        let b = with_conn(&db, |c| {
+            create_ticket(c, DEFAULT_WORKSPACE, "B", "", "[]", None, now)
+        })
+        .unwrap();
+
+        // 5 mutasi bergantian A,B,A,B,A lewat jalur produksi (bukan audit buatan).
+        let order = [&a.id, &b.id, &a.id, &b.id, &a.id];
+        for (i, tid) in order.iter().enumerate() {
+            let write = ContractWrite {
+                symbol: "s",
+                kind: "function",
+                signature_json: "{}",
+                public_hash: "",
+            };
+            with_conn(&db, |c| {
+                commit_contract_change(c, DEFAULT_WORKSPACE, tid, &write, now + i as i64)
+            })
+            .unwrap();
+        }
+
+        let events = with_conn(&db, |c| {
+            recent_contract_mutations(c, DEFAULT_WORKSPACE, 10_000, now + 5)
+        })
+        .unwrap();
+        assert!(
+            events.iter().any(|e| e.triggered_by.is_some()),
+            "triggered_by harus tercatat dari jalur produksi: {events:?}"
+        );
+        let pair = mcp_studio_core::tickets::detect_ping_pong(&events, 10_000, 3);
+        assert!(
+            pair.is_some(),
+            "ping-pong harus terdeteksi dari jalur produksi"
+        );
     }
 
     #[test]

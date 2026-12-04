@@ -99,6 +99,23 @@ fn struct_hash_ignores_private_fields_but_not_public_ones() {
 }
 
 #[test]
+fn tuple_struct_public_fields_affect_the_contract() {
+    let base = "pub struct Pair(pub i32, pub bool);\n";
+    let changed = "pub struct Pair(pub i64, pub bool);\n";
+    let more = "pub struct Pair(pub i32, pub bool, pub char);\n";
+    let base_hash = hash(base, "Pair").expect("Pair pub");
+    assert_ne!(hash(changed, "Pair"), Some(base_hash.clone()));
+    assert_ne!(hash(more, "Pair"), Some(base_hash));
+}
+
+#[test]
+fn tuple_struct_private_fields_do_not_affect_the_contract() {
+    let base = "pub struct Pair(i32, bool);\n";
+    let changed = "pub struct Pair(i64, bool);\n";
+    assert_eq!(hash(base, "Pair"), hash(changed, "Pair"));
+}
+
+#[test]
 fn trait_methods_are_part_of_the_contract() {
     let base = hash(BASE, "Shape").expect("Shape pub");
     let changed = BASE.replace("fn name(&self) -> String;", "fn name(&self) -> &str;");
