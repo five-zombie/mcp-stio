@@ -11,7 +11,7 @@ Dokumentasi produk lengkap: [`.knowledges/`](./.knowledges/README.md).
 
 ## Status
 
-Fase 0 (fondasi) — lihat [`.knowledges/roadmap/roadmap.md`](./.knowledges/roadmap/roadmap.md).
+Fase 0–8 selesai (siap rilis 1.0) — lihat [`.knowledges/roadmap/roadmap.md`](./.knowledges/roadmap/roadmap.md) dan panduan operator [`docs/operator-guide.md`](./docs/operator-guide.md).
 
 **Keputusan bahasa (D20):** inti MCP Studio ditulis dalam **Rust** (tokio/axum,
 rusqlite bundled, SDK resmi MCP `rmcp`, binding resmi tree-sitter). Prototipe
