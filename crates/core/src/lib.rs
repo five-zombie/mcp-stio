@@ -6,6 +6,7 @@
 
 pub mod cors;
 pub mod editor;
+pub mod jobs;
 pub mod policy;
 pub mod proxy;
 pub mod queue;

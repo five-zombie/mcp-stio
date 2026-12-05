@@ -847,10 +847,16 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         let j = json_body(res).await;
         let tools = j["result"]["tools"].as_array().unwrap();
+        let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
         assert!(
-            tools.is_empty(),
-            "token tools:read tidak boleh melihat tool tiket"
+            !names
+                .iter()
+                .any(|n| n.starts_with("ticket.") || *n == "job.start" || *n == "job.cancel"),
+            "token tools:read tidak boleh melihat tool tiket atau job mutasi: {names:?}"
         );
+        assert!(names.contains(&"job.status"));
+        assert!(names.contains(&"job.wait"));
+        assert!(names.contains(&"job.list"));
     }
 
     #[tokio::test]

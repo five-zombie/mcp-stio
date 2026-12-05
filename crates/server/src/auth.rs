@@ -76,6 +76,8 @@ pub fn required_scope(tool: &str) -> &'static str {
         "ticket.list" | "ticket.read" | "ticket.check" | "ticket.notices" | "ticket.history" => {
             "tickets:read"
         }
+        "job.status" | "job.wait" | "job.list" => "tools:read",
+        "job.start" | "job.cancel" => "tools:write",
         _ => "tickets:write",
     }
 }
@@ -733,6 +735,11 @@ LW+sxsD83UbTkMOaquwR5Ec=
         assert_eq!(required_scope("ticket.list"), "tickets:read");
         assert_eq!(required_scope("ticket.update"), "tickets:write");
         assert_eq!(required_scope("escalate_to_architect"), "tickets:write");
+        assert_eq!(required_scope("job.status"), "tools:read");
+        assert_eq!(required_scope("job.wait"), "tools:read");
+        assert_eq!(required_scope("job.list"), "tools:read");
+        assert_eq!(required_scope("job.start"), "tools:write");
+        assert_eq!(required_scope("job.cancel"), "tools:write");
     }
 
     /// Jalur penuh: discovery jwks_uri + fetch JWKS via HTTP + verifikasi JWT.

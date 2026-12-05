@@ -75,6 +75,26 @@ pub const TOOLS: &[ToolDef] = &[
         name: "escalate_to_architect",
         description: "Eskalasi konflik kontrak ke planner/tiket induk.",
     },
+    ToolDef {
+        name: "job.start",
+        description: "Jalankan perintah/verifikasi lama di background; kembalikan job_id cepat + completion notice saat selesai (A9).",
+    },
+    ToolDef {
+        name: "job.status",
+        description: "Cek status, heartbeat, exit_code, dan potongan output terbaru background job.",
+    },
+    ToolDef {
+        name: "job.wait",
+        description: "Tunggu background job selesai dengan batas max_wait_ms (mengembalikan heartbeat bila masih berjalan).",
+    },
+    ToolDef {
+        name: "job.cancel",
+        description: "Batalkan background job aktif secara aman (kill + wait tanpa proses zombie).",
+    },
+    ToolDef {
+        name: "job.list",
+        description: "Daftar background job dalam workspace aktif (opsional filter status).",
+    },
 ];
 
 pub struct ToolDef {
@@ -195,6 +215,8 @@ pub struct ToolRuntime {
     pub token_pepper: Vec<u8>,
     /// Master key AEAD untuk tabel `secrets` (F3a/F3d/F5/F6).
     pub master_key: mcp_studio_storage::secrets::MasterKey,
+    /// Manager background job dengan heartbeat & completion notice (A9).
+    pub jobs: Arc<mcp_studio_core::jobs::BackgroundJobs>,
     pub queue: OnceLock<Arc<Queue>>,
 }
 
@@ -242,6 +264,7 @@ impl ToolRuntime {
             ping_pong_threshold: 3,
             token_pepper,
             master_key,
+            jobs: mcp_studio_core::jobs::BackgroundJobs::new(),
             queue: OnceLock::new(),
         })
     }
@@ -296,13 +319,17 @@ impl ToolRuntime {
                 .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
         }
 
-        let result = self.dispatch_args(
-            &job.workspace_id,
-            &job.tool,
-            &job.agent_id,
-            &job.args,
-            &job.call_id,
-        );
+        let result = if job.tool == "job.wait" {
+            self.handle_job_wait(&job.workspace_id, &job.args).await
+        } else {
+            self.dispatch_args(
+                &job.workspace_id,
+                &job.tool,
+                &job.agent_id,
+                &job.args,
+                &job.call_id,
+            )
+        };
 
         let now2 = now_ms();
         let latency_ms = now2.saturating_sub(now).max(0) as u64;
@@ -844,32 +871,158 @@ impl ToolRuntime {
                 .map_err(fail)?;
                 Ok(json!({ "notice_id": id, "escalated": true }))
             }
+            "job.start" => {
+                let program = arg("program")
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "program wajib ada"))?;
+                let cmd_args: Vec<String> = args
+                    .get("args")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let timeout_ms = args.get("timeout_ms").and_then(|v| v.as_i64());
+                let label = arg("label");
+                let cwd = mcp_studio_storage::workspaces::get(conn, workspace_id)
+                    .ok()
+                    .flatten()
+                    .map(|w| w.project_dir)
+                    .filter(|p| !p.trim().is_empty())
+                    .map(PathBuf::from);
+                if let Some(ref dir) = cwd
+                    && !self.trusted_dir_projects.is_empty()
+                {
+                    mcp_studio_core::policy::validate_project_dir(dir, &self.trusted_dir_projects)
+                        .map_err(|e| ToolFailure::new("untrusted_dir", e.to_string()))?;
+                }
+                let snap = self
+                    .jobs
+                    .start_command(mcp_studio_core::jobs::StartCommandReq {
+                        workspace_id: workspace_id.to_string(),
+                        agent_id: agent_id.to_string(),
+                        program,
+                        args: cmd_args,
+                        cwd,
+                        label,
+                        timeout_ms,
+                    })
+                    .map_err(map_job_err)?;
+                Ok(json!({
+                    "job_id": snap.id,
+                    "status": snap.status.as_str(),
+                    "label": snap.label,
+                    "timeout_ms": snap.timeout_ms,
+                    "poll_after_ms": mcp_studio_core::jobs::HEARTBEAT_INTERVAL_MS,
+                }))
+            }
+            "job.status" => {
+                let jid = arg("job_id")
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "job_id wajib ada"))?;
+                let snap = self.jobs.status(workspace_id, &jid).map_err(map_job_err)?;
+                Ok(job_snapshot_json(&snap, false))
+            }
+            "job.cancel" => {
+                let jid = arg("job_id")
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "job_id wajib ada"))?;
+                let snap = self.jobs.cancel(workspace_id, &jid).map_err(map_job_err)?;
+                Ok(job_snapshot_json(&snap, false))
+            }
+            "job.list" => {
+                let status = arg("status");
+                let list = self.jobs.list(workspace_id, status.as_deref());
+                Ok(json!({
+                    "jobs": list.iter().map(|s| job_snapshot_json(s, false)).collect::<Vec<_>>()
+                }))
+            }
             other => Err(ToolFailure::new(
                 "tool_not_found",
                 format!("tool '{other}' tidak terdaftar"),
             )),
         }
     }
+
+    async fn handle_job_wait(
+        &self,
+        workspace_id: &str,
+        args: &Value,
+    ) -> Result<Value, ToolFailure> {
+        let jid = args
+            .get("job_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ToolFailure::new("invalid_params", "job_id wajib ada"))?;
+        let max_wait_ms = args.get("max_wait_ms").and_then(|v| v.as_u64());
+        let (snap, heartbeat) = self
+            .jobs
+            .wait(workspace_id, jid, max_wait_ms)
+            .await
+            .map_err(map_job_err)?;
+        Ok(job_snapshot_json(&snap, heartbeat))
+    }
 }
 
-/// Notice piggyback terisolasi per workspace (D23, T-3.9).
+fn map_job_err(e: mcp_studio_core::jobs::JobError) -> ToolFailure {
+    use mcp_studio_core::jobs::JobError;
+    match e {
+        JobError::InvalidCommand(m) => ToolFailure::new("invalid_params", m),
+        JobError::CapacityReached | JobError::WorkspaceLimitReached => {
+            ToolFailure::new("queue_full", e.to_string())
+        }
+        JobError::NotFound => ToolFailure::new("not_found", e.to_string()),
+    }
+}
+
+fn job_snapshot_json(s: &mcp_studio_core::jobs::JobSnapshot, heartbeat: bool) -> Value {
+    json!({
+        "job_id": s.id,
+        "label": s.label,
+        "status": s.status.as_str(),
+        "heartbeat": heartbeat,
+        "exit_code": s.exit_code,
+        "elapsed_ms": s.elapsed_ms,
+        "last_heartbeat_ms": s.last_heartbeat_ms,
+        "timeout_ms": s.timeout_ms,
+        "output_tail": s.output_tail,
+        "output_truncated": s.output_truncated,
+        "error": s.error,
+        "poll_after_ms": if s.status.is_terminal() { Value::Null } else { json!(mcp_studio_core::jobs::HEARTBEAT_INTERVAL_MS) },
+    })
+}
+
+/// Notice piggyback terisolasi per workspace (D23, T-3.9, A9 background jobs).
 pub fn pending_notices_for_workspace(
     rt: &ToolRuntime,
     workspace_id: &str,
     agent_id: &str,
 ) -> Vec<Value> {
-    let conn = mcp_studio_core::lock(&rt.db);
-    let owned: Vec<String> = repo::list_tickets(conn.conn(), workspace_id, None)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|t| t.owner_agent.as_deref() == Some(agent_id))
-        .map(|t| t.id)
-        .collect();
-    repo::pending_notices(conn.conn(), workspace_id, &owned)
-        .unwrap_or_default()
-        .iter()
-        .map(notice_json)
-        .collect()
+    let mut out: Vec<Value> = {
+        let conn = mcp_studio_core::lock(&rt.db);
+        let owned: Vec<String> = repo::list_tickets(conn.conn(), workspace_id, None)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|t| t.owner_agent.as_deref() == Some(agent_id))
+            .map(|t| t.id)
+            .collect();
+        repo::pending_notices(conn.conn(), workspace_id, &owned)
+            .unwrap_or_default()
+            .iter()
+            .map(notice_json)
+            .collect()
+    };
+    for jn in rt.jobs.take_notices(workspace_id, agent_id) {
+        out.push(json!({
+            "kind": "job.completed",
+            "job_id": jn.job_id,
+            "label": jn.label,
+            "status": jn.status.as_str(),
+            "exit_code": jn.exit_code,
+            "elapsed_ms": jn.elapsed_ms,
+            "message": jn.summary,
+            "finished_at_ms": jn.finished_at_ms,
+        }));
+    }
+    out
 }
 
 fn notice_json(n: &repo::Notice) -> Value {
@@ -1142,5 +1295,125 @@ mod tests {
             )
             .await;
         assert!(ok.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a9_background_job_start_wait_heartbeat_cancel_isolasi_dan_piggyback_notice() {
+        let rt = runtime();
+
+        // 1. Start job cepat → langsung kembalikan job_id + poll_after_ms
+        let started = rt
+            .call(
+                "agent-bg",
+                &json!({
+                    "name": "job.start",
+                    "arguments": {
+                        "program": "sh",
+                        "args": ["-c", "echo selesai-a9"],
+                        "label": "check-a9",
+                        "timeout_ms": 10000
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        let jid = started["job_id"].as_str().unwrap().to_string();
+        assert_eq!(started["status"], "running");
+        assert!(started["poll_after_ms"].as_i64().unwrap() > 0);
+
+        // 2. job.wait bangun saat selesai dan memuat output_tail
+        let waited = rt
+            .call(
+                "agent-bg",
+                &json!({
+                    "name": "job.wait",
+                    "arguments": { "job_id": jid, "max_wait_ms": 5000 }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(waited["status"], "succeeded");
+        assert_eq!(waited["heartbeat"], false);
+        assert_eq!(waited["exit_code"], 0);
+        assert!(
+            waited["output_tail"]
+                .as_str()
+                .unwrap()
+                .contains("selesai-a9")
+        );
+
+        // 3. Piggyback completion notice muncul di pending_notices_for_workspace (sekali kirim)
+        let notices = pending_notices_for_workspace(&rt, DEFAULT_WORKSPACE, "agent-bg");
+        assert!(
+            notices
+                .iter()
+                .any(|n| n["kind"] == "job.completed" && n["job_id"] == jid)
+        );
+        assert!(pending_notices_for_workspace(&rt, DEFAULT_WORKSPACE, "agent-bg").is_empty());
+
+        // 4. Isolasi workspace: workspace lain tidak bisa membaca job_id milik DEFAULT_WORKSPACE
+        let cross = rt
+            .call_in_workspace(
+                "ws-lain",
+                "agent-bg",
+                &json!({ "name": "job.status", "arguments": { "job_id": jid } }),
+            )
+            .await;
+        assert!(cross.is_err());
+
+        // 5. Job lambat → job.wait singkat mengembalikan heartbeat=true → lalu job.cancel
+        let slow = rt
+            .call(
+                "agent-bg",
+                &json!({
+                    "name": "job.start",
+                    "arguments": {
+                        "program": "sh",
+                        "args": ["-c", "sleep 5"],
+                        "label": "slow-verify"
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        let slow_id = slow["job_id"].as_str().unwrap().to_string();
+
+        let hb = rt
+            .call(
+                "agent-bg",
+                &json!({
+                    "name": "job.wait",
+                    "arguments": { "job_id": slow_id, "max_wait_ms": 80 }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hb["status"], "running");
+        assert_eq!(hb["heartbeat"], true);
+
+        rt.call(
+            "agent-bg",
+            &json!({ "name": "job.cancel", "arguments": { "job_id": slow_id } }),
+        )
+        .await
+        .unwrap();
+        let done_cancel = rt
+            .call(
+                "agent-bg",
+                &json!({
+                    "name": "job.wait",
+                    "arguments": { "job_id": slow_id, "max_wait_ms": 3000 }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(done_cancel["status"], "cancelled");
+
+        // 6. job.list menampilkan kedua job di workspace ini
+        let listed = rt
+            .call("agent-bg", &json!({ "name": "job.list", "arguments": {} }))
+            .await
+            .unwrap();
+        assert_eq!(listed["jobs"].as_array().unwrap().len(), 2);
     }
 }
