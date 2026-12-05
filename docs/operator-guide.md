@@ -24,12 +24,12 @@ default → file JSON (--config) → environment variable → CLI flag
 
 | Opsi | Env | Default | Keterangan |
 | --- | --- | --- | --- |
-| `--host` / `--port` | `MCP_STUDIO_HOST` / `MCP_STUDIO_PORT` | `127.0.0.1:9845` | Listener MCP default |
-| `--control-host` / `--control-port` | `MCP_STUDIO_CONTROL_HOST` / `MCP_STUDIO_CONTROL_PORT` | `127.0.0.1:8787` | Dashboard & Control Plane |
+| `--host` / `--port` | `MCP_STUDIO_CONTROL_PLANE_HOST` / `MCP_STUDIO_CONTROL_PLANE_PORT` | `127.0.0.1:8787` | Dashboard & Control Plane |
+| `--mcp-host` / `--mcp-port` | `MCP_STUDIO_MCP_HOST` / `MCP_STUDIO_MCP_PORT` | `127.0.0.1:9845` | Listener MCP default |
 | `--no-control-plane` | `MCP_STUDIO_CONTROL_PLANE_ENABLED=false` | `true` | Mode headless (control plane mati, MCP tetap hidup) |
-| `--data-dir` | `MCP_STUDIO_DATA_DIR` | `./data` | Lokasi SQLite, backup, buffer journal, dan master key |
-| `--trusted-dir` | `MCP_STUDIO_TRUSTED_DIRS` | `[]` | Direktori root proyek yang diizinkan untuk mutasi (deny by default) |
-| `--log-level` | `MCP_STUDIO_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
+| `--data-dir` | `MCP_STUDIO_DATA_DIR` | `~/.local/share/mcp-studio` | Lokasi SQLite, backup, buffer journal, dan master key |
+| `--trusted-dir` | — | `[]` | Direktori root proyek yang diizinkan untuk mutasi (dapat diulang; deny by default) |
+| `--log-level` | `MCP_STUDIO_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `err` |
 
 ## 3. First-Run Setup & Akun Operator
 
