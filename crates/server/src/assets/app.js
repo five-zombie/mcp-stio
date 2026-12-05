@@ -145,7 +145,7 @@ async function refreshWorkspace() {
   panel.hidden = false;
   $("ws-title").textContent = `${ws.title} (${ws.slug})`;
   $("auth-form").mode.value = ws.auth_mode;
-  await Promise.all([loadTokens(), loadHeaders(), loadSnippet()]);
+  await Promise.all([loadTokens(), loadHeaders(), loadSnippet(), loadTunnel()]);
 }
 
 async function loadTokens() {
@@ -217,6 +217,22 @@ async function saveHeaders() {
   if (res.ok) { responseHeaders = res.data.data.response_headers || {}; wsMsg("header tersimpan", true); }
   else wsMsg(errMsg(res.data, "header gagal disimpan"));
   renderHeaders();
+}
+
+async function loadTunnel() {
+  const res = await api.get(`/api/v1/workspaces/${ws.id}/tunnel`);
+  if (!res.ok) return;
+  const d = res.data.data;
+  const f = $("tunnel-form");
+  if (f) {
+    f.provider.value = d.config.provider || "none";
+    f.hostname.value = d.config.hostname || "";
+    f.public_url.value = d.config.public_url || "";
+  }
+  const st = $("tunnel-status");
+  if (st) {
+    st.textContent = `status=${d.runtime.runtime_status} dns=${d.runtime.dns_status} ${d.dns_instructions || ""}`;
+  }
 }
 
 async function loadSnippet() {
@@ -310,6 +326,37 @@ function bind() {
   });
 
   $("diag-btn").addEventListener("click", runDiagnostics);
+
+  $("tunnel-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const f = e.target;
+    const res = await api.put(
+      `/api/v1/workspaces/${ws.id}/tunnel`,
+      {
+        provider: f.provider.value,
+        hostname: f.hostname.value || null,
+        public_url: f.public_url.value || null,
+      },
+      api.csrf,
+    );
+    wsMsg(res.ok ? "config tunnel tersimpan" : errMsg(res.data, "gagal menyimpan tunnel"), res.ok);
+    loadTunnel();
+  });
+  $("tunnel-start").addEventListener("click", async () => {
+    const res = await api.post(`/api/v1/workspaces/${ws.id}/tunnel/actions/start`, {}, api.csrf);
+    wsMsg(res.ok ? "tunnel dijalankan" : errMsg(res.data, "gagal start tunnel"), res.ok);
+    loadTunnel();
+  });
+  $("tunnel-stop").addEventListener("click", async () => {
+    const res = await api.post(`/api/v1/workspaces/${ws.id}/tunnel/actions/stop`, {}, api.csrf);
+    wsMsg(res.ok ? "tunnel dihentikan" : errMsg(res.data, "gagal stop tunnel"), res.ok);
+    loadTunnel();
+  });
+  $("tunnel-verify").addEventListener("click", async () => {
+    const res = await api.post(`/api/v1/workspaces/${ws.id}/tunnel/verify`, {}, api.csrf);
+    wsMsg(res.ok ? `DNS: ${res.data.data.dns_status}` : errMsg(res.data, "gagal verifikasi"), res.ok);
+    loadTunnel();
+  });
 
   $("snippet-copy").addEventListener("click", async () => {
     try {

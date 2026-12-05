@@ -54,9 +54,10 @@ pub fn mcp_router() -> Router<SharedState> {
     mcp_router_for_workspace(auth::default_workspace().to_string())
 }
 
-/// MCP listener terikat ke satu `workspace_id` (F4b: T-4.4, T-4.5).
+/// MCP listener terikat ke satu `workspace_id` (F4b: T-4.4, T-4.5; F5: T-5.6–T-5.7 CORS).
 pub fn mcp_router_for_workspace(workspace_id: String) -> Router<SharedState> {
     let ws_post = workspace_id.clone();
+    let ws_opt = workspace_id.clone();
     let ws_meta = workspace_id;
     Router::new()
         .route(
@@ -64,6 +65,10 @@ pub fn mcp_router_for_workspace(workspace_id: String) -> Router<SharedState> {
             post(move |state, headers, body| {
                 let ws = ws_post.clone();
                 async move { mcp_post_for(state, ws, headers, body).await }
+            })
+            .options(move |state, headers| {
+                let ws = ws_opt.clone();
+                async move { mcp_options_for(state, ws, headers).await }
             }),
         )
         .route(
@@ -105,22 +110,93 @@ async fn not_found() -> Response {
         .into_response()
 }
 
+/// Preflight `OPTIONS /mcp`: dijawab TANPA auth sesuai T-5.7; origin asing → 403 tanpa ACAO.
+async fn mcp_options_for(
+    State(state): State<SharedState>,
+    workspace_id: String,
+    headers: HeaderMap,
+) -> Response {
+    let decision = evaluate_workspace_cors(&state.runtime, &workspace_id, &headers, true);
+    let status = if decision.allowed {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::FORBIDDEN
+    };
+    let resp = Response::builder()
+        .status(status)
+        .body(Body::empty())
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    apply_response_headers(resp, &decision.headers)
+}
+
+fn evaluate_workspace_cors(
+    runtime: &ToolRuntime,
+    workspace_id: &str,
+    headers: &HeaderMap,
+    is_preflight: bool,
+) -> mcp_studio_core::cors::CorsDecision {
+    let origin = headers.get("origin").and_then(|v| v.to_str().ok());
+    let (cors_cfg, req_headers, public_url) = {
+        let db = mcp_studio_core::lock(&runtime.db);
+        let ws = mcp_studio_storage::workspaces::get(db.conn(), workspace_id)
+            .ok()
+            .flatten();
+        let tunnel = mcp_studio_storage::tunnels::get_config(db.conn(), workspace_id)
+            .ok()
+            .flatten();
+        let cfg = ws
+            .as_ref()
+            .map(|w| mcp_studio_core::cors::CorsConfig::from_json(&w.cors_json))
+            .unwrap_or_default();
+        let req_h: Vec<String> = ws
+            .as_ref()
+            .and_then(|w| serde_json::from_str(&w.require_headers_json).ok())
+            .unwrap_or_default();
+        let pub_u = tunnel.and_then(|t| t.public_url);
+        (cfg, req_h, pub_u)
+    };
+    mcp_studio_core::cors::evaluate_cors(
+        &cors_cfg,
+        origin,
+        public_url.as_deref(),
+        &req_headers,
+        is_preflight,
+    )
+}
+
 async fn mcp_post_for(
     State(state): State<SharedState>,
     workspace_id: String,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
+    // Evaluasi CORS untuk request browser (bila Origin hadir). Auth tetap wajib setelahnya.
+    let cors_decision = evaluate_workspace_cors(&state.runtime, &workspace_id, &headers, false);
+    if headers.contains_key("origin") && !cors_decision.allowed {
+        return apply_response_headers(
+            to_response(mcp::HandleResult::error(
+                403,
+                None,
+                -32001,
+                "origin tidak diizinkan oleh kebijakan CORS workspace",
+            )),
+            &cors_decision.headers,
+        );
+    }
+
     if body.len() > state.max_body {
-        return to_response(mcp::HandleResult::error(
-            413,
-            None,
-            -32600,
-            "payload too large",
-        ));
+        return apply_response_headers(
+            to_response(mcp::HandleResult::error(
+                413,
+                None,
+                -32600,
+                "payload too large",
+            )),
+            &cors_decision.headers,
+        );
     }
     if let Err(e) = mcp::check_content_type(&headers) {
-        return to_response(e);
+        return apply_response_headers(to_response(e), &cors_decision.headers);
     }
 
     let now = now_ms();
@@ -129,11 +205,14 @@ async fn mcp_post_for(
     let principal =
         match auth::authenticate(&state.runtime, &workspace_id, &headers, now, &base).await {
             AuthResult::Allowed(p) => p,
-            AuthResult::Denied(d) => return auth_denied(d),
+            AuthResult::Denied(d) => {
+                return apply_response_headers(auth_denied(d), &cors_decision.headers);
+            }
         };
-    // Header wajib masuk & header response per workspace (F3b: T-3.7/T-3.8).
-    let (require_headers, response_headers) =
+    // Header wajib masuk & header response + CORS per workspace (F3b/F5).
+    let (require_headers, mut response_headers) =
         workspace_headers(&state.runtime, &principal.workspace_id);
+    response_headers.extend(cors_decision.headers);
     if let Some(missing) = check_required_headers(&headers, &require_headers) {
         return apply_response_headers(
             to_response(mcp::HandleResult::error(

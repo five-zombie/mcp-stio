@@ -108,6 +108,23 @@
           <button id="diag-btn" type="button">Jalankan diagnostik</button>
           <ul id="diag-list"></ul>
 
+          <h3>Public access &amp; Tunnel</h3>
+          <p id="tunnel-status" class="muted"></p>
+          <form id="tunnel-form">
+            <select name="provider">
+              <option value="none">none</option>
+              <option value="cloudflare">cloudflare</option>
+              <option value="generic">generic</option>
+              <option value="external">external</option>
+            </select>
+            <input name="hostname" placeholder="mcp.example.com">
+            <input name="public_url" placeholder="https://mcp.example.com">
+            <button type="submit">Simpan tunnel</button>
+            <button id="tunnel-start" type="button">Start</button>
+            <button id="tunnel-stop" type="button">Stop</button>
+            <button id="tunnel-verify" type="button">Verify domain</button>
+          </form>
+
           <h3>Snippet klien</h3>
           <pre id="snippet"></pre>
           <button id="snippet-copy" type="button">Salin snippet</button>

@@ -688,6 +688,7 @@ dependencies = [
  "hex",
  "mcp-studio-ast-engine",
  "rand",
+ "serde",
  "serde_json",
  "sha2",
  "tokio",

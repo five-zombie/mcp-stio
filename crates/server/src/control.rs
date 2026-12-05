@@ -110,6 +110,7 @@ pub struct ControlState {
     pub setup_limit: Mutex<LoginLimiter>,
     pub oauth_states: Mutex<crate::dashboard_oauth::OauthStateStore>,
     pub supervisor: crate::lifecycle::WorkspaceSupervisor,
+    pub tunnels: crate::tunnel::TunnelSupervisor,
     pub logger: Arc<Logger>,
 }
 
@@ -163,6 +164,7 @@ impl ControlState {
             setup_limit: Mutex::new(LoginLimiter::default()),
             oauth_states: Mutex::new(crate::dashboard_oauth::OauthStateStore::default()),
             supervisor: crate::lifecycle::WorkspaceSupervisor::default(),
+            tunnels: crate::tunnel::TunnelSupervisor::default(),
             logger,
         }
     }
@@ -296,6 +298,27 @@ pub fn router(state: SharedState) -> Router {
         )
         .route("/api/v1/audit", get(crate::observability::audit_list))
         .route("/api/v1/events", get(crate::observability::live_events))
+        // F5 — tunnel, domain & public access (T-5.1–T-5.9)
+        .route(
+            "/api/v1/workspaces/{id}/tunnel",
+            get(crate::tunnel_api::tunnel_get).put(crate::tunnel_api::tunnel_put),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/tunnel/actions/start",
+            post(crate::tunnel_api::tunnel_start),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/tunnel/actions/stop",
+            post(crate::tunnel_api::tunnel_stop),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/tunnel/actions/restart",
+            post(crate::tunnel_api::tunnel_restart),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/tunnel/verify",
+            post(crate::tunnel_api::tunnel_verify),
+        )
         // F4c — editor config, auth UI, diagnostik, snippet (T-4.6–T-4.9)
         .route(
             "/api/v1/workspaces/{id}/headers",

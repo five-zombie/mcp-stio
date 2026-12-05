@@ -20,6 +20,8 @@ mod logging;
 mod mcp;
 mod observability;
 mod tools;
+mod tunnel;
+mod tunnel_api;
 mod workspaces_api;
 
 use std::path::PathBuf;
@@ -167,7 +169,7 @@ async fn run(cfg: config::Config, env: EnvLookup) {
     // sendiri, agar tidak ada pemakaian ulang kunci.
     let token_pepper = mcp_studio_storage::auth::derive_pepper(&master_key.key[..]);
 
-    // Rekonsiliasi runtime workspace saat boot (F3b: data-model.md §3).
+    // Rekonsiliasi runtime workspace & tunnel saat boot (F3b/F5: data-model.md §3).
     match mcp_studio_storage::workspaces::reconcile_runtime_on_boot(database.conn(), started_at) {
         Ok(0) => {}
         Ok(n) => logger.info(
@@ -178,6 +180,14 @@ async fn run(cfg: config::Config, env: EnvLookup) {
             "rekonsiliasi runtime workspace gagal",
             &[field("error", &e.to_string())],
         ),
+    }
+    if let Err(e) =
+        mcp_studio_storage::tunnels::reconcile_runtime_on_boot(database.conn(), started_at)
+    {
+        logger.warn(
+            "rekonsiliasi runtime tunnel gagal",
+            &[field("error", &e.to_string())],
+        );
     }
 
     // tool runtime + queue (T-1.1..T-1.4, F3b isolasi, F3d master_key)

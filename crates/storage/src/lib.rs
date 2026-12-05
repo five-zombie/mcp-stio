@@ -13,4 +13,5 @@ pub mod db;
 pub mod operations;
 pub mod secrets;
 pub mod tickets;
+pub mod tunnels;
 pub mod workspaces;
