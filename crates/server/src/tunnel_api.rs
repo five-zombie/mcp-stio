@@ -8,7 +8,7 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::control::{ApiError, ApiJson, audit_conn, now_ms, require_csrf, session_from};
+use crate::control::{ApiError, ApiJson, audit_conn_target, now_ms, require_csrf, session_from};
 use crate::http::SharedState;
 use crate::tunnel::{TUNNEL_SECRET_NAME, dns_instructions};
 use mcp_studio_core::cors;
@@ -233,12 +233,15 @@ pub async fn tunnel_put(
             }
         }
 
-        audit_conn(
+        let uid = auth.user_id.to_string();
+        audit_conn_target(
             &state.control.logger,
             db.conn(),
             "user",
-            Some("1"),
+            Some(&uid),
             "tunnel.config_update",
+            Some("workspace"),
+            Some(&ws.id),
             now,
         );
     }
@@ -267,10 +270,30 @@ pub async fn tunnel_start(
     }
 
     let op = enqueue_tunnel_op(&state, &ws.id, "tunnel.start", now)?;
-    match state.control.tunnels.start(&state, &ws.id, now) {
+    let st_bg = state.clone();
+    let ws_bg = ws.id.clone();
+    let start_res =
+        tokio::task::spawn_blocking(move || st_bg.control.tunnels.start(&st_bg, &ws_bg, now))
+            .await
+            .map_err(|_| {
+                finish_tunnel_op(
+                    &state,
+                    &op.id,
+                    "failed",
+                    Some("internal_error"),
+                    Some("worker tunnel start gagal"),
+                    now_ms(),
+                );
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "worker tunnel start gagal",
+                )
+            })?;
+    match start_res {
         Ok(out) => {
             finish_tunnel_op(&state, &op.id, "succeeded", None, None, now_ms());
-            write_tunnel_audit(&state, "tunnel.start", now_ms());
+            write_tunnel_audit(&state, auth.user_id, &ws.id, "tunnel.start", now_ms());
             Ok((
                 StatusCode::ACCEPTED,
                 Json(json!({
@@ -322,9 +345,27 @@ pub async fn tunnel_stop(
     let ws = ensure_ws(&state, &id)?;
 
     let op = enqueue_tunnel_op(&state, &ws.id, "tunnel.stop", now)?;
-    state.control.tunnels.stop(&state, &ws.id, now);
+    let st_bg = state.clone();
+    let ws_bg = ws.id.clone();
+    tokio::task::spawn_blocking(move || st_bg.control.tunnels.stop(&st_bg, &ws_bg, now))
+        .await
+        .map_err(|_| {
+            finish_tunnel_op(
+                &state,
+                &op.id,
+                "failed",
+                Some("internal_error"),
+                Some("worker tunnel stop gagal"),
+                now_ms(),
+            );
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "worker tunnel stop gagal",
+            )
+        })?;
     finish_tunnel_op(&state, &op.id, "succeeded", None, None, now_ms());
-    write_tunnel_audit(&state, "tunnel.stop", now_ms());
+    write_tunnel_audit(&state, auth.user_id, &ws.id, "tunnel.stop", now_ms());
 
     Ok((
         StatusCode::ACCEPTED,
@@ -359,10 +400,30 @@ pub async fn tunnel_restart(
     }
 
     let op = enqueue_tunnel_op(&state, &ws.id, "tunnel.restart", now)?;
-    match state.control.tunnels.restart(&state, &ws.id, now) {
+    let st_bg = state.clone();
+    let ws_bg = ws.id.clone();
+    let restart_res =
+        tokio::task::spawn_blocking(move || st_bg.control.tunnels.restart(&st_bg, &ws_bg, now))
+            .await
+            .map_err(|_| {
+                finish_tunnel_op(
+                    &state,
+                    &op.id,
+                    "failed",
+                    Some("internal_error"),
+                    Some("worker tunnel restart gagal"),
+                    now_ms(),
+                );
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "worker tunnel restart gagal",
+                )
+            })?;
+    match restart_res {
         Ok(out) => {
             finish_tunnel_op(&state, &op.id, "succeeded", None, None, now_ms());
-            write_tunnel_audit(&state, "tunnel.restart", now_ms());
+            write_tunnel_audit(&state, auth.user_id, &ws.id, "tunnel.restart", now_ms());
             Ok((
                 StatusCode::ACCEPTED,
                 Json(json!({
@@ -463,7 +524,12 @@ fn enqueue_tunnel_op(
             "gagal membuat operasi tunnel",
         ),
     })?;
-    let _ = operations::mark_running(db.conn(), &op.id, now);
+    if let Err(e) = operations::mark_running(db.conn(), &op.id, now) {
+        state.control.logger.warn(
+            "gagal menandai operasi tunnel running",
+            &[crate::logging::field("error", &e.to_string())],
+        );
+    }
     Ok(op)
 }
 
@@ -484,14 +550,23 @@ fn finish_tunnel_op(
     }
 }
 
-fn write_tunnel_audit(state: &SharedState, action: &str, now: i64) {
+fn write_tunnel_audit(
+    state: &SharedState,
+    user_id: i64,
+    workspace_id: &str,
+    action: &str,
+    now: i64,
+) {
     let db = mcp_studio_core::lock(&state.runtime.db);
-    audit_conn(
+    let uid = user_id.to_string();
+    audit_conn_target(
         &state.control.logger,
         db.conn(),
         "user",
-        Some("1"),
+        Some(&uid),
         action,
+        Some("workspace"),
+        Some(workspace_id),
         now,
     );
 }

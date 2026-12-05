@@ -26,6 +26,9 @@ pub struct AppState {
 
 pub type SharedState = Arc<AppState>;
 
+/// TTL idle sesi MCP default (30 menit dalam milidetik).
+pub const DEFAULT_MCP_SESSION_IDLE_MS: i64 = 30 * 60 * 1000;
+
 pub fn build_state(
     cfg: &Config,
     data_dir: &str,
@@ -36,7 +39,7 @@ pub fn build_state(
     let started_at_ms = now_ms();
     let instance = crate::control::InstanceView::from_config(cfg, data_dir);
     Arc::new(AppState {
-        sessions: Sessions::new(30 * 60 * 1000), // idle 30 menit
+        sessions: Sessions::new(DEFAULT_MCP_SESSION_IDLE_MS),
         max_body: cfg.max_body_bytes,
         runtime,
         control: crate::control::ControlState::new(
@@ -154,7 +157,7 @@ async fn protected_resource_for(
     workspace_id: String,
     headers: HeaderMap,
 ) -> Response {
-    let base = resource_base(&state, &headers);
+    let base = resource_base(&state, &workspace_id, &headers);
     match auth::protected_resource_metadata(&state.runtime, &workspace_id, &base) {
         Some(v) => (StatusCode::OK, Json(v)).into_response(),
         None => (
@@ -267,7 +270,7 @@ async fn mcp_post_for(
     }
 
     let now = now_ms();
-    let base = resource_base(&state, &headers);
+    let base = resource_base(&state, &workspace_id, &headers);
     // Auth sebelum menyentuh core (F3c): semua request, termasuk initialize.
     let principal =
         match auth::authenticate(&state.runtime, &workspace_id, &headers, now, &base).await {
@@ -496,8 +499,19 @@ fn tool_name(body: &[u8]) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Basis URL listener untuk `resource_metadata` (dari Host, fallback config).
-fn resource_base(state: &AppState, headers: &HeaderMap) -> String {
+/// Basis URL listener untuk `resource_metadata`: prioritaskan `tunnel.public_url`
+/// (https bila di balik tunnel), lalu header `Host`, lalu fallback config instance.
+fn resource_base(state: &AppState, workspace_id: &str, headers: &HeaderMap) -> String {
+    {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        if let Ok(Some(t)) = mcp_studio_storage::tunnels::get_config(db.conn(), workspace_id)
+            && t.provider != "none"
+            && let Some(pub_url) = t.public_url.as_deref()
+            && !pub_url.trim().is_empty()
+        {
+            return pub_url.trim().trim_end_matches('/').to_string();
+        }
+    }
     if let Some(host) = headers.get("host").and_then(|v| v.to_str().ok())
         && !host.is_empty()
     {

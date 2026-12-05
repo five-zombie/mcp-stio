@@ -8,7 +8,7 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::control::{ApiError, ApiJson, audit_conn, now_ms, require_csrf, session_from};
+use crate::control::{ApiError, ApiJson, audit_conn_target, now_ms, require_csrf, session_from};
 use crate::http::SharedState;
 use crate::lifecycle::WorkspaceSupervisor;
 use mcp_studio_storage::operations::{self, Operation, OperationError};
@@ -278,12 +278,15 @@ pub async fn workspaces_create(
         } else {
             1
         };
-        audit_conn(
+        let uid = auth.user_id.to_string();
+        audit_conn_target(
             &state.control.logger,
             conn.conn(),
             "user",
-            Some("1"),
+            Some(&uid),
             "workspace.create",
+            Some("workspace"),
+            Some(&ws.id),
             now,
         );
         (ws, rt, shared)
@@ -383,12 +386,15 @@ pub async fn workspaces_patch(
         let conn = mcp_studio_core::lock(&state.runtime.db);
         let ws = workspaces::update(conn.conn(), &id, &patch, now).map_err(map_ws_err)?;
         let rt = workspaces::get_runtime(conn.conn(), &ws.id).ok().flatten();
-        audit_conn(
+        let uid = auth.user_id.to_string();
+        audit_conn_target(
             &state.control.logger,
             conn.conn(),
             "user",
-            Some("1"),
+            Some(&uid),
             "workspace.update",
+            Some("workspace"),
+            Some(&id),
             now,
         );
         (ws, rt)
@@ -453,12 +459,15 @@ pub async fn workspaces_delete(
                 "gagal menghapus workspace",
             )
         })?;
-        audit_conn(
+        let uid = auth.user_id.to_string();
+        audit_conn_target(
             &state.control.logger,
             conn.conn(),
             "user",
-            Some("1"),
+            Some(&uid),
             "workspace.delete",
+            Some("workspace"),
+            Some(&id),
             now,
         );
     }
@@ -494,12 +503,15 @@ pub async fn workspaces_clone(
         )
         .map_err(map_ws_err)?;
         let rt = workspaces::get_runtime(conn.conn(), &ws.id).ok().flatten();
-        audit_conn(
+        let uid = auth.user_id.to_string();
+        audit_conn_target(
             &state.control.logger,
             conn.conn(),
             "user",
-            Some("1"),
+            Some(&uid),
             "workspace.clone",
+            Some("workspace"),
+            Some(&ws.id),
             now,
         );
         (ws, rt)
@@ -631,7 +643,7 @@ pub async fn action_start(
         Ok(outcome) => {
             let done_at = now_ms();
             finish_op(&state, &op.id, "succeeded", None, None, done_at);
-            write_ws_audit(&state, "workspace.start", done_at);
+            write_ws_audit(&state, auth.user_id, &id, "workspace.start", done_at);
             Ok((
                 StatusCode::ACCEPTED,
                 Json(json!({
@@ -688,7 +700,7 @@ pub async fn action_stop(
     state.control.supervisor.stop(&state, &id, now).await;
     let done_at = now_ms();
     finish_op(&state, &op.id, "succeeded", None, None, done_at);
-    write_ws_audit(&state, "workspace.stop", done_at);
+    write_ws_audit(&state, auth.user_id, &id, "workspace.stop", done_at);
 
     Ok((
         StatusCode::ACCEPTED,
@@ -728,7 +740,7 @@ pub async fn action_restart(
         Ok(outcome) => {
             let done_at = now_ms();
             finish_op(&state, &op.id, "succeeded", None, None, done_at);
-            write_ws_audit(&state, "workspace.restart", done_at);
+            write_ws_audit(&state, auth.user_id, &id, "workspace.restart", done_at);
             Ok((
                 StatusCode::ACCEPTED,
                 Json(json!({
@@ -786,7 +798,7 @@ pub async fn action_reload(
         Ok(()) => {
             let done_at = now_ms();
             finish_op(&state, &op.id, "succeeded", None, None, done_at);
-            write_ws_audit(&state, "workspace.reload", done_at);
+            write_ws_audit(&state, auth.user_id, &id, "workspace.reload", done_at);
             Ok((
                 StatusCode::ACCEPTED,
                 Json(json!({
@@ -1032,14 +1044,17 @@ fn finish_op(
     }
 }
 
-fn write_ws_audit(state: &SharedState, action: &str, now: i64) {
+fn write_ws_audit(state: &SharedState, user_id: i64, workspace_id: &str, action: &str, now: i64) {
     let conn = mcp_studio_core::lock(&state.runtime.db);
-    audit_conn(
+    let uid = user_id.to_string();
+    audit_conn_target(
         &state.control.logger,
         conn.conn(),
         "user",
-        Some("1"),
+        Some(&uid),
         action,
+        Some("workspace"),
+        Some(workspace_id),
         now,
     );
 }

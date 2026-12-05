@@ -120,6 +120,8 @@ pub struct SetupState {
     pub expires_at: i64,
 }
 
+const MAX_LIMITER_KEYS: usize = 4096;
+
 #[derive(Default)]
 pub struct LoginLimiter {
     hits: HashMap<String, Vec<i64>>,
@@ -127,11 +129,31 @@ pub struct LoginLimiter {
 
 impl LoginLimiter {
     fn allow(&mut self, key: &str, now: i64, window_ms: i64, max: usize) -> bool {
-        let e = self.hits.entry(key.to_string()).or_default();
-        e.retain(|t| now - *t < window_ms);
-        e.len() < max
+        match self.hits.get_mut(key) {
+            Some(e) => {
+                e.retain(|t| now.saturating_sub(*t) < window_ms);
+                let ok = e.len() < max;
+                if e.is_empty() {
+                    self.hits.remove(key);
+                }
+                ok
+            }
+            None => true,
+        }
     }
     fn record(&mut self, key: &str, now: i64) {
+        if !self.hits.contains_key(key) && self.hits.len() >= MAX_LIMITER_KEYS {
+            self.hits.retain(|_, v| !v.is_empty());
+            if self.hits.len() >= MAX_LIMITER_KEYS
+                && let Some(oldest) = self
+                    .hits
+                    .iter()
+                    .min_by_key(|(_, v)| v.last().copied().unwrap_or(0))
+                    .map(|(k, _)| k.clone())
+            {
+                self.hits.remove(&oldest);
+            }
+        }
         self.hits.entry(key.to_string()).or_default().push(now);
     }
     fn clear(&mut self, key: &str) {
@@ -602,13 +624,14 @@ async fn setup(
         )
         .map_err(|e| map_err(&state, &e))?;
         // audit dijalur yang sama; kegagalan audit tidak menggagalkan setup.
+        let uid_s = u.id.to_string();
         if let Err(e) = accounts::insert_audit(
             conn.conn(),
             "system",
             None,
             "setup.complete",
             Some("user"),
-            Some("1"),
+            Some(&uid_s),
             Some(LOOPBACK_IP),
             "{}",
             now,
@@ -703,11 +726,12 @@ async fn login(
         let u = accounts::get_user(conn.conn())
             .map_err(|e| map_err(&state, &e))?
             .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "akun tidak ada"))?;
+        let uid_s = u.id.to_string();
         audit_conn(
             &state.control.logger,
             conn.conn(),
             "user",
-            Some("1"),
+            Some(&uid_s),
             "login.success",
             now,
         );
@@ -733,11 +757,12 @@ async fn logout(
         let conn = mcp_studio_core::lock(&state.runtime.db);
         accounts::delete_session(conn.conn(), auth.user_id, &hex::encode(&th))
             .map_err(|e| map_err(&state, &e))?;
+        let uid_s = auth.user_id.to_string();
         audit_conn(
             &state.control.logger,
             conn.conn(),
             "user",
-            Some("1"),
+            Some(&uid_s),
             "logout",
             now,
         );
@@ -760,11 +785,12 @@ async fn logout_all(
         let conn = mcp_studio_core::lock(&state.runtime.db);
         accounts::delete_all_sessions(conn.conn(), auth.user_id, None)
             .map_err(|e| map_err(&state, &e))?;
+        let uid_s = auth.user_id.to_string();
         audit_conn(
             &state.control.logger,
             conn.conn(),
             "user",
-            Some("1"),
+            Some(&uid_s),
             "logout_all",
             now,
         );
@@ -831,11 +857,12 @@ async fn account_patch(
         let conn = mcp_studio_core::lock(&state.runtime.db);
         accounts::update_display_name(conn.conn(), &body.display_name, now)
             .map_err(|e| map_err(&state, &e))?;
+        let uid_s = auth.user_id.to_string();
         audit_conn(
             &state.control.logger,
             conn.conn(),
             "user",
-            Some("1"),
+            Some(&uid_s),
             "account.update",
             now,
         );
@@ -908,11 +935,12 @@ async fn account_password(
         // cabut sesi lain, pertahankan sesi saat ini
         accounts::delete_all_sessions(conn.conn(), auth.user_id, Some(&th))
             .map_err(|e| map_err(&state, &e))?;
+        let uid_s = auth.user_id.to_string();
         audit_conn(
             &state.control.logger,
             conn.conn(),
             "user",
-            Some("1"),
+            Some(&uid_s),
             "account.password",
             now,
         );
@@ -1143,12 +1171,15 @@ async fn ws_headers_put(
         let conn = mcp_studio_core::lock(&state.runtime.db);
         ws_repo::set_headers(conn.conn(), &id, Some(&resp_json), Some(&req_json), now)
             .map_err(|e| map_ws_err(&state, &e))?;
-        audit_conn(
+        let uid_s = auth.user_id.to_string();
+        audit_conn_target(
             &state.control.logger,
             conn.conn(),
             "user",
-            Some("1"),
+            Some(&uid_s),
             "workspace.headers.update",
+            Some("workspace"),
+            Some(&id),
             now,
         );
     }
@@ -1189,12 +1220,15 @@ async fn ws_cors_put(
     {
         let conn = mcp_studio_core::lock(&state.runtime.db);
         ws_repo::set_cors(conn.conn(), &id, &cors_json, now).map_err(|e| map_ws_err(&state, &e))?;
-        audit_conn(
+        let uid_s = auth.user_id.to_string();
+        audit_conn_target(
             &state.control.logger,
             conn.conn(),
             "user",
-            Some("1"),
+            Some(&uid_s),
             "workspace.cors.update",
+            Some("workspace"),
+            Some(&id),
             now,
         );
     }
@@ -1422,12 +1456,15 @@ async fn ws_auth_put(
     {
         let conn = mcp_studio_core::lock(&state.runtime.db);
         ws_repo::set_auth_mode(conn.conn(), &id, mode, now).map_err(|e| map_ws_err(&state, &e))?;
-        audit_conn(
+        let uid_s = auth.user_id.to_string();
+        audit_conn_target(
             &state.control.logger,
             conn.conn(),
             "user",
-            Some("1"),
+            Some(&uid_s),
             "workspace.auth_mode",
+            Some("workspace"),
+            Some(&id),
             now,
         );
     }
@@ -1527,12 +1564,15 @@ async fn tokens_create(
             &state.runtime.token_pepper,
         )
         .map_err(|e| map_auth_err(&state, &e))?;
-        audit_conn(
+        let uid_s = auth.user_id.to_string();
+        audit_conn_target(
             &state.control.logger,
             conn.conn(),
             "user",
-            Some("1"),
+            Some(&uid_s),
             "token.create",
+            Some("api_token"),
+            Some(&c.token.id),
             now,
         );
         c
@@ -1565,12 +1605,15 @@ async fn token_rotate(
         let conn = mcp_studio_core::lock(&state.runtime.db);
         let c = token_repo::rotate_token(conn.conn(), &id, now, &state.runtime.token_pepper)
             .map_err(|e| map_auth_err(&state, &e))?;
-        audit_conn(
+        let uid_s = auth.user_id.to_string();
+        audit_conn_target(
             &state.control.logger,
             conn.conn(),
             "user",
-            Some("1"),
+            Some(&uid_s),
             "token.rotate",
+            Some("api_token"),
+            Some(&c.token.id),
             now,
         );
         c
@@ -1600,12 +1643,15 @@ async fn token_revoke(
         let r = token_repo::revoke_token(conn.conn(), &id, now)
             .map_err(|e| map_auth_err(&state, &e))?;
         if r {
-            audit_conn(
+            let uid_s = auth.user_id.to_string();
+            audit_conn_target(
                 &state.control.logger,
                 conn.conn(),
                 "user",
-                Some("1"),
+                Some(&uid_s),
                 "token.revoke",
+                Some("api_token"),
+                Some(&id),
                 now,
             );
         }
@@ -1713,12 +1759,15 @@ async fn ws_oauth_put(
         let conn = mcp_studio_core::lock(&state.runtime.db);
         token_repo::upsert_oauth_config(conn.conn(), &cfg, now)
             .map_err(|e| map_auth_err(&state, &e))?;
-        audit_conn(
+        let uid_s = auth.user_id.to_string();
+        audit_conn_target(
             &state.control.logger,
             conn.conn(),
             "user",
-            Some("1"),
+            Some(&uid_s),
             "workspace.oauth.update",
+            Some("workspace"),
+            Some(&id),
             now,
         );
     }
@@ -1822,10 +1871,31 @@ async fn ws_snippets(
     let now = now_ms();
     session_from(&state, &headers, now)?;
     let ws = workspace_or_404(&state, &id)?;
-    let port = ws
-        .preferred_port
+    let (tunnel_pub_url, rt_port) = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let pub_url = mcp_studio_storage::tunnels::get_config(conn.conn(), &ws.id)
+            .ok()
+            .flatten()
+            .filter(|t| t.provider != "none")
+            .and_then(|t| t.public_url)
+            .filter(|u| !u.trim().is_empty());
+        let rt_p = ws_repo::get_runtime(conn.conn(), &ws.id)
+            .ok()
+            .flatten()
+            .and_then(|r| r.actual_port);
+        (pub_url, rt_p)
+    };
+    let port = state
+        .control
+        .supervisor
+        .actual_port(&ws.id)
+        .map(i64::from)
+        .or(rt_port)
+        .or(ws.preferred_port)
         .unwrap_or(i64::from(state.control.instance.mcp_port));
-    let base = format!("http://{}:{}", ws.host, port);
+    let base = tunnel_pub_url
+        .map(|u| u.trim().trim_end_matches('/').to_string())
+        .unwrap_or_else(|| format!("http://{}:{}", ws.host, port));
 
     Ok(Json(json!({
         "data": {
@@ -1996,6 +2066,29 @@ pub(crate) fn audit_conn(
     action: &str,
     now: i64,
 ) {
+    audit_conn_target(
+        logger,
+        conn,
+        actor,
+        actor_id,
+        action,
+        Some(actor),
+        actor_id,
+        now,
+    );
+}
+
+#[allow(clippy::too_many_arguments)] // helper audit internal; memecah ke struct hanya menambah boilerplate
+pub(crate) fn audit_conn_target(
+    logger: &Logger,
+    conn: &rusqlite::Connection,
+    actor: &str,
+    actor_id: Option<&str>,
+    action: &str,
+    target_type: Option<&str>,
+    target_id: Option<&str>,
+    now: i64,
+) {
     // Audit tidak menggagalkan aksi utama, tetapi kegagalannya WAJIB terlihat
     // di log (aturan "tidak ada kegagalan yang ditelan") — tanpa secret.
     if let Err(e) = accounts::insert_audit(
@@ -2003,8 +2096,8 @@ pub(crate) fn audit_conn(
         actor,
         actor_id,
         action,
-        Some("user"),
-        Some("1"),
+        target_type,
+        target_id,
         Some(LOOPBACK_IP),
         "{}",
         now,

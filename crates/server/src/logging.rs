@@ -58,6 +58,7 @@ pub fn field(name: &'static str, v: &str) -> Field {
     }
 }
 
+// Disiapkan untuk field string statis tanpa alokasi; dipakai lintas fase.
 #[allow(dead_code)]
 pub fn sfield(name: &'static str, v: &'static str) -> Field {
     Field {
@@ -171,6 +172,7 @@ impl Logger {
         let _guard = mcp_studio_core::lock(&self.mutex);
         let stderr = std::io::stderr();
         let mut lock = stderr.lock();
+        // Penulisan stderr bersifat best-effort agar error pipe tidak menghentikan server.
         let _ = lock.write_all(out.as_bytes());
     }
 
@@ -178,7 +180,6 @@ impl Logger {
         self.log(Level::Info, msg, fields);
     }
 
-    #[allow(dead_code)]
     pub fn warn(&self, msg: &str, fields: &[Field]) {
         self.log(Level::Warn, msg, fields);
     }

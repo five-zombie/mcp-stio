@@ -38,6 +38,19 @@ pub struct TunnelSupervisor {
     active: Mutex<HashMap<String, ActiveTunnel>>,
 }
 
+impl Drop for TunnelSupervisor {
+    fn drop(&mut self) {
+        let mut g = mcp_studio_core::lock(&self.active);
+        for (_, mut act) in g.drain() {
+            if let Some(mut ch) = act.child.take() {
+                // Cleanup best-effort saat shutdown agar tidak meninggalkan proses zombie.
+                let _ = ch.kill();
+                let _ = ch.wait();
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct TunnelStartOutcome {
     pub runtime_status: String,

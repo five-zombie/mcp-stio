@@ -10,7 +10,7 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::control::{ApiError, ApiJson, audit_conn, now_ms, require_csrf, session_from};
+use crate::control::{ApiError, ApiJson, audit_conn_target, now_ms, require_csrf, session_from};
 use crate::http::SharedState;
 use crate::proxy::SECRET_HEADER_PREFIX;
 use mcp_studio_core::proxy::{has_crlf, is_forbidden_upstream_header, is_sensitive_header_name};
@@ -285,12 +285,15 @@ pub async fn connections_create(
                 )
             })?;
         }
-        audit_conn(
+        let uid = auth.user_id.to_string();
+        audit_conn_target(
             &state.control.logger,
             db.conn(),
             "user",
-            Some("1"),
+            Some(&uid),
             "connection.created",
+            Some("upstream_connection"),
+            Some(&conn.id),
             now,
         );
         conn
@@ -429,12 +432,15 @@ pub async fn connections_patch(
                 )
             })?;
         }
-        audit_conn(
+        let uid = auth.user_id.to_string();
+        audit_conn_target(
             &state.control.logger,
             db.conn(),
             "user",
-            Some("1"),
+            Some(&uid),
             "connection.updated",
+            Some("upstream_connection"),
+            Some(&saved.id),
             now,
         );
         saved
@@ -463,12 +469,15 @@ pub async fn connections_delete(
                 "connection tidak ditemukan",
             ));
         }
-        audit_conn(
+        let uid = auth.user_id.to_string();
+        audit_conn_target(
             &state.control.logger,
             db.conn(),
             "user",
-            Some("1"),
+            Some(&uid),
             "connection.deleted",
+            Some("upstream_connection"),
+            Some(&id),
             now,
         );
     }

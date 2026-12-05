@@ -10,7 +10,7 @@
 //! - Selalu kirim `Vary: Origin` saat mengevaluasi CORS.
 //! - `X-Forwarded-*` hanya dipercaya bila `peer_ip` cocok dengan CIDR tepercaya.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr};
 
 use serde::Deserialize;
 
@@ -372,9 +372,6 @@ pub fn resolve_forwarded(
         trusted: true,
     }
 }
-
-#[allow(dead_code)]
-fn _ipv6_dummy(_: Ipv6Addr) {}
 
 #[cfg(test)]
 mod tests {

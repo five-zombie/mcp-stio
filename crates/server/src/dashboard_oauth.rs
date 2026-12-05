@@ -44,7 +44,10 @@ struct PendingOauth {
     created_at: i64,
 }
 
-/// Penyimpanan state OAuth jangka pendek (single-use, TTL 10 menit).
+const MAX_PENDING_OAUTH_STATES: usize = 256;
+const MAX_OIDC_RESPONSE_BYTES: usize = 512 * 1024;
+
+/// Penyimpanan state OAuth jangka pendek (single-use, TTL 10 menit, bounded).
 #[derive(Default)]
 pub struct OauthStateStore {
     entries: HashMap<String, PendingOauth>,
@@ -54,6 +57,15 @@ impl OauthStateStore {
     fn insert(&mut self, state: String, entry: PendingOauth, now: i64) {
         self.entries
             .retain(|_, v| now.saturating_sub(v.created_at) < STATE_TTL_MS);
+        if self.entries.len() >= MAX_PENDING_OAUTH_STATES
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.created_at)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest);
+        }
         self.entries.insert(state, entry);
     }
 
@@ -343,11 +355,12 @@ pub async fn account_oauth_put(
             }
         }
 
+        let uid = auth.user_id.to_string();
         audit_conn(
             &state.control.logger,
             conn.conn(),
             "user",
-            Some("1"),
+            Some(&uid),
             "account.oauth_config_update",
             now,
         );
@@ -379,11 +392,12 @@ pub async fn account_oauth_link_delete(
         let conn = mcp_studio_core::lock(&state.runtime.db);
         let n = accounts::unlink_oauth_identities(conn.conn(), auth.user_id)
             .map_err(|e| map_err(&state, &e))?;
+        let uid = auth.user_id.to_string();
         audit_conn(
             &state.control.logger,
             conn.conn(),
             "user",
-            Some("1"),
+            Some(&uid),
             "account.oauth_unlinked",
             now,
         );
@@ -626,11 +640,12 @@ pub async fn auth_oauth_callback(
                     now,
                 )
                 .map_err(|e| map_err(&state, &e))?;
+                let uid_s = uid.to_string();
                 audit_conn(
                     &state.control.logger,
                     conn.conn(),
                     "user",
-                    Some("1"),
+                    Some(&uid_s),
                     "account.oauth_linked",
                     now,
                 );
@@ -696,11 +711,12 @@ pub async fn auth_oauth_callback(
                 }
                 accounts::touch_oauth_login(conn.conn(), &ident.id, now)
                     .map_err(|e| map_err(&state, &e))?;
+                let uid_s = user.id.to_string();
                 audit_conn(
                     &state.control.logger,
                     conn.conn(),
                     "oauth",
-                    Some("1"),
+                    Some(&uid_s),
                     "auth.oauth_login",
                     now,
                 );
@@ -806,9 +822,7 @@ async fn exchange_code_for_id_token(
             .set("content-type", "application/x-www-form-urlencoded")
             .send_string(&form)
             .map_err(|e| format!("pertukaran token OAuth gagal: {e}"))?;
-        let text = resp
-            .into_string()
-            .map_err(|e| format!("baca respons token OAuth gagal: {e}"))?;
+        let text = read_capped_utf8(resp, "respons token OAuth")?;
         serde_json::from_str(&text).map_err(|e| format!("respons token bukan JSON: {e}"))
     })
     .await
@@ -839,6 +853,18 @@ async fn exchange_code_for_id_token(
         })
 }
 
+fn read_capped_utf8(resp: ureq::Response, label: &str) -> Result<String, String> {
+    let mut reader = resp.into_reader();
+    let mut buf = Vec::new();
+    let mut limited = std::io::Read::take(&mut reader, (MAX_OIDC_RESPONSE_BYTES + 1) as u64);
+    std::io::Read::read_to_end(&mut limited, &mut buf)
+        .map_err(|e| format!("baca {label} gagal: {e}"))?;
+    if buf.len() > MAX_OIDC_RESPONSE_BYTES {
+        return Err(format!("{label} melebihi batas ukuran"));
+    }
+    String::from_utf8(buf).map_err(|_| format!("{label} bukan UTF-8 valid"))
+}
+
 async fn fetch_jwks(jwks_uri: &str) -> Result<jsonwebtoken::jwk::JwkSet, ApiError> {
     let v = http_get_json(jwks_uri.to_string()).await?;
     serde_json::from_value(v).map_err(|_| {
@@ -856,9 +882,7 @@ async fn http_get_json(url: String) -> Result<Value, ApiError> {
             .timeout(std::time::Duration::from_secs(5))
             .call()
             .map_err(|e| format!("request OIDC gagal: {e}"))?;
-        let text = resp
-            .into_string()
-            .map_err(|e| format!("baca respons OIDC gagal: {e}"))?;
+        let text = read_capped_utf8(resp, "respons OIDC")?;
         serde_json::from_str(&text).map_err(|e| format!("respons OIDC bukan JSON: {e}"))
     })
     .await

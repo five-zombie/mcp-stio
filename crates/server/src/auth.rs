@@ -425,14 +425,22 @@ fn discover_jwks_uri(issuer: &str) -> Result<String, String> {
     Err(format!("jwks_uri tidak ditemukan pada issuer {issuer}"))
 }
 
+const MAX_JWKS_RESPONSE_BYTES: usize = 512 * 1024;
+
 fn http_get_json(url: &str) -> Result<Value, String> {
     let resp = ureq::get(url)
         .timeout(Duration::from_secs(5))
         .call()
         .map_err(|e| format!("HTTP GET {url} gagal: {e}"))?;
-    let text = resp
-        .into_string()
+    let mut reader = resp.into_reader();
+    let mut buf = Vec::new();
+    let mut limited = std::io::Read::take(&mut reader, (MAX_JWKS_RESPONSE_BYTES + 1) as u64);
+    std::io::Read::read_to_end(&mut limited, &mut buf)
         .map_err(|e| format!("baca respons {url} gagal: {e}"))?;
+    if buf.len() > MAX_JWKS_RESPONSE_BYTES {
+        return Err(format!("respons {url} melebihi batas ukuran"));
+    }
+    let text = String::from_utf8(buf).map_err(|_| format!("respons {url} bukan UTF-8 valid"))?;
     serde_json::from_str(&text).map_err(|e| format!("respons {url} bukan JSON: {e}"))
 }
 

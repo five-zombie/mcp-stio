@@ -15,6 +15,9 @@ struct Entry {
     binding: String,
 }
 
+/// Batas atas sesi MCP aktif in-memory untuk mencegah memory growth tak terbatas.
+pub const MAX_SESSIONS: usize = 4096;
+
 pub struct Sessions {
     map: Mutex<HashMap<String, Entry>>, // id → entry
     ttl_ms: i64,
@@ -29,11 +32,25 @@ impl Sessions {
     }
 
     /// Buat sesi baru; id acak 32-hex. `binding` = identitas workspace+token.
+    /// Memangkas sesi kedaluwarsa dan menegakkan batas `MAX_SESSIONS` (evict terlama).
     pub fn create_bound(&self, now_ms: i64, binding: &str) -> String {
         let mut bytes = [0u8; 16];
         rand::RngCore::fill_bytes(&mut rand::rng(), &mut bytes);
         let id = hex::encode(bytes);
-        crate::lock(&self.map).insert(
+        let mut map = crate::lock(&self.map);
+        if map.len() >= MAX_SESSIONS {
+            let ttl = self.ttl_ms;
+            map.retain(|_, e| now_ms.saturating_sub(e.last_seen) <= ttl);
+            if map.len() >= MAX_SESSIONS
+                && let Some(oldest_id) = map
+                    .iter()
+                    .min_by_key(|(_, e)| e.last_seen)
+                    .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_id);
+            }
+        }
+        map.insert(
             id.clone(),
             Entry {
                 last_seen: now_ms,
