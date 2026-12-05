@@ -234,6 +234,7 @@ pub fn router(state: SharedState) -> Router {
             "/api/v1/workspaces",
             get(workspaces_list).post(crate::workspaces_api::workspaces_create),
         )
+        .route("/api/v1/listeners", get(listeners_list))
         .route(
             "/api/v1/workspaces/{id}",
             get(crate::workspaces_api::workspaces_get)
@@ -1277,20 +1278,89 @@ fn workspace_json(w: &ws_repo::Workspace) -> Value {
     })
 }
 
+fn build_workspace_entries(state: &SharedState) -> Result<Vec<Value>, ApiError> {
+    let list = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        ws_repo::list(conn.conn()).map_err(|e| map_ws_err(state, &e))?
+    };
+
+    // Hitung pemakaian `project_dir` yang sama untuk peringatan konflik tulis (multi-port-gui.md).
+    let mut dir_counts: HashMap<String, usize> = HashMap::new();
+    for w in &list {
+        let p = w.project_dir.trim();
+        if !p.is_empty() {
+            *dir_counts.entry(p.to_string()).or_insert(0) += 1;
+        }
+    }
+
+    let conn = mcp_studio_core::lock(&state.runtime.db);
+    let mut out = Vec::with_capacity(list.len());
+    for w in &list {
+        let rt = ws_repo::get_runtime(conn.conn(), &w.id).ok().flatten();
+        let tun = mcp_studio_storage::tunnels::get_config(conn.conn(), &w.id)
+            .ok()
+            .flatten();
+        let tun_rt = mcp_studio_storage::tunnels::get_runtime(conn.conn(), &w.id)
+            .ok()
+            .flatten();
+        let live_port = state.control.supervisor.actual_port(&w.id);
+        let shared_dir = !w.project_dir.trim().is_empty()
+            && dir_counts.get(w.project_dir.trim()).copied().unwrap_or(0) > 1;
+        let mut item = workspace_json(w);
+        if let Some(obj) = item.as_object_mut() {
+            obj.insert(
+                "runtime".into(),
+                json!({
+                    "status": if live_port.is_some() {
+                        "running"
+                    } else {
+                        rt.as_ref().map(|r| r.status.as_str()).unwrap_or("stopped")
+                    },
+                    "actual_port": live_port.map(i64::from).or_else(|| rt.as_ref().and_then(|r| r.actual_port)),
+                    "last_error": rt.as_ref().and_then(|r| r.last_error.clone()),
+                }),
+            );
+            obj.insert(
+                "tunnel".into(),
+                json!({
+                    "provider": tun.as_ref().map(|t| t.provider.as_str()).unwrap_or("none"),
+                    "public_url": tun.as_ref().and_then(|t| t.public_url.clone()),
+                    "status": tun_rt.as_ref().map(|r| r.runtime_status.as_str()).unwrap_or("stopped"),
+                }),
+            );
+            obj.insert("shared_project_dir_warning".into(), Value::Bool(shared_dir));
+        }
+        out.push(item);
+    }
+    Ok(out)
+}
+
 async fn workspaces_list(
     State(state): State<SharedState>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let now = now_ms();
     session_from(&state, &headers, now)?;
-    let list = {
-        let conn = mcp_studio_core::lock(&state.runtime.db);
-        ws_repo::list(conn.conn()).map_err(|e| map_ws_err(&state, &e))?
-    };
-    Ok(
-        Json(json!({ "data": list.iter().map(workspace_json).collect::<Vec<_>>() }))
-            .into_response(),
-    )
+    let items = build_workspace_entries(&state)?;
+    Ok(Json(json!({ "data": items })).into_response())
+}
+
+/// `GET /api/v1/listeners` — registry seluruh listener/workspace (F7: T-7.1, T-7.4).
+async fn listeners_list(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    session_from(&state, &headers, now)?;
+    let items = build_workspace_entries(&state)?;
+    let active = state.control.supervisor.list_active();
+    Ok(Json(json!({
+        "data": {
+            "active_count": active.len(),
+            "listeners": items,
+        }
+    }))
+    .into_response())
 }
 
 async fn ws_auth_get(

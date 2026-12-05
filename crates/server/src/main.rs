@@ -222,6 +222,12 @@ async fn run(cfg: config::Config, env: EnvLookup) {
         setup_token.as_deref(),
         logger.clone(),
     );
+    // F7: jalankan listener workspace tambahan bertanda auto_start secara independen.
+    state
+        .control
+        .supervisor
+        .start_auto_workspaces(&state, started_at)
+        .await;
 
     let mcp_addr = match config::bind_address(&cfg.mcp_host, cfg.mcp_port) {
         Ok(a) => a,

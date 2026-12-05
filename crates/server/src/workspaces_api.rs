@@ -1343,4 +1343,343 @@ mod tests {
         drop(blocker);
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    #[tokio::test]
+    async fn f7_multi_port_isolasi_identitas_health_kegagalan_independen_dan_domain_cors_terpisah()
+    {
+        let (dir, state, cookie, csrf) = setup_state();
+        state.runtime.start_queue();
+        let app = control::router(state.clone());
+
+        let proj_a = dir.join("proj-alpha");
+        let proj_b = dir.join("proj-beta");
+        let proj_missing = dir.join("proj-tidak-ada");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+        std::fs::create_dir_all(&proj_missing).unwrap();
+
+        // 1. Buat dua workspace sehat (A & B) dan satu workspace rusak (C, dir tidak ada)
+        let mk_ws = |slug: &str, title: &str, pdir: &std::path::Path| {
+            json!({
+                "slug": slug,
+                "title": title,
+                "project_dir": pdir.to_string_lossy(),
+                "host": "127.0.0.1",
+                "auth_mode": "bearer",
+                "mcp_name": title,
+                "mcp_version": "1.0.0",
+            })
+        };
+
+        let mut ids = Vec::new();
+        for (slug, title, pdir) in [
+            ("alpha-ws", "Project Alpha", proj_a.as_path()),
+            ("beta-ws", "Project Beta", proj_b.as_path()),
+            ("broken-ws", "Project Broken", proj_missing.as_path()),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/api/v1/workspaces")
+                        .header(header::HOST, CP_HOST)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::COOKIE, &cookie)
+                        .header("x-csrf-token", &csrf)
+                        .body(Body::from(mk_ws(slug, title, pdir).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::CREATED);
+            let j = read_json(res).await;
+            ids.push(j["data"]["id"].as_str().unwrap().to_string());
+        }
+        let (id_a, id_b, id_c) = (&ids[0], &ids[1], &ids[2]);
+
+        // 2. Start A dan B pada dua port terpisah secara bersamaan
+        let start_a = state
+            .control
+            .supervisor
+            .start(&state, id_a, true, now_ms())
+            .await
+            .unwrap();
+        let start_b = state
+            .control
+            .supervisor
+            .start(&state, id_b, true, now_ms())
+            .await
+            .unwrap();
+        assert_ne!(start_a.actual_port, start_b.actual_port);
+
+        // 3. Hapus dir C lalu start → gagal terisolasi tanpa menjatuhkan A atau B
+        std::fs::remove_dir_all(&proj_missing).unwrap();
+        let err_c = state
+            .control
+            .supervisor
+            .start(&state, id_c, true, now_ms())
+            .await;
+        assert!(err_c.is_err());
+        assert!(state.control.supervisor.is_running(id_a));
+        assert!(state.control.supervisor.is_running(id_b));
+
+        // 4. Verifikasi GET / dan GET /health pada kedua port mengembalikan title & project_dir masing-masing
+        let port_a = start_a.actual_port;
+        let port_b = start_b.actual_port;
+        let (root_a, health_b) = tokio::task::spawn_blocking(move || {
+            let ra_s = ureq::get(&format!("http://127.0.0.1:{port_a}/"))
+                .call()
+                .unwrap()
+                .into_string()
+                .unwrap();
+            let ra: Value = serde_json::from_str(&ra_s).unwrap();
+            let hb_s = ureq::get(&format!("http://127.0.0.1:{port_b}/health"))
+                .call()
+                .unwrap()
+                .into_string()
+                .unwrap();
+            let hb: Value = serde_json::from_str(&hb_s).unwrap();
+            (ra, hb)
+        })
+        .await
+        .unwrap();
+        assert_eq!(root_a["title"], "Project Alpha");
+        assert_eq!(root_a["slug"], "alpha-ws");
+        assert_eq!(root_a["project_dir"], proj_a.to_string_lossy().as_ref());
+        assert_eq!(health_b["title"], "Project Beta");
+        assert_eq!(health_b["slug"], "beta-ws");
+        assert_eq!(health_b["project_dir"], proj_b.to_string_lossy().as_ref());
+
+        // 5. Isolasi token & tiket antar dua port
+        let (tok_a, tok_b) = {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            let scopes = vec![
+                "tools:read".to_string(),
+                "tools:write".to_string(),
+                "tickets:read".to_string(),
+                "tickets:write".to_string(),
+            ];
+            let ta = mcp_studio_storage::auth::create_token(
+                db.conn(),
+                id_a,
+                &scopes,
+                None,
+                now_ms(),
+                &state.runtime.token_pepper,
+            )
+            .unwrap()
+            .plaintext;
+            let tb = mcp_studio_storage::auth::create_token(
+                db.conn(),
+                id_b,
+                &scopes,
+                None,
+                now_ms(),
+                &state.runtime.token_pepper,
+            )
+            .unwrap()
+            .plaintext;
+            (ta, tb)
+        };
+
+        let ta_clone = tok_a.clone();
+        let tb_clone = tok_b.clone();
+        let (cross_status, b_ticket_count) = tokio::task::spawn_blocking(move || {
+            let init_body =
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}).to_string();
+            // Token A buat tiket di port A
+            let init_a = ureq::post(&format!("http://127.0.0.1:{port_a}/mcp"))
+                .set("Content-Type", "application/json")
+                .set("Authorization", &format!("Bearer {ta_clone}"))
+                .send_string(&init_body)
+                .unwrap();
+            let sid_a = init_a.header("mcp-session-id").unwrap().to_string();
+            let _ = ureq::post(&format!("http://127.0.0.1:{port_a}/mcp"))
+                .set("Content-Type", "application/json")
+                .set("Authorization", &format!("Bearer {ta_clone}"))
+                .set("Mcp-Session-Id", &sid_a)
+                .send_string(
+                    &json!({
+                        "jsonrpc":"2.0","id":2,"method":"tools/call",
+                        "params":{"name":"ticket.create","arguments":{"title":"Khusus Alpha"}}
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+
+            // Token A ditolak (401) di port B
+            let cross = ureq::post(&format!("http://127.0.0.1:{port_b}/mcp"))
+                .set("Content-Type", "application/json")
+                .set("Authorization", &format!("Bearer {ta_clone}"))
+                .send_string(&init_body);
+            let cross_code = match cross {
+                Err(ureq::Error::Status(code, _)) => code,
+                _ => 200,
+            };
+
+            // Token B di port B tidak melihat tiket milik A
+            let init_b = ureq::post(&format!("http://127.0.0.1:{port_b}/mcp"))
+                .set("Content-Type", "application/json")
+                .set("Authorization", &format!("Bearer {tb_clone}"))
+                .send_string(&init_body)
+                .unwrap();
+            let sid_b = init_b.header("mcp-session-id").unwrap().to_string();
+            let list_b_s = ureq::post(&format!("http://127.0.0.1:{port_b}/mcp"))
+                .set("Content-Type", "application/json")
+                .set("Authorization", &format!("Bearer {tb_clone}"))
+                .set("Mcp-Session-Id", &sid_b)
+                .send_string(
+                    &json!({
+                        "jsonrpc":"2.0","id":2,"method":"tools/call",
+                        "params":{"name":"ticket.list","arguments":{}}
+                    })
+                    .to_string(),
+                )
+                .unwrap()
+                .into_string()
+                .unwrap();
+            let list_b: Value = serde_json::from_str(&list_b_s).unwrap();
+            let text_b = list_b["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("{}");
+            let inner_b: Value = serde_json::from_str(text_b).unwrap_or(Value::Null);
+            let count = inner_b.as_array().map(|a| a.len()).unwrap_or(99);
+            (cross_code, count)
+        })
+        .await
+        .unwrap();
+        assert_eq!(cross_status, 401);
+        assert_eq!(b_ticket_count, 0);
+
+        // 6. T-7.5: Domain & CORS independen per workspace
+        for (ws_id, host, url) in [
+            (
+                id_a.as_str(),
+                "alpha.example.com",
+                "https://alpha.example.com",
+            ),
+            (
+                id_b.as_str(),
+                "beta.example.com",
+                "https://beta.example.com",
+            ),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::PUT)
+                        .uri(format!("/api/v1/workspaces/{ws_id}/tunnel"))
+                        .header(header::HOST, CP_HOST)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::COOKIE, &cookie)
+                        .header("x-csrf-token", &csrf)
+                        .body(Body::from(
+                            json!({
+                                "provider": "external",
+                                "hostname": host,
+                                "public_url": url
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+        }
+
+        let (a_ok, a_on_b, b_ok) = tokio::task::spawn_blocking(move || {
+            let r1 = ureq::request("OPTIONS", &format!("http://127.0.0.1:{port_a}/mcp"))
+                .set("Origin", "https://alpha.example.com")
+                .set("Access-Control-Request-Method", "POST")
+                .call()
+                .unwrap();
+            let a_allow = r1
+                .header("access-control-allow-origin")
+                .unwrap_or("")
+                .to_string();
+
+            let r2 = ureq::request("OPTIONS", &format!("http://127.0.0.1:{port_b}/mcp"))
+                .set("Origin", "https://alpha.example.com")
+                .set("Access-Control-Request-Method", "POST")
+                .call();
+            let a_on_b_code = match r2 {
+                Err(ureq::Error::Status(code, _)) => code,
+                _ => 200,
+            };
+
+            let r3 = ureq::request("OPTIONS", &format!("http://127.0.0.1:{port_b}/mcp"))
+                .set("Origin", "https://beta.example.com")
+                .set("Access-Control-Request-Method", "POST")
+                .call()
+                .unwrap();
+            let b_allow = r3
+                .header("access-control-allow-origin")
+                .unwrap_or("")
+                .to_string();
+            (a_allow, a_on_b_code, b_allow)
+        })
+        .await
+        .unwrap();
+        assert_eq!(a_ok, "https://alpha.example.com");
+        assert_eq!(a_on_b, 403);
+        assert_eq!(b_ok, "https://beta.example.com");
+
+        // 7. Peringatan shared_project_dir pada GET /api/v1/listeners
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/workspaces")
+                    .header(header::HOST, CP_HOST)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::from(
+                        mk_ws("alpha-dup", "Alpha Shared", proj_a.as_path()).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/listeners")
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let lj = read_json(res).await;
+        assert_eq!(lj["data"]["active_count"], 2);
+        let alpha_entry = lj["data"]["listeners"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["slug"] == "alpha-ws")
+            .unwrap();
+        assert_eq!(alpha_entry["shared_project_dir_warning"], true);
+        let beta_entry = lj["data"]["listeners"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["slug"] == "beta-ws")
+            .unwrap();
+        assert_eq!(beta_entry["shared_project_dir_warning"], false);
+
+        state.control.supervisor.stop(&state, id_a, now_ms()).await;
+        state.control.supervisor.stop(&state, id_b, now_ms()).await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

@@ -137,11 +137,55 @@ async function refreshSettings() {
 
 // ---------------------------------------------------------------- workspace
 
+let selectedWsId = null;
+
 async function refreshWorkspace() {
   const res = await api.get("/api/v1/workspaces");
   const panel = $("workspace-panel");
+  const list = $("listener-list");
+  if (list) list.textContent = "";
   if (!res.ok || !res.data.data.length) { panel.hidden = true; return; }
-  ws = res.data.data[0];
+  const all = res.data.data;
+
+  if (list) {
+    for (const item of all) {
+      const li = document.createElement("li");
+      const rt = item.runtime || {};
+      const portInfo = rt.actual_port ? `:${rt.actual_port}` : (item.preferred_port ? `:${item.preferred_port} (pref)` : ":auto");
+      const warn = item.shared_project_dir_warning ? " [PERINGATAN: dir berbagi]" : "";
+      const pub = item.tunnel && item.tunnel.public_url ? ` → ${item.tunnel.public_url}` : "";
+      li.textContent = `${item.title} (${item.slug}) ${item.host}${portInfo} [${rt.status || "stopped"}]${pub}${warn} `;
+
+      const selBtn = document.createElement("button");
+      selBtn.type = "button";
+      selBtn.textContent = "Kelola";
+      selBtn.onclick = () => { selectedWsId = item.id; refreshWorkspace(); };
+
+      const startBtn = document.createElement("button");
+      startBtn.type = "button";
+      startBtn.textContent = "Start";
+      startBtn.onclick = async () => {
+        const r = await api.post(`/api/v1/workspaces/${item.id}/actions/start`, { port_fallback: true }, api.csrf);
+        wsMsg(r.ok ? `${item.slug}: start (${r.data.data.state})` : errMsg(r.data, "gagal start"), r.ok);
+        refreshWorkspace();
+      };
+
+      const stopBtn = document.createElement("button");
+      stopBtn.type = "button";
+      stopBtn.textContent = "Stop";
+      stopBtn.onclick = async () => {
+        const r = await api.post(`/api/v1/workspaces/${item.id}/actions/stop`, {}, api.csrf);
+        wsMsg(r.ok ? `${item.slug}: stopped` : errMsg(r.data, "gagal stop"), r.ok);
+        refreshWorkspace();
+      };
+
+      li.append(selBtn, startBtn, stopBtn);
+      list.appendChild(li);
+    }
+  }
+
+  ws = all.find((x) => x.id === selectedWsId) || all[0];
+  selectedWsId = ws.id;
   panel.hidden = false;
   $("ws-title").textContent = `${ws.title} (${ws.slug})`;
   $("auth-form").mode.value = ws.auth_mode;
@@ -388,6 +432,28 @@ function bind() {
     wsMsg(res.ok ? `DNS: ${res.data.data.dns_status}` : errMsg(res.data, "gagal verifikasi"), res.ok);
     loadTunnel();
   });
+
+  const wsCreateForm = $("ws-create-form");
+  if (wsCreateForm) {
+    wsCreateForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const f = e.target;
+      const body = {
+        slug: f.slug.value,
+        title: f.title.value,
+        project_dir: f.project_dir.value || "",
+      };
+      const port = parseInt(f.preferred_port.value, 10);
+      if (port > 0) body.preferred_port = port;
+      const res = await api.post("/api/v1/workspaces", body, api.csrf);
+      wsMsg(res.ok ? `workspace ${f.slug.value} dibuat` : errMsg(res.data, "gagal membuat workspace"), res.ok);
+      if (res.ok) {
+        selectedWsId = res.data.data.id;
+        f.reset();
+        refreshWorkspace();
+      }
+    });
+  }
 
   const connForm = $("conn-form");
   if (connForm) {

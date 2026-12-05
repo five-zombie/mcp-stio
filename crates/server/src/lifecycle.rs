@@ -57,6 +57,39 @@ impl WorkspaceSupervisor {
         self.actual_port(workspace_id).is_some()
     }
 
+    /// Daftar seluruh `(workspace_id, actual_port)` yang sedang aktif (F7: T-7.1).
+    pub fn list_active(&self) -> Vec<(String, u16)> {
+        let g = mcp_studio_core::lock(&self.listeners);
+        let mut out: Vec<(String, u16)> =
+            g.iter().map(|(k, v)| (k.clone(), v.actual_port)).collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// Mulai seluruh workspace tambahan yang bertanda `auto_start = true` secara independen.
+    /// Kegagalan satu workspace dicatat dan tidak memengaruhi workspace lain (F7: T-7.3).
+    pub async fn start_auto_workspaces(&self, state: &SharedState, now: i64) {
+        let list = {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            workspaces::list(db.conn()).unwrap_or_default()
+        };
+        for ws in list {
+            if ws.id == mcp_studio_storage::tickets::DEFAULT_WORKSPACE || !ws.auto_start {
+                continue;
+            }
+            if let Err(e) = self.start(state, &ws.id, true, now).await {
+                state.control.logger.warn(
+                    "gagal auto-start workspace",
+                    &[
+                        field("workspace", &ws.slug),
+                        field("code", e.code),
+                        field("error", &e.message),
+                    ],
+                );
+            }
+        }
+    }
+
     /// Mulai listener MCP untuk workspace; bila preferred_port bentrok dan
     /// `port_fallback == true`, otomatis pilih port bebas (port 0).
     pub async fn start(

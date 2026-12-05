@@ -54,12 +54,36 @@ pub fn mcp_router() -> Router<SharedState> {
     mcp_router_for_workspace(auth::default_workspace().to_string())
 }
 
-/// MCP listener terikat ke satu `workspace_id` (F4b: T-4.4, T-4.5; F5: T-5.6–T-5.7 CORS).
+/// MCP listener terikat ke satu `workspace_id` (F4b: T-4.4, T-4.5; F5: T-5.6–T-5.7; F7: T-7.1).
 pub fn mcp_router_for_workspace(workspace_id: String) -> Router<SharedState> {
     let ws_post = workspace_id.clone();
     let ws_opt = workspace_id.clone();
-    let ws_meta = workspace_id;
+    let ws_meta = workspace_id.clone();
+    let ws_root = workspace_id.clone();
+    let ws_health = workspace_id.clone();
+    let ws_healthz = workspace_id;
     Router::new()
+        .route(
+            "/",
+            get(move |state| {
+                let ws = ws_root.clone();
+                async move { workspace_health_for(state, ws).await }
+            }),
+        )
+        .route(
+            "/health",
+            get(move |state| {
+                let ws = ws_health.clone();
+                async move { workspace_health_for(state, ws).await }
+            }),
+        )
+        .route(
+            "/healthz",
+            get(move |state| {
+                let ws = ws_healthz.clone();
+                async move { workspace_health_for(state, ws).await }
+            }),
+        )
         .route(
             "/mcp",
             post(move |state, headers, body| {
@@ -79,6 +103,49 @@ pub fn mcp_router_for_workspace(workspace_id: String) -> Router<SharedState> {
             }),
         )
         .fallback(mcp_fallback)
+}
+
+/// Identitas & health publik listener workspace (`/` / `/health` / `/healthz`, F7: T-7.1).
+/// Tidak pernah memuat token/secret.
+async fn workspace_health_for(State(state): State<SharedState>, workspace_id: String) -> Response {
+    let (ws, rt) = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        let ws = mcp_studio_storage::workspaces::get(db.conn(), &workspace_id)
+            .ok()
+            .flatten();
+        let rt = mcp_studio_storage::workspaces::get_runtime(db.conn(), &workspace_id)
+            .ok()
+            .flatten();
+        (ws, rt)
+    };
+    let live_port = state.control.supervisor.actual_port(&workspace_id);
+    match ws {
+        Some(w) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "ok",
+                "version": VERSION,
+                "workspace_id": w.id,
+                "slug": w.slug,
+                "title": w.title,
+                "project_dir": w.project_dir,
+                "mcp_name": if w.mcp_name.is_empty() { w.title.clone() } else { w.mcp_name },
+                "mcp_version": if w.mcp_version.is_empty() { VERSION.to_string() } else { w.mcp_version },
+                "auth_mode": w.auth_mode,
+                "host": w.host,
+                "preferred_port": w.preferred_port,
+                "actual_port": live_port.map(i64::from).or_else(|| rt.and_then(|r| r.actual_port)),
+            })),
+        )
+            .into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "error": { "code": "not_found", "message": "workspace tidak ditemukan" }
+            })),
+        )
+            .into_response(),
+    }
 }
 
 /// Metadata resource server RFC 9728 (tanpa auth; hanya memuat info publik).

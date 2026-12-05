@@ -70,6 +70,17 @@
           <h2>Instance settings <span class="muted">(read-only)</span></h2>
           <dl id="settings"></dl>
         </article>
+        <article id="listeners-panel">
+          <h2>Multi-Listener &amp; Workspaces</h2>
+          <ul id="listener-list"></ul>
+          <form id="ws-create-form">
+            <input name="slug" placeholder="proj-b" required pattern="[a-z0-9][a-z0-9_-]*">
+            <input name="title" placeholder="Project B" required>
+            <input name="project_dir" placeholder="/path/to/project">
+            <input name="preferred_port" type="number" min="1024" max="65535" placeholder="Port (opsional)">
+            <button type="submit">Tambah workspace</button>
+          </form>
+        </article>
         <article id="workspace-panel" hidden>
           <h2>Workspace <span id="ws-title" class="muted"></span></h2>
 
