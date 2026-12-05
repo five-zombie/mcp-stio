@@ -1459,12 +1459,14 @@ mod tests {
         })
         .await
         .unwrap();
+        let canon_a = std::fs::canonicalize(&proj_a).unwrap();
+        let canon_b = std::fs::canonicalize(&proj_b).unwrap();
         assert_eq!(root_a["title"], "Project Alpha");
         assert_eq!(root_a["slug"], "alpha-ws");
-        assert_eq!(root_a["project_dir"], proj_a.to_string_lossy().as_ref());
+        assert_eq!(root_a["project_dir"], canon_a.to_string_lossy().as_ref());
         assert_eq!(health_b["title"], "Project Beta");
         assert_eq!(health_b["slug"], "beta-ws");
-        assert_eq!(health_b["project_dir"], proj_b.to_string_lossy().as_ref());
+        assert_eq!(health_b["project_dir"], canon_b.to_string_lossy().as_ref());
 
         // 5. Isolasi token & tiket antar dua port
         let (tok_a, tok_b) = {
