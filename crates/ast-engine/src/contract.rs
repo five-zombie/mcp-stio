@@ -1,14 +1,15 @@
-//! Kanonikalisasi tanda tangan publik + hashing (D24 #3).
+//! Public signature canonicalization + hashing (D24 #3).
 //!
-//! Kanonik sengaja **hanya** memuat permukaan publik: visibilitas `pub`, nama,
-//! parameter (tipe saja — nama parameter bebas), tipe balikan, generic, dan
-//! field `pub` struct / varian enum / method trait. Badan fungsi dan field
-//! privat tidak ikut, sehingga refactor internal tidak mengubah hash.
+//! The canonical form intentionally includes **only** the public surface:
+//! `pub` visibility, name, parameters (types only — parameter names are
+//! ignored), return type, generics, and `pub` fields of structs / enum
+//! variants / trait methods. Function bodies and private fields are excluded,
+//! so internal refactors do not affect the hash.
 
 use sha2::{Digest, Sha256};
 use tree_sitter::Node;
 
-/// Hash SHA-256 heksadesimal dari string kanonik.
+/// Hex-encoded SHA-256 hash of a canonical string.
 pub fn hash_signature(canonical: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(canonical.as_bytes());
@@ -84,9 +85,9 @@ fn struct_signature(node: Node<'_>, source: &str) -> String {
     if let Some(body) = node.child_by_field_name("body") {
         let mut cursor = body.walk();
         match body.kind() {
-            // Struct tuple: `struct S(pub i32, bool)`. Grammar tidak membungkus
-            // tiap field dalam node; `visibility_modifier` dan `type` bersaudara
-            // berurutan, jadi pub "menempel" pada tipe setelahnya.
+            // Tuple struct: `struct S(pub i32, bool)`. The grammar does not wrap
+            // each field in a node; `visibility_modifier` and `type` are adjacent
+            // siblings, so a `pub` marker "sticks" to the type that follows it.
             "ordered_field_declaration_list" => {
                 let mut is_public = false;
                 for child in body.named_children(&mut cursor) {
@@ -102,7 +103,7 @@ fn struct_signature(node: Node<'_>, source: &str) -> String {
                     }
                 }
             }
-            // Struct bernama: hanya field `pub` yang masuk kontrak publik.
+            // Named struct: only `pub` fields are part of the public contract.
             _ => {
                 for field in body.named_children(&mut cursor) {
                     if field.kind() == "field_declaration" && has_visibility(field) {
@@ -175,8 +176,8 @@ fn has_visibility(node: Node<'_>) -> bool {
         .any(|c| c.kind() == "visibility_modifier")
 }
 
-/// Kanonik permukaan publik untuk node item, atau `None` bila kind tidak
-/// punya kontrak (mis. `const_item`).
+/// Canonical public surface for an item node, or `None` when the kind has no
+/// contract (e.g. `const_item`).
 pub(crate) fn canonical_signature(node: Node<'_>, source: &str) -> Option<String> {
     let canonical = match node.kind() {
         "function_item" => fn_signature(node, source),

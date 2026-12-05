@@ -1,5 +1,5 @@
-//! Control Plane API untuk workspace CRUD, lifecycle, port fallback, clone,
-//! dan operations asinkron (F4b: T-4.3–T-4.5, T-4.14; docs/control-plane-api.md §5.3).
+//! Control Plane API for workspace CRUD, lifecycle, port fallback, clone,
+//! and async operations (F4b: T-4.3–T-4.5, T-4.14; docs/control-plane-api.md §5.3).
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -21,52 +21,55 @@ fn map_ws_err(e: WorkspaceError) -> ApiError {
         WorkspaceError::InvalidSlug => ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_config",
-            "slug workspace tidak valid (huruf kecil, angka, tanda hubung)",
+            "invalid workspace slug (lowercase letters, digits, hyphens)",
         ),
         WorkspaceError::InvalidTitle => ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_config",
-            "title workspace tidak boleh kosong",
+            "workspace name must be at least 5 characters",
+        ),
+        WorkspaceError::ReservedTitle => ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "reserved_name",
+            "workspace name is reserved and not allowed (mcp, mpc, pcm, mpc-studio, mcp-studio, mcp studio, studio mcp, stio mcp, mcp stio)",
         ),
         WorkspaceError::InvalidPort => ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_config",
-            "port workspace harus di rentang 1024..65535",
+            "workspace port must be in range 1024..65535",
         ),
         WorkspaceError::InvalidAuthMode => ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_config",
-            "auth_mode harus bearer, oauth, atau none",
+            "auth_mode must be bearer, oauth, or none",
         ),
         WorkspaceError::InsecureAuthNone => ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "insecure_config",
-            "auth_mode 'none' hanya diizinkan pada host loopback",
+            "auth_mode 'none' is only allowed on loopback host",
         ),
         WorkspaceError::InvalidSymbolSource => ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_config",
-            "symbol_source harus auto, treesitter, atau external",
+            "symbol_source must be auto, treesitter, or external",
         ),
         WorkspaceError::InvalidJson => ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_config",
-            "format JSON config tidak valid",
+            "invalid JSON config format",
         ),
         WorkspaceError::DuplicateSlug => ApiError::new(
             StatusCode::CONFLICT,
             "duplicate_slug",
-            "slug workspace sudah dipakai",
+            "workspace slug already in use",
         ),
-        WorkspaceError::NotFound => ApiError::new(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "workspace tidak ditemukan",
-        ),
+        WorkspaceError::NotFound => {
+            ApiError::new(StatusCode::NOT_FOUND, "not_found", "workspace not found")
+        }
         WorkspaceError::Db(_) => ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_error",
-            "kesalahan database workspace",
+            "workspace database error",
         ),
     }
 }
@@ -76,22 +79,20 @@ fn map_op_err(e: OperationError) -> ApiError {
         OperationError::Busy(_) => ApiError::new(
             StatusCode::CONFLICT,
             "workspace_busy",
-            "workspace sedang menjalankan operasi lain",
+            "workspace is running another operation",
         ),
         OperationError::InvalidState => ApiError::new(
             StatusCode::CONFLICT,
             "invalid_state",
-            "operasi tidak dalam state yang sah",
+            "operation not in a valid state",
         ),
-        OperationError::NotFound => ApiError::new(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "operasi tidak ditemukan",
-        ),
+        OperationError::NotFound => {
+            ApiError::new(StatusCode::NOT_FOUND, "not_found", "operation not found")
+        }
         OperationError::Db(_) => ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_error",
-            "kesalahan database operasi",
+            "operation database error",
         ),
     }
 }
@@ -165,7 +166,8 @@ fn op_json(op: &Operation) -> Value {
 
 #[derive(Deserialize)]
 pub struct CreateWorkspaceBody {
-    pub slug: String,
+    #[serde(default)]
+    pub slug: Option<String>,
     pub title: String,
     #[serde(default)]
     pub description: String,
@@ -203,7 +205,87 @@ fn default_symbol_source() -> String {
     "auto".into()
 }
 
-/// `POST /api/v1/workspaces` — buat workspace baru (`201 Created`).
+fn resolve_project_dir(state: &SharedState, raw: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let p = std::path::Path::new(trimmed);
+    if !state.runtime.trusted_dir_projects.is_empty() {
+        let canon =
+            mcp_studio_core::policy::validate_project_dir(p, &state.runtime.trusted_dir_projects)
+                .map_err(|_| {
+                ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "untrusted_project_dir",
+                    "project_dir invalid or outside trusted_dir_projects",
+                )
+            })?;
+        Ok(canon.to_string_lossy().into_owned())
+    } else {
+        let canon = std::fs::canonicalize(p).map_err(|_| {
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_project_dir",
+                "project_dir not found",
+            )
+        })?;
+        if !canon.is_dir() {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_project_dir",
+                "project_dir is not a directory",
+            ));
+        }
+        Ok(canon.to_string_lossy().into_owned())
+    }
+}
+
+fn auto_slug(conn: &rusqlite::Connection, title: &str) -> String {
+    let mut base = String::new();
+    let mut prev_dash = false;
+    for ch in title.trim().chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() {
+            base.push(lower);
+            prev_dash = false;
+        } else if !base.is_empty() && !prev_dash {
+            base.push('-');
+            prev_dash = true;
+        }
+        if base.len() >= 32 {
+            break;
+        }
+    }
+    let base = base.trim_matches('-').to_string();
+    let base = if base.is_empty() {
+        "ws".to_string()
+    } else {
+        base
+    };
+    if workspaces::get_by_slug(conn, &base)
+        .ok()
+        .flatten()
+        .is_none()
+    {
+        return base;
+    }
+    for _ in 0..8 {
+        let mut b = [0u8; 2];
+        rand::RngCore::fill_bytes(&mut rand::rng(), &mut b);
+        let candidate = format!("{base}-{}", hex::encode(b));
+        if workspaces::get_by_slug(conn, &candidate)
+            .ok()
+            .flatten()
+            .is_none()
+        {
+            return candidate;
+        }
+    }
+    format!("{base}-{}", now_ms() % 100_000)
+}
+
+/// `POST /api/v1/workspaces` — create a new workspace (`201 Created`).
 pub async fn workspaces_create(
     State(state): State<SharedState>,
     headers: HeaderMap,
@@ -213,62 +295,38 @@ pub async fn workspaces_create(
     let (_, auth) = session_from(&state, &headers, now)?;
     require_csrf(&headers, &auth)?;
 
-    // Validasi `project_dir` terhadap `trusted_dir_projects` bila dikonfigurasi.
-    let canonical_dir = if body.project_dir.trim().is_empty() {
-        String::new()
-    } else {
-        let p = std::path::Path::new(body.project_dir.trim());
-        if !state.runtime.trusted_dir_projects.is_empty() {
-            let canon = mcp_studio_core::policy::validate_project_dir(
-                p,
-                &state.runtime.trusted_dir_projects,
-            )
-            .map_err(|_| {
-                ApiError::new(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "untrusted_project_dir",
-                    "project_dir tidak valid atau di luar trusted_dir_projects",
-                )
-            })?;
-            canon.to_string_lossy().into_owned()
-        } else {
-            let canon = std::fs::canonicalize(p).map_err(|_| {
-                ApiError::new(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "invalid_project_dir",
-                    "project_dir tidak ditemukan",
-                )
-            })?;
-            if !canon.is_dir() {
-                return Err(ApiError::new(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "invalid_project_dir",
-                    "project_dir bukan direktori",
-                ));
-            }
-            canon.to_string_lossy().into_owned()
-        }
-    };
+    // Validate `project_dir` against `trusted_dir_projects` when configured.
+    let canonical_dir = resolve_project_dir(&state, &body.project_dir)?;
 
-    let spec = NewWorkspace {
-        slug: body.slug,
-        title: body.title,
-        description: body.description,
-        project_dir: canonical_dir.clone(),
-        host: body.host,
-        preferred_port: body.preferred_port,
-        mcp_name: body.mcp_name,
-        mcp_version: body.mcp_version,
-        mcp_instructions: body.mcp_instructions,
-        auth_mode: body.auth_mode,
-        auto_start: body.auto_start,
-        symbol_source: body.symbol_source,
-        ignored_paths_json: serde_json::to_string(&body.ignored_paths)
-            .unwrap_or_else(|_| "[]".into()),
-    };
+    let explicit_slug = body
+        .slug
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
 
     let (ws, rt, shared_dir_count) = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
+        let slug = match explicit_slug {
+            Some(s) => s,
+            None => auto_slug(conn.conn(), &body.title),
+        };
+        let spec = NewWorkspace {
+            slug,
+            title: body.title,
+            description: body.description,
+            project_dir: canonical_dir.clone(),
+            host: body.host,
+            preferred_port: body.preferred_port,
+            mcp_name: body.mcp_name,
+            mcp_version: body.mcp_version,
+            mcp_instructions: body.mcp_instructions,
+            auth_mode: body.auth_mode,
+            auto_start: body.auto_start,
+            symbol_source: body.symbol_source,
+            ignored_paths_json: serde_json::to_string(&body.ignored_paths)
+                .unwrap_or_else(|_| "[]".into()),
+        };
         let ws = workspaces::create(conn.conn(), &spec, now).map_err(map_ws_err)?;
         let rt = workspaces::get_runtime(conn.conn(), &ws.id).ok().flatten();
         let shared = if !canonical_dir.is_empty() {
@@ -294,7 +352,7 @@ pub async fn workspaces_create(
 
     let mut warnings: Vec<&str> = Vec::new();
     if shared_dir_count > 1 {
-        warnings.push("project_dir dipakai lebih dari satu workspace; waspadai konflik tulis");
+        warnings.push("project_dir is used by more than one workspace; watch for write conflicts");
     }
 
     Ok((
@@ -315,33 +373,38 @@ pub async fn workspaces_get(
 ) -> Result<Response, ApiError> {
     let now = now_ms();
     session_from(&state, &headers, now)?;
-    let (ws, rt) = {
+    let (ws, rt, active_sessions) = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
         let ws = workspaces::get(conn.conn(), &id)
             .map_err(|_| {
                 ApiError::new(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "internal_error",
-                    "kesalahan database",
+                    "database error",
                 )
             })?
             .ok_or_else(|| {
-                ApiError::new(
-                    StatusCode::NOT_FOUND,
-                    "not_found",
-                    "workspace tidak ditemukan",
-                )
+                ApiError::new(StatusCode::NOT_FOUND, "not_found", "workspace not found")
             })?;
         let rt = workspaces::get_runtime(conn.conn(), &ws.id).ok().flatten();
-        (ws, rt)
+        let active_sessions =
+            mcp_studio_storage::mcp_sessions::list_active_sessions(conn.conn(), &ws.id, now)
+                .map(|v| v.len())
+                .unwrap_or(0);
+        (ws, rt, active_sessions)
     };
-    Ok(Json(json!({ "data": workspace_detail_json(&ws, rt.as_ref()) })).into_response())
+    let mut detail = workspace_detail_json(&ws, rt.as_ref());
+    if let Some(obj) = detail.as_object_mut() {
+        obj.insert("connected_sessions".into(), json!(active_sessions));
+    }
+    Ok(Json(json!({ "data": detail })).into_response())
 }
 
 #[derive(Deserialize)]
 pub struct PatchWorkspaceBody {
     pub title: Option<String>,
     pub description: Option<String>,
+    pub project_dir: Option<String>,
     pub host: Option<String>,
     pub preferred_port: Option<Option<u16>>,
     pub mcp_name: Option<String>,
@@ -354,7 +417,7 @@ pub struct PatchWorkspaceBody {
     pub ignored_paths: Option<Vec<String>>,
 }
 
-/// `PATCH /api/v1/workspaces/{id}` — ubah config aman workspace.
+/// `PATCH /api/v1/workspaces/{id}` — change the safe workspace config.
 pub async fn workspaces_patch(
     State(state): State<SharedState>,
     Path(id): Path<String>,
@@ -365,9 +428,15 @@ pub async fn workspaces_patch(
     let (_, auth) = session_from(&state, &headers, now)?;
     require_csrf(&headers, &auth)?;
 
+    let resolved_dir = match &body.project_dir {
+        Some(raw) => Some(resolve_project_dir(&state, raw)?),
+        None => None,
+    };
+
     let patch = WorkspacePatch {
         title: body.title,
         description: body.description,
+        project_dir: resolved_dir,
         host: body.host,
         preferred_port: body.preferred_port,
         mcp_name: body.mcp_name,
@@ -408,8 +477,8 @@ pub struct DeleteWorkspaceBody {
     pub confirm_slug: String,
 }
 
-/// `DELETE /api/v1/workspaces/{id}` — hentikan listener lalu hapus;
-/// wajib `{ "confirm_slug": "<slug>" }`. Tidak pernah menghapus `project_dir`.
+/// `DELETE /api/v1/workspaces/{id}` — stop the listener then delete;
+/// requires `{ "confirm_slug": "<slug>" }`. Never deletes `project_dir`.
 pub async fn workspaces_delete(
     State(state): State<SharedState>,
     Path(id): Path<String>,
@@ -427,15 +496,11 @@ pub async fn workspaces_delete(
                 ApiError::new(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "internal_error",
-                    "kesalahan database",
+                    "database error",
                 )
             })?
             .ok_or_else(|| {
-                ApiError::new(
-                    StatusCode::NOT_FOUND,
-                    "not_found",
-                    "workspace tidak ditemukan",
-                )
+                ApiError::new(StatusCode::NOT_FOUND, "not_found", "workspace not found")
             })?
     };
 
@@ -443,11 +508,11 @@ pub async fn workspaces_delete(
         return Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_config",
-            "confirm_slug tidak cocok dengan slug workspace",
+            "confirm_slug does not match the workspace slug",
         ));
     }
 
-    // Hentikan listener bila sedang berjalan.
+    // Stop the listener if it is running.
     state.control.supervisor.stop(&state, &ws.id, now).await;
 
     {
@@ -456,7 +521,7 @@ pub async fn workspaces_delete(
             ApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal_error",
-                "gagal menghapus workspace",
+                "failed to delete workspace",
             )
         })?;
         let uid = auth.user_id.to_string();
@@ -481,7 +546,7 @@ pub struct CloneWorkspaceBody {
     pub preferred_port: Option<u16>,
 }
 
-/// `POST /api/v1/workspaces/{id}/clone` — duplikasi config aman tanpa secret/token.
+/// `POST /api/v1/workspaces/{id}/clone` — duplicate safe config without secrets/tokens.
 pub async fn workspaces_clone(
     State(state): State<SharedState>,
     Path(id): Path<String>,
@@ -524,7 +589,7 @@ pub async fn workspaces_clone(
         .into_response())
 }
 
-/// `GET /api/v1/workspaces/{id}/export` — export config JSON tanpa secret.
+/// `GET /api/v1/workspaces/{id}/export` — export config JSON without secrets.
 pub async fn workspaces_export(
     State(state): State<SharedState>,
     Path(id): Path<String>,
@@ -539,15 +604,11 @@ pub async fn workspaces_export(
                 ApiError::new(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "internal_error",
-                    "kesalahan database",
+                    "database error",
                 )
             })?
             .ok_or_else(|| {
-                ApiError::new(
-                    StatusCode::NOT_FOUND,
-                    "not_found",
-                    "workspace tidak ditemukan",
-                )
+                ApiError::new(StatusCode::NOT_FOUND, "not_found", "workspace not found")
             })?
     };
     let exp = workspaces::export_config(&ws);
@@ -585,7 +646,7 @@ pub async fn workspaces_export(
 
 #[derive(Deserialize)]
 pub struct StartActionBody {
-    /// Bila true (default), pilih port bebas otomatis saat preferred_port bentrok.
+    /// When true (default), automatically pick a free port when preferred_port clashes.
     #[serde(default = "default_true")]
     pub port_fallback: bool,
 }
@@ -594,6 +655,29 @@ impl Default for StartActionBody {
     fn default() -> Self {
         Self {
             port_fallback: true,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct RestartActionBody {
+    /// When true (default), automatically pick a free port when the target port clashes.
+    #[serde(default = "default_true")]
+    pub port_fallback: bool,
+    /// When true, keep the actual port currently running before restart.
+    #[serde(default)]
+    pub keep_port: bool,
+    /// When true, ignore the old port / preferred_port and pick a new random port.
+    #[serde(default)]
+    pub force_new_port: bool,
+}
+
+impl Default for RestartActionBody {
+    fn default() -> Self {
+        Self {
+            port_fallback: true,
+            keep_port: false,
+            force_new_port: false,
         }
     }
 }
@@ -608,13 +692,8 @@ fn parse_optional_json<T: serde::de::DeserializeOwned + Default>(
     if bytes.iter().all(|b| b.is_ascii_whitespace()) {
         return Ok(T::default());
     }
-    serde_json::from_slice(bytes).map_err(|_| {
-        ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "invalid_json",
-            "body JSON tidak valid",
-        )
-    })
+    serde_json::from_slice(bytes)
+        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid_json", "invalid JSON body"))
 }
 
 /// `POST /api/v1/workspaces/{id}/actions/start`
@@ -724,8 +803,12 @@ pub async fn action_restart(
     let now = now_ms();
     let (_, auth) = session_from(&state, &headers, now)?;
     require_csrf(&headers, &auth)?;
-    let parsed: StartActionBody = parse_optional_json(&body)?;
-    let port_fallback = parsed.port_fallback;
+    let parsed: RestartActionBody = parse_optional_json(&body)?;
+    let opts = crate::lifecycle::RestartOptions {
+        port_fallback: parsed.port_fallback,
+        keep_port: parsed.keep_port,
+        force_new_port: parsed.force_new_port,
+    };
 
     ensure_workspace_exists(&state, &id)?;
     let op = enqueue_op(&state, &id, "workspace.restart", now)?;
@@ -734,10 +817,10 @@ pub async fn action_restart(
     match state
         .control
         .supervisor
-        .restart(&state, &id, port_fallback, now)
+        .restart(&state, &id, opts, now)
         .await
     {
-        Ok(outcome) => {
+        Ok((outcome, prev_port)) => {
             let done_at = now_ms();
             finish_op(&state, &op.id, "succeeded", None, None, done_at);
             write_ws_audit(&state, auth.user_id, &id, "workspace.restart", done_at);
@@ -747,6 +830,7 @@ pub async fn action_restart(
                     "data": {
                         "operation_id": op.id,
                         "state": "succeeded",
+                        "previous_port": prev_port,
                         "actual_port": outcome.actual_port,
                         "fallback_used": outcome.fallback_used,
                     }
@@ -851,15 +935,11 @@ pub async fn workspace_status(
                 ApiError::new(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "internal_error",
-                    "kesalahan database",
+                    "database error",
                 )
             })?
             .ok_or_else(|| {
-                ApiError::new(
-                    StatusCode::NOT_FOUND,
-                    "not_found",
-                    "workspace tidak ditemukan",
-                )
+                ApiError::new(StatusCode::NOT_FOUND, "not_found", "workspace not found")
             })?;
         let rt = workspaces::get_runtime(conn.conn(), &ws.id).ok().flatten();
         (ws, rt)
@@ -884,7 +964,7 @@ pub struct PortCheckBody {
     pub port: Option<u16>,
 }
 
-/// `POST /api/v1/workspaces/{id}/port/check` — cek ketersediaan port.
+/// `POST /api/v1/workspaces/{id}/port/check` — check port availability.
 pub async fn workspace_port_check(
     State(state): State<SharedState>,
     Path(id): Path<String>,
@@ -904,14 +984,14 @@ pub async fn workspace_port_check(
             ApiError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "invalid_config",
-                "port wajib diisi bila preferred_port kosong",
+                "port is required when preferred_port is empty",
             )
         })?;
     if !workspaces::valid_port(port) {
         return Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_config",
-            "port harus di rentang 1024..65535",
+            "port must be in range 1024..65535",
         ));
     }
 
@@ -921,7 +1001,7 @@ pub async fn workspace_port_check(
             ApiError::new(
                 StatusCode::BAD_REQUEST,
                 "port_check_failed",
-                "gagal memeriksa ketersediaan port",
+                "failed to check port availability",
             )
         })?;
     Ok(Json(json!({
@@ -976,11 +1056,7 @@ pub async fn operations_get(
         operations::get(conn.conn(), &id)
             .map_err(map_op_err)?
             .ok_or_else(|| {
-                ApiError::new(
-                    StatusCode::NOT_FOUND,
-                    "not_found",
-                    "operasi tidak ditemukan",
-                )
+                ApiError::new(StatusCode::NOT_FOUND, "not_found", "operation not found")
             })?
     };
     Ok(Json(json!({ "data": op_json(&op) })).into_response())
@@ -995,16 +1071,10 @@ fn ensure_workspace_exists(state: &SharedState, id: &str) -> Result<Workspace, A
             ApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal_error",
-                "kesalahan database",
+                "database error",
             )
         })?
-        .ok_or_else(|| {
-            ApiError::new(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                "workspace tidak ditemukan",
-            )
-        })
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "workspace not found"))
 }
 
 fn enqueue_op(
@@ -1021,7 +1091,7 @@ fn mark_op_running(state: &SharedState, op_id: &str, now: i64) {
     let conn = mcp_studio_core::lock(&state.runtime.db);
     if let Err(e) = operations::mark_running(conn.conn(), op_id, now) {
         state.control.logger.warn(
-            "gagal menandai operasi running",
+            "failed to mark operation running",
             &[crate::logging::field("error", &e.to_string())],
         );
     }
@@ -1038,7 +1108,7 @@ fn finish_op(
     let conn = mcp_studio_core::lock(&state.runtime.db);
     if let Err(e) = operations::mark_finished(conn.conn(), op_id, op_state, code, msg, now) {
         state.control.logger.warn(
-            "gagal menandai operasi selesai",
+            "failed to mark operation finished",
             &[crate::logging::field("error", &e.to_string())],
         );
     }
@@ -1057,6 +1127,197 @@ fn write_ws_audit(state: &SharedState, user_id: i64, workspace_id: &str, action:
         Some(workspace_id),
         now,
     );
+}
+
+// ---------------------------------------------------------------- fs browse
+
+const MAX_BROWSE_ENTRIES: usize = 250;
+
+#[derive(Deserialize, Default)]
+pub struct FsBrowseQuery {
+    pub path: Option<String>,
+}
+
+/// `GET /api/v1/fs/browse?path=...` — directory picker for the web dashboard.
+/// When `trusted_dir_projects` is set, navigation is restricted to those roots.
+pub async fn fs_browse(
+    State(state): State<SharedState>,
+    Query(q): Query<FsBrowseQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    session_from(&state, &headers, now)?;
+
+    let trusted = state.runtime.trusted_dir_projects.clone();
+    let requested = q.path.unwrap_or_default().trim().to_string();
+
+    let payload = tokio::task::spawn_blocking(move || browse_dirs(&trusted, &requested))
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "failed to read directory",
+            )
+        })??;
+
+    Ok(Json(json!({ "data": payload })).into_response())
+}
+
+fn default_home_dir() -> std::path::PathBuf {
+    if let Ok(h) = std::env::var("HOME")
+        && !h.trim().is_empty()
+    {
+        return std::path::PathBuf::from(h);
+    }
+    if let Ok(h) = std::env::var("USERPROFILE")
+        && !h.trim().is_empty()
+    {
+        return std::path::PathBuf::from(h);
+    }
+    std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+}
+
+fn browse_dirs(trusted: &[std::path::PathBuf], requested: &str) -> Result<Value, ApiError> {
+    let restricted = !trusted.is_empty();
+    let canon_roots: Vec<std::path::PathBuf> = trusted
+        .iter()
+        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .filter(|p| p.is_dir())
+        .collect();
+
+    // When restricted and path is empty, show the trusted roots (or go straight in if only 1).
+    if restricted && requested.is_empty() {
+        if canon_roots.len() == 1 {
+            return list_single_dir(&canon_roots[0], &canon_roots, true);
+        }
+        let entries: Vec<Value> = canon_roots
+            .iter()
+            .map(|p| {
+                let name = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| p.to_string_lossy().into_owned());
+                json!({
+                    "name": name,
+                    "path": p.to_string_lossy(),
+                    "hidden": false,
+                })
+            })
+            .collect();
+        return Ok(json!({
+            "current": "",
+            "parent": Value::Null,
+            "restricted": true,
+            "roots": canon_roots.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>(),
+            "entries": entries,
+            "truncated": false,
+        }));
+    }
+
+    let target = if requested.is_empty() {
+        let home = default_home_dir();
+        std::fs::canonicalize(&home).unwrap_or(home)
+    } else {
+        let p = std::path::Path::new(requested);
+        if restricted {
+            mcp_studio_core::policy::validate_project_dir(p, trusted).map_err(|_| {
+                ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "untrusted_project_dir",
+                    "directory is outside trusted_dir_projects",
+                )
+            })?
+        } else {
+            let c = std::fs::canonicalize(p).map_err(|_| {
+                ApiError::new(StatusCode::NOT_FOUND, "not_found", "directory not found")
+            })?;
+            if !c.is_dir() {
+                return Err(ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "invalid_project_dir",
+                    "path is not a directory",
+                ));
+            }
+            c
+        }
+    };
+
+    list_single_dir(&target, &canon_roots, restricted)
+}
+
+fn list_single_dir(
+    dir: &std::path::Path,
+    canon_roots: &[std::path::PathBuf],
+    restricted: bool,
+) -> Result<Value, ApiError> {
+    let rd = std::fs::read_dir(dir).map_err(|_| {
+        ApiError::new(
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+            "cannot read directory contents",
+        )
+    })?;
+
+    let mut dirs: Vec<(bool, String, String)> = Vec::new();
+    for entry in rd.flatten() {
+        let path = entry.path();
+        // Check whether it is a directory (skip broken entries/symlinks).
+        let is_dir = std::fs::metadata(&path)
+            .map(|m| m.is_dir())
+            .unwrap_or(false);
+        if !is_dir {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let hidden = name.starts_with('.');
+        let canon = std::fs::canonicalize(&path).unwrap_or(path);
+        if restricted && !canon_roots.iter().any(|r| canon.starts_with(r)) {
+            continue;
+        }
+        dirs.push((hidden, name, canon.to_string_lossy().into_owned()));
+    }
+
+    dirs.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()))
+    });
+    let truncated = dirs.len() > MAX_BROWSE_ENTRIES;
+    dirs.truncate(MAX_BROWSE_ENTRIES);
+
+    let parent: Option<String> = dir.parent().and_then(|p| {
+        if restricted {
+            if canon_roots.iter().any(|r| p.starts_with(r)) {
+                Some(p.to_string_lossy().into_owned())
+            } else if canon_roots.len() > 1 {
+                Some(String::new())
+            } else {
+                None
+            }
+        } else {
+            Some(p.to_string_lossy().into_owned())
+        }
+    });
+
+    let entries: Vec<Value> = dirs
+        .into_iter()
+        .map(|(hidden, name, path)| {
+            json!({
+                "name": name,
+                "path": path,
+                "hidden": hidden,
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "current": dir.to_string_lossy(),
+        "parent": parent,
+        "restricted": restricted,
+        "roots": canon_roots.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>(),
+        "entries": entries,
+        "truncated": truncated,
+    }))
 }
 
 // ---------------------------------------------------------------- tests
@@ -1101,8 +1362,8 @@ mod tests {
         let logger = Arc::new(Logger::new(crate::config::Level::Error));
         let state = http::build_state(&cfg, &dir.to_string_lossy(), rt, Some("tok-1"), logger);
 
-        // Buat akun + sesi langsung lewat storage
-        let h = mcp_studio_storage::accounts::hash_password("kobar-kuat-2026").unwrap();
+        // Create account + session directly via storage
+        let h = mcp_studio_storage::accounts::hash_password("kobar-strong-2026").unwrap();
         let (tok, csrf) = {
             let db = mcp_studio_core::lock(&state.runtime.db);
             mcp_studio_storage::accounts::create_user(db.conn(), "admin", "Admin", &h, 10).unwrap();
@@ -1134,16 +1395,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn f4b_crud_lifecycle_port_fallback_identity_clone_dan_delete() {
+    async fn f4b_crud_lifecycle_port_fallback_identity_clone_and_delete() {
         let (dir, state, cookie, csrf) = setup_state();
         let proj = dir.join("proj");
         let app = control::router(state.clone());
 
-        // Ikat satu port sementara untuk mensimulasikan bentrok port preferred
+        // Bind a temporary port to simulate a preferred port clash
         let blocker = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let busy_port = blocker.local_addr().unwrap().port();
 
-        // 1. Create workspace dengan preferred_port = busy_port + identitas MCP kustom
+        // 1. Create workspace with preferred_port = busy_port + custom MCP identity
         let res = app
             .clone()
             .oneshot(
@@ -1163,7 +1424,7 @@ mod tests {
                             "preferred_port": busy_port,
                             "mcp_name": "kobar-mcp",
                             "mcp_version": "2.3.4",
-                            "mcp_instructions": "Gunakan aset mid-poly.",
+                            "mcp_instructions": "Use the mid-poly asset.",
                             "auth_mode": "none",
                         })
                         .to_string(),
@@ -1178,7 +1439,7 @@ mod tests {
         assert_eq!(created["data"]["status"], "stopped");
         assert_eq!(created["data"]["preferred_port"], busy_port);
 
-        // 2. Port check melaporkan busy_port tidak tersedia
+        // 2. Port check reports busy_port unavailable
         let res = app
             .clone()
             .oneshot(
@@ -1197,7 +1458,7 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(read_json(res).await["data"]["available"], false);
 
-        // 3. Start workspace → fallback ke port bebas + operation_id tercatat
+        // 3. Start workspace → falls back to a free port + operation_id recorded
         let res = app
             .clone()
             .oneshot(
@@ -1224,7 +1485,7 @@ mod tests {
             .unwrap()
             .to_string();
 
-        // Operasi dapat dibaca lewat GET /api/v1/operations/{id}
+        // The operation can be read via GET /api/v1/operations/{id}
         let res = app
             .clone()
             .oneshot(
@@ -1241,7 +1502,7 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(read_json(res).await["data"]["state"], "succeeded");
 
-        // 4. Kirim MCP `initialize` langsung ke listener aktual → verifikasi mcp_name/version/instructions (T-4.5)
+        // 4. Send MCP `initialize` straight to the actual listener → verify mcp_name/version/instructions (T-4.5)
         let init_resp: Value = tokio::task::spawn_blocking(move || {
             let host = "127.0.0.1";
             let url = format!("http://{host}:{actual_port}/mcp");
@@ -1255,12 +1516,15 @@ mod tests {
         .unwrap();
         assert_eq!(init_resp["result"]["serverInfo"]["name"], "kobar-mcp");
         assert_eq!(init_resp["result"]["serverInfo"]["version"], "2.3.4");
-        assert_eq!(
-            init_resp["result"]["instructions"],
-            "Gunakan aset mid-poly."
-        );
+        let instr = init_resp["result"]["instructions"].as_str().unwrap();
+        if crate::knowledges::is_knl_view_installed() {
+            assert!(instr.starts_with("Use the mid-poly asset."));
+            assert!(instr.contains("knl-view"));
+        } else {
+            assert_eq!(instr, "Use the mid-poly asset.");
+        }
 
-        // 5. Tambahkan bearer token di workspace asal lalu CLONE → clone TIDAK membawa token (T-4.14)
+        // 5. Add a bearer token to the source workspace then CLONE → the clone does NOT carry the token (T-4.14)
         {
             let db = mcp_studio_core::lock(&state.runtime.db);
             mcp_studio_storage::auth::create_token(
@@ -1303,6 +1567,59 @@ mod tests {
             );
         }
 
+        // 5b. Restart with keep_port=true keeps actual_port; force_new_port=true changes the port
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/v1/workspaces/{ws_id}/actions/restart"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::from(
+                        r#"{"port_fallback":true,"keep_port":true,"force_new_port":false}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::ACCEPTED);
+        let keep_json = read_json(res).await;
+        assert_eq!(keep_json["data"]["state"], "succeeded");
+        assert_eq!(keep_json["data"]["previous_port"], actual_port);
+        assert_eq!(keep_json["data"]["actual_port"], actual_port);
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/v1/workspaces/{ws_id}/actions/restart"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::from(
+                        r#"{"port_fallback":true,"keep_port":false,"force_new_port":true}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::ACCEPTED);
+        let new_json = read_json(res).await;
+        assert_eq!(new_json["data"]["state"], "succeeded");
+        assert_eq!(new_json["data"]["previous_port"], actual_port);
+        let reset_port = new_json["data"]["actual_port"].as_u64().unwrap() as u16;
+        assert_ne!(reset_port, actual_port);
+        {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            let persisted = workspaces::get(db.conn(), &ws_id).unwrap().unwrap();
+            assert_eq!(persisted.preferred_port, Some(i64::from(reset_port)));
+        }
+
         // 6. Stop workspace asal
         let res = app
             .clone()
@@ -1320,7 +1637,7 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::ACCEPTED);
 
-        // 7. Delete dengan confirm_slug salah → 422; confirm_slug benar → hapus DB, direktori proyek tetap ada
+        // 7. Delete with wrong confirm_slug → 422; correct confirm_slug → remove DB, project directory remains
         let res = app
             .clone()
             .oneshot(
@@ -1331,7 +1648,7 @@ mod tests {
                     .header(header::CONTENT_TYPE, "application/json")
                     .header(header::COOKIE, &cookie)
                     .header("x-csrf-token", &csrf)
-                    .body(Body::from(r#"{"confirm_slug":"salah"}"#))
+                    .body(Body::from(r#"{"confirm_slug":"wrong"}"#))
                     .unwrap(),
             )
             .await
@@ -1353,27 +1670,26 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
-        assert!(proj.is_dir()); // direktori proyek TIDAK pernah dihapus
+        assert!(proj.is_dir()); // the project directory is NEVER deleted
 
         drop(blocker);
         std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]
-    async fn f7_multi_port_isolasi_identitas_health_kegagalan_independen_dan_domain_cors_terpisah()
-    {
+    async fn f7_multi_port_isolated_identity_health_independent_failure_and_separate_domain_cors() {
         let (dir, state, cookie, csrf) = setup_state();
         state.runtime.start_queue();
         let app = control::router(state.clone());
 
         let proj_a = dir.join("proj-alpha");
         let proj_b = dir.join("proj-beta");
-        let proj_missing = dir.join("proj-tidak-ada");
+        let proj_missing = dir.join("proj-does-not-exist");
         std::fs::create_dir_all(&proj_a).unwrap();
         std::fs::create_dir_all(&proj_b).unwrap();
         std::fs::create_dir_all(&proj_missing).unwrap();
 
-        // 1. Buat dua workspace sehat (A & B) dan satu workspace rusak (C, dir tidak ada)
+        // 1. Create two healthy workspaces (A & B) and one broken workspace (C, dir missing)
         let mk_ws = |slug: &str, title: &str, pdir: &std::path::Path| {
             json!({
                 "slug": slug,
@@ -1413,7 +1729,7 @@ mod tests {
         }
         let (id_a, id_b, id_c) = (&ids[0], &ids[1], &ids[2]);
 
-        // 2. Start A dan B pada dua port terpisah secara bersamaan
+        // 2. Start A and B on two separate ports at the same time
         let start_a = state
             .control
             .supervisor
@@ -1428,7 +1744,7 @@ mod tests {
             .unwrap();
         assert_ne!(start_a.actual_port, start_b.actual_port);
 
-        // 3. Hapus dir C lalu start → gagal terisolasi tanpa menjatuhkan A atau B
+        // 3. Delete dir C then start → failure isolated without taking down A or B
         std::fs::remove_dir_all(&proj_missing).unwrap();
         let err_c = state
             .control
@@ -1439,7 +1755,7 @@ mod tests {
         assert!(state.control.supervisor.is_running(id_a));
         assert!(state.control.supervisor.is_running(id_b));
 
-        // 4. Verifikasi GET / dan GET /health pada kedua port mengembalikan title & project_dir masing-masing
+        // 4. Verify GET / and GET /health on both ports return their own title & project_dir
         let port_a = start_a.actual_port;
         let port_b = start_b.actual_port;
         let (root_a, health_b) = tokio::task::spawn_blocking(move || {
@@ -1468,12 +1784,12 @@ mod tests {
         assert_eq!(health_b["slug"], "beta-ws");
         assert_eq!(health_b["project_dir"], canon_b.to_string_lossy().as_ref());
 
-        // 5. Isolasi token & tiket antar dua port
+        // 5. Token & ticket isolation between the two ports
         let (tok_a, tok_b) = {
             let db = mcp_studio_core::lock(&state.runtime.db);
             let scopes = vec![
                 "tools:read".to_string(),
-                "tools:write".to_string(),
+                "virtual:write".to_string(),
                 "tickets:read".to_string(),
                 "tickets:write".to_string(),
             ];
@@ -1505,7 +1821,7 @@ mod tests {
         let (cross_status, b_ticket_count) = tokio::task::spawn_blocking(move || {
             let init_body =
                 json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}).to_string();
-            // Token A buat tiket di port A
+            // Token A creates a ticket on port A
             let init_a = ureq::post(&format!("http://127.0.0.1:{port_a}/mcp"))
                 .set("Content-Type", "application/json")
                 .set("Authorization", &format!("Bearer {ta_clone}"))
@@ -1519,13 +1835,13 @@ mod tests {
                 .send_string(
                     &json!({
                         "jsonrpc":"2.0","id":2,"method":"tools/call",
-                        "params":{"name":"ticket.create","arguments":{"title":"Khusus Alpha"}}
+                        "params":{"name":"ticket.create","arguments":{"session_id":null,"title":"Special Alpha"}}
                     })
                     .to_string(),
                 )
                 .unwrap();
 
-            // Token A ditolak (401) di port B
+            // Token A rejected (401) on port B
             let cross = ureq::post(&format!("http://127.0.0.1:{port_b}/mcp"))
                 .set("Content-Type", "application/json")
                 .set("Authorization", &format!("Bearer {ta_clone}"))
@@ -1535,7 +1851,7 @@ mod tests {
                 _ => 200,
             };
 
-            // Token B di port B tidak melihat tiket milik A
+            // Token B on port B does not see A's tickets
             let init_b = ureq::post(&format!("http://127.0.0.1:{port_b}/mcp"))
                 .set("Content-Type", "application/json")
                 .set("Authorization", &format!("Bearer {tb_clone}"))
@@ -1549,7 +1865,7 @@ mod tests {
                 .send_string(
                     &json!({
                         "jsonrpc":"2.0","id":2,"method":"tools/call",
-                        "params":{"name":"ticket.list","arguments":{}}
+                        "params":{"name":"ticket.list","arguments":{"session_id":null}}
                     })
                     .to_string(),
                 )
@@ -1644,7 +1960,7 @@ mod tests {
         assert_eq!(a_on_b, 403);
         assert_eq!(b_ok, "https://beta.example.com");
 
-        // 7. Peringatan shared_project_dir pada GET /api/v1/listeners
+        // 7. shared_project_dir warning on GET /api/v1/listeners
         let res = app
             .clone()
             .oneshot(
@@ -1695,8 +2011,249 @@ mod tests {
             .unwrap();
         assert_eq!(beta_entry["shared_project_dir_warning"], false);
 
+        // 8. Port is permanently locked after the first start (persists across force-close/boot),
+        //    and only changes on Reset Port (force_new_port = true).
+        let persisted_a = {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            workspaces::get(db.conn(), id_a)
+                .unwrap()
+                .unwrap()
+                .preferred_port
+        };
+        assert_eq!(persisted_a, Some(i64::from(port_a)));
+
+        state.control.supervisor.stop(&state, id_a, now_ms()).await;
+        {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            workspaces::reconcile_runtime_on_boot(db.conn(), now_ms()).unwrap();
+        }
+        let restart_after_boot = state
+            .control
+            .supervisor
+            .start(&state, id_a, true, now_ms())
+            .await
+            .unwrap();
+        assert_eq!(restart_after_boot.actual_port, port_a);
+
         state.control.supervisor.stop(&state, id_a, now_ms()).await;
         state.control.supervisor.stop(&state, id_b, now_ms()).await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn fs_browse_and_patch_project_dir_works_and_enforces_trusted_dir() {
+        let (dir, state, cookie, csrf) = setup_state();
+        let proj_v1 = dir.join("proj");
+        let proj_v2 = dir.join("proj-v2");
+        let outside = std::env::temp_dir();
+        std::fs::create_dir_all(&proj_v2).unwrap();
+        std::fs::write(dir.join("not-dir.txt"), "hi").unwrap();
+        let app = control::router(state.clone());
+
+        // 1. GET /api/v1/fs/browse?path=<dir> returns only subfolders
+        let uri = format!(
+            "/api/v1/fs/browse?path={}",
+            dir.to_string_lossy().replace(' ', "%20")
+        );
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(&uri)
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bj = read_json(res).await;
+        let names: Vec<&str> = bj["data"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["name"].as_str())
+            .collect();
+        assert!(names.contains(&"proj"));
+        assert!(names.contains(&"proj-v2"));
+        assert!(!names.contains(&"not-dir.txt"));
+        assert_eq!(bj["data"]["restricted"], false);
+
+        // 2. Create workspace with proj_v1 then PATCH project_dir -> proj_v2
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/workspaces")
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "slug": "patch-dir-ws",
+                            "title": "Patch Dir",
+                            "project_dir": proj_v1.to_string_lossy(),
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let cj = read_json(res).await;
+        let ws_id = cj["data"]["id"].as_str().unwrap().to_string();
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri(format!("/api/v1/workspaces/{ws_id}"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "project_dir": proj_v2.to_string_lossy() }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let pj = read_json(res).await;
+        let canon_v2 = std::fs::canonicalize(&proj_v2).unwrap();
+        assert_eq!(
+            pj["data"]["project_dir"],
+            canon_v2.to_string_lossy().as_ref()
+        );
+
+        // Missing path rejected 422
+        let bad = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri(format!("/api/v1/workspaces/{ws_id}"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "project_dir": dir.join("does-not-exist").to_string_lossy() })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        // 2b. POST /api/v1/workspaces with only `title` (no slug) auto-generates a unique slug
+        let r_auto1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/workspaces")
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "title": "My Quick App" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_auto1.status(), StatusCode::CREATED);
+        let j_auto1 = read_json(r_auto1).await;
+        assert_eq!(j_auto1["data"]["slug"], "my-quick-app");
+
+        let r_auto2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/workspaces")
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "title": "My Quick App" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_auto2.status(), StatusCode::CREATED);
+        let j_auto2 = read_json(r_auto2).await;
+        assert_ne!(j_auto1["data"]["id"], j_auto2["data"]["id"]);
+        assert_ne!(j_auto1["data"]["slug"], j_auto2["data"]["slug"]);
+
+        // 2c. POST /api/v1/workspaces rejects forbidden names and titles shorter than 5 chars
+        for banned in [
+            "mcp",
+            "mpc",
+            "pcm",
+            "mpc-studio",
+            "mcp-studio",
+            "mcp studio",
+            "studio mcp",
+            "stio mcp",
+            "mcp stio",
+        ] {
+            let r_ban = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/api/v1/workspaces")
+                        .header(header::HOST, CP_HOST)
+                        .header(header::COOKIE, &cookie)
+                        .header("x-csrf-token", &csrf)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(json!({ "title": banned }).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                r_ban.status(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "banned={banned}"
+            );
+            let j_ban = read_json(r_ban).await;
+            assert_eq!(j_ban["error"]["code"], "reserved_name", "banned={banned}");
+        }
+        let r_short = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/workspaces")
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "title": "app1" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_short.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(read_json(r_short).await["error"]["code"], "invalid_config");
+
+        // 3. browse_dirs in restricted mode rejects paths outside the trusted root
+        let trusted = vec![dir.clone()];
+        let ok_root = browse_dirs(&trusted, "").ok().unwrap();
+        assert_eq!(ok_root["restricted"], true);
+        let err_out = browse_dirs(&trusted, &outside.to_string_lossy());
+        assert!(err_out.is_err());
+
         std::fs::remove_dir_all(&dir).ok();
     }
 }

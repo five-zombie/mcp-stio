@@ -1,0 +1,1086 @@
+//! Virtual Editor Runtime wired to MCP tools (`buffer.*`, `symbol.*`, `virtual.merge`,
+//! Phase 9 / D28 / T-9.4-T-9.5 + Phase 10 / D30 / T-10.2 & T-10.4 + Phase 11 / D31 / T-11.4-T-11.5).
+//!
+//! Wraps `BufferStore`, `CommitPipeline`, and AST `symbol::plan_*` per workspace:
+//! - Maintains multi-file per-ticket virtual sessions keyed by `(ticket_id, path)` (`T-11.4`)
+//! - Enforces declarative `FileTarget` bounds (`create`, `update`, `delete`, symbol-level vs file-level)
+//! - Supports Copy-on-Write (`CoW`) virtual branches keyed by `(ticket_id, path, branch)` (`T-10.2`)
+//! - Tracks committed edits per file so concurrent non-overlapping tickets stitch cleanly
+//! - Runs syntax preflight on `.rs` files (and UTF-8 check on other files) before atomic publish
+//! - Executes atomic file deletion (`op: "delete"`, `symbol: None`) through `QuiesceGate` (`T-11.5`)
+//! - Normalizes line endings (`native` / `lf` / `crlf`, `T-10.4`)
+//! - Freezes buffers when a ticket transitions to `pending` so no expired session can write disk.
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+
+use mcp_studio_core::editor::buffer::{BufferConfig, BufferStore, DirTrunk};
+use mcp_studio_core::editor::commit::{CommitOutcome, CommitPipeline, CommitRequest, LineEnding};
+use mcp_studio_core::editor::preflight::syntax_preflight;
+use mcp_studio_core::editor::stitcher::BlockEdit;
+use mcp_studio_core::editor::symbol::{
+    InsertPosition, plan_delete, plan_insert, plan_rename, plan_replace,
+};
+use mcp_studio_core::tickets::{FileOp, FileTarget};
+
+const DEFAULT_HOLD_TIMEOUT_MS: i64 = 5_000;
+
+#[derive(Debug, Clone)]
+pub struct VirtualSessionInfo {
+    pub ticket_id: String,
+    pub path: String,
+    pub owner: String,
+    pub op: FileOp,
+    pub created: bool,
+    pub staged_delete: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommittedFileEntry {
+    Published { path: String, bytes: usize },
+    Deleted { path: String },
+}
+
+#[derive(Debug, Clone)]
+pub enum SymbolOp {
+    Replace {
+        symbol: String,
+        new_content: String,
+    },
+    Insert {
+        symbol: String,
+        position: InsertPosition,
+        text: String,
+    },
+    Rename {
+        old_name: String,
+        new_name: String,
+    },
+    Delete {
+        symbol: String,
+        force: bool,
+    },
+}
+
+#[derive(Clone)]
+struct TicketBufferSession {
+    targets: Vec<FileTarget>,
+    base_trunk: Vec<u8>,
+    base_commit_idx: usize,
+    edits: Vec<BlockEdit>,
+    is_new_file: bool,
+    staged_delete: bool,
+    frozen: bool,
+}
+
+impl TicketBufferSession {
+    fn has_whole_file_write(&self) -> bool {
+        self.targets
+            .iter()
+            .any(|t| matches!(t.op, FileOp::Create | FileOp::Update) && t.symbol.is_none())
+    }
+
+    fn allowed_update_symbols(&self) -> Vec<&str> {
+        self.targets
+            .iter()
+            .filter(|t| t.op == FileOp::Update)
+            .filter_map(|t| t.symbol.as_deref())
+            .collect()
+    }
+
+    fn allowed_delete_symbols(&self) -> Vec<&str> {
+        self.targets
+            .iter()
+            .filter(|t| t.op == FileOp::Delete)
+            .filter_map(|t| t.symbol.as_deref())
+            .collect()
+    }
+}
+
+struct WorkspaceVirtualState {
+    project_dir: PathBuf,
+    store: BufferStore,
+    pipeline: CommitPipeline,
+    /// Multi-file virtual sessions keyed by `(ticket_id, rel_path)` (`T-11.4`).
+    sessions: HashMap<(String, String), TicketBufferSession>,
+    /// Copy-on-Write virtual branches keyed by `(ticket_id, rel_path, branch_name)`.
+    branches: HashMap<(String, String, String), TicketBufferSession>,
+    /// Chronological edits committed per relative path (for multi-agent rebasing).
+    committed_log: HashMap<String, Vec<BlockEdit>>,
+}
+
+pub struct VirtualEditorManager {
+    journal_root: PathBuf,
+    line_ending: LineEnding,
+    workspaces: HashMap<String, WorkspaceVirtualState>,
+}
+
+fn validate_branch_name(branch: &str) -> Result<String, String> {
+    let trimmed = branch.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || trimmed == "."
+        || trimmed == ".."
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err("branch name must be 1..=64 characters using [a-zA-Z0-9._-]".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn session_store_id(ticket_id: &str, rel_path: &str) -> String {
+    format!("{ticket_id}__f__{}", hex::encode(rel_path.as_bytes()))
+}
+
+fn branch_store_id(ticket_id: &str, rel_path: &str, branch: &str) -> String {
+    format!(
+        "{ticket_id}__f__{}__br__{branch}",
+        hex::encode(rel_path.as_bytes())
+    )
+}
+
+/// Returns `true` when `rel_path` targets `.knowledges` or any file/subdirectory inside `.knowledges/`.
+/// `.knowledges/` is strictly reserved for `knowledge.*` tools (`knowledges:read` / `knowledges:write`)
+/// and must never be opened, patched, or committed via `virtual:write`.
+pub fn is_knowledges_path(rel_path: &str) -> bool {
+    let normalized = rel_path.replace('\\', "/");
+    let trimmed = normalized
+        .trim()
+        .trim_start_matches("./")
+        .trim_start_matches('/');
+    trimmed == ".knowledges"
+        || trimmed.starts_with(".knowledges/")
+        || std::path::Path::new(trimmed)
+            .components()
+            .any(|c| matches!(c, std::path::Component::Normal(seg) if seg == ".knowledges"))
+}
+
+/// Check if deleting `rel_path` (e.g. `src/legacy/old_auth.rs`) would leave dangling
+/// `mod <stem>;` or `use crate::...<stem>` references in other `.rs` files under `project_dir`
+/// that are not part of `excluded_rel_paths` (files already being updated/deleted in the same ticket).
+pub fn find_dangling_rust_module_refs(
+    project_dir: &Path,
+    rel_path: &str,
+    excluded_rel_paths: &[String],
+) -> Vec<String> {
+    let p = Path::new(rel_path);
+    if p.extension().and_then(|e| e.to_str()) != Some("rs") {
+        return Vec::new();
+    }
+    let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+        return Vec::new();
+    };
+    if matches!(stem, "mod" | "lib" | "main" | "build") {
+        return Vec::new();
+    }
+
+    let mod_decl = format!("mod {stem};");
+    let pub_mod_decl = format!("pub mod {stem};");
+    let crate_use = format!("crate::{stem}");
+    let nested_use = format!("::{stem}::");
+    let nested_use_end = format!("::{stem};");
+
+    let mut hits = Vec::new();
+    let mut stack = vec![project_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.starts_with('.') || name_str == "target" || name_str == "node_modules" {
+                continue;
+            }
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let Ok(rel) = path.strip_prefix(project_dir) else {
+                continue;
+            };
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if rel_str == rel_path || excluded_rel_paths.iter().any(|x| x == &rel_str) {
+                continue;
+            }
+            let Ok(content) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            for (idx, line) in content.lines().enumerate() {
+                let code = line.split("//").next().unwrap_or("").trim();
+                if code.is_empty() {
+                    continue;
+                }
+                if code.contains(&mod_decl)
+                    || code.contains(&pub_mod_decl)
+                    || code.contains(&crate_use)
+                    || code.contains(&nested_use)
+                    || code.contains(&nested_use_end)
+                {
+                    hits.push(format!("{rel_str}:{}", idx + 1));
+                    if hits.len() >= 10 {
+                        return hits;
+                    }
+                }
+            }
+        }
+    }
+    hits
+}
+
+impl VirtualEditorManager {
+    pub fn new(journal_root: PathBuf) -> Self {
+        Self {
+            journal_root,
+            line_ending: LineEnding::Native,
+            workspaces: HashMap::new(),
+        }
+    }
+
+    pub fn set_line_ending(&mut self, mode: LineEnding) {
+        self.line_ending = mode;
+        for ws in self.workspaces.values_mut() {
+            ws.pipeline.set_line_ending(mode);
+        }
+    }
+
+    pub fn line_ending(&self) -> LineEnding {
+        self.line_ending
+    }
+
+    fn ensure_workspace(
+        &mut self,
+        workspace_id: &str,
+        project_dir: &Path,
+    ) -> Result<&mut WorkspaceVirtualState, String> {
+        let needs_reinit = self
+            .workspaces
+            .get(workspace_id)
+            .is_some_and(|w| w.project_dir != project_dir);
+        if needs_reinit {
+            self.workspaces.remove(workspace_id);
+        }
+        if !self.workspaces.contains_key(workspace_id) {
+            let store = BufferStore::new(&self.journal_root, workspace_id, BufferConfig::default())
+                .map_err(|e| format!("failed to initialize buffer store: {e}"))?;
+            let pipeline = CommitPipeline::new(project_dir, DEFAULT_HOLD_TIMEOUT_MS)
+                .with_line_ending(self.line_ending);
+            self.workspaces.insert(
+                workspace_id.to_string(),
+                WorkspaceVirtualState {
+                    project_dir: project_dir.to_path_buf(),
+                    store,
+                    pipeline,
+                    sessions: HashMap::new(),
+                    branches: HashMap::new(),
+                    committed_log: HashMap::new(),
+                },
+            );
+        }
+        self.workspaces
+            .get_mut(workspace_id)
+            .ok_or_else(|| "workspace virtual editor unavailable".to_string())
+    }
+
+    /// Open (or reopen) a virtual buffer for `(ticket_id, rel_path)` governed by `targets` (`D31`).
+    #[allow(clippy::too_many_arguments)] // mirrors virtual session open parameters directly
+    pub fn open_buffer(
+        &mut self,
+        workspace_id: &str,
+        project_dir: &Path,
+        ticket_id: &str,
+        owner: &str,
+        rel_path: &str,
+        targets: &[FileTarget],
+        create: Option<bool>,
+        now_ms: i64,
+    ) -> Result<VirtualSessionInfo, String> {
+        if is_knowledges_path(rel_path) {
+            return Err(
+                "virtual:write cannot touch .knowledges/; use knowledge.list / knowledge.read / knowledge.write instead"
+                    .to_string(),
+            );
+        }
+        if targets.is_empty() {
+            return Err(format!(
+                "path '{rel_path}' is not declared in ticket files manifest"
+            ));
+        }
+
+        let primary_op = targets[0].op;
+        let is_whole_file_delete = targets
+            .iter()
+            .any(|t| t.op == FileOp::Delete && t.symbol.is_none());
+        let is_create_target = targets.iter().any(|t| t.op == FileOp::Create);
+
+        let abs_path = project_dir.join(rel_path);
+        let (base_trunk, is_new_file) = match std::fs::read(&abs_path) {
+            Ok(bytes) => {
+                if is_create_target || create == Some(true) {
+                    return Err(format!(
+                        "file '{rel_path}' already exists on disk; op 'create' requires a non-existent path"
+                    ));
+                }
+                (bytes, false)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if is_whole_file_delete {
+                    return Err(format!(
+                        "file '{rel_path}' does not exist on disk and cannot be deleted"
+                    ));
+                }
+                if !is_create_target && create == Some(false) {
+                    return Err(format!("trunk file '{rel_path}' does not exist"));
+                }
+                if !is_create_target {
+                    return Err(format!(
+                        "trunk file '{rel_path}' does not exist; manifest op is '{}', not 'create'",
+                        primary_op.as_str()
+                    ));
+                }
+                (Vec::new(), true)
+            }
+            Err(e) => return Err(format!("failed to read trunk file '{rel_path}': {e}")),
+        };
+
+        let ws = self.ensure_workspace(workspace_id, project_dir)?;
+        ws.store.tick(now_ms);
+        let store_id = session_store_id(ticket_id, rel_path);
+        let trunk = DirTrunk::new(project_dir);
+        ws.store
+            .open(&store_id, &trunk)
+            .map_err(|e| format!("buffer open failed: {e}"))?;
+        ws.store
+            .begin_file(&store_id, rel_path, &base_trunk)
+            .map_err(|e| format!("buffer begin_file failed: {e}"))?;
+
+        let base_commit_idx = ws.committed_log.get(rel_path).map(|v| v.len()).unwrap_or(0);
+
+        ws.sessions.insert(
+            (ticket_id.to_string(), rel_path.to_string()),
+            TicketBufferSession {
+                targets: targets.to_vec(),
+                base_trunk,
+                base_commit_idx,
+                edits: Vec::new(),
+                is_new_file,
+                staged_delete: is_whole_file_delete,
+                frozen: false,
+            },
+        );
+
+        Ok(VirtualSessionInfo {
+            ticket_id: ticket_id.to_string(),
+            path: rel_path.to_string(),
+            owner: owner.to_string(),
+            op: primary_op,
+            created: is_new_file,
+            staged_delete: is_whole_file_delete,
+        })
+    }
+
+    fn resolve_session_path(
+        ws: &WorkspaceVirtualState,
+        ticket_id: &str,
+        rel_path: Option<&str>,
+    ) -> Result<String, String> {
+        if let Some(p) = rel_path.map(str::trim).filter(|s| !s.is_empty()) {
+            if ws
+                .sessions
+                .contains_key(&(ticket_id.to_string(), p.to_string()))
+            {
+                return Ok(p.to_string());
+            }
+            return Err(format!(
+                "no open buffer for ticket '{ticket_id}' on path '{p}'"
+            ));
+        }
+        let paths: Vec<String> = ws
+            .sessions
+            .keys()
+            .filter(|(tid, _)| tid == ticket_id)
+            .map(|(_, p)| p.clone())
+            .collect();
+        match paths.len() {
+            0 => Err(format!("no open buffer for ticket '{ticket_id}'")),
+            1 => Ok(paths[0].clone()),
+            _ => Err(format!(
+                "ticket '{ticket_id}' has multiple open file buffers; specify 'path' explicitly"
+            )),
+        }
+    }
+
+    /// Create an isolated Copy-on-Write (`CoW`) virtual branch from an active ticket file buffer.
+    pub fn create_branch(
+        &mut self,
+        workspace_id: &str,
+        ticket_id: &str,
+        rel_path: Option<&str>,
+        raw_branch: &str,
+        now_ms: i64,
+    ) -> Result<(String, String), String> {
+        let branch = validate_branch_name(raw_branch)?;
+        let ws = self
+            .workspaces
+            .get_mut(workspace_id)
+            .ok_or_else(|| "no open buffer for this workspace".to_string())?;
+        let path = Self::resolve_session_path(ws, ticket_id, rel_path)?;
+        let sess = ws
+            .sessions
+            .get(&(ticket_id.to_string(), path.clone()))
+            .ok_or_else(|| format!("no open buffer for ticket '{ticket_id}' on '{path}'"))?
+            .clone();
+        if sess.frozen {
+            return Err("buffer is frozen because ticket is pending".to_string());
+        }
+        if sess.staged_delete {
+            return Err(format!(
+                "file '{path}' is staged for whole-file delete and cannot be branched"
+            ));
+        }
+        let key = (ticket_id.to_string(), path.clone(), branch.clone());
+        if ws.branches.contains_key(&key) {
+            return Err(format!(
+                "branch '{branch}' already exists for ticket '{ticket_id}' on '{path}'"
+            ));
+        }
+
+        ws.store.tick(now_ms);
+        let src_id = session_store_id(ticket_id, &path);
+        let dst_id = branch_store_id(ticket_id, &path, &branch);
+        ws.store
+            .branch(&src_id, &dst_id)
+            .map_err(|e| format!("buffer branch failed: {e}"))?;
+        ws.branches.insert(key, sess);
+        Ok((branch, path))
+    }
+
+    /// Drop a CoW virtual branch and discard its RAM/journal state without residue.
+    pub fn drop_branch(
+        &mut self,
+        workspace_id: &str,
+        ticket_id: &str,
+        rel_path: Option<&str>,
+        raw_branch: &str,
+    ) -> Result<bool, String> {
+        let branch = validate_branch_name(raw_branch)?;
+        let ws = self
+            .workspaces
+            .get_mut(workspace_id)
+            .ok_or_else(|| "no open buffer for this workspace".to_string())?;
+        let path = match rel_path.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p) => p.to_string(),
+            None => {
+                let matches: Vec<String> = ws
+                    .branches
+                    .keys()
+                    .filter(|(tid, _, b)| tid == ticket_id && b == &branch)
+                    .map(|(_, p, _)| p.clone())
+                    .collect();
+                match matches.len() {
+                    0 => {
+                        return Err(format!(
+                            "branch '{branch}' not found for ticket '{ticket_id}'"
+                        ));
+                    }
+                    1 => matches[0].clone(),
+                    _ => {
+                        return Err(format!(
+                            "branch '{branch}' exists on multiple files for ticket '{ticket_id}'; specify 'path'"
+                        ));
+                    }
+                }
+            }
+        };
+        let removed = ws
+            .branches
+            .remove(&(ticket_id.to_string(), path.clone(), branch.clone()))
+            .is_some();
+        if !removed {
+            return Err(format!(
+                "branch '{branch}' not found for ticket '{ticket_id}' on '{path}'"
+            ));
+        }
+        let dst_id = branch_store_id(ticket_id, &path, &branch);
+        ws.store
+            .discard(&dst_id)
+            .map_err(|e| format!("branch discard failed: {e}"))?;
+        Ok(true)
+    }
+
+    /// Promote a CoW virtual branch into the ticket's primary buffer session for that path.
+    pub fn promote_branch(
+        &mut self,
+        workspace_id: &str,
+        ticket_id: &str,
+        rel_path: Option<&str>,
+        raw_branch: &str,
+        now_ms: i64,
+    ) -> Result<(String, usize), String> {
+        let branch = validate_branch_name(raw_branch)?;
+        let ws = self
+            .workspaces
+            .get_mut(workspace_id)
+            .ok_or_else(|| "no open buffer for this workspace".to_string())?;
+        let path = match rel_path.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p) => p.to_string(),
+            None => {
+                let matches: Vec<String> = ws
+                    .branches
+                    .keys()
+                    .filter(|(tid, _, b)| tid == ticket_id && b == &branch)
+                    .map(|(_, p, _)| p.clone())
+                    .collect();
+                match matches.len() {
+                    0 => {
+                        return Err(format!(
+                            "branch '{branch}' not found for ticket '{ticket_id}'"
+                        ));
+                    }
+                    1 => matches[0].clone(),
+                    _ => {
+                        return Err(format!(
+                            "branch '{branch}' exists on multiple files for ticket '{ticket_id}'; specify 'path'"
+                        ));
+                    }
+                }
+            }
+        };
+        let branch_sess = ws
+            .branches
+            .remove(&(ticket_id.to_string(), path.clone(), branch.clone()))
+            .ok_or_else(|| {
+                format!("branch '{branch}' not found for ticket '{ticket_id}' on '{path}'")
+            })?;
+        if branch_sess.frozen {
+            return Err("branch is frozen because ticket is pending".to_string());
+        }
+
+        ws.store.tick(now_ms);
+        let src_id = session_store_id(ticket_id, &path);
+        let dst_id = branch_store_id(ticket_id, &path, &branch);
+        ws.store
+            .discard(&src_id)
+            .map_err(|e| format!("failed replacing primary buffer: {e}"))?;
+        ws.store
+            .branch(&dst_id, &src_id)
+            .map_err(|e| format!("failed promoting branch buffer: {e}"))?;
+        ws.store
+            .discard(&dst_id)
+            .map_err(|e| format!("failed cleaning promoted branch journal: {e}"))?;
+
+        let edit_count = branch_sess.edits.len();
+        ws.sessions
+            .insert((ticket_id.to_string(), path.clone()), branch_sess);
+        Ok((path, edit_count))
+    }
+
+    /// Apply a raw byte-range patch to an open ticket file buffer (or CoW branch).
+    /// Enforces `FileTarget` bounds: rejects whole-file delete targets and symbol-scoped targets.
+    #[allow(clippy::too_many_arguments)] // maps directly to buffer.patch tool arguments
+    pub fn patch_buffer(
+        &mut self,
+        workspace_id: &str,
+        ticket_id: &str,
+        branch: Option<&str>,
+        rel_path: &str,
+        unit: &str,
+        start: usize,
+        end: usize,
+        replacement: &str,
+        now_ms: i64,
+    ) -> Result<(usize, usize, usize), String> {
+        let branch_name = match branch {
+            Some(b) if !b.trim().is_empty() => Some(validate_branch_name(b)?),
+            _ => None,
+        };
+        let ws = self
+            .workspaces
+            .get_mut(workspace_id)
+            .ok_or_else(|| "no open buffer for this workspace".to_string())?;
+        let (store_id, sess) = match &branch_name {
+            Some(b) => (
+                branch_store_id(ticket_id, rel_path, b),
+                ws.branches
+                    .get_mut(&(ticket_id.to_string(), rel_path.to_string(), b.clone()))
+                    .ok_or_else(|| {
+                        format!("branch '{b}' not found for ticket '{ticket_id}' on '{rel_path}'")
+                    })?,
+            ),
+            None => (
+                session_store_id(ticket_id, rel_path),
+                ws.sessions
+                    .get_mut(&(ticket_id.to_string(), rel_path.to_string()))
+                    .ok_or_else(|| {
+                        format!("no open buffer for ticket '{ticket_id}' on '{rel_path}'")
+                    })?,
+            ),
+        };
+        if sess.frozen {
+            return Err("buffer is frozen because ticket is pending".to_string());
+        }
+        if sess.staged_delete {
+            return Err(format!(
+                "file '{rel_path}' is marked for deletion (op: 'delete') and cannot be patched"
+            ));
+        }
+        if !sess.has_whole_file_write() {
+            return Err(format!(
+                "file '{rel_path}' is scoped to specific AST symbol(s) {:?}; use symbol.replace / symbol.insert / symbol.rename / symbol.delete instead of buffer.patch",
+                sess.targets
+                    .iter()
+                    .filter_map(|t| t.symbol.as_deref())
+                    .collect::<Vec<_>>()
+            ));
+        }
+
+        ws.store.tick(now_ms);
+        ws.store
+            .patch(&store_id, rel_path, start, end, replacement)
+            .map_err(|e| format!("buffer patch failed: {e}"))?;
+
+        let block_key = if !unit.is_empty() {
+            unit.to_string()
+        } else if sess.is_new_file {
+            "__file__".to_string()
+        } else {
+            format!("range:{start}:{end}")
+        };
+        let patch_bytes = replacement.len();
+        let target_bytes = sess.base_trunk.len();
+        sess.edits.push(BlockEdit {
+            ticket_id: ticket_id.to_string(),
+            block: block_key,
+            start,
+            end,
+            replacement: replacement.to_string(),
+        });
+        Ok((sess.edits.len(), patch_bytes, target_bytes))
+    }
+
+    /// Apply an AST symbol edit (`replace`, `insert`, `rename`, `delete`) to an open ticket file buffer.
+    /// Enforces `FileTarget` operation & symbol bounds (`D31`).
+    pub fn apply_symbol_op(
+        &mut self,
+        workspace_id: &str,
+        ticket_id: &str,
+        branch: Option<&str>,
+        rel_path: &str,
+        op: SymbolOp,
+        now_ms: i64,
+    ) -> Result<(usize, usize, usize), String> {
+        let branch_name = match branch {
+            Some(b) if !b.trim().is_empty() => Some(validate_branch_name(b)?),
+            _ => None,
+        };
+        let ws = self
+            .workspaces
+            .get_mut(workspace_id)
+            .ok_or_else(|| "no open buffer for this workspace".to_string())?;
+        let (store_id, sess) = match &branch_name {
+            Some(b) => (
+                branch_store_id(ticket_id, rel_path, b),
+                ws.branches
+                    .get_mut(&(ticket_id.to_string(), rel_path.to_string(), b.clone()))
+                    .ok_or_else(|| {
+                        format!("branch '{b}' not found for ticket '{ticket_id}' on '{rel_path}'")
+                    })?,
+            ),
+            None => (
+                session_store_id(ticket_id, rel_path),
+                ws.sessions
+                    .get_mut(&(ticket_id.to_string(), rel_path.to_string()))
+                    .ok_or_else(|| {
+                        format!("no open buffer for ticket '{ticket_id}' on '{rel_path}'")
+                    })?,
+            ),
+        };
+        if sess.frozen {
+            return Err("buffer is frozen because ticket is pending".to_string());
+        }
+        if sess.staged_delete {
+            return Err(format!(
+                "file '{rel_path}' is marked for whole-file deletion and cannot accept symbol edits"
+            ));
+        }
+
+        // Enforce manifest FileTarget bounds per operation kind:
+        match &op {
+            SymbolOp::Replace { symbol, .. }
+            | SymbolOp::Insert { symbol, .. }
+            | SymbolOp::Rename {
+                old_name: symbol, ..
+            } => {
+                let whole_file = sess.has_whole_file_write();
+                let allowed_syms = sess.allowed_update_symbols();
+                if !whole_file && !allowed_syms.contains(&symbol.as_str()) {
+                    return Err(format!(
+                        "symbol '{symbol}' on '{rel_path}' is outside ticket manifest update targets ({allowed_syms:?})"
+                    ));
+                }
+            }
+            SymbolOp::Delete { symbol, .. } => {
+                let whole_file = sess.has_whole_file_write();
+                let allowed_del = sess.allowed_delete_symbols();
+                let allowed_upd = sess.allowed_update_symbols();
+                if !whole_file
+                    && !allowed_del.contains(&symbol.as_str())
+                    && !allowed_upd.contains(&symbol.as_str())
+                {
+                    return Err(format!(
+                        "symbol '{symbol}' on '{rel_path}' is outside ticket manifest delete targets ({allowed_del:?})"
+                    ));
+                }
+            }
+        }
+
+        let trunk_str = std::str::from_utf8(&sess.base_trunk)
+            .map_err(|_| "file is not valid UTF-8 for AST symbol editing".to_string())?;
+
+        let planned: Vec<BlockEdit> = match op {
+            SymbolOp::Replace {
+                symbol,
+                new_content,
+            } => vec![
+                plan_replace(trunk_str, &symbol, &new_content, ticket_id)
+                    .map_err(|e| e.to_string())?,
+            ],
+            SymbolOp::Insert {
+                symbol,
+                position,
+                text,
+            } => vec![
+                plan_insert(trunk_str, &symbol, position, &text, ticket_id)
+                    .map_err(|e| e.to_string())?,
+            ],
+            SymbolOp::Rename { old_name, new_name } => {
+                plan_rename(trunk_str, &old_name, &new_name, ticket_id)
+                    .map_err(|e| e.to_string())?
+            }
+            SymbolOp::Delete { symbol, force } => {
+                vec![plan_delete(trunk_str, &symbol, force, ticket_id).map_err(|e| e.to_string())?]
+            }
+        };
+
+        ws.store.tick(now_ms);
+        let mut sorted = planned.clone();
+        sorted.sort_by_key(|a| std::cmp::Reverse(a.start));
+        let mut patch_bytes = 0usize;
+        for e in &sorted {
+            patch_bytes = patch_bytes.saturating_add(e.replacement.len());
+            ws.store
+                .patch(&store_id, rel_path, e.start, e.end, &e.replacement)
+                .map_err(|err| format!("buffer patch failed: {err}"))?;
+        }
+        let target_bytes = sess.base_trunk.len();
+        sess.edits.extend(planned);
+        Ok((sess.edits.len(), patch_bytes, target_bytes))
+    }
+
+    /// Materialize current buffer (or CoW branch) contents without touching disk.
+    pub fn preview_buffer(
+        &mut self,
+        workspace_id: &str,
+        ticket_id: &str,
+        branch: Option<&str>,
+        rel_path: &str,
+    ) -> Result<String, String> {
+        let branch_name = match branch {
+            Some(b) if !b.trim().is_empty() => Some(validate_branch_name(b)?),
+            _ => None,
+        };
+        let ws = self
+            .workspaces
+            .get_mut(workspace_id)
+            .ok_or_else(|| "no open buffer for this workspace".to_string())?;
+        let store_id = match &branch_name {
+            Some(b) => {
+                if !ws.branches.contains_key(&(
+                    ticket_id.to_string(),
+                    rel_path.to_string(),
+                    b.clone(),
+                )) {
+                    return Err(format!(
+                        "branch '{b}' not found for ticket '{ticket_id}' on '{rel_path}'"
+                    ));
+                }
+                branch_store_id(ticket_id, rel_path, b)
+            }
+            None => {
+                if let Some(sess) = ws
+                    .sessions
+                    .get(&(ticket_id.to_string(), rel_path.to_string()))
+                    && sess.staged_delete
+                {
+                    return Err(format!(
+                        "file '{rel_path}' is staged for atomic deletion (op: 'delete')"
+                    ));
+                }
+                session_store_id(ticket_id, rel_path)
+            }
+        };
+        let bytes = ws
+            .store
+            .preview(&store_id, rel_path)
+            .map_err(|e| format!("buffer preview failed: {e}"))?;
+        String::from_utf8(bytes).map_err(|_| "buffer content is not valid UTF-8".to_string())
+    }
+
+    pub fn open_ticket_ids(&self, workspace_id: &str) -> Vec<String> {
+        self.workspaces
+            .get(workspace_id)
+            .map(|ws| {
+                let uniq: BTreeSet<String> =
+                    ws.sessions.keys().map(|(tid, _)| tid.clone()).collect();
+                uniq.into_iter().collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn freeze_ticket(&mut self, workspace_id: &str, ticket_id: &str) {
+        if let Some(ws) = self.workspaces.get_mut(workspace_id) {
+            for ((tid, _), sess) in ws.sessions.iter_mut() {
+                if tid == ticket_id {
+                    sess.frozen = true;
+                }
+            }
+            for ((tid, _, _), sess) in ws.branches.iter_mut() {
+                if tid == ticket_id {
+                    sess.frozen = true;
+                }
+            }
+        }
+    }
+
+    pub fn unfreeze_ticket(&mut self, workspace_id: &str, ticket_id: &str) {
+        if let Some(ws) = self.workspaces.get_mut(workspace_id) {
+            for ((tid, _), sess) in ws.sessions.iter_mut() {
+                if tid == ticket_id {
+                    sess.frozen = false;
+                }
+            }
+            for ((tid, _, _), sess) in ws.branches.iter_mut() {
+                if tid == ticket_id {
+                    sess.frozen = false;
+                }
+            }
+        }
+    }
+
+    /// Discard all open file buffers, CoW branches & journals for `ticket_id`.
+    pub fn discard_buffer(&mut self, workspace_id: &str, ticket_id: &str) -> Result<(), String> {
+        if let Some(ws) = self.workspaces.get_mut(workspace_id) {
+            let paths: Vec<String> = ws
+                .sessions
+                .keys()
+                .filter(|(tid, _)| tid == ticket_id)
+                .map(|(_, p)| p.clone())
+                .collect();
+            for p in &paths {
+                ws.sessions.remove(&(ticket_id.to_string(), p.clone()));
+                ws.store
+                    .discard(&session_store_id(ticket_id, p))
+                    .map_err(|e| format!("buffer discard failed: {e}"))?;
+            }
+            let branch_keys: Vec<(String, String)> = ws
+                .branches
+                .keys()
+                .filter(|(tid, _, _)| tid == ticket_id)
+                .map(|(_, p, b)| (p.clone(), b.clone()))
+                .collect();
+            for (p, b) in branch_keys {
+                ws.branches
+                    .remove(&(ticket_id.to_string(), p.clone(), b.clone()));
+                // Best-effort branch journal cleanup when discarding parent ticket.
+                let _ = ws.store.discard(&branch_store_id(ticket_id, &p, &b));
+            }
+        }
+        Ok(())
+    }
+
+    /// Commit all active file buffers (and any manifest whole-file `delete` targets) for `ticket_id`
+    /// via `CommitPipeline` (`QuiesceGate` + preflight + stitch + atomic publish / atomic delete).
+    pub fn commit_ticket(
+        &mut self,
+        workspace_id: &str,
+        project_dir: &Path,
+        ticket_id: &str,
+        manifest: &[FileTarget],
+        now_ms: i64,
+    ) -> Result<Vec<CommittedFileEntry>, String> {
+        let ws = self.ensure_workspace(workspace_id, project_dir)?;
+
+        let mut ticket_paths: Vec<String> = ws
+            .sessions
+            .keys()
+            .filter(|(tid, _)| tid == ticket_id)
+            .map(|(_, p)| p.clone())
+            .collect();
+        ticket_paths.sort();
+
+        // Include whole-file `delete` entries from the ticket manifest even if `buffer.open`
+        // was not explicitly called for them.
+        let mut whole_file_deletes: Vec<String> = manifest
+            .iter()
+            .filter(|t| t.op == FileOp::Delete && t.symbol.is_none())
+            .map(|t| t.path.clone())
+            .collect();
+        whole_file_deletes.sort();
+        whole_file_deletes.dedup();
+
+        if ticket_paths.is_empty() && whole_file_deletes.is_empty() {
+            return Err(format!("no open buffer for ticket '{ticket_id}'"));
+        }
+
+        // Check if any open session is frozen before mutating disk.
+        for p in &ticket_paths {
+            if let Some(sess) = ws.sessions.get(&(ticket_id.to_string(), p.clone()))
+                && sess.frozen
+            {
+                return Err("buffer is frozen because ticket is pending".to_string());
+            }
+        }
+
+        // All paths touched by this ticket (excluded from dangling-module check on delete).
+        let mut all_touched_paths: Vec<String> = manifest.iter().map(|t| t.path.clone()).collect();
+        for p in &ticket_paths {
+            if !all_touched_paths.contains(p) {
+                all_touched_paths.push(p.clone());
+            }
+        }
+
+        // Verify no dangling Rust module/import references remain before deleting any `.rs` file.
+        for del_path in &whole_file_deletes {
+            if is_knowledges_path(del_path) {
+                return Err("virtual:write cannot delete files in .knowledges/".to_string());
+            }
+            let dangling =
+                find_dangling_rust_module_refs(project_dir, del_path, &all_touched_paths);
+            if !dangling.is_empty() {
+                return Err(format!(
+                    "cannot delete '{del_path}': active Rust module/import references remain at {}",
+                    dangling.join(", ")
+                ));
+            }
+        }
+
+        let mut committed_entries = Vec::new();
+
+        // 1. Execute non-delete open sessions (create / update).
+        for path in &ticket_paths {
+            let Some(sess) = ws
+                .sessions
+                .get(&(ticket_id.to_string(), path.clone()))
+                .cloned()
+            else {
+                continue;
+            };
+            if sess.staged_delete {
+                continue;
+            }
+            let base_trunk = sess.base_trunk.clone();
+            let edits = sess.edits.clone();
+            let committed_since_base: Vec<BlockEdit> = ws
+                .committed_log
+                .get(path)
+                .map(|log| log.get(sess.base_commit_idx..).unwrap_or(&[]).to_vec())
+                .unwrap_or_default();
+
+            let store_id = session_store_id(ticket_id, path);
+            let is_rust = path.ends_with(".rs");
+            let req = CommitRequest {
+                ticket_id: &store_id,
+                path,
+                base_trunk: &base_trunk,
+                edits: edits.clone(),
+                committed_since_base,
+            };
+
+            let outcome = ws
+                .pipeline
+                .commit(
+                    &mut ws.store,
+                    &req,
+                    |bytes| {
+                        if is_rust {
+                            syntax_preflight(bytes)
+                        } else {
+                            std::str::from_utf8(bytes)
+                                .map(|_| ())
+                                .map_err(|_| "file is not valid UTF-8".to_string())
+                        }
+                    },
+                    now_ms,
+                )
+                .map_err(|e| format!("commit failed on '{path}': {e}"))?;
+
+            match outcome {
+                CommitOutcome::Published {
+                    path: pub_path,
+                    bytes,
+                    ..
+                } => {
+                    ws.committed_log
+                        .entry(pub_path.clone())
+                        .or_default()
+                        .extend(edits);
+                    ws.sessions
+                        .remove(&(ticket_id.to_string(), pub_path.clone()));
+                    committed_entries.push(CommittedFileEntry::Published {
+                        path: pub_path,
+                        bytes,
+                    });
+                }
+                CommitOutcome::Deleted { .. } => {}
+                CommitOutcome::Deferred => {
+                    return Err(format!("file '{path}' is currently held by another commit"));
+                }
+            }
+        }
+
+        // 2. Execute atomic file deletions (`op: "delete"`, `symbol: None`) through `QuiesceGate`.
+        for del_path in &whole_file_deletes {
+            let store_id = session_store_id(ticket_id, del_path);
+            let outcome = ws
+                .pipeline
+                .delete_file(&mut ws.store, &store_id, del_path, now_ms)
+                .map_err(|e| format!("atomic delete failed on '{del_path}': {e}"))?;
+            match outcome {
+                CommitOutcome::Deleted { path: rm_path, .. } => {
+                    ws.sessions
+                        .remove(&(ticket_id.to_string(), rm_path.clone()));
+                    ws.committed_log.remove(&rm_path);
+                    committed_entries.push(CommittedFileEntry::Deleted { path: rm_path });
+                }
+                CommitOutcome::Deferred => {
+                    return Err(format!(
+                        "file '{del_path}' is currently held by another commit"
+                    ));
+                }
+                CommitOutcome::Published { .. } => {}
+            }
+        }
+
+        // Clean up any CoW branches remaining for this ticket.
+        let branch_keys: Vec<(String, String)> = ws
+            .branches
+            .keys()
+            .filter(|(tid, _, _)| tid == ticket_id)
+            .map(|(_, p, b)| (p.clone(), b.clone()))
+            .collect();
+        for (p, b) in branch_keys {
+            ws.branches
+                .remove(&(ticket_id.to_string(), p.clone(), b.clone()));
+            // Best-effort branch journal cleanup after primary ticket commit.
+            let _ = ws.store.discard(&branch_store_id(ticket_id, &p, &b));
+        }
+
+        Ok(committed_entries)
+    }
+}

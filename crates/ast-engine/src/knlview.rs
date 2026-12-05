@@ -1,0 +1,500 @@
+//! Optional `knl-view`-first `SymbolSource` adapter (T-10.1, D25, D30).
+//!
+//! Architectural rule:
+//! - `knl-view` is never embedded or vendored; when installed in `PATH` (or configured),
+//!   MCP Studio prioritizes `knl-view` first because `knl-view` maintains a mature
+//!   whole-project DAG graph connected directly to `.knowledges/`.
+//! - Single-file AST byte-offset slicing (`list_symbols`, `find_definition`,
+//!   `enclosing_symbol`, `ast_boundaries`) and fallback when `knl-view` is absent or
+//!   partial are handled by `TreeSitterSource` under the exact same `SymbolSource` contract.
+
+use std::fs;
+use std::io::Read;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+use serde_json::Value;
+
+use crate::source::SymbolSource;
+use crate::symbol::{AstError, Range, Reference, Symbol};
+use crate::treesitter::TreeSitterSource;
+
+const MAX_KNL_VIEW_OUTPUT_BYTES: usize = 512 * 1024;
+
+/// Configured workspace symbol resolution mode (`workspaces.symbol_source`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SymbolSourceMode {
+    /// Prioritize `knl-view` when installed, with automatic fallback to `tree-sitter`.
+    #[default]
+    Auto,
+    /// Require `knl-view` to be installed; fail explicitly if unavailable.
+    External,
+    /// Always use built-in `tree-sitter` directly without invoking `knl-view`.
+    TreeSitter,
+}
+
+impl SymbolSourceMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "external" | "knl-view" | "knlview" => Some(Self::External),
+            "treesitter" | "tree-sitter" => Some(Self::TreeSitter),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::External => "external",
+            Self::TreeSitter => "treesitter",
+        }
+    }
+}
+
+/// Directed edge returned by `knl-view sources trace`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphEdge {
+    pub id: String,
+    pub hop: u32,
+    pub lineage: String,
+}
+
+/// Structured graph trace summary returned by `knl-view sources trace`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphTraceSummary {
+    pub center: String,
+    pub server: String,
+    pub as_of: String,
+    pub inbound: Vec<GraphEdge>,
+    pub outbound: Vec<GraphEdge>,
+    pub warnings: Vec<String>,
+}
+
+/// Adapter backed by the external `knl-view` CLI binary (optional if installed).
+#[derive(Debug, Clone)]
+pub struct KnlViewSource {
+    project_dir: PathBuf,
+    rel_file: Option<String>,
+    bin_override: Option<PathBuf>,
+}
+
+impl KnlViewSource {
+    pub fn new(project_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            project_dir: project_dir.into(),
+            rel_file: None,
+            bin_override: None,
+        }
+    }
+
+    pub fn with_file_path(mut self, rel_file: impl Into<String>) -> Self {
+        self.rel_file = Some(rel_file.into());
+        self
+    }
+
+    pub fn with_binary(mut self, bin: impl Into<PathBuf>) -> Self {
+        self.bin_override = Some(bin.into());
+        self
+    }
+
+    /// Detect whether the `knl-view` binary is installed and executable.
+    pub fn is_installed(&self) -> bool {
+        self.resolve_binary().is_some()
+    }
+
+    fn resolve_binary(&self) -> Option<PathBuf> {
+        if let Some(ref explicit) = self.bin_override {
+            return fs::metadata(explicit)
+                .ok()
+                .filter(|m| m.is_file())
+                .map(|_| explicit.clone());
+        }
+        detect_knl_view_in_path()
+    }
+
+    /// Query `knl-view sources trace --target=<target>` in `project_dir`.
+    pub fn trace_target(&self, target: &str) -> Result<GraphTraceSummary, AstError> {
+        let bin = self.resolve_binary().ok_or_else(|| {
+            AstError::ExternalUnavailable("knl-view binary is not installed in PATH".to_string())
+        })?;
+        let trimmed = target.trim();
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            return Err(AstError::ExternalUnavailable(
+                "invalid trace target for knl-view".to_string(),
+            ));
+        }
+        let mut child = Command::new(&bin)
+            .arg("sources")
+            .arg("trace")
+            .arg(format!("--target={trimmed}"))
+            .current_dir(&self.project_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| AstError::ExternalUnavailable(format!("failed to spawn knl-view: {e}")))?;
+
+        let mut buf = Vec::new();
+        if let Some(stdout) = child.stdout.take() {
+            stdout
+                .take(MAX_KNL_VIEW_OUTPUT_BYTES as u64)
+                .read_to_end(&mut buf)
+                .map_err(|e| {
+                    AstError::ExternalUnavailable(format!("failed reading knl-view output: {e}"))
+                })?;
+        }
+        let status = child.wait().map_err(|e| {
+            AstError::ExternalUnavailable(format!("failed waiting on knl-view: {e}"))
+        })?;
+        if !status.success() {
+            return Err(AstError::ExternalUnavailable(format!(
+                "knl-view exited with status {status}"
+            )));
+        }
+
+        parse_trace_json(&buf)
+    }
+
+    /// Query graph lineage for a symbol in the bound `rel_file` (e.g. `src/lib.rs#foo`).
+    pub fn trace_symbol(&self, symbol_name: &str) -> Result<Option<GraphTraceSummary>, AstError> {
+        let Some(ref rel) = self.rel_file else {
+            return Ok(None);
+        };
+        let target = if symbol_name.trim().is_empty() {
+            rel.clone()
+        } else {
+            format!("{rel}#{}", symbol_name.trim())
+        };
+        self.trace_target(&target).map(Some)
+    }
+}
+
+impl SymbolSource for KnlViewSource {
+    fn list_symbols(&self, source: &str) -> Result<Vec<Symbol>, AstError> {
+        if !self.is_installed() {
+            return Err(AstError::ExternalUnavailable(
+                "knl-view binary is not installed in PATH".to_string(),
+            ));
+        }
+        // Delegate byte-accurate AST range slicing to TreeSitterSource under the same contract.
+        TreeSitterSource::new().list_symbols(source)
+    }
+
+    fn find_definition(&self, source: &str, name: &str) -> Result<Option<Symbol>, AstError> {
+        if !self.is_installed() {
+            return Err(AstError::ExternalUnavailable(
+                "knl-view binary is not installed in PATH".to_string(),
+            ));
+        }
+        TreeSitterSource::new().find_definition(source, name)
+    }
+
+    fn find_references(&self, source: &str, name: &str) -> Result<Vec<Reference>, AstError> {
+        if !self.is_installed() {
+            return Err(AstError::ExternalUnavailable(
+                "knl-view binary is not installed in PATH".to_string(),
+            ));
+        }
+        TreeSitterSource::new().find_references(source, name)
+    }
+
+    fn enclosing_symbol(&self, source: &str, offset: usize) -> Result<Option<Symbol>, AstError> {
+        if !self.is_installed() {
+            return Err(AstError::ExternalUnavailable(
+                "knl-view binary is not installed in PATH".to_string(),
+            ));
+        }
+        TreeSitterSource::new().enclosing_symbol(source, offset)
+    }
+
+    fn ast_boundaries(&self, source: &str) -> Result<Vec<Range>, AstError> {
+        if !self.is_installed() {
+            return Err(AstError::ExternalUnavailable(
+                "knl-view binary is not installed in PATH".to_string(),
+            ));
+        }
+        TreeSitterSource::new().ast_boundaries(source)
+    }
+}
+
+/// `knl-view`-first composite symbol resolver (D25 / D30):
+/// - `Auto`: uses `knl-view` first when installed, falling back transparently to `tree-sitter`.
+/// - `External`: requires `knl-view`; errors if unavailable.
+/// - `TreeSitter`: uses `tree-sitter` directly.
+#[derive(Debug, Clone)]
+pub struct CompositeSymbolSource {
+    mode: SymbolSourceMode,
+    knl_view: KnlViewSource,
+    tree_sitter: TreeSitterSource,
+}
+
+impl CompositeSymbolSource {
+    pub fn new(mode: SymbolSourceMode, project_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            mode,
+            knl_view: KnlViewSource::new(project_dir),
+            tree_sitter: TreeSitterSource::new(),
+        }
+    }
+
+    pub fn with_file_path(mut self, rel_file: impl Into<String>) -> Self {
+        self.knl_view = self.knl_view.with_file_path(rel_file);
+        self
+    }
+
+    pub fn with_knl_view_binary(mut self, bin: impl Into<PathBuf>) -> Self {
+        self.knl_view = self.knl_view.with_binary(bin);
+        self
+    }
+
+    pub fn mode(&self) -> SymbolSourceMode {
+        self.mode
+    }
+
+    /// True when `knl-view` is active for this resolver (installed and mode != `TreeSitter`).
+    pub fn is_knl_view_active(&self) -> bool {
+        match self.mode {
+            SymbolSourceMode::TreeSitter => false,
+            SymbolSourceMode::Auto | SymbolSourceMode::External => self.knl_view.is_installed(),
+        }
+    }
+
+    /// Human-readable label of the resolved backend (`knl-view+treesitter` or `treesitter`).
+    pub fn active_backend_label(&self) -> &'static str {
+        if self.is_knl_view_active() {
+            "knl-view+treesitter"
+        } else {
+            "treesitter"
+        }
+    }
+
+    /// Best-effort graph trace via `knl-view` when active (`None` when `knl-view` is absent
+    /// in `Auto` mode or when mode is `TreeSitter`).
+    pub fn trace_symbol_graph(
+        &self,
+        symbol_name: &str,
+    ) -> Result<Option<GraphTraceSummary>, AstError> {
+        match self.mode {
+            SymbolSourceMode::TreeSitter => Ok(None),
+            SymbolSourceMode::External => self.knl_view.trace_symbol(symbol_name),
+            SymbolSourceMode::Auto => {
+                if !self.knl_view.is_installed() {
+                    return Ok(None);
+                }
+                match self.knl_view.trace_symbol(symbol_name) {
+                    Ok(summary) => Ok(summary),
+                    // Best-effort in `Auto`: graph failure falls back gracefully to tree-sitter.
+                    Err(_) => Ok(None),
+                }
+            }
+        }
+    }
+}
+
+impl SymbolSource for CompositeSymbolSource {
+    fn list_symbols(&self, source: &str) -> Result<Vec<Symbol>, AstError> {
+        match self.mode {
+            SymbolSourceMode::TreeSitter => self.tree_sitter.list_symbols(source),
+            SymbolSourceMode::External => self.knl_view.list_symbols(source),
+            SymbolSourceMode::Auto => {
+                if self.knl_view.is_installed() {
+                    self.knl_view
+                        .list_symbols(source)
+                        .or_else(|_| self.tree_sitter.list_symbols(source))
+                } else {
+                    self.tree_sitter.list_symbols(source)
+                }
+            }
+        }
+    }
+
+    fn find_definition(&self, source: &str, name: &str) -> Result<Option<Symbol>, AstError> {
+        match self.mode {
+            SymbolSourceMode::TreeSitter => self.tree_sitter.find_definition(source, name),
+            SymbolSourceMode::External => self.knl_view.find_definition(source, name),
+            SymbolSourceMode::Auto => {
+                if self.knl_view.is_installed() {
+                    self.knl_view
+                        .find_definition(source, name)
+                        .or_else(|_| self.tree_sitter.find_definition(source, name))
+                } else {
+                    self.tree_sitter.find_definition(source, name)
+                }
+            }
+        }
+    }
+
+    fn find_references(&self, source: &str, name: &str) -> Result<Vec<Reference>, AstError> {
+        match self.mode {
+            SymbolSourceMode::TreeSitter => self.tree_sitter.find_references(source, name),
+            SymbolSourceMode::External => self.knl_view.find_references(source, name),
+            SymbolSourceMode::Auto => {
+                if self.knl_view.is_installed() {
+                    self.knl_view
+                        .find_references(source, name)
+                        .or_else(|_| self.tree_sitter.find_references(source, name))
+                } else {
+                    self.tree_sitter.find_references(source, name)
+                }
+            }
+        }
+    }
+
+    fn enclosing_symbol(&self, source: &str, offset: usize) -> Result<Option<Symbol>, AstError> {
+        match self.mode {
+            SymbolSourceMode::TreeSitter => self.tree_sitter.enclosing_symbol(source, offset),
+            SymbolSourceMode::External => self.knl_view.enclosing_symbol(source, offset),
+            SymbolSourceMode::Auto => {
+                if self.knl_view.is_installed() {
+                    self.knl_view
+                        .enclosing_symbol(source, offset)
+                        .or_else(|_| self.tree_sitter.enclosing_symbol(source, offset))
+                } else {
+                    self.tree_sitter.enclosing_symbol(source, offset)
+                }
+            }
+        }
+    }
+
+    fn ast_boundaries(&self, source: &str) -> Result<Vec<Range>, AstError> {
+        match self.mode {
+            SymbolSourceMode::TreeSitter => self.tree_sitter.ast_boundaries(source),
+            SymbolSourceMode::External => self.knl_view.ast_boundaries(source),
+            SymbolSourceMode::Auto => {
+                if self.knl_view.is_installed() {
+                    self.knl_view
+                        .ast_boundaries(source)
+                        .or_else(|_| self.tree_sitter.ast_boundaries(source))
+                } else {
+                    self.tree_sitter.ast_boundaries(source)
+                }
+            }
+        }
+    }
+}
+
+/// Detect `knl-view` binary on the system `PATH`.
+pub fn detect_knl_view_in_path() -> Option<PathBuf> {
+    let bin = if cfg!(windows) {
+        "knl-view.exe"
+    } else {
+        "knl-view"
+    };
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join(bin);
+        if let Ok(md) = fs::metadata(&cand)
+            && md.is_file()
+        {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn parse_trace_json(bytes: &[u8]) -> Result<GraphTraceSummary, AstError> {
+    let v: Value = serde_json::from_slice(bytes).map_err(|e| {
+        AstError::ExternalUnavailable(format!("invalid JSON from knl-view sources trace: {e}"))
+    })?;
+    let center = v
+        .get("center")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let server = v
+        .get("server")
+        .and_then(|x| x.as_str())
+        .unwrap_or("local")
+        .to_string();
+    let as_of = v
+        .get("asOf")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let parse_edges = |key: &str| -> Vec<GraphEdge> {
+        v.get(key)
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        let id = item.get("id").and_then(|x| x.as_str())?.to_string();
+                        let hop = item.get("hop").and_then(|x| x.as_u64()).unwrap_or(1) as u32;
+                        let lineage = item
+                            .get("lineage")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("exact")
+                            .to_string();
+                        Some(GraphEdge { id, hop, lineage })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let warnings = v
+        .get("warnings")
+        .and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(GraphTraceSummary {
+        center,
+        server,
+        as_of,
+        inbound: parse_edges("in"),
+        outbound: parse_edges("out"),
+        warnings,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_RUST: &str = "pub fn greet(name: &str) -> usize { name.len() }\nfn helper() {}\n";
+
+    #[test]
+    fn auto_mode_falls_back_cleanly_when_knl_view_missing() {
+        let missing_bin = PathBuf::from("/nonexistent-bin-dir/knl-view-missing");
+        let src = CompositeSymbolSource::new(SymbolSourceMode::Auto, ".")
+            .with_knl_view_binary(&missing_bin)
+            .with_file_path("src/lib.rs");
+        assert!(!src.is_knl_view_active());
+        assert_eq!(src.active_backend_label(), "treesitter");
+
+        let syms = src.list_symbols(SAMPLE_RUST).unwrap();
+        assert_eq!(syms.len(), 2);
+        assert_eq!(syms[0].name, "greet");
+        assert!(src.trace_symbol_graph("greet").unwrap().is_none());
+    }
+
+    #[test]
+    fn external_mode_errors_when_knl_view_missing() {
+        let missing_bin = PathBuf::from("/nonexistent-bin-dir/knl-view-missing");
+        let src = CompositeSymbolSource::new(SymbolSourceMode::External, ".")
+            .with_knl_view_binary(&missing_bin);
+        let err = src.list_symbols(SAMPLE_RUST).unwrap_err();
+        assert!(matches!(err, AstError::ExternalUnavailable(_)));
+    }
+
+    #[test]
+    fn parses_knl_view_trace_json_payload() {
+        let raw = br#"{
+            "center": "crates/server/src/tools.rs#ToolRuntime",
+            "asOf": "2026-12-05T11:00:00Z",
+            "server": "reachable",
+            "warnings": [],
+            "in": [{"id": "crates/server/src/http.rs", "hop": 1, "lineage": "exact"}],
+            "out": [{"id": "crates/core/src/queue.rs", "hop": 1, "lineage": "exact"}]
+        }"#;
+        let parsed = parse_trace_json(raw).unwrap();
+        assert_eq!(parsed.center, "crates/server/src/tools.rs#ToolRuntime");
+        assert_eq!(parsed.inbound.len(), 1);
+        assert_eq!(parsed.inbound[0].id, "crates/server/src/http.rs");
+        assert_eq!(parsed.outbound.len(), 1);
+    }
+}

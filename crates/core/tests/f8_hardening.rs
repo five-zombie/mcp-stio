@@ -1,7 +1,7 @@
-//! Fase 8 — Hardening: Fuzz/Property Test (T-8.1), Benchmark (T-8.2),
-//! dan Multi-Agent Load + Backpressure Test (T-8.3).
+//! Phase 8 — Hardening: Fuzz/Property Test (T-8.1), Benchmark (T-8.2),
+//! and Multi-Agent Load + Backpressure Test (T-8.3).
 //!
-//! Semua test deterministik (seed tetap, tanpa jaringan eksternal).
+//! All tests are deterministic (fixed seed, no external network).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -19,7 +19,7 @@ use mcp_studio_core::policy::resolve_safe_path;
 use mcp_studio_core::proxy::{SsrfPolicy, parse_sse_jsonrpc, validate_upstream_url};
 use mcp_studio_core::queue::{Job, Queue, QueueConfig};
 
-/// PRNG deterministik ringan (SplitMix64) untuk property/fuzz test tanpa dep baru.
+/// Lightweight deterministic PRNG (SplitMix64) for property/fuzz tests with no new dep.
 struct Rng(u64);
 
 impl Rng {
@@ -57,7 +57,7 @@ fn temp_dir(tag: &str) -> PathBuf {
 // ---------------------------------------------------------------- T-8.1 Fuzz / Property Tests
 
 #[test]
-fn t8_1_fuzz_url_ssrf_cidr_sse_dan_cors_tidak_pernah_panic() {
+fn t8_1_fuzz_url_ssrf_cidr_sse_and_cors_never_panic() {
     let mut rng = Rng::new(0xF801_2026);
     let url_chars = b"abcdefghijklmnopqrstuvwxyz0123456789:/.-_@?#[]:% \r\n\t";
     let prod = SsrfPolicy::default();
@@ -69,7 +69,7 @@ fn t8_1_fuzz_url_ssrf_cidr_sse_dan_cors_tidak_pernah_panic() {
         let _ = parse_sse_jsonrpc(&raw);
     }
 
-    // Properti CORS: Origin "null" SELALU ditolak pada mode auto/custom
+    // CORS property: Origin "null" is ALWAYS rejected in auto/custom mode
     for mode in ["auto", "custom"] {
         let cfg = CorsConfig {
             mode: mode.into(),
@@ -89,12 +89,12 @@ fn t8_1_fuzz_url_ssrf_cidr_sse_dan_cors_tidak_pernah_panic() {
             &[],
             true,
         );
-        assert!(!dec.allowed, "Origin 'null' wajib selalu ditolak");
+        assert!(!dec.allowed, "Origin 'null' must always be rejected");
     }
 }
 
 #[test]
-fn t8_1_fuzz_path_traversal_dan_ast_preflight_tidak_pernah_panic() {
+fn t8_1_fuzz_path_traversal_and_ast_preflight_never_panic() {
     let root = temp_dir("fuzz-path");
     let trusted = vec![root.clone()];
     let ignored = vec![".git".to_string(), "target".to_string()];
@@ -110,11 +110,11 @@ fn t8_1_fuzz_path_traversal_dan_ast_preflight_tidak_pernah_panic() {
     ] {
         assert!(
             resolve_safe_path(&root, bad, &ignored, true, &trusted).is_err(),
-            "path berbahaya '{bad}' harus ditolak"
+            "dangerous path '{bad}' must be rejected"
         );
     }
 
-    // Fuzz AST preflight parser dengan 200 input Rust acak/rusak: tidak boleh panic
+    // Fuzz AST preflight parser with 200 random/broken Rust inputs: must not panic
     let mut rng = Rng::new(0xA57F_0001);
     let rust_chars = b"fn pub struct enum impl {}()[]<>;:,.'\" \n\tabc123_/*!@#";
     for _ in 0..200 {
@@ -128,8 +128,8 @@ fn t8_1_fuzz_path_traversal_dan_ast_preflight_tidak_pernah_panic() {
 // ---------------------------------------------------------------- T-8.2 Benchmarks
 
 #[tokio::test]
-async fn t8_2_benchmark_queue_dispatch_commit_dan_ram_budget() {
-    // 1. Queue dispatch throughput: 400 job ringan harus selesai < 5 detik
+async fn t8_2_benchmark_queue_dispatch_commit_and_ram_budget() {
+    // 1. Queue dispatch throughput: 400 light jobs must finish < 5 seconds
     let queue = Queue::start(
         QueueConfig {
             max_depth: 512,
@@ -152,6 +152,7 @@ async fn t8_2_benchmark_queue_dispatch_commit_dan_ram_budget() {
                 workspace_id: "ws-bench".into(),
                 tool: "ticket.list".into(),
                 agent_id: format!("agent-{}", i % 8),
+                session_id: None,
                 ticket_id: None,
                 args: json!({}),
                 deadline_at: now + 30_000,
@@ -172,7 +173,7 @@ async fn t8_2_benchmark_queue_dispatch_commit_dan_ram_budget() {
     assert_eq!(ok, 400);
     assert!(
         q_elapsed < Duration::from_secs(5),
-        "queue benchmark terlalu lambat: {q_elapsed:?}"
+        "queue benchmark too slow: {q_elapsed:?}"
     );
 
     // 2. Commit pipeline benchmark: 30 commit atomik beruntun + preflight AST
@@ -221,7 +222,7 @@ async fn t8_2_benchmark_queue_dispatch_commit_dan_ram_budget() {
     let c_elapsed = c0.elapsed();
     assert!(
         c_elapsed < Duration::from_secs(5),
-        "commit pipeline benchmark terlalu lambat: {c_elapsed:?}"
+        "commit pipeline benchmark too slow: {c_elapsed:?}"
     );
     let final_disk = std::fs::read_to_string(root.join(file)).unwrap();
     assert_eq!(final_disk, "pub fn counter() -> u32 { 30 }\n");
@@ -232,7 +233,7 @@ async fn t8_2_benchmark_queue_dispatch_commit_dan_ram_budget() {
 // ---------------------------------------------------------------- T-8.3 Multi-Agent Load & Backpressure
 
 #[tokio::test]
-async fn t8_3_load_test_multi_agen_dan_backpressure_eksplisit() {
+async fn t8_3_load_test_multi_agent_and_explicit_backpressure() {
     let executed = Arc::new(AtomicUsize::new(0));
     let exec_c = executed.clone();
     let queue = Queue::start(
@@ -256,7 +257,7 @@ async fn t8_3_load_test_multi_agen_dan_backpressure_eksplisit() {
         .unwrap()
         .as_millis() as i64;
 
-    // 16 agen paralel x 8 request = 128 request bersamaan ke queue berkapasitas 16
+    // 16 parallel agents x 8 requests = 128 concurrent requests to a 16-capacity queue
     let mut handles = Vec::with_capacity(128);
     for agent in 0..16usize {
         for seq in 0..8usize {
@@ -267,6 +268,7 @@ async fn t8_3_load_test_multi_agen_dan_backpressure_eksplisit() {
                     workspace_id: "ws-load".into(),
                     tool: "ticket.list".into(),
                     agent_id: format!("agent-{agent}"),
+                    session_id: None,
                     ticket_id: None,
                     args: json!({}),
                     deadline_at: now + 30_000,
@@ -290,21 +292,24 @@ async fn t8_3_load_test_multi_agen_dan_backpressure_eksplisit() {
         match h.await.unwrap() {
             "ok" => succeeded += 1,
             "queue_full" => rejected_full += 1,
-            other => panic!("status gagal tak terduga: {other}"),
+            other => panic!("unexpected failure status: {other}"),
         }
     }
 
-    // Tidak ada request yang hilang: semua berakhir eksplisit (ok atau queue_full).
+    // No request lost: all end explicitly (ok or queue_full).
     assert_eq!(succeeded + rejected_full, 128);
-    assert!(succeeded > 0, "harus ada request yang berhasil dieksekusi");
+    assert!(
+        succeeded > 0,
+        "some requests must have executed successfully"
+    );
     assert!(
         rejected_full > 0,
-        "backpressure queue_full harus terpicu saat beban melebihi kapasitas"
+        "backpressure queue_full must trigger when load exceeds capacity"
     );
     assert_eq!(executed.load(Ordering::SeqCst), succeeded);
     assert_eq!(
         queue.depth(),
         0,
-        "queue harus kembali kosong setelah selesai"
+        "queue must return to empty after finishing"
     );
 }

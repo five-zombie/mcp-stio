@@ -676,6 +676,7 @@ name = "mcp-studio-ast-engine"
 version = "0.1.0"
 dependencies = [
  "hex",
+ "serde_json",
  "sha2",
  "tree-sitter",
  "tree-sitter-rust",
@@ -707,9 +708,11 @@ dependencies = [
  "mcp-studio-core",
  "mcp-studio-storage",
  "rand",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "tower",
  "ureq",

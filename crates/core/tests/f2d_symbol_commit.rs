@@ -55,7 +55,7 @@ impl Env {
             edits,
             committed_since_base: Vec::new(),
         };
-        // Preflight nyata: cek sintaks Rust sebelum menulis trunk.
+        // Real preflight: check Rust syntax before writing trunk.
         self.pipe.commit(&mut self.store, &req, syntax_preflight, 0)
     }
 
@@ -71,22 +71,22 @@ impl Drop for Env {
 }
 
 #[test]
-fn preflight_menolak_kode_rusak_dan_trunk_utuh() {
+fn preflight_rejects_corrupt_code_and_trunk_intact() {
     let mut env = Env::new("preflight");
     let bad = "pub fn add(a: i32, b: i32) -> i32 { a + }";
     let e = plan_replace(TRUNK, "add", bad, "t1").unwrap();
 
     let err = env.commit_edits(vec![e]).unwrap_err();
     assert!(matches!(err, CommitError::Preflight(_)));
-    assert_eq!(env.read(), TRUNK, "kode invalid tidak masuk trunk");
+    assert_eq!(env.read(), TRUNK, "invalid code does not enter trunk");
     assert!(
         env.store.paths("t1").is_ok(),
-        "buffer tetap hidup untuk perbaikan"
+        "buffer stays alive for fixing"
     );
 }
 
 #[test]
-fn replace_valid_commit_melewati_preflight() {
+fn valid_replace_commit_passes_preflight() {
     let mut env = Env::new("replace");
     let new = "pub fn add(a: i32, b: i32) -> i32 { a + b + 1 }";
     let e = plan_replace(TRUNK, "add", new, "t1").unwrap();
@@ -97,14 +97,14 @@ fn replace_valid_commit_melewati_preflight() {
     ));
     let out = env.read();
     assert!(out.contains(new));
-    assert!(out.contains("fn helper()"), "unit lain tidak tersentuh");
+    assert!(out.contains("fn helper()"), "other units untouched");
 }
 
 #[test]
-fn rename_memperbarui_definisi_dan_referensi_atomik() {
+fn rename_updates_definition_and_references_atomic() {
     let mut env = Env::new("rename");
     let edits = plan_rename(TRUNK, "add", "plus", "t1").unwrap();
-    assert_eq!(edits.len(), 2, "nama definisi + 1 referensi");
+    assert_eq!(edits.len(), 2, "definition name + 1 reference");
 
     assert!(matches!(
         env.commit_edits(edits).unwrap(),
@@ -117,7 +117,7 @@ fn rename_memperbarui_definisi_dan_referensi_atomik() {
 }
 
 #[test]
-fn delete_ditolak_bila_masih_direferensikan() {
+fn delete_rejected_while_still_referenced() {
     let err = plan_delete(TRUNK, "add", false, "t1").unwrap_err();
     assert!(matches!(
         err,
@@ -126,7 +126,7 @@ fn delete_ditolak_bila_masih_direferensikan() {
 }
 
 #[test]
-fn insert_sebelum_simbol_lalu_commit() {
+fn insert_before_symbol_then_commit() {
     let mut env = Env::new("insert");
     let e = plan_insert(TRUNK, "helper", InsertPosition::Before, "// ====\n", "t1").unwrap();
 

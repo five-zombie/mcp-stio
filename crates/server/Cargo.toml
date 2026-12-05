@@ -20,6 +20,8 @@ rusqlite = { workspace = true }
 rand = { workspace = true }
 hex = { workspace = true }
 jsonwebtoken = { workspace = true }
+ring = "0.17"
+sha2 = { workspace = true }
 ureq = { workspace = true }
 futures-core = "0.3" 
 

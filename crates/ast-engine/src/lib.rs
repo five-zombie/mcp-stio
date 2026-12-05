@@ -1,21 +1,28 @@
-//! AST engine (T-1.6 / T-2.1, Fase 2): slicing AST, antarmuka `SymbolSource`,
-//! dan `public_contract_hash` (D24 #3) via binding resmi tree-sitter.
+//! AST engine (T-1.6 / T-2.1, Phase 2): AST slicing, the `SymbolSource`
+//! interface, and `public_contract_hash` (D24 #3) via the official tree-sitter
+//! bindings.
 //!
-//! Grammar prioritas adalah **Rust** (D20; core proyek ini Rust). Bahasa lain
-//! dimuat on-demand saat kebutuhan nyata muncul. Implementasi hanya menyentuh
-//! satu berkas sumber per query; pengindeksan lintas berkas ada di backlog.
+//! The priority grammar is **Rust** (D20; this project's core is Rust). Other
+//! languages are loaded on demand when a real need arises. The implementation
+//! touches only one source file per query; cross-file indexing is in the
+//! backlog.
 //!
-//! Sumber simbol eksternal (best-effort) belum diimplementasikan; `treesitter`
-//! adalah fallback wajib yang selalu berjalan (features/symbol-integration.md).
+//! External symbol sources (best-effort) are not implemented yet; `treesitter`
+//! is the mandatory fallback that always runs (features/symbol-integration.md).
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod contract;
+pub mod knlview;
 pub mod source;
 pub mod symbol;
 pub mod treesitter;
 
 pub use contract::hash_signature;
+pub use knlview::{
+    CompositeSymbolSource, GraphEdge, GraphTraceSummary, KnlViewSource, SymbolSourceMode,
+    detect_knl_view_in_path,
+};
 pub use source::SymbolSource;
 pub use symbol::{
     AstError, ContractHash, Position, Range, Reference, Symbol, SymbolKind, SyntaxError,

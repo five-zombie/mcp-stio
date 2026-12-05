@@ -1,6 +1,6 @@
-//! Storage untuk Upstream Connections & Runtime (F6: T-6.1, T-6.8;
-//! data-model.md 5.5). Secret header disimpan terpisah di tabel `secrets`
-//! dengan `owner_type = 'upstream_connection'`.
+//! Storage for Upstream Connections & Runtime (F6: T-6.1, T-6.8;
+//! data-model.md 5.5). Secret headers are stored separately in the `secrets`
+//! table with `owner_type = 'upstream_connection'`.
 
 use std::collections::BTreeMap;
 
@@ -25,7 +25,7 @@ pub struct UpstreamConnection {
     pub url: String,
     pub transport: String,
     pub auth_mode: String,
-    /// Hanya header non-secret; header sensitif berada di tabel `secrets`.
+    /// Only non-secret headers; sensitive headers live in the `secrets` table.
     pub headers: BTreeMap<String, String>,
     pub timeout_ms: i64,
     pub health_path: String,
@@ -74,18 +74,20 @@ pub enum UpstreamError {
 impl std::fmt::Display for UpstreamError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            UpstreamError::InvalidName => write!(f, "nama upstream tidak valid atau dicadangkan"),
+            UpstreamError::InvalidName => write!(f, "upstream name is not valid or is reserved"),
             UpstreamError::UnsafeUrl(m) => write!(f, "{m}"),
-            UpstreamError::InvalidTransport => write!(f, "transport harus streamable atau sse"),
+            UpstreamError::InvalidTransport => write!(f, "transport must be streamable or sse"),
             UpstreamError::InvalidAuthMode => {
-                write!(f, "auth_mode harus none, bearer, atau header")
+                write!(f, "auth_mode must be none, bearer, or header")
             }
-            UpstreamError::InvalidTimeout => write!(f, "timeout_ms harus antara 1000 dan 600000"),
-            UpstreamError::InvalidHeader(h) => write!(f, "header upstream tidak valid: {h}"),
+            UpstreamError::InvalidTimeout => {
+                write!(f, "timeout_ms must be between 1000 and 600000")
+            }
+            UpstreamError::InvalidHeader(h) => write!(f, "upstream header is not valid: {h}"),
             UpstreamError::DuplicateName => {
-                write!(f, "nama upstream sudah ada pada workspace ini")
+                write!(f, "upstream name already exists in this workspace")
             }
-            UpstreamError::NotFound => write!(f, "connection upstream tidak ditemukan"),
+            UpstreamError::NotFound => write!(f, "upstream connection not found"),
             UpstreamError::Db(e) => write!(f, "db error: {e}"),
         }
     }
@@ -286,7 +288,7 @@ pub fn update(
     get(conn, &updated.id)?.ok_or(UpstreamError::NotFound)
 }
 
-/// Hapus connection + bersihkan secret miliknya secara atomik.
+/// Delete connection + clean up its secret atomically.
 pub fn delete(conn: &Connection, id: &str) -> Result<bool, UpstreamError> {
     conn.execute_batch("BEGIN IMMEDIATE")
         .map_err(|e| UpstreamError::Db(map_sql_err(e, "")))?;
@@ -311,7 +313,7 @@ pub fn delete(conn: &Connection, id: &str) -> Result<bool, UpstreamError> {
             Ok(deleted)
         }
         Err(e) => {
-            // Rollback best-effort pada transaksi yang sudah gagal.
+            // Best-effort rollback on a transaction that already failed.
             let _ = conn.execute_batch("ROLLBACK");
             Err(e)
         }
@@ -382,11 +384,12 @@ mod tests {
         let db_path = dir.join("s.db");
         let db = Db::open(&db_path).unwrap();
         crate::db::migrate(&db, &db_path, &dir.join("bak"), 1000).unwrap();
+        crate::db::seed_dev_workspace(db.conn()).unwrap();
         db
     }
 
     #[test]
-    fn upstream_crud_ssrf_dan_hapus_secret_atomik() {
+    fn upstream_crud_ssrf_and_delete_secret_atomic() {
         let db = test_db();
         let prod = SsrfPolicy::default();
         let mut headers = BTreeMap::new();
@@ -447,7 +450,7 @@ mod tests {
             SecretOwnerType::UpstreamConnection,
             "up-1",
             "header:authorization",
-            b"Bearer rahasia",
+            b"Bearer secret",
             1001,
         )
         .unwrap();

@@ -1,11 +1,11 @@
-//! SQLite foundation (T-0.6): WAL, schema_migrations, migration runner dengan
-//! backup pra-migrasi, dan helper query minimal.
+//! SQLite foundation (T-0.6): WAL, schema_migrations, migration runner with
+//! pre-migration backup, and minimal query helpers.
 //!
-//! FK aktif default (SQLITE_DEFAULT_FOREIGN_KEYS=1), extension loading
-//! dimatikan (SQLITE_OMIT_LOAD_EXTENSION). Interop via deklarasi extern
-//! langsung (tanpa @cImport yang dihapus di Zig 0.17).
+//! FK on by default (SQLITE_DEFAULT_FOREIGN_KEYS=1), extension loading
+//! disabled (SQLITE_OMIT_LOAD_EXTENSION). Interop via direct extern
+//! declarations (no @cImport, which was removed in Zig 0.17).
 //!
-//! Semua akses DB lewat mutex; satu handle dibagi thread worker.
+//! All DB access goes through a mutex; a single handle is shared across worker threads.
 
 const std = @import("std");
 const errors = @import("errors.zig");
@@ -92,7 +92,7 @@ pub const Db = struct {
         self.handle = undefined;
     }
 
-    /// Jalankan SQL multi-statement; error dipetakan ke DbError.
+    /// Execute a multi-statement SQL string; errors are mapped to DbError.
     pub fn exec(self: *Db, io: std.Io, sql: []const u8) DbError!void {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
@@ -119,7 +119,7 @@ pub const Db = struct {
         }
     }
 
-    /// Query satu nilai integer (baris pertama kolom 0); null bila tidak ada baris.
+    /// Query a single integer value (first row, column 0); null if there is no row.
     pub fn queryInt(self: *Db, io: std.Io, sql: []const u8) DbError!?i64 {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
@@ -153,7 +153,7 @@ pub const Migration = struct {
     sql: []const u8,
 };
 
-/// Migrasi forward-only; tabel baru per fase sesuai docs/data-model.md.
+/// Forward-only migrations; new tables per phase follow docs/data-model.md.
 pub const migrations = [_]Migration{
     .{
         .version = 1,
@@ -169,7 +169,7 @@ pub const MigrationReport = struct {
     backup_path: []const u8 = "",
 };
 
-/// Migration runner: idempoten, backup pra-migrasi bila DB sudah berisi data.
+/// Migration runner: idempotent, creates a pre-migration backup if the DB already contains data.
 pub fn migrate(
     io: std.Io,
     db: *Db,
@@ -195,7 +195,7 @@ pub fn migrate(
         return report;
     }
 
-    // Backup hanya bila DB sudah pernah dipakai (ada migrasi sebelumnya).
+    // Backup only if the DB has been used before (there are prior migrations).
     if (report.from_version > 0 and db_path.len > 0 and backup_dir.len > 0) {
         const path = try backupDatabase(io, db, backup_dir, now_ms, alloc);
         report.backup_path = path;
@@ -203,7 +203,7 @@ pub fn migrate(
 
     for (migrations) |m| {
         if (m.version <= report.from_version) continue;
-        // m.name adalah konstanta internal (identifier [-a-z0-9]) — aman untuk SQL literal.
+        // m.name is an internal constant (identifier [-a-z0-9]) — safe for SQL literal.
 
         db.mutex.lockUncancelable(io);
         db.execLocked(io, "BEGIN IMMEDIATE;") catch |e| {
@@ -243,8 +243,8 @@ fn countPending(report: *const MigrationReport) u32 {
     return n;
 }
 
-/// Backup pakai SQLite backup API (bukan copy file — WAL aktif).
-/// Path keluaran dialokasi di `alloc` (arena main).
+/// Backup using the SQLite backup API (not a file copy — WAL is active).
+/// The output path is allocated in `alloc` (main arena).
 fn backupDatabase(
     io: std.Io,
     db: *Db,
@@ -291,7 +291,7 @@ fn backupDatabase(
 
 // ---------------------------------------------------------------- tests
 
-test "open + migrate idempoten + meta" {
+test "open + migrate idempotent + meta" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -299,7 +299,7 @@ test "open + migrate idempoten + meta" {
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    // Tidak ada realpath di std.Io 0.17 — pakai path relatif terhadap cwd test.
+    // No realpath in std.Io 0.17 — use a path relative to the test cwd.
     const dir_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     const db_path = try std.fmt.allocPrint(alloc, "{s}/test.db", .{dir_path});
     const backup_dir = try std.fmt.allocPrint(alloc, "{s}/backups", .{dir_path});
@@ -307,32 +307,32 @@ test "open + migrate idempoten + meta" {
     var db = try Db.open(io, db_path);
     defer db.close();
 
-    // migrasi pertama: applied 1, tanpa backup (DB baru)
+    // first migration: applied 1, no backup (fresh DB)
     const r1 = try migrate(io, &db, db_path, backup_dir, alloc, 1796371200000);
     try std.testing.expectEqual(@as(u32, 1), r1.applied);
     try std.testing.expectEqual(@as(u32, 0), r1.from_version);
     try std.testing.expectEqual(@as(u32, 1), r1.to_version);
     try std.testing.expectEqual(@as(usize, 0), r1.backup_path.len);
 
-    // idempoten: kedua kali tidak melakukan apa-apa
+    // idempotent: second run does nothing
     const r2 = try migrate(io, &db, db_path, backup_dir, alloc, 1796371200001);
     try std.testing.expectEqual(@as(u32, 0), r2.applied);
     try std.testing.expectEqual(@as(u32, 1), r2.from_version);
 
-    // app_meta terisi oleh baseline migration
+    // app_meta is populated by the baseline migration
     const v = try db.queryInt(io, "SELECT COUNT(*) FROM app_meta;");
     try std.testing.expectEqual(@as(i64, 2), v.?);
 
-    // foreign_keys memang aktif
+    // foreign_keys is actually on
     const fk = try db.queryInt(io, "PRAGMA foreign_keys;");
     try std.testing.expectEqual(@as(i64, 1), fk.?);
 
-    // WAL aktif
+    // WAL is active
     const jm = try db.queryInt(io, "PRAGMA journal_mode;");
     try std.testing.expect(jm != null);
 }
 
-test "backup database menghasilkan file non-kosong" {
+test "backup database produces a non-empty file" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -351,7 +351,7 @@ test "backup database menghasilkan file non-kosong" {
 
     const backup_path = try backupDatabase(io, &db, backup_dir, 1796371200002, alloc);
 
-    // Buka backup dan cek isi tersalin.
+    // Open the backup and verify the contents were copied.
     var bdb = try Db.open(io, backup_path);
     defer bdb.close();
     const n = try bdb.queryInt(io, "SELECT COUNT(*) FROM app_meta;");

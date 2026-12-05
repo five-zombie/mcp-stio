@@ -1,14 +1,14 @@
-//! Secret service (T-0.6): master key di luar SQLite + AEAD XChaCha20-Poly1305.
+//! Secret service (T-0.6): master key outside SQLite + AEAD XChaCha20-Poly1305.
 //!
-//! Urutan resolusi master key (docs/data-model.md, D15):
-//!   1. env MCP_STUDIO_MASTER_KEY  (hex 64 = 32 byte; dibaca pemanggil dan
-//!      diteruskan sebagai parameter agar mudah dites)
-//!   2. file `<data_dir>/master.key` (hex 64; wajib mode 0600; dibuat bila belum ada)
+//! Master key resolution order (docs/data-model.md, D15):
+//!   1. env MCP_STUDIO_MASTER_KEY  (64 hex chars = 32 bytes; read by the caller and
+//!      passed as a parameter to make testing easy)
+//!   2. file `<data_dir>/master.key` (64 hex chars; must be mode 0600; created if missing)
 //!
-//!   (OS keyring: backlog, ditambahkan tanpa mengubah API modul ini)
+//!   (OS keyring: backlog, to be added without changing this module's API)
 //!
-//! Format blob terenkripsi: "v1" || nonce(24) || ciphertext||tag(16)
-//! AAD: "owner_type:owner_id:name" — disusun pemanggil, bukan di sini.
+//! Encrypted blob format: "v1" || nonce(24) || ciphertext||tag(16)
+//! AAD: "owner_type:owner_id:name" — constructed by the caller, not here.
 
 use std::fs::OpenOptions;
 use std::path::Path;
@@ -41,10 +41,10 @@ impl KeySource {
 }
 
 pub struct MasterKey {
-    /// Key di-nolkan saat drop (tidak menghapus swap/copy lain — batas compiler).
+    /// Key is zeroized on drop (does not erase other swap/copies — compiler limit).
     pub key: Zeroizing<[u8; KEY_LEN]>,
     pub source: KeySource,
-    /// Versi format enkripsi; naik saat rotasi format/kunci (docs: key_version).
+    /// Encryption format version; incremented on format/key rotation (docs: key_version).
     pub version: u32,
     pub path: Option<std::path::PathBuf>,
 }
@@ -59,14 +59,16 @@ pub enum ResolveError {
 impl std::fmt::Display for ResolveError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ResolveError::KeyFileInvalid => write!(f, "master key tidak valid"),
-            ResolveError::KeyFileMode => write!(f, "permission file master key terlalu longgar"),
-            ResolveError::Io(e) => write!(f, "I/O gagal: {e}"),
+            ResolveError::KeyFileInvalid => write!(f, "master key is not valid"),
+            ResolveError::KeyFileMode => {
+                write!(f, "master key file permissions are too permissive")
+            }
+            ResolveError::Io(e) => write!(f, "I/O failed: {e}"),
         }
     }
 }
 
-/// Debug manual: key material TIDAK PERNAH tampil (threat model T3).
+/// Manual Debug: key material is NEVER shown (threat model T3).
 impl std::fmt::Debug for MasterKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MasterKey")
@@ -78,7 +80,7 @@ impl std::fmt::Debug for MasterKey {
     }
 }
 
-/// Resolusi master key; membuat file 0600 bila belum ada.
+/// Resolve the master key; creates a 0600 file if missing.
 pub fn resolve_master_key(
     data_dir: &Path,
     env_master_key: Option<&str>,
@@ -114,7 +116,7 @@ pub fn resolve_master_key(
         });
     }
 
-    // 3. buat baru
+    // 3. create new
     let mut key = [0u8; KEY_LEN];
     rand::rng().fill_bytes(&mut key);
     let hex_key = hex::encode(key);
@@ -158,8 +160,9 @@ fn file_mode(path: &Path) -> Result<u32, ResolveError> {
     }
     #[cfg(not(unix))]
     {
+        // POSIX 0600 file-mode check is Unix-only; suppress unused parameter warning elsewhere.
         let _ = path;
-        Ok(0o600) // Windows: ACL, bukan mode posix — cek penuh di F3
+        Ok(0o600) // Windows: ACL, not posix mode — full check in F3
     }
 }
 
@@ -173,14 +176,14 @@ fn parse_hex_key(s: &str) -> Result<[u8; KEY_LEN], ResolveError> {
     Ok(key)
 }
 
-/// Enkripsi: keluaran = "v1" || nonce || ct||tag. AAD mengikat blob ke owner.
+/// Encrypt: output = "v1" || nonce || ct||tag. AAD binds the blob to its owner.
 pub fn encrypt(key: &[u8; KEY_LEN], aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
     let mut nonce_bytes = [0u8; NONCE_LEN];
     rand::rng().fill_bytes(&mut nonce_bytes);
 
     let cipher = XChaCha20Poly1305::new(key.into());
-    // Aead::encrypt untuk backend in-memory tidak punya jalur gagal selain bug
-    // internal; tetap kembalikan Result agar kode produksi bebas `expect`.
+    // Aead::encrypt for the in-memory backend has no failure path other than an
+    // internal bug; still return Result so production code stays free of `expect`.
     let ct = cipher
         .encrypt(
             XNonce::from_slice(&nonce_bytes),
@@ -198,7 +201,7 @@ pub fn encrypt(key: &[u8; KEY_LEN], aad: &[u8], plaintext: &[u8]) -> Result<Vec<
     Ok(out)
 }
 
-/// Dekripsi balik; error bila header/nonce/tag/AAD tidak cocok.
+/// Decrypt; errors if header/nonce/tag/AAD do not match.
 pub fn decrypt(key: &[u8; KEY_LEN], aad: &[u8], blob: &[u8]) -> Result<Vec<u8>, CryptoError> {
     if blob.len() < BLOB_HEADER.len() + NONCE_LEN + TAG_LEN {
         return Err(CryptoError);
@@ -227,16 +230,16 @@ pub struct CryptoError;
 
 impl std::fmt::Display for CryptoError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "operasi kripto secret gagal")
+        write!(f, "secret crypto operation failed")
     }
 }
 
-/// Susun AAD standar: "owner_type:owner_id:name".
+/// Build the standard AAD: "owner_type:owner_id:name".
 pub fn build_aad(owner_type: &str, owner_id: &str, name: &str) -> String {
     format!("{owner_type}:{owner_id}:{name}")
 }
 
-/// Generate random 32-byte master key.
+/// Generate a random 32-byte master key.
 pub fn generate_key() -> Zeroizing<[u8; KEY_LEN]> {
     let mut key = [0u8; KEY_LEN];
     rand::rng().fill_bytes(&mut key);
@@ -244,7 +247,7 @@ pub fn generate_key() -> Zeroizing<[u8; KEY_LEN]> {
 }
 
 impl MasterKey {
-    /// Master key in-memory untuk pengujian.
+    /// In-memory master key for testing.
     pub fn ephemeral(key: [u8; KEY_LEN], version: u32) -> Self {
         MasterKey {
             key: Zeroizing::new(key),
@@ -255,7 +258,7 @@ impl MasterKey {
     }
 }
 
-/// Tulis master key baru secara atomik ke `<data_dir>/master.key` (mode 0600).
+/// Atomically write a new master key to `<data_dir>/master.key` (mode 0600).
 pub fn write_master_key_file(
     data_dir: &Path,
     key: &[u8; KEY_LEN],
@@ -318,7 +321,7 @@ impl SecretOwnerType {
     }
 }
 
-/// Metadata secret — tidak pernah memuat plaintext atau ciphertext.
+/// Secret metadata — never contains plaintext or ciphertext.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecretMeta {
     pub id: String,
@@ -339,8 +342,8 @@ pub enum SecretStoreError {
 impl std::fmt::Display for SecretStoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            SecretStoreError::Crypto => write!(f, "enkripsi/dekripsi secret gagal"),
-            SecretStoreError::Db(m) => write!(f, "database secret gagal: {m}"),
+            SecretStoreError::Crypto => write!(f, "secret encryption/decryption failed"),
+            SecretStoreError::Db(m) => write!(f, "secret database failed: {m}"),
         }
     }
 }
@@ -404,8 +407,8 @@ pub fn current_key_version(conn: &rusqlite::Connection) -> Result<u32, SecretSto
     Ok(raw.and_then(|s| s.parse::<u32>().ok()).unwrap_or(1))
 }
 
-/// Simpan / timpa secret terenkripsi (AAD = `owner_type:owner_id:name`).
-#[allow(clippy::too_many_arguments)]
+/// Store / overwrite an encrypted secret (AAD = `owner_type:owner_id:name`).
+#[allow(clippy::too_many_arguments)] // maps 1:1 to secrets table columns + AEAD context
 pub fn put_secret(
     conn: &rusqlite::Connection,
     key: &[u8; KEY_LEN],
@@ -442,7 +445,7 @@ pub fn put_secret(
     Ok(id)
 }
 
-/// Baca & dekripsi secret. Mengembalikan None bila tidak ada.
+/// Read & decrypt a secret. Returns None if it does not exist.
 pub fn get_secret(
     conn: &rusqlite::Connection,
     key: &[u8; KEY_LEN],
@@ -544,9 +547,9 @@ pub fn delete_owner_secrets(
     .map_err(map_db)
 }
 
-/// Rotasi master key: dekripsi seluruh baris dengan `old_key`, enkripsi ulang
-/// dengan `new_key` & `new_version`, dan perbarui `app_meta.key_version` secara
-/// atomik dalam satu transaksi. Gagal satu baris → rollback seluruh rotasi.
+/// Master key rotation: decrypt all rows with `old_key`, re-encrypt
+/// with `new_key` & `new_version`, and update `app_meta.key_version`
+/// atomically in a single transaction. One row fails → roll back the whole rotation.
 pub fn rotate_all_secrets(
     conn: &rusqlite::Connection,
     old_key: &[u8; KEY_LEN],
@@ -605,14 +608,14 @@ pub fn rotate_all_secrets(
             Ok(n)
         }
         Err(e) => {
-            // Best-effort rollback: koneksi akan membatalkan transaksi bila gagal.
+            // Best-effort rollback: the connection will abort the transaction on failure.
             let _ = conn.execute_batch("ROLLBACK;");
             Err(e)
         }
     }
 }
 
-/// Recovery saat master key hilang: hapus seluruh secret yang tak terbaca dan
+/// Recovery when the master key is lost: delete all unreadable secrets and
 /// perbarui `key_version`.
 pub fn reset_all_secrets(
     conn: &rusqlite::Connection,
@@ -636,6 +639,7 @@ pub fn reset_all_secrets(
             Ok(n)
         }
         Err(e) => {
+            // Best-effort rollback on a transaction that already failed.
             let _ = conn.execute_batch("ROLLBACK;");
             Err(e)
         }
@@ -662,7 +666,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_env_hex_valid_dipakai() {
+    fn resolve_env_hex_valid_is_used() {
         let mk = resolve_master_key(
             Path::new("/tmp/opencode/nonexistent-dir-test"),
             Some("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"),
@@ -674,14 +678,14 @@ mod tests {
     }
 
     #[test]
-    fn resolve_env_kosong_jatuh_ke_file() {
+    fn resolve_env_empty_falls_back_to_file() {
         let dir = temp_dir("empty-env");
         let mk = resolve_master_key(&dir, Some("")).unwrap();
         assert_eq!(mk.source, KeySource::Created);
     }
 
     #[test]
-    fn resolve_file_dibuat_0600_lalu_dipakai_ulang() {
+    fn resolve_file_created_0600_then_reused() {
         let dir = temp_dir("file");
 
         let first = resolve_master_key(&dir, None).unwrap();
@@ -695,7 +699,7 @@ mod tests {
             assert_eq!(md.permissions().mode() & 0o777, 0o600);
         }
 
-        // resolusi kedua memakai file yang sama → key identik
+        // second resolution uses the same file → identical key
         let second = resolve_master_key(&dir, None).unwrap();
         assert_eq!(second.source, KeySource::File);
         assert_eq!(first.key.as_ref(), second.key.as_ref());
@@ -704,7 +708,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_file_mode_longgar_ditolak() {
+    fn resolve_file_loose_mode_rejected() {
         let dir = temp_dir("loose");
         let path = dir.join("master.key");
         std::fs::write(
@@ -723,8 +727,8 @@ mod tests {
     }
 
     #[test]
-    fn resolve_hex_tidak_valid_ditolak() {
-        let err = resolve_master_key(Path::new("/tmp/opencode/x"), Some("bukan-hex")).unwrap_err();
+    fn resolve_invalid_hex_rejected() {
+        let err = resolve_master_key(Path::new("/tmp/opencode/x"), Some("not-hex")).unwrap_err();
         assert!(matches!(err, ResolveError::KeyFileInvalid));
     }
 
@@ -736,25 +740,25 @@ mod tests {
         }
 
         let aad = build_aad("upstream", "ws-1", "authorization");
-        let blob = encrypt(&key, aad.as_bytes(), b"Bearer rahasia").unwrap();
+        let blob = encrypt(&key, aad.as_bytes(), b"Bearer secret").unwrap();
 
-        // header + nonce + tag: panjang minimal tepat
+        // header + nonce + tag: exact minimum length
         assert_eq!(
             blob.len(),
-            BLOB_HEADER.len() + NONCE_LEN + "Bearer rahasia".len() + TAG_LEN
+            BLOB_HEADER.len() + NONCE_LEN + "Bearer secret".len() + TAG_LEN
         );
 
         let pt = decrypt(&key, aad.as_bytes(), &blob).unwrap();
-        assert_eq!(pt, b"Bearer rahasia");
+        assert_eq!(pt, b"Bearer secret");
 
-        // AAD salah → gagal
+        // wrong AAD → fails
         let wrong_aad = build_aad("upstream", "ws-2", "authorization");
         assert_eq!(
             decrypt(&key, wrong_aad.as_bytes(), &blob).unwrap_err(),
             CryptoError
         );
 
-        // tamper 1 byte ciphertext → gagal
+        // tamper 1 ciphertext byte → fails
         let mut tampered = blob.clone();
         tampered[BLOB_HEADER.len() + NONCE_LEN] ^= 1;
         assert_eq!(
@@ -764,7 +768,7 @@ mod tests {
     }
 
     #[test]
-    fn secret_store_crud_rotasi_dan_reset() {
+    fn secret_store_crud_rotation_and_reset() {
         let dir = temp_dir("store");
         let db_path = dir.join("s.db");
         let db = crate::db::Db::open(&db_path).unwrap();
@@ -807,7 +811,7 @@ mod tests {
             .unwrap();
         assert_eq!(&got[..], b"cf-secret-xyz");
 
-        // key salah → gagal dekripsi
+        // wrong key → decryption fails
         assert_eq!(
             get_secret(conn, &wrong, SecretOwnerType::Tunnel, "ws-1", "token").unwrap_err(),
             SecretStoreError::Crypto
@@ -818,7 +822,7 @@ mod tests {
         assert_eq!(meta[0].name, "token");
         assert_eq!(meta[0].key_version, 1);
 
-        // rotasi dengan old_key salah → rollback, data lama tetap terbaca dgn k1
+        // rotation with wrong old_key → rollback, old data is still readable with k1
         assert_eq!(
             rotate_all_secrets(conn, &wrong, &k2, 2, 200).unwrap_err(),
             SecretStoreError::Crypto
@@ -831,7 +835,7 @@ mod tests {
             b"cf-secret-xyz"
         );
 
-        // rotasi sah k1 -> k2
+        // valid rotation k1 -> k2
         let rotated = rotate_all_secrets(conn, &k1, &k2, 2, 201).unwrap();
         assert_eq!(rotated, 2);
         assert_eq!(current_key_version(conn).unwrap(), 2);
@@ -853,13 +857,13 @@ mod tests {
             .unwrap()[..],
             b"oauth-sec-999"
         );
-        // k1 tidak lagi bisa mendekripsi
+        // k1 can no longer decrypt
         assert_eq!(
             get_secret(conn, &k1, SecretOwnerType::Tunnel, "ws-1", "token").unwrap_err(),
             SecretStoreError::Crypto
         );
 
-        // hapus satu secret + reset seluruh secret
+        // delete one secret + reset all secrets
         assert!(delete_secret(conn, SecretOwnerType::Tunnel, "ws-1", "token").unwrap());
         assert!(!has_secret(conn, SecretOwnerType::Tunnel, "ws-1", "token").unwrap());
 
@@ -878,7 +882,7 @@ mod tests {
             .is_none()
         );
 
-        // tulis file master key atomik (0600)
+        // write master key file atomically (0600)
         let key_path = write_master_key_file(&dir, &k2).unwrap();
         let resolved = resolve_master_key(&dir, None).unwrap();
         assert_eq!(resolved.key.as_ref(), k2.as_ref());

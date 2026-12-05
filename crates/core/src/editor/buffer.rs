@@ -1,16 +1,16 @@
-//! Buffer virtual per tiket + journal delta append-only ke SSD (D18, T-2.2).
+//! Per-ticket virtual buffer + append-only delta journal on SSD (D18, T-2.2).
 //!
-//! Model: setiap tiket punya buffer terisolasi. Patch dinyatakan sebagai
-//! penggantian rentang byte `[start, end)` terhadap isi berkas **saat ini**,
-//! diterapkan berurutan. Isi RAM = hasil menerapkan seluruh op ke trunk; di
-//! disk hanya tersimpan `base` (hash versi trunk) + op delta — tidak ada dua
-//! sumber kebenaran (trunk tetap di berkas proyek).
+//! Model: each ticket has an isolated buffer. A patch is expressed as a
+//! byte-range replacement `[start, end)` against the file's **current** contents,
+//! applied in order. RAM contents = the result of applying all ops to the trunk; on
+//! disk only the `base` (trunk version hash) + delta ops are stored — there is no
+//! second source of truth (the trunk remains the project file).
 //!
-//! Durabilitas: setiap op di-append + flush ke `<root>/<workspace>/<tiket>.journal`;
-//! `checkpoint` melakukan `fsync`. Buffer idle/beban berlebih di-evict dari RAM
-//! (isi dilepas) tetapi tetap hidup logis; akses berikutnya memuat ulang dari
-//! trunk + journal. Buffer yang di-`pin` (quiesce, F2c) tidak pernah di-evict.
-//! Setelah commit sukses, pemanggil `discard` untuk membuang buffer + journal.
+//! Durability: each op is appended + flushed to `<root>/<workspace>/<ticket>.journal`;
+//! `checkpoint` performs `fsync`. Idle/over-budget buffers are evicted from RAM
+//! (contents released) but remain logically alive; the next access reloads from
+//! trunk + journal. A `pin`ned buffer (quiesce, F2c) is never evicted.
+//! After a successful commit, the caller `discard`s to drop the buffer + journal.
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -63,49 +63,49 @@ pub enum BufferError {
         ticket: String,
     },
     InvalidTicket(String),
-    /// Id cabang sudah dipakai (branch tidak menimpa buffer yang ada).
+    /// Branch id is already in use (a branch does not overwrite an existing buffer).
     BranchExists(String),
 }
 
 impl std::fmt::Display for BufferError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            BufferError::Io(m) => write!(f, "io buffer: {m}"),
-            BufferError::CorruptJournal(m) => write!(f, "journal korup: {m}"),
+            BufferError::Io(m) => write!(f, "buffer I/O: {m}"),
+            BufferError::CorruptJournal(m) => write!(f, "corrupt journal: {m}"),
             BufferError::TrunkChanged { path } => {
                 write!(
                     f,
-                    "trunk berubah untuk '{path}'; journal berdasarkan versi lain"
+                    "trunk changed for '{path}'; journal is based on a different version"
                 )
             }
-            BufferError::TrunkMissing { path } => write!(f, "trunk '{path}' tidak ditemukan"),
-            BufferError::UnknownTicket(t) => write!(f, "buffer tiket '{t}' tidak ada"),
+            BufferError::TrunkMissing { path } => write!(f, "trunk '{path}' not found"),
+            BufferError::UnknownTicket(t) => write!(f, "buffer for ticket '{t}' does not exist"),
             BufferError::UnknownPath { ticket, path } => {
-                write!(f, "berkas '{path}' belum dibuka di buffer tiket '{ticket}'")
+                write!(f, "file '{path}' is not open in ticket '{ticket}' buffer")
             }
             BufferError::BadRange { start, end, len } => {
-                write!(f, "rentang [{start},{end}) tidak valid untuk panjang {len}")
+                write!(f, "range [{start},{end}) is invalid for length {len}")
             }
             BufferError::Evicted { ticket } => {
                 write!(
                     f,
-                    "buffer tiket '{ticket}' ter-evict; panggil open/reload dulu"
+                    "ticket '{ticket}' buffer was evicted; call open/reload first"
                 )
             }
-            BufferError::InvalidTicket(t) => write!(f, "id tiket '{t}' tidak valid"),
-            BufferError::BranchExists(t) => write!(f, "cabang buffer '{t}' sudah ada"),
+            BufferError::InvalidTicket(t) => write!(f, "invalid ticket id '{t}'"),
+            BufferError::BranchExists(t) => write!(f, "buffer branch '{t}' already exists"),
         }
     }
 }
 
 impl std::error::Error for BufferError {}
 
-/// Sumber isi trunk (berkas proyek versi dasar) untuk rekonstruksi buffer.
+/// Trunk content source (base project file version) for buffer reconstruction.
 pub trait TrunkSource {
     fn read(&self, path: &str) -> Option<Vec<u8>>;
 }
 
-/// Sumber trunk in-memory untuk test.
+/// In-memory trunk source for tests.
 #[derive(Debug, Default)]
 pub struct MapTrunk(pub BTreeMap<String, Vec<u8>>);
 
@@ -125,8 +125,8 @@ impl TrunkSource for MapTrunk {
     }
 }
 
-/// Sumber trunk dari direktori proyek. Path traversal ditolak (bukan absolute
-/// dan tanpa komponen `..`).
+/// Trunk source from a project directory. Path traversal is rejected (not absolute
+/// and no `..` components).
 #[derive(Debug)]
 pub struct DirTrunk {
     pub root: PathBuf,
@@ -182,12 +182,12 @@ struct Op {
 #[derive(Debug)]
 struct FileBuffer {
     trunk_hash: String,
-    /// `None` = ter-evict dari RAM (isi ada di trunk + journal).
+    /// `None` = evicted from RAM (content lives in trunk + journal).
     ///
-    /// Op delta **tidak** dimirror di RAM: journal di disk adalah satu-satunya
-    /// sumber delta (menghindari representasi ganda; evict benar-benar melepas
-    /// memori). `next_seq` disimpan agar penomoran op berlanjut. `Arc` agar
-    /// branch copy-on-write berbagi isi sampai patch pertama (T-2.5).
+    /// Delta ops are **not** mirrored in RAM: the on-disk journal is the sole
+    /// delta source (avoids a double representation; evict truly releases
+    /// memory). `next_seq` is kept so op numbering continues. `Arc` so
+    /// a copy-on-write branch can share content until the first patch (T-2.5).
     content: Option<Arc<Vec<u8>>>,
     next_seq: u64,
 }
@@ -219,7 +219,7 @@ fn apply_ops(trunk: &[u8], ops: &[Op]) -> Result<Vec<u8>, BufferError> {
     for op in ops {
         if op.start > op.end || op.end > content.len() {
             return Err(BufferError::CorruptJournal(format!(
-                "op seq {} di luar batas ({}..{} > {})",
+                "op seq {} out of bounds ({}..{} > {})",
                 op.seq,
                 op.start,
                 op.end,
@@ -237,7 +237,7 @@ fn apply_ops(trunk: &[u8], ops: &[Op]) -> Result<Vec<u8>, BufferError> {
 
 fn parse_record(line: &str) -> Result<JournalRecord, BufferError> {
     let v: serde_json::Value = serde_json::from_str(line)
-        .map_err(|e| BufferError::CorruptJournal(format!("baris bukan JSON: {e}")))?;
+        .map_err(|e| BufferError::CorruptJournal(format!("line is not JSON: {e}")))?;
     let t = v.get("t").and_then(|x| x.as_str());
     match t {
         Some("base") => {
@@ -248,7 +248,7 @@ fn parse_record(line: &str) -> Result<JournalRecord, BufferError> {
                     path: p.to_string(),
                     hash: h.to_string(),
                 }),
-                _ => Err(BufferError::CorruptJournal("base tanpa path/hash".into())),
+                _ => Err(BufferError::CorruptJournal("base missing path/hash".into())),
             }
         }
         Some("op") => {
@@ -265,24 +265,22 @@ fn parse_record(line: &str) -> Result<JournalRecord, BufferError> {
                     end: b as usize,
                     repl: r.to_string(),
                 }),
-                _ => Err(BufferError::CorruptJournal("op tidak lengkap".into())),
+                _ => Err(BufferError::CorruptJournal("incomplete op".into())),
             }
         }
-        _ => Err(BufferError::CorruptJournal(
-            "tipe record tidak dikenal".into(),
-        )),
+        _ => Err(BufferError::CorruptJournal("unknown record type".into())),
     }
 }
 
 fn read_records(path: &Path) -> Result<Vec<JournalRecord>, BufferError> {
     let raw = std::fs::read(path).map_err(io_err)?;
     let text = std::str::from_utf8(&raw)
-        .map_err(|_| BufferError::CorruptJournal("journal bukan UTF-8 valid".into()))?;
+        .map_err(|_| BufferError::CorruptJournal("journal is not valid UTF-8".into()))?;
 
-    // Journal append-only: crash di tengah `write_all` bisa menyisakan baris
-    // terakhir tanpa newline penutup (belum ter-fsync). Buang ekor tornado itu
-    // agar op yang sudah ter-fsync tetap bisa dipulihkan; korupsi di tengah
-    // (baris lengkap namun tidak valid) tetap ditolak.
+    // Append-only journal: a crash mid-`write_all` can leave the last line
+    // without a trailing newline (not yet fsynced). Drop that torn tail so
+    // ops that were already fsynced can still be recovered; corruption in the
+    // middle (a complete but invalid line) is still rejected.
     let text = if !text.is_empty() && !text.ends_with('\n') {
         match text.rfind('\n') {
             Some(idx) => &text[..=idx],
@@ -313,8 +311,8 @@ fn open_append(path: &Path) -> std::io::Result<File> {
     opts.open(path)
 }
 
-/// Store buffer untuk satu workspace. Semua akses memakai `now` yang di-set
-/// lewat `tick` agar eviction bisa diuji deterministik.
+/// Buffer store for a single workspace. All access uses `now` set via `tick`
+/// so eviction can be tested deterministically.
 pub struct BufferStore {
     dir: PathBuf,
     config: BufferConfig,
@@ -323,8 +321,8 @@ pub struct BufferStore {
 }
 
 impl BufferStore {
-    /// `root` = direktori basis buffer (mis. `data_dir/buffers`). Direktori
-    /// workspace `<root>/<workspace>` dibuat bila belum ada.
+    /// `root` = buffer base directory (e.g. `data_dir/buffers`). The workspace
+    /// directory `<root>/<workspace>` is created if it does not exist.
     pub fn new(
         root: impl AsRef<Path>,
         workspace: &str,
@@ -343,7 +341,7 @@ impl BufferStore {
         })
     }
 
-    /// Set waktu logis (ms); eviction memakai nilai ini.
+    /// Set logical time (ms); eviction uses this value.
     pub fn tick(&mut self, now_ms: i64) {
         self.now = now_ms;
     }
@@ -400,7 +398,7 @@ impl BufferStore {
         let handle = buf
             .handle
             .as_mut()
-            .ok_or_else(|| BufferError::Io("handle journal hilang".into()))?;
+            .ok_or_else(|| BufferError::Io("journal handle missing".into()))?;
         let mut line = serde_json::to_string(value)
             .map_err(|e| BufferError::Io(format!("encode journal: {e}")))?;
         line.push('\n');
@@ -409,8 +407,8 @@ impl BufferStore {
         Ok(())
     }
 
-    /// Muat/rekonstruksi buffer tiket dari trunk + journal. Idempoten dan
-    /// dipakai juga untuk reload setelah evict.
+    /// Load/reconstruct a ticket buffer from trunk + journal. Idempotent and
+    /// also used to reload after an eviction.
     pub fn open(&mut self, ticket: &str, trunk: &dyn TrunkSource) -> Result<(), BufferError> {
         let journal = self.journal_path(ticket)?;
         if !journal.exists() {
@@ -418,7 +416,7 @@ impl BufferStore {
         }
         let records = read_records(&journal)?;
 
-        // Kumpulkan base + op per path dari journal (dilepas setelah materialisasi).
+        // Collect base + ops per path from the journal (released after materialization).
         let mut staged: BTreeMap<String, (String, Vec<Op>)> = BTreeMap::new();
         for record in records {
             match record {
@@ -433,7 +431,7 @@ impl BufferStore {
                     repl,
                 } => {
                     let entry = staged.get_mut(&path).ok_or_else(|| {
-                        BufferError::CorruptJournal(format!("op untuk '{path}' tanpa base"))
+                        BufferError::CorruptJournal(format!("op for '{path}' without base"))
                     })?;
                     entry.1.push(Op {
                         seq,
@@ -445,11 +443,14 @@ impl BufferStore {
             }
         }
 
+        let empty_hash = hash_bytes(&[]);
         let mut paths: BTreeMap<String, FileBuffer> = BTreeMap::new();
         for (path, (hash, ops)) in staged {
-            let trunk_bytes = trunk
-                .read(&path)
-                .ok_or_else(|| BufferError::TrunkMissing { path: path.clone() })?;
+            let trunk_bytes = match trunk.read(&path) {
+                Some(b) => b,
+                None if hash == empty_hash => Vec::new(),
+                None => return Err(BufferError::TrunkMissing { path: path.clone() }),
+            };
             if hash_bytes(&trunk_bytes) != hash {
                 return Err(BufferError::TrunkChanged { path: path.clone() });
             }
@@ -477,8 +478,8 @@ impl BufferStore {
         Ok(())
     }
 
-    /// Daftarkan berkas ke buffer tiket dengan trunk sebagai basis. Idempoten
-    /// selama hash trunk sama; trunk berbeda → `TrunkChanged`.
+    /// Register a file in the ticket buffer with the trunk as its base. Idempotent
+    /// as long as the trunk hash matches; a different trunk → `TrunkChanged`.
     pub fn begin_file(
         &mut self,
         ticket: &str,
@@ -501,9 +502,9 @@ impl BufferStore {
                 return Ok(());
             }
         }
-        // Journal-first: tulis record `base` sebelum RAM memuat berkas ini.
-        // Bila I/O gagal, RAM tidak berisi berkas yang basisnya tak tercatat
-        // (mencegah op lanjutan error "tanpa base" saat reload).
+        // Journal-first: write the `base` record before RAM loads this file.
+        // If I/O fails, RAM must not contain a file whose base is unrecorded
+        // (prevents follow-up ops from erroring with "without base" on reload).
         self.append_record(
             ticket,
             &serde_json::json!({ "t": "base", "path": path, "hash": &hash }),
@@ -523,13 +524,13 @@ impl BufferStore {
         self.mark_access(ticket)
     }
 
-    /// Terapkan patch `[start, end)` → `replacement` pada isi berjalan; menulis
-    /// op ke journal dan mengembalikan `seq`.
+    /// Apply a `[start, end)` → `replacement` patch to the live contents; writes
+    /// the op to the journal and returns its `seq`.
     ///
-    /// Urutan durabilitas: op ditulis ke journal (append + flush) **sebelum**
-    /// isi RAM diubah. Bila penulisan journal gagal, RAM tidak boleh lebih maju
-    /// dari journal — jika tidak, op lanjutan akan memakai offset terhadap isi
-    /// yang tak dapat dipulihkan (delta hilang saat evict/restart).
+    /// Durability order: the op is written to the journal (append + flush) **before**
+    /// RAM contents are changed. If the journal write fails, RAM must not advance
+    /// past the journal — otherwise a follow-up op would use offsets against
+    /// content that cannot be recovered (delta lost on evict/restart).
     pub fn patch(
         &mut self,
         ticket: &str,
@@ -555,7 +556,7 @@ impl BufferStore {
         Ok(seq)
     }
 
-    /// Validasi patch dan kembalikan `seq` berikutnya tanpa mengubah state.
+    /// Validate a patch and return the next `seq` without changing state.
     fn validate_patch(
         &self,
         ticket: &str,
@@ -587,7 +588,7 @@ impl BufferStore {
         Ok(file.next_seq)
     }
 
-    /// Terapkan patch ke RAM (setelah op tercatat di journal); naikkan `next_seq`.
+    /// Apply a patch to RAM (after the op is recorded in the journal); bump `next_seq`.
     fn apply_patch_memory(
         &mut self,
         ticket: &str,
@@ -610,7 +611,7 @@ impl BufferStore {
         let content = file.content.as_mut().ok_or_else(|| BufferError::Evicted {
             ticket: ticket.to_string(),
         })?;
-        // Copy-on-write: clone isi hanya bila cabang berbagi `Arc` (branch).
+        // Copy-on-write: clone contents only when a branch shares the `Arc`.
         let content = Arc::make_mut(content);
         let mut next = Vec::with_capacity(content.len() + replacement.len());
         next.extend_from_slice(&content[..start]);
@@ -622,7 +623,7 @@ impl BufferStore {
         Ok(())
     }
 
-    /// Isi gabungan (trunk + seluruh op) untuk ditampilkan tanpa menulis disk.
+    /// Merged contents (trunk + all ops) for display without writing to disk.
     pub fn preview(&mut self, ticket: &str, path: &str) -> Result<Vec<u8>, BufferError> {
         self.mark_access(ticket)?;
         let buf = self
@@ -669,7 +670,7 @@ impl BufferStore {
             .sum()
     }
 
-    /// fsync journal tiket (checkpoint).
+    /// fsync the ticket journal (checkpoint).
     pub fn checkpoint(&mut self, ticket: &str) -> Result<(), BufferError> {
         let buf = self
             .buffers
@@ -681,7 +682,7 @@ impl BufferStore {
         Ok(())
     }
 
-    /// Pin buffer (mis. saat quiesce, F2c) agar tidak di-evict.
+    /// Pin a buffer (e.g. during quiesce, F2c) so it is not evicted.
     pub fn set_pinned(&mut self, ticket: &str, pinned: bool) -> Result<(), BufferError> {
         let buf = self
             .buffers
@@ -691,8 +692,8 @@ impl BufferStore {
         Ok(())
     }
 
-    /// Evict buffer idle (melewati `idle_evict_after`); pinned dilewati.
-    /// Mengembalikan id tiket yang di-evict.
+    /// Evict idle buffers (past `idle_evict_after`); pinned buffers are skipped.
+    /// Returns the ids of evicted tickets.
     pub fn evict_idle(&mut self) -> Vec<String> {
         let idle_ms = self.config.idle_evict_after.as_millis() as i64;
         let now = self.now;
@@ -714,8 +715,8 @@ impl BufferStore {
         evicted
     }
 
-    /// Evict LRU sampai pemakaian RAM ≤ anggaran; pinned dilewati. Bila semua
-    /// tersisa pinned, berhenti (tidak bisa dipaksa tanpa merusak invariant).
+    /// Evict LRU until RAM usage ≤ budget; pinned buffers are skipped. If all
+    /// remaining are pinned, stop (cannot be forced without breaking invariants).
     pub fn enforce_ram_budget(&mut self) -> Vec<String> {
         let mut evicted = Vec::new();
         while self.ram_used() > self.config.ram_budget_bytes {
@@ -740,8 +741,8 @@ impl BufferStore {
         evicted
     }
 
-    /// Buang buffer + journal tiket tanpa residu (dipakai setelah commit sukses
-    /// atau saat rollback). Idempoten.
+    /// Drop a ticket's buffer + journal with no residue (used after a successful
+    /// commit or on rollback). Idempotent.
     pub fn discard(&mut self, ticket: &str) -> Result<(), BufferError> {
         self.buffers.remove(ticket);
         let journal = self.journal_path(ticket)?;
@@ -752,9 +753,9 @@ impl BufferStore {
         }
     }
 
-    /// Buat cabang copy-on-write dari buffer `src` menjadi `dst` (T-2.5).
-    /// Isi RAM dibagi (`Arc`) sampai patch pertama pada cabang; journal
-    /// disalin agar reload cabang setara. `dst` harus belum ada.
+    /// Create a copy-on-write branch from buffer `src` to `dst` (T-2.5).
+    /// RAM contents are shared (`Arc`) until the first patch on the branch; the
+    /// journal is copied so a branch reload is equivalent. `dst` must not exist.
     pub fn branch(&mut self, src: &str, dst: &str) -> Result<(), BufferError> {
         self.journal_path(dst)?; // validasi id
         if self.buffers.contains_key(dst) {
@@ -821,7 +822,7 @@ mod tests {
     }
 
     #[test]
-    fn patch_dan_preview_materialisasi() {
+    fn patch_and_preview_materialization() {
         let root = temp_root("patch");
         let mut s = store(&root, BufferConfig::default());
         let mut trunk = MapTrunk::new();
@@ -837,7 +838,7 @@ mod tests {
     }
 
     #[test]
-    fn restart_rekonstruksi_dari_trunk_dan_journal() {
+    fn restart_reconstructs_from_trunk_and_journal() {
         let root = temp_root("restart");
         let mut trunk = MapTrunk::new();
         trunk.insert("src/a.rs", b"abc");
@@ -852,7 +853,7 @@ mod tests {
             assert_eq!(s.preview("t1", "src/a.rs").unwrap(), b"XbZ");
         }
 
-        // Restart: store baru, rekonstruksi dari trunk + journal.
+        // Restart: new store, reconstruct from trunk + journal.
         let mut s2 = store(&root, BufferConfig::default());
         s2.open("t1", &trunk).unwrap();
         assert_eq!(s2.preview("t1", "src/a.rs").unwrap(), b"XbZ");
@@ -860,7 +861,7 @@ mod tests {
     }
 
     #[test]
-    fn evict_idle_lalu_reload_tanpa_perubahan() {
+    fn evict_idle_then_reload_without_change() {
         let root = temp_root("idle");
         let mut trunk = MapTrunk::new();
         trunk.insert("src/a.rs", b"hello world");
@@ -890,7 +891,7 @@ mod tests {
     }
 
     #[test]
-    fn pinned_tidak_pernah_di_evict() {
+    fn pinned_never_evicted() {
         let root = temp_root("pin");
         let mut trunk = MapTrunk::new();
         trunk.insert("src/a.rs", b"hello world");
@@ -925,7 +926,11 @@ mod tests {
 
         assert_eq!(s.ram_used(), 16);
         let evicted = s.enforce_ram_budget();
-        assert_eq!(evicted, vec!["t1".to_string()], "LRU (t1) yang di-evict");
+        assert_eq!(
+            evicted,
+            vec!["t1".to_string()],
+            "LRU (t1) should be evicted"
+        );
         assert!(s.ram_used() <= 10);
         assert!(!s.is_materialized("t1", "src/a.rs"));
         assert!(s.is_materialized("t2", "src/b.rs"));
@@ -933,20 +938,20 @@ mod tests {
     }
 
     #[test]
-    fn journal_korup_ditolak() {
+    fn corrupt_journal_rejected() {
         let root = temp_root("corrupt");
         let mut trunk = MapTrunk::new();
         trunk.insert("src/a.rs", b"abc");
         let mut s = store(&root, BufferConfig::default());
 
-        std::fs::write(root.join("ws").join("t1.journal"), b"{ bukan json\n").unwrap();
+        std::fs::write(root.join("ws").join("t1.journal"), b"{ not json\n").unwrap();
         let err = s.open("t1", &trunk).unwrap_err();
         assert!(matches!(err, BufferError::CorruptJournal(_)));
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn journal_ekor_torn_diabaikan() {
+    fn torn_journal_tail_ignored() {
         let root = temp_root("torn");
         let mut trunk = MapTrunk::new();
         trunk.insert("src/a.rs", b"abc");
@@ -957,14 +962,14 @@ mod tests {
             s.patch("t1", "src/a.rs", 0, 1, "X").unwrap();
             s.checkpoint("t1").unwrap();
         }
-        // Simulasikan crash: baris op terpotong tanpa newline penutup.
+        // Simulate a crash: op line truncated without a trailing newline.
         let journal = root.join("ws").join("t1.journal");
         let mut f = OpenOptions::new().append(true).open(&journal).unwrap();
         f.write_all(b"{\"t\":\"op\",\"seq\":99,\"path\":\"src/a.rs\",\"start\":0")
             .unwrap();
         drop(f);
 
-        // Op yang sudah ter-fsync tetap pulih; ekor tornado diabaikan.
+        // The already-fsynced op is still recovered; the torn tail is ignored.
         let mut s2 = store(&root, BufferConfig::default());
         s2.open("t1", &trunk).unwrap();
         assert_eq!(s2.preview("t1", "src/a.rs").unwrap(), b"Xbc");
@@ -972,7 +977,7 @@ mod tests {
     }
 
     #[test]
-    fn seq_berlanjut_setelah_reload() {
+    fn seq_continues_after_reload() {
         let root = temp_root("seq");
         let mut trunk = MapTrunk::new();
         trunk.insert("src/a.rs", b"abcdef");
@@ -995,7 +1000,7 @@ mod tests {
     }
 
     #[test]
-    fn trunk_berubah_ditolak_saat_reload() {
+    fn trunk_changed_rejected_on_reload() {
         let root = temp_root("trunk");
         let mut trunk1 = MapTrunk::new();
         trunk1.insert("src/a.rs", b"abc");
@@ -1016,7 +1021,7 @@ mod tests {
     }
 
     #[test]
-    fn discard_menghapus_buffer_dan_journal_tanpa_residu() {
+    fn discard_removes_buffer_and_journal_without_residue() {
         let root = temp_root("discard");
         let mut trunk = MapTrunk::new();
         trunk.insert("src/a.rs", b"abc");
@@ -1029,13 +1034,13 @@ mod tests {
         assert!(journal.exists());
 
         s.discard("t1").unwrap();
-        assert!(!journal.exists(), "journal dibuang tanpa residu");
+        assert!(!journal.exists(), "journal discarded with no residue");
         assert!(s.preview("t1", "src/a.rs").is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn branch_cow_terisolasi_dan_discard_tanpa_residu() {
+    fn branch_cow_isolated_and_discard_without_residue() {
         let root = temp_root("branch");
         let mut trunk = MapTrunk::new();
         trunk.insert("src/a.rs", b"hello world");
@@ -1049,30 +1054,30 @@ mod tests {
         s.branch("src", "dst").unwrap();
         assert_eq!(s.preview("dst", "src/a.rs").unwrap(), b"HELLO world");
 
-        // Patch cabang → sumber tetap (copy-on-write).
+        // Patch branch → source unchanged (copy-on-write).
         s.patch("dst", "src/a.rs", 6, 11, "there").unwrap();
         assert_eq!(s.preview("dst", "src/a.rs").unwrap(), b"HELLO there");
         assert_eq!(s.preview("src", "src/a.rs").unwrap(), b"HELLO world");
 
-        // Reload cabang dari journal hasil salinan.
+        // Reload the branch from the copied journal.
         s.checkpoint("dst").unwrap();
         let mut s2 = store(&root, BufferConfig::default());
         s2.open("dst", &trunk).unwrap();
         assert_eq!(s2.preview("dst", "src/a.rs").unwrap(), b"HELLO there");
 
-        // Drop cabang tanpa residu; sumber utuh.
+        // Drop branch with no residue; source intact.
         let dst_journal = root.join("ws").join("dst.journal");
         let src_journal = root.join("ws").join("src.journal");
         assert!(dst_journal.exists());
         s.discard("dst").unwrap();
         assert!(!dst_journal.exists());
-        assert!(src_journal.exists(), "journal sumber tidak tersentuh");
+        assert!(src_journal.exists(), "source journal untouched");
         assert_eq!(s.preview("src", "src/a.rs").unwrap(), b"HELLO world");
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn branch_id_sudah_ada_ditolak() {
+    fn existing_branch_id_rejected() {
         let root = temp_root("branchexists");
         let mut s = store(&root, BufferConfig::default());
         let trunk = MapTrunk::new();
@@ -1084,7 +1089,7 @@ mod tests {
     }
 
     #[test]
-    fn rentang_tidak_valid_ditolak() {
+    fn invalid_range_rejected() {
         let root = temp_root("range");
         let mut trunk = MapTrunk::new();
         trunk.insert("src/a.rs", b"abc");
@@ -1094,26 +1099,26 @@ mod tests {
 
         let err = s.patch("t1", "src/a.rs", 2, 99, "x").unwrap_err();
         assert!(matches!(err, BufferError::BadRange { .. }));
-        // isi tidak berubah saat patch ditolak
+        // content unchanged when patch is rejected
         assert_eq!(s.preview("t1", "src/a.rs").unwrap(), b"abc");
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn dir_trunk_menolak_path_traversal() {
+    fn trunk_dir_rejects_path_traversal() {
         let root = temp_root("dirtrunk");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("ok.rs"), b"hi").unwrap();
         let t = DirTrunk::new(&root);
 
         assert_eq!(t.read("ok.rs").as_deref(), Some(&b"hi"[..]));
-        assert!(t.read("../secret").is_none(), "parent dir ditolak");
-        assert!(t.read("/etc/passwd").is_none(), "absolut ditolak");
+        assert!(t.read("../secret").is_none(), "parent dir rejected");
+        assert!(t.read("/etc/passwd").is_none(), "absolute path rejected");
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn id_tiket_dengan_separator_ditolak() {
+    fn ticket_id_with_separator_rejected() {
         let root = temp_root("id");
         let mut s = store(&root, BufferConfig::default());
         let trunk = MapTrunk::new();

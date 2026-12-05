@@ -1,15 +1,15 @@
-//! Background Job Manager dengan Heartbeat & Completion Notice (A9).
+//! Background Job Manager with Heartbeat & Completion Notice (A9).
 //!
-//! Dirancang untuk operasi berat/lama (`cargo test`, `cargo clippy`, `verify`,
-//! `knl-view sources sync`, dll.) agar:
-//! - `job.start` mengembalikan `job_id` secara cepat (< 50ms) tanpa memblokir MCP.
-//! - Worker berjalan di background (`spawn_blocking`), memperbarui heartbeat
-//!   periodik, membatasi ukuran stdout/stderr, serta menegakkan timeout & cancel
-//!   dengan `kill()` + `wait()` (bebas proses zombie).
-//! - `job.wait` menyediakan long-poll berbatas yang bangun segera saat selesai
-//!   atau mengembalikan snapshot heartbeat bila masih berjalan.
-//! - Saat job selesai, completion notice dimasukkan ke antrean per
-//!   `(workspace_id, agent_id)` untuk di-piggyback pada respons `tools/call`
+//! Designed for heavy/long-running operations (`cargo test`, `cargo clippy`, `verify`,
+//! `knl-view sources sync`, etc.) so that:
+//! - `job.start` returns a `job_id` quickly (< 50ms) without blocking MCP.
+//! - The worker runs in the background (`spawn_blocking`), updates heartbeats
+//!   periodically, caps stdout/stderr size, and enforces timeout & cancel
+//!   with `kill()` + `wait()` (no zombie processes).
+//! - `job.wait` provides bounded long-polling that wakes immediately on completion
+//!   or returns a heartbeat snapshot while still running.
+//! - When a job finishes, a completion notice is enqueued per
+//!   `(workspace_id, agent_id)` to be piggybacked on the next `tools/call` response
 //!   berikutnya (D23 + A9).
 
 use std::collections::{HashMap, VecDeque};
@@ -34,7 +34,7 @@ pub const MAX_WAIT_MS: u64 = 30_000;
 pub const HEARTBEAT_INTERVAL_MS: i64 = 2_000;
 const MAX_NOTICES_PER_AGENT: usize = 64;
 
-/// Variabel environment sensitif yang SELALU dihapus dari proses child background.
+/// Sensitive environment variables that are ALWAYS stripped from background child processes.
 const STRIPPED_ENV_VARS: &[&str] = &[
     "MCP_STUDIO_MASTER_KEY",
     "TUNNEL_TOKEN",
@@ -110,12 +110,12 @@ pub enum JobError {
 impl std::fmt::Display for JobError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            JobError::InvalidCommand(m) => write!(f, "perintah background job tidak valid: {m}"),
-            JobError::CapacityReached => write!(f, "kapasitas maksimum background job tercapai"),
+            JobError::InvalidCommand(m) => write!(f, "invalid background job command: {m}"),
+            JobError::CapacityReached => write!(f, "maximum background job capacity reached"),
             JobError::WorkspaceLimitReached => {
-                write!(f, "batas job paralel aktif per workspace tercapai")
+                write!(f, "active parallel job limit per workspace reached")
             }
-            JobError::NotFound => write!(f, "background job tidak ditemukan"),
+            JobError::NotFound => write!(f, "background job not found"),
         }
     }
 }
@@ -177,11 +177,11 @@ impl JobEntry {
 #[derive(Default)]
 struct Inner {
     jobs: HashMap<String, JobEntry>,
-    /// Antrean completion notice per `(workspace_id, agent_id)`.
+    /// Completion notice queue per `(workspace_id, agent_id)`.
     notices: HashMap<(String, String), VecDeque<JobNotice>>,
 }
 
-/// Manager background job in-memory yang aman terhadap konkurensi & terisolasi per workspace.
+/// In-memory background job manager that is concurrency-safe and workspace-isolated.
 #[derive(Default)]
 pub struct BackgroundJobs {
     inner: Mutex<Inner>,
@@ -189,7 +189,7 @@ pub struct BackgroundJobs {
 
 impl Drop for BackgroundJobs {
     fn drop(&mut self) {
-        // Sinyal batal ke semua job aktif saat manager di-drop agar worker segera kill + wait.
+        // Signal cancel to all active jobs when the manager is dropped so workers kill + wait promptly.
         let g = crate::lock(&self.inner);
         for entry in g.jobs.values() {
             if !entry.status.is_terminal() {
@@ -205,17 +205,17 @@ impl BackgroundJobs {
         Arc::new(Self::default())
     }
 
-    /// Mulai perintah eksternal di background tanpa shell (`Command::new(program).args(args)`).
+    /// Start an external command in the background without a shell (`Command::new(program).args(args)`).
     pub fn start_command(self: &Arc<Self>, req: StartCommandReq) -> Result<JobSnapshot, JobError> {
         let program = req.program.trim().to_string();
         if program.is_empty() || program.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
             return Err(JobError::InvalidCommand(
-                "program kosong atau mengandung karakter ilegal",
+                "program is empty or contains illegal characters",
             ));
         }
         for a in &req.args {
             if a.bytes().any(|b| b == 0) {
-                return Err(JobError::InvalidCommand("argumen mengandung null byte"));
+                return Err(JobError::InvalidCommand("argument contains a null byte"));
             }
         }
 
@@ -250,7 +250,7 @@ impl BackgroundJobs {
                 return Err(JobError::WorkspaceLimitReached);
             }
             if g.jobs.len() >= MAX_JOBS {
-                // Evict job selesai paling lama
+                // Evict the oldest finished job
                 let oldest_done = g
                     .jobs
                     .iter()
@@ -306,7 +306,7 @@ impl BackgroundJobs {
         Ok(snapshot)
     }
 
-    /// Ambil status job (terisolasi per `workspace_id`).
+    /// Get job status (scoped to `workspace_id`).
     pub fn status(&self, workspace_id: &str, job_id: &str) -> Result<JobSnapshot, JobError> {
         let now = now_ms();
         let g = crate::lock(&self.inner);
@@ -317,7 +317,7 @@ impl BackgroundJobs {
         Ok(entry.snapshot(now))
     }
 
-    /// Daftar job dalam satu workspace (opsional filter `status`).
+    /// List jobs in a workspace (optional `status` filter).
     pub fn list(&self, workspace_id: &str, status_filter: Option<&str>) -> Vec<JobSnapshot> {
         let now = now_ms();
         let g = crate::lock(&self.inner);
@@ -332,8 +332,8 @@ impl BackgroundJobs {
         out
     }
 
-    /// Long-poll berbatas: bangun segera bila job selesai, atau kembalikan snapshot
-    /// heartbeat (`is_heartbeat = true`) bila masih berjalan setelah `max_wait_ms`.
+    /// Bounded long-poll: wake immediately when the job finishes, or return a
+    /// heartbeat snapshot (`is_heartbeat = true`) if still running after `max_wait_ms`.
     pub async fn wait(
         &self,
         workspace_id: &str,
@@ -356,7 +356,7 @@ impl BackgroundJobs {
             entry.notify.clone()
         };
 
-        // Tunggu notifikasi selesai atau batas waktu heartbeat tanpa menahan lock.
+        // Wait for completion notification or heartbeat timeout without holding the lock.
         let notified = notify.notified();
         let _ = tokio::time::timeout(Duration::from_millis(wait_ms), notified).await;
 
@@ -365,7 +365,7 @@ impl BackgroundJobs {
         Ok((snap, is_heartbeat))
     }
 
-    /// Batalkan job aktif: set flag cancel agar worker segera `kill()` + `wait()`.
+    /// Cancel an active job: set the cancel flag so the worker promptly `kill()`s + `wait()`s.
     pub fn cancel(&self, workspace_id: &str, job_id: &str) -> Result<JobSnapshot, JobError> {
         let now = now_ms();
         let mut g = crate::lock(&self.inner);
@@ -380,8 +380,8 @@ impl BackgroundJobs {
         Ok(entry.snapshot(now))
     }
 
-    /// Ambil & kosongkan seluruh completion notice untuk `(workspace_id, agent_id)`.
-    /// Dipanggil pada jalur piggyback `notices` (D23 + A9).
+    /// Take and clear all completion notices for `(workspace_id, agent_id)`.
+    /// Called on the `notices` piggyback path (D23 + A9).
     pub fn take_notices(&self, workspace_id: &str, agent_id: &str) -> Vec<JobNotice> {
         let mut g = crate::lock(&self.inner);
         let key = (workspace_id.to_string(), agent_id.to_string());
@@ -401,7 +401,7 @@ impl BackgroundJobs {
         }
     }
 
-    #[allow(clippy::too_many_arguments)] // helper internal satu-satunya pemanggil dari worker
+    #[allow(clippy::too_many_arguments)] // internal helper, sole caller from worker
     fn finish_job(
         &self,
         job_id: &str,
@@ -456,7 +456,7 @@ impl BackgroundJobs {
     }
 }
 
-#[allow(clippy::too_many_arguments)] // worker internal satu-satunya pemanggil dari start_command
+#[allow(clippy::too_many_arguments)] // internal worker, sole caller from start_command
 fn run_command_worker(
     mgr: Arc<BackgroundJobs>,
     job_id: String,
@@ -488,14 +488,14 @@ fn run_command_worker(
                 None,
                 Vec::new(),
                 false,
-                Some(format!("gagal menjalankan '{program}': {e}")),
+                Some(format!("failed to run '{program}': {e}")),
                 now_ms(),
             );
             return;
         }
     };
 
-    // Baca stdout & stderr di thread terpisah agar pipe tidak deadlock bila output besar.
+    // Read stdout & stderr on separate threads so the pipe does not deadlock on large output.
     let out_buf = Arc::new(Mutex::new((Vec::<u8>::new(), false)));
     let out_reader = child.stdout.take().map(|r| {
         let buf = Arc::clone(&out_buf);
@@ -515,19 +515,19 @@ fn run_command_worker(
     loop {
         let now = now_ms();
         if cancel_flag.load(Ordering::SeqCst) {
-            // Cleanup eksplisit agar proses child tidak menjadi zombie (A3/A9).
+            // Explicit cleanup so the child process does not become a zombie (A3/A9).
             let _ = child.kill();
             let _ = child.wait();
             final_status = JobStatus::Cancelled;
-            final_err = Some("dibatalkan oleh agen".to_string());
+            final_err = Some("cancelled by agent".to_string());
             break;
         }
         if now.saturating_sub(started) >= timeout_ms {
-            // Timeout: hentikan paksa & reap child process (A3/A9).
+            // Timeout: force-stop & reap the child process (A3/A9).
             let _ = child.kill();
             let _ = child.wait();
             final_status = JobStatus::TimedOut;
-            final_err = Some(format!("melewati batas waktu {timeout_ms}ms"));
+            final_err = Some(format!("exceeded time limit {timeout_ms}ms"));
             break;
         }
         match child.try_wait() {
@@ -538,7 +538,7 @@ fn run_command_worker(
                 } else {
                     final_status = JobStatus::Failed;
                     final_err = Some(format!(
-                        "proses keluar dengan kode {}",
+                        "process exited with code {}",
                         final_code.unwrap_or(-1)
                     ));
                 }
@@ -552,10 +552,11 @@ fn run_command_worker(
                 std::thread::sleep(Duration::from_millis(40));
             }
             Err(e) => {
+                // Best-effort kill & reap after try_wait error; error status is recorded below.
                 let _ = child.kill();
                 let _ = child.wait();
                 final_status = JobStatus::Failed;
-                final_err = Some(format!("gagal memeriksa status proses: {e}"));
+                final_err = Some(format!("failed to check process status: {e}"));
                 break;
             }
         }
@@ -563,11 +564,11 @@ fn run_command_worker(
 
     if matches!(final_status, JobStatus::Succeeded | JobStatus::Failed) {
         if let Some(h) = out_reader {
-            // Join reader best-effort agar output lengkap terkumpul sebelum finish_job.
+            // Best-effort join so full output is collected before finish_job.
             let _ = h.join();
         }
         if let Some(h) = err_reader {
-            // Join reader best-effort agar output lengkap terkumpul sebelum finish_job.
+            // Best-effort join so full output is collected before finish_job.
             let _ = h.join();
         }
     }
@@ -624,7 +625,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn background_job_sukses_wait_dan_completion_notice() {
+    async fn background_job_success_wait_and_completion_notice() {
         let mgr = BackgroundJobs::new();
         let started = mgr
             .start_command(StartCommandReq {
@@ -645,13 +646,13 @@ mod tests {
         assert_eq!(done.exit_code, Some(0));
         assert!(done.output_tail.contains("halo-bg"));
 
-        // Isolasi workspace: ws-2 tidak bisa melihat job milik ws-1
+        // Workspace isolation: ws-2 cannot see ws-1's job
         assert_eq!(
             mgr.status("ws-2", &started.id).unwrap_err(),
             JobError::NotFound
         );
 
-        // Completion notice hanya dikirim sekali ke (ws-1, agent-a)
+        // Completion notice delivered once to (ws-1, agent-a)
         let notices = mgr.take_notices("ws-1", "agent-a");
         assert_eq!(notices.len(), 1);
         assert_eq!(notices[0].job_id, started.id);
@@ -660,7 +661,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn background_job_heartbeat_dan_cancel() {
+    async fn background_job_heartbeat_and_cancel() {
         let mgr = BackgroundJobs::new();
         let started = mgr
             .start_command(StartCommandReq {
@@ -674,7 +675,7 @@ mod tests {
             })
             .unwrap();
 
-        // Wait singkat → kembalikan heartbeat (masih running)
+        // Short wait → return heartbeat (still running)
         let (mid, hb) = mgr.wait("ws-1", &started.id, Some(100)).await.unwrap();
         assert!(hb);
         assert_eq!(mid.status, JobStatus::Running);

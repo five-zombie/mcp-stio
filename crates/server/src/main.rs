@@ -1,12 +1,12 @@
-//! Entry point Fase 1 (T-0.x + T-1.x):
-//!   1. load config (default → file → env → CLI) + validasi
-//!   2. logging terstruktur
-//!   3. SQLite: open WAL + migration runner + backup pra-migrasi
+//! Entry point Phase 1 (T-0.x + T-1.x):
+//!   1. load config (default → file → env → CLI) + validation
+//!   2. structured logging
+//!   3. SQLite: open WAL + migration runner + pre-migration backup
 //!   4. secret service: master key (env → file 0600 → create)
 //!   5. tool queue (T-1.2–T-1.4) + registry (T-1.1)
-//!   6. control plane :8787 (healthz + metrics) + MCP listener :9845
+//!   6. control plane :8787 (dashboard + workspace lifecycle; MCP listeners come from workspaces)
 //!
-//! Zero unwrap/expect di kode produksi — ditegakkan lint (coding-rules.md).
+//! Zero unwrap/expect in production code — enforced by lint (coding-rules.md).
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
@@ -15,15 +15,20 @@ mod config;
 mod control;
 mod dashboard_oauth;
 mod http;
+mod knowledges;
 mod lifecycle;
 mod logging;
 mod mcp;
+mod oauth_provider;
 mod observability;
+mod outbound;
 mod proxy;
 mod proxy_api;
+mod tickets_api;
 mod tools;
 mod tunnel;
 mod tunnel_api;
+mod virtual_editor;
 mod workspaces_api;
 
 use std::path::PathBuf;
@@ -62,7 +67,7 @@ fn main() {
     {
         Ok(rt) => rt,
         Err(e) => {
-            eprintln!("mcp-studio: tokio runtime gagal dibuat: {e}");
+            eprintln!("mcp-studio: failed to create the tokio runtime: {e}");
             std::process::exit(2);
         }
     };
@@ -76,9 +81,10 @@ async fn run(cfg: config::Config, env: EnvLookup) {
     // data dirs
     let data_dir = cfg.resolve_data_dir(&env);
     let backups_dir = data_dir.join("backups");
+    let logs_dir = data_dir.join("logs");
     if let Err(e) = std::fs::create_dir_all(&data_dir) {
         logger.error(
-            "gagal membuat data_dir",
+            "failed to create data_dir",
             &[
                 field("path", &data_dir.to_string_lossy()),
                 field("error", &e.to_string()),
@@ -88,19 +94,20 @@ async fn run(cfg: config::Config, env: EnvLookup) {
     }
     if let Err(e) = std::fs::create_dir_all(&backups_dir) {
         logger.error(
-            "gagal membuat backups dir",
+            "failed to create backups dir",
             &[field("error", &e.to_string())],
         );
         std::process::exit(2);
     }
+    logger.set_logs_dir(logs_dir);
 
-    // sqlite + migrasi
+    // sqlite + migrations
     let db_path: PathBuf = data_dir.join("mcp-studio.db");
     let database = match db::Db::open(&db_path) {
         Ok(d) => d,
         Err(e) => {
             logger.error(
-                "SQLite gagal dibuka",
+                "failed to open SQLite",
                 &[
                     field("code", &e.to_string()),
                     field("path", &db_path.to_string_lossy()),
@@ -113,12 +120,12 @@ async fn run(cfg: config::Config, env: EnvLookup) {
     let report = match db::migrate(&database, &db_path, &backups_dir, started_at) {
         Ok(r) => r,
         Err(e) => {
-            logger.error("migrasi gagal", &[field("code", &e.to_string())]);
+            logger.error("migration failed", &[field("code", &e.to_string())]);
             std::process::exit(2);
         }
     };
     logger.info(
-        "skema siap",
+        "schema ready",
         &[
             int_field("from_version", i64::from(report.from_version)),
             int_field("to_version", i64::from(report.to_version)),
@@ -127,7 +134,7 @@ async fn run(cfg: config::Config, env: EnvLookup) {
         ],
     );
 
-    // Perintah CLI maintenance (F3a: T-3.3, T-3.12) berjalan tanpa menyalakan listener.
+    // CLI maintenance commands (F3a: T-3.3, T-3.12) run without starting the listener.
     match &cfg.command {
         config::CliCommand::Serve => {}
         config::CliCommand::StatusTui => {
@@ -151,35 +158,35 @@ async fn run(cfg: config::Config, env: EnvLookup) {
         }
     }
 
-    // master key (nilai TIDAK pernah di-log)
+    // master key (the value is NEVER logged)
     let master_key = match secrets::resolve_master_key(&data_dir, env.get("MCP_STUDIO_MASTER_KEY"))
     {
         Ok(k) => k,
         Err(e) => {
-            logger.error("master key gagal", &[field("error", &e.to_string())]);
+            logger.error("master key failure", &[field("error", &e.to_string())]);
             std::process::exit(2);
         }
     };
     logger.info(
-        "master key siap",
+        "master key ready",
         &[
             field("source", master_key.source.label()),
             int_field("version", i64::from(master_key.version)),
         ],
     );
-    // Pepper token workspace diturunkan dari master key (F3c) — bukan key itu
-    // sendiri, agar tidak ada pemakaian ulang kunci.
+    // Workspace token pepper is derived from the master key (F3c) — not from the key
+    // itself, so there is no key reuse.
     let token_pepper = mcp_studio_storage::auth::derive_pepper(&master_key.key[..]);
 
-    // Rekonsiliasi runtime workspace & tunnel saat boot (F3b/F5: data-model.md §3).
+    // Reconcile workspace & tunnel runtime on boot (F3b/F5: data-model.md §3).
     match mcp_studio_storage::workspaces::reconcile_runtime_on_boot(database.conn(), started_at) {
         Ok(0) => {}
         Ok(n) => logger.info(
-            "rekonsiliasi runtime workspace saat boot",
+            "workspace runtime reconciliation on boot",
             &[int_field("reset_to_stopped", n as i64)],
         ),
         Err(e) => logger.warn(
-            "rekonsiliasi runtime workspace gagal",
+            "workspace runtime reconciliation failed",
             &[field("error", &e.to_string())],
         ),
     }
@@ -187,12 +194,12 @@ async fn run(cfg: config::Config, env: EnvLookup) {
         mcp_studio_storage::tunnels::reconcile_runtime_on_boot(database.conn(), started_at)
     {
         logger.warn(
-            "rekonsiliasi runtime tunnel gagal",
+            "tunnel runtime reconciliation failed",
             &[field("error", &e.to_string())],
         );
     }
 
-    // tool runtime + queue (T-1.1..T-1.4, F3b isolasi, F3d master_key)
+    // tool runtime + queue (T-1.1..T-1.4, F3b isolation, F3d master_key)
     let runtime = tools::ToolRuntime::new_with_options(
         database,
         i64::from(cfg.mcp_timeout_ms),
@@ -202,11 +209,11 @@ async fn run(cfg: config::Config, env: EnvLookup) {
     );
     runtime.start_queue();
 
-    // setup token (F4a): hanya saat belum ada akun dan control plane aktif.
+    // setup token (F4a): only while there is no account yet and the control plane is enabled.
     let setup_token = if cfg.control_plane_enabled && control::setup_required(&runtime) {
         let t = control::new_setup_token();
         logger.info(
-            "setup awal terbuka — masukkan setup token di dashboard",
+            "initial setup open — enter the setup token in the dashboard",
             &[field("setup_token", &t)],
         );
         Some(t)
@@ -215,6 +222,9 @@ async fn run(cfg: config::Config, env: EnvLookup) {
     };
 
     // state + routers
+    runtime.set_journal_root(data_dir.join("buffers"));
+    runtime.set_line_ending(cfg.line_ending);
+    runtime.set_output_budgets(cfg.symbol_info_budget, cfg.default_max_tool_answer_chars);
     let state = http::build_state(
         &cfg,
         &data_dir.to_string_lossy(),
@@ -222,54 +232,51 @@ async fn run(cfg: config::Config, env: EnvLookup) {
         setup_token.as_deref(),
         logger.clone(),
     );
-    // F7: jalankan listener workspace tambahan bertanda auto_start secara independen.
+
+    // Phase 9 (D28 / T-9.4): periodic background janitor_run loop (every 5s) to release
+    // expired leases, transition expired virtual sessions to `pending` (freezing their buffers),
+    // and purge expired open/blocked/cancelled tickets with audit.
+    {
+        let rt_janitor = state.runtime.clone();
+        let log_janitor = logger.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                if let Err(e) = rt_janitor.run_janitor_tick(now) {
+                    log_janitor.warn("background janitor tick failed", &[field("error", &e)]);
+                }
+            }
+        });
+    }
+    // Start all workspaces marked auto_start independently (no built-in default MCP listener).
     state
         .control
         .supervisor
         .start_auto_workspaces(&state, started_at)
         .await;
 
-    let mcp_addr = match config::bind_address(&cfg.mcp_host, cfg.mcp_port) {
-        Ok(a) => a,
-        Err(e) => {
-            logger.error("mcp bind address tidak valid", &[field("error", &e)]);
-            std::process::exit(2);
-        }
-    };
-    let mcp_listener = match TcpListener::bind(mcp_addr).await {
-        Ok(l) => l,
-        Err(e) => {
-            logger.error(
-                "mcp listener gagal bind",
-                &[
-                    field("error", &e.to_string()),
-                    field("addr", &mcp_addr.to_string()),
-                ],
-            );
-            std::process::exit(2);
-        }
-    };
-    let mcp_app: Router = http::mcp_router().with_state(state.clone());
-
-    // Mode headless: control plane dimatikan, listener MCP tetap melayani.
+    // Headless mode: control plane disabled, workspace listeners keep serving until Ctrl+C.
     if !cfg.control_plane_enabled {
+        let active = state.control.supervisor.list_active().len() as i64;
         logger.info(
-            "mcp-studio berjalan (headless; control plane mati)",
+            "mcp-studio running (headless; control plane off)",
             &[
                 field("version", VERSION),
-                field(
-                    "mcp",
-                    &mcp_listener
-                        .local_addr()
-                        .map(|a| a.to_string())
-                        .unwrap_or_default(),
-                ),
+                int_field("active_workspaces", active),
                 field("data_dir", &data_dir.to_string_lossy()),
             ],
         );
-        if let Err(e) = axum::serve(mcp_listener, mcp_app).await {
-            logger.error("mcp listener berhenti", &[field("error", &e.to_string())]);
-            std::process::exit(2);
+        if let Err(e) = tokio::signal::ctrl_c().await {
+            logger.error(
+                "failed waiting for shutdown signal",
+                &[field("error", &e.to_string())],
+            );
         }
         return;
     }
@@ -277,10 +284,7 @@ async fn run(cfg: config::Config, env: EnvLookup) {
     let control_addr = match config::bind_address(&cfg.control_plane_host, cfg.control_plane_port) {
         Ok(a) => a,
         Err(e) => {
-            logger.error(
-                "control plane bind address tidak valid",
-                &[field("error", &e)],
-            );
+            logger.error("invalid control plane bind address", &[field("error", &e)]);
             std::process::exit(2);
         }
     };
@@ -288,7 +292,7 @@ async fn run(cfg: config::Config, env: EnvLookup) {
         Ok(l) => l,
         Err(e) => {
             logger.error(
-                "control plane gagal bind",
+                "control plane failed to bind",
                 &[
                     field("error", &e.to_string()),
                     field("addr", &control_addr.to_string()),
@@ -298,10 +302,11 @@ async fn run(cfg: config::Config, env: EnvLookup) {
         }
     };
 
+    let active = state.control.supervisor.list_active().len() as i64;
     let control_app: Router = control::router(state);
 
     logger.info(
-        "mcp-studio berjalan",
+        "mcp-studio running",
         &[
             field("version", VERSION),
             field(
@@ -311,33 +316,19 @@ async fn run(cfg: config::Config, env: EnvLookup) {
                     .map(|a| a.to_string())
                     .unwrap_or_default(),
             ),
-            field(
-                "mcp",
-                &mcp_listener
-                    .local_addr()
-                    .map(|a| a.to_string())
-                    .unwrap_or_default(),
-            ),
+            int_field("active_workspaces", active),
             field("data_dir", &data_dir.to_string_lossy()),
         ],
     );
 
-    tokio::select! {
-        r = axum::serve(
-            control_listener,
-            control_app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        ) => {
-            if let Err(e) = r {
-                logger.error("control plane berhenti", &[field("error", &e.to_string())]);
-                std::process::exit(2);
-            }
-        }
-        r = axum::serve(mcp_listener, mcp_app) => {
-            if let Err(e) = r {
-                logger.error("mcp listener berhenti", &[field("error", &e.to_string())]);
-                std::process::exit(2);
-            }
-        }
+    if let Err(e) = axum::serve(
+        control_listener,
+        control_app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
+    {
+        logger.error("control plane stopped", &[field("error", &e.to_string())]);
+        std::process::exit(2);
     }
 }
 
@@ -351,11 +342,11 @@ fn run_reset_password(
     let password = match env.get("MCP_STUDIO_NEW_PASSWORD") {
         Some(p) if !p.is_empty() => p.to_string(),
         _ => {
-            eprintln!("Masukkan password baru (minimal 12 karakter) lalu tekan Enter:");
+            eprintln!("Enter a new password (minimum 12 characters) then press Enter:");
             let mut line = String::new();
             if let Err(e) = std::io::stdin().read_line(&mut line) {
                 logger.error(
-                    "gagal membaca password dari stdin",
+                    "failed to read password from stdin",
                     &[field("error", &e.to_string())],
                 );
                 std::process::exit(2);
@@ -366,7 +357,7 @@ fn run_reset_password(
 
     if !mcp_studio_storage::accounts::valid_password(&password) {
         logger.error(
-            "password tidak memenuhi syarat keamanan (min 12 karakter, bukan sandi umum)",
+            "password does not meet security requirements (min 12 characters, not a common password)",
             &[],
         );
         std::process::exit(2);
@@ -375,7 +366,7 @@ fn run_reset_password(
     let hash = match mcp_studio_storage::accounts::hash_password(&password) {
         Ok(h) => h,
         Err(e) => {
-            logger.error("hash password gagal", &[field("error", &e.to_string())]);
+            logger.error("password hash failed", &[field("error", &e.to_string())]);
             std::process::exit(2);
         }
     };
@@ -383,7 +374,7 @@ fn run_reset_password(
     match mcp_studio_storage::accounts::reset_password_cli(database.conn(), username, &hash, now) {
         Ok(revoked) => {
             logger.info(
-                "password akun berhasil direset via CLI",
+                "account password reset via CLI",
                 &[
                     field("username", username),
                     int_field("sessions_revoked", revoked as i64),
@@ -391,7 +382,7 @@ fn run_reset_password(
             );
         }
         Err(e) => {
-            logger.error("reset password gagal", &[field("error", &e.to_string())]);
+            logger.error("password reset failed", &[field("error", &e.to_string())]);
             std::process::exit(2);
         }
     }
@@ -408,7 +399,7 @@ fn run_rotate_master_key(
         Ok(k) => k,
         Err(e) => {
             logger.error(
-                "master key lama gagal dibaca",
+                "failed to read the old master key",
                 &[field("error", &e.to_string())],
             );
             std::process::exit(2);
@@ -416,7 +407,7 @@ fn run_rotate_master_key(
     };
     if current.source == secrets::KeySource::Env {
         logger.error(
-            "rotasi master key otomatis hanya didukung untuk key berbasis file (<data_dir>/master.key)",
+            "automatic master key rotation is only supported for file-based keys (<data_dir>/master.key)",
             &[],
         );
         std::process::exit(2);
@@ -426,7 +417,7 @@ fn run_rotate_master_key(
         Ok(v) => v,
         Err(e) => {
             logger.error(
-                "gagal membaca key_version",
+                "failed to read key_version",
                 &[field("error", &e.to_string())],
             );
             std::process::exit(2);
@@ -445,7 +436,7 @@ fn run_rotate_master_key(
         Ok(n) => n,
         Err(e) => {
             logger.error(
-                "re-enkripsi secret gagal (rollback)",
+                "secret re-encryption failed (rollback)",
                 &[field("error", &e.to_string())],
             );
             std::process::exit(2);
@@ -454,7 +445,7 @@ fn run_rotate_master_key(
 
     if let Err(e) = secrets::write_master_key_file(data_dir, &new_key) {
         logger.error(
-            "gagal menulis file master key baru",
+            "failed to write the new master key file",
             &[field("error", &e.to_string())],
         );
         std::process::exit(2);
@@ -472,13 +463,13 @@ fn run_rotate_master_key(
         now,
     ) {
         logger.warn(
-            "audit rotasi gagal ditulis",
+            "failed to write the rotation audit entry",
             &[field("error", &e.to_string())],
         );
     }
 
     logger.info(
-        "master key berhasil dirotasi",
+        "master key rotated successfully",
         &[
             int_field("key_version", i64::from(new_version)),
             int_field("secrets_rotated", rotated as i64),
@@ -499,7 +490,7 @@ fn run_reset_secrets(
     let cleared = match secrets::reset_all_secrets(database.conn(), new_version, now) {
         Ok(n) => n,
         Err(e) => {
-            logger.error("reset secrets gagal", &[field("error", &e.to_string())]);
+            logger.error("reset secrets failed", &[field("error", &e.to_string())]);
             std::process::exit(2);
         }
     };
@@ -511,7 +502,7 @@ fn run_reset_secrets(
         let new_key = secrets::generate_key();
         if let Err(e) = secrets::write_master_key_file(data_dir, &new_key) {
             logger.error(
-                "gagal menulis master key baru",
+                "failed to write the new master key",
                 &[field("error", &e.to_string())],
             );
             std::process::exit(2);
@@ -530,13 +521,13 @@ fn run_reset_secrets(
         now,
     ) {
         logger.warn(
-            "audit reset secrets gagal ditulis",
+            "audit reset secrets failed to write",
             &[field("error", &e.to_string())],
         );
     }
 
     logger.info(
-        "seluruh secret direset dan master key diperbarui",
+        "all secrets reset and master key updated",
         &[
             int_field("key_version", i64::from(new_version)),
             int_field("secrets_cleared", cleared as i64),

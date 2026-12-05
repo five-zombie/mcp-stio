@@ -1,20 +1,21 @@
-//! Repository tiket (T-1.5) + plan hidup (D23/T-1.9) + anti-livelock (D24/T-1.10)
+//! Ticket repository (T-1.5) + live plan (D23/T-1.9) + anti-livelock (D24/T-1.10)
 //! + tool_calls + audit.
 //!
-//! Semua fungsi mengambil `&Connection`; transaksi manual via
-//! `BEGIN IMMEDIATE`/`COMMIT` untuk klaim atomik dan transisi.
-//! Isolasi workspace: setiap query difilter `workspace_id`; FK komposit
-//! mencegah dependency/lock/refs/contracts lintas workspace.
+//! All functions take `&Connection`; manual transactions via
+//! `BEGIN IMMEDIATE`/`COMMIT` for atomic claims and transitions.
+//! Workspace isolation: every query is filtered by `workspace_id`; composite FKs
+//! prevent cross-workspace dependency/lock/refs/contracts.
 
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::db::DbError;
 use mcp_studio_core::tickets::{
-    Actor, CurrentContract, MutationEvent, NoticeKind, PropagationAction, ReadRow, RefRow,
-    TicketState, can_transition, plan_propagation, stale_refs,
+    Actor, CurrentContract, FileTarget, MAX_VIRTUAL_SESSION_TTL_MS, MutationEvent, NoteCategory,
+    NoticeKind, PropagationAction, ReadRow, RefRow, TicketCategory, TicketState, can_transition,
+    plan_propagation, stale_refs,
 };
 
-/// ID pendek: prefix + 12 byte random hex.
+/// Short ID: prefix + 12 random hex bytes.
 pub fn new_id(prefix: &str) -> String {
     let mut bytes = [0u8; 12];
     use rand::RngCore;
@@ -30,9 +31,14 @@ pub struct Ticket {
     pub workspace_id: String,
     pub title: String,
     pub description: String,
+    pub ticket_type: Option<String>,
     pub state: String,
+    pub pending_reason: String,
     pub owner_agent: Option<String>,
+    pub mcp_session_id: Option<String>,
     pub scope_json: String,
+    pub files_json: String,
+    pub knowledge_refs_json: String,
     pub claim_expires_at: Option<i64>,
     pub expires_at: Option<i64>,
     pub plan_version: i64,
@@ -44,13 +50,26 @@ pub struct Ticket {
 }
 
 #[derive(Debug, Clone)]
+pub struct TicketNote {
+    pub id: String,
+    pub workspace_id: String,
+    pub ticket_id: String,
+    pub author: String,
+    pub category: String,
+    pub note: String,
+    pub acked_by_agent: Option<String>,
+    pub acked_at: Option<i64>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone)]
 pub struct Contract {
     pub ticket_id: String,
     pub symbol: String,
     pub kind: String,
     pub signature_json: String,
     pub version: i64,
-    /// Hash permukaan publik dari AST (D24 #3); kosong bila belum tervalidasi.
+    /// Hash of the public surface from the AST (D24 #3); empty when not yet validated.
     pub public_hash: String,
 }
 
@@ -98,16 +117,19 @@ impl std::fmt::Display for TicketError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             TicketError::Db(e) => write!(f, "{e}"),
-            TicketError::NotFound => write!(f, "tiket tidak ditemukan"),
+            TicketError::NotFound => write!(f, "ticket not found"),
             TicketError::ClaimBlocked { dependency } => {
-                write!(f, "tiket terblokir: dependency '{dependency}' belum done")
+                write!(
+                    f,
+                    "ticket is blocked: dependency '{dependency}' is not done"
+                )
             }
             TicketError::InvalidTransition { from, to } => {
-                write!(f, "transisi tidak valid: {from} → {to}")
+                write!(f, "invalid transition: {from} → {to}")
             }
             TicketError::Frozen(msg) => write!(f, "{msg}"),
-            TicketError::ContractNotFound => write!(f, "kontrak tidak ditemukan"),
-            TicketError::RefNotFound => write!(f, "referensi tidak ditemukan"),
+            TicketError::ContractNotFound => write!(f, "contract not found"),
+            TicketError::RefNotFound => write!(f, "reference not found"),
             TicketError::Duplicate(m) => write!(f, "{m}"),
         }
     }
@@ -123,7 +145,7 @@ impl From<DbError> for TicketError {
     }
 }
 
-/// Pemetaan rusqlite → DbError untuk query map/map_err (constraint/busy/lain).
+/// Map rusqlite → DbError for query map/map_err (constraint/busy/other).
 fn db_err(e: rusqlite::Error) -> DbError {
     match e {
         rusqlite::Error::SqliteFailure(ef, msg) => match ef.code {
@@ -148,12 +170,75 @@ pub fn create_ticket(
     expires_at: Option<i64>,
     now: i64,
 ) -> Result<Ticket, TicketError> {
+    create_ticket_with_refs(
+        conn,
+        ws,
+        title,
+        description,
+        scope_json,
+        "[]",
+        expires_at,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)] // maps 1:1 to SQL columns / audit fields; struct adds boilerplate
+pub fn create_ticket_with_refs(
+    conn: &Connection,
+    ws: &str,
+    title: &str,
+    description: &str,
+    scope_json: &str,
+    knowledge_refs_json: &str,
+    expires_at: Option<i64>,
+    now: i64,
+) -> Result<Ticket, TicketError> {
+    let files_json = backfill_files_json_from_scope(scope_json);
+    create_ticket_with_manifest(
+        conn,
+        ws,
+        title,
+        description,
+        None,
+        scope_json,
+        &files_json,
+        knowledge_refs_json,
+        expires_at,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)] // maps 1:1 to SQL columns / audit fields; struct adds boilerplate
+pub fn create_ticket_with_manifest(
+    conn: &Connection,
+    ws: &str,
+    title: &str,
+    description: &str,
+    ticket_type: Option<TicketCategory>,
+    scope_json: &str,
+    files_json: &str,
+    knowledge_refs_json: &str,
+    expires_at: Option<i64>,
+    now: i64,
+) -> Result<Ticket, TicketError> {
     let id = new_id("t");
+    let type_str = ticket_type.map(|t| t.as_str());
     conn.execute(
-        "INSERT INTO tickets (id, workspace_id, title, description, state, scope_json,
-             expires_at, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, 'open', ?5, ?6, ?7, ?7)",
-        params![id, ws, title, description, scope_json, expires_at, now],
+        "INSERT INTO tickets (id, workspace_id, title, description, ticket_type, state, pending_reason,
+             scope_json, files_json, knowledge_refs_json, expires_at, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'open', '', ?6, ?7, ?8, ?9, ?10, ?10)",
+        params![
+            id,
+            ws,
+            title,
+            description,
+            type_str,
+            scope_json,
+            files_json,
+            knowledge_refs_json,
+            expires_at,
+            now
+        ],
     )
     .map_err(|e| from_db(db_err(e)))?;
     audit(
@@ -164,10 +249,33 @@ pub fn create_ticket(
         Some(ws),
         Some("ticket"),
         Some(&id),
-        &format!(r#"{{"title":{}}}"#, serde_json_string(title)),
+        &format!(
+            r#"{{"title":{},"ticket_type":{},"files":{},"knowledge_refs":{}}}"#,
+            serde_json_string(title),
+            type_str
+                .map(serde_json_string)
+                .unwrap_or_else(|| "null".into()),
+            files_json,
+            knowledge_refs_json
+        ),
         now,
     )?;
     get_ticket(conn, ws, &id)?.ok_or(TicketError::NotFound)
+}
+
+fn backfill_files_json_from_scope(scope_json: &str) -> String {
+    let paths = serde_json::from_str::<Vec<String>>(scope_json).unwrap_or_default();
+    let targets: Vec<FileTarget> = paths
+        .into_iter()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .map(|path| FileTarget {
+            op: mcp_studio_core::tickets::FileOp::Update,
+            path,
+            symbol: None,
+        })
+        .collect();
+    serde_json::to_string(&targets).unwrap_or_else(|_| "[]".into())
 }
 
 fn serde_json_string(s: &str) -> String {
@@ -176,9 +284,9 @@ fn serde_json_string(s: &str) -> String {
 
 pub fn get_ticket(conn: &Connection, ws: &str, id: &str) -> Result<Option<Ticket>, TicketError> {
     conn.query_row(
-        "SELECT id, workspace_id, title, description, state, owner_agent, scope_json,
-                claim_expires_at, expires_at, plan_version, contract_mutations,
-                plan_frozen, plan_frozen_reason, created_at, updated_at
+        "SELECT id, workspace_id, title, description, ticket_type, state, pending_reason, owner_agent,
+                mcp_session_id, scope_json, files_json, knowledge_refs_json, claim_expires_at, expires_at,
+                plan_version, contract_mutations, plan_frozen, plan_frozen_reason, created_at, updated_at
          FROM tickets WHERE workspace_id = ?1 AND id = ?2",
         params![ws, id],
         row_to_ticket,
@@ -193,17 +301,22 @@ fn row_to_ticket(row: &rusqlite::Row) -> rusqlite::Result<Ticket> {
         workspace_id: row.get(1)?,
         title: row.get(2)?,
         description: row.get(3)?,
-        state: row.get(4)?,
-        owner_agent: row.get(5)?,
-        scope_json: row.get(6)?,
-        claim_expires_at: row.get(7)?,
-        expires_at: row.get(8)?,
-        plan_version: row.get(9)?,
-        contract_mutations: row.get(10)?,
-        plan_frozen: row.get::<_, i64>(11)? != 0,
-        plan_frozen_reason: row.get(12)?,
-        created_at: row.get(13)?,
-        updated_at: row.get(14)?,
+        ticket_type: row.get(4)?,
+        state: row.get(5)?,
+        pending_reason: row.get(6)?,
+        owner_agent: row.get(7)?,
+        mcp_session_id: row.get(8)?,
+        scope_json: row.get(9)?,
+        files_json: row.get(10)?,
+        knowledge_refs_json: row.get(11)?,
+        claim_expires_at: row.get(12)?,
+        expires_at: row.get(13)?,
+        plan_version: row.get(14)?,
+        contract_mutations: row.get(15)?,
+        plan_frozen: row.get::<_, i64>(16)? != 0,
+        plan_frozen_reason: row.get(17)?,
+        created_at: row.get(18)?,
+        updated_at: row.get(19)?,
     })
 }
 
@@ -214,9 +327,9 @@ pub fn list_tickets(
 ) -> Result<Vec<Ticket>, TicketError> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, workspace_id, title, description, state, owner_agent, scope_json,
-                    claim_expires_at, expires_at, plan_version, contract_mutations,
-                    plan_frozen, plan_frozen_reason, created_at, updated_at
+            "SELECT id, workspace_id, title, description, ticket_type, state, pending_reason, owner_agent,
+                    mcp_session_id, scope_json, files_json, knowledge_refs_json, claim_expires_at, expires_at,
+                    plan_version, contract_mutations, plan_frozen, plan_frozen_reason, created_at, updated_at
              FROM tickets WHERE workspace_id = ?1 AND (?2 IS NULL OR state = ?2)
              ORDER BY created_at DESC LIMIT 500",
         )
@@ -228,8 +341,46 @@ pub fn list_tickets(
         .map_err(|e| from_db(db_err(e)))
 }
 
-/// Transisi state dengan validasi tabel transisi + audit (T-1.5).
-#[allow(clippy::too_many_arguments)]
+/// Explicit ticket deletion with a permanent record in `audit_log` (D27).
+pub fn delete_ticket_with_audit(
+    conn: &Connection,
+    ws: &str,
+    ticket_id: &str,
+    actor_type: &str,
+    actor_id: Option<&str>,
+    reason: &str,
+    now: i64,
+) -> Result<Ticket, TicketError> {
+    let snapshot = get_ticket(conn, ws, ticket_id)?.ok_or(TicketError::NotFound)?;
+    let meta = serde_json::json!({
+        "title": snapshot.title,
+        "last_state": snapshot.state,
+        "knowledge_refs": serde_json::from_str::<serde_json::Value>(&snapshot.knowledge_refs_json)
+            .unwrap_or_else(|_| serde_json::json!([])),
+        "reason": reason,
+    })
+    .to_string();
+    audit(
+        conn,
+        actor_type,
+        actor_id,
+        "ticket.delete",
+        Some(ws),
+        Some("ticket"),
+        Some(ticket_id),
+        &meta,
+        now,
+    )?;
+    conn.execute(
+        "DELETE FROM tickets WHERE workspace_id = ?1 AND id = ?2",
+        params![ws, ticket_id],
+    )
+    .map_err(|e| from_db(db_err(e)))?;
+    Ok(snapshot)
+}
+
+/// State transition with transition-table validation + audit (T-1.5).
+#[allow(clippy::too_many_arguments)] // maps 1:1 to SQL columns / audit fields; struct adds boilerplate
 pub fn transition(
     conn: &Connection,
     ws: &str,
@@ -246,9 +397,9 @@ pub fn transition(
     commit_or_rollback(conn, result)
 }
 
-/// Inti transisi tanpa manajemen transaksi — dipakai ulang oleh propagasi
-/// agar bisa dibungkus satu transaksi dengan `upsert_contract` (F2c).
-#[allow(clippy::too_many_arguments)]
+/// Transition core without transaction management — reused by propagation
+/// so it can be wrapped in one transaction with `upsert_contract` (F2c).
+#[allow(clippy::too_many_arguments)] // maps 1:1 to SQL columns / audit fields; struct adds boilerplate
 fn transition_inner(
     conn: &Connection,
     ws: &str,
@@ -267,16 +418,27 @@ fn transition_inner(
             to: to.as_str().to_string(),
         });
     }
-    let owner = match to {
-        TicketState::Open => None,
-        _ => t.owner_agent.clone(),
+    let (owner, session) = match to {
+        TicketState::Open => (None, None),
+        _ => (t.owner_agent.clone(), t.mcp_session_id.clone()),
+    };
+    let pending_reason = if to == TicketState::Pending {
+        reason.to_string()
+    } else {
+        String::new()
     };
     conn.execute(
-        "UPDATE tickets SET state = ?1, owner_agent = ?2, updated_at = ?3
-         WHERE workspace_id = ?4 AND id = ?5",
-        params![to.as_str(), owner, now, ws, ticket_id],
+        "UPDATE tickets SET state = ?1, pending_reason = ?2, owner_agent = ?3, mcp_session_id = ?4, updated_at = ?5
+         WHERE workspace_id = ?6 AND id = ?7",
+        params![to.as_str(), pending_reason, owner, session, now, ws, ticket_id],
     )
     .map_err(|e| from_db(db_err(e)))?;
+    if matches!(
+        to,
+        TicketState::Open | TicketState::Pending | TicketState::Done | TicketState::Cancelled
+    ) {
+        release_ticket_locks(conn, ws, ticket_id)?;
+    }
     audit(
         conn,
         if actor == Actor::System {
@@ -295,6 +457,10 @@ fn transition_inner(
         .to_string(),
         now,
     )?;
+    if to == TicketState::Done {
+        // Count of restored children is not needed by transition_inner; errors propagate via `?`.
+        let _ = restore_unblocked_pending_children(conn, ws, ticket_id, now)?;
+    }
     get_ticket(conn, ws, ticket_id)?.ok_or(TicketError::NotFound)
 }
 
@@ -309,13 +475,14 @@ fn commit_or_rollback<T>(
             Ok(v)
         }
         Err(e) => {
+            // Best-effort rollback on a transaction that already failed.
             let _ = conn.execute_batch("ROLLBACK;");
             Err(e)
         }
     }
 }
 
-/// Klaim atomik (T-1.5): hanya satu agen yang menang; dependency harus done.
+/// Atomic claim (T-1.5): only one agent/session wins; dependencies must be done.
 pub fn try_claim(
     conn: &Connection,
     ws: &str,
@@ -324,14 +491,28 @@ pub fn try_claim(
     now: i64,
     lease_ms: i64,
 ) -> Result<Option<Ticket>, TicketError> {
+    try_claim_with_session(conn, ws, ticket_id, agent_id, None, now, lease_ms)
+}
+
+/// Atomic claim binding both `owner_agent` and `mcp_session_id` (D29 / T-9.9).
+#[allow(clippy::too_many_arguments)] // maps 1:1 to claim parameters + session binding
+pub fn try_claim_with_session(
+    conn: &Connection,
+    ws: &str,
+    ticket_id: &str,
+    agent_id: &str,
+    mcp_session_id: Option<&str>,
+    now: i64,
+    lease_ms: i64,
+) -> Result<Option<Ticket>, TicketError> {
     conn.execute_batch("BEGIN IMMEDIATE;")
         .map_err(|e| from_db(db_err(e)))?;
     let result = (|| {
         let t = get_ticket(conn, ws, ticket_id)?.ok_or(TicketError::NotFound)?;
         if t.state != "open" {
-            return Ok(None); // klaim ganda: kalah, bukan sukses palsu
+            return Ok(None); // double claim: loses, not a false success
         }
-        // dependency belum selesai → klaim diblokir
+        // dependency not finished → claim is blocked
         let mut stmt = conn
             .prepare(
                 "SELECT d.depends_on_id, t2.state
@@ -353,11 +534,16 @@ pub fn try_claim(
             }
         }
 
+        // Eager granular locking (D31 / T-11.3): acquire all (path, symbol) locks from
+        // `files_json` atomically before marking the ticket claimed. Any conflict rolls back
+        // the entire claim transaction (fail-fast).
+        acquire_manifest_locks(conn, ws, ticket_id, &t.files_json)?;
+
         conn.execute(
-            "UPDATE tickets SET state = 'claimed', owner_agent = ?1,
-                 claim_expires_at = ?2, updated_at = ?3
-             WHERE workspace_id = ?4 AND id = ?5 AND state = 'open'",
-            params![agent_id, now + lease_ms, now, ws, ticket_id],
+            "UPDATE tickets SET state = 'claimed', owner_agent = ?1, mcp_session_id = ?2,
+                 claim_expires_at = ?3, updated_at = ?4
+             WHERE workspace_id = ?5 AND id = ?6 AND state = 'open'",
+            params![agent_id, mcp_session_id, now + lease_ms, now, ws, ticket_id],
         )
         .map_err(|e| from_db(db_err(e)))?;
         audit(
@@ -368,7 +554,7 @@ pub fn try_claim(
             Some(ws),
             Some("ticket"),
             Some(ticket_id),
-            "{}",
+            &serde_json::json!({ "mcp_session_id": mcp_session_id }).to_string(),
             now,
         )?;
         get_ticket(conn, ws, ticket_id)
@@ -376,7 +562,7 @@ pub fn try_claim(
     commit_or_rollback(conn, result)
 }
 
-/// Perpanjang lease klaim; false bila tiket bukan milik agen atau sudah lepas.
+/// Extend a claim lease; false when the ticket is not owned by the agent or is no longer claimed.
 pub fn renew_lease(
     conn: &Connection,
     ws: &str,
@@ -396,11 +582,336 @@ pub fn renew_lease(
     Ok(n > 0)
 }
 
-/// Janitor (D16): lepaskan klaim kedaluwarsa; hapus tiket expired open/blocked/cancelled.
+/// Release all `ticket_locks` owned by the ticket (on commit, discard, release, or `pending`).
+pub fn release_ticket_locks(
+    conn: &Connection,
+    ws: &str,
+    ticket_id: &str,
+) -> Result<u32, TicketError> {
+    let n = conn
+        .execute(
+            "DELETE FROM ticket_locks WHERE workspace_id = ?1 AND ticket_id = ?2",
+            params![ws, ticket_id],
+        )
+        .map_err(|e| from_db(db_err(e)))?;
+    Ok(n as u32)
+}
+
+/// Move expired virtual sessions to `pending` (`pending_reason = 'expired'`),
+/// release `ticket_locks`, and propagate `pending` (`pending_reason = 'reference pending'`)
+/// to all downstream tickets in both `ticket_refs` and `ticket_dependencies` (D28).
+pub fn expire_virtual_session_to_pending(
+    conn: &Connection,
+    ws: &str,
+    ticket_id: &str,
+    now: i64,
+) -> Result<Vec<String>, TicketError> {
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|e| from_db(db_err(e)))?;
+    let result = expire_virtual_session_to_pending_inner(conn, ws, ticket_id, now);
+    commit_or_rollback(conn, result)
+}
+
+fn expire_virtual_session_to_pending_inner(
+    conn: &Connection,
+    ws: &str,
+    ticket_id: &str,
+    now: i64,
+) -> Result<Vec<String>, TicketError> {
+    let root = get_ticket(conn, ws, ticket_id)?.ok_or(TicketError::NotFound)?;
+    let root_state = TicketState::parse(&root.state).ok_or(TicketError::NotFound)?;
+    if matches!(
+        root_state,
+        TicketState::Open | TicketState::Claimed | TicketState::InProgress | TicketState::Blocked
+    ) {
+        conn.execute(
+            "UPDATE tickets SET state = 'pending', pending_reason = 'expired',
+                 claim_expires_at = NULL, updated_at = ?1
+             WHERE workspace_id = ?2 AND id = ?3",
+            params![now, ws, ticket_id],
+        )
+        .map_err(|e| from_db(db_err(e)))?;
+        release_ticket_locks(conn, ws, ticket_id)?;
+        audit(
+            conn,
+            "system",
+            None,
+            "ticket.pending",
+            Some(ws),
+            Some("ticket"),
+            Some(ticket_id),
+            r#"{"reason":"expired"}"#,
+            now,
+        )?;
+    }
+
+    let mut cascaded = Vec::new();
+    let mut visited = std::collections::HashSet::from([ticket_id.to_string()]);
+    let mut queue = std::collections::VecDeque::from([ticket_id.to_string()]);
+
+    while let Some(parent_id) = queue.pop_front() {
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT child_id FROM (
+                    SELECT ticket_id AS child_id FROM ticket_refs
+                     WHERE workspace_id = ?1 AND ref_ticket_id = ?2
+                    UNION
+                    SELECT ticket_id AS child_id FROM ticket_dependencies
+                     WHERE workspace_id = ?1 AND depends_on_id = ?2
+                 )",
+            )
+            .map_err(|e| from_db(db_err(e)))?;
+        let children: Vec<String> = stmt
+            .query_map(params![ws, parent_id], |r| r.get(0))
+            .map_err(|e| from_db(db_err(e)))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| from_db(db_err(e)))?;
+
+        for child_id in children {
+            if !visited.insert(child_id.clone()) {
+                continue;
+            }
+            let Some(child) = get_ticket(conn, ws, &child_id)? else {
+                continue;
+            };
+            let Some(st) = TicketState::parse(&child.state) else {
+                continue;
+            };
+            if matches!(
+                st,
+                TicketState::Open
+                    | TicketState::Claimed
+                    | TicketState::InProgress
+                    | TicketState::Blocked
+            ) {
+                conn.execute(
+                    "UPDATE tickets SET state = 'pending', pending_reason = 'reference pending',
+                         updated_at = ?1
+                     WHERE workspace_id = ?2 AND id = ?3",
+                    params![now, ws, child_id],
+                )
+                .map_err(|e| from_db(db_err(e)))?;
+                release_ticket_locks(conn, ws, &child_id)?;
+                insert_notice(
+                    conn,
+                    ws,
+                    &child_id,
+                    &parent_id,
+                    "",
+                    NoticeKind::PlanChanged.as_str(),
+                    &format!(
+                        "reference pending: parent ticket {parent_id} entered pending status (expired)"
+                    ),
+                    now,
+                )?;
+                audit(
+                    conn,
+                    "system",
+                    None,
+                    "ticket.pending",
+                    Some(ws),
+                    Some("ticket"),
+                    Some(&child_id),
+                    &serde_json::json!({
+                        "reason": "reference pending",
+                        "parent_ticket": parent_id,
+                    })
+                    .to_string(),
+                    now,
+                )?;
+                cascaded.push(child_id.clone());
+                queue.push_back(child_id);
+            }
+        }
+    }
+
+    Ok(cascaded)
+}
+
+/// Resume a `pending` ticket with a new validity `ttl_ms <= MAX_VIRTUAL_SESSION_TTL_MS` (180_000 ms),
+/// and automatically restore downstream `reference pending` tickets that are no longer blocked (D28).
+pub fn resume_pending_ticket(
+    conn: &Connection,
+    ws: &str,
+    ticket_id: &str,
+    agent_id: &str,
+    ttl_ms: i64,
+    now: i64,
+) -> Result<(Ticket, Vec<String>), TicketError> {
+    resume_pending_ticket_with_session(conn, ws, ticket_id, agent_id, None, ttl_ms, now)
+}
+
+#[allow(clippy::too_many_arguments)] // maps 1:1 to resume parameters + session binding
+pub fn resume_pending_ticket_with_session(
+    conn: &Connection,
+    ws: &str,
+    ticket_id: &str,
+    agent_id: &str,
+    mcp_session_id: Option<&str>,
+    ttl_ms: i64,
+    now: i64,
+) -> Result<(Ticket, Vec<String>), TicketError> {
+    if ttl_ms <= 0 || ttl_ms > MAX_VIRTUAL_SESSION_TTL_MS {
+        return Err(TicketError::Duplicate(format!(
+            "expires_in_ms must be in 1..={MAX_VIRTUAL_SESSION_TTL_MS} ms (max 3 minutes)"
+        )));
+    }
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|e| from_db(db_err(e)))?;
+    let result = (|| {
+        let t = get_ticket(conn, ws, ticket_id)?.ok_or(TicketError::NotFound)?;
+        let from = TicketState::parse(&t.state).ok_or(TicketError::NotFound)?;
+        if from != TicketState::Pending {
+            return Err(TicketError::InvalidTransition {
+                from: t.state,
+                to: "claimed".into(),
+            });
+        }
+        acquire_manifest_locks(conn, ws, ticket_id, &t.files_json)?;
+        conn.execute(
+            "UPDATE tickets SET state = 'claimed', pending_reason = '', owner_agent = ?1,
+                 mcp_session_id = COALESCE(?2, mcp_session_id),
+                 claim_expires_at = ?3, updated_at = ?4
+             WHERE workspace_id = ?5 AND id = ?6",
+            params![agent_id, mcp_session_id, now + ttl_ms, now, ws, ticket_id],
+        )
+        .map_err(|e| from_db(db_err(e)))?;
+        audit(
+            conn,
+            "oauth",
+            Some(agent_id),
+            "ticket.resume",
+            Some(ws),
+            Some("ticket"),
+            Some(ticket_id),
+            &serde_json::json!({ "ttl_ms": ttl_ms }).to_string(),
+            now,
+        )?;
+        let restored = restore_unblocked_pending_children(conn, ws, ticket_id, now)?;
+        let updated = get_ticket(conn, ws, ticket_id)?.ok_or(TicketError::NotFound)?;
+        Ok((updated, restored))
+    })();
+    commit_or_rollback(conn, result)
+}
+
+fn restore_unblocked_pending_children(
+    conn: &Connection,
+    ws: &str,
+    parent_id: &str,
+    now: i64,
+) -> Result<Vec<String>, TicketError> {
+    let mut restored = Vec::new();
+    let mut queue = std::collections::VecDeque::from([parent_id.to_string()]);
+    let mut visited = std::collections::HashSet::from([parent_id.to_string()]);
+
+    while let Some(cur_parent) = queue.pop_front() {
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT child_id FROM (
+                    SELECT ticket_id AS child_id FROM ticket_refs
+                     WHERE workspace_id = ?1 AND ref_ticket_id = ?2
+                    UNION
+                    SELECT ticket_id AS child_id FROM ticket_dependencies
+                     WHERE workspace_id = ?1 AND depends_on_id = ?2
+                 )",
+            )
+            .map_err(|e| from_db(db_err(e)))?;
+        let children: Vec<String> = stmt
+            .query_map(params![ws, cur_parent], |r| r.get(0))
+            .map_err(|e| from_db(db_err(e)))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| from_db(db_err(e)))?;
+
+        for child_id in children {
+            if !visited.insert(child_id.clone()) {
+                continue;
+            }
+            let Some(child) = get_ticket(conn, ws, &child_id)? else {
+                continue;
+            };
+            if child.state != "pending" || child.pending_reason != "reference pending" {
+                continue;
+            }
+            let still_blocked: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM (
+                        SELECT r.ref_ticket_id AS up_id FROM ticket_refs r
+                          JOIN tickets t ON t.workspace_id = r.workspace_id AND t.id = r.ref_ticket_id
+                         WHERE r.workspace_id = ?1 AND r.ticket_id = ?2 AND t.state = 'pending'
+                        UNION
+                        SELECT d.depends_on_id AS up_id FROM ticket_dependencies d
+                          JOIN tickets t ON t.workspace_id = d.workspace_id AND t.id = d.depends_on_id
+                         WHERE d.workspace_id = ?1 AND d.ticket_id = ?2 AND t.state = 'pending'
+                     )",
+                    params![ws, child_id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| from_db(db_err(e)))?;
+            if still_blocked > 0 {
+                continue;
+            }
+            let next_state = if child.owner_agent.is_some() {
+                "claimed"
+            } else {
+                "open"
+            };
+            conn.execute(
+                "UPDATE tickets SET state = ?1, pending_reason = '', updated_at = ?2
+                 WHERE workspace_id = ?3 AND id = ?4",
+                params![next_state, now, ws, child_id],
+            )
+            .map_err(|e| from_db(db_err(e)))?;
+            audit(
+                conn,
+                "system",
+                None,
+                "ticket.pending_restored",
+                Some(ws),
+                Some("ticket"),
+                Some(&child_id),
+                &serde_json::json!({ "restored_state": next_state }).to_string(),
+                now,
+            )?;
+            restored.push(child_id.clone());
+            queue.push_back(child_id);
+        }
+    }
+
+    Ok(restored)
+}
+
+/// Janitor (D16 & D28):
+/// 1. Expired virtual sessions (active `ticket_locks`) are moved to `pending` (`expired`) + reference cascade.
+/// 2. Expired regular claims are released back to `open`.
+/// 3. Expired tickets in `open`/`blocked`/`cancelled` state are deleted with audit.
 pub fn janitor_run(conn: &Connection, now: i64) -> Result<(u32, u32), TicketError> {
+    let mut virtual_expired: Vec<(String, String)> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT t.workspace_id, t.id
+                 FROM tickets t
+                 JOIN ticket_locks l ON l.workspace_id = t.workspace_id AND l.ticket_id = t.id
+                 WHERE t.claim_expires_at IS NOT NULL AND t.claim_expires_at < ?1
+                   AND t.state IN ('claimed','in_progress')",
+            )
+            .map_err(|e| from_db(db_err(e)))?;
+        let rows = stmt
+            .query_map(params![now], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| from_db(db_err(e)))?;
+        for r in rows {
+            virtual_expired.push(r.map_err(|e| from_db(db_err(e)))?);
+        }
+    }
+    let mut pending_count = 0u32;
+    for (ws, tid) in virtual_expired {
+        let cascaded = expire_virtual_session_to_pending(conn, &ws, &tid, now)?;
+        pending_count += 1 + cascaded.len() as u32;
+    }
+
     let released = conn
         .execute(
-            "UPDATE tickets SET state = 'open', owner_agent = NULL, updated_at = ?1
+            "UPDATE tickets SET state = 'open', owner_agent = NULL, mcp_session_id = NULL, claim_expires_at = NULL, updated_at = ?1
              WHERE claim_expires_at IS NOT NULL AND claim_expires_at < ?1
                AND state IN ('claimed','in_progress')",
             params![now],
@@ -414,7 +925,7 @@ pub fn janitor_run(conn: &Connection, now: i64) -> Result<(u32, u32), TicketErro
             params![now],
         )
         .map_err(|e| from_db(db_err(e)))?;
-    Ok((released as u32, deleted as u32))
+    Ok((pending_count + released as u32, deleted as u32))
 }
 
 // ---------------------------------------------------------------- dependency & lock
@@ -430,11 +941,9 @@ pub fn add_dependency(
             "dependency siklus: self-reference".into(),
         ));
     }
-    // Cek siklus: DFS dari depends_on_id; bila sampai ke ticket_id → siklus.
+    // Cycle check: DFS from depends_on_id; reaching ticket_id means a cycle.
     if has_path(conn, ws, depends_on_id, ticket_id)? {
-        return Err(TicketError::Duplicate(
-            "dependency siklus terdeteksi".into(),
-        ));
+        return Err(TicketError::Duplicate("dependency cycle detected".into()));
     }
     conn.execute(
         "INSERT INTO ticket_dependencies (workspace_id, ticket_id, depends_on_id)
@@ -444,7 +953,7 @@ pub fn add_dependency(
     .map_err(|e| match e {
         rusqlite::Error::SqliteFailure(ef, _) => match ef.code {
             rusqlite::ErrorCode::ConstraintViolation => {
-                TicketError::Duplicate("dependency duplikat atau lintas workspace".into())
+                TicketError::Duplicate("duplicate or cross-workspace dependency".into())
             }
             _ => from_db(db_err(e)),
         },
@@ -453,7 +962,7 @@ pub fn add_dependency(
     Ok(())
 }
 
-/// DFS: apakah ada jalur dependency dari `from` menuju `target`.
+/// DFS: is there a dependency path from `from` to `target`.
 fn has_path(conn: &Connection, ws: &str, from: &str, target: &str) -> Result<bool, TicketError> {
     let mut visited = std::collections::HashSet::new();
     let mut stack = vec![from.to_string()];
@@ -480,6 +989,24 @@ fn has_path(conn: &Connection, ws: &str, from: &str, target: &str) -> Result<boo
     Ok(false)
 }
 
+pub fn parse_ticket_files(files_json: &str) -> Vec<FileTarget> {
+    serde_json::from_str::<Vec<FileTarget>>(files_json).unwrap_or_default()
+}
+
+/// Eagerly acquire `ticket_locks` for every entry in `files_json` inside an active transaction.
+pub fn acquire_manifest_locks(
+    conn: &Connection,
+    ws: &str,
+    ticket_id: &str,
+    files_json: &str,
+) -> Result<(), TicketError> {
+    for target in parse_ticket_files(files_json) {
+        let sym = target.symbol.as_deref().unwrap_or("");
+        add_lock(conn, ws, ticket_id, &target.path, sym)?;
+    }
+    Ok(())
+}
+
 pub fn add_lock(
     conn: &Connection,
     ws: &str,
@@ -487,15 +1014,51 @@ pub fn add_lock(
     path: &str,
     symbol: &str,
 ) -> Result<(), TicketError> {
+    // Reject mixed whole-file vs symbol-level conflicts across different tickets:
+    // - Whole-file lock (`symbol == ""`) conflicts with ANY existing lock on `path` by another ticket.
+    // - Symbol lock (`symbol != ""`) conflicts with a whole-file lock (`""`) or the same `symbol` by another ticket.
+    let conflict_holder: Option<(String, String)> = if symbol.is_empty() {
+        conn.query_row(
+            "SELECT ticket_id, symbol FROM ticket_locks
+             WHERE workspace_id = ?1 AND path = ?2 AND ticket_id != ?3
+             LIMIT 1",
+            params![ws, path, ticket_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| from_db(db_err(e)))?
+    } else {
+        conn.query_row(
+            "SELECT ticket_id, symbol FROM ticket_locks
+             WHERE workspace_id = ?1 AND path = ?2 AND symbol IN ('', ?3) AND ticket_id != ?4
+             LIMIT 1",
+            params![ws, path, symbol, ticket_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| from_db(db_err(e)))?
+    };
+
+    if let Some((holder_tid, holder_sym)) = conflict_holder {
+        let label = if holder_sym.is_empty() {
+            path.to_string()
+        } else {
+            format!("{path}#{holder_sym}")
+        };
+        return Err(TicketError::Duplicate(format!(
+            "lock '{label}' is already held by ticket '{holder_tid}'"
+        )));
+    }
+
     conn.execute(
-        "INSERT INTO ticket_locks (workspace_id, ticket_id, path, symbol) VALUES (?1, ?2, ?3, ?4)",
+        "INSERT OR IGNORE INTO ticket_locks (workspace_id, ticket_id, path, symbol) VALUES (?1, ?2, ?3, ?4)",
         params![ws, ticket_id, path, symbol],
     )
     .map_err(|e| match e {
         rusqlite::Error::SqliteFailure(ef, _) => match ef.code {
-            rusqlite::ErrorCode::ConstraintViolation => {
-                TicketError::Duplicate(format!("lock '{path}#{symbol}' sudah dipegang tiket lain"))
-            }
+            rusqlite::ErrorCode::ConstraintViolation => TicketError::Duplicate(format!(
+                "lock '{path}#{symbol}' is already held by another ticket"
+            )),
             _ => from_db(db_err(e)),
         },
         _ => from_db(db_err(e)),
@@ -505,9 +1068,9 @@ pub fn add_lock(
 
 // ---------------------------------------------------------------- kontrak & referensi (D23)
 
-/// Set/ubah kontrak simbol. Menambah `plan_version` + `contract_mutations`
-/// tiket. Pemanggil wajib cek budget/frozen dulu (lihat `check_contract_budget`).
-/// Payload mutasi kontrak. `public_hash` kosong berarti belum tervalidasi AST.
+/// Set/change the symbol contract. Bumps `plan_version` + `contract_mutations`
+/// ticket. Caller must check budget/frozen first (see `check_contract_budget`).
+/// Contract mutation payload. An empty `public_hash` means not yet AST-validated.
 pub struct ContractWrite<'a> {
     pub symbol: &'a str,
     pub kind: &'a str,
@@ -533,8 +1096,8 @@ pub fn upsert_contract(
     upsert_contract_inner(conn, ws, ticket_id, &write, now)
 }
 
-/// Upsert kontrak dari AST: menaikkan versi **dan** menyimpan `public_hash`.
-/// Semantic gate (refactor internal tanpa bump) dikelola pemanggil lewat
+/// Upsert a contract from the AST: bumps version **and** stores `public_hash`.
+/// Semantic gate (internal refactor without bump) is handled by the caller via
 /// `contract_hash_unchanged` (D24 #3).
 pub fn upsert_contract_hashed(
     conn: &Connection,
@@ -553,8 +1116,8 @@ fn upsert_contract_inner(
     write: &ContractWrite<'_>,
     now: i64,
 ) -> Result<Contract, TicketError> {
-    // Tiga tulis (kontrak, plan_version/mutasi, audit) harus atomik: kegagalan
-    // di tengah tidak boleh meninggalkan kontrak ter-update tanpa audit/versi.
+    // Three writes (contract, plan_version/mutation, audit) must be atomic: a failure
+    // in the middle must not leave a contract updated without audit/version.
     let tx = conn
         .unchecked_transaction()
         .map_err(|e| from_db(db_err(e)))?;
@@ -563,9 +1126,9 @@ fn upsert_contract_inner(
     Ok(contract)
 }
 
-/// Inti upsert kontrak + audit tanpa manajemen transaksi. Dipakai
-/// `upsert_contract_inner` dan `commit_contract_change` (upsert + propagasi
-/// dalam satu transaksi; F2c).
+/// Contract upsert + audit core without transaction management. Used by
+/// `upsert_contract_inner` and `commit_contract_change` (upsert + propagation
+/// in one transaction; F2c).
 fn upsert_contract_tx(
     conn: &Connection,
     ws: &str,
@@ -617,10 +1180,10 @@ fn upsert_contract_tx(
     Ok(contract)
 }
 
-/// Tiket yang terakhir mengubah kontrak selain `ticket_id` — dipakai sebagai
-/// `triggered_by` oleh ping-pong breaker (D24). Deteksi berbasis riwayat audit
-/// (bukan notice, yang bisa di-ack sebelum agen sempat bermutasi): mutasi
-/// bergantian cepat antar dua tiket = indikasi ping-pong.
+/// The ticket that last changed the contract other than `ticket_id` — used as
+/// `triggered_by` by the ping-pong breaker (D24). Detection is based on audit history
+/// (not notices, which can be acked before an agent mutates): a mutation
+/// rapid alternation between two tickets = ping-pong indication.
 fn last_contract_mutator(
     conn: &Connection,
     ws: &str,
@@ -638,8 +1201,8 @@ fn last_contract_mutator(
     .map_err(|e| from_db(db_err(e)))
 }
 
-/// True bila kontrak simbol sudah tersimpan dengan `public_hash` yang sama —
-/// dasar semantic AST gate (D24 #3): refactor internal tidak menaikkan versi.
+/// True when the symbol contract is already stored with the same `public_hash` —
+/// basis of the semantic AST gate (D24 #3): an internal refactor does not bump the version.
 pub fn contract_hash_unchanged(
     conn: &Connection,
     ws: &str,
@@ -708,7 +1271,7 @@ pub fn list_contracts(
         .map_err(|e| from_db(db_err(e)))
 }
 
-/// Versi kontrak AKTUAL untuk semua ref milik tiket — dipakai
+/// CURRENT contract version for all refs owned by the ticket — used
 /// `base_versions` stale check (D24).
 pub fn current_contract_versions_for_refs(
     conn: &Connection,
@@ -739,7 +1302,7 @@ pub fn current_contract_versions_for_refs(
         .map_err(|e| from_db(db_err(e)))
 }
 
-/// Tambah referensi pemakaian; baseline = versi kontrak target saat ini.
+/// Add a usage reference; baseline = current version of the target contract.
 pub fn add_ref(
     conn: &Connection,
     ws: &str,
@@ -751,7 +1314,7 @@ pub fn add_ref(
 ) -> Result<(), TicketError> {
     if ticket_id == ref_ticket_id {
         return Err(TicketError::Duplicate(
-            "ref ke diri sendiri tidak bermakna".into(),
+            "self-reference is not meaningful".into(),
         ));
     }
     let baseline = get_ticket(conn, ws, ref_ticket_id)?
@@ -765,7 +1328,7 @@ pub fn add_ref(
     .map_err(|e| match e {
         rusqlite::Error::SqliteFailure(ef, _) => match ef.code {
             rusqlite::ErrorCode::ConstraintViolation => {
-                TicketError::Duplicate("ref duplikat atau lintas workspace".into())
+                TicketError::Duplicate("duplicate or cross-workspace ref".into())
             }
             _ => from_db(db_err(e)),
         },
@@ -786,7 +1349,7 @@ pub fn add_ref(
     Ok(())
 }
 
-/// Read-edge (D23): catat bacaan; last_version = plan_version tiket yang dibaca.
+/// Read edge (D23): record a read; last_version = plan_version of the read ticket.
 pub fn record_read(
     conn: &Connection,
     ws: &str,
@@ -808,9 +1371,9 @@ pub fn record_read(
     Ok(())
 }
 
-// ---------------------------------------------------------------- propagasi (D23)
+// ---------------------------------------------------------------- propagation (D23)
 
-/// Refs keluar milik tiket (pemakai → target) dengan state pemakai.
+/// Outgoing refs owned by the ticket (consumer → target) with consumer state.
 pub fn refs_of(conn: &Connection, ws: &str, ticket_id: &str) -> Result<Vec<RefRow>, TicketError> {
     let mut stmt = conn
         .prepare(
@@ -836,8 +1399,8 @@ pub fn refs_of(conn: &Connection, ws: &str, ticket_id: &str) -> Result<Vec<RefRo
         .map_err(|e| from_db(db_err(e)))
 }
 
-/// Refs masuk ke tiket target — siapa yang mereferensikan tiket ini
-/// (dipakai propagasi plan-hidup, D23).
+/// Incoming refs to the target ticket — who references this ticket
+/// (used by live-plan propagation, D23).
 pub fn refs_to(
     conn: &Connection,
     ws: &str,
@@ -867,7 +1430,7 @@ pub fn refs_to(
         .map_err(|e| from_db(db_err(e)))
 }
 
-/// Read-edge masuk ke tiket target (siapa yang pernah membaca).
+/// Incoming read edges to the target ticket (who has read it).
 pub fn readers_of(
     conn: &Connection,
     ws: &str,
@@ -892,7 +1455,7 @@ pub fn readers_of(
         .map_err(|e| from_db(db_err(e)))
 }
 
-/// Eksekusi aksi propagasi hasil `core::plan_propagation`.
+/// Execute propagation actions produced by `core::plan_propagation`.
 pub fn apply_propagation(
     conn: &Connection,
     ws: &str,
@@ -921,7 +1484,7 @@ pub fn apply_propagation(
                 )?;
             }
             PropagationAction::MarkUnfinished { ticket_id, reason } => {
-                // sistem menyetel unfinished (dari review/done) + notice
+                // system sets unfinished (from review/done) + notice
                 transition_inner(
                     conn,
                     ws,
@@ -961,12 +1524,12 @@ pub fn apply_propagation(
 
 // ---------------------------------------------------------------- commit kontrak (F2c)
 
-/// Commit perubahan kontrak tiket dalam **satu transaksi**: upsert kontrak +
-/// audit + propagasi (notice/`unfinished`) ke pemakai. Menutup celah audit
-/// F2c: kegagalan di antara upsert dan propagasi tidak lagi bisa menaikkan
-/// versi tanpa notice — keduanya atomik.
+/// Commit a ticket contract change in **one transaction**: upsert contract +
+/// audit + propagation (notice/`unfinished`) to users. Closes the audit
+/// F2c: a failure between upsert and propagation can no longer bump the
+/// version without a notice — both are atomic.
 ///
-/// Mengembalikan kontrak hasil dan jumlah aksi propagasi (notice + unfinished).
+/// Returns the resulting contract and the number of propagation actions (notice + unfinished).
 pub fn commit_contract_change(
     conn: &Connection,
     ws: &str,
@@ -1006,7 +1569,7 @@ pub fn commit_contract_change(
 
 // ---------------------------------------------------------------- notice
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // maps 1:1 to SQL columns / audit fields; struct adds boilerplate
 fn insert_notice(
     conn: &Connection,
     ws: &str,
@@ -1027,8 +1590,8 @@ fn insert_notice(
     Ok(id)
 }
 
-/// Eskalasi publik (D24): notice `conflict_escalation` untuk planner.
-#[allow(clippy::too_many_arguments)]
+/// Public escalation (D24): `conflict_escalation` notice for the planner.
+#[allow(clippy::too_many_arguments)] // maps 1:1 to SQL columns / audit fields; struct adds boilerplate
 pub fn insert_notice_public(
     conn: &Connection,
     ws: &str,
@@ -1042,7 +1605,7 @@ pub fn insert_notice_public(
     insert_notice(conn, ws, ticket_id, from_ticket, symbol, kind, message, now)
 }
 
-/// Notice pending untuk sekumpulan tiket (piggyback pada response tool).
+/// Pending notices for a set of tickets (piggybacked on tool responses).
 pub fn pending_notices(
     conn: &Connection,
     ws: &str,
@@ -1082,8 +1645,8 @@ pub fn pending_notices(
         .map_err(|e| from_db(db_err(e)))
 }
 
-/// Ack: agen membaca ulang plan tiket target → baseline ref di-update ke
-/// versi terbaru dan notice terkait di-ack.
+/// Ack: the agent re-reads the target ticket plan → the ref baseline is updated to the
+/// latest version and related notices are acked.
 pub fn ack_by_reading(
     conn: &Connection,
     ws: &str,
@@ -1111,9 +1674,170 @@ pub fn ack_by_reading(
     Ok(n as u32)
 }
 
+// ---------------------------------------------------------------- operator notes (D27)
+
+/// Add a correction / *early-action* note from the dashboard operator and insert
+/// `ticket_notices` (`kind = 'operator_note'`, `state = 'pending'`) for instant piggyback.
+pub fn add_ticket_note(
+    conn: &Connection,
+    ws: &str,
+    ticket_id: &str,
+    author: &str,
+    category: NoteCategory,
+    note: &str,
+    now: i64,
+) -> Result<(TicketNote, String), TicketError> {
+    if get_ticket(conn, ws, ticket_id)?.is_none() {
+        return Err(TicketError::NotFound);
+    }
+    let id = new_id("tn");
+    conn.execute(
+        "INSERT INTO ticket_notes (id, workspace_id, ticket_id, author, category, note, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![id, ws, ticket_id, author, category.as_str(), note, now],
+    )
+    .map_err(|e| from_db(db_err(e)))?;
+    let notice_id = insert_notice(
+        conn,
+        ws,
+        ticket_id,
+        "operator",
+        category.as_str(),
+        NoticeKind::OperatorNote.as_str(),
+        note,
+        now,
+    )?;
+    audit(
+        conn,
+        "user",
+        Some(author),
+        "ticket.note_added",
+        Some(ws),
+        Some("ticket"),
+        Some(ticket_id),
+        &serde_json::json!({
+            "note_id": id,
+            "category": category.as_str(),
+        })
+        .to_string(),
+        now,
+    )?;
+    let saved = TicketNote {
+        id,
+        workspace_id: ws.to_string(),
+        ticket_id: ticket_id.to_string(),
+        author: author.to_string(),
+        category: category.as_str().to_string(),
+        note: note.to_string(),
+        acked_by_agent: None,
+        acked_at: None,
+        created_at: now,
+    };
+    Ok((saved, notice_id))
+}
+
+pub fn list_ticket_notes(
+    conn: &Connection,
+    ws: &str,
+    ticket_id: &str,
+) -> Result<Vec<TicketNote>, TicketError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, workspace_id, ticket_id, author, category, note,
+                    acked_by_agent, acked_at, created_at
+             FROM ticket_notes
+             WHERE workspace_id = ?1 AND ticket_id = ?2
+             ORDER BY created_at ASC",
+        )
+        .map_err(|e| from_db(db_err(e)))?;
+    let rows = stmt
+        .query_map(params![ws, ticket_id], |r| {
+            Ok(TicketNote {
+                id: r.get(0)?,
+                workspace_id: r.get(1)?,
+                ticket_id: r.get(2)?,
+                author: r.get(3)?,
+                category: r.get(4)?,
+                note: r.get(5)?,
+                acked_by_agent: r.get(6)?,
+                acked_at: r.get(7)?,
+                created_at: r.get(8)?,
+            })
+        })
+        .map_err(|e| from_db(db_err(e)))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| from_db(db_err(e)))
+}
+
+/// Unacked operator notes for a set of tickets (piggyback `_operator_notes`).
+pub fn pending_ticket_notes(
+    conn: &Connection,
+    ws: &str,
+    ticket_ids: &[String],
+) -> Result<Vec<TicketNote>, TicketError> {
+    if ticket_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders = ticket_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    let sql = format!(
+        "SELECT id, workspace_id, ticket_id, author, category, note,
+                acked_by_agent, acked_at, created_at
+         FROM ticket_notes
+         WHERE workspace_id = ? AND ticket_id IN ({placeholders}) AND acked_at IS NULL
+         ORDER BY created_at ASC LIMIT 50"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(|e| from_db(db_err(e)))?;
+    let mut idx_params: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(ws.to_string())];
+    for t in ticket_ids {
+        idx_params.push(Box::new(t.clone()));
+    }
+    let refs: Vec<&dyn rusqlite::ToSql> = idx_params.iter().map(|b| b.as_ref()).collect();
+    let rows = stmt
+        .query_map(refs.as_slice(), |r| {
+            Ok(TicketNote {
+                id: r.get(0)?,
+                workspace_id: r.get(1)?,
+                ticket_id: r.get(2)?,
+                author: r.get(3)?,
+                category: r.get(4)?,
+                note: r.get(5)?,
+                acked_by_agent: r.get(6)?,
+                acked_at: r.get(7)?,
+                created_at: r.get(8)?,
+            })
+        })
+        .map_err(|e| from_db(db_err(e)))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| from_db(db_err(e)))
+}
+
+/// Auto-acknowledge operator notes when an agent calls `ticket.read`.
+pub fn ack_ticket_notes(
+    conn: &Connection,
+    ws: &str,
+    ticket_id: &str,
+    agent_id: &str,
+    now: i64,
+) -> Result<u32, TicketError> {
+    let n = conn
+        .execute(
+            "UPDATE ticket_notes SET acked_by_agent = ?1, acked_at = ?2
+             WHERE workspace_id = ?3 AND ticket_id = ?4 AND acked_at IS NULL",
+            params![agent_id, now, ws, ticket_id],
+        )
+        .map_err(|e| from_db(db_err(e)))?;
+    conn.execute(
+        "UPDATE ticket_notices SET state = 'acked'
+         WHERE workspace_id = ?1 AND ticket_id = ?2 AND kind = 'operator_note' AND state = 'pending'",
+        params![ws, ticket_id],
+    )
+    .map_err(|e| from_db(db_err(e)))?;
+    Ok(n as u32)
+}
+
 // ---------------------------------------------------------------- anti-livelock (D24)
 
-/// Cek budget + frozen sebelum mutasi kontrak. Error = `ERR_CONTRACT_FROZEN`.
+/// Check budget + frozen before a contract mutation. Error = `ERR_CONTRACT_FROZEN`.
 pub fn check_contract_budget(
     conn: &Connection,
     ws: &str,
@@ -1150,7 +1874,7 @@ fn now_ts() -> i64 {
         .unwrap_or(0)
 }
 
-/// Ping-pong detector: baca history mutasi dari audit dalam jendela waktu.
+/// Ping-pong detector: read mutation history from audit within a time window.
 pub fn recent_contract_mutations(
     conn: &Connection,
     ws: &str,
@@ -1193,7 +1917,7 @@ pub fn recent_contract_mutations(
     Ok(events)
 }
 
-/// Ping-pong: bekukan kedua tiket + eskalasi notice.
+/// Ping-pong: freeze both tickets + escalation notice.
 pub fn freeze_ping_pong(
     conn: &Connection,
     ws: &str,
@@ -1217,7 +1941,7 @@ pub fn freeze_ping_pong(
             "",
             NoticeKind::ConflictEscalation.as_str(),
             &format!(
-                "ping-pong terdeteksi antara {a} dan {b}: keduanya dibekukan; eskalasi ke planner/tiket induk"
+                "ping-pong detected between {a} and {b}: both frozen; escalate to planner/parent ticket"
             ),
             now,
         )?;
@@ -1274,7 +1998,7 @@ pub fn insert_tool_call(conn: &Connection, call: &ToolCall) -> Result<(), Ticket
     .map_err(|e| match e {
         rusqlite::Error::SqliteFailure(ef, _) => match ef.code {
             rusqlite::ErrorCode::ConstraintViolation => {
-                TicketError::Duplicate("idempotency_key sudah dipakai".into())
+                TicketError::Duplicate("idempotency_key already used".into())
             }
             _ => from_db(db_err(e)),
         },
@@ -1336,7 +2060,7 @@ fn row_to_tool_call(row: &rusqlite::Row) -> rusqlite::Result<ToolCall> {
 
 // ---------------------------------------------------------------- audit
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // maps 1:1 to SQL columns / audit fields; struct adds boilerplate
 pub fn audit(
     conn: &Connection,
     actor_type: &str,
@@ -1355,8 +2079,8 @@ pub fn audit(
         params![id, actor_type, actor_id, action, workspace_id, target_type, target_id, metadata_json, now],
     )
     .map(|_| ())
-    // Audit trail append-only (T10): kegagalan tulis TIDAK boleh ditelan —
-    // caller menyebarluaskan sebagai bagian dari operasi yang sedang berjalan.
+    // Append-only audit trail (T10): a write failure MUST NOT be swallowed —
+    // the caller propagates it as part of the running operation.
     .map_err(|e| crate::db::map_sql_err(e, "audit_log"))
 }
 
@@ -1383,6 +2107,7 @@ mod tests {
         let db_path = dir.join("t.db");
         let db = Db::open(&db_path).unwrap();
         migrate(&db, &db_path, &dir.join("backups"), 1_796_342_400_000).unwrap();
+        crate::db::seed_dev_workspace(db.conn()).unwrap();
         (
             dir.to_string_lossy().into_owned(),
             Arc::new(Mutex::new(db)),
@@ -1399,20 +2124,20 @@ mod tests {
     }
 
     #[test]
-    fn klaim_atomik_dua_koneksi_satu_pemenang() {
+    fn atomic_claim_two_connections_one_winner() {
         let (_dir, db, now) = setup();
         let t = with_conn(&db, |c| {
             create_ticket(c, DEFAULT_WORKSPACE, "T1", "", "[]", None, now)
         })
         .unwrap();
 
-        // Dua koneksi berbeda ke DB yang sama (dua agen).
+        // Two different connections to the same DB (two agents).
         let dir_path = std::path::PathBuf::from(&_dir);
         let db2 = Db::open(&dir_path.join("t.db")).unwrap();
         let g1 = db.lock().unwrap();
         let claimed1 =
             try_claim(g1.conn(), DEFAULT_WORKSPACE, &t.id, "agent-A", now, 30_000).unwrap();
-        assert!(claimed1.is_some(), "klaim pertama menang");
+        assert!(claimed1.is_some(), "first claim wins");
         drop(g1);
         let claimed2 = try_claim(
             db2.conn(),
@@ -1425,10 +2150,10 @@ mod tests {
         .unwrap();
         assert!(
             claimed2.is_none(),
-            "klaim ganda ditolak (kalah, bukan sukses palsu)"
+            "double claim rejected (lost, not a false success)"
         );
 
-        // state final: claimed oleh agent-A
+        // final state: claimed by agent-A
         let final_t = with_conn(&db, |c| get_ticket(c, DEFAULT_WORKSPACE, &t.id).unwrap()).unwrap();
         assert_eq!(final_t.state, "claimed");
         assert_eq!(final_t.owner_agent.as_deref(), Some("agent-A"));
@@ -1436,7 +2161,7 @@ mod tests {
     }
 
     #[test]
-    fn dependency_belum_done_memblokir_klaim() {
+    fn dependency_not_done_blocks_claim() {
         let (_dir, db, now) = setup();
         let a = with_conn(&db, |c| {
             create_ticket(c, DEFAULT_WORKSPACE, "A", "", "[]", None, now)
@@ -1454,7 +2179,7 @@ mod tests {
         let err = claimed.unwrap_err();
         assert!(matches!(err, TicketError::ClaimBlocked { .. }));
 
-        // setelah A done → B bisa diklaim
+        // after A is done → B can be claimed
         with_conn(&db, |c| {
             transition(
                 c,
@@ -1509,7 +2234,7 @@ mod tests {
     }
 
     #[test]
-    fn dependency_siklus_ditolak() {
+    fn dependency_cycle_rejected() {
         let (_dir, db, now) = setup();
         let a = with_conn(&db, |c| {
             create_ticket(c, DEFAULT_WORKSPACE, "A", "", "[]", None, now)
@@ -1522,17 +2247,17 @@ mod tests {
         with_conn(&db, |c| add_dependency(c, DEFAULT_WORKSPACE, &a.id, &b.id)).unwrap();
         let err =
             with_conn(&db, |c| add_dependency(c, DEFAULT_WORKSPACE, &b.id, &a.id)).unwrap_err();
-        assert!(matches!(err, TicketError::Duplicate(m) if m.contains("siklus")));
+        assert!(matches!(err, TicketError::Duplicate(m) if m.contains("cycle")));
     }
 
     #[test]
-    fn transisi_invalid_ditolak_dan_teraudit() {
+    fn invalid_transition_rejected_and_audited() {
         let (_dir, db, now) = setup();
         let t = with_conn(&db, |c| {
             create_ticket(c, DEFAULT_WORKSPACE, "T", "", "[]", None, now)
         })
         .unwrap();
-        // open → done langsung: tidak valid
+        // open → done directly: not valid
         let err = with_conn(&db, |c| {
             transition(
                 c,
@@ -1556,7 +2281,7 @@ mod tests {
                 TicketState::Cancelled,
                 Actor::Agent,
                 Some("x"),
-                "tidak jadi",
+                "no longer needed",
                 now,
             )
         })
@@ -1573,7 +2298,7 @@ mod tests {
     }
 
     #[test]
-    fn propagasi_kontrak_notice_dan_unfinished() {
+    fn contract_propagation_notice_and_unfinished() {
         let (_dir, db, now) = setup();
         let a = with_conn(&db, |c| {
             create_ticket(c, DEFAULT_WORKSPACE, "A", "", "[]", None, now)
@@ -1584,7 +2309,7 @@ mod tests {
         })
         .unwrap();
 
-        // B mereferensikan kontrak foo() dari A
+        // B references contract foo() from A
         with_conn(&db, |c| {
             upsert_contract(
                 c,
@@ -1602,7 +2327,7 @@ mod tests {
         })
         .unwrap();
 
-        // A berubah menjadi in_progress lalu ubah kontrak foo → v2
+        // A moves to in_progress then changes contract foo → v2
         with_conn(&db, |c| {
             transition(
                 c,
@@ -1628,7 +2353,7 @@ mod tests {
         })
         .unwrap();
 
-        // Agen A sadar di tengah kerja: plan berubah → kontrak v2 / plan v3 (D23)
+        // Agent A becomes aware mid-work: plan changes → contract v2 / plan v3 (D23)
         with_conn(&db, |c| {
             upsert_contract(
                 c,
@@ -1649,7 +2374,7 @@ mod tests {
         });
         assert_eq!(plan_v, 3);
 
-        // Propagasi: A plan v3, B sedang dikerjakan (baseline ref = plan v2) → notice
+        // Propagation: A plan v3, B is being worked on (ref baseline = plan v2) → notice
         let actions = with_conn(&db, |c| {
             let refs = refs_to(c, DEFAULT_WORKSPACE, &a.id).unwrap();
             let readers = readers_of(c, DEFAULT_WORKSPACE, &a.id).unwrap();
@@ -1676,7 +2401,7 @@ mod tests {
         assert_eq!(notices.len(), 1);
         assert_eq!(notices[0].kind, "plan_changed");
 
-        // B membaca ulang plan A → ack + baseline naik
+        // B re-reads A's plan → ack + baseline increases
         let acked = with_conn(&db, |c| {
             ack_by_reading(c, DEFAULT_WORKSPACE, &b.id, &a.id, now + 2)
         })
@@ -1690,7 +2415,7 @@ mod tests {
     }
 
     #[test]
-    fn tiket_done_yang_direferensikan_menjadi_unfinished() {
+    fn referenced_done_ticket_becomes_unfinished() {
         let (_dir, db, now) = setup();
         let a = with_conn(&db, |c| {
             create_ticket(c, DEFAULT_WORKSPACE, "A", "", "[]", None, now)
@@ -1710,7 +2435,7 @@ mod tests {
         })
         .unwrap();
 
-        // B selesai (done) sebelum A mengubah kontrak
+        // B finished (done) before A changed the contract
         with_conn(&db, |c| {
             transition(
                 c,
@@ -1758,7 +2483,7 @@ mod tests {
         })
         .unwrap();
 
-        // A mengubah kontrak foo → kontrak v2 / plan v3 (explicit propose, D23)
+        // A changes contract foo → contract v2 / plan v3 (explicit propose, D23)
         with_conn(&db, |c| {
             upsert_contract(
                 c,
@@ -1805,7 +2530,7 @@ mod tests {
     }
 
     #[test]
-    fn budget_kontrak_habis_frozen_dan_escalate() {
+    fn contract_budget_exhausted_frozen_and_escalate() {
         let (_dir, db, now) = setup();
         let t = with_conn(&db, |c| {
             create_ticket(c, DEFAULT_WORKSPACE, "T", "", "[]", None, now)
@@ -1816,7 +2541,7 @@ mod tests {
             with_conn(&db, |c| {
                 check_contract_budget(c, DEFAULT_WORKSPACE, &t.id, 2)
             })
-            .expect("budget tersedia");
+            .expect("budget available");
             with_conn(&db, |c| {
                 upsert_contract(
                     c,
@@ -1831,7 +2556,7 @@ mod tests {
             .unwrap();
         }
 
-        // budget habis → frozen
+        // budget exhausted -> frozen
         let err = with_conn(&db, |c| {
             check_contract_budget(c, DEFAULT_WORKSPACE, &t.id, 2)
         })
@@ -1842,7 +2567,7 @@ mod tests {
     }
 
     #[test]
-    fn commit_stale_check_menolak_versi_basi() {
+    fn commit_stale_check_rejects_stale_version() {
         let (_dir, db, now) = setup();
         let a = with_conn(&db, |c| {
             create_ticket(c, DEFAULT_WORKSPACE, "A", "", "[]", None, now)
@@ -1862,14 +2587,14 @@ mod tests {
         })
         .unwrap();
 
-        // B commit dengan base A v1 — cocok → tidak stale
+        // B commits with base A v1 — matches → not stale
         let stale = with_conn(&db, |c| {
             commit_stale_check(c, DEFAULT_WORKSPACE, &b.id, &[(a.id.clone(), 1)])
         })
         .unwrap();
         assert!(stale.is_empty());
 
-        // A naik ke v2; B masih klaim v1 → stale
+        // A moves to v2; B still claims v1 → stale
         with_conn(&db, |c| {
             upsert_contract(
                 c,
@@ -1891,7 +2616,7 @@ mod tests {
     }
 
     #[test]
-    fn ping_pong_dua_tiket_dibekukan() {
+    fn ping_pong_two_tickets_frozen() {
         let (_dir, db, now) = setup();
         let a = with_conn(&db, |c| {
             create_ticket(c, DEFAULT_WORKSPACE, "A", "", "[]", None, now)
@@ -1902,7 +2627,7 @@ mod tests {
         })
         .unwrap();
 
-        // 4 mutasi bergantian dalam window (audit)
+        // 4 alternating mutations within window (audit)
         for i in 0..4 {
             let (target, trigger) = if i % 2 == 0 {
                 (&a.id, &b.id)
@@ -1931,7 +2656,7 @@ mod tests {
         let pair = mcp_studio_core::tickets::detect_ping_pong(&events, 10_000, 3);
         let mut expect = [a.id.clone(), b.id.clone()];
         expect.sort();
-        let mut got = pair.expect("ping-pong harus terdeteksi");
+        let mut got = pair.expect("ping-pong must be detected");
         got.0 = got.0.clone();
         let mut gotv = [got.0, got.1];
         gotv.sort();
@@ -1947,7 +2672,7 @@ mod tests {
     }
 
     #[test]
-    fn ping_pong_terdeteksi_dari_jalur_produksi_commit_contract_change() {
+    fn ping_pong_detected_from_production_commit_contract_change_path() {
         let (_dir, db, now) = setup();
         let a = with_conn(&db, |c| {
             create_ticket(c, DEFAULT_WORKSPACE, "A", "", "[]", None, now)
@@ -1958,7 +2683,7 @@ mod tests {
         })
         .unwrap();
 
-        // 5 mutasi bergantian A,B,A,B,A lewat jalur produksi (bukan audit buatan).
+        // 5 alternating mutations A,B,A,B,A through the production path (not fabricated audit).
         let order = [&a.id, &b.id, &a.id, &b.id, &a.id];
         for (i, tid) in order.iter().enumerate() {
             let write = ContractWrite {
@@ -1979,17 +2704,17 @@ mod tests {
         .unwrap();
         assert!(
             events.iter().any(|e| e.triggered_by.is_some()),
-            "triggered_by harus tercatat dari jalur produksi: {events:?}"
+            "triggered_by must be recorded from the production path: {events:?}"
         );
         let pair = mcp_studio_core::tickets::detect_ping_pong(&events, 10_000, 3);
         assert!(
             pair.is_some(),
-            "ping-pong harus terdeteksi dari jalur produksi"
+            "ping-pong must be detected from the production path"
         );
     }
 
     #[test]
-    fn janitor_melepas_klaim_expired() {
+    fn janitor_releases_expired_claim() {
         let (_dir, db, now) = setup();
         let t = with_conn(&db, |c| {
             create_ticket(c, DEFAULT_WORKSPACE, "T", "", "[]", None, now)
@@ -2008,7 +2733,7 @@ mod tests {
     }
 
     #[test]
-    fn idempotency_key_unik() {
+    fn idempotency_key_unique() {
         let (_dir, db, now) = setup();
         let call = ToolCall {
             id: new_id("c"),
@@ -2048,13 +2773,13 @@ mod tests {
     }
 
     #[test]
-    fn lintas_workspace_ditolak_fk() {
+    fn cross_workspace_rejected_fk() {
         let (_dir, db, now) = setup();
         let t = with_conn(&db, |c| {
             create_ticket(c, DEFAULT_WORKSPACE, "T", "", "[]", None, now)
         })
         .unwrap();
-        // buat workspace kedua langsung via SQL
+        // create second workspace directly via SQL
         with_conn(&db, |c| {
             c.execute(
                 "INSERT INTO workspaces (id, slug, title, project_dir, mcp_name, mcp_version, auth_mode, created_at, updated_at)
@@ -2063,21 +2788,21 @@ mod tests {
             )
         })
         .unwrap();
-        // dependency lintas workspace ditolak FK
+        // cross-workspace dependency is rejected by FK
         let err = with_conn(&db, |c| {
             c.execute(
                 "INSERT INTO ticket_dependencies (workspace_id, ticket_id, depends_on_id)
-                 VALUES ('ws-x', 't-lain', ?1)",
+                 VALUES ('ws-x', 't-other', ?1)",
                 params![t.id],
             )
         })
         .unwrap_err();
-        // FK komposit menuntut tiket di ws-x; gagal → constraint
+        // composite FK requires the ticket in ws-x; fails → constraint
         assert!(matches!(err, rusqlite::Error::SqliteFailure(..)));
     }
 
     #[test]
-    fn semantic_gate_public_hash_menjaga_versi_saat_refactor_internal() {
+    fn semantic_gate_public_hash_preserves_version_on_internal_refactor() {
         let (_dir, db, now) = setup();
         let t = with_conn(&db, |c| {
             create_ticket(c, DEFAULT_WORKSPACE, "T", "", "[]", None, now)
@@ -2102,7 +2827,7 @@ mod tests {
         assert_eq!(v1.version, 1);
         assert_eq!(v1.public_hash, "HASH_A");
 
-        // hash sama → gate mendeteksi tidak berubah; hash beda → berubah.
+        // same hash → gate detects no change; different hash → changed.
         assert!(
             with_conn(&db, |c| {
                 contract_hash_unchanged(c, DEFAULT_WORKSPACE, &t.id, "add", "HASH_A")
@@ -2134,7 +2859,7 @@ mod tests {
         assert_eq!(v2.version, 2);
         assert_eq!(v2.public_hash, "HASH_B");
 
-        // Upsert tanpa hash (plan tanpa sumber) mereset gate → maujud kembali bump.
+        // Upsert without a hash (plan without source) resets the gate → bump becomes possible again.
         let v3 = with_conn(&db, |c| {
             upsert_contract(
                 c,
@@ -2158,23 +2883,26 @@ mod tests {
     }
 
     #[test]
-    fn upsert_kontrak_atomik_rollback_saat_audit_gagal() {
+    fn upsert_contract_atomic_rollback_when_audit_fails() {
         let (_dir, db, now) = setup();
         let t = with_conn(&db, |c| {
             create_ticket(c, DEFAULT_WORKSPACE, "T", "", "[]", None, now)
         })
         .unwrap();
 
-        // Rusak `audit_log` agar tulis audit gagal di tengah transaksi.
+        // Break `audit_log` so the audit write fails mid-transaction.
         with_conn(&db, |c| c.execute_batch("DROP TABLE audit_log;")).unwrap();
 
         let err = with_conn(&db, |c| {
             upsert_contract(c, DEFAULT_WORKSPACE, &t.id, "add", "function", "{}", now)
         })
         .unwrap_err();
-        assert!(matches!(&err, TicketError::Db(_)), "harus error DB: {err}");
+        assert!(
+            matches!(&err, TicketError::Db(_)),
+            "must be a DB error: {err}"
+        );
 
-        // Rollback: kontrak tidak tersimpan, versi/mutasi tidak berubah.
+        // Rollback: contract not stored, version/mutations unchanged.
         assert!(
             with_conn(&db, |c| get_contract(c, DEFAULT_WORKSPACE, &t.id, "add"))
                 .unwrap()
@@ -2183,12 +2911,12 @@ mod tests {
         let tk = with_conn(&db, |c| get_ticket(c, DEFAULT_WORKSPACE, &t.id))
             .unwrap()
             .unwrap();
-        assert_eq!(tk.plan_version, 1, "plan_version tidak naik");
-        assert_eq!(tk.contract_mutations, 0, "mutasi tidak tercatat");
+        assert_eq!(tk.plan_version, 1, "plan_version did not increase");
+        assert_eq!(tk.contract_mutations, 0, "mutation not recorded");
     }
 
     #[test]
-    fn commit_contract_change_satu_transaksi_dan_propagasi() {
+    fn commit_contract_change_single_transaction_and_propagation() {
         let (_dir, db, now) = setup();
         let a = with_conn(&db, |c| {
             create_ticket(c, DEFAULT_WORKSPACE, "A", "", "[]", None, now)
@@ -2199,7 +2927,7 @@ mod tests {
         })
         .unwrap();
 
-        // B mereferensikan foo() milik A.
+        // B references foo() owned by A.
         with_conn(&db, |c| {
             upsert_contract(c, DEFAULT_WORKSPACE, &a.id, "foo", "function", "{}", now)
         })
@@ -2219,8 +2947,8 @@ mod tests {
             commit_contract_change(c, DEFAULT_WORKSPACE, &a.id, &write, now + 1)
         })
         .unwrap();
-        assert_eq!(contract.version, 2, "versi kontrak naik");
-        assert!(notified >= 1, "pemakai B dinotice");
+        assert_eq!(contract.version, 2, "contract version increases");
+        assert!(notified >= 1, "user B is notified");
 
         let notices = with_conn(&db, |c| {
             pending_notices(c, DEFAULT_WORKSPACE, std::slice::from_ref(&b.id))
@@ -2231,14 +2959,14 @@ mod tests {
     }
 
     #[test]
-    fn commit_contract_change_rollback_atomik_saat_audit_gagal() {
+    fn commit_contract_change_rollback_atomic_when_audit_fails() {
         let (_dir, db, now) = setup();
         let a = with_conn(&db, |c| {
             create_ticket(c, DEFAULT_WORKSPACE, "A", "", "[]", None, now)
         })
         .unwrap();
 
-        // Rusak audit_log agar tulis audit gagal di tengah transaksi gabungan.
+        // Break audit_log so the audit write fails mid-combined-transaction.
         with_conn(&db, |c| c.execute_batch("DROP TABLE audit_log;")).unwrap();
 
         let write = ContractWrite {
@@ -2251,9 +2979,12 @@ mod tests {
             commit_contract_change(c, DEFAULT_WORKSPACE, &a.id, &write, now)
         })
         .unwrap_err();
-        assert!(matches!(err, TicketError::Db(_)), "harus error DB: {err}");
+        assert!(
+            matches!(err, TicketError::Db(_)),
+            "must be a DB error: {err}"
+        );
 
-        // Rollback: kontrak tidak tersimpan, versi/mutasi tidak berubah.
+        // Rollback: contract not stored, version/mutations unchanged.
         assert!(
             with_conn(&db, |c| get_contract(c, DEFAULT_WORKSPACE, &a.id, "foo"))
                 .unwrap()
@@ -2264,5 +2995,397 @@ mod tests {
             .unwrap();
         assert_eq!(tk.plan_version, 1);
         assert_eq!(tk.contract_mutations, 0);
+    }
+
+    #[test]
+    fn knowledge_refs_and_delete_ticket_with_audit() {
+        let (_dir, db, now) = setup();
+        let t = with_conn(&db, |c| {
+            create_ticket_with_refs(
+                c,
+                DEFAULT_WORKSPACE,
+                "Fitur Auth",
+                "desc",
+                r#"["crates/server/src/auth.rs"]"#,
+                r#"[".knowledges/features/accounts-auth.md"]"#,
+                None,
+                now,
+            )
+        })
+        .unwrap();
+        assert_eq!(
+            t.knowledge_refs_json,
+            r#"[".knowledges/features/accounts-auth.md"]"#
+        );
+
+        let snap = with_conn(&db, |c| {
+            delete_ticket_with_audit(
+                c,
+                DEFAULT_WORKSPACE,
+                &t.id,
+                "user",
+                Some("admin"),
+                "done and merged",
+                now + 10,
+            )
+        })
+        .unwrap();
+        assert_eq!(snap.id, t.id);
+        assert!(with_conn(&db, |c| get_ticket(c, DEFAULT_WORKSPACE, &t.id).unwrap()).is_none());
+        let audit_count: i64 = with_conn(&db, |c| {
+            Ok::<i64, TicketError>(
+                c.query_row(
+                    "SELECT COUNT(*) FROM audit_log WHERE workspace_id = ?1 AND action = 'ticket.delete' AND target_id = ?2",
+                    params![DEFAULT_WORKSPACE, t.id],
+                    |r| r.get(0),
+                )
+                .unwrap(),
+            )
+        })
+        .unwrap();
+        assert_eq!(audit_count, 1);
+    }
+
+    #[test]
+    fn operator_note_piggyback_and_auto_ack() {
+        let (_dir, db, now) = setup();
+        let t = with_conn(&db, |c| {
+            create_ticket(c, DEFAULT_WORKSPACE, "T", "", "[]", None, now)
+        })
+        .unwrap();
+
+        let (note, _nid) = with_conn(&db, |c| {
+            add_ticket_note(
+                c,
+                DEFAULT_WORKSPACE,
+                &t.id,
+                "operator",
+                NoteCategory::ScopeWrong,
+                "Do not modify db.rs",
+                now + 1,
+            )
+        })
+        .unwrap();
+        assert_eq!(note.category, "scope_wrong");
+
+        let pending = with_conn(&db, |c| {
+            pending_ticket_notes(c, DEFAULT_WORKSPACE, std::slice::from_ref(&t.id))
+        })
+        .unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].note, "Do not modify db.rs");
+
+        let notices = with_conn(&db, |c| {
+            pending_notices(c, DEFAULT_WORKSPACE, std::slice::from_ref(&t.id))
+        })
+        .unwrap();
+        assert!(notices.iter().any(|n| n.kind == "operator_note"));
+
+        let acked = with_conn(&db, |c| {
+            ack_ticket_notes(c, DEFAULT_WORKSPACE, &t.id, "agent-1", now + 2)
+        })
+        .unwrap();
+        assert_eq!(acked, 1);
+        assert!(
+            with_conn(&db, |c| {
+                pending_ticket_notes(c, DEFAULT_WORKSPACE, std::slice::from_ref(&t.id))
+            })
+            .unwrap()
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn virtual_session_expired_to_pending_and_reference_cascade() {
+        let (_dir, db, now) = setup();
+        let parent = with_conn(&db, |c| {
+            create_ticket(
+                c,
+                DEFAULT_WORKSPACE,
+                "Parent",
+                "",
+                r#"["src/lib.rs"]"#,
+                None,
+                now,
+            )
+        })
+        .unwrap();
+        let child_ref = with_conn(&db, |c| {
+            create_ticket(
+                c,
+                DEFAULT_WORKSPACE,
+                "ChildRef",
+                "",
+                r#"["src/app.rs"]"#,
+                None,
+                now,
+            )
+        })
+        .unwrap();
+        let child_dep = with_conn(&db, |c| {
+            create_ticket(
+                c,
+                DEFAULT_WORKSPACE,
+                "ChildDep",
+                "",
+                r#"["src/cli.rs"]"#,
+                None,
+                now,
+            )
+        })
+        .unwrap();
+
+        with_conn(&db, |c| {
+            upsert_contract(
+                c,
+                DEFAULT_WORKSPACE,
+                &parent.id,
+                "init",
+                "function",
+                "{}",
+                now,
+            )?;
+            add_ref(
+                c,
+                DEFAULT_WORKSPACE,
+                &child_ref.id,
+                &parent.id,
+                "init",
+                "",
+                now,
+            )?;
+            add_dependency(c, DEFAULT_WORKSPACE, &child_dep.id, &parent.id)?;
+            try_claim(c, DEFAULT_WORKSPACE, &parent.id, "agent-1", now, 60_000)?;
+            add_lock(c, DEFAULT_WORKSPACE, &parent.id, "src/lib.rs", "init")
+        })
+        .unwrap();
+
+        // Janitor detects an expired virtual session (has active ticket_locks) -> pending + cascade.
+        let (moved, _del) = with_conn(&db, |c| janitor_run(c, now + 70_000)).unwrap();
+        assert_eq!(moved, 3);
+
+        let p_after = with_conn(&db, |c| {
+            get_ticket(c, DEFAULT_WORKSPACE, &parent.id).unwrap()
+        })
+        .unwrap();
+        assert_eq!(p_after.state, "pending");
+        assert_eq!(p_after.pending_reason, "expired");
+
+        let cr_after = with_conn(&db, |c| {
+            get_ticket(c, DEFAULT_WORKSPACE, &child_ref.id).unwrap()
+        })
+        .unwrap();
+        assert_eq!(cr_after.state, "pending");
+        assert_eq!(cr_after.pending_reason, "reference pending");
+
+        let cd_after = with_conn(&db, |c| {
+            get_ticket(c, DEFAULT_WORKSPACE, &child_dep.id).unwrap()
+        })
+        .unwrap();
+        assert_eq!(cd_after.state, "pending");
+        assert_eq!(cd_after.pending_reason, "reference pending");
+
+        // Resume > 180_000 ms is rejected.
+        assert!(
+            with_conn(&db, |c| {
+                resume_pending_ticket(
+                    c,
+                    DEFAULT_WORKSPACE,
+                    &parent.id,
+                    "agent-1",
+                    MAX_VIRTUAL_SESSION_TTL_MS + 1,
+                    now + 71_000,
+                )
+            })
+            .is_err()
+        );
+
+        // Resume <= 180_000 ms restores the parent ticket & all descendants.
+        let (resumed, restored) = with_conn(&db, |c| {
+            resume_pending_ticket(
+                c,
+                DEFAULT_WORKSPACE,
+                &parent.id,
+                "agent-1",
+                120_000,
+                now + 72_000,
+            )
+        })
+        .unwrap();
+        assert_eq!(resumed.state, "claimed");
+        assert_eq!(restored.len(), 2);
+    }
+
+    #[test]
+    fn f11_eager_granular_locks_on_claim_and_cleanup() {
+        let (_dir, db, now) = setup();
+        let t_alpha = with_conn(&db, |c| {
+            create_ticket_with_manifest(
+                c,
+                DEFAULT_WORKSPACE,
+                "Update alpha",
+                "",
+                Some(TicketCategory::Feature),
+                r#"["src/lib.rs"]"#,
+                r#"[{"op":"update","path":"src/lib.rs","symbol":"alpha"}]"#,
+                r#"[".knowledges/plan.md"]"#,
+                None,
+                now,
+            )
+        })
+        .unwrap();
+        let t_alpha_conflict = with_conn(&db, |c| {
+            create_ticket_with_manifest(
+                c,
+                DEFAULT_WORKSPACE,
+                "Also update alpha",
+                "",
+                Some(TicketCategory::Bugfix),
+                r#"["src/lib.rs"]"#,
+                r#"[{"op":"update","path":"src/lib.rs","symbol":"alpha"}]"#,
+                r#"[".knowledges/plan.md"]"#,
+                None,
+                now,
+            )
+        })
+        .unwrap();
+        let t_beta_parallel = with_conn(&db, |c| {
+            create_ticket_with_manifest(
+                c,
+                DEFAULT_WORKSPACE,
+                "Update beta in parallel",
+                "",
+                Some(TicketCategory::Refactor),
+                r#"["src/lib.rs"]"#,
+                r#"[{"op":"update","path":"src/lib.rs","symbol":"beta"}]"#,
+                r#"[".knowledges/plan.md"]"#,
+                None,
+                now,
+            )
+        })
+        .unwrap();
+        let t_whole_file = with_conn(&db, |c| {
+            create_ticket_with_manifest(
+                c,
+                DEFAULT_WORKSPACE,
+                "Whole file rewrite",
+                "",
+                Some(TicketCategory::Cleanup),
+                r#"["src/lib.rs"]"#,
+                r#"[{"op":"update","path":"src/lib.rs"}]"#,
+                r#"[".knowledges/plan.md"]"#,
+                None,
+                now,
+            )
+        })
+        .unwrap();
+
+        // 1. Agent 1 claims t_alpha -> eagerly acquires lock `(src/lib.rs, alpha)`.
+        let c1 = with_conn(&db, |c| {
+            try_claim_with_session(
+                c,
+                DEFAULT_WORKSPACE,
+                &t_alpha.id,
+                "agent-1",
+                Some("sess-1"),
+                now + 1,
+                30_000,
+            )
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(c1.ticket_type.as_deref(), Some("feature"));
+
+        // 2. Agent 2 claiming t_alpha_conflict fails fast before opening any buffer!
+        let err_same = with_conn(&db, |c| {
+            try_claim_with_session(
+                c,
+                DEFAULT_WORKSPACE,
+                &t_alpha_conflict.id,
+                "agent-2",
+                Some("sess-2"),
+                now + 2,
+                30_000,
+            )
+        })
+        .unwrap_err();
+        assert!(matches!(err_same, TicketError::Duplicate(_)));
+        let st_conflict = with_conn(&db, |c| {
+            get_ticket(c, DEFAULT_WORKSPACE, &t_alpha_conflict.id).unwrap()
+        })
+        .unwrap();
+        assert_eq!(
+            st_conflict.state, "open",
+            "failed claim must roll back cleanly"
+        );
+
+        // 3. Agent 3 claiming whole-file lock on src/lib.rs also fails fast while alpha is locked.
+        let err_whole = with_conn(&db, |c| {
+            try_claim_with_session(
+                c,
+                DEFAULT_WORKSPACE,
+                &t_whole_file.id,
+                "agent-3",
+                Some("sess-3"),
+                now + 3,
+                30_000,
+            )
+        })
+        .unwrap_err();
+        assert!(matches!(err_whole, TicketError::Duplicate(_)));
+
+        // 4. Agent 2 claiming t_beta_parallel (different symbol on same file) succeeds!
+        let c2 = with_conn(&db, |c| {
+            try_claim_with_session(
+                c,
+                DEFAULT_WORKSPACE,
+                &t_beta_parallel.id,
+                "agent-2",
+                Some("sess-2"),
+                now + 4,
+                30_000,
+            )
+        })
+        .unwrap();
+        assert!(c2.is_some());
+
+        // 5. Releasing t_alpha & t_beta_parallel frees all locks so t_whole_file can now be claimed.
+        with_conn(&db, |c| {
+            transition(
+                c,
+                DEFAULT_WORKSPACE,
+                &t_alpha.id,
+                TicketState::Open,
+                Actor::Agent,
+                Some("agent-1"),
+                "released",
+                now + 5,
+            )?;
+            transition(
+                c,
+                DEFAULT_WORKSPACE,
+                &t_beta_parallel.id,
+                TicketState::Open,
+                Actor::Agent,
+                Some("agent-2"),
+                "released",
+                now + 5,
+            )
+        })
+        .unwrap();
+
+        let c_whole = with_conn(&db, |c| {
+            try_claim_with_session(
+                c,
+                DEFAULT_WORKSPACE,
+                &t_whole_file.id,
+                "agent-3",
+                Some("sess-3"),
+                now + 6,
+                30_000,
+            )
+        })
+        .unwrap();
+        assert!(c_whole.is_some());
     }
 }

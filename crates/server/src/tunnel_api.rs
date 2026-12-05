@@ -1,4 +1,4 @@
-//! Control Plane API untuk Tunnel, Domain & Public Access (F5: T-5.1–T-5.9;
+//! Control Plane API for Tunnel, Domain & Public Access (F5: T-5.1–T-5.9;
 //! docs/control-plane-api.md §5.7).
 
 use axum::Json;
@@ -22,27 +22,27 @@ fn map_tunnel_err(e: TunnelError) -> ApiError {
         TunnelError::InvalidProvider => ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_config",
-            "provider harus none, cloudflare, generic, atau external",
+            "provider must be none, cloudflare, generic, or external",
         ),
         TunnelError::InvalidHostname => ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_config",
-            "hostname publik tidak valid",
+            "public hostname is invalid",
         ),
         TunnelError::InvalidPublicUrl => ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_config",
-            "public_url harus URL http/https valid",
+            "public_url must be a valid http/https URL",
         ),
         TunnelError::DuplicateDomain => ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_config",
-            "hostname atau public_url sudah dipakai workspace lain",
+            "hostname or public_url is already used by another workspace",
         ),
         TunnelError::Db(_) => ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_error",
-            "kesalahan database tunnel",
+            "tunnel database error",
         ),
     }
 }
@@ -54,19 +54,33 @@ fn ensure_ws(state: &SharedState, id: &str) -> Result<workspaces::Workspace, Api
             ApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal_error",
-                "kesalahan database",
+                "database error",
             )
         })?
-        .ok_or_else(|| {
-            ApiError::new(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                "workspace tidak ditemukan",
-            )
-        })
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "workspace not found"))
 }
 
-/// `GET /api/v1/workspaces/{id}/tunnel` — config + runtime + DNS + instruksi (tanpa token).
+/// `GET /api/v1/tunnel/cloudflared/status` — detect the binary, CLI/service processes, listening ports, and `cloudflared` startup supervision.
+pub async fn cloudflared_status(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    session_from(&state, &headers, now)?;
+    let st_bg = state.clone();
+    let probe = tokio::task::spawn_blocking(move || st_bg.control.tunnels.probe_cloudflared())
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "failed to check the local cloudflared status",
+            )
+        })?;
+    Ok(Json(json!({ "data": probe })).into_response())
+}
+
+/// `GET /api/v1/workspaces/{id}/tunnel` — config + runtime + DNS + instructions (without the token).
 pub async fn tunnel_get(
     State(state): State<SharedState>,
     Path(id): Path<String>,
@@ -107,6 +121,66 @@ pub async fn tunnel_get(
     let instructions = dns_instructions(&cfg);
     let reconnects = state.control.tunnels.reconnect_count(&ws.id);
 
+    // Sync the runtime status when the `cloudflare` provider uses an external daemon (service/CLI).
+    let mut rt_status = rt
+        .as_ref()
+        .map(|r| r.runtime_status.clone())
+        .unwrap_or_else(|| "stopped".into());
+    let dns_status = rt
+        .as_ref()
+        .map(|r| r.dns_status.clone())
+        .unwrap_or_else(|| "pending".into());
+    let mut last_checked_at = rt.as_ref().and_then(|r| r.last_checked_at);
+    let mut last_error = rt.as_ref().and_then(|r| r.last_error.clone());
+
+    if cfg.provider == "cloudflare" {
+        let st_bg = state.clone();
+        if let Ok(probe) =
+            tokio::task::spawn_blocking(move || st_bg.control.tunnels.probe_cloudflared()).await
+            && (probe.service_running || probe.cli_running)
+        {
+            let listener_running = state.control.supervisor.is_running(&ws.id);
+            let (synced_status, synced_err) = if ws.auth_mode == "none" {
+                (
+                    "degraded",
+                    Some(
+                        "auth_mode is still 'none'; change it to bearer or oauth for public access"
+                            .into(),
+                    ),
+                )
+            } else if listener_running {
+                ("running", None)
+            } else {
+                ("degraded", Some("local listener is not running".into()))
+            };
+            if rt_status != synced_status || last_error != synced_err {
+                let db = mcp_studio_core::lock(&state.runtime.db);
+                if let Err(e) = tunnels::upsert_runtime(
+                    db.conn(),
+                    &tunnels::TunnelRuntime {
+                        workspace_id: ws.id.clone(),
+                        runtime_status: synced_status.to_string(),
+                        dns_status: dns_status.clone(),
+                        last_checked_at: Some(now),
+                        last_error: synced_err.clone(),
+                        updated_at: now,
+                    },
+                ) {
+                    state.control.logger.warn(
+                        "failed to sync cloudflared tunnel_runtime",
+                        &[
+                            crate::logging::field("workspace_id", &ws.id),
+                            crate::logging::field("error", &e.to_string()),
+                        ],
+                    );
+                }
+            }
+            rt_status = synced_status.to_string();
+            last_checked_at = Some(now);
+            last_error = synced_err;
+        }
+    }
+
     Ok(Json(json!({
         "data": {
             "workspace_id": ws.id,
@@ -123,10 +197,10 @@ pub async fn tunnel_get(
                 "has_token": has_token,
             },
             "runtime": {
-                "runtime_status": rt.as_ref().map(|r| r.runtime_status.as_str()).unwrap_or("stopped"),
-                "dns_status": rt.as_ref().map(|r| r.dns_status.as_str()).unwrap_or("pending"),
-                "last_checked_at": rt.as_ref().and_then(|r| r.last_checked_at),
-                "last_error": rt.as_ref().and_then(|r| r.last_error.as_deref()),
+                "runtime_status": rt_status,
+                "dns_status": dns_status,
+                "last_checked_at": last_checked_at,
+                "last_error": last_error,
                 "reconnects": reconnects,
             },
             "dns_instructions": instructions,
@@ -149,7 +223,7 @@ pub struct TunnelPutBody {
     pub trusted_proxy_cidrs: Vec<String>,
     #[serde(default)]
     pub verify_public_url: bool,
-    /// Write-only: tidak pernah dikembalikan di GET. String kosong menghapus token.
+    /// Write-only: never returned in GET. An empty string removes the token.
     pub token: Option<String>,
 }
 
@@ -157,7 +231,7 @@ fn default_health_path() -> String {
     "/health".into()
 }
 
-/// `PUT /api/v1/workspaces/{id}/tunnel` — simpan konfigurasi tunnel + token write-only.
+/// `PUT /api/v1/workspaces/{id}/tunnel` — save the tunnel configuration + a write-only token.
 pub async fn tunnel_put(
     State(state): State<SharedState>,
     Path(id): Path<String>,
@@ -169,12 +243,12 @@ pub async fn tunnel_put(
     require_csrf(&headers, &auth)?;
     let ws = ensure_ws(&state, &id)?;
 
-    // Validasi seluruh CIDR sebelum menyimpan.
+    // Validate every CIDR before saving.
     if cors::parse_cidrs(&body.trusted_proxy_cidrs).is_err() {
         return Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_config",
-            "trusted_proxy_cidrs berisi CIDR tidak valid",
+            "trusted_proxy_cidrs contains an invalid CIDR",
         ));
     }
 
@@ -208,7 +282,7 @@ pub async fn tunnel_put(
                     ApiError::new(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "secret_error",
-                        "gagal menghapus token tunnel",
+                        "failed to delete the tunnel token",
                     )
                 })?;
             } else {
@@ -227,7 +301,7 @@ pub async fn tunnel_put(
                     ApiError::new(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "secret_error",
-                        "gagal menyimpan token tunnel terenkripsi",
+                        "failed to save the encrypted tunnel token",
                     )
                 })?;
             }
@@ -246,7 +320,29 @@ pub async fn tunnel_put(
         );
     }
 
-    Ok(Json(json!({ "data": { "ok": true } })).into_response())
+    let has_host = cfg.provider != "none"
+        && cfg
+            .hostname
+            .as_deref()
+            .is_some_and(|h| !h.trim().is_empty());
+    let check_outcome = if has_host {
+        let st_bg = state.clone();
+        let ws_bg = ws.id.clone();
+        tokio::task::spawn_blocking(move || st_bg.control.tunnels.verify(&st_bg, &ws_bg, now))
+            .await
+            .ok()
+            .and_then(Result::ok)
+    } else {
+        None
+    };
+
+    Ok(Json(json!({
+        "data": {
+            "ok": true,
+            "check": check_outcome,
+        }
+    }))
+    .into_response())
 }
 
 /// `POST /api/v1/workspaces/{id}/tunnel/actions/start`
@@ -260,12 +356,12 @@ pub async fn tunnel_start(
     require_csrf(&headers, &auth)?;
     let ws = ensure_ws(&state, &id)?;
 
-    // Tolak langsung 422 bila auth_mode == 'none' (control-plane-api.md §5.7).
+    // Reject immediately with 422 when auth_mode == 'none' (control-plane-api.md §5.7).
     if ws.auth_mode == "none" {
         return Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "public_requires_auth",
-            "workspace dengan auth_mode 'none' tidak boleh diekspos publik",
+            "a workspace with auth_mode 'none' may not be exposed publicly",
         ));
     }
 
@@ -281,13 +377,13 @@ pub async fn tunnel_start(
                     &op.id,
                     "failed",
                     Some("internal_error"),
-                    Some("worker tunnel start gagal"),
+                    Some("worker tunnel start failed"),
                     now_ms(),
                 );
                 ApiError::new(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "internal_error",
-                    "worker tunnel start gagal",
+                    "worker tunnel start failed",
                 )
             })?;
     match start_res {
@@ -355,13 +451,13 @@ pub async fn tunnel_stop(
                 &op.id,
                 "failed",
                 Some("internal_error"),
-                Some("worker tunnel stop gagal"),
+                Some("worker tunnel stop failed"),
                 now_ms(),
             );
             ApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal_error",
-                "worker tunnel stop gagal",
+                "worker tunnel stop failed",
             )
         })?;
     finish_tunnel_op(&state, &op.id, "succeeded", None, None, now_ms());
@@ -395,7 +491,7 @@ pub async fn tunnel_restart(
         return Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "public_requires_auth",
-            "workspace dengan auth_mode 'none' tidak boleh diekspos publik",
+            "a workspace with auth_mode 'none' may not be exposed publicly",
         ));
     }
 
@@ -411,13 +507,13 @@ pub async fn tunnel_restart(
                     &op.id,
                     "failed",
                     Some("internal_error"),
-                    Some("worker tunnel restart gagal"),
+                    Some("worker tunnel restart failed"),
                     now_ms(),
                 );
                 ApiError::new(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "internal_error",
-                    "worker tunnel restart gagal",
+                    "worker tunnel restart failed",
                 )
             })?;
     match restart_res {
@@ -462,7 +558,7 @@ pub async fn tunnel_restart(
     }
 }
 
-/// `POST /api/v1/workspaces/{id}/tunnel/verify` — cek DNS + health publik (T-5.5).
+/// `POST /api/v1/workspaces/{id}/tunnel/verify` — check DNS + public health (T-5.5).
 pub async fn tunnel_verify(
     State(state): State<SharedState>,
     Path(id): Path<String>,
@@ -483,14 +579,14 @@ pub async fn tunnel_verify(
         ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_error",
-            "worker verifikasi tunnel gagal",
+            "worker tunnel verify failed",
         )
     })?
     .map_err(|_| {
         ApiError::new(
             StatusCode::CONFLICT,
             "tunnel_unavailable",
-            "tunnel belum dikonfigurasi",
+            "tunnel is not configured",
         )
     })?;
 
@@ -499,6 +595,8 @@ pub async fn tunnel_verify(
             "dns_status": out.dns_status,
             "resolved_ips": out.resolved_ips,
             "public_reachable": out.public_reachable,
+            "health_status": out.health_status,
+            "health_detail": out.health_detail,
             "dns_instructions": out.instructions,
         }
     }))
@@ -516,18 +614,21 @@ fn enqueue_tunnel_op(
         OperationError::Busy(_) => ApiError::new(
             StatusCode::CONFLICT,
             "workspace_busy",
-            "workspace sedang menjalankan operasi lain",
+            "workspace is running another operation",
         ),
         _ => ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_error",
-            "gagal membuat operasi tunnel",
+            "failed to create the tunnel operation",
         ),
     })?;
     if let Err(e) = operations::mark_running(db.conn(), &op.id, now) {
         state.control.logger.warn(
-            "gagal menandai operasi tunnel running",
-            &[crate::logging::field("error", &e.to_string())],
+            "failed to mark the tunnel operation as running",
+            &[
+                crate::logging::field("workspace_id", ws_id),
+                crate::logging::field("error", &e.to_string()),
+            ],
         );
     }
     Ok(op)
@@ -544,7 +645,7 @@ fn finish_tunnel_op(
     let db = mcp_studio_core::lock(&state.runtime.db);
     if let Err(e) = operations::mark_finished(db.conn(), op_id, op_state, code, msg, now) {
         state.control.logger.warn(
-            "gagal menyelesaikan operasi tunnel",
+            "failed to finish the tunnel operation",
             &[crate::logging::field("error", &e.to_string())],
         );
     }
@@ -605,12 +706,13 @@ mod tests {
         let db_path = dir.join("t.db");
         let db = mcp_studio_storage::db::Db::open(&db_path).unwrap();
         mcp_studio_storage::db::migrate(&db, &db_path, &dir.join("b"), 1).unwrap();
+        mcp_studio_storage::db::seed_dev_workspace(db.conn()).unwrap();
         let rt = ToolRuntime::new(db, 60_000);
         let cfg = Config::default();
         let logger = Arc::new(Logger::new(crate::config::Level::Error));
         let state = http::build_state(&cfg, &dir.to_string_lossy(), rt, Some("tok-1"), logger);
 
-        let h = mcp_studio_storage::accounts::hash_password("kobar-kuat-2026").unwrap();
+        let h = mcp_studio_storage::accounts::hash_password("strong-pass-2026").unwrap();
         let (tok, csrf) = {
             let db = mcp_studio_core::lock(&state.runtime.db);
             mcp_studio_storage::accounts::create_user(db.conn(), "admin", "Admin", &h, 10).unwrap();
@@ -642,12 +744,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn f5_tunnel_auth_none_ditolak_external_degraded_token_write_only_dan_cors_preflight() {
+    async fn f5_tunnel_auth_none_rejected_external_degraded_token_write_only_and_cors_preflight() {
         let (dir, state, cookie, csrf) = setup_state();
         let ws_id = mcp_studio_storage::tickets::DEFAULT_WORKSPACE;
         let app = control::router(state.clone());
 
-        // 1. Simpan config tunnel external + token rahasia (write-only)
+        // 1. Save the external tunnel config + secret token (write-only)
         let res = app
             .clone()
             .oneshot(
@@ -664,7 +766,7 @@ mod tests {
                             "hostname": "mcp.example.com",
                             "public_url": "https://mcp.example.com",
                             "trusted_proxy_cidrs": ["127.0.0.1/32"],
-                            "token": "cf-rahasia-super-999"
+                            "token": "cf-secret-super-999"
                         })
                         .to_string(),
                     ))
@@ -674,7 +776,7 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
 
-        // GET tunnel tidak pernah membocorkan plaintext token
+        // GET tunnel never leaks the plaintext token
         let res = app
             .clone()
             .oneshot(
@@ -691,9 +793,9 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         let body = read_json(res).await;
         assert_eq!(body["data"]["config"]["has_token"], true);
-        assert!(!body.to_string().contains("cf-rahasia-super-999"));
+        assert!(!body.to_string().contains("cf-secret-super-999"));
 
-        // 2. Workspace masih auth_mode='none' → start tunnel DITOLAK 422 public_requires_auth
+        // 2. Workspace is still auth_mode='none' → starting the tunnel is REJECTED 422 public_requires_auth
         let res = app
             .clone()
             .oneshot(
@@ -714,7 +816,7 @@ mod tests {
             "public_requires_auth"
         );
 
-        // 3. Ubah auth_mode → bearer, lalu start tunnel external → 202 (degraded krn listener lokal mati)
+        // 3. Change auth_mode → bearer, then start the external tunnel → 202 (degraded because the local listener is down)
         {
             let db = mcp_studio_core::lock(&state.runtime.db);
             workspaces::set_auth_mode(db.conn(), ws_id, "bearer", now_ms()).unwrap();
@@ -738,7 +840,7 @@ mod tests {
         assert_eq!(start_json["data"]["state"], "succeeded");
         assert_eq!(start_json["data"]["runtime_status"], "degraded");
 
-        // 4. Verify domain → mengembalikan dns_status + instruksi
+        // 4. Verify the domain → returns dns_status + instructions
         let res = app
             .clone()
             .oneshot(
@@ -761,9 +863,9 @@ mod tests {
                 .contains("mcp.example.com")
         );
 
-        // 5. Preflight OPTIONS /mcp ke origin public_url dijawab 204 TANPA auth + header MCP;
-        //    request POST /mcp sebenarnya tanpa token TETAP ditolak 401!
-        let mcp_app = http::mcp_router().with_state(state.clone());
+        // 5. Preflight OPTIONS /mcp to the public_url origin is answered 204 WITHOUT auth + MCP headers;
+        //    the actual POST /mcp without a token is STILL rejected 401!
+        let mcp_app = http::mcp_router(state.max_body).with_state(state.clone());
         let pre = mcp_app
             .clone()
             .oneshot(
@@ -796,7 +898,7 @@ mod tests {
                 .contains("Mcp-Session-Id")
         );
 
-        // Origin asing ditolak preflight tanpa Access-Control-Allow-Origin
+        // A foreign origin is rejected by the preflight without Access-Control-Allow-Origin
         let bad_pre = mcp_app
             .clone()
             .oneshot(
@@ -817,7 +919,7 @@ mod tests {
                 .is_none()
         );
 
-        // POST /mcp tanpa token tetap ditolak 401 meski origin sah
+        // POST /mcp without a token is still rejected 401 even with a valid origin
         let post_no_auth = mcp_app
             .oneshot(
                 Request::builder()
@@ -834,7 +936,7 @@ mod tests {
             .unwrap();
         assert_eq!(post_no_auth.status(), StatusCode::UNAUTHORIZED);
 
-        // 6. Stop tunnel
+        // 6. Stop the tunnel
         let res = app
             .oneshot(
                 Request::builder()
@@ -850,6 +952,25 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::ACCEPTED);
         assert_eq!(read_json(res).await["data"]["runtime_status"], "stopped");
+
+        // 7. Probe the local cloudflared status (binary, CLI/service processes, startup unit)
+        let res = control::router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/tunnel/cloudflared/status")
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let probe = read_json(res).await;
+        assert!(probe["data"]["installed"].is_boolean());
+        assert!(probe["data"]["any_running"].is_boolean());
+        assert!(probe["data"]["startup_service"]["configured"].is_boolean());
 
         std::fs::remove_dir_all(&dir).ok();
     }

@@ -1,11 +1,11 @@
 //! Pure Proxy / Gateway domain logic (F6: T-6.1–T-6.9):
 //! - T-6.9: SSRF guard (scheme/host/IP, blokir metadata/link-local/loopback,
-//!   batas redirect + anti-credential-leak lintas host).
-//! - T-6.1/T-6.2: Namespace tool (`<upstream>.<tool>`) & validasi nama.
-//! - T-6.3: Validasi header upstream & deteksi header sensitif.
-//! - T-6.4: Circuit breaker state machine & kebijakan retry anti-mutasi ganda.
-//! - T-6.5: Parser SSE JSON-RPC untuk bridge HTTP+SSE.
-//! - T-6.6: Cache read-only ber-TTL & bounded dengan statistik hit/miss/invalidation.
+//!   redirect limit + anti-credential-leak across hosts).
+//! - T-6.1/T-6.2: Tool namespace (`<upstream>.<tool>`) & name validation.
+//! - T-6.3: Upstream header validation & sensitive header detection.
+//! - T-6.4: Circuit breaker state machine & anti-double-mutation retry policy.
+//! - T-6.5: SSE JSON-RPC parser for the HTTP+SSE bridge.
+//! - T-6.6: Bounded TTL read-only cache with hit/miss/invalidation stats.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -40,8 +40,8 @@ const BLOCKED_METADATA_HOSTS: &[&str] = &[
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SsrfPolicy {
-    /// Hanya untuk development/test lokal: izinkan loopback/privat, namun
-    /// metadata cloud & link-local (169.254.0.0/16, fe80::/10) TETAP diblokir.
+    /// For local development/test only: allow loopback/private, but
+    /// cloud metadata & link-local (169.254.0.0/16, fe80::/10) remain BLOCKED.
     pub allow_private_dev: bool,
 }
 
@@ -65,20 +65,20 @@ pub enum SsrfError {
 impl std::fmt::Display for SsrfError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            SsrfError::InvalidUrl => write!(f, "URL upstream tidak valid"),
-            SsrfError::UnsupportedScheme => write!(f, "skema URL upstream harus http atau https"),
+            SsrfError::InvalidUrl => write!(f, "invalid upstream URL"),
+            SsrfError::UnsupportedScheme => write!(f, "upstream URL scheme must be http or https"),
             SsrfError::CredentialsInUrl => {
-                write!(f, "kredensial tidak boleh ditanam di dalam URL upstream")
+                write!(f, "credentials must not be embedded in the upstream URL")
             }
-            SsrfError::BlockedHost(r) => write!(f, "host upstream diblokir (SSRF): {r}"),
-            SsrfError::BlockedIp(r) => write!(f, "alamat IP upstream diblokir (SSRF): {r}"),
+            SsrfError::BlockedHost(r) => write!(f, "upstream host blocked (SSRF): {r}"),
+            SsrfError::BlockedIp(r) => write!(f, "upstream IP address blocked (SSRF): {r}"),
         }
     }
 }
 
 impl std::error::Error for SsrfError {}
 
-/// Parse URL sederhana `http(s)://host[:port][/path]` tanpa dependensi eksternal.
+/// Parse a simple `http(s)://host[:port][/path]` URL without external dependencies.
 pub fn parse_http_url(raw: &str) -> Result<ParsedUrl, SsrfError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
@@ -150,8 +150,8 @@ fn parse_port(s: &str) -> Result<u16, SsrfError> {
     Ok(p)
 }
 
-/// Cek apakah IP terlarang berdasarkan kebijakan SSRF (T-6.9 / threat-model T2).
-/// Link-local & metadata cloud SELALU diblokir bahkan saat `allow_private_dev = true`.
+/// Check whether an IP is forbidden by the SSRF policy (T-6.9 / threat-model T2).
+/// Link-local & cloud metadata are ALWAYS blocked even when `allow_private_dev = true`.
 pub fn check_ip_allowed(ip: IpAddr, policy: SsrfPolicy) -> Result<(), SsrfError> {
     match ip {
         IpAddr::V4(v4) => check_ipv4(v4, policy),
@@ -211,7 +211,7 @@ fn check_ipv6(ip: Ipv6Addr, policy: SsrfPolicy) -> Result<(), SsrfError> {
     Ok(())
 }
 
-/// Validasi URL upstream terhadap aturan SSRF (T-6.9).
+/// Validate an upstream URL against SSRF rules (T-6.9).
 pub fn validate_upstream_url(raw: &str, policy: SsrfPolicy) -> Result<ParsedUrl, SsrfError> {
     let parsed = parse_http_url(raw)?;
     let host = parsed.host.as_str();
@@ -244,15 +244,15 @@ pub fn validate_upstream_url(raw: &str, policy: SsrfPolicy) -> Result<ParsedUrl,
     Ok(parsed)
 }
 
-/// Kredensial (Authorization/secret header) HANYA diteruskan saat redirect bila
-/// origin (scheme + host + port) identik.
+/// Credentials (Authorization/secret header) are forwarded on redirect ONLY when
+/// the origin (scheme + host + port) is identical.
 pub fn should_forward_credentials(from: &ParsedUrl, to: &ParsedUrl) -> bool {
     from.scheme == to.scheme && from.host == to.host && from.port == to.port
 }
 
 // ------------------------------------------------------------------ Namespace
 
-/// Validasi nama upstream (`[a-z0-9][a-z0-9_-]{0,63}`, tidak boleh `ticket`).
+/// Validate an upstream name (`[a-z0-9][a-z0-9_-]{0,63}`, must not be `ticket`).
 pub fn validate_upstream_name(name: &str) -> bool {
     let s = name.trim();
     if s.is_empty() || s.len() > 64 || s == "ticket" || s == "mcp" {
@@ -267,12 +267,12 @@ pub fn validate_upstream_name(name: &str) -> bool {
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_')
 }
 
-/// Bentuk nama tool bernamespace: `<upstream>.<tool>`.
+/// Build a namespaced tool name: `<upstream>.<tool>`.
 pub fn namespace_tool(upstream_name: &str, tool_name: &str) -> String {
     format!("{upstream_name}.{tool_name}")
 }
 
-/// Pisahkan `<upstream>.<tool>` menjadi `(upstream, tool)`.
+/// Split `<upstream>.<tool>` into `(upstream, tool)`.
 pub fn split_namespaced_tool(full_name: &str) -> Option<(&str, &str)> {
     let (prefix, rest) = full_name.split_once('.')?;
     if prefix.is_empty() || rest.is_empty() {
@@ -296,7 +296,7 @@ pub fn has_crlf(val: &str) -> bool {
     val.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
 }
 
-/// Deteksi header sensitif yang WAJIB disimpan terenkripsi di tabel `secrets`.
+/// Detect sensitive headers that MUST be stored encrypted in the `secrets` table.
 pub fn is_sensitive_header_name(name: &str) -> bool {
     let lc = name.trim().to_ascii_lowercase();
     lc == "authorization"
@@ -391,8 +391,8 @@ impl CircuitBreaker {
     }
 }
 
-/// Retry HANYA diizinkan untuk tool read-only atau pemanggilan yang membawa
-/// `idempotency_key` eksplisit — mencegah efek mutasi ganda (T-6.4 / T-6.6).
+/// Retry is ONLY allowed for read-only tools or calls that carry an
+/// explicit `idempotency_key` — prevents double-mutation effects (T-6.4 / T-6.6).
 pub fn is_retryable_call(is_read_only: bool, idempotency_key: Option<&str>) -> bool {
     is_read_only || idempotency_key.is_some_and(|k| !k.trim().is_empty())
 }
@@ -525,7 +525,7 @@ impl ReadCache {
 
 // ------------------------------------------------------------------ SSE Bridge (T-6.5)
 
-/// Parse respons `text/event-stream` (HTTP+SSE) menjadi payload JSON-RPC terakhir.
+/// Parse a `text/event-stream` response (HTTP+SSE) into the last JSON-RPC payload.
 pub fn parse_sse_jsonrpc(body: &str) -> Option<Value> {
     let mut last_json: Option<Value> = None;
     let mut data_buf = String::new();
@@ -565,7 +565,7 @@ mod tests {
     }
 
     #[test]
-    fn ssrf_menolak_metadata_link_local_loopback_private_dan_kredensial() {
+    fn ssrf_rejects_metadata_link_local_loopback_private_and_credentials() {
         let prod = SsrfPolicy::default();
         let meta_v4 = u("http", "169.254.169.254", "/latest/meta-data");
         let meta_mapped = u("http", "[::ffff:169.254.169.254]", "/");
@@ -609,7 +609,7 @@ mod tests {
     }
 
     #[test]
-    fn circuit_breaker_dan_retry_guard() {
+    fn circuit_breaker_and_retry_guard() {
         let mut cb = CircuitBreaker::new(2, 5_000);
         assert!(cb.allow(1000));
         assert!(!cb.record_failure(1000));
@@ -628,7 +628,7 @@ mod tests {
     }
 
     #[test]
-    fn read_cache_ttl_invalidation_dan_sse_parser() {
+    fn read_cache_ttl_invalidation_and_sse_parser() {
         let mut cache = ReadCache::new(5_000, 16);
         let key = ReadCache::make_key("ws1", "up1", "search", &json!({"q": "rust"}));
         assert!(cache.get(&key, 1000).is_none());
@@ -645,7 +645,7 @@ mod tests {
     }
 
     #[test]
-    fn namespace_dan_header_validation() {
+    fn namespace_and_header_validation() {
         assert!(validate_upstream_name("github"));
         assert!(validate_upstream_name("jira-prod_1"));
         assert!(!validate_upstream_name("ticket"));

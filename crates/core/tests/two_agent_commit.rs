@@ -1,11 +1,11 @@
-//! Gate G2c (F2c): determinisme dua agen pada satu berkas.
+//! Gate G2c (F2c): determinism for two agents on one file.
 //!
-//! Membuktikan exit criteria F2c secara end-to-end lewat API publik editor:
-//! - simbol berbeda di berkas yang sama tergabung benar;
-//! - simbol sama ditolak (first-committer-wins + delta rebase);
-//! - trunk tidak pernah setengah jadi (baca ditahan selama quiesce);
-//! - commit berkas lain tidak tertahan;
-//! - hasil tidak bergantung urutan commit dan replay deterministik.
+//! Proves F2c exit criteria end-to-end through the editor's public API:
+//! - different symbols in the same file merge correctly;
+//! - same symbol is rejected (first-committer-wins + rebase delta);
+//! - trunk is never half-written (reads held during quiesce);
+//! - a commit on another file is not blocked;
+//! - result does not depend on commit order and replay is deterministic.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -27,9 +27,9 @@ fn temp_root(tag: &str) -> PathBuf {
     std::env::temp_dir().join(format!("mcp-g2c-{tag}-{}-{nanos}", std::process::id()))
 }
 
-/// Edit unit terhadap `TRUNK` (basis sama untuk semua tiket).
+/// Unit edit against `TRUNK` (same base for all tickets).
 fn edit(ticket: &str, block: &str, old: &str, new: &str) -> BlockEdit {
-    let start = TRUNK.find(old).expect("teks lama ada di trunk");
+    let start = TRUNK.find(old).expect("old text exists in trunk");
     BlockEdit {
         ticket_id: ticket.to_string(),
         block: block.to_string(),
@@ -47,7 +47,7 @@ fn edit_b(ticket: &str) -> BlockEdit {
     edit(ticket, "fn::b", "fn b() {}", "fn b() { B }")
 }
 
-/// Lingkungan satu skenario: proyek di disk + buffer dua tiket + pipeline.
+/// Environment for one scenario: project on disk + two ticket buffers + pipeline.
 struct Env {
     root: PathBuf,
     store: BufferStore,
@@ -100,7 +100,7 @@ impl Drop for Env {
     }
 }
 
-/// Skenario simbol berbeda: hasil akhir harus memuat kedua perubahan.
+/// Different-symbol scenario: final result must contain both changes.
 fn run_disjoint(order: [&str; 2]) -> String {
     let mut env = Env::new("disjoint");
     let mut registry: BTreeMap<String, Vec<BlockEdit>> = BTreeMap::new();
@@ -121,15 +121,15 @@ fn run_disjoint(order: [&str; 2]) -> String {
 }
 
 #[test]
-fn dua_agen_simbol_beda_tergabung_dan_urutan_independen() {
+fn two_agents_different_symbols_merged_and_order_independent() {
     let ab = run_disjoint(["t1", "t2"]);
     let ba = run_disjoint(["t2", "t1"]);
     assert_eq!(ab, "fn a() { A }\nfn b() { B }\n");
-    assert_eq!(ab, ba, "hasil tidak bergantung urutan commit");
+    assert_eq!(ab, ba, "result does not depend on commit order");
 }
 
 #[test]
-fn replay_deterministik_seratus_kali() {
+fn deterministic_replay_hundred_times() {
     let expected = "fn a() { A }\nfn b() { B }\n";
     for _ in 0..100 {
         assert_eq!(run_disjoint(["t1", "t2"]), expected);
@@ -137,7 +137,7 @@ fn replay_deterministik_seratus_kali() {
     }
 }
 
-/// Hasil skenario simbol sama: (isi akhir, pemenang, ditolak, delta).
+/// Same-symbol scenario result: (final content, winner, rejected, delta).
 fn run_same(order: [&str; 2]) -> (String, String, String, String) {
     let mut env = Env::new("same");
     let mut registry: Vec<BlockEdit> = Vec::new();
@@ -159,27 +159,27 @@ fn run_same(order: [&str; 2]) -> (String, String, String, String) {
                 rejected = ticket.to_string();
                 delta = d;
             }
-            other => panic!("hasil tak terduga: {other:?}"),
+            other => panic!("unexpected result: {other:?}"),
         }
     }
     (env.read(), winner, rejected, delta)
 }
 
 #[test]
-fn simbol_sama_first_committer_wins_dengan_delta() {
+fn same_symbol_first_committer_wins_with_delta() {
     let (content_ab, winner_ab, rejected_ab, delta_ab) = run_same(["t1", "t2"]);
-    assert_eq!(winner_ab, "t1", "commit pertama menang");
-    assert_eq!(rejected_ab, "t2", "yang kedua ditolak");
+    assert_eq!(winner_ab, "t1", "first commit wins");
+    assert_eq!(rejected_ab, "t2", "the second was rejected");
     assert_eq!(
         content_ab, "fn a() { A }\nfn b() {}\n",
-        "hanya commit pertama yang masuk trunk"
+        "only the first commit entered trunk"
     );
     assert!(
         delta_ab.contains("fn a() { A }") && delta_ab.contains("fn a() { B }"),
-        "delta memuat isi yang sudah masuk dan yang ditolak"
+        "delta contains both what entered and what was rejected"
     );
 
-    // Urutan dibalik → pemenang ikut berubah, tetap deterministik.
+    // Order reversed → the winner changes too, still deterministic.
     let (content_ba, winner_ba, rejected_ba, _) = run_same(["t2", "t1"]);
     assert_eq!(winner_ba, "t2");
     assert_eq!(rejected_ba, "t1");
@@ -187,7 +187,7 @@ fn simbol_sama_first_committer_wins_dengan_delta() {
 }
 
 #[test]
-fn quiesce_menahan_berkas_sama_dan_tidak_memblokir_berkas_lain() {
+fn quiesce_holds_same_file_and_does_not_block_other_files() {
     let root = temp_root("quiesce");
     std::fs::create_dir_all(root.join("src")).unwrap();
     std::fs::write(root.join(FILE), TRUNK).unwrap();
@@ -195,12 +195,12 @@ fn quiesce_menahan_berkas_sama_dan_tidak_memblokir_berkas_lain() {
 
     let mut pipe = CommitPipeline::new(&root, 1_000);
 
-    // t1 mulai meng-hold FILE (quiesce).
+    // t1 starts holding FILE (quiesce).
     assert!(matches!(
         pipe.gate_mut().begin(FILE, "t1", 0),
         Begin::Acquired { .. }
     ));
-    // Baca oleh agen lain pada FILE ditahan (belum melihat apa pun).
+    // Reads by other agents on FILE are held (they see nothing yet).
     assert_eq!(
         pipe.gate_mut().access(FILE, "t2", Access::Read, 1),
         AccessResult::Blocked
@@ -212,7 +212,7 @@ fn quiesce_menahan_berkas_sama_dan_tidak_memblokir_berkas_lain() {
     store.open("t2", &trunk).unwrap();
     store.begin_file("t2", FILE, TRUNK.as_bytes()).unwrap();
 
-    // Commit t2 ke FILE yang sedang di-hold → Deferred, trunk tak tersentuh.
+    // Commit t2 to the held FILE → Deferred, trunk untouched.
     let same = CommitRequest {
         ticket_id: "t2",
         path: FILE,
@@ -227,10 +227,10 @@ fn quiesce_menahan_berkas_sama_dan_tidak_memblokir_berkas_lain() {
     assert_eq!(
         std::fs::read_to_string(root.join(FILE)).unwrap(),
         TRUNK,
-        "trunk tidak setengah jadi saat hold"
+        "trunk is not half-done during hold"
     );
 
-    // Commit tiket lain ke berkas berbeda tidak tertahan oleh hold FILE.
+    // Committing other tickets to different files is not blocked by the FILE hold.
     let other_edit = {
         let base = "fn c() {}\n";
         let start = base.find("fn c() {}").unwrap();
@@ -258,13 +258,13 @@ fn quiesce_menahan_berkas_sama_dan_tidak_memblokir_berkas_lain() {
         "fn c() { C }\n"
     );
 
-    // t1 selesai: hold dilepas, akses tertahan dilanjutkan, t2 dipromosikan.
+    // t1 finishes: hold released, held access resumed, t2 promoted.
     let released = pipe.gate_mut().finish(FILE, "t1", 4);
-    assert_eq!(released.resumed.len(), 1, "baca tertahan dilanjutkan");
+    assert_eq!(released.resumed.len(), 1, "held read resumed");
     assert_eq!(released.promoted, Some("t2".to_string()));
     assert!(
         pipe.gate().is_held(FILE),
-        "hold dialihkan ke commit yang menunggu"
+        "hold transferred to the waiting commit"
     );
 
     let _ = std::fs::remove_dir_all(&root);

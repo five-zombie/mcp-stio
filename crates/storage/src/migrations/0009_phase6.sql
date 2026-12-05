@@ -1,4 +1,4 @@
--- Fase 6: Proxy / Gateway — upstream_connections & upstream_runtime (data-model.md §5.5).
+-- Phase 6: Proxy / Gateway — upstream_connections & upstream_runtime (data-model.md §5.5).
 
 CREATE TABLE IF NOT EXISTS upstream_connections (
   id             TEXT PRIMARY KEY,

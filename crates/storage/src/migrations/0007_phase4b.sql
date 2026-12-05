@@ -1,4 +1,4 @@
--- 0007_fase4b: tabel operations asinkron untuk lifecycle workspace/tunnel/diagnostik
+-- 0007_phase4b: async operations table for workspace/tunnel/diagnostics lifecycle
 -- (T-4.4, docs/data-model.md §5.3).
 
 CREATE TABLE operations (

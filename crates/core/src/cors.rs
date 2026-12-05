@@ -1,14 +1,14 @@
 //! CORS engine & Trusted Proxy CIDR evaluator (F5: T-5.6, T-5.7, T-5.8;
 //! features/tunnel-domain.md).
 //!
-//! Aturan terkunci:
-//! - Mode `off`: tidak ada header CORS.
-//! - Mode `auto`: izinkan `tunnel.public_url`; efektif `off` bila `public_url` kosong.
-//! - Mode `custom`: izinkan `allowed_origins` (plus wildcard subdomain opt-in).
-//! - `Origin: null` SELALU ditolak.
-//! - `*` + `allow_credentials: true` tidak pernah diizinkan.
-//! - Selalu kirim `Vary: Origin` saat mengevaluasi CORS.
-//! - `X-Forwarded-*` hanya dipercaya bila `peer_ip` cocok dengan CIDR tepercaya.
+//! Locked rules:
+//! - `off` mode: no CORS headers.
+//! - `auto` mode: allow `tunnel.public_url`; effectively `off` when `public_url` is empty.
+//! - `custom` mode: allow `allowed_origins` (plus optional subdomain wildcard).
+//! - `Origin: null` is ALWAYS rejected.
+//! - `*` + `allow_credentials: true` is never allowed.
+//! - Always send `Vary: Origin` when evaluating CORS.
+//! - `X-Forwarded-*` is trusted only when `peer_ip` matches a trusted CIDR.
 
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -86,8 +86,8 @@ pub struct CorsDecision {
     pub headers: Vec<(String, String)>,
 }
 
-/// Evaluasi header `Origin` untuk request normal maupun preflight `OPTIONS`.
-/// `extra_allowed_headers` memuat `require_headers` workspace agar preflight lolos.
+/// Evaluate the `Origin` header for normal requests and `OPTIONS` preflights.
+/// `extra_allowed_headers` carries workspace `require_headers` so preflights pass.
 pub fn evaluate_cors(
     cfg: &CorsConfig,
     origin: Option<&str>,
@@ -95,7 +95,7 @@ pub fn evaluate_cors(
     extra_allowed_headers: &[String],
     is_preflight: bool,
 ) -> CorsDecision {
-    // Tanpa header Origin (mis. klien non-browser / curl) → bukan request CORS browser.
+    // No Origin header (e.g. non-browser client / curl) → not a browser CORS request.
     let Some(raw_origin) = origin.map(str::trim).filter(|s| !s.is_empty()) else {
         return CorsDecision {
             allowed: true,
@@ -103,7 +103,7 @@ pub fn evaluate_cors(
         };
     };
 
-    // `Origin: null` selalu ditolak (threat model / tunnel-domain.md).
+    // `Origin: null` is always rejected (threat model / tunnel-domain.md).
     if raw_origin.eq_ignore_ascii_case("null") {
         return CorsDecision {
             allowed: false,
@@ -126,7 +126,7 @@ pub fn evaluate_cors(
                     (false, None)
                 }
             } else {
-                // Mode auto efektif off bila public_url kosong.
+                // Auto mode is effectively off when public_url is empty.
                 (false, None)
             }
         }
@@ -218,7 +218,7 @@ pub fn evaluate_cors(
     }
 }
 
-/// Ekstrak `scheme://host[:port]` dari URL publik.
+/// Extract `scheme://host[:port]` from a public URL.
 pub fn extract_origin(url: &str) -> Option<String> {
     let u = url.trim();
     let (scheme, rest) = u.split_once("://")?;
@@ -229,7 +229,7 @@ pub fn extract_origin(url: &str) -> Option<String> {
     Some(format!("{}://{}", scheme.to_ascii_lowercase(), authority))
 }
 
-/// Cocokkan `https://sub.example.com` terhadap pola `https://*.example.com`.
+/// Match `https://sub.example.com` against the pattern `https://*.example.com`.
 fn matches_subdomain_wildcard(origin: &str, pattern: &str) -> bool {
     let Some((p_scheme, p_rest)) = pattern.split_once("://") else {
         return false;
@@ -315,7 +315,7 @@ impl Cidr {
 pub fn parse_cidrs(raw: &[String]) -> Result<Vec<Cidr>, String> {
     let mut out = Vec::with_capacity(raw.len());
     for s in raw {
-        let c = Cidr::parse(s).ok_or_else(|| format!("CIDR tidak valid: '{s}'"))?;
+        let c = Cidr::parse(s).ok_or_else(|| format!("invalid CIDR: '{s}'"))?;
         out.push(c);
     }
     Ok(out)
@@ -333,8 +333,8 @@ pub struct ForwardedInfo {
     pub trusted: bool,
 }
 
-/// Resolusi header `X-Forwarded-*` HANYA jika `peer_ip` berada dalam `cidrs`.
-/// Dari sumber tak tepercaya, seluruh header forwarded diabaikan.
+/// Resolve `X-Forwarded-*` headers ONLY if `peer_ip` is within `cidrs`.
+/// From an untrusted source, all forwarded headers are ignored.
 pub fn resolve_forwarded(
     peer_ip: IpAddr,
     cidrs: &[Cidr],
@@ -378,14 +378,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cors_auto_custom_off_null_dan_mcp_headers() {
-        // Auto tanpa public_url → efektif off
+    fn cors_auto_custom_off_null_and_mcp_headers() {
+        // Auto without public_url → effectively off
         let auto_cfg = CorsConfig::default();
         let d = evaluate_cors(&auto_cfg, Some("https://mcp.example.com"), None, &[], true);
         assert!(!d.allowed);
         assert!(d.headers.iter().any(|(k, v)| k == "Vary" && v == "Origin"));
 
-        // Auto dengan public_url cocok → diizinkan + expose Mcp-Session-Id + require_headers
+        // Auto with a matching public_url → allowed + expose Mcp-Session-Id + require_headers
         let d = evaluate_cors(
             &auto_cfg,
             Some("https://mcp.example.com"),
@@ -406,7 +406,7 @@ mod tests {
             })
         );
 
-        // Origin: null selalu ditolak
+        // Origin: null is always rejected
         let custom_star = CorsConfig {
             mode: "custom".into(),
             allowed_origins: vec!["*".into()],
@@ -414,7 +414,7 @@ mod tests {
         };
         assert!(!evaluate_cors(&custom_star, Some("null"), None, &[], false).allowed);
 
-        // * + allow_credentials ditolak
+        // * + allow_credentials is rejected
         let unsafe_star = CorsConfig {
             mode: "custom".into(),
             allowed_origins: vec!["*".into()],
@@ -437,12 +437,12 @@ mod tests {
     }
 
     #[test]
-    fn trusted_proxy_cidr_ipv4_ipv6_dan_anti_spoofing() {
+    fn trusted_proxy_cidr_ipv4_ipv6_and_anti_spoofing() {
         let cidrs =
             parse_cidrs(&["10.0.0.0/8".into(), "127.0.0.1/32".into(), "::1/128".into()]).unwrap();
-        assert!(parse_cidrs(&["bukan-cidr".into()]).is_err());
+        assert!(parse_cidrs(&["not-a-cidr".into()]).is_err());
 
-        // Sumber tepercaya → header X-Forwarded-* dipakai
+        // Trusted source → X-Forwarded-* headers are used
         let trusted = resolve_forwarded(
             "10.1.2.3".parse().unwrap(),
             &cidrs,
@@ -455,7 +455,7 @@ mod tests {
         assert_eq!(trusted.proto.as_deref(), Some("https"));
         assert_eq!(trusted.host.as_deref(), Some("mcp.example.com"));
 
-        // Sumber TAK tepercaya → header X-Forwarded-* diabaikan total (anti-spoofing)
+        // UNTRUSTED source → X-Forwarded-* headers are ignored completely (anti-spoofing)
         let untrusted = resolve_forwarded(
             "198.51.100.9".parse().unwrap(),
             &cidrs,

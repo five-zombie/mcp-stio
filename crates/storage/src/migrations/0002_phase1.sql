@@ -1,7 +1,7 @@
--- 0002_phase1: MVP single-project (Fase 1).
--- Skema mengikuti .knowledges/docs/data-model.md: workspaces (dev), tickets
--- dengan plan-hidup (D23) + anti-livelock (D24), tool_calls, audit_log.
--- Tabel F3+ (sessions, api_tokens, tunnel, dst.) BELUM di sini.
+-- 0002_phase1: MVP single-project (Phase 1).
+-- Schema follows .knowledges/docs/data-model.md: workspaces (dev), tickets
+-- with live-plan (D23) + anti-livelock (D24), tool_calls, audit_log.
+-- F3+ tables (sessions, api_tokens, tunnel, etc.) are NOT here yet.
 
 CREATE TABLE workspaces (
   id                  TEXT PRIMARY KEY,
@@ -36,10 +36,6 @@ CREATE TABLE workspace_runtime (
   last_error    TEXT,
   updated_at    INTEGER NOT NULL
 );
-
--- Workspace dev untuk Fase 1 (single-project); workspace penuh datang F3.
-INSERT INTO workspaces (id, slug, title, description, project_dir, mcp_name, mcp_version, auth_mode, created_at, updated_at)
-  VALUES ('ws-dev-0001', 'dev', 'Dev workspace', 'Fase 1 default workspace', '', 'mcp-studio-dev', '0.1.0', 'none', CAST(strftime('%s','now') AS INTEGER) * 1000, CAST(strftime('%s','now') AS INTEGER) * 1000);
 
 CREATE TABLE tickets (
   id              TEXT PRIMARY KEY,
@@ -82,7 +78,7 @@ CREATE TABLE ticket_locks (
     REFERENCES tickets(workspace_id, id) ON DELETE CASCADE
 );
 
--- Kontrak simbol yang direncanakan tiket (nama, parameter, return, aturan).
+-- Symbol contracts planned by a ticket (name, parameters, return, rules).
 CREATE TABLE ticket_contracts (
   workspace_id   TEXT NOT NULL,
   ticket_id      TEXT NOT NULL,
@@ -95,13 +91,13 @@ CREATE TABLE ticket_contracts (
     REFERENCES tickets(workspace_id, id) ON DELETE CASCADE
 );
 
--- Referensi pemakaian: tiket ini MEMAKAI simbol dari tiket lain.
+-- Usage reference: this ticket USES a symbol from another ticket.
 CREATE TABLE ticket_refs (
   workspace_id     TEXT NOT NULL,
   ticket_id        TEXT NOT NULL,
   ref_ticket_id    TEXT NOT NULL,
   symbol           TEXT NOT NULL,
-  baseline_version INTEGER NOT NULL DEFAULT 1, -- versi kontrak saat deklarasi/di-ack
+  baseline_version INTEGER NOT NULL DEFAULT 1, -- contract version at declaration/ack time
   note             TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (workspace_id, ticket_id, ref_ticket_id, symbol),
   FOREIGN KEY (workspace_id, ticket_id)
@@ -110,7 +106,7 @@ CREATE TABLE ticket_refs (
     REFERENCES tickets(workspace_id, id) ON DELETE CASCADE
 );
 
--- Read-edge dinamis: siapa yang pernah membaca tiket/plan lain (D23).
+-- Dynamic read edge: who has read another ticket/plan (D23).
 CREATE TABLE ticket_reads (
   workspace_id  TEXT NOT NULL,
   reader_ticket TEXT NOT NULL,
@@ -124,7 +120,7 @@ CREATE TABLE ticket_reads (
     REFERENCES tickets(workspace_id, id) ON DELETE CASCADE
 );
 
--- Notice durable per tiket; dikirim ulang (piggyback/SSE) sampai di-ack.
+-- Durable per-ticket notice; re-delivered (piggyback/SSE) until acked.
 CREATE TABLE ticket_notices (
   id           TEXT PRIMARY KEY,
   workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,

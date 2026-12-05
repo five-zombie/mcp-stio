@@ -1,12 +1,12 @@
--- 0005_fase3c: auth workspace (F3c) — bearer token, OAuth resource server,
--- dan sesi protokol MCP. Skema mengikuti .knowledges/docs/data-model.md §5.4.
+-- 0005_phase3c: workspace auth (F3c) — bearer tokens, OAuth resource server,
+-- and MCP protocol sessions. Schema follows .knowledges/docs/data-model.md §5.4.
 --
--- Catatan:
---   * `api_tokens.token_hash` = SHA-256(token + pepper); hanya hash + `prefix`
---     yang disimpan. Token mentah hanya ada di response pembuatan.
---   * `workspace_oauth_config` menyimpan konfigurasi resource server per
---     workspace; client secret (bila ada) berada di tabel `secrets` (F3a/F5).
---   * `mcp_sessions` memisahkan sesi protokol dari sesi dashboard.
+-- Notes:
+--   * `api_tokens.token_hash` = SHA-256(token + pepper); only the hash + `prefix`
+--     are stored. The raw token exists only in the creation response.
+--   * `workspace_oauth_config` stores per-workspace resource server configuration;
+--     client secret (if any) lives in the `secrets` table (F3a/F5).
+--   * `mcp_sessions` separates protocol sessions from dashboard sessions.
 
 CREATE TABLE api_tokens (
   id            TEXT PRIMARY KEY,

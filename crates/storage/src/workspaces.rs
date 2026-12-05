@@ -1,14 +1,14 @@
-//! Model workspace penuh, konfigurasi & runtime (F3b: T-3.6, T-3.7;
+//! Full workspace model, configuration & runtime (F3b: T-3.6, T-3.7;
 //! docs/data-model.md §5.3, features/workspaces.md).
 //!
 //! Aturan:
-//! - Config ≠ runtime: keinginan operator di `workspaces`, kondisi aktual di
+//! - Config ≠ runtime: operator intent lives in `workspaces`, actual state lives in
 //!   `workspace_runtime`.
-//! - `slug` mengikuti `^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$` dan unik.
-//! - `preferred_port` None (auto-assign) atau `1024..=65535`.
-//! - `auth_mode = 'none'` hanya sah untuk host loopback (`127.0.0.1`, `::1`, `localhost`).
-//! - Menghapus workspace tidak pernah menghapus `project_dir` di disk dan tidak
-//!   menghapus `audit_log`.
+//! - `slug` follows `^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$` and is unique.
+//! - `preferred_port` is None (auto-assign) or `1024..=65535`.
+//! - `auth_mode = 'none'` is only valid for loopback hosts (`127.0.0.1`, `::1`, `localhost`).
+//! - Deleting a workspace never deletes `project_dir` on disk and never
+//!   deletes `audit_log`.
 
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -71,8 +71,9 @@ pub struct NewWorkspace {
 pub struct WorkspacePatch {
     pub title: Option<String>,
     pub description: Option<String>,
+    pub project_dir: Option<String>,
     pub host: Option<String>,
-    /// `Some(Some(p))` set port, `Some(None)` reset ke auto-assign, `None` tidak ubah.
+    /// `Some(Some(p))` sets the port, `Some(None)` resets to auto-assign, `None` leaves it unchanged.
     pub preferred_port: Option<Option<u16>>,
     pub mcp_name: Option<String>,
     pub mcp_version: Option<String>,
@@ -84,7 +85,7 @@ pub struct WorkspacePatch {
     pub ignored_paths_json: Option<String>,
 }
 
-/// Representasi ekspor config workspace — TANPA token/secret (workspaces.md).
+/// Workspace config export representation — WITHOUT tokens/secrets (workspaces.md).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceExport {
     pub slug: String,
@@ -109,6 +110,7 @@ pub struct WorkspaceExport {
 pub enum WorkspaceError {
     InvalidSlug,
     InvalidTitle,
+    ReservedTitle,
     InvalidPort,
     InvalidAuthMode,
     InsecureAuthNone,
@@ -122,22 +124,33 @@ pub enum WorkspaceError {
 impl std::fmt::Display for WorkspaceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            WorkspaceError::InvalidSlug => write!(f, "slug workspace tidak valid"),
-            WorkspaceError::InvalidTitle => write!(f, "title workspace tidak boleh kosong"),
-            WorkspaceError::InvalidPort => write!(f, "port workspace harus 1024..65535"),
+            WorkspaceError::InvalidSlug => write!(f, "workspace slug is not valid"),
+            WorkspaceError::InvalidTitle => {
+                write!(
+                    f,
+                    "workspace name must be at least {MIN_WORKSPACE_TITLE_LEN} characters"
+                )
+            }
+            WorkspaceError::ReservedTitle => {
+                write!(
+                    f,
+                    "workspace name is reserved and not allowed (mcp, mpc, pcm, mpc-studio, mcp-studio, mcp studio, studio mcp, stio mcp, mcp stio)"
+                )
+            }
+            WorkspaceError::InvalidPort => write!(f, "workspace port must be 1024..65535"),
             WorkspaceError::InvalidAuthMode => {
-                write!(f, "auth_mode harus bearer, oauth, atau none")
+                write!(f, "auth_mode must be bearer, oauth, or none")
             }
             WorkspaceError::InsecureAuthNone => {
-                write!(f, "auth_mode 'none' hanya diizinkan pada host loopback")
+                write!(f, "auth_mode 'none' is only allowed on a loopback host")
             }
             WorkspaceError::InvalidSymbolSource => {
-                write!(f, "symbol_source harus auto, treesitter, atau external")
+                write!(f, "symbol_source must be auto, treesitter, or external")
             }
-            WorkspaceError::InvalidJson => write!(f, "format JSON config tidak valid"),
-            WorkspaceError::DuplicateSlug => write!(f, "slug workspace sudah dipakai"),
-            WorkspaceError::NotFound => write!(f, "workspace tidak ditemukan"),
-            WorkspaceError::Db(m) => write!(f, "database workspace gagal: {m}"),
+            WorkspaceError::InvalidJson => write!(f, "config JSON format is not valid"),
+            WorkspaceError::DuplicateSlug => write!(f, "workspace slug is already in use"),
+            WorkspaceError::NotFound => write!(f, "workspace not found"),
+            WorkspaceError::Db(m) => write!(f, "workspace database failed: {m}"),
         }
     }
 }
@@ -151,6 +164,61 @@ fn map_ws_err(e: rusqlite::Error) -> WorkspaceError {
         DbError::Constraint => WorkspaceError::DuplicateSlug,
         other => WorkspaceError::Db(other.to_string()),
     }
+}
+
+pub const MIN_WORKSPACE_TITLE_LEN: usize = 5;
+
+const FORBIDDEN_WORKSPACE_NAMES: &[&str] = &[
+    "mcp",
+    "mpc",
+    "pcm",
+    "mpc studio",
+    "mcp studio",
+    "studio mcp",
+    "stio mcp",
+    "mcp stio",
+];
+
+fn normalize_workspace_name(raw: &str) -> (String, String) {
+    let mut spaced = String::with_capacity(raw.len());
+    let mut compact = String::with_capacity(raw.len());
+    let mut prev_sep = true;
+    for ch in raw.trim().chars() {
+        if ch.is_alphanumeric() {
+            let lower = ch.to_ascii_lowercase();
+            spaced.push(lower);
+            compact.push(lower);
+            prev_sep = false;
+        } else if !prev_sep {
+            spaced.push(' ');
+            prev_sep = true;
+        }
+    }
+    if spaced.ends_with(' ') {
+        spaced.pop();
+    }
+    (spaced, compact)
+}
+
+pub fn is_forbidden_workspace_title(title: &str) -> bool {
+    let (spaced, compact) = normalize_workspace_name(title);
+    if spaced.is_empty() {
+        return false;
+    }
+    FORBIDDEN_WORKSPACE_NAMES
+        .iter()
+        .any(|&banned| spaced == banned || compact == banned.replace(' ', ""))
+}
+
+pub fn validate_title(title: &str) -> Result<(), WorkspaceError> {
+    let trimmed = title.trim();
+    if is_forbidden_workspace_title(trimmed) {
+        return Err(WorkspaceError::ReservedTitle);
+    }
+    if trimmed.chars().count() < MIN_WORKSPACE_TITLE_LEN {
+        return Err(WorkspaceError::InvalidTitle);
+    }
+    Ok(())
 }
 
 /// `^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$` (data-model.md §2).
@@ -176,6 +244,19 @@ pub fn valid_auth_mode(mode: &str) -> bool {
 
 pub fn valid_symbol_source(s: &str) -> bool {
     matches!(s, "auto" | "treesitter" | "external")
+}
+
+/// Resolve the effective MCP server display name for a workspace.
+/// Uses the full workspace `title` when `mcp_name` is empty or still holds the
+/// legacy auto-generated `mcp-studio-{slug}` prefix.
+pub fn effective_mcp_name(mcp_name: &str, title: &str, slug: &str) -> String {
+    let trimmed = mcp_name.trim();
+    let legacy_auto = format!("mcp-studio-{slug}");
+    if trimmed.is_empty() || trimmed == legacy_auto {
+        title.trim().to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 pub fn is_loopback_host(host: &str) -> bool {
@@ -218,7 +299,7 @@ fn row_to_workspace(r: &rusqlite::Row<'_>) -> rusqlite::Result<Workspace> {
     })
 }
 
-/// Buat workspace baru + baris `workspace_runtime` awal (`stopped`) secara atomik.
+/// Create a new workspace + initial `workspace_runtime` row (`stopped`) atomically.
 pub fn create(
     conn: &Connection,
     spec: &NewWorkspace,
@@ -229,9 +310,7 @@ pub fn create(
         return Err(WorkspaceError::InvalidSlug);
     }
     let title = spec.title.trim();
-    if title.is_empty() {
-        return Err(WorkspaceError::InvalidTitle);
-    }
+    validate_title(title)?;
     if let Some(p) = spec.preferred_port
         && !valid_port(p)
     {
@@ -262,7 +341,7 @@ pub fn create(
         spec.ignored_paths_json.as_str()
     };
     let mcp_name = if spec.mcp_name.trim().is_empty() {
-        format!("mcp-studio-{slug}")
+        title.to_string()
     } else {
         spec.mcp_name.trim().to_string()
     };
@@ -320,6 +399,7 @@ pub fn create(
     match res {
         Ok(()) => conn.execute_batch("COMMIT;").map_err(map_ws_err)?,
         Err(e) => {
+            // Best-effort rollback on a transaction that already failed.
             let _ = conn.execute_batch("ROLLBACK;");
             return Err(e);
         }
@@ -355,7 +435,7 @@ pub fn list(conn: &Connection) -> Result<Vec<Workspace>, DbError> {
     Ok(out)
 }
 
-/// Temukan semua workspace yang memakai `project_dir` yang sama (peringatan konflik tulis).
+/// Find all workspaces using the same `project_dir` (write-conflict warning).
 pub fn find_by_project_dir(
     conn: &Connection,
     project_dir: &str,
@@ -374,7 +454,7 @@ pub fn find_by_project_dir(
     Ok(out)
 }
 
-/// Perbarui sebagian field konfigurasi workspace dengan validasi aturan keamanan.
+/// Update selected workspace config fields with security-rule validation.
 pub fn update(
     conn: &Connection,
     id: &str,
@@ -388,18 +468,21 @@ pub fn update(
     let title = match &patch.title {
         Some(t) => {
             let t = t.trim();
-            if t.is_empty() {
-                return Err(WorkspaceError::InvalidTitle);
-            }
+            validate_title(t)?;
             t.to_string()
         }
-        None => existing.title,
+        None => existing.title.clone(),
     };
     let description = patch
         .description
         .as_deref()
         .map(|s| s.trim().to_string())
         .unwrap_or(existing.description);
+    let project_dir = patch
+        .project_dir
+        .as_deref()
+        .map(|s| s.trim().to_string())
+        .unwrap_or(existing.project_dir);
     let host = patch
         .host
         .as_deref()
@@ -418,11 +501,27 @@ pub fn update(
         Some(None) => None,
         None => existing.preferred_port,
     };
-    let mcp_name = patch
-        .mcp_name
-        .as_deref()
-        .map(|s| s.trim().to_string())
-        .unwrap_or(existing.mcp_name);
+    let mcp_name = match patch.mcp_name.as_deref() {
+        Some(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                title.clone()
+            } else {
+                trimmed.to_string()
+            }
+        }
+        None => {
+            let legacy_auto = format!("mcp-studio-{}", existing.slug);
+            if existing.mcp_name.trim().is_empty()
+                || existing.mcp_name == existing.title
+                || existing.mcp_name == legacy_auto
+            {
+                title.clone()
+            } else {
+                existing.mcp_name
+            }
+        }
+    };
     let mcp_version = patch
         .mcp_version
         .as_deref()
@@ -452,15 +551,16 @@ pub fn update(
 
     conn.execute(
         "UPDATE workspaces
-            SET title = ?2, description = ?3, host = ?4, preferred_port = ?5,
-                mcp_name = ?6, mcp_version = ?7, mcp_instructions = ?8,
-                enabled = ?9, auto_start = ?10, maintenance = ?11,
-                symbol_source = ?12, ignored_paths_json = ?13, updated_at = ?14
+            SET title = ?2, description = ?3, project_dir = ?4, host = ?5, preferred_port = ?6,
+                mcp_name = ?7, mcp_version = ?8, mcp_instructions = ?9,
+                enabled = ?10, auto_start = ?11, maintenance = ?12,
+                symbol_source = ?13, ignored_paths_json = ?14, updated_at = ?15
           WHERE id = ?1",
         params![
             id,
             title,
             description,
+            project_dir,
             host,
             preferred_port,
             mcp_name,
@@ -481,12 +581,12 @@ pub fn update(
         .ok_or(WorkspaceError::NotFound)
 }
 
-/// Hapus workspace (cascade runtime/tokens/tickets; `audit_log` tetap utuh;
-/// direktori proyek di disk tidak pernah disentuh).
+/// Delete workspace (cascade runtime/tokens/tickets; `audit_log` remains intact;
+/// the project directory on disk is never touched).
 pub fn delete(conn: &Connection, id: &str) -> Result<bool, DbError> {
     conn.execute_batch("BEGIN IMMEDIATE;").map_err(map)?;
     let res = (|| -> Result<bool, DbError> {
-        // Bersihkan seluruh secret polimorfik milik workspace & upstream-nya (data-model.md §5.5).
+        // Clean up all polymorphic secrets owned by the workspace & its upstreams (data-model.md §5.5).
         conn.execute(
             "DELETE FROM secrets
               WHERE (owner_type IN ('tunnel', 'workspace_oauth') AND owner_id = ?1)
@@ -506,14 +606,14 @@ pub fn delete(conn: &Connection, id: &str) -> Result<bool, DbError> {
             Ok(deleted)
         }
         Err(e) => {
-            // Rollback best-effort pada transaksi yang sudah gagal.
+            // Best-effort rollback on a transaction that already failed.
             let _ = conn.execute_batch("ROLLBACK;");
             Err(e)
         }
     }
 }
 
-/// Ganti header response + header wajib masuk. `None` tidak mengubah kolom.
+/// Replace response headers + required inbound headers. `None` leaves columns unchanged.
 pub fn set_headers(
     conn: &Connection,
     id: &str,
@@ -618,9 +718,9 @@ pub fn upsert_runtime(conn: &Connection, rt: &WorkspaceRuntime) -> Result<(), Db
     Ok(())
 }
 
-/// Rekonsiliasi runtime saat boot (data-model.md §3): listener yang tersisa
-/// `running`/`starting`/`stopping`/`degraded` dari proses sebelumnya ditandai
-/// `stopped` agar dashboard tidak menampilkan state palsu.
+/// Reconcile runtime on boot (data-model.md §3): listeners left in
+/// `running`/`starting`/`stopping`/`degraded` from the previous process are marked
+/// `stopped` so the dashboard does not show a false state.
 pub fn reconcile_runtime_on_boot(conn: &Connection, now: i64) -> Result<usize, DbError> {
     conn.execute(
         "UPDATE workspace_runtime
@@ -631,8 +731,8 @@ pub fn reconcile_runtime_on_boot(conn: &Connection, now: i64) -> Result<usize, D
     .map_err(map)
 }
 
-/// Clone workspace (T-4.14): menduplikasi config aman dengan slug/port baru,
-/// status awal `stopped`, `auto_start = false`, dan TANPA token/secret/OAuth.
+/// Clone workspace (T-4.14): duplicates safe config with a new slug/port,
+/// initial status `stopped`, `auto_start = false`, and WITHOUT tokens/secrets/OAuth.
 pub fn clone_workspace(
     conn: &Connection,
     source_id: &str,
@@ -671,14 +771,24 @@ pub fn clone_workspace(
         }
     };
 
+    let clone_title = format!("{} (Copy)", src.title);
+    let legacy_auto = format!("mcp-studio-{}", src.slug);
+    let clone_mcp_name = if src.mcp_name.trim().is_empty()
+        || src.mcp_name == src.title
+        || src.mcp_name == legacy_auto
+    {
+        clone_title.clone()
+    } else {
+        src.mcp_name.clone()
+    };
     let spec = NewWorkspace {
         slug,
-        title: format!("{} (Copy)", src.title),
+        title: clone_title,
         description: src.description.clone(),
         project_dir: src.project_dir.clone(),
         host: src.host.clone(),
         preferred_port: new_port,
-        mcp_name: src.mcp_name.clone(),
+        mcp_name: clone_mcp_name,
         mcp_version: src.mcp_version.clone(),
         mcp_instructions: src.mcp_instructions.clone(),
         auth_mode: src.auth_mode.clone(),
@@ -688,7 +798,7 @@ pub fn clone_workspace(
     };
 
     let created = create(conn, &spec, now)?;
-    // Salin header & CORS non-secret (token & secret TIDAK disalin).
+    // Copy non-secret headers & CORS (tokens & secrets are NOT copied); returned booleans unused, errors propagate via `?`.
     let _ = set_headers(
         conn,
         &created.id,
@@ -697,6 +807,7 @@ pub fn clone_workspace(
         now,
     )
     .map_err(|e| WorkspaceError::Db(e.to_string()))?;
+    // Returned boolean unused; DB errors propagate via `?`.
     let _ = set_cors(conn, &created.id, &src.cors_json, now)
         .map_err(|e| WorkspaceError::Db(e.to_string()))?;
 
@@ -705,7 +816,7 @@ pub fn clone_workspace(
         .ok_or(WorkspaceError::NotFound)
 }
 
-/// Ekspor config workspace tanpa secret/token (aman untuk version control).
+/// Export workspace config without secrets/tokens (safe for version control).
 pub fn export_config(ws: &Workspace) -> WorkspaceExport {
     WorkspaceExport {
         slug: ws.slug.clone(),
@@ -744,6 +855,7 @@ mod tests {
         let db_path = dir.join("t.db");
         let db = crate::db::Db::open(&db_path).unwrap();
         crate::db::migrate(&db, &db_path, &dir.join("b"), 1).unwrap();
+        crate::db::seed_dev_workspace(db.conn()).unwrap();
         (dir, rusqlite::Connection::open(&db_path).unwrap())
     }
 
@@ -766,7 +878,7 @@ mod tests {
     }
 
     #[test]
-    fn get_dan_update_field_aman() {
+    fn get_and_update_safe_field() {
         let (dir, c) = conn();
         let ws = get(&c, crate::tickets::DEFAULT_WORKSPACE).unwrap().unwrap();
         assert_eq!(ws.auth_mode, "none");
@@ -784,13 +896,13 @@ mod tests {
         assert_eq!(ws2.auth_mode, "bearer");
         assert_eq!(ws2.ignored_paths_json, r#"[".env"]"#);
 
-        assert!(!set_cors(&c, "tidak-ada", "{}", 8).unwrap());
-        assert!(get(&c, "tidak-ada").unwrap().is_none());
+        assert!(!set_cors(&c, "does-not-exist", "{}", 8).unwrap());
+        assert!(get(&c, "does-not-exist").unwrap().is_none());
         std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
-    fn create_validasi_update_runtime_dan_delete() {
+    fn create_validate_update_runtime_and_delete() {
         let (dir, c) = conn();
 
         // validasi slug/port/auth_none
@@ -815,7 +927,7 @@ mod tests {
             WorkspaceError::InsecureAuthNone
         );
 
-        // create sah + runtime awal stopped
+        // create allowed + initial runtime stopped
         let ws = create(&c, &sample_spec("alpha", "/tmp/proj-a"), 100).unwrap();
         assert_eq!(ws.slug, "alpha");
         assert_eq!(ws.preferred_port, Some(9850));
@@ -825,13 +937,13 @@ mod tests {
         assert_eq!(rt.status, "stopped");
         assert_eq!(rt.actual_port, None);
 
-        // slug duplikat ditolak
+        // duplicate slug rejected
         assert_eq!(
             create(&c, &sample_spec("alpha", "/tmp/proj-a2"), 101).unwrap_err(),
             WorkspaceError::DuplicateSlug
         );
 
-        // dua workspace di project_dir sama terdeteksi
+        // two workspaces on the same project_dir detected
         let ws2 = create(&c, &sample_spec("beta", "/tmp/proj-a"), 102).unwrap();
         assert_eq!(find_by_project_dir(&c, "/tmp/proj-a").unwrap().len(), 2);
 
@@ -849,10 +961,69 @@ mod tests {
         )
         .unwrap();
         assert_eq!(updated.title, "Alpha V2");
+        // Explicit custom mcp_name is preserved across title rename
+        assert_eq!(updated.mcp_name, "mcp-alpha");
+
+        // Workspace created with empty mcp_name defaults to full workspace title and follows renames
+        let mut auto_spec = sample_spec("my-app", "/tmp/proj-auto");
+        auto_spec.title = "My Full Workspace Name".into();
+        auto_spec.mcp_name = String::new();
+        let ws_auto = create(&c, &auto_spec, 210).unwrap();
+        assert_eq!(ws_auto.mcp_name, "My Full Workspace Name");
+        let ws_auto_renamed = update(
+            &c,
+            &ws_auto.id,
+            &WorkspacePatch {
+                title: Some("Renamed Workspace Full".into()),
+                ..Default::default()
+            },
+            220,
+        )
+        .unwrap();
+        assert_eq!(ws_auto_renamed.mcp_name, "Renamed Workspace Full");
+        assert_eq!(
+            effective_mcp_name("mcp-studio-mcp", "Woo Commerce MCP", "mcp"),
+            "Woo Commerce MCP"
+        );
+
+        // Forbidden names & minimum length (5 chars)
+        for banned in [
+            "mcp",
+            "MCP",
+            "mpc",
+            "pcm",
+            "mpc-studio",
+            "mcp-studio",
+            "MCP Studio",
+            "mcp studio",
+            "studio mcp",
+            "studio-mcp",
+            "stio mcp",
+            "stio-mcp",
+            "mcp stio",
+            "mcp-stio",
+        ] {
+            let mut bad = sample_spec("valid-slug", "/tmp/proj-banned");
+            bad.title = banned.into();
+            assert_eq!(
+                create(&c, &bad, 230).unwrap_err(),
+                WorkspaceError::ReservedTitle,
+                "expected ReservedTitle for '{banned}'"
+            );
+        }
+        for short in ["", "   ", "ab", "app1"] {
+            let mut bad = sample_spec("valid-slug-short", "/tmp/proj-short");
+            bad.title = short.into();
+            assert_eq!(
+                create(&c, &bad, 231).unwrap_err(),
+                WorkspaceError::InvalidTitle,
+                "expected InvalidTitle for '{short}'"
+            );
+        }
         assert_eq!(updated.preferred_port, Some(9900));
         assert!(updated.maintenance);
 
-        // runtime update & reconcile saat boot
+        // runtime update & reconcile at boot
         upsert_runtime(
             &c,
             &WorkspaceRuntime {
@@ -871,12 +1042,12 @@ mod tests {
         assert_eq!(rt2.status, "stopped");
         assert_eq!(rt2.actual_port, None);
 
-        // export tanpa secret
+        // export without secret
         let exp = export_config(&updated);
         assert_eq!(exp.slug, "alpha");
         assert_eq!(exp.preferred_port, Some(9900));
 
-        // delete menghapus workspace + runtime, tidak menyentuh workspace lain
+        // delete removes workspace + runtime, does not touch other workspaces
         assert!(delete(&c, &ws.id).unwrap());
         assert!(get(&c, &ws.id).unwrap().is_none());
         assert!(get_runtime(&c, &ws.id).unwrap().is_none());

@@ -1,8 +1,8 @@
-//! Lapisan abstraksi IO untuk Zig 0.17 std.Io (T-0.1).
+//! IO abstraction layer for Zig 0.17 std.Io (T-0.1).
 //!
-//! Semua file/socket/clock/random lewat sini supaya sisa modul tidak
-//! menyentuh API std yang berubah cepat antar versi. Threaded Io datang
-//! dari `std.process.Init.io` (runtime) atau `std.testing.io` (test).
+//! All file/socket/clock/random access goes through here so the rest of the modules
+//! do not touch std APIs that change quickly between versions. Threaded Io comes
+//! from `std.process.Init.io` (runtime) or `std.testing.io` (tests).
 
 const std = @import("std");
 
@@ -13,7 +13,7 @@ pub const Ctx = struct {
         return .{ .io = io };
     }
 
-    /// Wall-clock epoch ms (jam nyata, UTC).
+    /// Wall-clock epoch ms (real clock, UTC).
     pub fn nowMs(self: Ctx) i64 {
         const ts = std.Io.Timestamp.now(self.io, .real);
         return @intCast(@divFloor(ts.nanoseconds, std.time.ns_per_ms));
@@ -59,7 +59,7 @@ pub const Ctx = struct {
         d.close(self.io);
     }
 
-    /// Mode file (lower 9 bit) bila ada; null bila tidak ada.
+    /// File mode (lower 9 bits) if present; null if not present.
     pub fn fileMode(self: Ctx, path: []const u8) !?u32 {
         var f = try std.Io.Dir.cwd().openFile(self.io, path, .{});
         defer f.close(self.io);
@@ -69,8 +69,8 @@ pub const Ctx = struct {
     }
 };
 
-/// "localhost" dipetakan ke 127.0.0.1 (loopback); sisanya harus IP literal
-/// yang sudah lolos `validHost`. DNS tidak dipakai (denial SSRF/rebinding).
+/// "localhost" maps to 127.0.0.1 (loopback); everything else must be a literal IP
+/// that has already passed `validHost`. DNS is not used (SSRF/rebinding denial).
 pub fn ipAddress(host: []const u8, port: u16) !std.Io.net.IpAddress {
     const ip = if (std.mem.eql(u8, host, "localhost")) "127.0.0.1" else host;
     return std.Io.net.IpAddress.parse(ip, port) catch error.ListenFailed;
@@ -92,15 +92,15 @@ pub const TcpServer = struct {
         return .{ .inner = inner, .ctx = ctx };
     }
 
-    /// Port aktual (penting untuk port 0 = ephemeral di test).
-    /// getsockname libc; std 0.17 belum mengekspos introspeksi alamat listener.
+    /// Actual port (important for port 0 = ephemeral in tests).
+    /// getsockname libc; std 0.17 does not yet expose listener address introspection.
     pub fn port(self: *const TcpServer) u16 {
         var sockaddr: [16]u8 = @splat(0);
         var len: c_uint = sockaddr.len;
         const rc = getsockname(@intCast(self.inner.socket.handle), &sockaddr, &len);
         if (rc != 0) return 0;
         const family = std.mem.readInt(u16, sockaddr[0..2], .little);
-        if (family != 2) return 0; // AF_INET saja (bind kami selalu IPv4/IPv6 literal)
+        if (family != 2) return 0; // AF_INET only (our bind is always an IPv4/IPv6 literal)
         return std.mem.readInt(u16, sockaddr[2..4], .big);
     }
 
@@ -118,7 +118,7 @@ pub const Conn = struct {
     stream: std.Io.net.Stream,
     io: std.Io,
 
-    /// Baca sekali; 0 berarti koneksi ditutup.
+    /// Read once; 0 means the connection is closed.
     pub fn read(self: *const Conn, buf: []u8) !usize {
         var vecs = [_][]u8{buf};
         return self.stream.read(self.io, &vecs);
@@ -136,8 +136,8 @@ pub const Conn = struct {
     }
 };
 
-/// Environ lookup: runtime dari `std.process.Init.environ_map`,
-/// test dari pasangan statis. Borrow-only, tanpa alokasi.
+/// Environ lookup: runtime from `std.process.Init.environ_map`,
+/// tests from static pairs. Borrow-only, no allocation.
 pub const EnvLookup = struct {
     map: ?*std.process.Environ.Map = null,
     pairs: ?[]const [2][]const u8 = null,
@@ -153,7 +153,7 @@ pub const EnvLookup = struct {
     }
 };
 
-// getsockname libc (socket fd introspeksi; std 0.17 belum punya API-nya).
+// getsockname libc (socket fd introspection; std 0.17 does not have this API yet).
 extern "c" fn getsockname(fd: c_int, addr: [*]u8, len: *c_uint) c_int;
 
 // ---------------------------------------------------------------- tests
@@ -180,7 +180,7 @@ test "EnvLookup pairs" {
 test "ctx nowMs + random" {
     const ctx = Ctx.init(std.testing.io);
     const t1 = ctx.nowMs();
-    try std.testing.expect(t1 > 1_700_000_000_000); // setelah 2023
+    try std.testing.expect(t1 > 1_700_000_000_000); // after 2023
     var buf: [8]u8 = undefined;
     ctx.randomBytes(&buf);
 }
@@ -201,11 +201,11 @@ test "file write/read/mode" {
     const mode = (try ctx.fileMode(path)).?;
     try std.testing.expectEqual(@as(u32, 0o600), mode);
 
-    // exclusive create menolak file yang sudah ada
+    // exclusive create rejects a file that already exists
     try std.testing.expectError(error.PathAlreadyExists, ctx.writeFile(path, "x", .fromMode(0o600), true));
 }
 
-test "tcp bind port 0 → port aktual bisa dibaca" {
+test "tcp bind port 0 → actual port is readable" {
     const ctx = Ctx.init(std.testing.io);
     var srv = try TcpServer.bind(ctx, "127.0.0.1", 0);
     defer srv.close();

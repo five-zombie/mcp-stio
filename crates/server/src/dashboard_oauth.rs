@@ -1,12 +1,12 @@
-//! OAuth dashboard — penautan akun tunggal (F3d: T-3.10).
+//! OAuth dashboard — single-account linking (F3d: T-3.10).
 //!
-//! Aturan terkunci (features/accounts-auth.md, docs/control-plane-api.md §4.3):
-//! - Hanya untuk akun tunggal yang sudah ada (`users.id = 1`).
-//! - TIDAK PERNAH auto-provisioning: `(issuer, subject)` tak terdaftar → 403.
-//! - Callback hanya dilayani oleh control plane (`/api/v1/auth/oauth/callback`).
-//! - PKCE S256 + `state` + `nonce` wajib dan single-use (TTL 10 menit).
-//! - `client_secret` disimpan terenkripsi di tabel `secrets` (write-only).
-//! - Sesi dashboard dan token MCP tetap terpisah sepenuhnya.
+//! Locked rules (features/accounts-auth.md, docs/control-plane-api.md §4.3):
+//! - Single existing account only (`users.id = 1`).
+//! - NEVER auto-provision: unregistered `(issuer, subject)` → 403.
+//! - Callback is served only by the control plane (`/api/v1/auth/oauth/callback`).
+//! - PKCE S256 + `state` + `nonce` are required and single-use (TTL 10 minutes).
+//! - `client_secret` is stored encrypted in the `secrets` table (write-only).
+//! - Dashboard sessions and MCP tokens remain fully separate.
 
 use std::collections::HashMap;
 
@@ -18,8 +18,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::control::{
-    ApiError, ApiJson, audit_conn, create_session, json_with_cookie, map_err, now_ms, require_csrf,
-    session_cookie, session_from, user_json,
+    ApiError, ApiJson, RequestHttps, audit_conn, create_session, json_with_cookie, map_err, now_ms,
+    require_csrf, session_cookie, session_from, user_json,
 };
 use crate::http::SharedState;
 use mcp_studio_storage::accounts::{self, DashboardOauthConfig};
@@ -47,7 +47,7 @@ struct PendingOauth {
 const MAX_PENDING_OAUTH_STATES: usize = 256;
 const MAX_OIDC_RESPONSE_BYTES: usize = 512 * 1024;
 
-/// Penyimpanan state OAuth jangka pendek (single-use, TTL 10 menit, bounded).
+/// Short-lived OAuth state store (single-use, TTL 10 minutes, bounded).
 #[derive(Default)]
 pub struct OauthStateStore {
     entries: HashMap<String, PendingOauth>,
@@ -76,7 +76,7 @@ impl OauthStateStore {
     }
 }
 
-/// Encode bytes ke base64url tanpa padding (RFC 7636 PKCE S256).
+/// Encode bytes to base64url without padding (RFC 7636 PKCE S256).
 fn base64url_nopad(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
@@ -120,7 +120,7 @@ fn valid_http_url(u: &str) -> bool {
     (u.starts_with("https://") || u.starts_with("http://")) && !u.chars().any(char::is_whitespace)
 }
 
-/// Pastikan `redirect_uri` tidak menunjuk port MCP listener (callback hanya control plane).
+/// Ensure `redirect_uri` does not point to an MCP listener port (callback is control plane only).
 fn redirect_targets_mcp_port(redirect_uri: &str, mcp_port: u16) -> bool {
     let rest = redirect_uri
         .strip_prefix("https://")
@@ -140,7 +140,7 @@ fn default_redirect_uri(state: &SharedState) -> String {
 
 // ---------------------------------------------------------------- handlers
 
-/// `GET /api/v1/account/oauth` — konfigurasi OAuth dashboard (tanpa secret).
+/// `GET /api/v1/account/oauth` — dashboard OAuth config (without secret).
 pub async fn account_oauth_get(
     State(state): State<SharedState>,
     headers: HeaderMap,
@@ -228,11 +228,11 @@ pub struct AccountOauthPutBody {
     pub allow_email_link: bool,
     #[serde(default)]
     pub allowed_domains: Option<Vec<String>>,
-    /// Write-only: tidak pernah dikembalikan pada GET. String kosong menghapus secret.
+    /// Write-only: never returned on GET. An empty string clears the secret.
     pub client_secret: Option<String>,
 }
 
-/// `PUT /api/v1/account/oauth` — simpan konfigurasi OAuth dashboard (secret terenkripsi).
+/// `PUT /api/v1/account/oauth` — save dashboard OAuth config (secret encrypted).
 pub async fn account_oauth_put(
     State(state): State<SharedState>,
     headers: HeaderMap,
@@ -268,7 +268,7 @@ pub async fn account_oauth_put(
         return Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_config",
-            "issuer harus URL http/https yang valid",
+            "issuer must be a valid http/https URL",
         ));
     }
     if let Some(ru) = &redirect_uri {
@@ -276,16 +276,37 @@ pub async fn account_oauth_put(
             return Err(ApiError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "invalid_config",
-                "redirect_uri harus URL http/https yang valid",
+                "redirect_uri must be a valid http/https URL",
             ));
         }
-        if state.control.instance.mcp_port != 0
-            && redirect_targets_mcp_port(ru, state.control.instance.mcp_port)
+        let mcp_ports: Vec<u16> = {
+            let mut ports: Vec<u16> = state
+                .control
+                .supervisor
+                .list_active()
+                .into_iter()
+                .map(|(_, p)| p)
+                .collect();
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            if let Ok(list) = mcp_studio_storage::workspaces::list(db.conn()) {
+                for ws in list {
+                    if let Some(p) = ws.preferred_port.and_then(|v| u16::try_from(v).ok())
+                        && p != 0
+                    {
+                        ports.push(p);
+                    }
+                }
+            }
+            ports
+        };
+        if mcp_ports
+            .iter()
+            .any(|&p| p != 0 && redirect_targets_mcp_port(ru, p))
         {
             return Err(ApiError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "invalid_redirect_uri",
-                "callback OAuth dashboard hanya boleh diarahkan ke control plane, bukan port MCP",
+                "dashboard OAuth callback must target the control plane, not an MCP port",
             ));
         }
     }
@@ -293,7 +314,7 @@ pub async fn account_oauth_put(
         return Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_config",
-            "issuer dan client_id wajib diisi saat OAuth dashboard diaktifkan",
+            "issuer and client_id are required when dashboard OAuth is enabled",
         ));
     }
 
@@ -330,7 +351,7 @@ pub async fn account_oauth_put(
                     ApiError::new(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "secret_error",
-                        "gagal menghapus client secret",
+                        "failed to delete client secret",
                     )
                 })?;
             } else {
@@ -349,7 +370,7 @@ pub async fn account_oauth_put(
                     ApiError::new(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "secret_error",
-                        "gagal menyimpan client secret terenkripsi",
+                        "failed to store encrypted client secret",
                     )
                 })?;
             }
@@ -369,7 +390,7 @@ pub async fn account_oauth_put(
     Ok(Json(json!({ "data": { "ok": true } })).into_response())
 }
 
-/// `POST /api/v1/account/oauth/link/start` — mulai penautan identitas OAuth ke akun tunggal.
+/// `POST /api/v1/account/oauth/link/start` — start linking an OAuth identity to the single account.
 pub async fn account_oauth_link_start(
     State(state): State<SharedState>,
     headers: HeaderMap,
@@ -380,7 +401,7 @@ pub async fn account_oauth_link_start(
     start_oauth_flow(&state, OauthFlowMode::Link, now).await
 }
 
-/// `DELETE /api/v1/account/oauth/link` — lepas seluruh tautan identitas OAuth.
+/// `DELETE /api/v1/account/oauth/link` — remove all OAuth identity links.
 pub async fn account_oauth_link_delete(
     State(state): State<SharedState>,
     headers: HeaderMap,
@@ -406,7 +427,7 @@ pub async fn account_oauth_link_delete(
     Ok(Json(json!({ "data": { "removed": removed } })).into_response())
 }
 
-/// `POST /api/v1/auth/oauth/start` — mulai login OAuth dashboard (hanya jika akun sudah ada).
+/// `POST /api/v1/auth/oauth/start` — start dashboard OAuth login (only if the account exists).
 pub async fn auth_oauth_start(State(state): State<SharedState>) -> Result<Response, ApiError> {
     let now = now_ms();
     let has_user = {
@@ -417,7 +438,7 @@ pub async fn auth_oauth_start(State(state): State<SharedState>) -> Result<Respon
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "setup_required",
-            "akun lokal belum dibuat; OAuth tidak membuat akun baru",
+            "local account not created yet; OAuth does not create a new account",
         ));
     }
     start_oauth_flow(&state, OauthFlowMode::Login, now).await
@@ -436,7 +457,7 @@ async fn start_oauth_flow(
         ApiError::new(
             StatusCode::CONFLICT,
             "oauth_not_configured",
-            "OAuth dashboard belum dikonfigurasi",
+            "dashboard OAuth not configured",
         )
     })?;
 
@@ -444,28 +465,29 @@ async fn start_oauth_flow(
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "oauth_disabled",
-            "OAuth dashboard tidak aktif",
+            "dashboard OAuth not enabled",
         ));
     }
     let issuer = cfg.issuer.ok_or_else(|| {
         ApiError::new(
             StatusCode::CONFLICT,
             "oauth_not_configured",
-            "issuer OAuth belum diatur",
+            "OAuth issuer not set",
         )
     })?;
     let client_id = cfg.client_id.ok_or_else(|| {
         ApiError::new(
             StatusCode::CONFLICT,
             "oauth_not_configured",
-            "client_id OAuth belum diatur",
+            "OAuth client_id not set",
         )
     })?;
     let redirect_uri = cfg
         .redirect_uri
         .unwrap_or_else(|| default_redirect_uri(state));
 
-    let disc = discover_oidc(&issuer).await?;
+    let policy = state.runtime.ssrf_policy();
+    let disc = discover_oidc(&issuer, policy).await?;
     let scopes: Vec<String> = serde_json::from_str(&cfg.scopes_json)
         .unwrap_or_else(|_| vec!["openid".into(), "profile".into(), "email".into()]);
     let scope_str = scopes.join(" ");
@@ -522,9 +544,10 @@ pub struct CallbackQuery {
     pub error: Option<String>,
 }
 
-/// `GET /api/v1/auth/oauth/callback` — hanya dilayani control plane.
+/// `GET /api/v1/auth/oauth/callback` — served by the control plane only.
 pub async fn auth_oauth_callback(
     State(state): State<SharedState>,
+    axum::extract::Extension(RequestHttps(is_https)): axum::extract::Extension<RequestHttps>,
     headers: HeaderMap,
     Query(q): Query<CallbackQuery>,
 ) -> Result<Response, ApiError> {
@@ -533,7 +556,7 @@ pub async fn auth_oauth_callback(
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             "oauth_provider_error",
-            "provider OAuth menolak autentikasi",
+            "OAuth provider rejected authentication",
         ));
     }
     let state_param = q.state.as_deref().unwrap_or("").trim();
@@ -542,7 +565,7 @@ pub async fn auth_oauth_callback(
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             "invalid_callback",
-            "parameter state dan code wajib ada",
+            "state and code parameters are required",
         ));
     }
 
@@ -554,11 +577,11 @@ pub async fn auth_oauth_callback(
         ApiError::new(
             StatusCode::BAD_REQUEST,
             "invalid_state",
-            "state OAuth tidak valid atau sudah kedaluwarsa",
+            "invalid or expired OAuth state",
         )
     })?;
 
-    // Mode Link wajib sesi dashboard aktif pada akun tunggal.
+    // Link mode requires an active dashboard session on the single account.
     let link_user_id = if pending.mode == OauthFlowMode::Link {
         let (_, auth) = session_from(&state, &headers, now)?;
         Some(auth.user_id)
@@ -574,7 +597,7 @@ pub async fn auth_oauth_callback(
                 ApiError::new(
                     StatusCode::CONFLICT,
                     "oauth_not_configured",
-                    "OAuth dashboard belum dikonfigurasi",
+                    "dashboard OAuth not configured",
                 )
             })?;
         let sec = secrets::get_secret(
@@ -594,25 +617,26 @@ pub async fn auth_oauth_callback(
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "oauth_disabled",
-            "OAuth dashboard tidak aktif",
+            "dashboard OAuth not enabled",
         ));
     }
     let issuer = cfg.issuer.ok_or_else(|| {
         ApiError::new(
             StatusCode::CONFLICT,
             "oauth_not_configured",
-            "issuer OAuth belum diatur",
+            "OAuth issuer not set",
         )
     })?;
     let client_id = cfg.client_id.ok_or_else(|| {
         ApiError::new(
             StatusCode::CONFLICT,
             "oauth_not_configured",
-            "client_id OAuth belum diatur",
+            "OAuth client_id not set",
         )
     })?;
 
-    let disc = discover_oidc(&issuer).await?;
+    let policy = state.runtime.ssrf_policy();
+    let disc = discover_oidc(&issuer, policy).await?;
     let id_token = exchange_code_for_id_token(
         &disc.token_endpoint,
         code,
@@ -620,10 +644,11 @@ pub async fn auth_oauth_callback(
         &pending.redirect_uri,
         &client_id,
         client_secret.as_deref(),
+        policy,
     )
     .await?;
 
-    let jwks = fetch_jwks(&disc.jwks_uri).await?;
+    let jwks = fetch_jwks(&disc.jwks_uri, policy).await?;
     let claims = verify_id_token(&id_token, &issuer, &client_id, &pending.nonce, &jwks, now)?;
 
     match pending.mode {
@@ -665,7 +690,7 @@ pub async fn auth_oauth_callback(
             .into_response())
         }
         OauthFlowMode::Login => {
-            // TIDAK PERNAH auto-provision: akun harus ada DAN `(issuer, subject)` sudah tertaut.
+            // NEVER auto-provision: the account must exist AND `(issuer, subject)` must be linked.
             let (user, identity_id) = {
                 let conn = mcp_studio_core::lock(&state.runtime.db);
                 let Some(user) =
@@ -682,7 +707,7 @@ pub async fn auth_oauth_callback(
                     return Err(ApiError::new(
                         StatusCode::FORBIDDEN,
                         "oauth_account_not_linked",
-                        "akun lokal tidak tersedia; OAuth tidak membuat akun baru",
+                        "local account unavailable; OAuth does not create a new account",
                     ));
                 };
                 let Some(ident) = accounts::find_oauth_identity(conn.conn(), &issuer, &claims.sub)
@@ -699,14 +724,14 @@ pub async fn auth_oauth_callback(
                     return Err(ApiError::new(
                         StatusCode::FORBIDDEN,
                         "oauth_account_not_linked",
-                        "identitas OAuth belum ditautkan ke akun dashboard terdaftar",
+                        "OAuth identity not linked to a registered dashboard account",
                     ));
                 };
                 if ident.user_id != user.id {
                     return Err(ApiError::new(
                         StatusCode::FORBIDDEN,
                         "oauth_account_not_linked",
-                        "identitas OAuth tidak cocok dengan akun terdaftar",
+                        "OAuth identity does not match the registered account",
                     ));
                 }
                 accounts::touch_oauth_login(conn.conn(), &ident.id, now)
@@ -733,7 +758,7 @@ pub async fn auth_oauth_callback(
                         "identity_id": identity_id,
                     }
                 }),
-                Some(session_cookie(&token)),
+                Some(session_cookie(&token, is_https)),
             ))
         }
     }
@@ -747,12 +772,15 @@ struct OidcDiscovery {
     jwks_uri: String,
 }
 
-async fn discover_oidc(issuer: &str) -> Result<OidcDiscovery, ApiError> {
+async fn discover_oidc(
+    issuer: &str,
+    policy: mcp_studio_core::proxy::SsrfPolicy,
+) -> Result<OidcDiscovery, ApiError> {
     let url = format!(
         "{}/.well-known/openid-configuration",
         issuer.trim_end_matches('/')
     );
-    let body = http_get_json(url).await?;
+    let body = http_get_json(url, policy).await?;
     let authorization_endpoint = body
         .get("authorization_endpoint")
         .and_then(|v| v.as_str())
@@ -760,7 +788,7 @@ async fn discover_oidc(issuer: &str) -> Result<OidcDiscovery, ApiError> {
             ApiError::new(
                 StatusCode::BAD_GATEWAY,
                 "oidc_discovery_failed",
-                "OIDC discovery tidak memuat authorization_endpoint",
+                "OIDC discovery does not contain authorization_endpoint",
             )
         })?
         .to_string();
@@ -771,7 +799,7 @@ async fn discover_oidc(issuer: &str) -> Result<OidcDiscovery, ApiError> {
             ApiError::new(
                 StatusCode::BAD_GATEWAY,
                 "oidc_discovery_failed",
-                "OIDC discovery tidak memuat token_endpoint",
+                "OIDC discovery does not contain token_endpoint",
             )
         })?
         .to_string();
@@ -782,7 +810,7 @@ async fn discover_oidc(issuer: &str) -> Result<OidcDiscovery, ApiError> {
             ApiError::new(
                 StatusCode::BAD_GATEWAY,
                 "oidc_discovery_failed",
-                "OIDC discovery tidak memuat jwks_uri",
+                "OIDC discovery does not contain jwks_uri",
             )
         })?
         .to_string();
@@ -800,6 +828,7 @@ async fn exchange_code_for_id_token(
     redirect_uri: &str,
     client_id: &str,
     client_secret: Option<&str>,
+    policy: mcp_studio_core::proxy::SsrfPolicy,
 ) -> Result<String, ApiError> {
     let url = token_endpoint.to_string();
     let mut form = format!(
@@ -817,27 +846,29 @@ async fn exchange_code_for_id_token(
     }
 
     let body: Value = tokio::task::spawn_blocking(move || -> Result<Value, String> {
-        let resp = ureq::post(&url)
-            .timeout(std::time::Duration::from_secs(5))
-            .set("content-type", "application/x-www-form-urlencoded")
-            .send_string(&form)
-            .map_err(|e| format!("pertukaran token OAuth gagal: {e}"))?;
-        let text = read_capped_utf8(resp, "respons token OAuth")?;
-        serde_json::from_str(&text).map_err(|e| format!("respons token bukan JSON: {e}"))
+        let text = crate::outbound::http_post_form_text(
+            &url,
+            &form,
+            std::time::Duration::from_secs(5),
+            MAX_OIDC_RESPONSE_BYTES,
+            policy,
+        )
+        .map_err(|e| format!("OAuth token exchange failed: {e}"))?;
+        serde_json::from_str(&text).map_err(|e| format!("token response is not JSON: {e}"))
     })
     .await
     .map_err(|_| {
         ApiError::new(
             StatusCode::BAD_GATEWAY,
             "oauth_exchange_failed",
-            "worker pertukaran token gagal",
+            "token exchange worker failed",
         )
     })?
     .map_err(|_| {
         ApiError::new(
             StatusCode::BAD_GATEWAY,
             "oauth_exchange_failed",
-            "pertukaran kode OAuth ke token gagal",
+            "OAuth code-to-token exchange failed",
         )
     })?;
 
@@ -848,56 +879,52 @@ async fn exchange_code_for_id_token(
             ApiError::new(
                 StatusCode::BAD_GATEWAY,
                 "oauth_missing_id_token",
-                "respons token provider tidak memuat id_token",
+                "provider token response does not contain id_token",
             )
         })
 }
 
-fn read_capped_utf8(resp: ureq::Response, label: &str) -> Result<String, String> {
-    let mut reader = resp.into_reader();
-    let mut buf = Vec::new();
-    let mut limited = std::io::Read::take(&mut reader, (MAX_OIDC_RESPONSE_BYTES + 1) as u64);
-    std::io::Read::read_to_end(&mut limited, &mut buf)
-        .map_err(|e| format!("baca {label} gagal: {e}"))?;
-    if buf.len() > MAX_OIDC_RESPONSE_BYTES {
-        return Err(format!("{label} melebihi batas ukuran"));
-    }
-    String::from_utf8(buf).map_err(|_| format!("{label} bukan UTF-8 valid"))
-}
-
-async fn fetch_jwks(jwks_uri: &str) -> Result<jsonwebtoken::jwk::JwkSet, ApiError> {
-    let v = http_get_json(jwks_uri.to_string()).await?;
+async fn fetch_jwks(
+    jwks_uri: &str,
+    policy: mcp_studio_core::proxy::SsrfPolicy,
+) -> Result<jsonwebtoken::jwk::JwkSet, ApiError> {
+    let v = http_get_json(jwks_uri.to_string(), policy).await?;
     serde_json::from_value(v).map_err(|_| {
         ApiError::new(
             StatusCode::BAD_GATEWAY,
             "oidc_jwks_invalid",
-            "JWKS provider tidak valid",
+            "invalid provider JWKS",
         )
     })
 }
 
-async fn http_get_json(url: String) -> Result<Value, ApiError> {
+async fn http_get_json(
+    url: String,
+    policy: mcp_studio_core::proxy::SsrfPolicy,
+) -> Result<Value, ApiError> {
     tokio::task::spawn_blocking(move || -> Result<Value, String> {
-        let resp = ureq::get(&url)
-            .timeout(std::time::Duration::from_secs(5))
-            .call()
-            .map_err(|e| format!("request OIDC gagal: {e}"))?;
-        let text = read_capped_utf8(resp, "respons OIDC")?;
-        serde_json::from_str(&text).map_err(|e| format!("respons OIDC bukan JSON: {e}"))
+        let (_status, text) = crate::outbound::http_get_text(
+            &url,
+            std::time::Duration::from_secs(5),
+            MAX_OIDC_RESPONSE_BYTES,
+            policy,
+        )
+        .map_err(|e| format!("OIDC request failed: {e}"))?;
+        serde_json::from_str(&text).map_err(|e| format!("OIDC response is not JSON: {e}"))
     })
     .await
     .map_err(|_| {
         ApiError::new(
             StatusCode::BAD_GATEWAY,
             "oidc_http_failed",
-            "worker HTTP OIDC gagal",
+            "OIDC HTTP worker failed",
         )
     })?
     .map_err(|_| {
         ApiError::new(
             StatusCode::BAD_GATEWAY,
             "oidc_http_failed",
-            "komunikasi ke endpoint OIDC provider gagal",
+            "communication with the provider OIDC endpoint failed",
         )
     })
 }
@@ -921,7 +948,7 @@ fn verify_id_token(
         ApiError::new(
             StatusCode::UNAUTHORIZED,
             "invalid_id_token",
-            "header id_token tidak valid",
+            "invalid id_token header",
         )
     })?;
     let jwk = jwks
@@ -935,14 +962,14 @@ fn verify_id_token(
             ApiError::new(
                 StatusCode::UNAUTHORIZED,
                 "invalid_id_token",
-                "JWKS tidak memuat kid id_token",
+                "JWKS does not contain the id_token kid",
             )
         })?;
     let dec = DecodingKey::from_jwk(jwk).map_err(|_| {
         ApiError::new(
             StatusCode::UNAUTHORIZED,
             "invalid_id_token",
-            "kunci JWKS tidak valid",
+            "invalid JWKS key",
         )
     })?;
 
@@ -955,7 +982,7 @@ fn verify_id_token(
         ApiError::new(
             StatusCode::UNAUTHORIZED,
             "invalid_id_token",
-            "verifikasi tanda tangan/klaim id_token gagal",
+            "id_token signature/claim verification failed",
         )
     })?;
     let claims = &data.claims;
@@ -966,7 +993,7 @@ fn verify_id_token(
             return Err(ApiError::new(
                 StatusCode::UNAUTHORIZED,
                 "invalid_id_token",
-                "id_token kedaluwarsa atau tanpa exp",
+                "id_token expired or missing exp",
             ));
         }
     }
@@ -976,7 +1003,7 @@ fn verify_id_token(
         return Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
             "invalid_nonce",
-            "nonce id_token tidak cocok",
+            "id_token nonce does not match",
         ));
     }
 
@@ -988,7 +1015,7 @@ fn verify_id_token(
             ApiError::new(
                 StatusCode::UNAUTHORIZED,
                 "invalid_id_token",
-                "id_token tidak memuat sub",
+                "id_token does not contain sub",
             )
         })?
         .to_string();
@@ -1018,7 +1045,7 @@ mod tests {
     use crate::logging::Logger;
     use crate::tools::ToolRuntime;
 
-    // Fixture RSA 2048 (test-only) — sama dengan auth.rs untuk uji tanda tangan OIDC.
+    // RSA 2048 fixture (test-only) — same as auth.rs for OIDC signature tests.
     const PRIVATE_PEM: &str = "-----BEGIN PRIVATE KEY-----
 MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCoz4JQZjMvKoUZ
 K7cDwgZKn8cKs5qnFrnnTLYHyipqq822YF7IzeJSMJoN9DSPrUKwKYPznq0EJCIs
@@ -1176,7 +1203,7 @@ LW+sxsD83UbTkMOaquwR5Ec=
     }
 
     #[test]
-    fn pkce_s256_sesuai_rfc7636() {
+    fn pkce_s256_matches_rfc7636() {
         // RFC 7636 Appendix B test vector
         let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
         assert_eq!(
@@ -1186,13 +1213,14 @@ LW+sxsD83UbTkMOaquwR5Ec=
     }
 
     #[tokio::test]
-    async fn oauth_dashboard_end_to_end_tanpa_auto_provision() {
+    async fn oauth_dashboard_end_to_end_without_auto_provision() {
         let state = test_state();
+        state.runtime.set_allow_private_dev(true);
         let app = control::router(state.clone());
         let nonce_slot = Arc::new(Mutex::new(String::new()));
         let issuer = spawn_mock_oidc("oidc-user-42", nonce_slot.clone()).await;
 
-        // 1. Sebelum ada akun lokal → start OAuth login ditolak 403 setup_required
+        // 1. Before a local account exists → start OAuth login rejected 403 setup_required
         let res = app
             .clone()
             .oneshot(
@@ -1208,7 +1236,7 @@ LW+sxsD83UbTkMOaquwR5Ec=
         assert_eq!(res.status(), StatusCode::FORBIDDEN);
         assert_eq!(read_json(res).await["error"]["code"], "setup_required");
 
-        // 2. Buat akun tunggal lewat setup (dapatkan cookie + csrf)
+        // 2. Create the single account via setup (get cookie + csrf)
         let mut req = Request::builder()
             .method(Method::POST)
             .uri("/api/v1/setup")
@@ -1219,7 +1247,7 @@ LW+sxsD83UbTkMOaquwR5Ec=
                 json!({
                     "username": "operator",
                     "display_name": "Operator",
-                    "password": "sandi-kobar-kuat-2026"
+                    "password": "password-kobar-strong-2026"
                 })
                 .to_string(),
             ))
@@ -1237,7 +1265,21 @@ LW+sxsD83UbTkMOaquwR5Ec=
             .unwrap()
             .to_string();
 
-        // 3. Redirect URI mengarah ke port MCP (9845) ditolak
+        // 3. Redirect URI pointing to a workspace MCP port (9845) rejected
+        {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            mcp_studio_storage::db::seed_dev_workspace(db.conn()).unwrap();
+            mcp_studio_storage::workspaces::update(
+                db.conn(),
+                crate::auth::default_workspace(),
+                &mcp_studio_storage::workspaces::WorkspacePatch {
+                    preferred_port: Some(Some(9845)),
+                    ..Default::default()
+                },
+                now_ms(),
+            )
+            .unwrap();
+        }
         let bad_redirect = format!("http://{}:{}/api/v1/auth/oauth/callback", "127.0.0.1", 9845);
         let res = app
             .clone()
@@ -1268,7 +1310,7 @@ LW+sxsD83UbTkMOaquwR5Ec=
             "invalid_redirect_uri"
         );
 
-        // 4. Simpan config OAuth sah + client_secret (write-only)
+        // 4. Save valid OAuth config + client_secret (write-only)
         let res = app
             .clone()
             .oneshot(
@@ -1294,7 +1336,7 @@ LW+sxsD83UbTkMOaquwR5Ec=
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
 
-        // GET tidak pernah membocorkan client_secret plaintext
+        // GET never leaks the plaintext client_secret
         let res = app
             .clone()
             .oneshot(
@@ -1314,7 +1356,7 @@ LW+sxsD83UbTkMOaquwR5Ec=
         assert_eq!(body["data"]["config"]["require_existing_account"], true);
         assert!(!body.to_string().contains("super-secret-oauth-val"));
 
-        // 5. Login OAuth saat identitas BELUM ditautkan → 403, tanpa auto-provision
+        // 5. OAuth login when the identity is NOT yet linked → 403, no auto-provision
         let res = app
             .clone()
             .oneshot(
@@ -1357,7 +1399,7 @@ LW+sxsD83UbTkMOaquwR5Ec=
             assert_eq!(accounts::count_users(conn.conn()).unwrap(), 1);
         }
 
-        // 6. Tautkan identitas OAuth lewat sesi dashboard aktif
+        // 6. Link the OAuth identity via an active dashboard session
         let res = app
             .clone()
             .oneshot(
@@ -1398,7 +1440,7 @@ LW+sxsD83UbTkMOaquwR5Ec=
         assert_eq!(linked_json["data"]["linked"], true);
         assert_eq!(linked_json["data"]["identity"]["subject"], "oidc-user-42");
 
-        // 7. Login OAuth setelah tertaut → 200 + cookie sesi dashboard baru
+        // 7. OAuth login after linking → 200 + new dashboard session cookie
         let res = app
             .clone()
             .oneshot(
@@ -1436,7 +1478,7 @@ LW+sxsD83UbTkMOaquwR5Ec=
         let login_res_json = read_json(res).await;
         assert_eq!(login_res_json["data"]["user"]["username"], "operator");
 
-        // Verifikasi sesi dashboard hasil OAuth bekerja pada /api/v1/auth/me
+        // Verify the dashboard session from OAuth works on /api/v1/auth/me
         let res = app
             .clone()
             .oneshot(
@@ -1452,7 +1494,7 @@ LW+sxsD83UbTkMOaquwR5Ec=
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
 
-        // 8. Lepas tautan OAuth
+        // 8. Unlink OAuth
         let res = app
             .clone()
             .oneshot(
@@ -1470,8 +1512,8 @@ LW+sxsD83UbTkMOaquwR5Ec=
         assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(read_json(res).await["data"]["removed"], 1);
 
-        // 9. Callback OAuth di MCP listener ditolak 404 (hanya control plane)
-        let mcp_app = http::mcp_router().with_state(state);
+        // 9. OAuth callback on the MCP listener rejected 404 (control plane only)
+        let mcp_app = http::mcp_router(state.max_body).with_state(state);
         let res = mcp_app
             .oneshot(
                 Request::builder()

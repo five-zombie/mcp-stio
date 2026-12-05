@@ -1,9 +1,9 @@
-//! Operasi asinkron jangka pendek (F4b: T-4.4; docs/data-model.md §5.3).
+//! Short-lived asynchronous operations (F4b: T-4.4; docs/data-model.md §5.3).
 //!
 //! Aturan:
-//! - Maksimal satu operasi aktif (`queued` atau `running`) per workspace;
-//!   operasi kedua mengembalikan `OperationError::Busy(active_op_id)`.
-//! - Semua operasi berakhir pada `succeeded`, `failed`, atau `cancelled`.
+//! - At most one active operation (`queued` or `running`) per workspace;
+//!   a second operation returns `OperationError::Busy(active_op_id)`.
+//! - All operations end in `succeeded`, `failed`, or `cancelled`.
 
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -22,7 +22,7 @@ pub struct Operation {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum OperationError {
-    /// Workspace sedang menjalankan operasi aktif lain (memuat ID operasi aktif).
+    /// The workspace is running another active operation (carries the active operation ID).
     Busy(String),
     InvalidState,
     NotFound,
@@ -33,13 +33,13 @@ impl std::fmt::Display for OperationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             OperationError::Busy(id) => {
-                write!(f, "workspace sedang menjalankan operasi lain ({id})")
+                write!(f, "workspace is running another operation ({id})")
             }
             OperationError::InvalidState => {
-                write!(f, "operasi tidak dalam state yang dapat dibatalkan")
+                write!(f, "operation is not in a cancellable state")
             }
-            OperationError::NotFound => write!(f, "operasi tidak ditemukan"),
-            OperationError::Db(m) => write!(f, "database operasi gagal: {m}"),
+            OperationError::NotFound => write!(f, "operation not found"),
+            OperationError::Db(m) => write!(f, "operation database failed: {m}"),
         }
     }
 }
@@ -62,8 +62,8 @@ fn row_to_op(r: &rusqlite::Row<'_>) -> rusqlite::Result<Operation> {
     })
 }
 
-/// Buat operasi baru (`queued`) secara atomik. Menolak `Busy` bila workspace
-/// masih punya operasi `queued`/`running`.
+/// Create a new operation (`queued`) atomically. Rejects with `Busy` if the workspace
+/// still has a `queued`/`running` operation.
 pub fn enqueue(
     conn: &Connection,
     workspace_id: Option<&str>,
@@ -113,6 +113,7 @@ pub fn enqueue(
             Ok(op)
         }
         Err(e) => {
+            // Best-effort rollback on a transaction that already failed.
             let _ = conn.execute_batch("ROLLBACK;");
             Err(e)
         }
@@ -155,7 +156,7 @@ pub fn mark_finished(
     Ok(())
 }
 
-/// Batalkan operasi hanya bila masih `queued` (docs/control-plane-api.md §5.8/§6).
+/// Cancel an operation only while it is still `queued` (docs/control-plane-api.md §5.8/§6).
 pub fn cancel(conn: &Connection, id: &str, now: i64) -> Result<(), OperationError> {
     let existing = get(conn, id)?.ok_or(OperationError::NotFound)?;
     if existing.state != "queued" {
@@ -238,11 +239,12 @@ mod tests {
         let db_path = dir.join("t.db");
         let db = crate::db::Db::open(&db_path).unwrap();
         crate::db::migrate(&db, &db_path, &dir.join("b"), 1).unwrap();
+        crate::db::seed_dev_workspace(db.conn()).unwrap();
         (dir, db)
     }
 
     #[test]
-    fn satu_operasi_aktif_per_workspace_dan_transisi() {
+    fn one_active_operation_per_workspace_and_transitions() {
         let (dir, db) = temp_db();
         let c = db.conn();
         let ws = crate::tickets::DEFAULT_WORKSPACE;
@@ -250,7 +252,7 @@ mod tests {
         let op1 = enqueue(c, Some(ws), "workspace.start", 100).unwrap();
         assert_eq!(op1.state, "queued");
 
-        // Operasi kedua saat op1 masih aktif → Busy(op1.id)
+        // Second operation while op1 is still active → Busy(op1.id)
         assert_eq!(
             enqueue(c, Some(ws), "workspace.stop", 101).unwrap_err(),
             OperationError::Busy(op1.id.clone())
@@ -267,9 +269,9 @@ mod tests {
         assert_eq!(loaded.state, "succeeded");
         assert_eq!(loaded.finished_at, Some(105));
 
-        // Setelah selesai, operasi baru boleh masuk
+        // After finishing, new operations may enter
         let op2 = enqueue(c, Some(ws), "workspace.stop", 110).unwrap();
-        mark_finished(c, &op2.id, "failed", Some("err_x"), Some("gagal"), 115).unwrap();
+        mark_finished(c, &op2.id, "failed", Some("err_x"), Some("failed"), 115).unwrap();
         let items = list(c, Some(ws), 10).unwrap();
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].id, op2.id);

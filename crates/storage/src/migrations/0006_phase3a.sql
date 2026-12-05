@@ -1,5 +1,5 @@
--- 0006_fase3a: tabel secrets polimorfik terenkripsi AEAD (T-3.12, docs/data-model.md §5.5)
--- dan key_version aktif di app_meta untuk rotasi kunci.
+-- 0006_phase3a: polymorphic AEAD-encrypted secrets table (T-3.12, docs/data-model.md §5.5)
+-- and active key_version in app_meta for key rotation.
 
 CREATE TABLE secrets (
   id           TEXT PRIMARY KEY,

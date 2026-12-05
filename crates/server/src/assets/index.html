@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="id">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -7,164 +7,1211 @@
   <link rel="stylesheet" href="/assets/app.css">
 </head>
 <body>
-  <header class="top">
-    <span class="brand">MCP Studio</span>
-    <span id="whoami" class="muted"></span>
-  </header>
+  <div id="toast-root" class="toast-stack" aria-live="polite"></div>
 
-  <main>
-    <section id="view-setup" hidden>
-      <h1>Setup awal</h1>
-      <p class="muted">Buat satu akun operator. Setup menutup permanen setelah selesai.</p>
-      <form id="setup-form" autocomplete="off">
-        <label>Setup token (dari console)
-          <input name="setup_token" required>
-        </label>
-        <label>Username
-          <input name="username" required minlength="3" maxlength="32" pattern="[A-Za-z0-9_-]+">
-        </label>
-        <label>Nama tampilan
-          <input name="display_name">
-        </label>
-        <label>Password (minimal 12 karakter)
-          <input name="password" type="password" required minlength="12">
-        </label>
-        <button type="submit">Buat akun</button>
-      </form>
-      <p id="setup-msg" class="err" role="alert"></p>
-    </section>
-
-    <section id="view-login" hidden>
-      <h1>Masuk</h1>
-      <form id="login-form" autocomplete="off">
-        <label>Username
-          <input name="username" required>
-        </label>
-        <label>Password
-          <input name="password" type="password" required>
-        </label>
-        <button type="submit">Masuk</button>
-      </form>
-      <p id="login-msg" class="err" role="alert"></p>
-    </section>
-
-    <section id="view-dashboard" hidden>
-      <h1>Dashboard</h1>
-      <div class="grid">
-        <article>
-          <h2>Akun</h2>
-          <form id="account-form">
-            <label>Nama tampilan
-              <input name="display_name">
-            </label>
-            <button type="submit">Simpan</button>
-          </form>
-          <p id="account-msg" class="ok" role="status"></p>
-        </article>
-        <article>
-          <h2>Sesi aktif</h2>
-          <ul id="session-list"></ul>
-          <button id="logout-all" type="button">Logout semua sesi</button>
-        </article>
-        <article>
-          <h2>Instance settings <span class="muted">(read-only)</span></h2>
-          <dl id="settings"></dl>
-        </article>
-        <article id="listeners-panel">
-          <h2>Multi-Listener &amp; Workspaces</h2>
-          <ul id="listener-list"></ul>
-          <form id="ws-create-form">
-            <input name="slug" placeholder="proj-b" required pattern="[a-z0-9][a-z0-9_-]*">
-            <input name="title" placeholder="Project B" required>
-            <input name="project_dir" placeholder="/path/to/project">
-            <input name="preferred_port" type="number" min="1024" max="65535" placeholder="Port (opsional)">
-            <button type="submit">Tambah workspace</button>
-          </form>
-        </article>
-        <article id="workspace-panel" hidden>
-          <h2>Workspace <span id="ws-title" class="muted"></span></h2>
-
-          <h3>Auth mode</h3>
-          <form id="auth-form">
-            <select name="mode">
-              <option value="bearer">bearer</option>
-              <option value="oauth">oauth</option>
-              <option value="none">none (loopback)</option>
-            </select>
-            <button type="submit">Simpan mode</button>
-          </form>
-
-          <h3>Token</h3>
-          <ul id="token-list"></ul>
-          <form id="token-form">
-            <label>Scope (pisah spasi)
-              <input name="scopes" value="tools:read tickets:read">
-            </label>
-            <label>Kedaluwarsa (hari, kosong = tanpa expiry)
-              <input name="days" type="number" min="1">
-            </label>
-            <button type="submit">Buat token</button>
-          </form>
-          <pre id="token-once" class="ok" hidden></pre>
-
-          <h3>Header response</h3>
-          <ul id="header-list"></ul>
-          <form id="header-form">
-            <input name="name" placeholder="X-Frame-Options">
-            <input name="value" placeholder="DENY">
-            <button type="submit">Tambah header</button>
-          </form>
-
-          <h3>Diagnostik</h3>
-          <button id="diag-btn" type="button">Jalankan diagnostik</button>
-          <ul id="diag-list"></ul>
-
-          <h3>Public access &amp; Tunnel</h3>
-          <p id="tunnel-status" class="muted"></p>
-          <form id="tunnel-form">
-            <select name="provider">
-              <option value="none">none</option>
-              <option value="cloudflare">cloudflare</option>
-              <option value="generic">generic</option>
-              <option value="external">external</option>
-            </select>
-            <input name="hostname" placeholder="mcp.example.com">
-            <input name="public_url" placeholder="https://mcp.example.com">
-            <button type="submit">Simpan tunnel</button>
-            <button id="tunnel-start" type="button">Start</button>
-            <button id="tunnel-stop" type="button">Stop</button>
-            <button id="tunnel-verify" type="button">Verify domain</button>
-          </form>
-
-          <h3>Upstream Connections (Proxy)</h3>
-          <ul id="conn-list"></ul>
-          <form id="conn-form">
-            <input name="name" placeholder="github" required>
-            <input name="url" placeholder="https://mcp.example.com/mcp" required>
-            <select name="transport">
-              <option value="streamable">streamable</option>
-              <option value="sse">sse</option>
-            </select>
-            <input name="bearer_token" type="password" placeholder="Bearer token (opsional)">
-            <button type="submit">Tambah upstream</button>
-          </form>
-
-          <h3>Snippet klien</h3>
-          <pre id="snippet"></pre>
-          <button id="snippet-copy" type="button">Salin snippet</button>
-
-          <p id="ws-msg" class="err" role="alert"></p>
-        </article>
-        <article id="live-panel">
-          <h2>Observability live <span id="live-mode" class="muted"></span></h2>
-          <pre id="live-metrics"></pre>
-          <h3>Audit terbaru</h3>
-          <ul id="audit-list"></ul>
-        </article>
+  <!-- ========================================================= SETUP -->
+  <section id="view-setup" class="auth-shell" hidden>
+    <div class="auth-card">
+      <div class="auth-brand">
+        <span class="brand-mark" data-icon="cpu"></span>
+        <div>
+          <h1>MCP Studio</h1>
+          <p class="muted">First Operator Setup</p>
+        </div>
       </div>
-      <button id="logout" type="button">Logout</button>
-    </section>
-  </main>
+      <p class="auth-desc">Create a single local operator account. Once done, the setup page will close permanently.</p>
+      <form id="setup-form" class="form-stack" autocomplete="off">
+        <label class="field">
+          <span>Setup token (from console log)</span>
+          <input name="setup_token" required placeholder="Paste setup token">
+        </label>
+        <label class="field">
+          <span>Username</span>
+          <input name="username" required minlength="3" maxlength="32" pattern="[A-Za-z0-9_-]+" placeholder="admin">
+        </label>
+        <label class="field">
+          <span>Display name</span>
+          <input name="display_name" placeholder="Operator">
+        </label>
+        <label class="field">
+          <span>Password (minimum 12 characters)</span>
+          <input name="password" type="password" required minlength="12" placeholder="••••••••••••">
+        </label>
+        <button type="submit" class="btn btn-primary btn-full">
+          <span class="ico" data-icon="shield"></span>
+          <span>Create Account &amp; Sign In</span>
+        </button>
+      </form>
+      <p id="setup-msg" class="form-msg" role="alert"></p>
+    </div>
+  </section>
+
+  <!-- ========================================================= LOGIN -->
+  <section id="view-login" class="auth-shell" hidden>
+    <div class="auth-card">
+      <div class="auth-brand">
+        <span class="brand-mark" data-icon="cpu"></span>
+        <div>
+          <h1>MCP Studio</h1>
+          <p class="muted">Control Plane</p>
+        </div>
+      </div>
+      <form id="login-form" class="form-stack" autocomplete="off">
+        <label class="field">
+          <span>Username</span>
+          <input name="username" required autocomplete="username" placeholder="admin">
+        </label>
+        <label class="field">
+          <span>Password</span>
+          <input name="password" type="password" required autocomplete="current-password" placeholder="••••••••••••">
+        </label>
+        <button type="submit" class="btn btn-primary btn-full">
+          <span class="ico" data-icon="lock"></span>
+          <span>Sign In</span>
+        </button>
+      </form>
+      <p id="login-msg" class="form-msg" role="alert"></p>
+    </div>
+  </section>
+
+  <section id="view-consent" class="auth-shell" hidden>
+    <div class="auth-card">
+      <h1>Authorize MCP client</h1>
+      <p id="consent-request" class="auth-desc"></p>
+      <dl id="consent-details"></dl>
+      <form id="consent-form" class="form-stack" hidden>
+        <button type="submit" value="allow" class="btn btn-primary">Authorize access</button>
+        <button type="submit" value="deny" class="btn btn-ghost">Deny</button>
+      </form>
+      <p id="consent-msg" class="form-msg" role="alert"></p>
+    </div>
+  </section>
+
+  <!-- ===================================================== APP SHELL -->
+  <div id="view-dashboard" class="app-shell" hidden>
+    <aside class="sidebar">
+      <div class="sidebar-head">
+        <span class="brand-mark" data-icon="cpu"></span>
+        <div class="brand-copy">
+          <strong>MCP Studio</strong>
+          <span class="muted xs">Control Plane</span>
+        </div>
+      </div>
+
+      <div class="nav-section">
+        <div class="nav-label">Workspace &amp; Gateway</div>
+        <nav class="nav-group">
+          <button type="button" class="nav-item is-active" data-nav="workspaces">
+            <span class="ico" data-icon="layers"></span>
+            <span>Workspaces</span>
+            <span id="nav-ws-count" class="pill">0</span>
+          </button>
+          <button type="button" class="nav-item" data-nav="proxy-hub">
+            <span class="ico" data-icon="plug"></span>
+            <span>MCP Proxy</span>
+            <span id="nav-proxy-count" class="pill">0</span>
+          </button>
+        </nav>
+      </div>
+
+      <div class="nav-section">
+        <div class="nav-label">Global</div>
+        <nav class="nav-group">
+          <button type="button" class="nav-item" data-nav="observability">
+            <span class="ico" data-icon="activity"></span>
+            <span>Observability</span>
+            <span id="nav-live-dot" class="dot dot-idle"></span>
+          </button>
+          <button type="button" class="nav-item" data-nav="settings">
+            <span class="ico" data-icon="sliders"></span>
+            <span>Global Settings</span>
+          </button>
+        </nav>
+      </div>
+
+      <div class="nav-section listening-section">
+        <div class="nav-label-row">
+          <span class="nav-label">Active Listeners</span>
+          <span id="listening-count" class="pill pill-emerald">0</span>
+        </div>
+        <ul id="sidebar-listening" class="listening-list"></ul>
+        <p id="sidebar-listening-empty" class="muted xs listening-empty">No active listeners.</p>
+      </div>
+
+      <div class="sidebar-foot">
+        <div class="user-chip">
+          <span class="ico" data-icon="user"></span>
+          <span id="whoami" class="user-name">operator</span>
+        </div>
+        <div class="sidebar-foot-actions">
+          <button id="theme-toggle" type="button" class="btn btn-ghost btn-icon" title="Toggle Light / Dark theme">
+            <span class="ico" data-icon="sun"></span>
+          </button>
+          <button id="logout" type="button" class="btn btn-ghost btn-icon" title="Logout">
+            <span class="ico" data-icon="logout"></span>
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <main class="main-area">
+      <!-- ==================== PAGE: WORKSPACES LIST ==================== -->
+      <section id="page-workspaces" class="page">
+        <header class="page-head">
+          <div>
+            <h1>Workspaces</h1>
+            <p class="muted">Create a workspace with just a name, then open it to configure folder, port, hostname, auth, and proxy.</p>
+          </div>
+        </header>
+
+        <!-- Quick Create Bar: ONLY Name + Create Button -->
+        <form id="ws-quick-create" class="quick-create-bar">
+          <span class="ico quick-ico" data-icon="layers"></span>
+          <input name="title" required minlength="5" placeholder="New workspace name (min. 5 chars, e.g. Backend API, Game Engine)..." autocomplete="off">
+          <button type="submit" class="btn btn-primary">
+            <span class="ico" data-icon="plus"></span>
+            <span>Create Workspace</span>
+          </button>
+        </form>
+
+        <div class="table-card">
+          <div class="table-head-bar">
+            <span class="table-title">Workspace List</span>
+            <span id="ws-summary-text" class="muted xs"></span>
+          </div>
+          <div id="ws-list" class="ws-rows"></div>
+          <div id="ws-empty" class="empty-state" hidden>
+            <span class="empty-ico" data-icon="layers"></span>
+            <h3>No workspaces yet</h3>
+            <p class="muted">Type a workspace name above, then click <strong>Create Workspace</strong>.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- =================== PAGE: MCP PROXY HUB ======================= -->
+      <section id="page-proxy-hub" class="page" hidden>
+        <header class="page-head">
+          <div>
+            <h1>MCP Proxy Gateway</h1>
+            <p class="muted">Manage MCP upstream connections in one place without opening each workspace's settings.</p>
+          </div>
+          <div class="proxy-ws-select">
+            <label class="inline-label">
+              <span>Target workspace</span>
+              <select id="proxy-hub-ws"></select>
+            </label>
+          </div>
+        </header>
+
+        <div class="panel-grid">
+          <article class="card">
+            <div class="card-head">
+              <h2>Active Upstreams</h2>
+              <p class="muted xs">Upstream tools are exposed as <code>&lt;name&gt;.&lt;tool&gt;</code>.</p>
+            </div>
+            <ul id="hub-conn-list" class="item-list"></ul>
+          </article>
+
+          <article class="card">
+            <div class="card-head">
+              <h2>Add MCP Upstream</h2>
+              <p class="muted xs">Connect an external MCP server to the selected workspace.</p>
+            </div>
+            <form id="hub-conn-form" class="form-stack">
+              <div class="form-row">
+                <label class="field">
+                  <span>Namespace Name</span>
+                  <input name="name" placeholder="github" required>
+                </label>
+                <label class="field">
+                  <span>Transport</span>
+                  <select name="transport">
+                    <option value="streamable">streamable</option>
+                    <option value="sse">sse</option>
+                  </select>
+                </label>
+              </div>
+              <label class="field">
+                <span>Endpoint URL</span>
+                <input name="url" placeholder="https://mcp.example.com/mcp" required>
+              </label>
+              <label class="field">
+                <span>Bearer Token (optional)</span>
+                <input name="bearer_token" type="password" placeholder="••••••••">
+              </label>
+              <div class="form-actions">
+                <button type="submit" class="btn btn-primary">
+                  <span class="ico" data-icon="plus"></span>
+                  <span>Add Upstream</span>
+                </button>
+              </div>
+            </form>
+          </article>
+        </div>
+      </section>
+
+      <!-- =================== PAGE: WORKSPACE DETAIL ==================== -->
+      <section id="page-ws-detail" class="page" hidden>
+        <div class="breadcrumb-row">
+          <button id="btn-back-ws" type="button" class="btn btn-ghost btn-sm">
+            <span class="ico" data-icon="arrow-left"></span>
+            <span>Workspaces</span>
+          </button>
+          <span class="muted xs">/</span>
+          <span id="ws-crumb-name" class="xs"></span>
+          <div class="breadcrumb-right">
+            <span id="ws-shared-badge" class="badge badge-amber" hidden>Shared dir</span>
+            <a id="ws-open-new-tab" class="btn btn-ghost btn-sm" target="_blank" rel="noopener">
+              <span class="ico" data-icon="external"></span>
+              <span>New Tab</span>
+            </a>
+          </div>
+        </div>
+
+        <header class="ws-hero">
+          <div class="ws-hero-info">
+            <div class="ws-hero-title-row">
+              <span id="ws-detail-dot" class="dot dot-idle"></span>
+              <h1 id="ws-detail-title">Workspace</h1>
+              <span id="ws-detail-status-badge" class="badge badge-slate">stopped</span>
+            </div>
+            <div class="ws-hero-meta">
+              <button id="ws-copy-id" type="button" class="meta-chip" title="Copy Workspace ID">
+                <span class="muted">ID:</span>
+                <code id="ws-detail-id">-</code>
+                <span class="ico" data-icon="copy"></span>
+              </button>
+              <span class="meta-item"><span class="ico" data-icon="terminal"></span><code id="ws-detail-endpoint">-</code></span>
+              <span class="meta-item"><span class="ico" data-icon="folder"></span><code id="ws-detail-dir">(not set)</code></span>
+              <span class="meta-item"><span class="ico" data-icon="user"></span><span id="ws-detail-sessions">0 sessions</span></span>
+              <span id="ws-detail-pub-wrap" class="meta-item" hidden><span class="ico" data-icon="globe"></span><code id="ws-detail-pub"></code></span>
+            </div>
+          </div>
+          <div class="ws-hero-actions">
+            <button id="ws-btn-start" type="button" class="btn btn-emerald">
+              <span class="ico" data-icon="play"></span>
+              <span>Listen</span>
+            </button>
+            <button id="ws-btn-restart" type="button" class="btn btn-secondary">
+              <span class="ico" data-icon="refresh"></span>
+              <span>Restart</span>
+            </button>
+            <button id="ws-btn-stop" type="button" class="btn btn-danger-soft">
+              <span class="ico" data-icon="stop"></span>
+              <span>Stop</span>
+            </button>
+          </div>
+        </header>
+
+        <div class="tabs" role="tablist">
+          <button type="button" class="tab is-active" data-tab="listener"><span class="ico" data-icon="sliders"></span><span>Listener &amp; Path</span></button>
+          <button type="button" class="tab" data-tab="sessions"><span class="ico" data-icon="user"></span><span>Sessions</span><span id="ws-tab-sessions-count" class="badge badge-slate">0</span></button>
+          <button type="button" class="tab" data-tab="tickets"><span class="ico" data-icon="list"></span><span>Tickets</span></button>
+          <button type="button" class="tab" data-tab="security"><span class="ico" data-icon="key"></span><span>Security &amp; Tokens</span></button>
+          <button type="button" class="tab" data-tab="network"><span class="ico" data-icon="globe"></span><span>Hostname, Tunnel &amp; CORS</span></button>
+          <button type="button" class="tab" data-tab="logs"><span class="ico" data-icon="terminal"></span><span>Logs &amp; Inspector</span></button>
+          <button type="button" class="tab tab-danger" data-tab="danger"><span class="ico" data-icon="trash"></span><span>Danger</span></button>
+        </div>
+
+        <!-- TAB 1: LISTENER & PATH -->
+        <div id="tab-listener" class="tab-panel">
+          <article class="card">
+            <div class="card-head">
+              <h2>Listener &amp; Project Directory Settings</h2>
+              <p class="muted xs">Configure the project folder, bind host, port, and startup behavior for this workspace.</p>
+            </div>
+            <form id="ws-edit-form" class="form-stack">
+              <div class="form-row">
+                <label class="field">
+                  <span>Workspace Name</span>
+                  <input name="title" required minlength="5">
+                </label>
+                <label class="field">
+                  <span>Description</span>
+                  <input name="description" placeholder="Short note (optional)">
+                </label>
+              </div>
+              <label class="field">
+                <span>Project Folder (project_dir)</span>
+                <div class="input-action">
+                  <input name="project_dir" placeholder="/path/to/project">
+                  <button id="btn-pick-edit-dir" type="button" class="btn btn-secondary">
+                    <span class="ico" data-icon="folder"></span>
+                    <span>Choose Folder</span>
+                  </button>
+                </div>
+              </label>
+              <div class="form-row-3">
+                <label class="field">
+                  <span>Bind Host</span>
+                  <input name="host" required placeholder="127.0.0.1">
+                </label>
+                <label class="field">
+                  <span>Listener Port (auto-locked)</span>
+                  <div class="input-action">
+                    <input name="preferred_port" type="number" min="1024" max="65535" placeholder="Auto">
+                    <button id="btn-reset-port" type="button" class="btn btn-secondary btn-sm" title="Reset the port to get a new one">
+                      <span class="ico" data-icon="refresh"></span>
+                      <span>Reset Port</span>
+                    </button>
+                  </div>
+                </label>
+                <label class="field">
+                  <span>Symbol Source</span>
+                  <select name="symbol_source">
+                    <option value="auto">auto</option>
+                    <option value="treesitter">treesitter</option>
+                    <option value="external">external</option>
+                  </select>
+                </label>
+              </div>
+              <label class="check-field">
+                <input name="auto_start" type="checkbox">
+                <span>Auto-start the listener when MCP Studio runs</span>
+              </label>
+              <div class="form-actions">
+                <button type="submit" class="btn btn-primary">
+                  <span class="ico" data-icon="check"></span>
+                  <span>Save Settings</span>
+                </button>
+              </div>
+            </form>
+          </article>
+        </div>
+
+        <!-- TAB SESSIONS: CONNECTED AI SESSIONS & KNOWLEDGE.WRITE DELEGATION (D29) -->
+        <div id="tab-sessions" class="tab-panel" hidden>
+          <article class="card">
+            <div class="card-head-row">
+              <div>
+                <h2>Connected Sessions &amp; Knowledge Write Delegation</h2>
+                <p class="muted xs">Active MCP sessions connected to this workspace (claimed via tool parameter <code>session_id: string | null</code>, idle TTL 1h). Scope <code>knowledges:write</code> in Security &amp; Tokens only enables write capability — each session <strong>must also be explicitly delegated</strong> here before it can run <code>knowledge.write</code>.</p>
+              </div>
+              <button id="btn-refresh-ws-sessions" type="button" class="btn btn-ghost btn-sm">
+                <span class="ico" data-icon="refresh"></span>
+                <span>Refresh Sessions</span>
+              </button>
+            </div>
+            <ul id="ws-session-list" class="item-list"></ul>
+          </article>
+        </div>
+
+        <!-- TAB TICKETS: TASK BOARD & OPERATOR EARLY-ACTION NOTES (D27–D29) -->
+        <div id="tab-tickets" class="tab-panel" hidden>
+          <div class="tickets-layout">
+            <article class="card">
+              <div class="card-head-row">
+                <div>
+                  <h2>Task Board Tickets</h2>
+                  <p class="muted xs">Monitor active AI tickets, scope locks, and pending operator notes.</p>
+                </div>
+                <button id="btn-refresh-tickets" type="button" class="btn btn-ghost btn-sm">
+                  <span class="ico" data-icon="refresh"></span>
+                  <span>Refresh</span>
+                </button>
+              </div>
+              <div class="form-row">
+                <label class="field">
+                  <span>Filter Status</span>
+                  <select id="ticket-filter-state">
+                    <option value="all">All</option>
+                    <option value="open">Open</option>
+                    <option value="claimed">Claimed</option>
+                    <option value="in_progress">In Progress</option>
+                    <option value="review">Review</option>
+                    <option value="blocked">Blocked</option>
+                    <option value="pending">Pending</option>
+                    <option value="unfinished">Unfinished</option>
+                    <option value="done">Done</option>
+                    <option value="cancelled">Cancelled</option>
+                  </select>
+                </label>
+              </div>
+              <ul id="ticket-list" class="item-list"></ul>
+            </article>
+
+            <article class="card">
+              <div id="ticket-detail-empty" class="empty-state">
+                <p class="muted">Select a ticket on the left to inspect its contracts, <code>.knowledges/</code> references, operator notes, or delete with sync.</p>
+              </div>
+              <div id="ticket-detail-body" class="form-stack" hidden>
+                <div class="card-head-row">
+                  <div>
+                    <h2 id="td-title">Ticket</h2>
+                    <div class="meta-row xs muted">
+                      <code id="td-id">-</code>
+                      <span id="td-type" class="badge badge-slate" hidden></span>
+                      <span id="td-state" class="badge badge-slate">open</span>
+                      <span id="td-pending-reason" class="badge badge-amber" hidden></span>
+                      <span id="td-owner">Unassigned</span>
+                      <span id="td-session-alias" class="badge badge-emerald" hidden></span>
+                      <code id="td-session-id" hidden></code>
+                      <span id="td-plan-ver">v1</span>
+                    </div>
+                  </div>
+                </div>
+                <p id="td-desc" class="muted xs"></p>
+
+                <div class="detail-group">
+                  <strong class="xs">Target Files Manifest</strong>
+                  <div id="td-scope" class="chip-group"></div>
+                </div>
+
+                <div class="detail-group">
+                  <strong class="xs">Referenced <code>.knowledges/</code> Docs</strong>
+                  <div id="td-krefs" class="chip-group"></div>
+                </div>
+
+                <div class="detail-group">
+                  <strong class="xs">Active Locks (<code>ticket_locks</code>)</strong>
+                  <div id="td-locks" class="chip-group"></div>
+                </div>
+
+                <div class="detail-group">
+                  <strong class="xs">Symbol Contracts</strong>
+                  <ul id="td-contracts" class="item-list"></ul>
+                </div>
+
+                <hr class="divider">
+
+                <div class="detail-group">
+                  <h3>Operator Early-Action Notes</h3>
+                  <p class="muted xs">Notes are piggybacked on the agent's next <code>tools/call</code> response and automatically acknowledged when the AI calls <code>ticket.read</code>.</p>
+                  <ul id="td-notes" class="item-list"></ul>
+                  <form id="ticket-note-form" class="form-stack">
+                    <div class="form-row">
+                      <label class="field">
+                        <span>Category</span>
+                        <select name="category">
+                          <option value="early_action">Early Action</option>
+                          <option value="scope_wrong">Wrong Scope</option>
+                          <option value="rule_wrong">Rule Violation</option>
+                          <option value="general">General Note</option>
+                        </select>
+                      </label>
+                    </div>
+                    <label class="field">
+                      <span>Correction / Guidance Message</span>
+                      <textarea name="note" rows="3" required placeholder="Describe the adjustment the AI should apply before its next edit or commit..."></textarea>
+                    </label>
+                    <div class="form-actions">
+                      <button type="submit" class="btn btn-primary">Send Note to AI</button>
+                    </div>
+                  </form>
+                </div>
+
+                <hr class="divider">
+
+                <div class="danger-box form-stack">
+                  <h3>Delete Ticket &amp; Sync <code>.knowledges/</code></h3>
+                  <p class="muted xs">Deleting a ticket appends its final status, actor, and reason to the referenced <code>.knowledges/</code> files and <code>.knowledges/ticket-history.md</code> before removing it from SQLite.</p>
+                  <div id="td-delete-preview" class="chip-group"></div>
+                  <form id="ticket-delete-form" class="form-stack">
+                    <label class="field">
+                      <span>Deletion Reason (required)</span>
+                      <input name="reason" required placeholder="e.g. Completed in commit abc123 or superseded by another ticket">
+                    </label>
+                    <div class="form-actions">
+                      <button type="submit" class="btn btn-danger-soft">
+                        <span class="ico" data-icon="trash"></span>
+                        <span>Delete Ticket</span>
+                      </button>
+                    </div>
+                  </form>
+                </div>
+              </div>
+            </article>
+          </div>
+        </div>
+
+        <!-- TAB 2: SECURITY & TOKENS -->
+        <div id="tab-security" class="tab-panel" hidden>
+          <article class="card">
+            <div class="card-head">
+              <h2>MCP Authentication</h2>
+              <p class="muted xs">Choose the workspace authentication method; the configuration form below adjusts automatically to the selected mode.</p>
+            </div>
+            <form id="auth-form" class="form-stack">
+              <label class="field">
+                <span>Auth Mode</span>
+                <select name="mode">
+                  <option value="bearer">bearer — API Token</option>
+                  <option id="auth-opt-oauth" value="oauth" hidden disabled>oauth — JWT / OIDC JWKS</option>
+                  <option value="none">none — Loopback only</option>
+                </select>
+              </label>
+              <p id="auth-oauth-hint" class="muted xs">The <code>oauth</code> option appears automatically once a domain/tunnel is configured and DNS resolves (<code>active</code>) in the <strong>Hostname, Tunnel &amp; CORS</strong> tab.</p>
+              <div class="form-actions">
+                <button id="btn-save-auth-mode" type="submit" class="btn btn-primary">Save Mode</button>
+              </div>
+            </form>
+
+            <hr class="divider">
+
+            <!-- Panel 1: Bearer API Tokens (only shown when mode = bearer) -->
+            <div id="sec-panel-bearer" class="form-stack">
+              <div class="card-head">
+                <h3>API Tokens</h3>
+                <p class="muted xs">Manage <code>Bearer mcs_...</code> access tokens per AI client/agent for this workspace.</p>
+              </div>
+              <pre id="token-once" class="code-box code-emerald" hidden></pre>
+              <ul id="token-list" class="item-list"></ul>
+              <form id="token-form" class="form-stack">
+                <div class="field">
+                  <span>Scopes (click chips to toggle; add dynamic <code>cmd:&lt;name&gt;</code> scopes below)</span>
+                  <input type="hidden" name="scopes" value="tools:read virtual:write tickets:read tickets:write">
+                  <div id="token-scope-builder" class="scope-builder">
+                    <div class="scope-chip-list" data-scope-chips></div>
+                    <div class="scope-cmd-row">
+                      <input type="text" data-cmd-input placeholder="cmd execution name (e.g. cargo, npm)" autocomplete="off" spellcheck="false">
+                      <button type="button" class="btn btn-secondary btn-sm" data-cmd-add>
+                        <span class="ico" data-icon="plus"></span>
+                        <span>Add cmd:</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                <div class="form-row">
+                  <label class="field">
+                    <span>Expiry (days, empty = permanent)</span>
+                    <input name="days" type="number" min="1" placeholder="No expiry">
+                  </label>
+                </div>
+                <div class="form-actions">
+                  <button type="submit" class="btn btn-primary">
+                    <span class="ico" data-icon="key"></span>
+                    <span>Create Token</span>
+                  </button>
+                </div>
+              </form>
+            </div>
+
+            <!-- Panel 2: OAuth2 / OIDC Provider (only shown when mode = oauth) -->
+            <div id="sec-panel-oauth" class="form-stack" hidden>
+              <div class="card-head">
+                <h3>OAuth2 / OIDC Provider</h3>
+                <p class="muted xs">The Issuer hostname is automatically locked to the registered workspace domain; make sure the public endpoint passes the healthcheck before filling in and saving.</p>
+              </div>
+
+              <!-- Public healthcheck gate before OAuth input & save -->
+              <div id="oauth-hc-box" class="probe-box">
+                <div class="probe-head">
+                  <strong class="xs">Public Healthcheck Verification</strong>
+                  <button id="btn-oauth-recheck" type="button" class="btn btn-ghost btn-sm">
+                    <span class="ico" data-icon="refresh"></span>
+                    <span>Check Healthcheck</span>
+                  </button>
+                </div>
+                <div class="probe-row">
+                  <span class="muted">Endpoint Status (<code>/health</code>)</span>
+                  <span id="oauth-hc-badge" class="badge badge-slate">Checking...</span>
+                </div>
+                <p id="oauth-hc-note" class="muted xs"></p>
+              </div>
+
+              <form id="oauth-form" class="form-stack">
+                <label class="field">
+                  <span>Issuer URL (Registered Hostname + Optional Path)</span>
+                  <div class="input-prefix-group">
+                    <span id="oauth-issuer-origin" class="input-prefix-tag">https://-</span>
+                    <input name="issuer_path" placeholder="/ (optional, e.g. /realms/mcp)" autocomplete="off" spellcheck="false" disabled>
+                  </div>
+                </label>
+                <p id="oauth-issuer-preview" class="muted xs mono"></p>
+                <div class="form-row">
+                  <label class="field">
+                    <span>Client ID <span id="oauth-client-id-badge" class="badge badge-slate">Auto</span></span>
+                    <div class="input-action">
+                      <input name="client_id" readonly disabled autocomplete="off" spellcheck="false">
+                      <button id="btn-regen-client-id" type="button" class="btn btn-ghost btn-sm" hidden disabled>Generate</button>
+                      <button id="btn-toggle-client-id" type="button" class="btn btn-secondary btn-sm" disabled>Change</button>
+                    </div>
+                  </label>
+                  <label class="field">
+                    <span>Audience</span>
+                    <input name="audience" value="mcp-studio" placeholder="mcp-studio" disabled>
+                  </label>
+                </div>
+                <div class="field">
+                  <span>Scopes (click chips to toggle; add dynamic <code>cmd:&lt;name&gt;</code> scopes below)</span>
+                  <input type="hidden" name="scopes" value="tools:read virtual:write tickets:read tickets:write">
+                  <div id="oauth-scope-builder" class="scope-builder is-disabled">
+                    <div class="scope-chip-list" data-scope-chips></div>
+                    <div class="scope-cmd-row">
+                      <input type="text" data-cmd-input placeholder="cmd execution name (e.g. cargo, npm)" autocomplete="off" spellcheck="false" disabled>
+                      <button type="button" class="btn btn-secondary btn-sm" data-cmd-add disabled>
+                        <span class="ico" data-icon="plus"></span>
+                        <span>Add cmd:</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                <div class="form-actions">
+                  <button id="btn-save-oauth" type="submit" class="btn btn-primary" hidden disabled>Save OAuth</button>
+                </div>
+              </form>
+            </div>
+
+            <!-- Panel 3: Loopback Open Access (only shown when mode = none) -->
+            <div id="sec-panel-none" class="form-stack" hidden>
+              <div class="card-head">
+                <h3>Loopback Open Access</h3>
+                <p class="muted xs">Requests from the loopback host (<code>127.0.0.1</code>, <code>localhost</code>, <code>::1</code>) are allowed directly without a token or OAuth. Click <strong>Save Mode</strong> above to enable it.</p>
+              </div>
+            </div>
+          </article>
+        </div>
+
+        <!-- TAB 3: HOSTNAME, TUNNEL, CORS & HEADERS -->
+        <div id="tab-network" class="tab-panel" hidden>
+          <div class="panel-grid">
+            <!-- CARD 1: TUNNEL CONNECTION / CLOUDFLARED -->
+            <article class="card">
+              <div class="card-head-row">
+                <div>
+                  <h2>Tunnel Connection (cloudflared)</h2>
+                  <p id="tunnel-status" class="muted xs">Loading status...</p>
+                </div>
+                <span id="tunnel-rt-badge" class="badge badge-slate">stopped</span>
+              </div>
+              <form id="tunnel-conn-form" class="form-stack">
+                <label class="field">
+                  <span>Tunnel Provider</span>
+                  <select name="provider">
+                    <option value="cloudflare">cloudflare (cloudflared)</option>
+                    <option value="external">custom (external / reverse proxy)</option>
+                  </select>
+                </label>
+
+                <!-- Auto-check local cloudflared status when the cloudflare provider is selected -->
+                <div id="cf-probe-box" class="probe-box" hidden>
+                  <div class="probe-head">
+                    <strong class="xs">Local cloudflared Detection</strong>
+                    <button id="btn-probe-cf" type="button" class="btn btn-ghost btn-sm">
+                      <span class="ico" data-icon="refresh"></span>
+                      <span>Recheck</span>
+                    </button>
+                  </div>
+                  <div class="probe-rows">
+                    <div class="probe-row">
+                      <span class="muted">Binary cloudflared</span>
+                      <span id="cf-probe-bin" class="badge badge-slate">Checking...</span>
+                    </div>
+                    <div class="probe-row">
+                      <span class="muted">Process &amp; Listener</span>
+                      <span id="cf-probe-proc" class="badge badge-slate">Checking...</span>
+                    </div>
+                    <div class="probe-row">
+                      <span class="muted">Startup Supervision (On Boot)</span>
+                      <span id="cf-probe-svc" class="badge badge-slate">Checking...</span>
+                    </div>
+                  </div>
+                  <p id="cf-probe-note" class="muted xs"></p>
+                </div>
+
+                <div id="tunnel-cf-token-wrap" class="field" hidden>
+                  <span id="tunnel-token-label">Tunnel Token (TUNNEL_TOKEN)</span>
+                  <div class="input-action">
+                    <input name="token" type="password" autocomplete="off" placeholder="Paste TUNNEL_TOKEN from Cloudflare">
+                    <button id="tunnel-clear-token" type="button" class="btn btn-danger-soft btn-sm" hidden>Remove Token</button>
+                  </div>
+                </div>
+
+                <div id="custom-routing-box" class="probe-box" hidden>
+                  <div class="probe-head">
+                    <strong class="xs">External Routing / Custom Reverse Proxy</strong>
+                    <button id="btn-probe-custom" type="button" class="btn btn-ghost btn-sm">
+                      <span class="ico" data-icon="refresh"></span>
+                      <span>Check DNS &amp; Healthcheck</span>
+                    </button>
+                  </div>
+                  <div class="probe-rows">
+                    <div class="probe-row">
+                      <span class="muted">Local Origin Target</span>
+                      <code id="custom-origin-target">-</code>
+                    </div>
+                    <div class="probe-row">
+                      <span class="muted">DNS Resolution</span>
+                      <span id="custom-probe-dns" class="badge badge-slate">Not checked yet</span>
+                    </div>
+                    <div class="probe-row">
+                      <span class="muted">Healthcheck (<code>/health</code>)</span>
+                      <span id="custom-probe-health" class="badge badge-slate">Not checked yet</span>
+                    </div>
+                  </div>
+                  <p id="custom-probe-note" class="muted xs">Use Nginx, Caddy, Traefik, or an external tunnel to forward the domain to the local origin above. Routing is validated via DNS resolution &amp; healthcheck.</p>
+                </div>
+
+                <div id="tunnel-conn-actions" class="form-actions">
+                  <button type="submit" class="btn btn-primary">Save Connection</button>
+                  <button id="tunnel-start" type="button" class="btn btn-emerald" hidden>Start</button>
+                  <button id="tunnel-stop" type="button" class="btn btn-danger-soft" hidden>Stop</button>
+                </div>
+              </form>
+            </article>
+
+            <!-- CARD 2: HOSTNAME SETTINGS -->
+            <article class="card">
+              <div class="card-head-row">
+                <div>
+                  <h2>Hostname Settings</h2>
+                  <p id="dns-info-text" class="muted xs">Just enter the public hostname; the HTTPS URL and healthcheck run automatically when saved.</p>
+                </div>
+                <span id="tunnel-dns-badge" class="badge badge-slate">DNS: pending</span>
+              </div>
+              <form id="hostname-form" class="form-stack">
+                <label class="field">
+                  <span>Hostname</span>
+                  <input name="hostname" placeholder="woo.agentdev.web.id" autocomplete="off">
+                </label>
+                <p id="hostname-url-preview" class="muted xs mono" hidden></p>
+
+                <!-- Automatic check results (DNS + endpoint healthcheck) -->
+                <div id="hostname-check-box" class="probe-box" hidden>
+                  <div class="probe-head">
+                    <strong class="xs">Public Endpoint Status</strong>
+                    <button id="btn-recheck-health" type="button" class="btn btn-ghost btn-sm">
+                      <span class="ico" data-icon="refresh"></span>
+                      <span>Check Healthcheck</span>
+                    </button>
+                  </div>
+                  <div class="probe-rows">
+                    <div class="probe-row">
+                      <span class="muted">DNS Resolution</span>
+                      <span id="hc-dns-badge" class="badge badge-slate">pending</span>
+                    </div>
+                    <div class="probe-row">
+                      <span class="muted">Healthcheck (<code>/health</code>)</span>
+                      <span id="hc-health-badge" class="badge badge-slate">Not checked yet</span>
+                    </div>
+                  </div>
+                  <p id="hc-detail-note" class="muted xs"></p>
+                </div>
+
+                <div class="form-actions">
+                  <button id="btn-save-hostname" type="submit" class="btn btn-primary">Save Hostname</button>
+                </div>
+              </form>
+            </article>
+          </div>
+
+          <div class="panel-grid">
+            <!-- CARD 3: CORS POLICY -->
+            <article class="card">
+              <div class="card-head">
+                <h2>CORS Policy</h2>
+                <p class="muted xs">Origins allowed to access the MCP endpoint from a web client.</p>
+              </div>
+              <form id="cors-form" class="form-stack">
+                <label class="field">
+                  <span>Mode</span>
+                  <select name="mode">
+                    <option value="auto">auto (loopback &amp; tunnel domain)</option>
+                    <option value="off">off</option>
+                    <option value="custom">custom</option>
+                  </select>
+                </label>
+                <div id="cors-custom-fields" class="form-stack" hidden>
+                  <label class="field">
+                    <span>Allowed Origins (one per line)</span>
+                    <textarea name="allowed_origins" rows="4" placeholder="https://app.example.com"></textarea>
+                  </label>
+                  <label class="check-field">
+                    <input name="allow_credentials" type="checkbox">
+                    <span>Allow Credentials</span>
+                  </label>
+                </div>
+                <div class="form-actions">
+                  <button type="submit" class="btn btn-primary">Save CORS</button>
+                </div>
+              </form>
+            </article>
+
+            <!-- CARD 4: RESPONSE HEADERS -->
+            <article class="card">
+              <div class="card-head">
+                <h2>Response Headers</h2>
+                <p class="muted xs">Additional HTTP headers on every response from this workspace's MCP endpoint.</p>
+              </div>
+              <ul id="header-list" class="item-list"></ul>
+              <form id="header-form" class="form-stack">
+                <div class="form-row">
+                  <label class="field">
+                    <span>Header</span>
+                    <input name="name" placeholder="X-Frame-Options">
+                  </label>
+                  <label class="field">
+                    <span>Value</span>
+                    <input name="value" placeholder="DENY">
+                  </label>
+                </div>
+                <div class="form-actions">
+                  <button type="submit" class="btn btn-secondary">Add Header</button>
+                </div>
+              </form>
+            </article>
+          </div>
+        </div>
+
+        <!-- TAB 4: LIVE LOGS & HTTP REQUEST INSPECTOR -->
+        <div id="tab-logs" class="tab-panel" hidden>
+          <div class="logs-toolbar card">
+            <div class="logs-toolbar-left">
+              <span id="ws-listen-dot" class="dot dot-running"></span>
+              <div>
+                <strong id="ws-listen-status">Listening live</strong>
+                <span class="muted xs"> · Captures incoming requests (max 20 latest, older dropped automatically) and workspace logs.</span>
+              </div>
+            </div>
+            <div class="logs-toolbar-actions">
+              <button id="btn-ws-listen-toggle" type="button" class="btn btn-secondary btn-sm">
+                <span class="ico" data-icon="stop"></span>
+                <span>Pause Listen</span>
+              </button>
+              <button id="btn-ws-logs-refresh" type="button" class="btn btn-ghost btn-sm">
+                <span class="ico" data-icon="refresh"></span>
+                <span>Refresh</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="inspector-layout">
+            <article class="card">
+              <div class="card-head-row">
+                <div>
+                  <h2>Incoming Requests</h2>
+                  <p class="muted xs">Latest 20 requests; older entries are automatically evicted.</p>
+                </div>
+                <div class="logs-toolbar-actions">
+                  <span id="req-trace-count" class="badge badge-slate">0 / 20</span>
+                  <button id="btn-req-clear" type="button" class="btn btn-ghost btn-sm">Clear</button>
+                </div>
+              </div>
+              <ul id="req-trace-list" class="item-list trace-list"></ul>
+            </article>
+
+            <article class="card">
+              <div id="req-inspector-empty" class="empty-state">
+                <p class="muted">Select a request on the left to inspect received headers, request payload, response headers, and response body.</p>
+              </div>
+              <div id="req-inspector-body" class="form-stack" hidden>
+                <div class="card-head-row">
+                  <div class="insp-summary-head">
+                    <div class="meta-row">
+                      <span id="insp-method" class="badge badge-slate">POST</span>
+                      <code id="insp-path" class="insp-path">/mcp</code>
+                      <span id="insp-status" class="badge badge-emerald">200</span>
+                    </div>
+                    <div class="meta-row xs muted">
+                      <span id="insp-rpc" class="badge badge-slate" hidden></span>
+                      <span id="insp-duration">0 ms</span>
+                      <span id="insp-time" class="mono">-</span>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="insp-section">
+                  <div class="insp-section-head">
+                    <h3>Request</h3>
+                    <span id="insp-req-meta" class="muted xs mono">0 headers · 0 B</span>
+                  </div>
+                  <div class="insp-subhead">
+                    <span class="xs muted">Received Headers</span>
+                  </div>
+                  <dl id="insp-req-headers" class="kv-headers"></dl>
+                  <div class="insp-subhead">
+                    <span class="xs muted">Request Body</span>
+                    <button id="btn-copy-req-body" type="button" class="btn btn-ghost btn-sm">
+                      <span class="ico" data-icon="copy"></span>
+                      <span>Copy</span>
+                    </button>
+                  </div>
+                  <pre id="insp-req-body" class="code-box insp-pre"></pre>
+                </div>
+
+                <div class="insp-section">
+                  <div class="insp-section-head">
+                    <h3>Response</h3>
+                    <span id="insp-resp-meta" class="muted xs mono">0 headers · 0 B</span>
+                  </div>
+                  <div class="insp-subhead">
+                    <span class="xs muted">Response Headers</span>
+                  </div>
+                  <dl id="insp-resp-headers" class="kv-headers"></dl>
+                  <div class="insp-subhead">
+                    <span class="xs muted">Response Body</span>
+                    <button id="btn-copy-resp-body" type="button" class="btn btn-ghost btn-sm">
+                      <span class="ico" data-icon="copy"></span>
+                      <span>Copy</span>
+                    </button>
+                  </div>
+                  <pre id="insp-resp-body" class="code-box insp-pre"></pre>
+                </div>
+              </div>
+            </article>
+          </div>
+
+          <article class="card card-mt">
+            <div class="card-head-row">
+              <div>
+                <h2>Workspace Live Logs</h2>
+                <p class="muted xs">Per-workspace structured log stream (persisted in <code>logs/&lt;workspace_id&gt;.jsonl</code>).</p>
+              </div>
+              <div class="logs-toolbar-actions">
+                <select id="ws-log-level" aria-label="Log level filter">
+                  <option value="">All levels</option>
+                  <option value="debug">debug+</option>
+                  <option value="info">info+</option>
+                  <option value="warn">warn+</option>
+                  <option value="error">error</option>
+                </select>
+                <span id="ws-log-count" class="badge badge-slate">0</span>
+              </div>
+            </div>
+            <ul id="ws-log-list" class="log-stream"></ul>
+          </article>
+        </div>
+
+        <!-- TAB 5: DANGER ZONE -->
+        <div id="tab-danger" class="tab-panel" hidden>
+          <article class="card card-danger">
+            <div class="card-head">
+              <h2>Delete Workspace</h2>
+              <p class="muted xs">The listener will be stopped and all workspace tokens/config deleted. The project folder on disk is not touched.</p>
+            </div>
+            <form id="ws-delete-form" class="form-stack">
+              <label class="field">
+                <span>Retype the workspace slug to confirm</span>
+                <input name="confirm_slug" required placeholder="slug-workspace">
+              </label>
+              <div class="form-actions">
+                <button type="submit" class="btn btn-danger">
+                  <span class="ico" data-icon="trash"></span>
+                  <span>Delete Workspace Permanently</span>
+                </button>
+              </div>
+            </form>
+          </article>
+        </div>
+      </section>
+
+      <!-- =================== PAGE: OBSERVABILITY ======================= -->
+      <section id="page-observability" class="page" hidden>
+        <header class="page-head">
+          <div>
+            <h1>Observability &amp; Audit</h1>
+            <p class="muted">Real-time tool call metrics and control plane audit trail.</p>
+          </div>
+          <span id="live-mode" class="badge badge-indigo">Connecting...</span>
+        </header>
+
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <span class="kpi-label">Total Tool Calls</span>
+            <strong id="kpi-total" class="kpi-value">0</strong>
+          </div>
+          <div class="kpi-card kpi-emerald">
+            <span class="kpi-label">Succeeded</span>
+            <strong id="kpi-ok" class="kpi-value">0</strong>
+          </div>
+          <div class="kpi-card kpi-rose">
+            <span class="kpi-label">Failed</span>
+            <strong id="kpi-fail" class="kpi-value">0</strong>
+          </div>
+          <div class="kpi-card kpi-indigo">
+            <span class="kpi-label">Queue Depth</span>
+            <strong id="kpi-queue" class="kpi-value">0</strong>
+          </div>
+        </div>
+
+        <article class="card">
+          <div class="card-head-row">
+            <div>
+              <h2>Audit Trail</h2>
+              <p class="muted xs">Append-only log of all operator actions.</p>
+            </div>
+            <button id="btn-refresh-audit" type="button" class="btn btn-secondary btn-sm">
+              <span class="ico" data-icon="refresh"></span>
+              <span>Refresh</span>
+            </button>
+          </div>
+          <ul id="audit-list" class="item-list"></ul>
+        </article>
+      </section>
+
+      <!-- =================== PAGE: GLOBAL SETTINGS ===================== -->
+      <section id="page-settings" class="page" hidden>
+        <header class="page-head">
+          <div>
+            <h1>Global Settings</h1>
+            <p class="muted">Operator account settings, session security, and instance information.</p>
+          </div>
+        </header>
+
+        <div class="panel-grid">
+          <article class="card">
+            <div class="card-head">
+              <h2>Operator Account</h2>
+            </div>
+            <form id="account-form" class="form-stack">
+              <label class="field">
+                <span>Display name</span>
+                <input name="display_name" required>
+              </label>
+              <div class="form-actions">
+                <button type="submit" class="btn btn-primary">Save Profile</button>
+              </div>
+            </form>
+
+            <hr class="divider">
+
+            <div class="card-head">
+              <h3>Change Password</h3>
+              <p class="muted xs">Minimum 12 characters. Sessions on other devices are revoked automatically.</p>
+            </div>
+            <form id="password-form" class="form-stack" autocomplete="off">
+              <label class="field">
+                <span>Current password</span>
+                <input name="current_password" type="password" required>
+              </label>
+              <label class="field">
+                <span>New password</span>
+                <input name="new_password" type="password" required minlength="12">
+              </label>
+              <div class="form-actions">
+                <button type="submit" class="btn btn-secondary">Update Password</button>
+              </div>
+            </form>
+          </article>
+
+          <div class="stack-col">
+            <article class="card">
+              <div class="card-head-row">
+                <div>
+                  <h2>Active Sessions</h2>
+                  <p class="muted xs">Browser sessions that are currently authenticated.</p>
+                </div>
+                <button id="logout-all" type="button" class="btn btn-danger-soft btn-sm">Logout All</button>
+              </div>
+              <ul id="session-list" class="item-list"></ul>
+            </article>
+
+            <article class="card">
+              <div class="card-head">
+                <h2>Instance Info</h2>
+                <p class="muted xs">Global runtime configuration (read-only).</p>
+              </div>
+              <dl id="settings" class="kv-list"></dl>
+            </article>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- =========================================== MODAL: FOLDER PICKER -->
+  <div id="modal-folder" class="modal-backdrop" hidden>
+    <div class="modal-card modal-lg" role="dialog" aria-modal="true" aria-labelledby="modal-folder-title">
+      <div class="modal-head">
+        <div>
+          <h2 id="modal-folder-title">Choose Project Folder</h2>
+          <p id="folder-current" class="muted xs mono">Loading...</p>
+        </div>
+        <button id="btn-close-folder" type="button" class="btn btn-ghost btn-icon" title="Close">
+          <span class="ico" data-icon="x"></span>
+        </button>
+      </div>
+      <div class="folder-toolbar">
+        <button id="folder-up" type="button" class="btn btn-secondary btn-sm">
+          <span class="ico" data-icon="arrow-left"></span>
+          <span>Go Up 1 Level</span>
+        </button>
+        <span id="folder-scope-badge" class="badge badge-slate"></span>
+      </div>
+      <ul id="folder-list" class="folder-list"></ul>
+      <div class="modal-foot">
+        <button id="btn-cancel-folder" type="button" class="btn btn-ghost">Cancel</button>
+        <button id="btn-select-folder" type="button" class="btn btn-primary">
+          <span class="ico" data-icon="check"></span>
+          <span>Choose This Folder</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ======================================== MODAL: RESTART WORKSPACE -->
+  <div id="modal-restart" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-restart-title">
+      <div class="modal-head">
+        <div>
+          <h2 id="modal-restart-title">Restart Listener Workspace</h2>
+          <p id="restart-ws-label" class="muted xs mono">-</p>
+        </div>
+        <button id="btn-close-restart" type="button" class="btn btn-ghost btn-icon" title="Close">
+          <span class="ico" data-icon="x"></span>
+        </button>
+      </div>
+
+      <div id="restart-port-summary" class="modal-warn-box"></div>
+
+      <form id="restart-form" class="form-stack" autocomplete="off">
+        <div class="radio-list">
+          <label class="radio-card">
+            <input type="radio" name="port_policy" value="keep" checked>
+            <div class="radio-card-body">
+              <strong id="restart-opt-keep-title">Keep the current port</strong>
+              <span id="restart-opt-keep-desc" class="muted xs">Rebind to the same port so client connections and the tunnel stay unchanged.</span>
+            </div>
+          </label>
+          <label class="radio-card">
+            <input type="radio" name="port_policy" value="preferred">
+            <div class="radio-card-body">
+              <strong id="restart-opt-pref-title">Follow the Preferred Port setting</strong>
+              <span id="restart-opt-pref-desc" class="muted xs">Use the port from the Listener &amp; Path tab (or auto-assign if empty).</span>
+            </div>
+          </label>
+          <label class="radio-card">
+            <input type="radio" name="port_policy" value="new">
+            <div class="radio-card-body">
+              <strong>Reset Port (switch to a new port)</strong>
+              <span class="muted xs">The only option that resets the saved port and locks a new free port.</span>
+            </div>
+          </label>
+        </div>
+
+        <label class="check-field">
+          <input name="port_fallback" type="checkbox" checked>
+          <span>Automatically fall back to a free port if the target port is in use</span>
+        </label>
+
+        <label class="field">
+          <span>Manual verification — type <code class="mono">SURE!</code> (no copy-paste)</span>
+          <input
+            id="restart-confirm-input"
+            name="confirm_sure"
+            type="text"
+            autocomplete="off"
+            autocorrect="off"
+            autocapitalize="off"
+            spellcheck="false"
+            data-lpignore="true"
+            data-1p-ignore="true"
+            data-form-type="other"
+            placeholder="Type SURE!"
+            required
+          >
+        </label>
+
+        <div class="modal-foot">
+          <button id="btn-cancel-restart" type="button" class="btn btn-ghost">Cancel</button>
+          <button id="btn-confirm-restart" type="submit" class="btn btn-primary" disabled>
+            <span class="ico" data-icon="refresh"></span>
+            <span>Restart Listener</span>
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
 
   <script src="/assets/app.js"></script>
 </body>

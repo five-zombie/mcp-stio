@@ -1,12 +1,12 @@
-//! Akun dashboard & sesi control plane (F4a: T-4.1, T-4.2).
+//! Dashboard account & control-plane sessions (F4a: T-4.1, T-4.2).
 //!
-//! Aturan kunci (docs/data-model.md §5.2, docs/control-plane-api.md §3–§4):
-//! - `users` hanya satu baris (single-user); setup menutup permanen setelahnya.
-//! - Password disimpan sebagai Argon2id lengkap (parameter ikut di hash).
-//! - Sesi dashboard memakai token **opaque**; DB hanya menyimpan hash
-//!   (SHA-256). Token mentah hanya ada di cookie.
-//! - Token CSRF per-sesi; DB menyimpan hash, nilai mentah dikirim sekali.
-//! - Audit mutasi ditulis ke `audit_log` tanpa secret.
+//! Key rules (docs/data-model.md §5.2, docs/control-plane-api.md §3–§4):
+//! - `users` has only one row (single-user); setup closes permanently afterward.
+//! - Passwords are stored as a full Argon2id hash (parameters are embedded in the hash).
+//! - Dashboard sessions use an **opaque** token; the DB stores only a hash
+//!   (SHA-256). The raw token exists only in the cookie.
+//! - Per-session CSRF token; the DB stores the hash, the raw value is sent once.
+//! - Mutation audit entries are written to `audit_log` without secrets.
 
 use argon2::Argon2;
 use argon2::password_hash::{
@@ -15,7 +15,7 @@ use argon2::password_hash::{
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
-/// Panjang token acak (byte) sebelum di-hex; 32 byte = 256 bit.
+/// Random token length (bytes) before hex encoding; 32 bytes = 256 bits.
 pub const TOKEN_BYTES: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,11 +25,11 @@ pub struct User {
     pub display_name: String,
 }
 
-/// Konteks sesi valid hasil `lookup_session`.
+/// Valid session context returned by `lookup_session`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionAuth {
     pub user_id: i64,
-    /// Hash CSRF per-sesi (dibandingkan dengan hash header `X-CSRF-Token`).
+    /// Per-session CSRF hash (compared against the hash of the `X-CSRF-Token` header).
     pub csrf_hash: Vec<u8>,
 }
 
@@ -58,14 +58,14 @@ pub enum AccountError {
 impl std::fmt::Display for AccountError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            AccountError::SetupClosed => write!(f, "setup sudah selesai"),
-            AccountError::UserExists => write!(f, "akun sudah ada"),
-            AccountError::InvalidUsername => write!(f, "username tidak valid"),
-            AccountError::WeakPassword => write!(f, "password terlalu lemah"),
-            AccountError::InvalidCredentials => write!(f, "kredensial tidak valid"),
-            AccountError::NotFound => write!(f, "tidak ditemukan"),
-            AccountError::Hash => write!(f, "hash password gagal"),
-            AccountError::Db(m) => write!(f, "database gagal: {m}"),
+            AccountError::SetupClosed => write!(f, "setup is already complete"),
+            AccountError::UserExists => write!(f, "account already exists"),
+            AccountError::InvalidUsername => write!(f, "username is not valid"),
+            AccountError::WeakPassword => write!(f, "password is too weak"),
+            AccountError::InvalidCredentials => write!(f, "invalid credentials"),
+            AccountError::NotFound => write!(f, "not found"),
+            AccountError::Hash => write!(f, "password hashing failed"),
+            AccountError::Db(m) => write!(f, "database failed: {m}"),
         }
     }
 }
@@ -81,7 +81,7 @@ fn sql_owned(e: rusqlite::Error) -> AccountError {
     }
 }
 
-/// Username: 3–32 karakter, alfanumerik/`_`/`-`.
+/// Username: 3–32 characters, alphanumeric/`_`/`-`.
 pub fn valid_username(username: &str) -> bool {
     let n = username.len();
     (3..=32).contains(&n)
@@ -90,14 +90,14 @@ pub fn valid_username(username: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
-/// Panjang password minimum 12 (`features/accounts-auth.md`) + tolak password
-/// umum/lemah (F3a: T-3.1/T-3.3).
+/// Minimum password length 12 (`features/accounts-auth.md`) + reject common/weak
+/// passwords (F3a: T-3.1/T-3.3).
 pub fn valid_password(password: &str) -> bool {
     let chars: Vec<char> = password.chars().collect();
     if !(12..=1024).contains(&chars.len()) {
         return false;
     }
-    // Tolak seluruh karakter identik (mis. "aaaaaaaaaaaa")
+    // Reject all-identical characters (e.g. "aaaaaaaaaaaa")
     if chars.iter().all(|&c| c == chars[0]) {
         return false;
     }
@@ -119,7 +119,7 @@ pub fn valid_password(password: &str) -> bool {
     !COMMON.contains(&lower.as_str())
 }
 
-/// Hash password Argon2id. Panggil dari `spawn_blocking` di jalur async.
+/// Hash a password with Argon2id. Call from `spawn_blocking` on async paths.
 pub fn hash_password(password: &str) -> Result<String, AccountError> {
     let salt = SaltString::generate(&mut OsRng);
     Argon2::default()
@@ -128,7 +128,7 @@ pub fn hash_password(password: &str) -> Result<String, AccountError> {
         .map_err(|_| AccountError::Hash)
 }
 
-/// Verifikasi password terhadap hash Argon2id tersimpan.
+/// Verify a password against a stored Argon2id hash.
 pub fn verify_password(hash: &str, password: &str) -> bool {
     match PasswordHash::new(hash) {
         Ok(parsed) => Argon2::default()
@@ -138,8 +138,8 @@ pub fn verify_password(hash: &str, password: &str) -> bool {
     }
 }
 
-/// Hash dummy (Argon2id) untuk menyamakan biaya verifikasi saat username tidak
-/// ditemukan — mencegah enumerasi akun lewat timing pada jalur login.
+/// Dummy Argon2id hash to equalize verification cost when the username is not
+/// found — prevents account enumeration via login-path timing.
 pub fn dummy_password_hash() -> &'static str {
     use std::sync::OnceLock;
     static DUMMY: OnceLock<String> = OnceLock::new();
@@ -148,21 +148,21 @@ pub fn dummy_password_hash() -> &'static str {
     })
 }
 
-/// Token acak (hex). Simpan hanya hash-nya (lihat `token_hash`).
+/// Random token (hex). Store only its hash (see `token_hash`).
 pub fn new_token() -> String {
     let mut bytes = [0u8; TOKEN_BYTES];
     rand::RngCore::fill_bytes(&mut rand::rng(), &mut bytes);
     hex::encode(bytes)
 }
 
-/// ID acak pendek untuk audit/identitas.
+/// Short random ID for audit/identity.
 pub fn new_id() -> String {
     let mut bytes = [0u8; 16];
     rand::RngCore::fill_bytes(&mut rand::rng(), &mut bytes);
     hex::encode(bytes)
 }
 
-/// Hash token sesi/CSRF (SHA-256) untuk disimpan di DB.
+/// Hash a session/CSRF token (SHA-256) for DB storage.
 pub fn token_hash(token: &str) -> Vec<u8> {
     Sha256::digest(token.as_bytes()).to_vec()
 }
@@ -172,7 +172,7 @@ pub fn count_users(conn: &Connection) -> Result<i64, AccountError> {
         .map_err(sql)
 }
 
-/// Buat akun tunggal. Gagal bila akun sudah ada (setup tertutup permanen).
+/// Create the single account. Fails if an account already exists (setup is permanently closed).
 pub fn create_user(
     conn: &Connection,
     username: &str,
@@ -224,7 +224,7 @@ pub fn get_user(conn: &Connection) -> Result<Option<User>, AccountError> {
     .map_err(sql)
 }
 
-/// Hash password akun (id=1) bila ada — untuk verifikasi login.
+/// Password hash for the account (id=1) if present — for login verification.
 pub fn password_hash_for_username(
     conn: &Connection,
     username: &str,
@@ -272,8 +272,8 @@ pub fn update_password(
     Ok(())
 }
 
-/// Reset password lewat CLI lokal (T-3.3): ubah hash, cabut seluruh sesi aktif,
-/// dan catat di audit_log secara atomik.
+/// Reset a password via local CLI (T-3.3): update the hash, revoke all active sessions,
+/// and record it in audit_log atomically.
 pub fn reset_password_cli(
     conn: &Connection,
     username: &str,
@@ -313,13 +313,14 @@ pub fn reset_password_cli(
             Ok(revoked)
         }
         Err(e) => {
+            // Best-effort rollback on a transaction that already failed.
             let _ = conn.execute_batch("ROLLBACK;");
             Err(e)
         }
     }
 }
 
-/// Parameter sesi baru (dibundel agar signature tetap ringkas).
+/// Parameters for a new session (bundled to keep the signature compact).
 pub struct NewSession<'a> {
     pub token_hash: &'a [u8],
     pub csrf_hash: &'a [u8],
@@ -330,7 +331,7 @@ pub struct NewSession<'a> {
     pub user_agent: Option<&'a str>,
 }
 
-/// Simpan sesi baru (hash token + hash CSRF).
+/// Store a new session (token hash + CSRF hash).
 pub fn insert_session(conn: &Connection, s: &NewSession<'_>) -> Result<(), AccountError> {
     conn.execute(
         "INSERT INTO sessions (id_hash, user_id, csrf_hash, created_at, last_seen, expires_at, ip, user_agent)
@@ -349,9 +350,9 @@ pub fn insert_session(conn: &Connection, s: &NewSession<'_>) -> Result<(), Accou
     Ok(())
 }
 
-/// Validasi sesi: tolak bila lewat idle (`idle_ms`) atau absolute
-/// (`absolute_ms` dari `created_at`); sesi aktif memperpanjang `last_seen`.
-/// Sesi yang ditolak langsung dihapus. None bila tidak ada/kedaluwarsa.
+/// Validate a session: reject when past idle (`idle_ms`) or absolute
+/// (`absolute_ms` from `created_at`); an active session extends `last_seen`.
+/// Rejected sessions are deleted immediately. None when missing/expired.
 pub fn lookup_session(
     conn: &Connection,
     token_hash: &[u8],
@@ -392,7 +393,7 @@ pub fn lookup_session(
     Ok(Some(SessionAuth { user_id, csrf_hash }))
 }
 
-/// Ganti hash CSRF sesi (rotasi) — dipakai `/auth/me` dan login.
+/// Replace the session CSRF hash (rotation) — used by `/auth/me` and login.
 pub fn rotate_csrf(
     conn: &Connection,
     token_hash: &[u8],
@@ -433,7 +434,7 @@ pub fn list_sessions(conn: &Connection, user_id: i64) -> Result<Vec<SessionInfo>
     Ok(out)
 }
 
-/// Cabut satu sesi milik user. true bila ada yang dihapus.
+/// Revoke one session owned by the user. true if one was deleted.
 pub fn delete_session(
     conn: &Connection,
     user_id: i64,
@@ -451,7 +452,7 @@ pub fn delete_session(
     Ok(n > 0)
 }
 
-/// Cabut semua sesi user, kecuali (opsional) sesi saat ini.
+/// Revoke all user sessions, except (optionally) the current session.
 pub fn delete_all_sessions(
     conn: &Connection,
     user_id: i64,
@@ -468,7 +469,7 @@ pub fn delete_all_sessions(
     Ok(n)
 }
 
-/// Hapus sesi kedaluwarsa.
+/// Delete expired sessions.
 pub fn purge_expired(conn: &Connection, now: i64) -> Result<usize, AccountError> {
     let n = conn
         .execute("DELETE FROM sessions WHERE expires_at <= ?1", params![now])
@@ -476,8 +477,8 @@ pub fn purge_expired(conn: &Connection, now: i64) -> Result<usize, AccountError>
     Ok(n)
 }
 
-// Argumen banyak karena pemetaan 1:1 ke kolom `audit_log`; membungkusnya jadi
-// struct hanya menambah indirection tanpa manfaat.
+// Many arguments because this maps 1:1 to `audit_log` columns; wrapping them in
+// a struct would only add indirection without benefit.
 #[allow(clippy::too_many_arguments)]
 pub fn insert_audit(
     conn: &Connection,
@@ -530,7 +531,7 @@ pub struct AuditEntry {
 pub struct AuditFilter<'a> {
     pub action: Option<&'a str>,
     pub workspace_id: Option<&'a str>,
-    /// Cursor opaque berbentuk `<created_at>:<id>` untuk paginasi stabil.
+    /// Opaque cursor in the form `<created_at>:<id>` for stable pagination.
     pub cursor: Option<&'a str>,
     pub limit: usize,
 }
@@ -550,8 +551,8 @@ fn parse_cursor(c: &str) -> Option<(i64, String)> {
     Some((ts, id.to_string()))
 }
 
-/// Baca log audit dengan filter opsional (`action`, `workspace_id`) dan paginasi
-/// cursor (terbaru dulu).
+/// Read the audit log with optional filters (`action`, `workspace_id`) and cursor
+/// pagination (newest first).
 pub fn list_audit(conn: &Connection, filter: &AuditFilter<'_>) -> Result<AuditPage, AccountError> {
     let limit = filter.limit.clamp(1, 200);
     let fetch_limit = (limit + 1) as i64;
@@ -700,8 +701,8 @@ pub fn upsert_dashboard_oauth_config(
     Ok(())
 }
 
-/// Tautkan `(issuer, subject)` ke akun tunggal yang sudah ada (id=1).
-/// Tidak pernah membuat akun baru; menolak bila akun belum ada.
+/// Link `(issuer, subject)` to the existing single account (id=1).
+/// Never creates a new account; rejects if the account does not exist yet.
 pub fn link_oauth_identity(
     conn: &Connection,
     user_id: i64,
@@ -849,50 +850,50 @@ mod tests {
     }
 
     #[test]
-    fn setup_sekali_lalu_tertutup() {
+    fn setup_once_then_closed() {
         let db = temp_db("setup");
         let conn = db.conn();
         assert_eq!(count_users(conn).unwrap(), 0);
 
-        let hash = hash_password("rahasia-kuat-123").unwrap();
+        let hash = hash_password("strong-secret-123").unwrap();
         let u = create_user(conn, "operator", "Operator", &hash, NOW).unwrap();
         assert_eq!(u.id, 1);
         assert_eq!(u.username, "operator");
         assert_eq!(count_users(conn).unwrap(), 1);
 
-        // akun kedua ditolak
-        let hash2 = hash_password("rahasia-kuat-456").unwrap();
-        let err = create_user(conn, "kedua", "Dua", &hash2, NOW).unwrap_err();
+        // second account is rejected
+        let hash2 = hash_password("strong-secret-456").unwrap();
+        let err = create_user(conn, "second", "Two", &hash2, NOW).unwrap_err();
         assert_eq!(err, AccountError::SetupClosed);
         assert_eq!(count_users(conn).unwrap(), 1);
     }
 
     #[test]
-    fn username_dan_password_policy() {
+    fn username_and_password_policy() {
         assert!(valid_username("operator"));
         assert!(valid_username("a_b-c1"));
-        assert!(!valid_username("ab")); // terlalu pendek
-        assert!(!valid_username("spasi ada"));
-        assert!(!valid_username("tanda!"));
+        assert!(!valid_username("ab")); // too short
+        assert!(!valid_username("has space"));
+        assert!(!valid_username("punct!"));
         assert!(valid_password("kobar-123456"));
-        assert!(!valid_password("123456789012")); // sandi umum ditolak (F3a)
+        assert!(!valid_password("123456789012")); // common password rejected (F3a)
         assert!(!valid_password("12345678901"));
     }
 
     #[test]
     fn password_hash_verify() {
-        let hash = hash_password("kata-sandi-panjang").unwrap();
+        let hash = hash_password("long-passphrase-123").unwrap();
         assert!(hash.starts_with("$argon2id$"));
-        assert!(verify_password(&hash, "kata-sandi-panjang"));
-        assert!(!verify_password(&hash, "salah"));
-        assert!(!verify_password("bukan-hash", "apa-pun"));
+        assert!(verify_password(&hash, "long-passphrase-123"));
+        assert!(!verify_password(&hash, "wrong"));
+        assert!(!verify_password("not-a-hash", "anything"));
     }
 
     #[test]
-    fn sesi_lookup_expiry_dan_csrf() {
+    fn session_lookup_expiry_and_csrf() {
         let db = temp_db("sesi");
         let conn = db.conn();
-        let hash = hash_password("password-kuat-1").unwrap();
+        let hash = hash_password("strong-password-1").unwrap();
         let u = create_user(conn, "operator", "Op", &hash, NOW).unwrap();
 
         const IDLE: i64 = 1000;
@@ -923,33 +924,33 @@ mod tests {
         assert_eq!(auth.user_id, 1);
         assert_eq!(auth.csrf_hash, ch);
 
-        // token salah
+        // wrong token
         assert!(
-            lookup_session(conn, &token_hash("token-salah"), NOW + 500, IDLE, ABS)
+            lookup_session(conn, &token_hash("wrong-token"), NOW + 500, IDLE, ABS)
                 .unwrap()
                 .is_none()
         );
 
-        // daftar sesi
+        // list sessions
         let list = list_sessions(conn, 1).unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].id_hash_hex, hex::encode(&th));
 
-        // idle kedaluwarsa (last_seen = NOW+500; 2000ms > IDLE)
+        // idle expired (last_seen = NOW+500; 2000ms > IDLE)
         assert!(
             lookup_session(conn, &th, NOW + 2500, IDLE, ABS)
                 .unwrap()
                 .is_none()
         );
-        // sesi yang ditolak dihapus
+        // rejected sessions are removed
         assert!(list_sessions(conn, 1).unwrap().is_empty());
     }
 
     #[test]
-    fn sesi_absolute_expiry_ditolak() {
+    fn session_absolute_expiry_rejected() {
         let db = temp_db("sesi-abs");
         let conn = db.conn();
-        let hash = hash_password("password-kuat-1").unwrap();
+        let hash = hash_password("strong-password-1").unwrap();
         let u = create_user(conn, "operator", "Op", &hash, NOW).unwrap();
 
         let th = token_hash(&new_token());
@@ -964,7 +965,7 @@ mod tests {
             None,
         );
 
-        // aktif terus tapi melewati batas absolute → ditolak
+        // stays active but exceeds the absolute limit → rejected
         assert!(
             lookup_session(conn, &th, NOW + 1000, 10_000, 1000)
                 .unwrap()
@@ -973,10 +974,10 @@ mod tests {
     }
 
     #[test]
-    fn cabut_sesi_satu_dan_semua() {
+    fn revoke_single_and_all_sessions() {
         let db = temp_db("cabut");
         let conn = db.conn();
-        let hash = hash_password("password-kuat-1").unwrap();
+        let hash = hash_password("strong-password-1").unwrap();
         let u = create_user(conn, "operator", "Op", &hash, NOW).unwrap();
 
         let mut ids = Vec::new();
@@ -1002,17 +1003,17 @@ mod tests {
 
         let keep = hex::decode(&ids[1]).unwrap();
         let removed = delete_all_sessions(conn, 1, Some(&keep)).unwrap();
-        assert_eq!(removed, 1); // hanya ids[2]
+        assert_eq!(removed, 1); // only ids[2]
         let remaining = list_sessions(conn, 1).unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].id_hash_hex, ids[1]);
     }
 
     #[test]
-    fn rotate_csrf_dan_purge_expired() {
+    fn rotate_csrf_and_purge_expired() {
         let db = temp_db("csrf");
         let conn = db.conn();
-        let hash = hash_password("password-kuat-1").unwrap();
+        let hash = hash_password("strong-password-1").unwrap();
         let u = create_user(conn, "operator", "Op", &hash, NOW).unwrap();
 
         let token = new_token();
@@ -1039,7 +1040,7 @@ mod tests {
     }
 
     #[test]
-    fn audit_tertulis() {
+    fn audit_written() {
         let db = temp_db("audit");
         let conn = db.conn();
         insert_audit(
@@ -1061,7 +1062,7 @@ mod tests {
     }
 
     #[test]
-    fn valid_password_menolak_lemah_dan_umum() {
+    fn valid_password_rejects_weak_and_common() {
         assert!(!valid_password("short123456")); // 11 char
         assert!(!valid_password("aaaaaaaaaaaa")); // karakter identik
         assert!(!valid_password("Password1234")); // umum (case-insensitive)
@@ -1070,10 +1071,10 @@ mod tests {
     }
 
     #[test]
-    fn reset_password_cli_ubah_hash_cabut_sesi_dan_audit() {
+    fn reset_password_cli_changes_hash_revokes_sessions_and_audits() {
         let db = temp_db("reset-cli");
         let conn = db.conn();
-        let h1 = hash_password("sandi-lama-yang-kuat").unwrap();
+        let h1 = hash_password("old-strong-password").unwrap();
         let u = create_user(conn, "admin", "Admin", &h1, NOW).unwrap();
         let th = token_hash("sesi-1");
         let ch = token_hash("csrf-1");
@@ -1091,22 +1092,22 @@ mod tests {
         )
         .unwrap();
 
-        let h2 = hash_password("sandi-baru-yang-kuat").unwrap();
-        // username salah → NotFound, sesi tetap
+        let h2 = hash_password("new-strong-password").unwrap();
+        // wrong username → NotFound, sessions remain
         assert_eq!(
-            reset_password_cli(conn, "bukan-admin", &h2, NOW + 10).unwrap_err(),
+            reset_password_cli(conn, "not-admin", &h2, NOW + 10).unwrap_err(),
             AccountError::NotFound
         );
         assert_eq!(list_sessions(conn, u.id).unwrap().len(), 1);
 
-        // username benar → sesi tercabut, password berubah, audit tertulis
+        // correct username → sessions revoked, password changed, audit written
         let revoked = reset_password_cli(conn, "admin", &h2, NOW + 20).unwrap();
         assert_eq!(revoked, 1);
         assert!(list_sessions(conn, u.id).unwrap().is_empty());
 
         let (_, stored) = password_hash_for_username(conn, "admin").unwrap().unwrap();
-        assert!(verify_password(&stored, "sandi-baru-yang-kuat"));
-        assert!(!verify_password(&stored, "sandi-lama-yang-kuat"));
+        assert!(verify_password(&stored, "new-strong-password"));
+        assert!(!verify_password(&stored, "old-strong-password"));
 
         let audit_n: i64 = conn
             .query_row(
@@ -1119,11 +1120,11 @@ mod tests {
     }
 
     #[test]
-    fn dashboard_oauth_config_dan_identitas_tanpa_auto_provision() {
+    fn dashboard_oauth_config_and_identity_without_auto_provision() {
         let db = temp_db("dash-oauth");
         let conn = db.conn();
 
-        // Tanpa akun lokal → link ditolak (tidak ada auto-provision)
+        // Without a local account → link rejected (no auto-provision)
         assert_eq!(
             link_oauth_identity(conn, 1, "https://idp.example", "sub-1", None, NOW).unwrap_err(),
             AccountError::NotFound
@@ -1145,8 +1146,8 @@ mod tests {
         assert!(loaded.enabled);
         assert_eq!(loaded.issuer.as_deref(), Some("https://idp.example"));
 
-        // Buat akun tunggal lalu tautkan identitas
-        let h = hash_password("kobar-rahasia-2026").unwrap();
+        // Create a single account then link the identity
+        let h = hash_password("kobar-secret-2026").unwrap();
         let u = create_user(conn, "admin", "Admin", &h, NOW).unwrap();
         let linked = link_oauth_identity(
             conn,
@@ -1167,7 +1168,7 @@ mod tests {
         assert_eq!(found.last_login_at, Some(NOW + 20));
         assert_eq!(list_oauth_identities(conn, 1).unwrap().len(), 1);
 
-        // Lepas tautan
+        // Unlink
         assert_eq!(unlink_oauth_identities(conn, 1).unwrap(), 1);
         assert!(
             find_oauth_identity(conn, "https://idp.example", "sub-1")

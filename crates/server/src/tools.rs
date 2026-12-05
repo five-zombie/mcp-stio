@@ -1,9 +1,9 @@
-//! Tool registry (T-1.1), admission + queue (T-1.2–T-1.4), dispatcher tiket
-//! (T-1.5), plan hidup (T-1.9/D23), anti-livelock (T-1.10/D24), metrics (T-1.7).
+//! Tool registry (T-1.1), admission + queue (T-1.2–T-1.4), ticket dispatcher
+//! (T-1.5), live plan (T-1.9/D23), anti-livelock (T-1.10/D24), metrics (T-1.7).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rusqlite::params;
@@ -17,83 +17,171 @@ use mcp_studio_storage::tickets as repo;
 use mcp_studio_storage::tickets::DEFAULT_WORKSPACE;
 use mcp_studio_storage::tickets::TicketError;
 
-/// Registry: tool yang terekspos lewat `tools/list` (Fase 1 = domain tiket).
+/// Registry: tools exposed through `tools/list` (Phase 1 = ticket domain).
 pub const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "ticket.create",
-        description: "Buat tiket baru dengan scope dan kontrak rencana.",
+        description: "Create a new ticket with a scope and plan contract.",
     },
     ToolDef {
         name: "ticket.claim",
-        description: "Klaim atomik tiket oleh agen.",
+        description: "Atomically claim a ticket by an agent.",
     },
     ToolDef {
         name: "ticket.release",
-        description: "Lepaskan klaim tiket dengan alasan.",
+        description: "Release a ticket claim with a reason.",
     },
     ToolDef {
         name: "ticket.update",
-        description: "Transisi state tiket (validasi tabel transisi; commit = review, wajib base_versions).",
+        description: "Transition the ticket state (validated against the transition table; commit = review, base_versions required).",
     },
     ToolDef {
         name: "ticket.list",
-        description: "Daftar tiket sesuai filter state.",
+        description: "List tickets matching the state filter.",
     },
     ToolDef {
         name: "ticket.history",
-        description: "Riwayat transisi tiket dari audit.",
+        description: "Ticket transition history from the audit log.",
     },
     ToolDef {
         name: "ticket.contract",
-        description: "Set/ubah kontrak simbol (menaikkan plan_version, memicu propagasi).",
+        description: "Set/update a symbol contract (bumps plan_version, triggers propagation).",
     },
     ToolDef {
         name: "ticket.propose_contract_change",
-        description: "Usulan revisi kontrak publik (dibatasi budget, D24).",
+        description: "Propose a public contract revision (budget-limited, D24).",
     },
     ToolDef {
         name: "ticket.ref",
-        description: "Tandai pemakaian simbol dari tiket lain.",
+        description: "Mark usage of a symbol from another ticket.",
     },
     ToolDef {
         name: "ticket.read",
-        description: "Baca plan tiket lain + catat read-edge + ack notice.",
+        description: "Read another ticket's plan + record a read-edge + ack notices.",
     },
     ToolDef {
         name: "ticket.check",
-        description: "Cek notice pending + kestalenan referensi sebelum commit.",
+        description: "Check pending notices + reference staleness before committing.",
     },
     ToolDef {
         name: "ticket.notices",
-        description: "Daftar notice pending untuk agen.",
+        description: "List pending notices for the agent.",
+    },
+    ToolDef {
+        name: "ticket.delete",
+        description: "Explicitly delete a ticket with a required reason; syncs status & reason to .knowledges/ and audit_log (D27).",
     },
     ToolDef {
         name: "ticket.freeze",
-        description: "Planner membekukan plan tiket (teraudit).",
+        description: "Planner freezes the ticket plan (audited).",
     },
     ToolDef {
         name: "escalate_to_architect",
-        description: "Eskalasi konflik kontrak ke planner/tiket induk.",
+        description: "Escalate a contract conflict to the planner/parent ticket.",
+    },
+    ToolDef {
+        name: "buffer.open",
+        description: "Open a virtual editor buffer for an existing or new project source file under virtual:write (requires expires_in_ms <= 180000 and non-empty scope; .knowledges/ is forbidden — use knowledge.* tools instead, D28).",
+    },
+    ToolDef {
+        name: "buffer.patch",
+        description: "Apply a byte-range patch to an open virtual buffer.",
+    },
+    ToolDef {
+        name: "buffer.preview",
+        description: "Preview materialized virtual buffer contents without writing to disk.",
+    },
+    ToolDef {
+        name: "buffer.commit",
+        description: "Atomically commit an active ticket buffer after preflight; reports excluded pending tickets.",
+    },
+    ToolDef {
+        name: "buffer.discard",
+        description: "Discard an open virtual buffer and release its ticket locks.",
+    },
+    ToolDef {
+        name: "buffer.branch",
+        description: "Create an isolated Copy-on-Write (CoW) virtual branch from an active ticket buffer (virtual:write, T-10.2).",
+    },
+    ToolDef {
+        name: "buffer.branch_drop",
+        description: "Drop a CoW virtual branch and discard its RAM/journal state without residue (virtual:write, T-10.2).",
+    },
+    ToolDef {
+        name: "buffer.branch_promote",
+        description: "Promote a CoW virtual branch into the ticket's primary virtual buffer (virtual:write, T-10.2).",
+    },
+    ToolDef {
+        name: "virtual.merge",
+        description: "Merge all ready active ticket buffers while excluding pending tickets (reported in excluded_pending, D28).",
+    },
+    ToolDef {
+        name: "symbol.list",
+        description: "List symbols in a workspace file using knl-view-first (when installed) with tree-sitter fallback, bounded by symbol_info_budget (T-10.1).",
+    },
+    ToolDef {
+        name: "symbol.find",
+        description: "Find a symbol definition and optional knl-view graph lineage in a workspace file (T-10.1).",
+    },
+    ToolDef {
+        name: "symbol.references",
+        description: "Find all references to a symbol in a workspace file (T-10.1).",
+    },
+    ToolDef {
+        name: "symbol.replace",
+        description: "Replace a Rust AST symbol in an open virtual buffer (virtual:write).",
+    },
+    ToolDef {
+        name: "symbol.insert",
+        description: "Insert code before or after a Rust AST symbol in an open virtual buffer (virtual:write).",
+    },
+    ToolDef {
+        name: "symbol.rename",
+        description: "Rename a Rust AST symbol and all references in an open virtual buffer (virtual:write).",
+    },
+    ToolDef {
+        name: "symbol.delete",
+        description: "Delete an unreferenced Rust AST symbol in an open virtual buffer (virtual:write).",
+    },
+    ToolDef {
+        name: "batch.exec",
+        description: "Execute an ordered sequence of MCP tool steps in a single request (supports return_only_final to minimize context, T-10.3).",
+    },
+    ToolDef {
+        name: "knowledge.list",
+        description: "List documents under the workspace .knowledges/ directory (knowledges:read).",
+    },
+    ToolDef {
+        name: "knowledge.read",
+        description: "Read a document under the workspace .knowledges/ directory (knowledges:read).",
+    },
+    ToolDef {
+        name: "knowledge.write",
+        description: "Write or append a document under the workspace .knowledges/ directory (knowledges:write).",
     },
     ToolDef {
         name: "job.start",
-        description: "Jalankan perintah/verifikasi lama di background; kembalikan job_id cepat + completion notice saat selesai (A9).",
+        description: "Run a long command/verification in the background; return a job_id quickly + a completion notice when done (A9).",
     },
     ToolDef {
         name: "job.status",
-        description: "Cek status, heartbeat, exit_code, dan potongan output terbaru background job.",
+        description: "Check the status, heartbeat, exit_code, and latest output tail of a background job.",
     },
     ToolDef {
         name: "job.wait",
-        description: "Tunggu background job selesai dengan batas max_wait_ms (mengembalikan heartbeat bila masih berjalan).",
+        description: "Wait for a background job to finish within max_wait_ms (returns a heartbeat if it is still running).",
     },
     ToolDef {
         name: "job.cancel",
-        description: "Batalkan background job aktif secara aman (kill + wait tanpa proses zombie).",
+        description: "Safely cancel an active background job (kill + wait, no zombie process).",
     },
     ToolDef {
         name: "job.list",
-        description: "Daftar background job dalam workspace aktif (opsional filter status).",
+        description: "List background jobs in the active workspace (optional status filter).",
+    },
+    ToolDef {
+        name: "session.alias",
+        description: "Set or rename a human-friendly alias (e.g. 'Sinta') for the current active agent session (D29).",
     },
 ];
 
@@ -102,7 +190,7 @@ pub struct ToolDef {
     pub description: &'static str,
 }
 
-/// Wrapper async untuk axum handler (default workspace).
+/// Async wrapper for axum handlers (default workspace).
 #[cfg(test)]
 pub async fn call_agent(
     rt: &Arc<ToolRuntime>,
@@ -112,18 +200,20 @@ pub async fn call_agent(
     rt.call(agent_id, params).await
 }
 
-/// Wrapper async untuk axum handler dengan isolasi workspace (F3b).
-pub async fn call_agent_in_workspace(
+/// Async wrapper for axum handlers with workspace & active session isolation (D29 / T-9.9).
+pub async fn call_agent_in_workspace_with_session(
     rt: &Arc<ToolRuntime>,
     workspace_id: &str,
     agent_id: &str,
+    session_id: Option<&str>,
     params: &Value,
 ) -> Result<Value, ToolFailure> {
-    rt.call_in_workspace(workspace_id, agent_id, params).await
+    rt.call_in_workspace_with_session(workspace_id, agent_id, session_id, params)
+        .await
 }
 
-/// `tools/list` difilter sesuai scope token (F3c) dan policy tool workspace (F3b):
-/// tool di luar scope atau policy tidak pernah terlihat (mcp-protocol.md §8).
+/// `tools/list` filtered by token scope (F3c) and workspace tool policy (F3b):
+/// tools outside the scope or policy are never visible (mcp-protocol.md §8).
 pub fn tools_list_json_filtered(rt: &ToolRuntime, workspace_id: &str, scopes: &[String]) -> Value {
     json!({
         "tools": TOOLS.iter()
@@ -139,22 +229,36 @@ pub fn tools_list_json_filtered(rt: &ToolRuntime, workspace_id: &str, scopes: &[
     })
 }
 
+pub(crate) fn session_id_property_schema() -> Value {
+    json!({
+        "type": ["string", "null"],
+        "description": "Persistent MCP session UUID. Pass null ONLY on your first tool call to claim a new session UUID; thereafter ALWAYS pass the exact session_id UUID returned by the server."
+    })
+}
+
 fn tool_json(t: &ToolDef) -> Value {
     json!({
         "name": t.name,
         "description": t.description,
-        "inputSchema": { "type": "object" }
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session_id": session_id_property_schema()
+            },
+            "required": ["session_id"],
+            "additionalProperties": true
+        }
     })
 }
 
-/// Telemetri dasar (T-1.7).
+/// Basic telemetry (T-1.7).
 #[derive(Default)]
 pub struct Metrics {
     pub tools_total: AtomicU64,
     pub tools_succeeded: AtomicU64,
     pub tools_failed: AtomicU64,
-    /// Kegagalan persistensi status `tool_calls` — NFR-4 mewajibkan setiap
-    /// request berakhir pada status eksplisit; lonjakan counter ini = alarm.
+    /// `tool_calls` status persistence failures — NFR-4 requires every
+    /// request to end in an explicit status; a spike in this counter = alarm.
     pub persist_errors: AtomicU64,
 }
 
@@ -170,7 +274,7 @@ impl Metrics {
     }
 }
 
-/// Metrik per-tool untuk agregasi observability (T-4.10).
+/// Per-tool metrics for observability aggregation (T-4.10).
 #[derive(Debug, Default, Clone)]
 pub struct ToolStat {
     pub calls: u64,
@@ -180,7 +284,7 @@ pub struct ToolStat {
     pub max_latency_ms: u64,
 }
 
-/// Metrik terisolasi per workspace (T-3.9, T-4.10).
+/// Metrics isolated per workspace (T-3.9, T-4.10).
 #[derive(Debug, Default, Clone)]
 pub struct WorkspaceMetrics {
     pub tools_total: u64,
@@ -192,31 +296,44 @@ pub struct WorkspaceMetrics {
     pub policy_denied: u64,
     pub total_latency_ms: u64,
     pub max_latency_ms: u64,
+    pub patch_ops: u64,
+    pub total_patch_bytes: u64,
+    pub total_target_file_bytes: u64,
     pub by_tool: HashMap<String, ToolStat>,
 }
 
-/// Konteks eksekusi tool (dibagikan ke worker queue).
+/// Tool execution context (shared with queue workers).
 pub struct ToolRuntime {
     pub db: Mutex<mcp_studio_storage::db::Db>,
     pub metrics: Metrics,
-    /// Metrik per-workspace agar workspace A dan B terisolasi (T-3.9).
+    /// Per-workspace metrics so that workspaces A and B stay isolated (T-3.9).
     pub ws_metrics: Mutex<HashMap<String, WorkspaceMetrics>>,
-    /// Allowlist/denylist tool per-workspace sebelum queue (T-3.8).
+    /// Per-workspace tool allowlist/denylist checked before the queue (T-3.8).
     pub tool_policies: Mutex<HashMap<String, ToolPolicy>>,
-    /// Direktori proyek yang diizinkan untuk mutasi (T-3.8; deny by default).
+    /// Per-workspace command allowlist for `job.start` (default-deny).
+    pub job_command_policies: Mutex<HashMap<String, mcp_studio_core::policy::JobCommandPolicy>>,
+    /// Project directories allowed for mutation (T-3.8; deny by default).
     pub trusted_dir_projects: Vec<PathBuf>,
     pub max_contract_mutations: u32,
     pub lease_ms: i64,
     pub timeout_ms: i64,
     pub ping_pong_window_ms: i64,
     pub ping_pong_threshold: u32,
-    /// Pepper untuk hashing token workspace (F3c). Default dev; di produksi
-    /// diturunkan dari master key.
+    /// Pepper for hashing workspace tokens (F3c). Dev default; in production
+    /// derived from the master key.
     pub token_pepper: Vec<u8>,
-    /// Master key AEAD untuk tabel `secrets` (F3a/F3d/F5/F6).
+    /// AEAD master key for the `secrets` table (F3a/F3d/F5/F6).
     pub master_key: mcp_studio_storage::secrets::MasterKey,
-    /// Manager background job dengan heartbeat & completion notice (A9).
+    /// Background job manager with heartbeat & completion notices (A9).
     pub jobs: Arc<mcp_studio_core::jobs::BackgroundJobs>,
+    /// Virtual editor runtime (BufferStore + CommitPipeline + AST symbols, D28 / T-9.5).
+    pub virtual_editor: Mutex<crate::virtual_editor::VirtualEditorManager>,
+    /// Maximum byte budget for symbol query payloads (`T-10.4`).
+    pub symbol_info_budget: AtomicUsize,
+    /// Maximum character budget for MCP tool text responses (`T-10.4`).
+    pub default_max_tool_answer_chars: AtomicUsize,
+    /// Outbound SSRF policy for JWKS/OAuth fetches (default blocks loopback/private/metadata).
+    ssrf_policy: Mutex<mcp_studio_core::proxy::SsrfPolicy>,
     pub queue: OnceLock<Arc<Queue>>,
 }
 
@@ -256,6 +373,7 @@ impl ToolRuntime {
             metrics: Metrics::default(),
             ws_metrics: Mutex::new(HashMap::new()),
             tool_policies: Mutex::new(HashMap::new()),
+            job_command_policies: Mutex::new(HashMap::new()),
             trusted_dir_projects,
             max_contract_mutations: 2,
             lease_ms: 30 * 60 * 1000,
@@ -265,8 +383,94 @@ impl ToolRuntime {
             token_pepper,
             master_key,
             jobs: mcp_studio_core::jobs::BackgroundJobs::new(),
+            virtual_editor: Mutex::new(crate::virtual_editor::VirtualEditorManager::new(
+                std::env::temp_dir().join(format!("mcp-studio-buffers-{}", std::process::id())),
+            )),
+            symbol_info_budget: AtomicUsize::new(8_192),
+            default_max_tool_answer_chars: AtomicUsize::new(32_768),
+            ssrf_policy: Mutex::new(mcp_studio_core::proxy::SsrfPolicy::default()),
             queue: OnceLock::new(),
         })
+    }
+
+    /// Configure the persistent SSD journal directory for virtual buffers (called once at boot).
+    pub fn set_journal_root(&self, root: PathBuf) {
+        let mut ve = mcp_studio_core::lock(&self.virtual_editor);
+        let line_ending = ve.line_ending();
+        let mut mgr = crate::virtual_editor::VirtualEditorManager::new(root);
+        mgr.set_line_ending(line_ending);
+        *ve = mgr;
+    }
+
+    /// Configure line-ending normalization (`native` / `lf` / `crlf`) for disk commits (`T-10.4`).
+    pub fn set_line_ending(&self, mode: mcp_studio_core::editor::commit::LineEnding) {
+        let mut ve = mcp_studio_core::lock(&self.virtual_editor);
+        ve.set_line_ending(mode);
+    }
+
+    /// Configure upstream output budgets (`symbol_info_budget`, `default_max_tool_answer_chars`, `T-10.4`).
+    pub fn set_output_budgets(&self, symbol_budget: usize, answer_chars: usize) {
+        self.symbol_info_budget
+            .store(symbol_budget.max(256), Ordering::Relaxed);
+        self.default_max_tool_answer_chars
+            .store(answer_chars.max(512), Ordering::Relaxed);
+    }
+
+    pub fn symbol_info_budget(&self) -> usize {
+        self.symbol_info_budget.load(Ordering::Relaxed)
+    }
+
+    pub fn max_tool_answer_chars(&self) -> usize {
+        self.default_max_tool_answer_chars.load(Ordering::Relaxed)
+    }
+
+    /// Periodic background janitor tick (D28 / D29 / T-9.4 & T-9.9):
+    /// 1) Evicts idle MCP sessions (20m header / 1h body UUID) and reopens active tickets
+    ///    still bound to them back to `open`, discarding their virtual buffers & locks.
+    /// 2) Runs `repo::janitor_run` to release expired leases, move expired virtual sessions
+    ///    to `pending` (with cascade), and purge expired open/blocked/cancelled tickets.
+    /// 3) Freezes any virtual buffer whose ticket is now in `pending` state.
+    pub fn run_janitor_tick(&self, now: i64) -> Result<(u32, u32), String> {
+        let (stats, reopened_pairs, pending_pairs) = {
+            let conn = mcp_studio_core::lock(&self.db);
+            let (_expired_sessions, reopened) =
+                mcp_studio_storage::mcp_sessions::expire_idle_sessions(conn.conn(), now)
+                    .map_err(|e| e.to_string())?;
+            let (released, deleted) =
+                repo::janitor_run(conn.conn(), now).map_err(|e| e.to_string())?;
+            let mut pairs: Vec<(String, String)> = Vec::new();
+            if let Ok(mut stmt) = conn
+                .conn()
+                .prepare("SELECT workspace_id, id FROM tickets WHERE state = 'pending'")
+                && let Ok(rows) =
+                    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            {
+                for row in rows.flatten() {
+                    pairs.push(row);
+                }
+            }
+            ((released + reopened.len() as u32, deleted), reopened, pairs)
+        };
+        if !reopened_pairs.is_empty() || !pending_pairs.is_empty() {
+            let mut ve = mcp_studio_core::lock(&self.virtual_editor);
+            for (ws_id, tid) in reopened_pairs {
+                // Best-effort buffer discard when idle session expires and ticket reopens.
+                let _ = ve.discard_buffer(&ws_id, &tid);
+            }
+            for (ws_id, tid) in pending_pairs {
+                ve.freeze_ticket(&ws_id, &tid);
+            }
+        }
+        Ok(stats)
+    }
+
+    pub fn ssrf_policy(&self) -> mcp_studio_core::proxy::SsrfPolicy {
+        *mcp_studio_core::lock(&self.ssrf_policy)
+    }
+
+    #[cfg(test)]
+    pub fn set_allow_private_dev(&self, allow: bool) {
+        mcp_studio_core::lock(&self.ssrf_policy).allow_private_dev = allow;
     }
 
     #[cfg(test)]
@@ -278,6 +482,30 @@ impl ToolRuntime {
     pub fn is_tool_allowed(&self, workspace_id: &str, tool: &str) -> bool {
         let guard = mcp_studio_core::lock(&self.tool_policies);
         guard.get(workspace_id).is_none_or(|p| p.is_allowed(tool))
+    }
+
+    #[cfg(test)]
+    pub fn set_job_command_policy(
+        &self,
+        workspace_id: &str,
+        policy: mcp_studio_core::policy::JobCommandPolicy,
+    ) {
+        let mut guard = mcp_studio_core::lock(&self.job_command_policies);
+        guard.insert(workspace_id.to_string(), policy);
+    }
+
+    /// Check whether `program` is allowed for `job.start` in `workspace_id`.
+    /// Always blocks forbidden shells and disk-mutating binaries (D28 / T-9.6).
+    /// When a workspace `JobCommandPolicy` is configured, it must explicitly allow `program`.
+    pub fn is_job_command_allowed(&self, workspace_id: &str, program: &str) -> bool {
+        if mcp_studio_core::policy::is_forbidden_job_program(program) {
+            return false;
+        }
+        let guard = mcp_studio_core::lock(&self.job_command_policies);
+        match guard.get(workspace_id) {
+            Some(p) => p.is_allowed(program),
+            None => true,
+        }
     }
 
     pub fn metrics_for(&self, workspace_id: &str) -> WorkspaceMetrics {
@@ -297,20 +525,20 @@ impl ToolRuntime {
             Box::pin(async move { rt.execute_sync(job).await })
         });
         let q = Queue::start(QueueConfig::default(), executor);
-        // Hanya dipanggil sekali di startup; set gagal = bug wiring, bukan
-        // kondisi runtime — queue kosong akan terlihat jelas di tools/call.
+        // Only called once at startup; a failed set = a wiring bug, not a
+        // runtime condition — an empty queue will be obvious in tools/call.
         let _ = self.queue.set(q);
     }
 }
 
 impl ToolRuntime {
-    /// Depth queue untuk telemetri.
+    /// Queue depth for telemetry.
     pub fn queue_depth(&self) -> usize {
         self.queue.get().map(|q| q.depth()).unwrap_or(0)
     }
 
-    /// Eksekusi job di worker: persist status (queued→running→final) di
-    /// `tool_calls`, jalankan handler, kembalikan hasil.
+    /// Execute the job on a worker: persist status (queued→running→final) in
+    /// `tool_calls`, run the handler, return the result.
     async fn execute_sync(&self, job: Job) -> Result<Value, ToolFailure> {
         let now = now_ms();
         {
@@ -326,6 +554,7 @@ impl ToolRuntime {
                 &job.workspace_id,
                 &job.tool,
                 &job.agent_id,
+                job.session_id.as_deref(),
                 &job.args,
                 &job.call_id,
             )
@@ -347,9 +576,9 @@ impl ToolRuntime {
                     entry.max_latency_ms = entry.max_latency_ms.max(latency_ms);
                 });
                 let conn = mcp_studio_core::lock(&self.db);
-                // Hasil tool sudah dieksekusi — kegagalan pencatatan riwayat
-                // tidak boleh mengubah jawaban agen, tetapi WAJIB terlihat:
-                // dihitung sebagai persist_errors (NFR-4 alarm), bukan ditelan.
+                // The tool result has already been executed — a failure to persist
+                // the history must not change the agent's answer, but MUST be visible:
+                // counted as persist_errors (NFR-4 alarm), not swallowed.
                 if repo::mark_tool_call(conn.conn(), &job.call_id, "succeeded", None, now2).is_err()
                 {
                     self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
@@ -389,18 +618,31 @@ impl ToolRuntime {
         result
     }
 
-    /// Entry point tools/call dari MCP pada default workspace.
+    /// Tools/call entry point from MCP on the default workspace.
     #[cfg(test)]
     pub async fn call(&self, agent_id: &str, args: &Value) -> Result<Value, ToolFailure> {
         self.call_in_workspace(DEFAULT_WORKSPACE, agent_id, args)
             .await
     }
 
-    /// Entry point tools/call terisolasi per workspace (T-1.4, T-3.8, T-3.9).
+    /// Tools/call entry point isolated per workspace (T-1.4, T-3.8, T-3.9).
+    #[cfg(test)]
     pub async fn call_in_workspace(
         &self,
         workspace_id: &str,
         agent_id: &str,
+        args: &Value,
+    ) -> Result<Value, ToolFailure> {
+        self.call_in_workspace_with_session(workspace_id, agent_id, None, args)
+            .await
+    }
+
+    /// Tools/call entry point isolated per workspace and effective agent session (D29 / T-9.9).
+    pub async fn call_in_workspace_with_session(
+        &self,
+        workspace_id: &str,
+        agent_id: &str,
+        session_id: Option<&str>,
         args: &Value,
     ) -> Result<Value, ToolFailure> {
         self.metrics.tools_total.fetch_add(1, Ordering::Relaxed);
@@ -409,10 +651,10 @@ impl ToolRuntime {
         let tool = args
             .get("name")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| ToolFailure::new("invalid_params", "field name wajib ada"))?
+            .ok_or_else(|| ToolFailure::new("invalid_params", "the name field is required"))?
             .to_string();
 
-        // Allowlist/denylist tool diperiksa SEBELUM masuk queue (T-3.8).
+        // Tool allowlist/denylist is checked BEFORE entering the queue (T-3.8).
         if !self.is_tool_allowed(workspace_id, &tool) {
             self.metrics.tools_failed.fetch_add(1, Ordering::Relaxed);
             self.record_ws_metric(workspace_id, |m| {
@@ -421,7 +663,7 @@ impl ToolRuntime {
             });
             return Err(ToolFailure::new(
                 "tool_denied",
-                format!("tool '{tool}' tidak diizinkan oleh kebijakan workspace"),
+                format!("tool '{tool}' is not allowed by the workspace policy"),
             ));
         }
 
@@ -438,7 +680,7 @@ impl ToolRuntime {
         let now = now_ms();
         let call_id = format!("c_{}", short_id());
 
-        // Idempotency (T-1.4): terisolasi per workspace_id.
+        // Idempotency (T-1.4): isolated per workspace_id.
         if let Some(key) = &idempotency_key {
             let existing = {
                 let conn = mcp_studio_core::lock(&self.db);
@@ -475,7 +717,7 @@ impl ToolRuntime {
             repo::insert_tool_call(conn.conn(), &call_row).map_err(|e| match e {
                 TicketError::Duplicate(_) => ToolFailure::new(
                     "idempotency_conflict",
-                    "idempotency_key sudah dipakai call lain yang masih berjalan",
+                    "idempotency_key is already used by another call that is still running",
                 ),
                 other => ToolFailure::new("db_error", other.to_string()),
             })?;
@@ -486,6 +728,7 @@ impl ToolRuntime {
             workspace_id: workspace_id.into(),
             tool,
             agent_id: agent_id.to_string(),
+            session_id: session_id.map(str::to_string),
             ticket_id,
             args: tool_args,
             deadline_at: now + self.timeout_ms,
@@ -493,59 +736,419 @@ impl ToolRuntime {
         let queue = self
             .queue
             .get()
-            .ok_or_else(|| ToolFailure::new("queue_unavailable", "queue belum start"))?;
+            .ok_or_else(|| ToolFailure::new("queue_unavailable", "queue has not started"))?;
         let rx = queue
             .submit(job)
-            .map_err(|e| ToolFailure::new(e.code(), "backpressure: antrean penuh"))?;
+            .map_err(|e| ToolFailure::new(e.code(), "backpressure: queue is full"))?;
         rx.await
-            .unwrap_or_else(|_| Err(ToolFailure::new("cancelled", "worker hilang")))
+            .unwrap_or_else(|_| Err(ToolFailure::new("cancelled", "worker is gone")))
     }
 
-    /// Router argumen → handler tiket (sync; SQLite ops cepat, terisolasi per workspace).
+    /// Argument router → ticket handlers (sync; SQLite ops are fast, isolated per workspace).
     fn dispatch_args(
         &self,
         workspace_id: &str,
         tool: &str,
         agent_id: &str,
+        session_id: Option<&str>,
         args: &Value,
         _call_id: &str,
     ) -> Result<Value, ToolFailure> {
-        let conn = mcp_studio_core::lock(&self.db);
-        let conn = conn.conn();
         let now = now_ms();
         let arg = |k: &str| args.get(k).and_then(|v| v.as_str()).map(String::from);
+
+        // Tools that touch VirtualEditorManager or filesystem outside DB lock are handled
+        // via dedicated helpers so `self.db` and `self.virtual_editor` locks never nest.
+        match tool {
+            "ticket.delete" => return self.handle_ticket_delete(workspace_id, agent_id, args, now),
+            "buffer.open" => {
+                return self.handle_buffer_open(workspace_id, agent_id, session_id, args, now);
+            }
+            "buffer.patch" => {
+                return self.handle_buffer_patch(workspace_id, agent_id, session_id, args, now);
+            }
+            "buffer.preview" => {
+                return self.handle_buffer_preview(workspace_id, agent_id, args, now);
+            }
+            "buffer.commit" => {
+                return self.handle_buffer_commit(workspace_id, agent_id, session_id, args, now);
+            }
+            "buffer.discard" => {
+                return self.handle_buffer_discard(workspace_id, agent_id, args, now);
+            }
+            "buffer.branch" | "buffer.branch_drop" | "buffer.branch_promote" => {
+                return self.handle_buffer_branch(
+                    workspace_id,
+                    tool,
+                    agent_id,
+                    session_id,
+                    args,
+                    now,
+                );
+            }
+            "virtual.merge" => return self.handle_virtual_merge(workspace_id, agent_id, args, now),
+            "symbol.list" | "symbol.find" | "symbol.references" => {
+                return self.handle_symbol_query(workspace_id, tool, args);
+            }
+            "symbol.replace" | "symbol.insert" | "symbol.rename" | "symbol.delete" => {
+                return self.handle_symbol_op(workspace_id, tool, agent_id, session_id, args, now);
+            }
+            "batch.exec" => {
+                return self.handle_batch_exec(workspace_id, agent_id, session_id, args, _call_id);
+            }
+            "knowledge.list" | "knowledge.read" | "knowledge.write" => {
+                return self.handle_knowledge_tool(workspace_id, tool, session_id, args, now);
+            }
+            _ => {}
+        }
+
+        let conn = mcp_studio_core::lock(&self.db);
+        let conn = conn.conn();
+
+        // Phase 9 (T-9.4 / D29): auto renew_lease when an active session/agent invokes a tool on its own
+        // non-expired claimed/in_progress ticket (never silently renews an already-expired ticket).
+        if let Some(tid) = arg("ticket_id")
+            && !matches!(tool, "ticket.claim" | "ticket.release")
+            && let Ok(Some(t)) = repo::get_ticket(conn, workspace_id, &tid)
+            && ticket_owned_by(&t, agent_id, session_id)
+            && matches!(t.state.as_str(), "claimed" | "in_progress")
+            && t.claim_expires_at.is_none_or(|exp| exp > now)
+        {
+            let renew_ttl = match t.claim_expires_at {
+                Some(exp) if exp - now <= domain::MAX_VIRTUAL_SESSION_TTL_MS => {
+                    domain::MAX_VIRTUAL_SESSION_TTL_MS
+                }
+                _ => self.lease_ms,
+            };
+            // Best-effort lease renewal; tool execution continues even if ticket state changed concurrently.
+            let _ = repo::renew_lease(conn, workspace_id, &tid, agent_id, now, renew_ttl);
+        }
 
         match tool {
             "ticket.create" => {
                 let title = arg("title")
-                    .ok_or_else(|| ToolFailure::new("invalid_params", "title wajib"))?;
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "title is required"))?;
                 let desc = arg("description").unwrap_or_default();
-                let scope = args.get("scope").cloned().unwrap_or(json!([])).to_string();
+                let raw_ticket_type = arg("ticket_type");
+
+                // Phase 11 (D31 / T-11.1-T-11.2): declarative `files` manifest (Array of Objects)
+                // with backward-compatible fallback to `scope: ["path"]`.
+                let (ticket_type, targets) = domain::parse_and_normalize_manifest(
+                    raw_ticket_type.as_deref(),
+                    args.get("files"),
+                    args.get("scope"),
+                )
+                .map_err(|e| match e {
+                    domain::ManifestError::EmptyFiles => {
+                        ToolFailure::new("scope_denied", e.to_string())
+                    }
+                    other => ToolFailure::new("invalid_params", other.to_string()),
+                })?;
+
+                for target in &targets {
+                    if crate::virtual_editor::is_knowledges_path(&target.path) {
+                        return Err(ToolFailure::new(
+                            "scope_denied",
+                            "ticket files cannot include .knowledges/; .knowledges/ is managed exclusively by knowledge.* tools under knowledges:read / knowledges:write",
+                        ));
+                    }
+                }
+
                 let expires = args.get("expires_at_ms").and_then(|v| v.as_i64());
-                let t =
-                    repo::create_ticket(conn, workspace_id, &title, &desc, &scope, expires, now)
-                        .map_err(fail)?;
-                Ok(json!({ "ticket_id": t.id, "state": t.state, "plan_version": t.plan_version }))
+
+                // Phase 9 (D27 / T-9.2): mandatory `knowledge_refs` (>= 1 valid `.knowledges/` file).
+                let raw_refs: Vec<String> = args
+                    .get("knowledge_refs")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if raw_refs.is_empty() {
+                    return Err(ToolFailure::new(
+                        "invalid_params",
+                        "knowledge_refs is required and must contain at least one .knowledges/ file",
+                    ));
+                }
+
+                // Validate `depends_on` tickets before disk checks so `op: "update"` can
+                // reference files created by an upstream `depends_on` ticket (`D31`).
+                let deps: Vec<String> = args
+                    .get("depends_on")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut created_by_deps: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                for dep_id in &deps {
+                    let dep_ticket = repo::get_ticket(conn, workspace_id, dep_id)
+                        .map_err(fail)?
+                        .ok_or_else(|| {
+                            ToolFailure::new(
+                                "invalid_params",
+                                format!("depends_on ticket '{dep_id}' not found in workspace"),
+                            )
+                        })?;
+                    for df in repo::parse_ticket_files(&dep_ticket.files_json) {
+                        if df.op == domain::FileOp::Create {
+                            created_by_deps.insert(df.path);
+                        }
+                    }
+                }
+
+                let ws_info = mcp_studio_storage::workspaces::get(conn, workspace_id)
+                    .ok()
+                    .flatten();
+                let proj_dir = ws_info
+                    .as_ref()
+                    .map(|w| w.project_dir.clone())
+                    .filter(|p| !p.trim().is_empty())
+                    .map(PathBuf::from);
+                let ignored_paths: Vec<String> = ws_info
+                    .as_ref()
+                    .and_then(|w| serde_json::from_str(&w.ignored_paths_json).ok())
+                    .unwrap_or_default();
+                let symbol_source_mode = ws_info
+                    .as_ref()
+                    .map(|w| w.symbol_source.clone())
+                    .unwrap_or_else(|| "auto".to_string());
+
+                let mut normalized_refs = Vec::with_capacity(raw_refs.len());
+                for r in &raw_refs {
+                    if let Some(ref dir) = proj_dir {
+                        let (norm, _) = crate::knowledges::validate_ticket_knowledge_ref(dir, r)
+                            .map_err(|e| ToolFailure::new("invalid_params", e))?;
+                        normalized_refs.push(norm);
+                    } else {
+                        if !r.starts_with(".knowledges/")
+                            || r.contains("..")
+                            || r.contains('\0')
+                            || r.contains('\\')
+                            || r.contains(".knl-data")
+                        {
+                            return Err(ToolFailure::new(
+                                "invalid_params",
+                                format!(
+                                    "invalid_knowledge_ref: '{r}' must be a relative path under .knowledges/"
+                                ),
+                            ));
+                        }
+                        normalized_refs.push(r.clone());
+                    }
+                }
+
+                // Validate `files` targets against workspace filesystem & AST `SymbolSource` (D31 / T-11.2).
+                if let Some(ref dir) = proj_dir {
+                    let enforce_trusted = !self.trusted_dir_projects.is_empty();
+                    let manifest_paths = domain::scope_paths_from_manifest(&targets);
+                    let mode = mcp_studio_ast_engine::SymbolSourceMode::parse(&symbol_source_mode)
+                        .unwrap_or_default();
+                    use mcp_studio_ast_engine::SymbolSource;
+
+                    for target in &targets {
+                        let safe_abs = mcp_studio_core::policy::resolve_safe_path(
+                            dir,
+                            &target.path,
+                            &ignored_paths,
+                            enforce_trusted,
+                            &self.trusted_dir_projects,
+                        )
+                        .map_err(|e| ToolFailure::new("scope_denied", e.to_string()))?;
+
+                        match target.op {
+                            domain::FileOp::Create => {
+                                if safe_abs.exists() {
+                                    return Err(ToolFailure::new(
+                                        "invalid_params",
+                                        format!(
+                                            "cannot create '{}': file already exists on disk",
+                                            target.path
+                                        ),
+                                    ));
+                                }
+                            }
+                            domain::FileOp::Update | domain::FileOp::Delete => {
+                                if !safe_abs.exists() {
+                                    if target.op == domain::FileOp::Update
+                                        && created_by_deps.contains(&target.path)
+                                    {
+                                        continue;
+                                    }
+                                    return Err(ToolFailure::new(
+                                        "invalid_params",
+                                        format!(
+                                            "target file '{}' does not exist on disk",
+                                            target.path
+                                        ),
+                                    ));
+                                }
+                                if let Some(ref sym) = target.symbol {
+                                    let src = std::fs::read_to_string(&safe_abs).map_err(|e| {
+                                        ToolFailure::new(
+                                            "io_error",
+                                            format!("failed to read '{}': {e}", target.path),
+                                        )
+                                    })?;
+                                    let resolver =
+                                        mcp_studio_ast_engine::CompositeSymbolSource::new(
+                                            mode, dir,
+                                        )
+                                        .with_file_path(&target.path);
+                                    let found =
+                                        resolver.find_definition(&src, sym).map_err(|e| {
+                                            ToolFailure::new("ast_error", e.to_string())
+                                        })?;
+                                    if found.is_none() {
+                                        return Err(ToolFailure::new(
+                                            "symbol_not_found",
+                                            format!(
+                                                "symbol '{}' not found in '{}'",
+                                                sym, target.path
+                                            ),
+                                        ));
+                                    }
+                                } else if target.op == domain::FileOp::Delete {
+                                    let dangling =
+                                        crate::virtual_editor::find_dangling_rust_module_refs(
+                                            dir,
+                                            &target.path,
+                                            &manifest_paths,
+                                        );
+                                    if !dangling.is_empty() {
+                                        return Err(ToolFailure::new(
+                                            "invalid_params",
+                                            format!(
+                                                "cannot delete '{}': active Rust module/import references remain at {} (include referring files in this ticket or remove references first)",
+                                                target.path,
+                                                dangling.join(", ")
+                                            ),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let knl_json =
+                    serde_json::to_string(&normalized_refs).unwrap_or_else(|_| "[]".to_string());
+                let scope_paths = domain::scope_paths_from_manifest(&targets);
+                let scope_json =
+                    serde_json::to_string(&scope_paths).unwrap_or_else(|_| "[]".to_string());
+                let files_json =
+                    serde_json::to_string(&targets).unwrap_or_else(|_| "[]".to_string());
+
+                let t = repo::create_ticket_with_manifest(
+                    conn,
+                    workspace_id,
+                    &title,
+                    &desc,
+                    ticket_type,
+                    &scope_json,
+                    &files_json,
+                    &knl_json,
+                    expires,
+                    now,
+                )
+                .map_err(fail)?;
+
+                for dep_id in &deps {
+                    repo::add_dependency(conn, workspace_id, &t.id, dep_id).map_err(fail)?;
+                }
+
+                Ok(json!({
+                    "ticket_id": t.id,
+                    "ticket_type": t.ticket_type,
+                    "state": t.state,
+                    "plan_version": t.plan_version,
+                    "files": targets,
+                    "scope": scope_paths,
+                    "knowledge_refs": normalized_refs,
+                    "depends_on": deps,
+                }))
             }
             "ticket.claim" => {
                 let tid = arg("ticket_id")
-                    .ok_or_else(|| ToolFailure::new("invalid_params", "ticket_id wajib"))?;
-                match repo::try_claim(conn, workspace_id, &tid, agent_id, now, self.lease_ms)
-                    .map_err(fail)?
-                {
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "ticket_id is required"))?;
+
+                // Planning-first gate (D22 / T-9.2): when another agent already holds an active
+                // ticket in this workspace (parallel multi-agent claim), require `.knowledges`
+                // planning artifacts on disk if the workspace has a project_dir.
+                if let Some(ref dir) = workspace_project_dir(conn, workspace_id) {
+                    let other_active = repo::list_tickets(conn, workspace_id, None)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .any(|t| {
+                            matches!(t.state.as_str(), "claimed" | "in_progress")
+                                && !ticket_owned_by(&t, agent_id, session_id)
+                        });
+                    if other_active && !crate::knowledges::has_planning_artifacts(dir) {
+                        return Err(ToolFailure::new(
+                            "planning_gate_blocked",
+                            "parallel multi-agent claim requires planning artifacts in .knowledges/ (D22)",
+                        ));
+                    }
+                }
+
+                match repo::try_claim_with_session(
+                    conn,
+                    workspace_id,
+                    &tid,
+                    agent_id,
+                    session_id,
+                    now,
+                    self.lease_ms,
+                )
+                .map_err(|e| match e {
+                    TicketError::Duplicate(msg) => ToolFailure::new("lock_conflict", msg),
+                    other => fail(other),
+                })? {
                     Some(t) => {
-                        Ok(json!({ "ticket_id": t.id, "state": t.state, "owner": t.owner_agent }))
+                        let aliases =
+                            mcp_studio_storage::mcp_sessions::alias_map(conn, workspace_id);
+                        let alias = t
+                            .mcp_session_id
+                            .as_ref()
+                            .and_then(|s| aliases.get(s))
+                            .cloned();
+                        let files = repo::parse_ticket_files(&t.files_json);
+                        Ok(json!({
+                            "ticket_id": t.id,
+                            "ticket_type": t.ticket_type,
+                            "state": t.state,
+                            "owner": t.owner_agent,
+                            "mcp_session_id": t.mcp_session_id,
+                            "session_alias": alias,
+                            "files": files,
+                        }))
                     }
                     None => Err(ToolFailure::new(
                         "claim_conflict",
-                        "tiket sudah diklaim agen lain",
+                        "ticket is already claimed by another session or agent",
                     )),
                 }
             }
             "ticket.release" => {
                 let tid = arg("ticket_id")
-                    .ok_or_else(|| ToolFailure::new("invalid_params", "ticket_id wajib"))?;
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "ticket_id is required"))?;
                 let reason = arg("reason").unwrap_or_default();
+                if let Some(existing) = repo::get_ticket(conn, workspace_id, &tid).map_err(fail)?
+                    && (existing.owner_agent.is_some() || existing.mcp_session_id.is_some())
+                    && !ticket_owned_by(&existing, agent_id, session_id)
+                {
+                    return Err(ToolFailure::new(
+                        "ticket_not_owned",
+                        format!("ticket '{tid}' is owned by another session"),
+                    ));
+                }
                 let t = repo::transition(
                     conn,
                     workspace_id,
@@ -557,22 +1160,24 @@ impl ToolRuntime {
                     now,
                 )
                 .map_err(fail)?;
+                // Release any active ticket locks held by this ticket (D28).
+                let _ = repo::release_ticket_locks(conn, workspace_id, &tid);
                 Ok(json!({ "ticket_id": t.id, "state": t.state }))
             }
             "ticket.update" => {
                 let tid = arg("ticket_id")
-                    .ok_or_else(|| ToolFailure::new("invalid_params", "ticket_id wajib"))?;
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "ticket_id is required"))?;
                 let to = arg("state")
-                    .ok_or_else(|| ToolFailure::new("invalid_params", "state wajib"))?;
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "state is required"))?;
                 let state = domain::TicketState::parse(&to)
-                    .ok_or_else(|| ToolFailure::new("invalid_params", "state tidak dikenal"))?;
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "unknown state"))?;
                 let reason = arg("reason").unwrap_or_default();
 
-                // Commit (→ review) wajib base_versions (D24 optimistic locking).
+                // Commit (→ review) requires base_versions (D24 optimistic locking).
                 if state == domain::TicketState::Review {
                     let stale =
                         repo::commit_stale_check(conn, workspace_id, &tid, &[]).map_err(fail)?;
-                    // base_versions eksplisit divalidasi di bawah bila disertakan.
+                    // explicit base_versions are validated below when provided.
                     let bases: Vec<(String, i64)> = args
                         .get("base_versions")
                         .and_then(|v| v.as_object())
@@ -583,7 +1188,7 @@ impl ToolRuntime {
                         })
                         .unwrap_or_default();
                     let stale = if bases.is_empty() && !args.get("base_versions").is_some() {
-                        stale // tanpa base_versions → pakai baseline refs
+                        stale // without base_versions → use baseline refs
                     } else {
                         repo::commit_stale_check(conn, workspace_id, &tid, &bases).map_err(fail)?
                     };
@@ -591,7 +1196,7 @@ impl ToolRuntime {
                         return Err(ToolFailure::new(
                             "stale_reference",
                             serde_json::to_string(&json!({
-                                "message": "reference stale: baca ulang plan versi terbaru sebelum commit",
+                                "message": "stale reference: re-read the latest plan version before committing",
                                 "stale": stale,
                             }))
                             .unwrap_or_default(),
@@ -616,19 +1221,39 @@ impl ToolRuntime {
                 let state = arg("state");
                 let list =
                     repo::list_tickets(conn, workspace_id, state.as_deref()).map_err(fail)?;
+                let aliases = mcp_studio_storage::mcp_sessions::alias_map(conn, workspace_id);
                 Ok(json!(
                     list.iter()
-                        .map(|t| json!({
-                            "id": t.id, "title": t.title, "state": t.state,
-                            "owner": t.owner_agent, "plan_version": t.plan_version,
-                            "frozen": t.plan_frozen,
-                        }))
+                        .map(|t| {
+                            let alias = t
+                                .mcp_session_id
+                                .as_ref()
+                                .and_then(|s| aliases.get(s))
+                                .cloned();
+                            let visible_sid = if t.mcp_session_id.as_deref() == session_id {
+                                t.mcp_session_id.clone()
+                            } else {
+                                None
+                            };
+                            json!({
+                                "id": t.id,
+                                "title": t.title,
+                                "ticket_type": t.ticket_type,
+                                "state": t.state,
+                                "owner": t.owner_agent,
+                                "mcp_session_id": visible_sid,
+                                "session_alias": alias,
+                                "files": repo::parse_ticket_files(&t.files_json),
+                                "plan_version": t.plan_version,
+                                "frozen": t.plan_frozen,
+                            })
+                        })
                         .collect::<Vec<_>>()
                 ))
             }
             "ticket.history" => {
                 let tid = arg("ticket_id")
-                    .ok_or_else(|| ToolFailure::new("invalid_params", "ticket_id wajib"))?;
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "ticket_id is required"))?;
                 let mut stmt = conn
                     .prepare(
                         "SELECT actor_id, action, metadata_json, created_at FROM audit_log
@@ -653,18 +1278,18 @@ impl ToolRuntime {
             }
             "ticket.contract" | "ticket.propose_contract_change" => {
                 let tid = arg("ticket_id")
-                    .ok_or_else(|| ToolFailure::new("invalid_params", "ticket_id wajib"))?;
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "ticket_id is required"))?;
                 let symbol = arg("symbol")
-                    .ok_or_else(|| ToolFailure::new("invalid_params", "symbol wajib"))?;
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "symbol is required"))?;
                 let kind = arg("kind").unwrap_or_else(|| "function".into());
                 let signature = args
                     .get("signature")
                     .cloned()
                     .unwrap_or(json!({}))
                     .to_string();
-                // `ticket.propose_contract_change` adalah jalur eksplisit (D24 #3):
-                // selalu menaikkan versi. `ticket.contract` adalah jalur implicit:
-                // bila `source` diberi, versi hanya naik ketika permukaan publik AST berubah.
+                // `ticket.propose_contract_change` is the explicit path (D24 #3):
+                // always bumps the version. `ticket.contract` is the implicit path:
+                // when `source` is given, the version only bumps when the public AST surface changes.
                 let explicit = tool == "ticket.propose_contract_change";
                 let public_hash = match arg("source") {
                     Some(src) => {
@@ -677,8 +1302,8 @@ impl ToolRuntime {
                                 return Err(ToolFailure::new(
                                     "symbol_not_found",
                                     format!(
-                                        "simbol '{symbol}' tidak ditemukan di source \
-                                         (kind didukung: function/struct/enum/trait/module)"
+                                        "symbol '{symbol}' not found in source \
+                                         (supported kinds: function/struct/enum/trait/module)"
                                     ),
                                 ));
                             }
@@ -687,8 +1312,8 @@ impl ToolRuntime {
                     None => None,
                 };
 
-                // Semantic AST gate (D24 #3): refactor internal → tanpa bump,
-                // tanpa propagasi, tanpa memakan budget mutasi.
+                // Semantic AST gate (D24 #3): internal refactor → no bump,
+                // no propagation, no mutation budget consumed.
                 if !explicit
                     && let Some(h) = &public_hash
                     && repo::contract_hash_unchanged(conn, workspace_id, &tid, &symbol, h)
@@ -696,12 +1321,12 @@ impl ToolRuntime {
                 {
                     let existing = repo::get_contract(conn, workspace_id, &tid, &symbol)
                         .map_err(fail)?
-                        .ok_or_else(|| ToolFailure::new("not_found", "kontrak hilang"))?;
+                        .ok_or_else(|| ToolFailure::new("not_found", "contract is missing"))?;
                     return Ok(json!({
                         "contract_version": existing.version,
                         "version_bumped": false,
                         "plan_version_propagated": false,
-                        "message": "public contract tidak berubah (refactor internal); versi dipertahankan",
+                        "message": "public contract unchanged (internal refactor); version kept",
                     }));
                 }
 
@@ -709,9 +1334,9 @@ impl ToolRuntime {
                 repo::check_contract_budget(conn, workspace_id, &tid, self.max_contract_mutations)
                     .map_err(fail)?;
 
-                // Upsert kontrak + propagasi (notice/`unfinished`) dalam satu
-                // transaksi (F2c): kegagalan di antaranya tidak boleh menaikkan
-                // versi tanpa notice.
+                // Upsert the contract + propagation (notice/`unfinished`) in a single
+                // transaction (F2c): a failure in between must not bump the
+                // version without a notice.
                 let write = repo::ContractWrite {
                     symbol: &symbol,
                     kind: &kind,
@@ -740,7 +1365,7 @@ impl ToolRuntime {
                         "contract_version": contract.version,
                         "version_bumped": true,
                         "frozen": true,
-                        "message": format!("ping-pong terdeteksi antara {a} dan {b}; keduanya dibekukan dan dieskalasi"),
+                        "message": format!("ping-pong detected between {a} and {b}; both are frozen and escalated"),
                     }));
                 }
 
@@ -750,24 +1375,25 @@ impl ToolRuntime {
             }
             "ticket.ref" => {
                 let tid = arg("ticket_id")
-                    .ok_or_else(|| ToolFailure::new("invalid_params", "ticket_id wajib"))?;
-                let rt = arg("ref_ticket_id")
-                    .ok_or_else(|| ToolFailure::new("invalid_params", "ref_ticket_id wajib"))?;
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "ticket_id is required"))?;
+                let rt = arg("ref_ticket_id").ok_or_else(|| {
+                    ToolFailure::new("invalid_params", "ref_ticket_id is required")
+                })?;
                 let symbol = arg("symbol")
-                    .ok_or_else(|| ToolFailure::new("invalid_params", "symbol wajib"))?;
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "symbol is required"))?;
                 let note = arg("note").unwrap_or_default();
                 repo::add_ref(conn, workspace_id, &tid, &rt, &symbol, &note, now).map_err(fail)?;
                 Ok(json!({ "ok": true }))
             }
             "ticket.read" => {
                 let tid = arg("ticket_id")
-                    .ok_or_else(|| ToolFailure::new("invalid_params", "ticket_id wajib"))?;
-                // reader = tiket aktif milik agen (claimed/in_progress/unfinished pertama)
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "ticket_id is required"))?;
+                // reader = the session/agent's active ticket (first claimed/in_progress/unfinished)
                 let reader = repo::list_tickets(conn, workspace_id, None)
                     .map_err(fail)?
                     .into_iter()
                     .find(|t| {
-                        t.owner_agent.as_deref() == Some(agent_id)
+                        ticket_owned_by(t, agent_id, session_id)
                             && domain::TicketState::parse(&t.state)
                                 .map(|s| s.allows_work())
                                 .unwrap_or(false)
@@ -777,32 +1403,51 @@ impl ToolRuntime {
                 if let Some(reader_id) = &reader {
                     acked = repo::ack_by_reading(conn, workspace_id, reader_id, &tid, now)
                         .map_err(fail)?;
-                } else {
-                    repo::record_read(conn, workspace_id, &format!("agent:{agent_id}"), &tid, now)
-                        .map_err(fail)?;
                 }
                 let plan = repo::get_ticket(conn, workspace_id, &tid)
                     .map_err(fail)?
-                    .ok_or_else(|| ToolFailure::new("not_found", "tiket tidak ditemukan"))?;
+                    .ok_or_else(|| ToolFailure::new("not_found", "ticket not found"))?;
+                let aliases = mcp_studio_storage::mcp_sessions::alias_map(conn, workspace_id);
+                let session_alias = plan
+                    .mcp_session_id
+                    .as_ref()
+                    .and_then(|s| aliases.get(s))
+                    .cloned();
+                let ack_actor = session_id
+                    .and_then(|s| aliases.get(s).map(String::as_str))
+                    .unwrap_or(agent_id);
+                let acked_notes = repo::ack_ticket_notes(conn, workspace_id, &tid, ack_actor, now)
+                    .map_err(fail)?;
+                let notes = repo::list_ticket_notes(conn, workspace_id, &tid).map_err(fail)?;
                 let contracts = repo::list_contracts(conn, workspace_id, &tid).map_err(fail)?;
                 Ok(json!({
                     "ticket_id": plan.id,
+                    "ticket_type": plan.ticket_type,
+                    "state": plan.state,
+                    "pending_reason": plan.pending_reason,
+                    "owner": plan.owner_agent,
+                    "mcp_session_id": if plan.mcp_session_id.as_deref() == session_id { plan.mcp_session_id.clone() } else { None },
+                    "session_alias": session_alias,
                     "plan_version": plan.plan_version,
                     "description": plan.description,
+                    "files": repo::parse_ticket_files(&plan.files_json),
+                    "knowledge_refs": serde_json::from_str::<Value>(&plan.knowledge_refs_json).unwrap_or(json!([])),
                     "contracts": contracts.iter().map(|c| json!({
                         "symbol": c.symbol, "kind": c.kind,
                         "signature": serde_json::from_str::<Value>(&c.signature_json).unwrap_or(json!({})),
                         "version": c.version,
                     })).collect::<Vec<_>>(),
+                    "notes": notes.iter().map(operator_note_json).collect::<Vec<_>>(),
                     "acked_notices": acked,
+                    "acked_operator_notes": acked_notes,
                 }))
             }
             "ticket.check" => {
-                // notice pending milik agen + kestalenan referensi tiketnya
+                // the session/agent's pending notices + their tickets' reference staleness
                 let owned: Vec<String> = repo::list_tickets(conn, workspace_id, None)
                     .map_err(fail)?
                     .into_iter()
-                    .filter(|t| t.owner_agent.as_deref() == Some(agent_id))
+                    .filter(|t| ticket_owned_by(t, agent_id, session_id))
                     .map(|t| t.id)
                     .collect();
                 let notices = repo::pending_notices(conn, workspace_id, &owned).map_err(fail)?;
@@ -820,19 +1465,51 @@ impl ToolRuntime {
                 let owned: Vec<String> = repo::list_tickets(conn, workspace_id, None)
                     .map_err(fail)?
                     .into_iter()
-                    .filter(|t| t.owner_agent.as_deref() == Some(agent_id))
+                    .filter(|t| ticket_owned_by(t, agent_id, session_id))
                     .map(|t| t.id)
                     .collect();
                 let notices = repo::pending_notices(conn, workspace_id, &owned).map_err(fail)?;
                 Ok(json!({ "notices": notices.iter().map(notice_json).collect::<Vec<_>>() }))
             }
+            "session.alias" => {
+                let sid = session_id.ok_or_else(|| {
+                    ToolFailure::new(
+                        "session_required",
+                        "an active MCP session or body session-id is required to set a session alias",
+                    )
+                })?;
+                let raw_alias = arg("alias")
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "alias is required"))?;
+                let alias = mcp_studio_storage::mcp_sessions::normalize_alias(&raw_alias)
+                    .map_err(|e| ToolFailure::new("invalid_params", e))?;
+                let rec = mcp_studio_storage::mcp_sessions::set_alias(
+                    conn,
+                    workspace_id,
+                    sid,
+                    &alias,
+                    "oauth",
+                    Some(agent_id),
+                    now,
+                )
+                .map_err(|e| ToolFailure::new("db_error", e.to_string()))?
+                .ok_or_else(|| {
+                    ToolFailure::new("session_not_found", "active session not found or expired")
+                })?;
+                Ok(json!({
+                    "session_id": rec.session_key,
+                    "session_source": rec.session_source,
+                    "alias": rec.alias,
+                    "idle_ttl_ms": rec.idle_ttl_ms,
+                    "expires_at": rec.expires_at,
+                }))
+            }
             "ticket.freeze" => {
                 let tid = arg("ticket_id")
-                    .ok_or_else(|| ToolFailure::new("invalid_params", "ticket_id wajib"))?;
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "ticket_id is required"))?;
                 let reason = arg("reason").unwrap_or_else(|| "manual".into());
                 let t = repo::get_ticket(conn, workspace_id, &tid)
                     .map_err(fail)?
-                    .ok_or_else(|| ToolFailure::new("not_found", "tiket tidak ditemukan"))?;
+                    .ok_or_else(|| ToolFailure::new("not_found", "ticket not found"))?;
                 repo::audit(
                     conn,
                     "oauth",
@@ -845,7 +1522,7 @@ impl ToolRuntime {
                     now,
                 )
                 .map_err(|e| fail(TicketError::Db(e)))?;
-                // freeze via SQL langsung (state machine tidak mengatur frozen)
+                // freeze via direct SQL (the state machine does not manage frozen)
                 conn.execute(
                     "UPDATE tickets SET plan_frozen = 1, plan_frozen_reason = ?1, updated_at = ?2
                      WHERE workspace_id = ?3 AND id = ?4",
@@ -856,8 +1533,8 @@ impl ToolRuntime {
             }
             "escalate_to_architect" => {
                 let tid = arg("ticket_id")
-                    .ok_or_else(|| ToolFailure::new("invalid_params", "ticket_id wajib"))?;
-                let summary = arg("summary").unwrap_or_else(|| "(tanpa ringkasan)".into());
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "ticket_id is required"))?;
+                let summary = arg("summary").unwrap_or_else(|| "(no summary)".into());
                 let id = repo::insert_notice_public(
                     conn,
                     workspace_id,
@@ -873,7 +1550,16 @@ impl ToolRuntime {
             }
             "job.start" => {
                 let program = arg("program")
-                    .ok_or_else(|| ToolFailure::new("invalid_params", "program wajib ada"))?;
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "program is required"))?;
+                if !self.is_job_command_allowed(workspace_id, &program) {
+                    self.record_ws_metric(workspace_id, |m| {
+                        m.policy_denied += 1;
+                    });
+                    return Err(ToolFailure::new(
+                        "policy_denied",
+                        format!("program '{program}' is not allowed by workspace command policy"),
+                    ));
+                }
                 let cmd_args: Vec<String> = args
                     .get("args")
                     .and_then(|v| v.as_array())
@@ -919,13 +1605,13 @@ impl ToolRuntime {
             }
             "job.status" => {
                 let jid = arg("job_id")
-                    .ok_or_else(|| ToolFailure::new("invalid_params", "job_id wajib ada"))?;
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "job_id is required"))?;
                 let snap = self.jobs.status(workspace_id, &jid).map_err(map_job_err)?;
                 Ok(job_snapshot_json(&snap, false))
             }
             "job.cancel" => {
                 let jid = arg("job_id")
-                    .ok_or_else(|| ToolFailure::new("invalid_params", "job_id wajib ada"))?;
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "job_id is required"))?;
                 let snap = self.jobs.cancel(workspace_id, &jid).map_err(map_job_err)?;
                 Ok(job_snapshot_json(&snap, false))
             }
@@ -938,7 +1624,7 @@ impl ToolRuntime {
             }
             other => Err(ToolFailure::new(
                 "tool_not_found",
-                format!("tool '{other}' tidak terdaftar"),
+                format!("tool '{other}' is not registered"),
             )),
         }
     }
@@ -951,7 +1637,7 @@ impl ToolRuntime {
         let jid = args
             .get("job_id")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| ToolFailure::new("invalid_params", "job_id wajib ada"))?;
+            .ok_or_else(|| ToolFailure::new("invalid_params", "job_id is required"))?;
         let max_wait_ms = args.get("max_wait_ms").and_then(|v| v.as_u64());
         let (snap, heartbeat) = self
             .jobs
@@ -990,18 +1676,1631 @@ fn job_snapshot_json(s: &mcp_studio_core::jobs::JobSnapshot, heartbeat: bool) ->
     })
 }
 
-/// Notice piggyback terisolasi per workspace (D23, T-3.9, A9 background jobs).
+impl ToolRuntime {
+    fn handle_ticket_delete(
+        &self,
+        workspace_id: &str,
+        agent_id: &str,
+        args: &Value,
+        now: i64,
+    ) -> Result<Value, ToolFailure> {
+        let tid = args
+            .get("ticket_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ToolFailure::new("invalid_params", "ticket_id is required"))?;
+        let reason = args
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ToolFailure::new("delete_reason_required", "reason is required"))?;
+
+        let (snapshot, proj_dir) = {
+            let conn = mcp_studio_core::lock(&self.db);
+            let t = repo::get_ticket(conn.conn(), workspace_id, tid)
+                .map_err(fail)?
+                .ok_or_else(|| ToolFailure::new("not_found", "ticket not found"))?;
+            let dir = workspace_project_dir(conn.conn(), workspace_id);
+            (t, dir)
+        };
+
+        let final_status = if snapshot.state == "done" {
+            "done"
+        } else {
+            "deleted"
+        };
+        let actor_label = format!("AI (agent:{agent_id})");
+        let updated_files = if let Some(ref dir) = proj_dir {
+            crate::knowledges::sync_ticket_delete_to_knowledges(
+                dir,
+                &snapshot,
+                &actor_label,
+                final_status,
+                reason,
+                now,
+            )
+            .map_err(|e| ToolFailure::new("knowledge_sync_failed", e))?
+        } else {
+            Vec::new()
+        };
+
+        {
+            let mut ve = mcp_studio_core::lock(&self.virtual_editor);
+            // Best-effort discard; ticket deletion succeeds even if no virtual buffer was open.
+            let _ = ve.discard_buffer(workspace_id, tid);
+        }
+
+        {
+            let conn = mcp_studio_core::lock(&self.db);
+            repo::delete_ticket_with_audit(
+                conn.conn(),
+                workspace_id,
+                tid,
+                "oauth",
+                Some(agent_id),
+                reason,
+                now,
+            )
+            .map_err(fail)?;
+        }
+
+        Ok(json!({
+            "deleted": true,
+            "ticket_id": tid,
+            "final_status": final_status,
+            "actor": actor_label,
+            "updated_knowledge_files": updated_files,
+        }))
+    }
+
+    fn handle_buffer_open(
+        &self,
+        workspace_id: &str,
+        agent_id: &str,
+        session_id: Option<&str>,
+        args: &Value,
+        now: i64,
+    ) -> Result<Value, ToolFailure> {
+        let tid = args
+            .get("ticket_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ToolFailure::new("ticket_required", "ticket_id is required"))?;
+        let raw_rel_path = args
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ToolFailure::new("invalid_params", "path is required"))?;
+        let norm_path = domain::normalize_manifest_path(raw_rel_path)
+            .map_err(|e| ToolFailure::new("invalid_params", e.to_string()))?;
+        let owner = args
+            .get("owner")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(agent_id);
+        let lock_symbol = args
+            .get("symbol")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        let expires_in_ms = args
+            .get("expires_in_ms")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| {
+                ToolFailure::new(
+                    "invalid_params",
+                    format!(
+                        "expires_in_ms is required and must be in 1..={} ms (max 3 minutes)",
+                        domain::MAX_VIRTUAL_SESSION_TTL_MS
+                    ),
+                )
+            })?;
+        if expires_in_ms <= 0 || expires_in_ms > domain::MAX_VIRTUAL_SESSION_TTL_MS {
+            return Err(ToolFailure::new(
+                "invalid_params",
+                format!(
+                    "expires_in_ms must be in 1..={} ms (max 3 minutes)",
+                    domain::MAX_VIRTUAL_SESSION_TTL_MS
+                ),
+            ));
+        }
+        let base_versions: Vec<(String, i64)> = args
+            .get("base_versions")
+            .and_then(|v| v.as_object())
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| v.as_i64().map(|n| (k.clone(), n)))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let (proj_dir, restored, matching_targets) = {
+            let conn = mcp_studio_core::lock(&self.db);
+            let ws = mcp_studio_storage::workspaces::get(conn.conn(), workspace_id)
+                .map_err(|e| ToolFailure::new("db_error", e.to_string()))?
+                .ok_or_else(|| ToolFailure::new("not_found", "workspace not found"))?;
+            if ws.project_dir.trim().is_empty() {
+                return Err(ToolFailure::new(
+                    "invalid_params",
+                    "workspace project_dir is not configured",
+                ));
+            }
+            let dir = PathBuf::from(&ws.project_dir);
+            let ignored: Vec<String> =
+                serde_json::from_str(&ws.ignored_paths_json).unwrap_or_default();
+            let enforce_trusted = !self.trusted_dir_projects.is_empty();
+            mcp_studio_core::policy::resolve_safe_path(
+                &dir,
+                &norm_path,
+                &ignored,
+                enforce_trusted,
+                &self.trusted_dir_projects,
+            )
+            .map_err(|e| ToolFailure::new("scope_denied", e.to_string()))?;
+
+            let mut ticket = repo::get_ticket(conn.conn(), workspace_id, tid)
+                .map_err(fail)?
+                .ok_or_else(|| ToolFailure::new("not_found", "ticket not found"))?;
+
+            let mut restored_children = Vec::new();
+            if ticket.state == "pending" {
+                let (resumed, restored) = repo::resume_pending_ticket_with_session(
+                    conn.conn(),
+                    workspace_id,
+                    tid,
+                    owner,
+                    session_id,
+                    expires_in_ms,
+                    now,
+                )
+                .map_err(fail)?;
+                ticket = resumed;
+                restored_children = restored;
+            }
+
+            if !ticket_owned_by(&ticket, owner, session_id) {
+                return Err(ToolFailure::new(
+                    "ticket_not_owned",
+                    format!("ticket '{tid}' is not owned by this session/agent"),
+                ));
+            }
+            let st = domain::TicketState::parse(&ticket.state)
+                .ok_or_else(|| ToolFailure::new("invalid_state", "unknown ticket state"))?;
+            if !st.allows_work() {
+                return Err(ToolFailure::new(
+                    "invalid_state",
+                    format!(
+                        "ticket state '{}' does not allow virtual edits",
+                        ticket.state
+                    ),
+                ));
+            }
+
+            // Resolve manifest `FileTarget`s (with backward-compatible fallback to `scope_json`).
+            let manifest_targets = resolve_effective_file_targets(&ticket, args);
+            if manifest_targets.is_empty() {
+                return Err(ToolFailure::new(
+                    "scope_denied",
+                    "empty scope/files is rejected for virtual:write sessions",
+                ));
+            }
+
+            let mut matched: Vec<domain::FileTarget> = manifest_targets
+                .iter()
+                .filter(|t| path_in_scope(&norm_path, std::slice::from_ref(&t.path)))
+                .cloned()
+                .map(|mut t| {
+                    t.path = norm_path.clone();
+                    t
+                })
+                .collect();
+            if matched.is_empty() {
+                return Err(ToolFailure::new(
+                    "scope_denied",
+                    format!("path '{norm_path}' is outside the ticket files manifest"),
+                ));
+            }
+            if !lock_symbol.is_empty()
+                && matched.iter().all(|t| t.symbol.is_some())
+                && !matched
+                    .iter()
+                    .any(|t| t.symbol.as_deref() == Some(lock_symbol))
+            {
+                return Err(ToolFailure::new(
+                    "scope_denied",
+                    format!(
+                        "symbol '{lock_symbol}' on '{norm_path}' is outside the ticket files manifest"
+                    ),
+                ));
+            }
+
+            // Verify/acquire locks in `ticket_locks` consistent with manifest targets (T-9.5 / T-11.3).
+            for target in &matched {
+                let sym = target.symbol.as_deref().unwrap_or(lock_symbol);
+                ensure_ticket_lock(conn.conn(), workspace_id, tid, &norm_path, sym)?;
+            }
+            if !lock_symbol.is_empty() && matched.iter().any(|t| t.symbol.is_none()) {
+                // Keep whole-file lock while permitting symbol-targeted open.
+                matched.retain(|t| t.symbol.is_none());
+            }
+
+            // Set bounded virtual session expiry (`<= 180_000 ms`), bind session_id, & move to `in_progress`.
+            conn.conn()
+                .execute(
+                    "UPDATE tickets SET claim_expires_at = ?1, mcp_session_id = COALESCE(?2, mcp_session_id),
+                         state = CASE WHEN state = 'claimed' THEN 'in_progress' ELSE state END, updated_at = ?3
+                     WHERE workspace_id = ?4 AND id = ?5",
+                    params![now + expires_in_ms, session_id, now, workspace_id, tid],
+                )
+                .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
+
+            (dir, restored_children, matched)
+        };
+
+        let create = args.get("create").and_then(|v| v.as_bool());
+        let info = {
+            let mut ve = mcp_studio_core::lock(&self.virtual_editor);
+            ve.unfreeze_ticket(workspace_id, tid);
+            let _ = &base_versions; // validated against contract versions on commit
+            ve.open_buffer(
+                workspace_id,
+                &proj_dir,
+                tid,
+                owner,
+                &norm_path,
+                &matching_targets,
+                create,
+                now,
+            )
+            .map_err(|e| ToolFailure::new("buffer_error", e))?
+        };
+
+        Ok(json!({
+            "ticket_id": info.ticket_id,
+            "path": info.path,
+            "owner": info.owner,
+            "op": info.op.as_str(),
+            "created": info.created,
+            "staged_delete": info.staged_delete,
+            "expires_at_ms": now + expires_in_ms,
+            "restored_children": restored,
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)] // internal guard for virtual editor operations
+    fn verify_active_virtual_ticket(
+        &self,
+        workspace_id: &str,
+        ticket_id: &str,
+        agent_id: &str,
+        session_id: Option<&str>,
+        rel_path: &str,
+        lock_symbol: &str,
+        now: i64,
+    ) -> Result<(), ToolFailure> {
+        let expired_now = {
+            let conn = mcp_studio_core::lock(&self.db);
+            let ticket = repo::get_ticket(conn.conn(), workspace_id, ticket_id)
+                .map_err(fail)?
+                .ok_or_else(|| ToolFailure::new("not_found", "ticket not found"))?;
+            if ticket.state == "pending" {
+                return Err(ToolFailure::new(
+                    "ticket_pending",
+                    format!(
+                        "ticket '{ticket_id}' is pending ({}); resume with buffer.open first",
+                        ticket.pending_reason
+                    ),
+                ));
+            }
+            if !ticket_owned_by(&ticket, agent_id, session_id) {
+                return Err(ToolFailure::new(
+                    "ticket_not_owned",
+                    format!("ticket '{ticket_id}' is not owned by this session/agent"),
+                ));
+            }
+            if let Some(exp) = ticket.claim_expires_at
+                && exp <= now
+            {
+                // Expire immediately to `pending` + cascade to references/dependents.
+                let _ = repo::expire_virtual_session_to_pending(
+                    conn.conn(),
+                    workspace_id,
+                    ticket_id,
+                    now,
+                );
+                true
+            } else {
+                let st = domain::TicketState::parse(&ticket.state)
+                    .ok_or_else(|| ToolFailure::new("invalid_state", "unknown ticket state"))?;
+                if !st.allows_work() {
+                    return Err(ToolFailure::new(
+                        "invalid_state",
+                        format!(
+                            "ticket state '{}' does not allow virtual edits",
+                            ticket.state
+                        ),
+                    ));
+                }
+                verify_ticket_holds_lock(
+                    conn.conn(),
+                    workspace_id,
+                    ticket_id,
+                    rel_path,
+                    lock_symbol,
+                )?;
+                false
+            }
+        };
+
+        if expired_now {
+            let mut ve = mcp_studio_core::lock(&self.virtual_editor);
+            ve.freeze_ticket(workspace_id, ticket_id);
+            return Err(ToolFailure::new(
+                "ticket_pending",
+                format!("virtual session for ticket '{ticket_id}' expired and moved to pending"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn handle_buffer_patch(
+        &self,
+        workspace_id: &str,
+        agent_id: &str,
+        session_id: Option<&str>,
+        args: &Value,
+        now: i64,
+    ) -> Result<Value, ToolFailure> {
+        let tid = args
+            .get("ticket_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ToolFailure::new("ticket_required", "ticket_id is required"))?;
+        let rel_path = args
+            .get("path")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ToolFailure::new("invalid_params", "path is required"))?;
+        let unit = args.get("unit").and_then(|v| v.as_str()).unwrap_or("");
+        let start =
+            args.get("start").and_then(|v| v.as_u64()).ok_or_else(|| {
+                ToolFailure::new("invalid_params", "start byte offset is required")
+            })? as usize;
+        let end = args
+            .get("end")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| ToolFailure::new("invalid_params", "end byte offset is required"))?
+            as usize;
+        let replacement = args
+            .get("replacement")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ToolFailure::new("invalid_params", "replacement is required"))?;
+        let branch = args.get("branch").and_then(|v| v.as_str());
+
+        self.verify_active_virtual_ticket(
+            workspace_id,
+            tid,
+            agent_id,
+            session_id,
+            rel_path,
+            unit,
+            now,
+        )?;
+
+        let (edit_count, patch_bytes, target_bytes) = {
+            let mut ve = mcp_studio_core::lock(&self.virtual_editor);
+            ve.patch_buffer(
+                workspace_id,
+                tid,
+                branch,
+                rel_path,
+                unit,
+                start,
+                end,
+                replacement,
+                now,
+            )
+            .map_err(|e| ToolFailure::new("buffer_error", e))?
+        };
+        self.record_ws_metric(workspace_id, |m| {
+            m.patch_ops = m.patch_ops.saturating_add(1);
+            m.total_patch_bytes = m.total_patch_bytes.saturating_add(patch_bytes as u64);
+            m.total_target_file_bytes = m
+                .total_target_file_bytes
+                .saturating_add(target_bytes as u64);
+        });
+        let mut resp = json!({
+            "ticket_id": tid,
+            "path": rel_path,
+            "edit_count": edit_count,
+            "patch_bytes": patch_bytes,
+        });
+        if let Some(b) = branch
+            && !b.trim().is_empty()
+            && let Some(obj) = resp.as_object_mut()
+        {
+            obj.insert("branch".to_string(), json!(b.trim()));
+        }
+        Ok(resp)
+    }
+
+    fn handle_buffer_preview(
+        &self,
+        workspace_id: &str,
+        _agent_id: &str,
+        args: &Value,
+        _now: i64,
+    ) -> Result<Value, ToolFailure> {
+        let tid = args
+            .get("ticket_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ToolFailure::new("ticket_required", "ticket_id is required"))?;
+        let rel_path = args
+            .get("path")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ToolFailure::new("invalid_params", "path is required"))?;
+        let branch = args.get("branch").and_then(|v| v.as_str());
+        let content = {
+            let mut ve = mcp_studio_core::lock(&self.virtual_editor);
+            ve.preview_buffer(workspace_id, tid, branch, rel_path)
+                .map_err(|e| ToolFailure::new("buffer_error", e))?
+        };
+        let mut resp = json!({ "ticket_id": tid, "path": rel_path, "content": content });
+        if let Some(b) = branch
+            && !b.trim().is_empty()
+            && let Some(obj) = resp.as_object_mut()
+        {
+            obj.insert("branch".to_string(), json!(b.trim()));
+        }
+        Ok(resp)
+    }
+
+    fn handle_buffer_branch(
+        &self,
+        workspace_id: &str,
+        tool: &str,
+        agent_id: &str,
+        session_id: Option<&str>,
+        args: &Value,
+        now: i64,
+    ) -> Result<Value, ToolFailure> {
+        let tid = args
+            .get("ticket_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ToolFailure::new("ticket_required", "ticket_id is required"))?;
+        let branch = args
+            .get("branch")
+            .or_else(|| args.get("name"))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ToolFailure::new("invalid_params", "branch is required"))?;
+        let rel_path = args
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        {
+            let conn = mcp_studio_core::lock(&self.db);
+            let ticket = repo::get_ticket(conn.conn(), workspace_id, tid)
+                .map_err(fail)?
+                .ok_or_else(|| ToolFailure::new("not_found", "ticket not found"))?;
+            if ticket.state == "pending" {
+                return Err(ToolFailure::new(
+                    "ticket_pending",
+                    format!(
+                        "ticket '{tid}' is pending ({}); resume with buffer.open first",
+                        ticket.pending_reason
+                    ),
+                ));
+            }
+            if !ticket_owned_by(&ticket, agent_id, session_id) {
+                return Err(ToolFailure::new(
+                    "ticket_not_owned",
+                    format!("ticket '{tid}' is not owned by this session/agent"),
+                ));
+            }
+            let st = domain::TicketState::parse(&ticket.state)
+                .ok_or_else(|| ToolFailure::new("invalid_state", "unknown ticket state"))?;
+            if !st.allows_work() {
+                return Err(ToolFailure::new(
+                    "invalid_state",
+                    format!(
+                        "ticket state '{}' does not allow virtual branching",
+                        ticket.state
+                    ),
+                ));
+            }
+        }
+
+        match tool {
+            "buffer.branch" => {
+                let (branch_name, path) = {
+                    let mut ve = mcp_studio_core::lock(&self.virtual_editor);
+                    ve.create_branch(workspace_id, tid, rel_path, branch, now)
+                        .map_err(|e| ToolFailure::new("branch_error", e))?
+                };
+                Ok(json!({
+                    "ticket_id": tid,
+                    "branch": branch_name,
+                    "path": path,
+                    "created": true,
+                }))
+            }
+            "buffer.branch_drop" => {
+                {
+                    let mut ve = mcp_studio_core::lock(&self.virtual_editor);
+                    ve.drop_branch(workspace_id, tid, rel_path, branch)
+                        .map_err(|e| ToolFailure::new("branch_error", e))?;
+                }
+                Ok(json!({
+                    "ticket_id": tid,
+                    "branch": branch.trim(),
+                    "dropped": true,
+                }))
+            }
+            "buffer.branch_promote" => {
+                let (path, edit_count) = {
+                    let mut ve = mcp_studio_core::lock(&self.virtual_editor);
+                    ve.promote_branch(workspace_id, tid, rel_path, branch, now)
+                        .map_err(|e| ToolFailure::new("branch_error", e))?
+                };
+                Ok(json!({
+                    "ticket_id": tid,
+                    "branch": branch.trim(),
+                    "path": path,
+                    "edit_count": edit_count,
+                    "promoted": true,
+                }))
+            }
+            _ => Err(ToolFailure::new("tool_not_found", "unknown branch tool")),
+        }
+    }
+
+    fn handle_buffer_discard(
+        &self,
+        workspace_id: &str,
+        _agent_id: &str,
+        args: &Value,
+        _now: i64,
+    ) -> Result<Value, ToolFailure> {
+        let tid = args
+            .get("ticket_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ToolFailure::new("ticket_required", "ticket_id is required"))?;
+        {
+            let mut ve = mcp_studio_core::lock(&self.virtual_editor);
+            ve.discard_buffer(workspace_id, tid)
+                .map_err(|e| ToolFailure::new("buffer_error", e))?;
+        }
+        let released = {
+            let conn = mcp_studio_core::lock(&self.db);
+            repo::release_ticket_locks(conn.conn(), workspace_id, tid).map_err(fail)?
+        };
+        Ok(json!({ "ticket_id": tid, "discarded": true, "locks_released": released }))
+    }
+
+    fn handle_symbol_op(
+        &self,
+        workspace_id: &str,
+        tool: &str,
+        agent_id: &str,
+        session_id: Option<&str>,
+        args: &Value,
+        now: i64,
+    ) -> Result<Value, ToolFailure> {
+        let tid = args
+            .get("ticket_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ToolFailure::new("ticket_required", "ticket_id is required"))?;
+        let rel_path = args
+            .get("path")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ToolFailure::new("invalid_params", "path is required"))?;
+
+        let (lock_sym, op) = match tool {
+            "symbol.replace" => {
+                let sym = args
+                    .get("symbol")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "symbol is required"))?;
+                let content = args
+                    .get("content")
+                    .or_else(|| args.get("new_content"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "content is required"))?;
+                (
+                    sym.to_string(),
+                    crate::virtual_editor::SymbolOp::Replace {
+                        symbol: sym.to_string(),
+                        new_content: content.to_string(),
+                    },
+                )
+            }
+            "symbol.insert" => {
+                let sym = args
+                    .get("symbol")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "symbol is required"))?;
+                let pos_str = args
+                    .get("position")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("after");
+                let position = match pos_str {
+                    "before" => mcp_studio_core::editor::symbol::InsertPosition::Before,
+                    "after" => mcp_studio_core::editor::symbol::InsertPosition::After,
+                    _ => {
+                        return Err(ToolFailure::new(
+                            "invalid_params",
+                            "position must be 'before' or 'after'",
+                        ));
+                    }
+                };
+                let text = args
+                    .get("text")
+                    .or_else(|| args.get("content"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "text is required"))?;
+                (
+                    sym.to_string(),
+                    crate::virtual_editor::SymbolOp::Insert {
+                        symbol: sym.to_string(),
+                        position,
+                        text: text.to_string(),
+                    },
+                )
+            }
+            "symbol.rename" => {
+                let old_name = args
+                    .get("old_name")
+                    .or_else(|| args.get("symbol"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "old_name is required"))?;
+                let new_name = args
+                    .get("new_name")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "new_name is required"))?;
+                (
+                    old_name.to_string(),
+                    crate::virtual_editor::SymbolOp::Rename {
+                        old_name: old_name.to_string(),
+                        new_name: new_name.to_string(),
+                    },
+                )
+            }
+            "symbol.delete" => {
+                let sym = args
+                    .get("symbol")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "symbol is required"))?;
+                let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+                (
+                    sym.to_string(),
+                    crate::virtual_editor::SymbolOp::Delete {
+                        symbol: sym.to_string(),
+                        force,
+                    },
+                )
+            }
+            _ => {
+                return Err(ToolFailure::new("tool_not_found", "unknown symbol tool"));
+            }
+        };
+
+        let branch = args.get("branch").and_then(|v| v.as_str());
+
+        self.verify_active_virtual_ticket(
+            workspace_id,
+            tid,
+            agent_id,
+            session_id,
+            rel_path,
+            &lock_sym,
+            now,
+        )?;
+
+        let (edit_count, patch_bytes, target_bytes) = {
+            let mut ve = mcp_studio_core::lock(&self.virtual_editor);
+            ve.apply_symbol_op(workspace_id, tid, branch, rel_path, op, now)
+                .map_err(|e| ToolFailure::new("symbol_edit_error", e))?
+        };
+        self.record_ws_metric(workspace_id, |m| {
+            m.patch_ops = m.patch_ops.saturating_add(1);
+            m.total_patch_bytes = m.total_patch_bytes.saturating_add(patch_bytes as u64);
+            m.total_target_file_bytes = m
+                .total_target_file_bytes
+                .saturating_add(target_bytes as u64);
+        });
+        let mut resp = json!({
+            "ticket_id": tid,
+            "path": rel_path,
+            "symbol": lock_sym,
+            "edit_count": edit_count,
+            "patch_bytes": patch_bytes,
+        });
+        if let Some(b) = branch
+            && !b.trim().is_empty()
+            && let Some(obj) = resp.as_object_mut()
+        {
+            obj.insert("branch".to_string(), json!(b.trim()));
+        }
+        Ok(resp)
+    }
+
+    /// Read-only symbol queries (`symbol.list`, `symbol.find`, `symbol.references`) using
+    /// `knl-view`-first (`CompositeSymbolSource`) with `symbol_info_budget` truncation (`T-10.1`, `T-10.4`).
+    fn handle_symbol_query(
+        &self,
+        workspace_id: &str,
+        tool: &str,
+        args: &Value,
+    ) -> Result<Value, ToolFailure> {
+        let rel_path = args
+            .get("path")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ToolFailure::new("invalid_params", "path is required"))?;
+
+        let (proj_dir, ignored, mode_str) = {
+            let conn = mcp_studio_core::lock(&self.db);
+            let ws = mcp_studio_storage::workspaces::get(conn.conn(), workspace_id)
+                .map_err(|e| ToolFailure::new("db_error", e.to_string()))?
+                .ok_or_else(|| ToolFailure::new("not_found", "workspace not found"))?;
+            if ws.project_dir.trim().is_empty() {
+                return Err(ToolFailure::new(
+                    "invalid_params",
+                    "workspace project_dir is not configured",
+                ));
+            }
+            let ignored: Vec<String> =
+                serde_json::from_str(&ws.ignored_paths_json).unwrap_or_default();
+            (PathBuf::from(&ws.project_dir), ignored, ws.symbol_source)
+        };
+
+        let target_path =
+            mcp_studio_core::policy::resolve_safe_path(&proj_dir, rel_path, &ignored, false, &[])
+                .map_err(|e| ToolFailure::new("scope_denied", e.to_string()))?;
+
+        let source_text = std::fs::read_to_string(&target_path).map_err(|e| {
+            ToolFailure::new("io_error", format!("failed to read '{rel_path}': {e}"))
+        })?;
+
+        let mode = mcp_studio_ast_engine::SymbolSourceMode::parse(&mode_str).unwrap_or_default();
+        let resolver = mcp_studio_ast_engine::CompositeSymbolSource::new(mode, &proj_dir)
+            .with_file_path(rel_path);
+        let backend = resolver.active_backend_label();
+        let budget = self.symbol_info_budget();
+
+        use mcp_studio_ast_engine::SymbolSource;
+        match tool {
+            "symbol.list" => {
+                let symbols = resolver
+                    .list_symbols(&source_text)
+                    .map_err(|e| ToolFailure::new("ast_error", e.to_string()))?;
+                let total = symbols.len();
+                let mut items = Vec::new();
+                let mut used_bytes = 64usize;
+                let mut truncated = false;
+                for sym in symbols {
+                    let entry = json!({
+                        "name": sym.name,
+                        "kind": sym.kind.as_str(),
+                        "public": sym.is_public,
+                        "start_byte": sym.range.start_byte,
+                        "end_byte": sym.range.end_byte,
+                        "start_line": sym.range.start.row + 1,
+                        "end_line": sym.range.end.row + 1,
+                    });
+                    let item_len = entry.to_string().len() + 1;
+                    if !items.is_empty() && used_bytes.saturating_add(item_len) > budget {
+                        truncated = true;
+                        break;
+                    }
+                    used_bytes = used_bytes.saturating_add(item_len);
+                    items.push(entry);
+                }
+                let omitted = total.saturating_sub(items.len());
+                Ok(json!({
+                    "path": rel_path,
+                    "backend": backend,
+                    "symbols": items,
+                    "total": total,
+                    "truncated": truncated,
+                    "omitted_count": omitted,
+                    "symbol_info_budget": budget,
+                }))
+            }
+            "symbol.find" => {
+                let name = args
+                    .get("name")
+                    .or_else(|| args.get("symbol"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "name is required"))?;
+                let sym = resolver
+                    .find_definition(&source_text, name)
+                    .map_err(|e| ToolFailure::new("ast_error", e.to_string()))?;
+                let graph = resolver
+                    .trace_symbol_graph(name)
+                    .map_err(|e| ToolFailure::new("ast_error", e.to_string()))?;
+                let graph_json = graph.map(|g| {
+                    json!({
+                        "center": g.center,
+                        "server": g.server,
+                        "as_of": g.as_of,
+                        "inbound_count": g.inbound.len(),
+                        "outbound_count": g.outbound.len(),
+                        "inbound": g.inbound.into_iter().take(16).map(|e| json!({
+                            "id": e.id, "hop": e.hop, "lineage": e.lineage
+                        })).collect::<Vec<_>>(),
+                        "outbound": g.outbound.into_iter().take(16).map(|e| json!({
+                            "id": e.id, "hop": e.hop, "lineage": e.lineage
+                        })).collect::<Vec<_>>(),
+                    })
+                });
+                let mut payload = match sym {
+                    Some(s) => {
+                        let snippet = source_text
+                            .get(s.range.start_byte..s.range.end_byte)
+                            .unwrap_or("");
+                        let snippet_cap = budget.saturating_sub(256).max(128);
+                        let (bounded_snippet, snippet_truncated) =
+                            truncate_utf8_chars(snippet, snippet_cap);
+                        json!({
+                            "found": true,
+                            "path": rel_path,
+                            "backend": backend,
+                            "symbol": {
+                                "name": s.name,
+                                "kind": s.kind.as_str(),
+                                "public": s.is_public,
+                                "start_byte": s.range.start_byte,
+                                "end_byte": s.range.end_byte,
+                                "start_line": s.range.start.row + 1,
+                                "end_line": s.range.end.row + 1,
+                            },
+                            "source": bounded_snippet,
+                            "truncated": snippet_truncated,
+                            "graph": graph_json,
+                        })
+                    }
+                    None => json!({
+                        "found": false,
+                        "path": rel_path,
+                        "backend": backend,
+                        "name": name,
+                        "graph": graph_json,
+                    }),
+                };
+                if payload.to_string().len() > budget
+                    && let Some(obj) = payload.as_object_mut()
+                {
+                    obj.remove("graph");
+                    obj.insert("truncated".to_string(), json!(true));
+                }
+                Ok(payload)
+            }
+            "symbol.references" => {
+                let name = args
+                    .get("name")
+                    .or_else(|| args.get("symbol"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "name is required"))?;
+                let refs = resolver
+                    .find_references(&source_text, name)
+                    .map_err(|e| ToolFailure::new("ast_error", e.to_string()))?;
+                let total = refs.len();
+                let mut items = Vec::new();
+                let mut used_bytes = 64usize;
+                let mut truncated = false;
+                for r in refs {
+                    let entry = json!({
+                        "name": r.name,
+                        "start_byte": r.range.start_byte,
+                        "end_byte": r.range.end_byte,
+                        "line": r.range.start.row + 1,
+                        "column": r.range.start.column + 1,
+                    });
+                    let item_len = entry.to_string().len() + 1;
+                    if !items.is_empty() && used_bytes.saturating_add(item_len) > budget {
+                        truncated = true;
+                        break;
+                    }
+                    used_bytes = used_bytes.saturating_add(item_len);
+                    items.push(entry);
+                }
+                let omitted = total.saturating_sub(items.len());
+                Ok(json!({
+                    "path": rel_path,
+                    "name": name,
+                    "backend": backend,
+                    "references": items,
+                    "total": total,
+                    "truncated": truncated,
+                    "omitted_count": omitted,
+                    "symbol_info_budget": budget,
+                }))
+            }
+            _ => Err(ToolFailure::new(
+                "tool_not_found",
+                "unknown symbol query tool",
+            )),
+        }
+    }
+
+    /// Execute multiple MCP tool steps sequentially inside a single request (`T-10.3`).
+    fn handle_batch_exec(
+        &self,
+        workspace_id: &str,
+        agent_id: &str,
+        session_id: Option<&str>,
+        args: &Value,
+        call_id: &str,
+    ) -> Result<Value, ToolFailure> {
+        const MAX_BATCH_STEPS: usize = 16;
+        let steps = args
+            .get("steps")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| ToolFailure::new("invalid_params", "steps array is required"))?;
+        if steps.is_empty() {
+            return Err(ToolFailure::new(
+                "invalid_params",
+                "steps array must contain at least one tool step",
+            ));
+        }
+        if steps.len() > MAX_BATCH_STEPS {
+            return Err(ToolFailure::new(
+                "invalid_params",
+                format!("batch.exec supports at most {MAX_BATCH_STEPS} steps per request"),
+            ));
+        }
+        let return_only_final = args
+            .get("return_only_final")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let stop_on_error = args
+            .get("stop_on_error")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let default_ticket_id = args.get("ticket_id").and_then(|v| v.as_str());
+
+        let mut results: Vec<Value> = Vec::with_capacity(steps.len());
+        let mut last_result = Value::Null;
+        let mut all_ok = true;
+
+        for (idx, step) in steps.iter().enumerate() {
+            let Some(step_obj) = step.as_object() else {
+                return Err(ToolFailure::new(
+                    "invalid_params",
+                    format!("step {idx} must be an object with 'name' and optional 'arguments'"),
+                ));
+            };
+            let step_tool = step_obj
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ToolFailure::new("invalid_params", format!("step {idx} missing 'name'"))
+                })?;
+            if step_tool == "batch.exec" {
+                return Err(ToolFailure::new(
+                    "invalid_params",
+                    "nested batch.exec is not allowed",
+                ));
+            }
+            if !self.is_tool_allowed(workspace_id, step_tool) {
+                return Err(ToolFailure::new(
+                    "tool_denied",
+                    format!("step {idx} tool '{step_tool}' is not allowed by workspace policy"),
+                ));
+            }
+            let mut step_args = step_obj
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            if let Some(tid) = default_ticket_id
+                && let Some(obj) = step_args.as_object_mut()
+                && !obj.contains_key("ticket_id")
+            {
+                obj.insert("ticket_id".to_string(), json!(tid));
+            }
+
+            let step_call_id = format!("{call_id}_s{idx}");
+            match self.dispatch_args(
+                workspace_id,
+                step_tool,
+                agent_id,
+                session_id,
+                &step_args,
+                &step_call_id,
+            ) {
+                Ok(val) => {
+                    last_result = val.clone();
+                    if !return_only_final {
+                        results.push(json!({
+                            "step": idx,
+                            "name": step_tool,
+                            "ok": true,
+                            "result": val,
+                        }));
+                    }
+                }
+                Err(e) => {
+                    all_ok = false;
+                    if stop_on_error {
+                        return Err(ToolFailure::new(
+                            &e.code,
+                            format!("batch step {idx} ('{step_tool}') failed: {}", e.message),
+                        ));
+                    }
+                    last_result = json!({ "error": e.code, "message": e.message });
+                    if !return_only_final {
+                        results.push(json!({
+                            "step": idx,
+                            "name": step_tool,
+                            "ok": false,
+                            "error": e.code,
+                            "message": e.message,
+                        }));
+                    }
+                }
+            }
+        }
+
+        let executed = steps.len();
+        if return_only_final {
+            Ok(json!({
+                "ok": all_ok,
+                "steps_executed": executed,
+                "result": last_result,
+            }))
+        } else {
+            Ok(json!({
+                "ok": all_ok,
+                "steps_executed": executed,
+                "results": results,
+                "result": last_result,
+            }))
+        }
+    }
+
+    fn handle_buffer_commit(
+        &self,
+        workspace_id: &str,
+        agent_id: &str,
+        session_id: Option<&str>,
+        args: &Value,
+        now: i64,
+    ) -> Result<Value, ToolFailure> {
+        let tid = args
+            .get("ticket_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ToolFailure::new("ticket_required", "ticket_id is required"))?;
+
+        // Run janitor tick first so expired virtual sessions move to `pending` and freeze.
+        // Best-effort: commit checks ticket state directly right after.
+        let _ = self.run_janitor_tick(now);
+
+        let excluded_pending = self.collect_pending_tickets_json(workspace_id);
+
+        let (ticket, proj_dir) = {
+            let conn = mcp_studio_core::lock(&self.db);
+            let t = repo::get_ticket(conn.conn(), workspace_id, tid)
+                .map_err(fail)?
+                .ok_or_else(|| ToolFailure::new("not_found", "ticket not found"))?;
+            let dir = workspace_project_dir(conn.conn(), workspace_id).ok_or_else(|| {
+                ToolFailure::new("invalid_params", "workspace project_dir is not configured")
+            })?;
+            (t, dir)
+        };
+        if ticket.state == "pending" {
+            let mut ve = mcp_studio_core::lock(&self.virtual_editor);
+            ve.freeze_ticket(workspace_id, tid);
+            return Ok(json!({
+                "committed": false,
+                "ticket_id": tid,
+                "excluded_pending": excluded_pending,
+            }));
+        }
+        if !ticket_owned_by(&ticket, agent_id, session_id) {
+            return Err(ToolFailure::new(
+                "ticket_not_owned",
+                format!("ticket '{tid}' is not owned by this session/agent"),
+            ));
+        }
+
+        // Optimistic contract-version staleness check (D24).
+        {
+            let bases: Vec<(String, i64)> = args
+                .get("base_versions")
+                .and_then(|v| v.as_object())
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, v)| v.as_i64().map(|n| (k.clone(), n)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let conn = mcp_studio_core::lock(&self.db);
+            let stale =
+                repo::commit_stale_check(conn.conn(), workspace_id, tid, &bases).map_err(fail)?;
+            if !stale.is_empty() {
+                return Err(ToolFailure::new(
+                    "stale_reference",
+                    serde_json::to_string(&json!({
+                        "message": "stale reference: re-read latest plan version before committing",
+                        "stale": stale,
+                    }))
+                    .unwrap_or_default(),
+                ));
+            }
+        }
+
+        let manifest = repo::parse_ticket_files(&ticket.files_json);
+        let committed_entries = {
+            let mut ve = mcp_studio_core::lock(&self.virtual_editor);
+            ve.commit_ticket(workspace_id, &proj_dir, tid, &manifest, now)
+                .map_err(|e| ToolFailure::new("commit_failed", e))?
+        };
+
+        {
+            let conn = mcp_studio_core::lock(&self.db);
+            let _ = repo::release_ticket_locks(conn.conn(), workspace_id, tid);
+        }
+
+        let (first_path, first_bytes) = committed_entries
+            .first()
+            .map(|e| match e {
+                crate::virtual_editor::CommittedFileEntry::Published { path, bytes } => {
+                    (path.clone(), *bytes)
+                }
+                crate::virtual_editor::CommittedFileEntry::Deleted { path } => (path.clone(), 0),
+            })
+            .unwrap_or_default();
+        let committed_files: Vec<Value> = committed_entries
+            .iter()
+            .map(|e| match e {
+                crate::virtual_editor::CommittedFileEntry::Published { path, bytes } => json!({
+                    "op": "published",
+                    "path": path,
+                    "bytes": bytes,
+                }),
+                crate::virtual_editor::CommittedFileEntry::Deleted { path } => json!({
+                    "op": "deleted",
+                    "path": path,
+                }),
+            })
+            .collect();
+
+        Ok(json!({
+            "committed": true,
+            "ticket_id": tid,
+            "path": first_path,
+            "bytes": first_bytes,
+            "committed_files": committed_files,
+            "excluded_pending": excluded_pending,
+        }))
+    }
+
+    fn handle_virtual_merge(
+        &self,
+        workspace_id: &str,
+        _agent_id: &str,
+        args: &Value,
+        now: i64,
+    ) -> Result<Value, ToolFailure> {
+        // Expire overdue virtual sessions to `pending` and freeze them before merging (D28).
+        let _ = self.run_janitor_tick(now);
+
+        let requested: Vec<String> = args
+            .get("ticket_ids")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let candidates: Vec<String> = if requested.is_empty() {
+            let ve = mcp_studio_core::lock(&self.virtual_editor);
+            let mut ids = ve.open_ticket_ids(workspace_id);
+            ids.sort();
+            ids
+        } else {
+            requested
+        };
+
+        let proj_dir = {
+            let conn = mcp_studio_core::lock(&self.db);
+            workspace_project_dir(conn.conn(), workspace_id).ok_or_else(|| {
+                ToolFailure::new("invalid_params", "workspace project_dir is not configured")
+            })?
+        };
+
+        let mut merged = Vec::new();
+        let mut excluded_pending = Vec::new();
+        let mut errors = Vec::new();
+
+        for tid in candidates {
+            let ticket_opt = {
+                let conn = mcp_studio_core::lock(&self.db);
+                repo::get_ticket(conn.conn(), workspace_id, &tid).map_err(fail)?
+            };
+            let Some(t) = ticket_opt else {
+                continue;
+            };
+            if t.state == "pending" {
+                {
+                    let mut ve = mcp_studio_core::lock(&self.virtual_editor);
+                    ve.freeze_ticket(workspace_id, &tid);
+                }
+                excluded_pending.push(json!({
+                    "ticket_id": tid,
+                    "reason": if t.pending_reason.is_empty() { "pending" } else { t.pending_reason.as_str() },
+                }));
+                continue;
+            }
+            let st_ok = domain::TicketState::parse(&t.state).is_some_and(|s| s.allows_work());
+            if !st_ok {
+                continue;
+            }
+
+            let manifest = repo::parse_ticket_files(&t.files_json);
+            let commit_res = {
+                let mut ve = mcp_studio_core::lock(&self.virtual_editor);
+                ve.commit_ticket(workspace_id, &proj_dir, &tid, &manifest, now)
+            };
+            match commit_res {
+                Ok(entries) => {
+                    let conn = mcp_studio_core::lock(&self.db);
+                    let _ = repo::release_ticket_locks(conn.conn(), workspace_id, &tid);
+                    for entry in entries {
+                        match entry {
+                            crate::virtual_editor::CommittedFileEntry::Published {
+                                path,
+                                bytes,
+                            } => {
+                                merged.push(json!({
+                                    "ticket_id": tid,
+                                    "op": "published",
+                                    "path": path,
+                                    "bytes": bytes,
+                                }));
+                            }
+                            crate::virtual_editor::CommittedFileEntry::Deleted { path } => {
+                                merged.push(json!({
+                                    "ticket_id": tid,
+                                    "op": "deleted",
+                                    "path": path,
+                                }));
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    errors.push(json!({
+                        "ticket_id": tid,
+                        "error": e,
+                    }));
+                }
+            }
+        }
+
+        // Also include any other workspace tickets currently in `pending` state.
+        for extra in self.collect_pending_tickets_json(workspace_id) {
+            let extra_id = extra.get("ticket_id").and_then(|v| v.as_str());
+            if let Some(eid) = extra_id
+                && !excluded_pending
+                    .iter()
+                    .any(|p| p.get("ticket_id").and_then(|v| v.as_str()) == Some(eid))
+            {
+                excluded_pending.push(extra);
+            }
+        }
+
+        Ok(json!({
+            "merged": merged,
+            "excluded_pending": excluded_pending,
+            "errors": errors,
+        }))
+    }
+
+    fn collect_pending_tickets_json(&self, workspace_id: &str) -> Vec<Value> {
+        let conn = mcp_studio_core::lock(&self.db);
+        repo::list_tickets(conn.conn(), workspace_id, Some("pending"))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|t| {
+                json!({
+                    "ticket_id": t.id,
+                    "reason": if t.pending_reason.is_empty() { "pending" } else { t.pending_reason.as_str() },
+                })
+            })
+            .collect()
+    }
+
+    fn handle_knowledge_tool(
+        &self,
+        workspace_id: &str,
+        tool: &str,
+        session_id: Option<&str>,
+        args: &Value,
+        now: i64,
+    ) -> Result<Value, ToolFailure> {
+        let proj_dir = {
+            let conn = mcp_studio_core::lock(&self.db);
+            workspace_project_dir(conn.conn(), workspace_id)
+        }
+        .ok_or_else(|| {
+            ToolFailure::new(
+                "invalid_params",
+                "workspace project_dir is not configured for .knowledges/ access",
+            )
+        })?;
+
+        match tool {
+            "knowledge.list" => {
+                let files = crate::knowledges::list_knowledge_files(&proj_dir)
+                    .map_err(|e| ToolFailure::new("knowledge_error", e))?;
+                Ok(json!({
+                    "files": files,
+                    "knl_view_detected": crate::knowledges::is_knl_view_installed(),
+                }))
+            }
+            "knowledge.read" => {
+                let path = args
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "path is required"))?;
+                let (norm, content) = crate::knowledges::read_knowledge_file(&proj_dir, path)
+                    .map_err(|e| ToolFailure::new("knowledge_error", e))?;
+                Ok(json!({ "path": norm, "content": content }))
+            }
+            "knowledge.write" => {
+                let delegated = match session_id {
+                    Some(sid) => {
+                        let conn = mcp_studio_core::lock(&self.db);
+                        mcp_studio_storage::mcp_sessions::has_knowledge_write_delegate(
+                            conn.conn(),
+                            workspace_id,
+                            sid,
+                            now,
+                        )
+                        .unwrap_or(false)
+                    }
+                    None => false,
+                };
+                if !delegated {
+                    return Err(ToolFailure::new(
+                        "knowledge_write_not_delegated",
+                        "session does not have knowledge.write delegation; grant it from the workspace Connected Sessions panel in the dashboard",
+                    ));
+                }
+                let path = args
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "path is required"))?;
+                let content = args
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "content is required"))?;
+                let append = args
+                    .get("append")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                crate::knowledges::write_knowledge_file(&proj_dir, path, content, append)
+                    .map_err(|e| ToolFailure::new("knowledge_error", e))
+            }
+            _ => Err(ToolFailure::new("tool_not_found", "unknown knowledge tool")),
+        }
+    }
+}
+
+fn workspace_project_dir(conn: &rusqlite::Connection, workspace_id: &str) -> Option<PathBuf> {
+    mcp_studio_storage::workspaces::get(conn, workspace_id)
+        .ok()
+        .flatten()
+        .map(|w| w.project_dir)
+        .filter(|p| !p.trim().is_empty())
+        .map(PathBuf::from)
+}
+
+fn resolve_effective_file_targets(ticket: &repo::Ticket, args: &Value) -> Vec<domain::FileTarget> {
+    let parsed = repo::parse_ticket_files(&ticket.files_json);
+    if !parsed.is_empty() {
+        return parsed;
+    }
+    let scope_entries = if let Some(sc_val) = args.get("scope_json").or_else(|| args.get("scope")) {
+        parse_scope_entries(sc_val)
+    } else {
+        serde_json::from_str::<Value>(&ticket.scope_json)
+            .map(|v| parse_scope_entries(&v))
+            .unwrap_or_default()
+    };
+    scope_entries
+        .into_iter()
+        .map(|path| domain::FileTarget {
+            op: domain::FileOp::Update,
+            path,
+            symbol: None,
+        })
+        .collect()
+}
+
+fn ensure_ticket_lock(
+    conn: &rusqlite::Connection,
+    workspace_id: &str,
+    ticket_id: &str,
+    path: &str,
+    symbol: &str,
+) -> Result<(), ToolFailure> {
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT ticket_id FROM ticket_locks WHERE workspace_id = ?1 AND path = ?2 AND symbol = ?3",
+            params![workspace_id, path, symbol],
+            |r| r.get(0),
+        )
+        .ok();
+    if existing.as_deref() == Some(ticket_id) {
+        return Ok(());
+    }
+    repo::add_lock(conn, workspace_id, ticket_id, path, symbol).map_err(|e| match e {
+        TicketError::Duplicate(msg) => ToolFailure::new("lock_conflict", msg),
+        other => fail(other),
+    })
+}
+
+fn verify_ticket_holds_lock(
+    conn: &rusqlite::Connection,
+    workspace_id: &str,
+    ticket_id: &str,
+    path: &str,
+    lock_symbol: &str,
+) -> Result<(), ToolFailure> {
+    // Check if ticket holds a whole-file lock `(path, "")` or matching symbol lock on `path`.
+    let held_symbols: Vec<String> = if let Ok(mut stmt) = conn.prepare(
+        "SELECT symbol FROM ticket_locks WHERE workspace_id = ?1 AND ticket_id = ?2 AND path = ?3",
+    ) && let Ok(rows) =
+        stmt.query_map(params![workspace_id, ticket_id, path], |r| r.get(0))
+    {
+        rows.flatten().collect()
+    } else {
+        Vec::new()
+    };
+
+    if held_symbols.iter().any(|s| s.is_empty()) {
+        return Ok(());
+    }
+    if !lock_symbol.is_empty() && held_symbols.iter().any(|s| s == lock_symbol) {
+        return Ok(());
+    }
+    if lock_symbol.is_empty() && !held_symbols.is_empty() {
+        // Symbol-locked files reject whole-file edits in VirtualEditorManager with a descriptive error.
+        return Ok(());
+    }
+    Err(ToolFailure::new(
+        "scope_denied",
+        if lock_symbol.is_empty() {
+            format!("ticket '{ticket_id}' does not hold a lock on '{path}'")
+        } else {
+            format!("ticket '{ticket_id}' does not hold a lock on '{path}#{lock_symbol}'")
+        },
+    ))
+}
+
+/// Truncate `text` safely at a UTF-8 character boundary within `max_chars` (`T-10.4`).
+pub fn truncate_utf8_chars(text: &str, max_chars: usize) -> (String, bool) {
+    if text.chars().count() <= max_chars {
+        return (text.to_string(), false);
+    }
+    let suffix = format!("...[truncated to {max_chars} chars]");
+    let keep = max_chars.saturating_sub(suffix.chars().count());
+    let prefix: String = text.chars().take(keep).collect();
+    (format!("{prefix}{suffix}"), true)
+}
+
+fn parse_scope_entries(val: &Value) -> Vec<String> {
+    match val {
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty())
+            .collect(),
+        Value::String(s) => serde_json::from_str::<Vec<String>>(s)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|x| x.trim().to_string())
+            .filter(|x| !x.is_empty())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn path_in_scope(rel_path: &str, scope: &[String]) -> bool {
+    let norm = rel_path.trim().trim_start_matches("./");
+    for entry in scope {
+        let e = entry.trim().trim_start_matches("./").trim_end_matches('/');
+        if e.is_empty() {
+            continue;
+        }
+        if e == "*" || norm == e || norm.starts_with(&format!("{e}/")) {
+            return true;
+        }
+    }
+    false
+}
+
+fn operator_note_json(n: &repo::TicketNote) -> Value {
+    json!({
+        "id": n.id,
+        "ticket_id": n.ticket_id,
+        "author": n.author,
+        "category": n.category,
+        "note": n.note,
+        "acked_by_agent": n.acked_by_agent,
+        "acked_at": n.acked_at,
+        "created_at": n.created_at,
+        "instruction": "Operator sent an early-action note. Call ticket.read to review context and adjust before your next mutation or commit.",
+    })
+}
+
+/// Strict session-level ownership check (D29 / T-9.9):
+/// when both caller and ticket carry a session ID, the session IDs MUST match —
+/// even if the same agent/token opened two different sessions.
+fn ticket_owned_by(t: &repo::Ticket, agent_id: &str, session_id: Option<&str>) -> bool {
+    match (session_id, t.mcp_session_id.as_deref()) {
+        (Some(caller_sid), Some(ticket_sid)) => caller_sid == ticket_sid,
+        _ => t.owner_agent.as_deref() == Some(agent_id),
+    }
+}
+
+/// Unacked operator notes piggybacked on every `tools/call` response (`_operator_notes`, D27 / T-9.3 / D29).
+pub fn pending_operator_notes_for_workspace(
+    rt: &ToolRuntime,
+    workspace_id: &str,
+    agent_id: &str,
+    session_id: Option<&str>,
+) -> Vec<Value> {
+    let conn = mcp_studio_core::lock(&rt.db);
+    let ticket_ids: Vec<String> = repo::list_tickets(conn.conn(), workspace_id, None)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|t| {
+            !matches!(t.state.as_str(), "done" | "cancelled")
+                && (ticket_owned_by(t, agent_id, session_id) || t.owner_agent.is_none())
+        })
+        .map(|t| t.id)
+        .collect();
+    repo::pending_ticket_notes(conn.conn(), workspace_id, &ticket_ids)
+        .unwrap_or_default()
+        .iter()
+        .map(operator_note_json)
+        .collect()
+}
+
+/// Notices piggybacked, isolated per workspace & session (D23, T-3.9, A9 background jobs, D29).
+#[cfg(test)]
 pub fn pending_notices_for_workspace(
     rt: &ToolRuntime,
     workspace_id: &str,
     agent_id: &str,
+) -> Vec<Value> {
+    pending_notices_for_workspace_with_session(rt, workspace_id, agent_id, None)
+}
+
+pub fn pending_notices_for_workspace_with_session(
+    rt: &ToolRuntime,
+    workspace_id: &str,
+    agent_id: &str,
+    session_id: Option<&str>,
 ) -> Vec<Value> {
     let mut out: Vec<Value> = {
         let conn = mcp_studio_core::lock(&rt.db);
         let owned: Vec<String> = repo::list_tickets(conn.conn(), workspace_id, None)
             .unwrap_or_default()
             .into_iter()
-            .filter(|t| t.owner_agent.as_deref() == Some(agent_id))
+            .filter(|t| ticket_owned_by(t, agent_id, session_id))
             .map(|t| t.id)
             .collect();
         repo::pending_notices(conn.conn(), workspace_id, &owned)
@@ -1039,6 +3338,7 @@ fn notice_json(n: &repo::Notice) -> Value {
 fn fail(e: TicketError) -> ToolFailure {
     match e {
         TicketError::Frozen(msg) => ToolFailure::new("ERR_CONTRACT_FROZEN", msg),
+        TicketError::Duplicate(msg) => ToolFailure::new("duplicate", msg),
         other => ToolFailure::new("ticket_error", other.to_string()),
     }
 }
@@ -1078,6 +3378,7 @@ mod tests {
         let db = mcp_studio_storage::db::Db::open(&db_path).unwrap();
         mcp_studio_storage::db::migrate(&db, &db_path, &dir.join("backups"), 1_796_342_400_000)
             .unwrap();
+        mcp_studio_storage::db::seed_dev_workspace(db.conn()).unwrap();
         let rt = ToolRuntime::new(db, 30_000);
         rt.start_queue();
         rt
@@ -1100,16 +3401,25 @@ mod tests {
             &json!({ "name": tool, "arguments": arguments }),
         )
         .await
-        .expect_err("tool call harus gagal")
+        .expect_err("tool call must fail")
     }
 
     async fn new_ticket(rt: &Arc<ToolRuntime>) -> String {
-        let created = call(rt, "ticket.create", json!({ "title": "T", "scope": [] })).await;
+        let created = call(
+            rt,
+            "ticket.create",
+            json!({
+                "title": "T",
+                "scope": ["src/lib.rs"],
+                "knowledge_refs": [".knowledges/docs/plan.md"]
+            }),
+        )
+        .await;
         created["ticket_id"].as_str().unwrap().to_string()
     }
 
     #[tokio::test]
-    async fn semantic_gate_menjaga_versi_saat_refactor_internal() {
+    async fn semantic_gate_preserves_version_on_internal_refactor() {
         let rt = runtime();
         let tid = new_ticket(&rt).await;
 
@@ -1122,7 +3432,7 @@ mod tests {
         assert_eq!(r1["version_bumped"], json!(true));
         assert_eq!(r1["contract_version"], json!(1));
 
-        // Refactor internal (params diganti nama, badan berubah) → tidak bump.
+        // Internal refactor (parameters renamed, body changed) → no bump.
         let r2 = call(
             &rt,
             "ticket.contract",
@@ -1132,7 +3442,7 @@ mod tests {
         assert_eq!(r2["version_bumped"], json!(false));
         assert_eq!(r2["contract_version"], json!(1));
 
-        // Ubah tanda tangan publik → bump.
+        // Change the public signature → bump.
         let r3 = call(
             &rt,
             "ticket.contract",
@@ -1144,7 +3454,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn jalur_eksplisit_selalu_menaikkan_versi() {
+    async fn explicit_path_always_bumps_version() {
         let rt = runtime();
         let tid = new_ticket(&rt).await;
         let _ = call(
@@ -1165,7 +3475,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn contract_source_simbol_tidak_ditemukan_error_eksplisit() {
+    async fn contract_source_symbol_not_found_explicit_error() {
         let rt = runtime();
         let tid = new_ticket(&rt).await;
         let err = call_err(
@@ -1178,54 +3488,80 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn isolasi_dua_workspace_tiket_idempotency_dan_metrik() {
+    async fn isolate_two_workspaces_ticket_idempotency_and_metrics() {
         let rt = runtime();
+        let base = std::env::temp_dir().join(format!(
+            "mcp-studio-iso-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let dir_a = base.join("ws-alpha");
+        let dir_b = base.join("ws-beta");
+        std::fs::create_dir_all(dir_a.join(".knowledges")).unwrap();
+        std::fs::create_dir_all(dir_b.join(".knowledges")).unwrap();
+        std::fs::write(dir_a.join(".knowledges/plan.md"), "# Alpha\n").unwrap();
+        std::fs::write(dir_b.join(".knowledges/plan.md"), "# Beta\n").unwrap();
+
         let (ws_a, ws_b) = {
             let db = mcp_studio_core::lock(&rt.db);
-            let spec = |slug: &str| mcp_studio_storage::workspaces::NewWorkspace {
-                slug: slug.into(),
-                title: slug.into(),
-                description: String::new(),
-                project_dir: format!("/tmp/{slug}"),
-                host: "127.0.0.1".into(),
-                preferred_port: None,
-                mcp_name: format!("mcp-{slug}"),
-                mcp_version: "0.1.0".into(),
-                mcp_instructions: String::new(),
-                auth_mode: "none".into(),
-                auto_start: false,
-                symbol_source: "auto".into(),
-                ignored_paths_json: "[]".into(),
-            };
+            let spec =
+                |slug: &str, pdir: &std::path::Path| mcp_studio_storage::workspaces::NewWorkspace {
+                    slug: slug.into(),
+                    title: slug.into(),
+                    description: String::new(),
+                    project_dir: pdir.to_string_lossy().into_owned(),
+                    host: "127.0.0.1".into(),
+                    preferred_port: None,
+                    mcp_name: format!("mcp-{slug}"),
+                    mcp_version: "0.1.0".into(),
+                    mcp_instructions: String::new(),
+                    auth_mode: "none".into(),
+                    auto_start: false,
+                    symbol_source: "auto".into(),
+                    ignored_paths_json: "[]".into(),
+                };
             let a =
-                mcp_studio_storage::workspaces::create(db.conn(), &spec("ws-alpha"), 100).unwrap();
+                mcp_studio_storage::workspaces::create(db.conn(), &spec("ws-alpha", &dir_a), 100)
+                    .unwrap();
             let b =
-                mcp_studio_storage::workspaces::create(db.conn(), &spec("ws-beta"), 101).unwrap();
+                mcp_studio_storage::workspaces::create(db.conn(), &spec("ws-beta", &dir_b), 101)
+                    .unwrap();
             (a.id, b.id)
         };
 
-        // Buat tiket di ws_a dengan idempotency_key "k1"
+        // Create a ticket in ws_a with idempotency_key "k1"
         let created_a = rt
             .call_in_workspace(
                 &ws_a,
                 "agent-1",
                 &json!({
                     "name": "ticket.create",
-                    "arguments": { "title": "Tugas Alpha", "idempotency_key": "k1" }
+                    "arguments": {
+                        "title": "Alpha Task",
+                        "idempotency_key": "k1",
+                        "knowledge_refs": [".knowledges/plan.md"]
+                    }
                 }),
             )
             .await
             .unwrap();
         let tid_a = created_a["ticket_id"].as_str().unwrap().to_string();
 
-        // Idempotency key yang sama ("k1") di ws_b TIDAK bentrok / tidak me-replay ws_a
+        // The same idempotency key ("k1") in ws_b does NOT collide / does not replay ws_a
         let created_b = rt
             .call_in_workspace(
                 &ws_b,
                 "agent-1",
                 &json!({
                     "name": "ticket.create",
-                    "arguments": { "title": "Tugas Beta", "idempotency_key": "k1" }
+                    "arguments": {
+                        "title": "Beta Task",
+                        "idempotency_key": "k1",
+                        "knowledge_refs": [".knowledges/plan.md"]
+                    }
                 }),
             )
             .await
@@ -1234,7 +3570,7 @@ mod tests {
         let tid_b = created_b["ticket_id"].as_str().unwrap().to_string();
         assert_ne!(tid_a, tid_b);
 
-        // ticket.list di ws_a hanya melihat tiket ws_a, bukan ws_b
+        // ticket.list in ws_a only sees ws_a tickets, not ws_b
         let list_a = rt
             .call_in_workspace(
                 &ws_a,
@@ -1246,7 +3582,7 @@ mod tests {
         assert_eq!(list_a.as_array().unwrap().len(), 1);
         assert_eq!(list_a[0]["id"], json!(tid_a));
 
-        // Agen di ws_b tidak dapat mengklaim tiket milik ws_a
+        // An agent in ws_b cannot claim a ticket owned by ws_a
         let claim_cross = rt
             .call_in_workspace(
                 &ws_b,
@@ -1256,7 +3592,7 @@ mod tests {
             .await;
         assert!(claim_cross.is_err());
 
-        // Metrik terisolasi per workspace
+        // Metrics isolated per workspace
         let ma = rt.metrics_for(&ws_a);
         let mb = rt.metrics_for(&ws_b);
         assert_eq!(ma.tools_total, 2);
@@ -1267,7 +3603,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tool_policy_menolak_sebelum_queue_per_workspace() {
+    async fn tool_policy_rejects_before_queue_per_workspace() {
         let rt = runtime();
         rt.set_tool_policy(
             DEFAULT_WORKSPACE,
@@ -1277,7 +3613,7 @@ mod tests {
         let err = rt
             .call(
                 "agent-1",
-                &json!({ "name": "ticket.create", "arguments": { "title": "Ditolak" } }),
+                &json!({ "name": "ticket.create", "arguments": { "title": "Rejected" } }),
             )
             .await
             .unwrap_err();
@@ -1287,7 +3623,7 @@ mod tests {
         assert_eq!(m.policy_denied, 1);
         assert_eq!(m.tools_failed, 1);
 
-        // Tool dalam allowlist tetap berjalan
+        // Tools in the allowlist still run
         let ok = rt
             .call(
                 "agent-1",
@@ -1298,18 +3634,63 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a9_background_job_start_wait_heartbeat_cancel_isolasi_dan_piggyback_notice() {
+    async fn a9_background_job_start_wait_heartbeat_cancel_isolation_and_piggyback_notice() {
         let rt = runtime();
 
-        // 1. Start job cepat → langsung kembalikan job_id + poll_after_ms
+        // 0. Forbidden shells & disk-mutating binaries (sh, rm, git) are ALWAYS blocked (D28 / T-9.6).
+        for forbidden in ["sh", "/bin/sh", "rm", "git"] {
+            let denied = rt
+                .call(
+                    "agent-bg",
+                    &json!({
+                        "name": "job.start",
+                        "arguments": { "program": forbidden, "args": [] }
+                    }),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(denied.code, "policy_denied");
+        }
+
+        // Allow only `echo` and `sleep` for this workspace; unlisted or path-spoofed binaries stay denied.
+        rt.set_job_command_policy(
+            DEFAULT_WORKSPACE,
+            mcp_studio_core::policy::JobCommandPolicy::with_allowlist(["echo", "sleep", "sh"]),
+        );
+        let spoofed = rt
+            .call(
+                "agent-bg",
+                &json!({
+                    "name": "job.start",
+                    "arguments": { "program": "/bin/echo", "args": ["blocked"] }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(spoofed.code, "policy_denied");
+
+        // Even when listed in the allowlist, `sh` stays blocked.
+        let still_blocked = rt
+            .call(
+                "agent-bg",
+                &json!({
+                    "name": "job.start",
+                    "arguments": { "program": "sh", "args": ["-c", "echo blocked"] }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(still_blocked.code, "policy_denied");
+
+        // 1. Start a fast job → returns job_id + poll_after_ms immediately
         let started = rt
             .call(
                 "agent-bg",
                 &json!({
                     "name": "job.start",
                     "arguments": {
-                        "program": "sh",
-                        "args": ["-c", "echo selesai-a9"],
+                        "program": "echo",
+                        "args": ["done-a9"],
                         "label": "check-a9",
                         "timeout_ms": 10000
                     }
@@ -1321,7 +3702,7 @@ mod tests {
         assert_eq!(started["status"], "running");
         assert!(started["poll_after_ms"].as_i64().unwrap() > 0);
 
-        // 2. job.wait bangun saat selesai dan memuat output_tail
+        // 2. job.wait wakes when it finishes and includes the output_tail
         let waited = rt
             .call(
                 "agent-bg",
@@ -1335,14 +3716,9 @@ mod tests {
         assert_eq!(waited["status"], "succeeded");
         assert_eq!(waited["heartbeat"], false);
         assert_eq!(waited["exit_code"], 0);
-        assert!(
-            waited["output_tail"]
-                .as_str()
-                .unwrap()
-                .contains("selesai-a9")
-        );
+        assert!(waited["output_tail"].as_str().unwrap().contains("done-a9"));
 
-        // 3. Piggyback completion notice muncul di pending_notices_for_workspace (sekali kirim)
+        // 3. The piggyback completion notice appears in pending_notices_for_workspace (single delivery)
         let notices = pending_notices_for_workspace(&rt, DEFAULT_WORKSPACE, "agent-bg");
         assert!(
             notices
@@ -1351,25 +3727,25 @@ mod tests {
         );
         assert!(pending_notices_for_workspace(&rt, DEFAULT_WORKSPACE, "agent-bg").is_empty());
 
-        // 4. Isolasi workspace: workspace lain tidak bisa membaca job_id milik DEFAULT_WORKSPACE
+        // 4. Workspace isolation: another workspace cannot read a job_id owned by DEFAULT_WORKSPACE
         let cross = rt
             .call_in_workspace(
-                "ws-lain",
+                "ws-other",
                 "agent-bg",
                 &json!({ "name": "job.status", "arguments": { "job_id": jid } }),
             )
             .await;
         assert!(cross.is_err());
 
-        // 5. Job lambat → job.wait singkat mengembalikan heartbeat=true → lalu job.cancel
+        // 5. Slow job → a short job.wait returns heartbeat=true → then job.cancel
         let slow = rt
             .call(
                 "agent-bg",
                 &json!({
                     "name": "job.start",
                     "arguments": {
-                        "program": "sh",
-                        "args": ["-c", "sleep 5"],
+                        "program": "sleep",
+                        "args": ["5"],
                         "label": "slow-verify"
                     }
                 }),
@@ -1409,11 +3785,1175 @@ mod tests {
             .unwrap();
         assert_eq!(done_cancel["status"], "cancelled");
 
-        // 6. job.list menampilkan kedua job di workspace ini
+        // 6. job.list shows both jobs in this workspace
         let listed = rt
             .call("agent-bg", &json!({ "name": "job.list", "arguments": {} }))
             .await
             .unwrap();
         assert_eq!(listed["jobs"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn f9_knowledges_virtual_editor_locks_pending_merge_and_delete_sync() {
+        let rt = runtime();
+        let proj = std::env::temp_dir().join(format!(
+            "mcp-studio-f9-tools-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(proj.join(".knowledges/docs")).unwrap();
+        std::fs::create_dir_all(proj.join("src")).unwrap();
+        std::fs::write(proj.join(".knowledges/docs/spec.md"), "# Spec\n").unwrap();
+        std::fs::write(
+            proj.join("src/lib.rs"),
+            "pub fn alpha() -> i32 { 1 }\npub fn beta() -> i32 { 2 }\n",
+        )
+        .unwrap();
+
+        let ws_id = {
+            let db = mcp_studio_core::lock(&rt.db);
+            mcp_studio_storage::workspaces::create(
+                db.conn(),
+                &mcp_studio_storage::workspaces::NewWorkspace {
+                    slug: "f9-ws".into(),
+                    title: "F9 WS".into(),
+                    description: String::new(),
+                    project_dir: proj.to_string_lossy().into_owned(),
+                    host: "127.0.0.1".into(),
+                    preferred_port: None,
+                    mcp_name: "mcp-f9".into(),
+                    mcp_version: "0.1.0".into(),
+                    mcp_instructions: String::new(),
+                    auth_mode: "none".into(),
+                    auto_start: false,
+                    symbol_source: "auto".into(),
+                    ignored_paths_json: "[]".into(),
+                },
+                100,
+            )
+            .unwrap()
+            .id
+        };
+
+        // 1. knowledge.write MUST be rejected without an explicitly delegated session
+        let denied_wr = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({
+                    "name": "knowledge.write",
+                    "arguments": { "path": "docs/notes.md", "content": "# Notes\n" }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(denied_wr.code, "knowledge_write_not_delegated");
+
+        let kw_sid = "11111111-2222-3333-4444-555555555555";
+        {
+            let conn = mcp_studio_core::lock(&rt.db);
+            let now = now_ms();
+            mcp_studio_storage::mcp_sessions::upsert_session(
+                conn.conn(),
+                &ws_id,
+                kw_sid,
+                mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID,
+                Some("agent-1"),
+                "2025-06-18",
+                mcp_studio_storage::mcp_sessions::BODY_UUID_SESSION_IDLE_MS,
+                now,
+            )
+            .unwrap();
+        }
+        // Session exists but is not yet delegated -> still rejected
+        let denied_sess = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "agent-1",
+                Some(kw_sid),
+                &json!({
+                    "name": "knowledge.write",
+                    "arguments": { "path": "docs/notes.md", "content": "# Notes\n" }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(denied_sess.code, "knowledge_write_not_delegated");
+
+        // Grant knowledge.write delegation to the session -> succeeds
+        {
+            let conn = mcp_studio_core::lock(&rt.db);
+            let now = now_ms();
+            mcp_studio_storage::mcp_sessions::set_knowledge_write_delegate(
+                conn.conn(),
+                &ws_id,
+                kw_sid,
+                true,
+                "user",
+                Some("operator"),
+                now,
+            )
+            .unwrap()
+            .unwrap();
+        }
+        let wr = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "agent-1",
+                Some(kw_sid),
+                &json!({
+                    "name": "knowledge.write",
+                    "arguments": { "path": "docs/notes.md", "content": "# Notes\n" }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wr["path"], ".knowledges/docs/notes.md");
+        let rd = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({
+                    "name": "knowledge.read",
+                    "arguments": { "path": ".knowledges/docs/notes.md" }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rd["content"], "# Notes\n");
+        let ls = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({ "name": "knowledge.list", "arguments": {} }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            ls["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == ".knowledges/docs/spec.md")
+        );
+
+        // 2. ticket.create rejects missing knowledge_refs and path traversal
+        let bad_no_refs = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({ "name": "ticket.create", "arguments": { "title": "No refs" } }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(bad_no_refs.code, "invalid_params");
+
+        let bad_trav = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({
+                    "name": "ticket.create",
+                    "arguments": {
+                        "title": "Traversal",
+                        "knowledge_refs": [".knowledges/../src/lib.rs"]
+                    }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(bad_trav.code, "invalid_params");
+
+        // 3. Create two tickets (T1 ready, T2 will expire to pending) + T3 depending on T2
+        let t1 = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({
+                    "name": "ticket.create",
+                    "arguments": {
+                        "title": "Edit alpha",
+                        "files": [{ "op": "update", "path": "src/lib.rs", "symbol": "alpha" }],
+                        "knowledge_refs": [".knowledges/docs/spec.md"]
+                    }
+                }),
+            )
+            .await
+            .unwrap()["ticket_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let t2 = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-2",
+                &json!({
+                    "name": "ticket.create",
+                    "arguments": {
+                        "title": "Edit beta",
+                        "files": [{ "op": "update", "path": "src/lib.rs", "symbol": "beta" }],
+                        "knowledge_refs": [".knowledges/docs/spec.md"]
+                    }
+                }),
+            )
+            .await
+            .unwrap()["ticket_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let t3 = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-3",
+                &json!({
+                    "name": "ticket.create",
+                    "arguments": {
+                        "title": "Depends on beta",
+                        "scope": ["src/lib.rs"],
+                        "knowledge_refs": [".knowledges/docs/spec.md"],
+                        "depends_on": [t2]
+                    }
+                }),
+            )
+            .await
+            .unwrap()["ticket_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        rt.call_in_workspace(
+            &ws_id,
+            "agent-1",
+            &json!({ "name": "ticket.claim", "arguments": { "ticket_id": t1 } }),
+        )
+        .await
+        .unwrap();
+        rt.call_in_workspace(
+            &ws_id,
+            "agent-2",
+            &json!({ "name": "ticket.claim", "arguments": { "ticket_id": t2 } }),
+        )
+        .await
+        .unwrap();
+
+        // 4. buffer.open rejects expires_in_ms > 180_000 and scope: []
+        let bad_ttl = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({
+                    "name": "buffer.open",
+                    "arguments": {
+                        "ticket_id": t1,
+                        "path": "src/lib.rs",
+                        "symbol": "alpha",
+                        "expires_in_ms": 200_000
+                    }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(bad_ttl.code, "invalid_params");
+
+        let bad_scope = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({
+                    "name": "buffer.open",
+                    "arguments": {
+                        "ticket_id": t1,
+                        "path": "src/other.rs",
+                        "expires_in_ms": 60_000
+                    }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(bad_scope.code, "scope_denied");
+
+        // 5. Open buffers on distinct symbols -> out-of-manifest symbol is rejected
+        rt.call_in_workspace(
+            &ws_id,
+            "agent-1",
+            &json!({
+                "name": "buffer.open",
+                "arguments": {
+                    "ticket_id": t1,
+                    "path": "src/lib.rs",
+                    "symbol": "alpha",
+                    "expires_in_ms": 120_000
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+        let lock_conflict = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-2",
+                &json!({
+                    "name": "buffer.open",
+                    "arguments": {
+                        "ticket_id": t2,
+                        "path": "src/lib.rs",
+                        "symbol": "alpha",
+                        "expires_in_ms": 60_000
+                    }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(lock_conflict.code, "scope_denied");
+
+        rt.call_in_workspace(
+            &ws_id,
+            "agent-2",
+            &json!({
+                "name": "buffer.open",
+                "arguments": {
+                    "ticket_id": t2,
+                    "path": "src/lib.rs",
+                    "symbol": "beta",
+                    "expires_in_ms": 60_000
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+        // 6. AST symbol.replace + buffer.preview on T1
+        rt.call_in_workspace(
+            &ws_id,
+            "agent-1",
+            &json!({
+                "name": "symbol.replace",
+                "arguments": {
+                    "ticket_id": t1,
+                    "path": "src/lib.rs",
+                    "symbol": "alpha",
+                    "content": "pub fn alpha() -> i32 { 42 }"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let prev = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({
+                    "name": "buffer.preview",
+                    "arguments": { "ticket_id": t1, "path": "src/lib.rs" }
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(prev["content"].as_str().unwrap().contains("42"));
+
+        // 7. Expire T2 via claim_expires_at in the past + janitor tick -> T2 pending (expired),
+        //    T3 cascaded to pending (reference pending), T2 buffer frozen.
+        {
+            let db = mcp_studio_core::lock(&rt.db);
+            db.conn()
+                .execute(
+                    "UPDATE tickets SET claim_expires_at = 1 WHERE workspace_id = ?1 AND id = ?2",
+                    params![&ws_id, &t2],
+                )
+                .unwrap();
+        }
+        rt.run_janitor_tick(now_ms()).unwrap();
+        {
+            let db = mcp_studio_core::lock(&rt.db);
+            let t2_row = repo::get_ticket(db.conn(), &ws_id, &t2).unwrap().unwrap();
+            let t3_row = repo::get_ticket(db.conn(), &ws_id, &t3).unwrap().unwrap();
+            assert_eq!(t2_row.state, "pending");
+            assert_eq!(t2_row.pending_reason, "expired");
+            assert_eq!(t3_row.state, "pending");
+            assert_eq!(t3_row.pending_reason, "reference pending");
+        }
+
+        // 8. virtual.merge commits ready T1 and excludes pending T2/T3 in `excluded_pending`
+        let merged = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({ "name": "virtual.merge", "arguments": {} }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(merged["merged"].as_array().unwrap().len(), 1);
+        assert_eq!(merged["merged"][0]["ticket_id"], t1);
+        let excl = merged["excluded_pending"].as_array().unwrap();
+        assert!(
+            excl.iter()
+                .any(|x| x["ticket_id"] == t2 && x["reason"] == "expired")
+        );
+        assert!(
+            excl.iter()
+                .any(|x| x["ticket_id"] == t3 && x["reason"] == "reference pending")
+        );
+
+        let on_disk = std::fs::read_to_string(proj.join("src/lib.rs")).unwrap();
+        assert!(on_disk.contains("pub fn alpha() -> i32 { 42 }"));
+
+        // 9. ticket.delete requires reason, writes `## Ticket Log` + `ticket-history.md`, and audits
+        let no_reason = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({ "name": "ticket.delete", "arguments": { "ticket_id": t1, "reason": "   " } }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(no_reason.code, "delete_reason_required");
+
+        let del = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({
+                    "name": "ticket.delete",
+                    "arguments": { "ticket_id": t1, "reason": "merged alpha to trunk" }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del["deleted"], true);
+        let spec_after = std::fs::read_to_string(proj.join(".knowledges/docs/spec.md")).unwrap();
+        assert!(spec_after.contains("## Ticket Log"));
+        assert!(spec_after.contains("AI (agent:agent-1)"));
+        assert!(spec_after.contains("merged alpha to trunk"));
+        let hist_after =
+            std::fs::read_to_string(proj.join(".knowledges/ticket-history.md")).unwrap();
+        assert!(hist_after.contains(&t1));
+
+        // 10. Create a brand-new nested file via buffer.open -> buffer.patch -> buffer.commit
+        let t_new = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({
+                    "name": "ticket.create",
+                    "arguments": {
+                        "title": "Create new module file",
+                        "ticket_type": "feature",
+                        "files": [{ "op": "create", "path": "src/new_mod/created.rs" }],
+                        "knowledge_refs": [".knowledges/docs/spec.md"]
+                    }
+                }),
+            )
+            .await
+            .unwrap()["ticket_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        rt.call_in_workspace(
+            &ws_id,
+            "agent-1",
+            &json!({ "name": "ticket.claim", "arguments": { "ticket_id": t_new } }),
+        )
+        .await
+        .unwrap();
+        let opened_new = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({
+                    "name": "buffer.open",
+                    "arguments": {
+                        "ticket_id": t_new,
+                        "path": "src/new_mod/created.rs",
+                        "expires_in_ms": 60_000
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(opened_new["created"], true);
+        assert!(!proj.join("src/new_mod/created.rs").exists());
+
+        rt.call_in_workspace(
+            &ws_id,
+            "agent-1",
+            &json!({
+                "name": "buffer.patch",
+                "arguments": {
+                    "ticket_id": t_new,
+                    "path": "src/new_mod/created.rs",
+                    "start": 0,
+                    "end": 0,
+                    "replacement": "pub fn created_hello() -> &'static str { \"ok\" }\n"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let prev_new = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({
+                    "name": "buffer.preview",
+                    "arguments": { "ticket_id": t_new, "path": "src/new_mod/created.rs" }
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            prev_new["content"]
+                .as_str()
+                .unwrap()
+                .contains("created_hello")
+        );
+
+        rt.call_in_workspace(
+            &ws_id,
+            "agent-1",
+            &json!({ "name": "buffer.commit", "arguments": { "ticket_id": t_new } }),
+        )
+        .await
+        .unwrap();
+        let new_on_disk = std::fs::read_to_string(proj.join("src/new_mod/created.rs")).unwrap();
+        assert!(new_on_disk.contains("pub fn created_hello()"));
+
+        std::fs::remove_dir_all(&proj).ok();
+    }
+
+    #[tokio::test]
+    async fn f10_symbol_queries_cow_branching_batch_budgets_line_ending_and_delta_metrics() {
+        let proj = std::env::temp_dir().join(format!(
+            "mcp-studio-f10-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(proj.join(".knowledges/docs")).unwrap();
+        std::fs::create_dir_all(proj.join("src")).unwrap();
+        std::fs::write(proj.join(".knowledges/docs/plan.md"), "# Plan\n").unwrap();
+        std::fs::write(
+            proj.join("src/lib.rs"),
+            "pub fn compute(x: i32) -> i32 { x + 1 }
+pub fn caller() -> i32 { compute(5) }
+",
+        )
+        .unwrap();
+
+        let (rt, ws_id) = {
+            let db_path = proj.join("studio.db");
+            let db = mcp_studio_storage::db::Db::open(&db_path).unwrap();
+            mcp_studio_storage::db::migrate(&db, &db_path, &proj.join("bak"), 1).unwrap();
+            let ws = mcp_studio_storage::workspaces::create(
+                db.conn(),
+                &mcp_studio_storage::workspaces::NewWorkspace {
+                    slug: "f10-ws".into(),
+                    title: "F10 Workspace".into(),
+                    description: String::new(),
+                    project_dir: proj.to_string_lossy().into_owned(),
+                    host: "127.0.0.1".into(),
+                    preferred_port: None,
+                    mcp_name: "f10-mcp".into(),
+                    mcp_version: "0.1.0".into(),
+                    mcp_instructions: String::new(),
+                    auth_mode: "none".into(),
+                    auto_start: false,
+                    symbol_source: "auto".into(),
+                    ignored_paths_json: "[]".into(),
+                },
+                now_ms(),
+            )
+            .unwrap();
+            let rt = ToolRuntime::new(db, 60_000);
+            rt.set_journal_root(proj.join("buffers"));
+            rt.set_line_ending(mcp_studio_core::editor::commit::LineEnding::Crlf);
+            rt.start_queue();
+            (rt, ws.id)
+        };
+
+        // 1. T-10.1: symbol.list, symbol.find, symbol.references
+        let listed = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({ "name": "symbol.list", "arguments": { "path": "src/lib.rs" } }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(listed["total"], 2);
+        assert_eq!(listed["truncated"], false);
+
+        let found = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({ "name": "symbol.find", "arguments": { "path": "src/lib.rs", "name": "compute" } }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(found["found"], true);
+        assert_eq!(found["symbol"]["kind"], "function");
+
+        let refs = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({ "name": "symbol.references", "arguments": { "path": "src/lib.rs", "name": "compute" } }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(refs["total"], 1);
+
+        // T-10.4: symbol_info_budget enforces upstream truncation
+        rt.set_output_budgets(256, 32_768);
+        let capped = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({ "name": "symbol.list", "arguments": { "path": "src/lib.rs" } }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(capped["truncated"], true);
+        assert_eq!(capped["omitted_count"], 1);
+        rt.set_output_budgets(8_192, 32_768);
+
+        // 2. T-10.2 & T-10.3: Create + claim ticket, open buffer, CoW branch experiment (drop + promote) via batch.exec
+        let created = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({
+                    "name": "ticket.create",
+                    "arguments": {
+                        "title": "F10 CoW & batch",
+                        "scope": ["src/lib.rs"],
+                        "knowledge_refs": [".knowledges/docs/plan.md"]
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        let tid = created["ticket_id"].as_str().unwrap().to_string();
+
+        let batch = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({
+                    "name": "batch.exec",
+                    "arguments": {
+                        "ticket_id": tid,
+                        "return_only_final": true,
+                        "steps": [
+                            { "name": "ticket.claim", "arguments": {} },
+                            { "name": "buffer.open", "arguments": { "path": "src/lib.rs", "expires_in_ms": 60000 } },
+                            { "name": "buffer.branch", "arguments": { "branch": "exp-bad" } },
+                            { "name": "symbol.replace", "arguments": { "path": "src/lib.rs", "branch": "exp-bad", "symbol": "compute", "content": "pub fn compute(x: i32) -> i32 { -999 }" } },
+                            { "name": "buffer.branch_drop", "arguments": { "branch": "exp-bad" } },
+                            { "name": "buffer.branch", "arguments": { "branch": "exp-good" } },
+                            { "name": "symbol.replace", "arguments": { "path": "src/lib.rs", "branch": "exp-good", "symbol": "compute", "content": "pub fn compute(x: i32) -> i32 { x * 10 }" } },
+                            { "name": "buffer.branch_promote", "arguments": { "branch": "exp-good" } },
+                            { "name": "buffer.preview", "arguments": { "path": "src/lib.rs" } }
+                        ]
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(batch["ok"], true);
+        assert_eq!(batch["steps_executed"], 9);
+        assert!(
+            batch.get("results").is_none(),
+            "return_only_final omits intermediate results"
+        );
+        let preview_txt = batch["result"]["content"].as_str().unwrap();
+        assert!(preview_txt.contains("x * 10"));
+        assert!(!preview_txt.contains("-999"));
+
+        // 3. T-10.4 & T-10.5: Commit normalizes CRLF and records delta efficiency metrics
+        let committed = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({ "name": "buffer.commit", "arguments": { "ticket_id": tid } }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(committed["committed"], true);
+
+        let disk_bytes = std::fs::read(proj.join("src/lib.rs")).unwrap();
+        assert!(
+            disk_bytes.windows(2).any(|w| w == b"\r\n"),
+            "LineEnding::Crlf must normalize line endings on disk"
+        );
+
+        let metrics = rt.metrics_for(&ws_id);
+        assert_eq!(metrics.patch_ops, 2);
+        assert!(metrics.total_patch_bytes > 0);
+        assert!(metrics.total_target_file_bytes >= metrics.total_patch_bytes);
+
+        std::fs::remove_dir_all(&proj).ok();
+    }
+
+    #[tokio::test]
+    async fn f11_intent_manifest_eager_locking_multifile_and_atomic_delete() {
+        let rt = runtime();
+        rt.start_queue();
+
+        let proj = std::env::temp_dir().join(format!(
+            "mcp-studio-f11-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(proj.join(".knowledges/docs")).unwrap();
+        std::fs::create_dir_all(proj.join("src/legacy")).unwrap();
+        std::fs::write(proj.join(".knowledges/docs/arch.md"), "# Arch\n").unwrap();
+        std::fs::write(
+            proj.join("src/router.rs"),
+            "pub fn register_routes() -> usize { 1 }\npub fn health() -> bool { true }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("src/legacy/old_auth.rs"),
+            "pub fn legacy_check() -> bool { false }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("src/lib.rs"),
+            "pub mod router;\npub mod legacy { pub mod old_auth; }\n",
+        )
+        .unwrap();
+
+        let ws_id = {
+            let conn = mcp_studio_core::lock(&rt.db);
+            mcp_studio_storage::workspaces::create(
+                conn.conn(),
+                &mcp_studio_storage::workspaces::NewWorkspace {
+                    slug: "f11-ws".into(),
+                    title: "F11 Manifest WS".into(),
+                    description: String::new(),
+                    project_dir: proj.to_string_lossy().into_owned(),
+                    host: "127.0.0.1".into(),
+                    preferred_port: None,
+                    mcp_name: "mcp-f11".into(),
+                    mcp_version: "0.1.0".into(),
+                    mcp_instructions: String::new(),
+                    auth_mode: "bearer".into(),
+                    auto_start: false,
+                    symbol_source: "treesitter".into(),
+                    ignored_paths_json: "[]".into(),
+                },
+                100,
+            )
+            .unwrap()
+            .id
+        };
+
+        // 1. Validation rejections on ticket.create:
+        // (a) op: "create" on existing file rejected
+        let err_exists = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({
+                    "name": "ticket.create",
+                    "arguments": {
+                        "title": "Duplicate file",
+                        "ticket_type": "feature",
+                        "files": [{ "op": "create", "path": "src/router.rs" }],
+                        "knowledge_refs": [".knowledges/docs/arch.md"]
+                    }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_exists.code, "invalid_params");
+
+        // (b) op: "update" with non-existent AST symbol rejected
+        let err_sym = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({
+                    "name": "ticket.create",
+                    "arguments": {
+                        "title": "Missing symbol",
+                        "files": [{ "op": "update", "path": "src/router.rs", "symbol": "does_not_exist" }],
+                        "knowledge_refs": [".knowledges/docs/arch.md"]
+                    }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_sym.code, "symbol_not_found");
+
+        // (c) op: "delete" on Rust module still referenced in src/lib.rs without updating src/lib.rs rejected
+        let err_ref = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({
+                    "name": "ticket.create",
+                    "arguments": {
+                        "title": "Dangling delete",
+                        "ticket_type": "cleanup",
+                        "files": [{ "op": "delete", "path": "src/legacy/old_auth.rs" }],
+                        "knowledge_refs": [".knowledges/docs/arch.md"]
+                    }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_ref.code, "invalid_params");
+        assert!(err_ref.message.contains("src/lib.rs"));
+
+        // 2. Valid multi-op manifest ticket: create + symbol-scoped update + whole-file delete + update lib.rs
+        let created = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({
+                    "name": "ticket.create",
+                    "arguments": {
+                        "title": "Migrate auth to JWT",
+                        "ticket_type": "feature",
+                        "files": [
+                            { "op": "create", "path": "src/auth/jwt.rs" },
+                            { "op": "update", "path": "src/router.rs", "symbol": "register_routes" },
+                            { "op": "delete", "path": "src/legacy/old_auth.rs" },
+                            { "op": "update", "path": "src/lib.rs" }
+                        ],
+                        "knowledge_refs": [".knowledges/docs/arch.md"]
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        let tid_main = created["ticket_id"].as_str().unwrap().to_string();
+        assert_eq!(created["ticket_type"], "feature");
+
+        // Conflicting ticket on same symbol `register_routes` vs parallel ticket on `health`
+        let tid_conflict = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-2",
+                &json!({
+                    "name": "ticket.create",
+                    "arguments": {
+                        "title": "Conflict register_routes",
+                        "files": [{ "op": "update", "path": "src/router.rs", "symbol": "register_routes" }],
+                        "knowledge_refs": [".knowledges/docs/arch.md"]
+                    }
+                }),
+            )
+            .await
+            .unwrap()["ticket_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let tid_parallel = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-2",
+                &json!({
+                    "name": "ticket.create",
+                    "arguments": {
+                        "title": "Update health endpoint",
+                        "ticket_type": "bugfix",
+                        "files": [{ "op": "update", "path": "src/router.rs", "symbol": "health" }],
+                        "knowledge_refs": [".knowledges/docs/arch.md"]
+                    }
+                }),
+            )
+            .await
+            .unwrap()["ticket_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 3. Eager locking on claim: tid_main locks all manifest entries atomically
+        let claimed_main = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({ "name": "ticket.claim", "arguments": { "ticket_id": tid_main } }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(claimed_main["state"], "claimed");
+
+        // tid_conflict fails fast at ticket.claim before opening any buffer
+        let err_claim_conflict = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-2",
+                &json!({ "name": "ticket.claim", "arguments": { "ticket_id": tid_conflict } }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_claim_conflict.code, "lock_conflict");
+
+        // tid_parallel (symbol `health` on same `src/router.rs`) succeeds in parallel!
+        let claimed_parallel = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-2",
+                &json!({ "name": "ticket.claim", "arguments": { "ticket_id": tid_parallel } }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(claimed_parallel["state"], "claimed");
+
+        // 4. Multi-file virtual session on tid_main: open 4 files in one ticket
+        let open_jwt = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({
+                    "name": "buffer.open",
+                    "arguments": {
+                        "ticket_id": tid_main,
+                        "path": "src/auth/jwt.rs",
+                        "expires_in_ms": 120_000
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(open_jwt["op"], "create");
+        assert_eq!(open_jwt["created"], true);
+
+        let open_router = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({
+                    "name": "buffer.open",
+                    "arguments": {
+                        "ticket_id": tid_main,
+                        "path": "src/router.rs",
+                        "expires_in_ms": 120_000
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(open_router["op"], "update");
+
+        let open_del = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({
+                    "name": "buffer.open",
+                    "arguments": {
+                        "ticket_id": tid_main,
+                        "path": "src/legacy/old_auth.rs",
+                        "expires_in_ms": 120_000
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(open_del["op"], "delete");
+        assert_eq!(open_del["staged_delete"], true);
+
+        rt.call_in_workspace(
+            &ws_id,
+            "agent-1",
+            &json!({
+                "name": "buffer.open",
+                "arguments": {
+                    "ticket_id": tid_main,
+                    "path": "src/lib.rs",
+                    "expires_in_ms": 120_000
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Symbol-scoped manifest rejects whole-file buffer.patch AND edits on non-owned symbol `health`
+        let err_whole_patch = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({
+                    "name": "buffer.patch",
+                    "arguments": {
+                        "ticket_id": tid_main,
+                        "path": "src/router.rs",
+                        "start": 0,
+                        "end": 1,
+                        "replacement": "x"
+                    }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_whole_patch.code, "buffer_error");
+
+        let err_other_sym = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({
+                    "name": "symbol.replace",
+                    "arguments": {
+                        "ticket_id": tid_main,
+                        "path": "src/router.rs",
+                        "symbol": "health",
+                        "content": "pub fn health() -> bool { false }"
+                    }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_other_sym.code, "scope_denied");
+
+        // Staged delete file rejects patching
+        let err_patch_del = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({
+                    "name": "buffer.patch",
+                    "arguments": {
+                        "ticket_id": tid_main,
+                        "path": "src/legacy/old_auth.rs",
+                        "start": 0,
+                        "end": 1,
+                        "replacement": "x"
+                    }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_patch_del.code, "buffer_error");
+
+        // Apply valid multi-file edits across jwt.rs, router.rs, and lib.rs
+        rt.call_in_workspace(
+            &ws_id,
+            "agent-1",
+            &json!({
+                "name": "buffer.patch",
+                "arguments": {
+                    "ticket_id": tid_main,
+                    "path": "src/auth/jwt.rs",
+                    "start": 0,
+                    "end": 0,
+                    "replacement": "pub fn verify_jwt() -> bool { true }\n"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+        rt.call_in_workspace(
+            &ws_id,
+            "agent-1",
+            &json!({
+                "name": "symbol.replace",
+                "arguments": {
+                    "ticket_id": tid_main,
+                    "path": "src/router.rs",
+                    "symbol": "register_routes",
+                    "content": "pub fn register_routes() -> usize { 2 }"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+        let lib_len = std::fs::read_to_string(proj.join("src/lib.rs"))
+            .unwrap()
+            .len();
+        rt.call_in_workspace(
+            &ws_id,
+            "agent-1",
+            &json!({
+                "name": "buffer.patch",
+                "arguments": {
+                    "ticket_id": tid_main,
+                    "path": "src/lib.rs",
+                    "start": 0,
+                    "end": lib_len,
+                    "replacement": "pub mod auth { pub mod jwt; }\npub mod router;\n"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+        // 5. Commit tid_main: creates src/auth/jwt.rs, updates src/router.rs & src/lib.rs, and atomically deletes src/legacy/old_auth.rs
+        let commit_res = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({ "name": "buffer.commit", "arguments": { "ticket_id": tid_main } }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(commit_res["committed"], true);
+        let committed_files = commit_res["committed_files"].as_array().unwrap();
+        assert_eq!(committed_files.len(), 4);
+        assert!(proj.join("src/auth/jwt.rs").exists());
+        assert!(!proj.join("src/legacy/old_auth.rs").exists());
+        let router_after = std::fs::read_to_string(proj.join("src/router.rs")).unwrap();
+        assert!(router_after.contains("register_routes() -> usize { 2 }"));
+        assert!(router_after.contains("pub fn health() -> bool { true }"));
+
+        // 6. Parallel ticket tid_parallel can now edit `health` cleanly and commit on top of updated router.rs
+        rt.call_in_workspace(
+            &ws_id,
+            "agent-2",
+            &json!({
+                "name": "buffer.open",
+                "arguments": {
+                    "ticket_id": tid_parallel,
+                    "path": "src/router.rs",
+                    "expires_in_ms": 120_000
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        rt.call_in_workspace(
+            &ws_id,
+            "agent-2",
+            &json!({
+                "name": "symbol.replace",
+                "arguments": {
+                    "ticket_id": tid_parallel,
+                    "path": "src/router.rs",
+                    "symbol": "health",
+                    "content": "pub fn health() -> bool { false }"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        rt.call_in_workspace(
+            &ws_id,
+            "agent-2",
+            &json!({ "name": "buffer.commit", "arguments": { "ticket_id": tid_parallel } }),
+        )
+        .await
+        .unwrap();
+        let router_final = std::fs::read_to_string(proj.join("src/router.rs")).unwrap();
+        assert!(router_final.contains("register_routes() -> usize { 2 }"));
+        assert!(router_final.contains("pub fn health() -> bool { false }"));
+
+        std::fs::remove_dir_all(&proj).ok();
     }
 }

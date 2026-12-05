@@ -7,9 +7,9 @@ pub fn build(b: *std.Build) void {
     const sqlite_flags = [_][]const u8{
         "-std=c99",
         "-DSQLITE_OMIT_LOAD_EXTENSION", // deny by default (threat model T2/T7)
-        "-DSQLITE_DEFAULT_FOREIGN_KEYS=1", // FK aktif default (data-model invariant)
+        "-DSQLITE_DEFAULT_FOREIGN_KEYS=1", // FK on by default (data-model invariant)
         "-DSQLITE_THREADSAFE=1",
-        "-DSQLITE_DQS=0", // tanpa double-quoted string literal SQL
+        "-DSQLITE_DQS=0", // no double-quoted SQL string literals
         "-DNDEBUG=1",
     };
 
@@ -31,7 +31,7 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(exe);
 
-    // Test root: src/tests.zig mengimpor semua modul agar test block terkumpul.
+    // Test root: src/tests.zig imports all modules so their test blocks are collected.
     const test_mod = b.createModule(.{
         .root_source_file = b.path("src/tests.zig"),
         .target = target,
@@ -46,6 +46,6 @@ pub fn build(b: *std.Build) void {
 
     const tests = b.addTest(.{ .root_module = test_mod });
     const run_tests = b.addRunArtifact(tests);
-    const test_step = b.step("test", "Jalankan unit & integration test");
+    const test_step = b.step("test", "Run unit & integration tests");
     test_step.dependOn(&run_tests.step);
 }

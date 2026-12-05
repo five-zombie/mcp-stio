@@ -1,4 +1,4 @@
-//! Control Plane API untuk Upstream Connections / Proxy (F6: T-6.8;
+//! Control Plane API for Upstream Connections / Proxy (F6: T-6.8;
 //! docs/control-plane-api.md 5.6).
 
 use std::collections::BTreeMap;
@@ -23,47 +23,45 @@ fn map_upstream_err(e: UpstreamError) -> ApiError {
         UpstreamError::UnsafeUrl(_) => ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "unsafe_upstream",
-            "URL upstream terlarang (SSRF guard)",
+            "upstream URL is forbidden (SSRF guard)",
         ),
         UpstreamError::InvalidName => ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_config",
-            "nama upstream tidak valid atau dicadangkan",
+            "upstream name is invalid or reserved",
         ),
         UpstreamError::InvalidTransport => ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_config",
-            "transport harus streamable atau sse",
+            "transport must be streamable or sse",
         ),
         UpstreamError::InvalidAuthMode => ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_config",
-            "auth_mode harus none, bearer, atau header",
+            "auth_mode must be none, bearer, or header",
         ),
         UpstreamError::InvalidTimeout => ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_config",
-            "timeout_ms harus antara 1000 dan 600000",
+            "timeout_ms must be between 1000 and 600000",
         ),
         UpstreamError::InvalidHeader(_) => ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_config",
-            "header upstream terlarang atau tidak valid",
+            "upstream header is forbidden or invalid",
         ),
         UpstreamError::DuplicateName => ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_config",
-            "nama upstream sudah ada pada workspace ini",
+            "upstream name already exists in this workspace",
         ),
-        UpstreamError::NotFound => ApiError::new(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "connection tidak ditemukan",
-        ),
+        UpstreamError::NotFound => {
+            ApiError::new(StatusCode::NOT_FOUND, "not_found", "connection not found")
+        }
         UpstreamError::Db(_) => ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_error",
-            "kesalahan database upstream",
+            "upstream database error",
         ),
     }
 }
@@ -72,13 +70,7 @@ fn ensure_ws(state: &SharedState, id: &str) -> Result<workspaces::Workspace, Api
     let db = mcp_studio_core::lock(&state.runtime.db);
     workspaces::get(db.conn(), id)
         .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "db"))?
-        .ok_or_else(|| {
-            ApiError::new(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                "workspace tidak ditemukan",
-            )
-        })
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "workspace not found"))
 }
 
 fn new_conn_id() -> String {
@@ -97,7 +89,7 @@ fn split_headers(raw: &BTreeMap<String, String>) -> Result<SplitHeaders, ApiErro
             return Err(ApiError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "invalid_config",
-                "header upstream terlarang atau tidak valid",
+                "upstream header is forbidden or invalid",
             ));
         }
         if is_sensitive_header_name(k) {
@@ -233,7 +225,7 @@ pub async fn connections_create(
                 return Err(ApiError::new(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     "invalid_config",
-                    "bearer_token mengandung karakter ilegal",
+                    "bearer_token contains illegal characters",
                 ));
             }
             secret_headers.push(("authorization".to_string(), format!("Bearer {trimmed}")));
@@ -281,7 +273,7 @@ pub async fn connections_create(
                 ApiError::new(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "secret_error",
-                    "gagal menyimpan header secret upstream",
+                    "failed to save upstream secret header",
                 )
             })?;
         }
@@ -319,11 +311,7 @@ pub async fn connections_get(
         upstreams::get(db.conn(), &id)
             .map_err(map_upstream_err)?
             .ok_or_else(|| {
-                ApiError::new(
-                    StatusCode::NOT_FOUND,
-                    "not_found",
-                    "connection tidak ditemukan",
-                )
+                ApiError::new(StatusCode::NOT_FOUND, "not_found", "connection not found")
             })?
     };
     Ok(Json(json!({ "data": connection_view(&state, &conn) })).into_response())
@@ -360,11 +348,7 @@ pub async fn connections_patch(
         let mut current = upstreams::get(db.conn(), &id)
             .map_err(map_upstream_err)?
             .ok_or_else(|| {
-                ApiError::new(
-                    StatusCode::NOT_FOUND,
-                    "not_found",
-                    "connection tidak ditemukan",
-                )
+                ApiError::new(StatusCode::NOT_FOUND, "not_found", "connection not found")
             })?;
 
         if let Some(n) = req.name {
@@ -403,7 +387,7 @@ pub async fn connections_patch(
                     return Err(ApiError::new(
                         StatusCode::UNPROCESSABLE_ENTITY,
                         "invalid_config",
-                        "bearer_token mengandung karakter ilegal",
+                        "bearer_token contains illegal characters",
                     ));
                 }
                 secret_hdrs.push(("authorization".to_string(), format!("Bearer {trimmed}")));
@@ -428,7 +412,7 @@ pub async fn connections_patch(
                 ApiError::new(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "secret_error",
-                    "gagal menyimpan header secret upstream",
+                    "failed to save upstream secret header",
                 )
             })?;
         }
@@ -466,7 +450,7 @@ pub async fn connections_delete(
             return Err(ApiError::new(
                 StatusCode::NOT_FOUND,
                 "not_found",
-                "connection tidak ditemukan",
+                "connection not found",
             ));
         }
         let uid = auth.user_id.to_string();
@@ -529,7 +513,7 @@ pub async fn connections_test(
         Err(_) => Err(ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_error",
-            "task test upstream gagal dijalankan",
+            "failed to run the upstream test task",
         )),
     }
 }
@@ -561,6 +545,7 @@ mod tests {
         let db_path = dir.join("s.db");
         let db = Db::open(&db_path).unwrap();
         mcp_studio_storage::db::migrate(&db, &db_path, &dir.join("bak"), 1000).unwrap();
+        mcp_studio_storage::db::seed_dev_workspace(db.conn()).unwrap();
         let rt = ToolRuntime::new(db, 60_000);
         let cfg = Config::default();
         let logger = Arc::new(Logger::new(Level::Error));
@@ -568,7 +553,7 @@ mod tests {
 
         let (tok, csrf) = {
             let db = mcp_studio_core::lock(&state.runtime.db);
-            let h = mcp_studio_storage::accounts::hash_password("SandiAmanF6_99!").unwrap();
+            let h = mcp_studio_storage::accounts::hash_password("SafePassF6_99!").unwrap();
             mcp_studio_storage::accounts::create_user(db.conn(), "admin", "Admin", &h, 10).unwrap();
             let t = mcp_studio_storage::accounts::new_token();
             let c = mcp_studio_storage::accounts::new_token();
@@ -632,13 +617,13 @@ mod tests {
                                 "tools": [
                                     {
                                         "name": "search",
-                                        "description": "cari data",
+                                        "description": "search data",
                                         "annotations": { "readOnlyHint": true },
                                         "inputSchema": { "type": "object" }
                                     },
                                     {
                                         "name": "mutate",
-                                        "description": "ubah data",
+                                        "description": "mutate data",
                                         "annotations": { "readOnlyHint": false },
                                         "inputSchema": { "type": "object" }
                                     }
@@ -657,7 +642,7 @@ mod tests {
                                 "result": {
                                     "from": tag,
                                     "auth_present": !auth_seen.is_empty(),
-                                    "api_key": "rahasia-upstream-harus-teredaksi"
+                                    "api_key": "upstream-secret-must-be-redacted"
                                 }
                             })
                         }
@@ -686,11 +671,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn f6_proxy_ssrf_masking_agregasi_namespace_cache_failover_dan_metrik() {
+    async fn f6_proxy_ssrf_masking_aggregation_namespace_cache_failover_and_metrics() {
         let (dir, state, cookie, csrf) = setup_state();
         let ctrl = control::router(state.clone());
 
-        // 1. SSRF guard menolak metadata URL dengan 422 unsafe_upstream
+        // 1. The SSRF guard rejects the metadata URL with 422 unsafe_upstream
         let meta_url = format!("{}://{}/latest/meta-data", "http", "169.254.169.254");
         let res = ctrl
             .clone()
@@ -719,7 +704,7 @@ mod tests {
         let body = read_json(res).await;
         assert_eq!(body["error"]["code"], "unsafe_upstream");
 
-        // 2. Aktifkan mode dev untuk uji dua mock upstream lokal (streamable + SSE)
+        // 2. Enable dev mode to test two local mock upstreams (streamable + SSE)
         state.control.proxy.set_allow_private_dev(true);
         let fail_a = Arc::new(AtomicBool::new(false));
         let calls_a = Arc::new(AtomicUsize::new(0));
@@ -733,7 +718,7 @@ mod tests {
         let url_a = format!("{}://127.0.0.1:{port_a}/mcp", "http");
         let url_b = format!("{}://127.0.0.1:{port_b}/mcp", "http");
 
-        // Buat upstream A (streamable + Bearer secret)
+        // Create upstream A (streamable + Bearer secret)
         let res = ctrl
             .clone()
             .oneshot(
@@ -764,11 +749,11 @@ mod tests {
         assert_eq!(res.status(), StatusCode::CREATED);
         let ca = read_json(res).await;
         let id_a = ca["data"]["id"].as_str().unwrap().to_string();
-        // Secret header harus dimasker, plaintext tidak boleh bocor
+        // The secret header must be masked; the plaintext must not leak
         assert_eq!(ca["data"]["headers"]["authorization"], "••••");
         assert!(!ca.to_string().contains("tok-super-secret-a"));
 
-        // Buat upstream B (HTTP+SSE)
+        // Create upstream B (HTTP+SSE)
         let res = ctrl
             .clone()
             .oneshot(
@@ -798,7 +783,7 @@ mod tests {
         let cb = read_json(res).await;
         let id_b = cb["data"]["id"].as_str().unwrap().to_string();
 
-        // 3. Test kedua koneksi (initialize + tools/list)
+        // 3. Test both connections (initialize + tools/list)
         for cid in [&id_a, &id_b] {
             let res = ctrl
                 .clone()
@@ -820,9 +805,9 @@ mod tests {
             assert_eq!(tj["data"]["tool_count"], 2);
         }
 
-        // 4. Satu endpoint MCP mengagregasi tool dari kedua upstream tanpa bentrok namespace
-        let mcp_app =
-            mcp_router_for_workspace(DEFAULT_WORKSPACE.to_string()).with_state(state.clone());
+        // 4. A single MCP endpoint aggregates tools from both upstreams without namespace collisions
+        let mcp_app = mcp_router_for_workspace(DEFAULT_WORKSPACE.to_string(), state.max_body)
+            .with_state(state.clone());
         let init_res = mcp_app
             .clone()
             .oneshot(
@@ -874,7 +859,7 @@ mod tests {
         assert!(names.contains(&"beta.search".to_string()));
         assert!(names.contains(&"alpha.mutate".to_string()));
 
-        // 5. Panggil `alpha.search` 2x → panggilan kedua dari read-only cache + secret teredaksi
+        // 5. Call `alpha.search` twice → the second call hits the read-only cache + the secret is redacted
         for req_id in [3, 4] {
             let call_res = mcp_app
                 .clone()
@@ -889,7 +874,7 @@ mod tests {
                                 "jsonrpc": "2.0",
                                 "id": req_id,
                                 "method": "tools/call",
-                                "params": { "name": "alpha.search", "arguments": {"q": "halo"} }
+                                "params": { "name": "alpha.search", "arguments": {"session_id": null, "q": "hello"} }
                             })
                             .to_string(),
                         ))
@@ -902,9 +887,9 @@ mod tests {
             assert_eq!(cb["result"]["auth_present"], true);
             assert_eq!(cb["result"]["api_key"], "[REDACTED]");
         }
-        assert_eq!(calls_a.load(Ordering::SeqCst), 1); // panggilan ke-2 hit cache!
+        assert_eq!(calls_a.load(Ordering::SeqCst), 1); // the 2nd call hits the cache!
 
-        // 6. Failover: matikan upstream A → panggil `alpha.search` dengan argumen baru → dialihkan ke B
+        // 6. Failover: take upstream A down → call `alpha.search` with new arguments → routed to B
         fail_a.store(true, Ordering::SeqCst);
         let fo_res = mcp_app
             .clone()
@@ -919,7 +904,7 @@ mod tests {
                             "jsonrpc": "2.0",
                             "id": 5,
                             "method": "tools/call",
-                            "params": { "name": "alpha.search", "arguments": {"q": "failover"} }
+                            "params": { "name": "alpha.search", "arguments": {"session_id": null, "q": "failover"} }
                         })
                         .to_string(),
                     ))
@@ -931,7 +916,7 @@ mod tests {
         assert_eq!(fo_body["result"]["from"], "up_b");
         assert!(calls_b.load(Ordering::SeqCst) >= 1);
 
-        // 7. Metrik per upstream tersedia di workspace_metrics
+        // 7. Per-upstream metrics are available in workspace_metrics
         let m_res = ctrl
             .clone()
             .oneshot(

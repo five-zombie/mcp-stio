@@ -1,11 +1,14 @@
-//! Domain tiket: state machine, plan hidup (D23), anti-livelock (D24).
+//! Ticket domain: state machine, live plan (D23), anti-livelock (D24).
 //!
-//! Semua aturan murni (tanpa I/O) supaya bisa dites deterministik; eksekusi
-//! SQL ada di `storage`, orkestrasi tool ada di `server`.
+//! All rules are pure (no I/O) so they can be tested deterministically; SQL
+//! execution lives in `storage`, tool orchestration lives in `server`.
 
 use serde_json::{Value, json};
 
 // ---------------------------------------------------------------- state
+
+/// Hard lifetime limit for a `virtual:write` session (`buffer.open`): max 3 minutes (D28).
+pub const MAX_VIRTUAL_SESSION_TTL_MS: i64 = 180_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TicketState {
@@ -14,6 +17,7 @@ pub enum TicketState {
     InProgress,
     Review,
     Blocked,
+    Pending,
     Done,
     Cancelled,
     Unfinished,
@@ -27,6 +31,7 @@ impl TicketState {
             TicketState::InProgress => "in_progress",
             TicketState::Review => "review",
             TicketState::Blocked => "blocked",
+            TicketState::Pending => "pending",
             TicketState::Done => "done",
             TicketState::Cancelled => "cancelled",
             TicketState::Unfinished => "unfinished",
@@ -40,6 +45,7 @@ impl TicketState {
             "in_progress" => TicketState::InProgress,
             "review" => TicketState::Review,
             "blocked" => TicketState::Blocked,
+            "pending" => TicketState::Pending,
             "done" => TicketState::Done,
             "cancelled" => TicketState::Cancelled,
             "unfinished" => TicketState::Unfinished,
@@ -47,7 +53,7 @@ impl TicketState {
         })
     }
 
-    /// State yang mengizinkan kerja (edit/commit).
+    /// States that allow work (edit/commit).
     pub fn allows_work(self) -> bool {
         matches!(
             self,
@@ -56,14 +62,14 @@ impl TicketState {
     }
 }
 
-/// Siapa yang memicu transisi — `unfinished` dan lease-expiry hanya sistem.
+/// Who triggers the transition — `unfinished`, automatic `pending`, and lease-expiry are system-only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Actor {
     Agent,
     System,
 }
 
-/// Tabel transisi valid (D23): `unfinished` hanya diset sistem.
+/// Valid transition table (D23 & D28): `unfinished` and automatic entry to `pending` are system-only.
 pub fn can_transition(from: TicketState, to: TicketState, actor: Actor) -> bool {
     use TicketState::*;
     match (from, to) {
@@ -71,7 +77,7 @@ pub fn can_transition(from: TicketState, to: TicketState, actor: Actor) -> bool 
         | (Open, Blocked)
         | (Open, Cancelled)
         | (Claimed, InProgress)
-        | (Claimed, Open) // release / lease habis
+        | (Claimed, Open) // release / lease expired
         | (Claimed, Cancelled)
         | (InProgress, Review)
         | (InProgress, Claimed) // rework
@@ -83,14 +89,22 @@ pub fn can_transition(from: TicketState, to: TicketState, actor: Actor) -> bool 
         | (Unfinished, Open)
         | (Unfinished, Cancelled)
         | (Blocked, Open)
-        | (Blocked, Cancelled) => true,
-        // `unfinished` hanya oleh sistem, dan hanya dari tiket yang sudah commit (D23).
+        | (Blocked, Cancelled)
+        | (Pending, Claimed)
+        | (Pending, InProgress)
+        | (Pending, Open)
+        | (Pending, Cancelled) => true,
+        // Automatic `pending` when a virtual session expires or on reference cascade (D28).
+        (Open, Pending) | (Claimed, Pending) | (InProgress, Pending) | (Blocked, Pending) => {
+            actor == Actor::System
+        }
+        // `unfinished` only by the system, and only from an already-committed ticket (D23).
         (Review, Unfinished) | (Done, Unfinished) => actor == Actor::System,
         _ => false,
     }
 }
 
-/// Sistem (propagasi/janitor) boleh menyetel `unfinished` dari review/done.
+/// The system (propagation/janitor) may set `unfinished` from review/done.
 pub fn system_can_set_unfinished(from: TicketState) -> bool {
     matches!(from, TicketState::Review | TicketState::Done)
 }
@@ -111,7 +125,7 @@ pub struct RefRow {
     pub ref_ticket_id: String,
     pub symbol: String,
     pub baseline_version: u32,
-    /// State tiket pemakai saat propagasi — menentukan Notify vs MarkUnfinished.
+    /// Consumer ticket state at propagation time — determines Notify vs MarkUnfinished.
     pub consumer_state: TicketState,
 }
 
@@ -128,6 +142,7 @@ pub enum NoticeKind {
     StaleRef,
     UnfinishedSet,
     ConflictEscalation,
+    OperatorNote,
 }
 
 impl NoticeKind {
@@ -137,25 +152,56 @@ impl NoticeKind {
             NoticeKind::StaleRef => "stale_ref",
             NoticeKind::UnfinishedSet => "unfinished_set",
             NoticeKind::ConflictEscalation => "conflict_escalation",
+            NoticeKind::OperatorNote => "operator_note",
         }
     }
 }
 
-/// Satu aksi propagasi hasil keputusan murni (dieksekusi pemanggil).
+/// Operator *early-action* note category (D27).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoteCategory {
+    ScopeWrong,
+    RuleWrong,
+    EarlyAction,
+    General,
+}
+
+impl NoteCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NoteCategory::ScopeWrong => "scope_wrong",
+            NoteCategory::RuleWrong => "rule_wrong",
+            NoteCategory::EarlyAction => "early_action",
+            NoteCategory::General => "general",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<NoteCategory> {
+        Some(match s {
+            "scope_wrong" => NoteCategory::ScopeWrong,
+            "rule_wrong" => NoteCategory::RuleWrong,
+            "early_action" => NoteCategory::EarlyAction,
+            "general" => NoteCategory::General,
+            _ => return None,
+        })
+    }
+}
+
+/// One propagation action from a pure decision (executed by the caller).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PropagationAction {
-    /// Tiket sedang dikerjakan / open → notice.
+    /// Ticket is being worked on / open → notice.
     Notify {
         ticket_id: String,
         kind: NoticeKind,
         message: String,
     },
-    /// Tiket sudah commit (review/done) → `unfinished` + alasan.
+    /// Ticket already committed (review/done) → `unfinished` + reason.
     MarkUnfinished { ticket_id: String, reason: String },
 }
 
-/// Keputusan propagasi murni (D23): siapa yang harus dinotice/ditandai
-/// ketika kontrak `changed` (di tiket `changed_ticket`) berubah versi.
+/// Pure propagation decision (D23): who must be notified/marked
+/// when a contract `changed` (in ticket `changed_ticket`) changes version.
 pub fn plan_propagation(
     changed_ticket: &str,
     changed_symbol: &str,
@@ -164,26 +210,27 @@ pub fn plan_propagation(
     readers: &[ReadRow],
 ) -> Vec<PropagationAction> {
     let message = format!(
-        "reference berubah: tiket {changed_ticket} '{changed_symbol}' kini v{new_version}; baca ulang plan dan sesuaikan"
+        "reference changed: ticket {changed_ticket} '{changed_symbol}' is now v{new_version}; re-read the plan and adjust"
     );
     let mut actions = Vec::new();
 
-    // Lapis deklaratif: pemakai formal — notice wajib; yang sudah commit → unfinished.
+    // Declarative layer: formal consumers — notice required; committed ones → unfinished.
     for r in refs {
         if r.ticket_id == changed_ticket {
-            continue; // tiket yang berubah sendiri tidak dinotice
+            continue; // the changed ticket itself is not notified
         }
         if r.ref_ticket_id != changed_ticket || r.symbol != changed_symbol {
-            continue; // hanya pemakai simbol yang berubah
+            continue; // only consumers of the changed symbol
         }
         if r.baseline_version >= new_version {
-            continue; // sudah ack versi terbaru
+            continue; // already acked the latest version
         }
         match r.consumer_state {
             TicketState::Claimed
             | TicketState::InProgress
             | TicketState::Open
             | TicketState::Blocked
+            | TicketState::Pending
             | TicketState::Unfinished => {
                 actions.push(PropagationAction::Notify {
                     ticket_id: r.ticket_id.clone(),
@@ -192,7 +239,7 @@ pub fn plan_propagation(
                 });
             }
             TicketState::Review | TicketState::Done => {
-                // Sudah commit → dinonvalidkan sistem (D23).
+                // Already committed → invalidated by the system (D23).
                 actions.push(PropagationAction::MarkUnfinished {
                     ticket_id: r.ticket_id.clone(),
                     reason: message.clone(),
@@ -202,22 +249,22 @@ pub fn plan_propagation(
         }
     }
 
-    // Lapis dinamis (read-edge): reader yang versinya basi → notice informasional.
+    // Dynamic layer (read-edge): readers on a stale version → informational notice.
     for r in readers {
         if r.reader_ticket == changed_ticket {
-            continue; // tiket yang berubah sendiri tidak dinotice
+            continue; // the changed ticket itself is not notified
         }
         if r.last_version >= new_version {
             continue;
         }
-        // Hindari notice ganda bila sudah dinotice via ref deklaratif.
+        // Avoid duplicate notice if already notified via a declarative ref.
         let already = refs.iter().any(|rf| rf.ticket_id == r.reader_ticket);
         if !already {
             actions.push(PropagationAction::Notify {
                 ticket_id: r.reader_ticket.clone(),
                 kind: NoticeKind::PlanChanged,
                 message: format!(
-                    "informasional: tiket {changed_ticket} '{changed_symbol}' kini v{new_version}"
+                    "informational: ticket {changed_ticket} '{changed_symbol}' is now v{new_version}"
                 ),
             });
         }
@@ -228,7 +275,7 @@ pub fn plan_propagation(
 
 // ---------------------------------------------------------------- anti-livelock (D24)
 
-/// Kesalahan budget kontrak — dipetakan ke `ERR_CONTRACT_FROZEN`.
+/// Contract budget error — mapped to `ERR_CONTRACT_FROZEN`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BudgetExhausted {
     pub used: u32,
@@ -250,7 +297,7 @@ impl BudgetExhausted {
     }
 }
 
-/// Cek budget mutasi kontrak (D24): habis → Frozen, tolak deterministik.
+/// Check contract mutation budget (D24): exhausted -> Frozen, deterministic rejection.
 pub fn check_budget(mutations_used: u32, max: u32) -> Result<(), BudgetExhausted> {
     if mutations_used >= max {
         return Err(BudgetExhausted {
@@ -261,7 +308,7 @@ pub fn check_budget(mutations_used: u32, max: u32) -> Result<(), BudgetExhausted
     Ok(())
 }
 
-/// Satu mutasi kontrak tercatat: tiket yang berubah + tiket pemicu (opsional).
+/// One recorded contract mutation: changed ticket + optional triggering ticket.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MutationEvent {
     pub ticket_id: String,
@@ -269,14 +316,14 @@ pub struct MutationEvent {
     pub at_ms: i64,
 }
 
-/// Ping-pong detector (D24): pasangan tiket yang saling memicu mutasi
-/// bergantian lebih dari `threshold` dalam `window_ms` → dibekukan.
+/// Ping-pong detector (D24): ticket pairs that trigger each other's mutations
+/// alternately more than `threshold` times within `window_ms` → frozen.
 pub fn detect_ping_pong(
     history: &[MutationEvent],
     window_ms: i64,
     threshold: u32,
 ) -> Option<(String, String)> {
-    // hitung pasangan dua arah (A dipicu B) dan (B dipicu A) dalam window terbaru.
+    // count two-way pairs (A triggered by B) and (B triggered by A) in the latest window.
     let latest = history.iter().map(|h| h.at_ms).max()?;
     let cutoff = latest - window_ms;
     let mut pair_counts: std::collections::HashMap<(String, String), u32> =
@@ -289,7 +336,7 @@ pub fn detect_ping_pong(
         if let Some(by) = &h.triggered_by
             && by != &h.ticket_id
         {
-            // A dipicu B → kunci (min,max) agar (A,B)==(B,A)
+            // A triggered by B → key (min,max) so (A,B)==(B,A)
             let key = if h.ticket_id < *by {
                 (h.ticket_id.clone(), by.clone())
             } else {
@@ -306,21 +353,21 @@ pub fn detect_ping_pong(
         .next()
 }
 
-/// Verifikasi `base_versions` (D24 optimistic locking): bandingkan versi yang
-/// diklaim agen dengan versi kontrak aktual. Kembalikan daftar stale —
-/// error commit menyertakan ini (structured diff).
+/// Verify `base_versions` (D24 optimistic locking): compare agent-claimed versions
+/// against actual contract versions. Return the stale list —
+/// commit errors include this (structured diff).
 pub fn stale_refs(claimed: &HashMapLike, current: &[CurrentContract]) -> Vec<StaleRef> {
     let mut out = Vec::new();
     for c in current {
-        // F2a: kontrak berversi per-simbol, jadi baseline juga boleh per-simbol
-        // (`ticket::symbol`). Fallback ke key tiket (`{ticket_id → version}`
-        // sesuai D24 #2) agar pemanggil lama tetap kompatibel.
+        // F2a: contracts are versioned per symbol, so the baseline may also be per symbol
+        // (`ticket::symbol`). Fallback to the ticket key (`{ticket_id → version}`
+        // per D24 #2) so old callers stay compatible.
         let symbol_key = format!("{}::{}", c.ticket_id, c.symbol);
         let expected = claimed
             .get(&symbol_key)
             .or_else(|| claimed.get(&c.ticket_id));
         match expected {
-            // Agen tidak menyertakan baseline → anggap stale agar wajib sadar.
+            // Agent does not include a baseline → treat as stale to force awareness.
             None => out.push(StaleRef {
                 ticket_id: c.ticket_id.clone(),
                 symbol: c.symbol.clone(),
@@ -339,7 +386,7 @@ pub fn stale_refs(claimed: &HashMapLike, current: &[CurrentContract]) -> Vec<Sta
     out
 }
 
-/// Versi kontrak aktual milik tiket target (diisi dari DB pemanggil).
+/// Actual contract version of the target ticket (filled from the caller's DB).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CurrentContract {
     pub ticket_id: String,
@@ -347,7 +394,7 @@ pub struct CurrentContract {
     pub version: u32,
 }
 
-/// Map-like minimal agar fungsi murni bisa dites tanpa ketergantungan HashMap import.
+/// Minimal map-like so pure functions can be tested without importing HashMap.
 pub struct HashMapLike {
     pub entries: Vec<(String, u32)>,
 }
@@ -394,6 +441,324 @@ impl StaleRef {
     }
 }
 
+// ---------------------------------------------------------------- manifest (D31 / Fase 11)
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TicketCategory {
+    Feature,
+    Refactor,
+    Bugfix,
+    Cleanup,
+}
+
+impl TicketCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TicketCategory::Feature => "feature",
+            TicketCategory::Refactor => "refactor",
+            TicketCategory::Bugfix => "bugfix",
+            TicketCategory::Cleanup => "cleanup",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<TicketCategory> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "feature" => Some(TicketCategory::Feature),
+            "refactor" => Some(TicketCategory::Refactor),
+            "bugfix" => Some(TicketCategory::Bugfix),
+            "cleanup" => Some(TicketCategory::Cleanup),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FileOp {
+    Create,
+    Update,
+    Delete,
+}
+
+impl FileOp {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FileOp::Create => "create",
+            FileOp::Update => "update",
+            FileOp::Delete => "delete",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<FileOp> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "create" => Some(FileOp::Create),
+            "update" => Some(FileOp::Update),
+            "delete" => Some(FileOp::Delete),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FileTarget {
+    pub op: FileOp,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManifestError {
+    EmptyFiles,
+    InvalidTicketType(String),
+    InvalidFilesPayload(String),
+    InvalidPath(String),
+    InvalidSymbol(String),
+    DuplicateTarget {
+        path: String,
+        symbol: Option<String>,
+    },
+    ConflictingFileOps {
+        path: String,
+        reason: String,
+    },
+}
+
+impl std::fmt::Display for ManifestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ManifestError::EmptyFiles => {
+                write!(
+                    f,
+                    "files manifest must contain at least one FileTarget entry"
+                )
+            }
+            ManifestError::InvalidTicketType(t) => write!(
+                f,
+                "invalid ticket_type '{t}': must be one of feature, refactor, bugfix, cleanup"
+            ),
+            ManifestError::InvalidFilesPayload(m) => write!(f, "invalid files payload: {m}"),
+            ManifestError::InvalidPath(m) => write!(f, "invalid target path: {m}"),
+            ManifestError::InvalidSymbol(m) => write!(f, "invalid target symbol: {m}"),
+            ManifestError::DuplicateTarget { path, symbol } => match symbol {
+                Some(s) => write!(f, "duplicate file target '{path}#{s}' in files manifest"),
+                None => write!(f, "duplicate file target '{path}' in files manifest"),
+            },
+            ManifestError::ConflictingFileOps { path, reason } => {
+                write!(f, "conflicting operations on '{path}': {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ManifestError {}
+
+pub fn normalize_manifest_path(raw: &str) -> Result<String, ManifestError> {
+    let unified = raw.trim().replace('\\', "/");
+    let trimmed = unified.trim_start_matches("./");
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(ManifestError::InvalidPath("path must not be empty".into()));
+    }
+    if trimmed.starts_with('/') {
+        return Err(ManifestError::InvalidPath(format!(
+            "'{raw}' must be relative to project root"
+        )));
+    }
+    let clean = trimmed.trim_end_matches('/');
+    if clean.is_empty() {
+        return Err(ManifestError::InvalidPath(
+            "path must point to a file".into(),
+        ));
+    }
+    for seg in clean.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(ManifestError::InvalidPath(format!(
+                "'{raw}' contains disallowed path segment"
+            )));
+        }
+    }
+    Ok(clean.to_string())
+}
+
+fn normalize_manifest_symbol(raw: Option<String>) -> Result<Option<String>, ManifestError> {
+    match raw {
+        None => Ok(None),
+        Some(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else if trimmed.contains('\0') || trimmed.len() > 256 {
+                Err(ManifestError::InvalidSymbol(
+                    "symbol name must be 1..=256 non-NUL characters".into(),
+                ))
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+    }
+}
+
+/// Parse and validate `ticket_type` + `files` (or backward-compatible `scope: ["path"]`).
+pub fn parse_and_normalize_manifest(
+    raw_ticket_type: Option<&str>,
+    files_val: Option<&Value>,
+    scope_val: Option<&Value>,
+) -> Result<(Option<TicketCategory>, Vec<FileTarget>), ManifestError> {
+    let category = match raw_ticket_type {
+        None => None,
+        Some(raw) if raw.trim().is_empty() => None,
+        Some(raw) => Some(
+            TicketCategory::parse(raw)
+                .ok_or_else(|| ManifestError::InvalidTicketType(raw.trim().to_string()))?,
+        ),
+    };
+
+    if let Some(fv) = files_val.filter(|v| !v.is_null()) {
+        let raw_targets = serde_json::from_value::<Vec<FileTarget>>(fv.clone())
+            .map_err(|e| ManifestError::InvalidFilesPayload(e.to_string()))?;
+        return validate_file_targets(raw_targets).map(|targets| (category, targets));
+    }
+
+    if let Some(sv) = scope_val.filter(|v| !v.is_null()) {
+        let paths: Vec<String> = match sv {
+            Value::Array(arr) => arr
+                .iter()
+                .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect(),
+            Value::String(s) => serde_json::from_str::<Vec<String>>(s)
+                .map_err(|e| ManifestError::InvalidFilesPayload(e.to_string()))?
+                .into_iter()
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect(),
+            _ => {
+                return Err(ManifestError::InvalidFilesPayload(
+                    "scope must be an array of paths".into(),
+                ));
+            }
+        };
+        let raw_targets: Vec<FileTarget> = paths
+            .into_iter()
+            .map(|path| FileTarget {
+                op: FileOp::Update,
+                path,
+                symbol: None,
+            })
+            .collect();
+        return validate_file_targets(raw_targets).map(|targets| (category, targets));
+    }
+
+    Ok((category, Vec::new()))
+}
+
+/// Validate and normalize a list of `FileTarget` entries (rules from D31):
+/// - Must be non-empty
+/// - Paths must be valid normalized relative paths
+/// - `op: "create"` forbids `symbol`
+/// - Duplicate `(path, symbol)` entries are rejected
+/// - Conflicting ops on the same `path` (e.g. `create` + `update`/`delete`, or file-level lock + symbol-level lock) are rejected.
+pub fn validate_file_targets(targets: Vec<FileTarget>) -> Result<Vec<FileTarget>, ManifestError> {
+    if targets.is_empty() {
+        return Err(ManifestError::EmptyFiles);
+    }
+
+    let mut normalized = Vec::with_capacity(targets.len());
+    let mut seen_pairs: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
+    let mut per_path: std::collections::HashMap<String, Vec<(FileOp, Option<String>)>> =
+        std::collections::HashMap::new();
+
+    for t in targets {
+        let path = normalize_manifest_path(&t.path)?;
+        let symbol = normalize_manifest_symbol(t.symbol)?;
+        if t.op == FileOp::Create && symbol.is_some() {
+            return Err(ManifestError::InvalidSymbol(format!(
+                "op 'create' on '{path}' must not specify a symbol"
+            )));
+        }
+        let sym_key = symbol.clone().unwrap_or_default();
+        if let Some(existing_ops) = per_path.get(&path) {
+            if t.op == FileOp::Create || existing_ops.iter().any(|(op, _)| *op == FileOp::Create) {
+                return Err(ManifestError::ConflictingFileOps {
+                    path,
+                    reason: "op 'create' cannot be combined with other operations on the same file"
+                        .into(),
+                });
+            }
+            if (t.op == FileOp::Delete && symbol.is_none())
+                || existing_ops
+                    .iter()
+                    .any(|(op, sym)| *op == FileOp::Delete && sym.is_none())
+            {
+                return Err(ManifestError::ConflictingFileOps {
+                    path,
+                    reason: "whole-file 'delete' cannot be combined with other operations on the same file"
+                        .into(),
+                });
+            }
+        }
+        if !seen_pairs.insert((path.clone(), sym_key)) {
+            return Err(ManifestError::DuplicateTarget { path, symbol });
+        }
+        per_path
+            .entry(path.clone())
+            .or_default()
+            .push((t.op, symbol.clone()));
+        normalized.push(FileTarget {
+            op: t.op,
+            path,
+            symbol,
+        });
+    }
+
+    for (path, entries) in &per_path {
+        let has_create = entries.iter().any(|(op, _)| *op == FileOp::Create);
+        let has_file_delete = entries
+            .iter()
+            .any(|(op, sym)| *op == FileOp::Delete && sym.is_none());
+        let has_file_lock = entries.iter().any(|(_, sym)| sym.is_none());
+        let has_symbol_lock = entries.iter().any(|(_, sym)| sym.is_some());
+
+        if has_create && entries.len() > 1 {
+            return Err(ManifestError::ConflictingFileOps {
+                path: path.clone(),
+                reason: "op 'create' cannot be combined with other operations on the same file"
+                    .into(),
+            });
+        }
+        if has_file_delete && entries.len() > 1 {
+            return Err(ManifestError::ConflictingFileOps {
+                path: path.clone(),
+                reason:
+                    "whole-file 'delete' cannot be combined with other operations on the same file"
+                        .into(),
+            });
+        }
+        if has_file_lock && has_symbol_lock {
+            return Err(ManifestError::ConflictingFileOps {
+                path: path.clone(),
+                reason: "cannot mix whole-file lock (symbol: null) and symbol-level lock on the same file"
+                    .into(),
+            });
+        }
+    }
+
+    Ok(normalized)
+}
+
+/// Unique ordered list of file paths derived from `files` manifest (for backward-compatible `scope_json`).
+pub fn scope_paths_from_manifest(files: &[FileTarget]) -> Vec<String> {
+    let mut out = Vec::new();
+    for f in files {
+        if !out.contains(&f.path) {
+            out.push(f.path.clone());
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------- tests
 
 #[cfg(test)]
@@ -401,7 +766,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn transisi_valid_dan_invalid() {
+    fn valid_and_invalid_transition() {
         // alur normal
         assert!(can_transition(
             TicketState::Open,
@@ -424,7 +789,7 @@ mod tests {
             Actor::Agent
         ));
 
-        // selesai → unfinished hanya sistem
+        // done → unfinished only by the system
         assert!(can_transition(
             TicketState::Done,
             TicketState::Unfinished,
@@ -444,7 +809,7 @@ mod tests {
         assert!(system_can_set_unfinished(TicketState::Review));
         assert!(!system_can_set_unfinished(TicketState::Open));
 
-        // lompatan tidak valid
+        // invalid transition
         assert!(!can_transition(
             TicketState::Open,
             TicketState::Done,
@@ -467,17 +832,49 @@ mod tests {
             Actor::Agent
         ));
 
-        // unfinished bisa dikerjakan lagi
+        // unfinished can be worked on again
         assert!(can_transition(
             TicketState::Unfinished,
             TicketState::Claimed,
             Actor::Agent
         ));
         assert!(TicketState::Unfinished.allows_work());
+
+        // pending is only set by the system, rejects direct work, and can be resumed/opened/cancelled
+        assert_eq!(MAX_VIRTUAL_SESSION_TTL_MS, 180_000);
+        assert_eq!(TicketState::parse("pending"), Some(TicketState::Pending));
+        assert_eq!(TicketState::Pending.as_str(), "pending");
+        assert!(!TicketState::Pending.allows_work());
+        assert!(can_transition(
+            TicketState::InProgress,
+            TicketState::Pending,
+            Actor::System
+        ));
+        assert!(!can_transition(
+            TicketState::InProgress,
+            TicketState::Pending,
+            Actor::Agent
+        ));
+        assert!(can_transition(
+            TicketState::Pending,
+            TicketState::Claimed,
+            Actor::Agent
+        ));
+        assert!(can_transition(
+            TicketState::Pending,
+            TicketState::Open,
+            Actor::Agent
+        ));
+        assert_eq!(NoticeKind::OperatorNote.as_str(), "operator_note");
+        assert_eq!(
+            NoteCategory::parse("early_action"),
+            Some(NoteCategory::EarlyAction)
+        );
+        assert_eq!(NoteCategory::ScopeWrong.as_str(), "scope_wrong");
     }
 
     #[test]
-    fn propagasi_ref_dan_reader() {
+    fn ref_propagation_and_reader() {
         let refs = vec![
             RefRow {
                 ticket_id: "B".into(),
@@ -492,14 +889,14 @@ mod tests {
                 symbol: "foo".into(),
                 baseline_version: 1,
                 consumer_state: TicketState::Done,
-            }, // sudah commit → unfinished
+            }, // already committed → unfinished
             RefRow {
                 ticket_id: "C".into(),
                 ref_ticket_id: "A".into(),
                 symbol: "foo".into(),
                 baseline_version: 3,
                 consumer_state: TicketState::InProgress,
-            }, // sudah ack terbaru
+            }, // already acked the latest
         ];
         let readers = vec![
             ReadRow {
@@ -511,7 +908,7 @@ mod tests {
                 reader_ticket: "B".into(),
                 read_ticket: "A".into(),
                 last_version: 1,
-            }, // sudah dinotice via ref — tidak digandakan
+            }, // already noticed via ref — not duplicated
         ];
 
         let actions = plan_propagation("A", "foo", 3, &refs, &readers);
@@ -520,7 +917,7 @@ mod tests {
             PropagationAction::Notify { ticket_id, .. } => ticket_id == "B",
             _ => false,
         });
-        assert!(b.is_some(), "B (ref deklaratif basi) harus dinotice");
+        assert!(b.is_some(), "B (stale declarative ref) must be noticed");
 
         let d = actions.iter().find(|a| match a {
             PropagationAction::Notify { ticket_id, .. } => ticket_id == "D",
@@ -528,7 +925,7 @@ mod tests {
         });
         assert!(
             d.is_some(),
-            "D (read-edge basi) harus dinotice informasional"
+            "D (stale read-edge) must be noticed as informational"
         );
 
         let e = actions.iter().find(|a| match a {
@@ -537,7 +934,7 @@ mod tests {
         });
         assert!(
             e.is_some(),
-            "E (sudah commit) harus ditandai unfinished oleh sistem"
+            "E (already committed) must be marked unfinished by the system"
         );
 
         assert!(
@@ -545,19 +942,19 @@ mod tests {
                 PropagationAction::Notify { ticket_id, .. } => ticket_id != "C",
                 _ => true,
             }),
-            "C sudah ack v3 — tidak perlu notice"
+            "C already acked v3 — no notice needed"
         );
         assert!(
             actions.iter().all(|a| match a {
                 PropagationAction::Notify { ticket_id, .. } => ticket_id != "A",
                 _ => true,
             }),
-            "self-ref tidak dinotice"
+            "self-ref not noticed"
         );
     }
 
     #[test]
-    fn budget_habis_deterministik() {
+    fn budget_exhausted_deterministic() {
         assert!(check_budget(0, 2).is_ok());
         assert!(check_budget(1, 2).is_ok());
         let err = check_budget(2, 2).unwrap_err();
@@ -567,7 +964,7 @@ mod tests {
     }
 
     #[test]
-    fn ping_pong_terdeteksi_dan_tidak_false_positive() {
+    fn ping_pong_detected_and_no_false_positive() {
         let history = vec![
             MutationEvent {
                 ticket_id: "A".into(),
@@ -593,7 +990,7 @@ mod tests {
         let pair = detect_ping_pong(&history, 10_000, 3);
         assert_eq!(pair, Some(("A".to_string(), "B".to_string())));
 
-        // di bawah threshold → tidak ada
+        // below threshold → none
         let short = vec![
             MutationEvent {
                 ticket_id: "A".into(),
@@ -613,7 +1010,7 @@ mod tests {
         ];
         assert_eq!(detect_ping_pong(&short, 10_000, 3), None);
 
-        // di luar jendela → tidak dihitung
+        // outside the window → not counted
         let old = vec![
             MutationEvent {
                 ticket_id: "A".into(),
@@ -640,7 +1037,7 @@ mod tests {
     }
 
     #[test]
-    fn stale_refs_deteksi() {
+    fn stale_refs_detected() {
         let current = vec![
             CurrentContract {
                 ticket_id: "A".into(),
@@ -654,13 +1051,13 @@ mod tests {
             },
         ];
 
-        // base cocok → tidak stale
+        // base matches → not stale
         let mut bases = HashMapLike::new();
         bases.insert("A", 3);
         bases.insert("B", 1);
         assert!(stale_refs(&bases, &current).is_empty());
 
-        // base basi → stale dengan versi terbaru
+        // stale base → stale with the latest version
         let mut bases = HashMapLike::new();
         bases.insert("A", 1);
         bases.insert("B", 1);
@@ -670,7 +1067,7 @@ mod tests {
         assert_eq!(stale[0].current_version, 3);
         assert_eq!(stale[0].expected_version, Some(1));
 
-        // tidak menyertakan baseline sama sekali → dianggap stale
+        // no baseline included at all → treated as stale
         let bases = HashMapLike::new();
         let stale = stale_refs(&bases, &current);
         assert_eq!(stale.len(), 2);
@@ -678,7 +1075,7 @@ mod tests {
     }
 
     #[test]
-    fn stale_refs_per_simbol_lebih_presisi() {
+    fn stale_refs_per_symbol_more_precise() {
         let current = vec![
             CurrentContract {
                 ticket_id: "A".into(),
@@ -692,7 +1089,7 @@ mod tests {
             },
         ];
 
-        // baseline per-simbol: foo cocok, bar tidak disertakan → hanya bar stale.
+        // per-symbol baseline: foo matches, bar not included → only bar is stale.
         let mut bases = HashMapLike::new();
         bases.insert("A::foo", 3);
         let stale = stale_refs(&bases, &current);
@@ -700,10 +1097,93 @@ mod tests {
         assert_eq!(stale[0].symbol, "bar");
         assert_eq!(stale[0].expected_version, None);
 
-        // baseline per-simbol lengkap → bersih.
+        // complete per-symbol baseline → clean.
         let mut bases = HashMapLike::new();
         bases.insert("A::foo", 3);
         bases.insert("A::bar", 1);
         assert!(stale_refs(&bases, &current).is_empty());
+    }
+
+    #[test]
+    fn f11_manifest_validation_and_scope_backcompat() {
+        // Backward-compatible scope: ["path"] -> FileOp::Update without symbol
+        let scope_val = json!(["src/lib.rs", "./src/router.rs"]);
+        let (cat, targets) =
+            parse_and_normalize_manifest(Some("refactor"), None, Some(&scope_val)).unwrap();
+        assert_eq!(cat, Some(TicketCategory::Refactor));
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].op, FileOp::Update);
+        assert_eq!(targets[0].path, "src/lib.rs");
+        assert_eq!(targets[0].symbol, None);
+        assert_eq!(targets[1].path, "src/router.rs");
+
+        // Explicit files array with create + symbol update + delete
+        let files_val = json!([
+            { "op": "create", "path": "src/auth/jwt.rs" },
+            { "op": "update", "path": "src/router.rs", "symbol": "register_routes" },
+            { "op": "delete", "path": "src/legacy/old_auth.rs" }
+        ]);
+        let (cat2, targets2) =
+            parse_and_normalize_manifest(Some("feature"), Some(&files_val), None).unwrap();
+        assert_eq!(cat2, Some(TicketCategory::Feature));
+        assert_eq!(targets2.len(), 3);
+        assert_eq!(targets2[0].op, FileOp::Create);
+        assert_eq!(targets2[1].symbol.as_deref(), Some("register_routes"));
+        assert_eq!(targets2[2].op, FileOp::Delete);
+
+        // Empty files array rejected
+        assert!(matches!(
+            parse_and_normalize_manifest(None, Some(&json!([])), None),
+            Err(ManifestError::EmptyFiles)
+        ));
+
+        // Create with symbol rejected
+        assert!(matches!(
+            parse_and_normalize_manifest(
+                None,
+                Some(&json!([{ "op": "create", "path": "src/a.rs", "symbol": "foo" }])),
+                None
+            ),
+            Err(ManifestError::InvalidSymbol(_))
+        ));
+
+        // Duplicate (path, symbol) rejected
+        assert!(matches!(
+            parse_and_normalize_manifest(
+                None,
+                Some(&json!([
+                    { "op": "update", "path": "src/a.rs", "symbol": "foo" },
+                    { "op": "update", "path": "src/a.rs", "symbol": "foo" }
+                ])),
+                None
+            ),
+            Err(ManifestError::DuplicateTarget { .. })
+        ));
+
+        // Mixing whole-file lock and symbol-level lock on same file rejected
+        assert!(matches!(
+            parse_and_normalize_manifest(
+                None,
+                Some(&json!([
+                    { "op": "update", "path": "src/a.rs" },
+                    { "op": "update", "path": "src/a.rs", "symbol": "foo" }
+                ])),
+                None
+            ),
+            Err(ManifestError::ConflictingFileOps { .. })
+        ));
+
+        // Mixing create and delete on same file rejected
+        assert!(matches!(
+            parse_and_normalize_manifest(
+                None,
+                Some(&json!([
+                    { "op": "create", "path": "src/a.rs" },
+                    { "op": "delete", "path": "src/a.rs" }
+                ])),
+                None
+            ),
+            Err(ManifestError::ConflictingFileOps { .. })
+        ));
     }
 }

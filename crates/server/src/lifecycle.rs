@@ -1,8 +1,8 @@
-//! Supervisor lifecycle listener per workspace (F4b: T-4.4, T-4.5).
+//! Per-workspace listener lifecycle supervisor (F4b: T-4.4, T-4.5).
 //!
-//! Mengelola bind TCP per workspace, deteksi port bentrok + fallback ke port
-//! bebas, graceful shutdown, dan pencatatan kondisi aktual di
-//! `workspace_runtime` (terpisah dari config `workspaces`).
+//! Manages the per-workspace TCP bind, conflicting-port detection + fallback to a
+//! free port, graceful shutdown, and recording of the actual state in
+//! `workspace_runtime` (separate from the `workspaces` config).
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -20,7 +20,7 @@ struct RunningListener {
     shutdown: oneshot::Sender<()>,
 }
 
-/// Registry listener aktif yang dikelola control plane.
+/// Registry of active listeners managed by the control plane.
 #[derive(Default)]
 pub struct WorkspaceSupervisor {
     listeners: Mutex<HashMap<String, RunningListener>>,
@@ -30,6 +30,13 @@ pub struct WorkspaceSupervisor {
 pub struct StartOutcome {
     pub actual_port: u16,
     pub fallback_used: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RestartOptions {
+    pub port_fallback: bool,
+    pub keep_port: bool,
+    pub force_new_port: bool,
 }
 
 #[derive(Debug)]
@@ -57,7 +64,7 @@ impl WorkspaceSupervisor {
         self.actual_port(workspace_id).is_some()
     }
 
-    /// Daftar seluruh `(workspace_id, actual_port)` yang sedang aktif (F7: T-7.1).
+    /// List all currently active `(workspace_id, actual_port)` pairs (F7: T-7.1).
     pub fn list_active(&self) -> Vec<(String, u16)> {
         let g = mcp_studio_core::lock(&self.listeners);
         let mut out: Vec<(String, u16)> =
@@ -66,21 +73,22 @@ impl WorkspaceSupervisor {
         out
     }
 
-    /// Mulai seluruh workspace tambahan yang bertanda `auto_start = true` secara independen.
-    /// Kegagalan satu workspace dicatat dan tidak memengaruhi workspace lain (F7: T-7.3).
+    /// Start all additional workspaces marked `auto_start = true`, independently.
+    /// A failure in one workspace is recorded and does not affect the others (F7: T-7.3).
     pub async fn start_auto_workspaces(&self, state: &SharedState, now: i64) {
         let list = {
             let db = mcp_studio_core::lock(&state.runtime.db);
             workspaces::list(db.conn()).unwrap_or_default()
         };
         for ws in list {
-            if ws.id == mcp_studio_storage::tickets::DEFAULT_WORKSPACE || !ws.auto_start {
+            if !ws.auto_start {
                 continue;
             }
             if let Err(e) = self.start(state, &ws.id, true, now).await {
                 state.control.logger.warn(
-                    "gagal auto-start workspace",
+                    "failed to auto-start workspace",
                     &[
+                        field("workspace_id", &ws.id),
                         field("workspace", &ws.slug),
                         field("code", e.code),
                         field("error", &e.message),
@@ -90,13 +98,25 @@ impl WorkspaceSupervisor {
         }
     }
 
-    /// Mulai listener MCP untuk workspace; bila preferred_port bentrok dan
-    /// `port_fallback == true`, otomatis pilih port bebas (port 0).
+    /// Start the MCP listener for a workspace; if the preferred_port is in use and
+    /// `port_fallback == true`, automatically pick a free port (port 0).
     pub async fn start(
         &self,
         state: &SharedState,
         workspace_id: &str,
         port_fallback: bool,
+        now: i64,
+    ) -> Result<StartOutcome, LifecycleError> {
+        self.start_inner(state, workspace_id, port_fallback, None, now)
+            .await
+    }
+
+    async fn start_inner(
+        &self,
+        state: &SharedState,
+        workspace_id: &str,
+        port_fallback: bool,
+        port_override: Option<u16>,
         now: i64,
     ) -> Result<StartOutcome, LifecycleError> {
         if let Some(p) = self.actual_port(workspace_id) {
@@ -110,16 +130,16 @@ impl WorkspaceSupervisor {
             let db = mcp_studio_core::lock(&state.runtime.db);
             workspaces::get(db.conn(), workspace_id)
                 .map_err(|e| LifecycleError::new("db_error", e.to_string()))?
-                .ok_or_else(|| LifecycleError::new("not_found", "workspace tidak ditemukan"))?
+                .ok_or_else(|| LifecycleError::new("not_found", "workspace not found"))?
         };
 
         if !ws.project_dir.is_empty() {
             let dir = std::path::Path::new(&ws.project_dir);
             if !dir.is_dir() {
-                self.record_error(state, workspace_id, "direktori proyek tidak ditemukan", now);
+                self.record_error(state, workspace_id, "project directory not found", now);
                 return Err(LifecycleError::new(
                     "invalid_project_dir",
-                    "direktori proyek tidak ada atau bukan direktori",
+                    "project directory does not exist or is not a directory",
                 ));
             }
         }
@@ -128,12 +148,12 @@ impl WorkspaceSupervisor {
             self.record_error(
                 state,
                 workspace_id,
-                "auth_mode none ditolak pada host non-loopback",
+                "auth_mode none rejected on a non-loopback host",
                 now,
             );
             return Err(LifecycleError::new(
                 "insecure_config",
-                "auth_mode 'none' hanya diizinkan pada host loopback",
+                "auth_mode 'none' is only allowed on a loopback host",
             ));
         }
 
@@ -151,13 +171,30 @@ impl WorkspaceSupervisor {
         );
 
         let preferred = ws.preferred_port.map(|p| p as u16);
-        let target_port = preferred.unwrap_or(0);
+        let reset_requested = port_override == Some(0);
+        let target_port = port_override.unwrap_or_else(|| preferred.unwrap_or(0));
         let addr = config::bind_address(&ws.host, target_port).map_err(|e| {
             self.record_error(state, workspace_id, &e, now);
             LifecycleError::new("invalid_host", e)
         })?;
 
-        let (listener, fallback_used) = match TcpListener::bind(addr).await {
+        let mut bind_res = TcpListener::bind(addr).await;
+        if let Err(ref e) = bind_res
+            && e.kind() == std::io::ErrorKind::AddrInUse
+            && target_port != 0
+        {
+            // Give a short pause so the socket of the port that was just closed (restart / force close)
+            // is fully released by the OS before the fallback.
+            for _ in 0..6 {
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                bind_res = TcpListener::bind(addr).await;
+                if bind_res.is_ok() {
+                    break;
+                }
+            }
+        }
+
+        let (listener, fallback_used) = match bind_res {
             Ok(l) => (l, false),
             Err(e)
                 if e.kind() == std::io::ErrorKind::AddrInUse
@@ -169,7 +206,7 @@ impl WorkspaceSupervisor {
                     LifecycleError::new("invalid_host", err)
                 })?;
                 let l = TcpListener::bind(fb_addr).await.map_err(|err| {
-                    let msg = format!("gagal bind fallback port: {err}");
+                    let msg = format!("failed to bind fallback port: {err}");
                     self.record_error(state, workspace_id, &msg, now);
                     LifecycleError::new("port_bind_failed", msg)
                 })?;
@@ -181,7 +218,7 @@ impl WorkspaceSupervisor {
                 } else {
                     "port_bind_failed"
                 };
-                let msg = format!("gagal bind {addr}: {e}");
+                let msg = format!("failed to bind {addr}: {e}");
                 self.record_error(state, workspace_id, &msg, now);
                 return Err(LifecycleError::new(code, msg));
             }
@@ -191,19 +228,51 @@ impl WorkspaceSupervisor {
             .local_addr()
             .map(|a| a.port())
             .unwrap_or(target_port);
+
+        // Pin the port into the permanent `workspaces.preferred_port` config the first time
+        // an automatic port is obtained or when the operator performs a Port Reset.
+        // That way both force-close (Ctrl+C) and a normal restart always use the same port.
+        if (preferred.is_none() || reset_requested) && actual_port >= 1024 {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            if let Err(e) = workspaces::update(
+                db.conn(),
+                workspace_id,
+                &workspaces::WorkspacePatch {
+                    preferred_port: Some(Some(actual_port)),
+                    ..Default::default()
+                },
+                now,
+            ) {
+                state.control.logger.warn(
+                    "failed to persist workspace permanent port",
+                    &[
+                        field("workspace_id", workspace_id),
+                        field("workspace", &ws.slug),
+                        field("error", &e.to_string()),
+                    ],
+                );
+            }
+        }
+
         let (tx, rx) = oneshot::channel::<()>();
-        let router = http::mcp_router_for_workspace(ws.id.clone()).with_state(state.clone());
+        let router = http::mcp_app_for_workspace(ws.id.clone(), state.clone());
         let logger = state.control.logger.clone();
+        let ws_id_log = ws.id.clone();
         let ws_log = ws.slug.clone();
 
         tokio::spawn(async move {
             let server = axum::serve(listener, router).with_graceful_shutdown(async move {
+                // Shutdown triggers either on explicit send or when the sender is dropped.
                 let _ = rx.await;
             });
             if let Err(e) = server.await {
                 logger.error(
-                    "listener workspace berhenti dengan error",
-                    &[field("workspace", &ws_log), field("error", &e.to_string())],
+                    "workspace listener stopped with an error",
+                    &[
+                        field("workspace_id", &ws_id_log),
+                        field("workspace", &ws_log),
+                        field("error", &e.to_string()),
+                    ],
                 );
             }
         });
@@ -233,8 +302,9 @@ impl WorkspaceSupervisor {
         );
 
         state.control.logger.info(
-            "workspace listener berjalan",
+            "workspace listener running",
             &[
+                field("workspace_id", workspace_id),
                 field("workspace", &ws.slug),
                 int_field("actual_port", i64::from(actual_port)),
                 field("fallback", if fallback_used { "true" } else { "false" }),
@@ -247,14 +317,22 @@ impl WorkspaceSupervisor {
         })
     }
 
-    /// Hentikan listener workspace secara graceful.
+    /// Stop a workspace listener gracefully.
     pub async fn stop(&self, state: &SharedState, workspace_id: &str, now: i64) {
         let removed = {
             let mut g = mcp_studio_core::lock(&self.listeners);
             g.remove(workspace_id)
         };
         if let Some(running) = removed {
+            // Best-effort signal; send failure means the listener task already exited.
             let _ = running.shutdown.send(());
+            state.control.logger.info(
+                "workspace listener stopped",
+                &[
+                    field("workspace_id", workspace_id),
+                    int_field("previous_port", i64::from(running.actual_port)),
+                ],
+            );
         }
         self.write_runtime(
             state,
@@ -270,21 +348,33 @@ impl WorkspaceSupervisor {
         );
     }
 
-    /// Restart: stop lalu start ulang dengan konfigurasi terbaru.
+    /// Restart: stop then start again with the port policy chosen by the operator.
     pub async fn restart(
         &self,
         state: &SharedState,
         workspace_id: &str,
-        port_fallback: bool,
+        opts: RestartOptions,
         now: i64,
-    ) -> Result<StartOutcome, LifecycleError> {
+    ) -> Result<(StartOutcome, Option<u16>), LifecycleError> {
+        let prev_port = self.actual_port(workspace_id);
         self.stop(state, workspace_id, now).await;
-        // Beri waktu singkat agar socket sebelumnya selesai rilis.
         tokio::task::yield_now().await;
-        self.start(state, workspace_id, port_fallback, now).await
+
+        let port_override = if opts.force_new_port {
+            Some(0)
+        } else if opts.keep_port {
+            prev_port
+        } else {
+            None
+        };
+
+        let outcome = self
+            .start_inner(state, workspace_id, opts.port_fallback, port_override, now)
+            .await?;
+        Ok((outcome, prev_port))
     }
 
-    /// Reload: validasi ulang konfigurasi aman tanpa memutus listener.
+    /// Reload: re-validate a safe configuration without dropping the listener.
     pub fn reload(
         &self,
         state: &SharedState,
@@ -295,12 +385,12 @@ impl WorkspaceSupervisor {
             let db = mcp_studio_core::lock(&state.runtime.db);
             workspaces::get(db.conn(), workspace_id)
                 .map_err(|e| LifecycleError::new("db_error", e.to_string()))?
-                .ok_or_else(|| LifecycleError::new("not_found", "workspace tidak ditemukan"))?
+                .ok_or_else(|| LifecycleError::new("not_found", "workspace not found"))?
         };
         if ws.auth_mode == "none" && !workspaces::is_loopback_host(&ws.host) {
             return Err(LifecycleError::new(
                 "insecure_config",
-                "auth_mode 'none' hanya diizinkan pada host loopback",
+                "auth_mode 'none' is only allowed on a loopback host",
             ));
         }
         let running_port = self.actual_port(workspace_id);
@@ -323,7 +413,7 @@ impl WorkspaceSupervisor {
         Ok(())
     }
 
-    /// Cek ketersediaan port tanpa menyimpan listener.
+    /// Check port availability without keeping the listener.
     pub async fn check_port(host: &str, port: u16) -> Result<bool, LifecycleError> {
         let addr =
             config::bind_address(host, port).map_err(|e| LifecycleError::new("invalid_host", e))?;
@@ -341,7 +431,7 @@ impl WorkspaceSupervisor {
         let db = mcp_studio_core::lock(&state.runtime.db);
         if let Err(e) = workspaces::upsert_runtime(db.conn(), &rt) {
             state.control.logger.warn(
-                "gagal memperbarui workspace_runtime",
+                "failed to update workspace_runtime",
                 &[
                     field("workspace_id", &rt.workspace_id),
                     field("error", &e.to_string()),
@@ -351,6 +441,10 @@ impl WorkspaceSupervisor {
     }
 
     fn record_error(&self, state: &SharedState, workspace_id: &str, msg: &str, now: i64) {
+        state.control.logger.warn(
+            "workspace listener error",
+            &[field("workspace_id", workspace_id), field("error", msg)],
+        );
         self.write_runtime(
             state,
             WorkspaceRuntime {

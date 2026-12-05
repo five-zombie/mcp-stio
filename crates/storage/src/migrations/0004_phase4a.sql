@@ -1,13 +1,13 @@
--- 0004_fase4a: control plane auth (F4a): akun single-user, sesi dashboard,
--- konfigurasi OAuth dashboard, dan identitas OAuth.
+-- 0004_phase4a: control plane auth (F4a): single-user account, dashboard sessions,
+-- dashboard OAuth configuration, and OAuth identities.
 --
--- Skema mengikuti .knowledges/docs/data-model.md §5.2, dengan satu tambahan:
--- `sessions.csrf_hash` menyimpan hash token CSRF per-sesi
--- (docs/control-plane-api.md §4.2 "Token CSRF terikat ke sesi"). Nilai mentah
--- hanya dikirim sekali di response; DB hanya menyimpan hash.
+-- Schema follows .knowledges/docs/data-model.md §5.2, with one addition:
+-- `sessions.csrf_hash` stores the per-session CSRF token hash
+-- (docs/control-plane-api.md §4.2 "CSRF token bound to session"). The raw value
+-- is sent only once in the response; the DB stores only the hash.
 --
--- `users` hanya boleh satu baris (CHECK id = 1); migrasi tidak membuat baris —
--- baris dibuat lewat setup first-run (FR-12.1/FR-12.2).
+-- `users` may only have one row (CHECK id = 1); the migration does not create a row —
+-- the row is created via first-run setup (FR-12.1/FR-12.2).
 
 CREATE TABLE users (
   id             INTEGER PRIMARY KEY CHECK (id = 1),

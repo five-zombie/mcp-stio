@@ -1,5 +1,5 @@
--- 0008_fase5: konfigurasi & runtime tunnel per workspace (T-5.1, docs/data-model.md §5.6).
--- Token tunnel disimpan terenkripsi di tabel `secrets` (owner_type='tunnel', name='token').
+-- 0008_phase5: per-workspace tunnel configuration & runtime (T-5.1, docs/data-model.md §5.6).
+-- Tunnel token is stored encrypted in the `secrets` table (owner_type='tunnel', name='token').
 
 CREATE TABLE tunnel_config (
   workspace_id              TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,

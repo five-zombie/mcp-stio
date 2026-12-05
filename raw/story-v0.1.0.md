@@ -1,177 +1,177 @@
-Mantap. Kita tambahkan metrik operasional dan analitik transparan langsung ke dalam dokumen visi tersebut agar server **MCP Studio Code** tidak cuma pintar dalam manajemen agen, tapi juga punya *observability* (telemetri) yang tajam—mengingat pentingnya *metrics tracking* untuk debugging sistem multi-agent.
+Got it. We'll add operational metrics and transparent analytics directly into that vision document so that the **MCP Studio Code** server is not only smart at agent management, but also has sharp *observability* (telemetry)—considering how important *metrics tracking* is for debugging multi-agent systems.
 
-Berikut pembaruan pada file markdown **`mcp-studio-code-vision.md`** dengan tambahan **Tools Usage by Count**, **Execution Queue**, dan metrik telemetri penting lainnya:
+Below is the updated markdown file **`mcp-studio-code-vision.md`** with the addition of **Tools Usage by Count**, **Execution Queue**, and other important telemetry metrics:
 
 ```markdown
 # MCP Studio Code: Vision, Goals, & Architectural Blueprint
 
-Dokumen ini mencatat seluruh niat baik, cita-cita, dan cetak biru arsitektur untuk pengembangan **MCP Studio Code**—sebuah ekosistem server MCP built-in yang dirancang untuk kolaborasi multi-agent AI secara paralel pada proyek yang sama dengan efisiensi tingkat tinggi dan zero-conflict.
+This document captures the full intent, aspirations, and architectural blueprint for the development of **MCP Studio Code**—a built-in MCP server ecosystem designed for parallel multi-agent AI collaboration on the same project with high efficiency and zero conflict.
 
 ---
 
-## 1. Core Vision & Unique Differentiators (Keunggulan Unik)
-*   **Multi-Agent Swarm Collaboration:** Memungkinkan banyak agen AI (dari berbagai platform/client) untuk "mengeroyok" satu proyek secara bersamaan tanpa saling menginjak atau menimpa pekerjaan satu sama lain.
-*   **Built-in Architecture (Zero External Proxy Dependencies):** Mengintegrasikan seluruh kebutuhan autentikasi, manajemen tiket, dan virtual editor langsung di dalam core runtime server, tanpa bergantung pada sidecar proxy eksternal seperti `mcp-auth-proxy`.
-*   **Efficient by Default:** Hemat penggunaan token dan sumber daya sistem melalui pemisahan konteks semantik, payload minimalis, dan manajemen memori yang ketat.
-*   **Dibangun dengan Zig:** Core runtime diimplementasikan menggunakan Zig demi kontrol memori eksplisit, latensi rendah tanpa garbage collector, dan performa native yang deterministik.
-*   **Integrasi Opsional knl-view:** mcp-studio tidak meng-embed atau memelihara fitur graph knl-view. Jika `knl-view` tersedia di environment, mcp-studio memakainya untuk query simbol; jika tidak, mcp-studio tetap berjalan mandiri dengan tree-sitter.
+## 1. Core Vision & Unique Differentiators
+*   **Multi-Agent Swarm Collaboration:** Enables multiple AI agents (from different platforms/clients) to "swarm" a single project at the same time without stepping on or overwriting one another's work.
+*   **Built-in Architecture (Zero External Proxy Dependencies):** Integrates all authentication, ticket management, and virtual editor needs directly into the server core runtime, without relying on external sidecar proxies such as `mcp-auth-proxy`.
+*   **Efficient by Default:** Conserves token usage and system resources through semantic context separation, minimal payloads, and tight memory management.
+*   **Built with Rust:** The core runtime is implemented in Rust for memory safety without a garbage collector, zero-cost abstractions, and deterministic native performance.
+*   **knl-view First (Optional if Installed):** mcp-studio does not embed or duplicate `knl-view`'s graph engine. When `knl-view` is installed in the environment, mcp-studio prioritizes `knl-view` first for symbol/graph queries and `.knowledges/` graph synchronization—leveraging its mature DAG graph and native `.knowledges/` integration; if `knl-view` is not installed, mcp-studio runs independently with built-in `tree-sitter` and direct `.knowledges/` file operations.
 
 ---
 
 ## 2. Core Features & Architecture Design
 
-### A. MCP Tiket (Distributed Agent Task Board)
-*   **Native State Machine:** Sistem antrean tugas berbasis SQLite/Key-Value lokal di dalam server MCP.
-*   **Atomic Task Claiming:** Agen memanggil tool untuk mengambil tiket secara atomik (`SELECT ... FOR UPDATE`), mencegah dua agen mengerjakan tugas yang identik.
-*   **Dependency & Scope Locking:** Tiket terhubung dengan batasan file/modul, memastikan agen hanya fokus dan memiliki akses ke area kode yang menjadi tanggung jawabnya.
+### A. MCP Tickets (Distributed Agent Task Board)
+*   **Native State Machine:** A task queue system based on local SQLite/Key-Value storage inside the MCP server.
+*   **Atomic Task Claiming:** Agents call a tool to claim a ticket atomically (`SELECT ... FOR UPDATE`), preventing two agents from working on the same task.
+*   **Dependency & Scope Locking:** Tickets are linked to file/module boundaries, ensuring agents only focus on and have access to the code areas they are responsible for.
 
 ### B. Virtual Editor & File-Splitting (Zero-Conflict Editing)
-*   **AST-Aware Slicing:** File besar tidak dibagi secara mentah berdasarkan baris, melainkan dipecah berdasarkan struktur logis atau AST (Abstract Syntax Tree) seperti fungsi, struct, atau modul.
-*   **In-Memory Ephemeral Buffers:** Saat agen mengedit bagian kode, perubahan terjadi di virtual buffer terisolasi berbasis RAM, bukan langsung menulis file fisik di disk.
+*   **AST-Aware Slicing:** Large files are not split crudely by line, but by logical or AST (Abstract Syntax Tree) structure such as functions, structs, or modules.
+*   **In-Memory Ephemeral Buffers:** When an agent edits a piece of code, changes happen in an isolated RAM-based virtual buffer, not by writing directly to the physical file on disk.
 *   **Smart AST Stitcher (Merge Engine):** 
-    *   Jika agen bekerja di blok AST yang berbeda, perubahan digabungkan secara otomatis (concat) ke trunk utama secara atomik.
-    *   Jika terjadi bentrok di blok yang sama, server menolak commit dan meminta agen melakukan *re-base* berbasis diff delta.
+    *   If agents work on different AST blocks, changes are merged automatically (concat) into the main trunk atomically.
+    *   If there is a collision in the same block, the server rejects the commit and asks the agent to *re-base* using a delta diff.
 
 ### C. Built-in Authentication & Multi-Tenant Routing
-*   **Native Token Verifier:** Validasi Bearer Token (JWT/PASETO) langsung pada handshake awal SSE/HTTP MCP.
-*   **Scoped Permissions per Agent:** Pemetaan klaim token langsung ke ID agen dan tiket yang dipegang, memastikan keamanan akses tingkat fungsi/file.
+*   **Native Token Verifier:** Bearer Token (JWT/PASETO) validation directly during the initial SSE/HTTP MCP handshake.
+*   **Scoped Permissions per Agent:** Mapping token claims directly to the agent ID and the ticket it holds, ensuring function/file-level access security.
 
 ### D. Ephemeral Copy-on-Write (CoW) Virtual Branching & Pre-flight
-*   **Virtual Branching:** Memori-based branch ultra-ringan per tiket agen untuk eksperimen kode. Jika gagal, di-*drop* dalam milidetik tanpa meninggalkan sampah di repo fisik.
-*   **In-Memory Sandboxed Linting:** Pengecekan syntax/compiler kilat secara otomatis begitu agen melakukan commit pada virtual buffer, memastikan hanya kode bersih yang masuk ke proyek utama.
+*   **Virtual Branching:** Ultra-lightweight memory-based branches per agent ticket for code experiments. If they fail, they are *dropped* in milliseconds without leaving garbage in the physical repo.
+*   **In-Memory Sandboxed Linting:** Fast syntax/compiler checks run automatically as soon as an agent commits to the virtual buffer, ensuring only clean code enters the main project.
 
-### E. Bahasa Pemrograman & Runtime: Zig
-*   **Zig sebagai Core Language:** Seluruh komponen server—mulai dari state machine tiket, virtual editor, hingga merge engine AST—ditulis dalam Zig untuk menghasilkan binary native yang ringan dan cepat.
-*   **Manajemen Memori Eksplisit:** Memanfaatkan allocator dan arena per-tiket agar siklus hidup memori jelas, sehingga buffer virtual dapat dibuang seketika tanpa overhead garbage collector.
-*   **Concurrency Deterministik:** Memanfaatkan thread dan struktur data efisien untuk melayani banyak agen secara paralel dengan latensi yang stabil.
-*   **Interop C ABI:** Memudahkan integrasi dengan library native seperti SQLite, parser AST, dan komponen sistem lain tanpa lapisan FFI yang berat.
+### E. Programming Language & Runtime: Rust
+*   **Rust as the Core Language:** All server components—from the ticket state machine and virtual editor to the AST merge engine—are written in Rust to produce a lightweight, fast, memory-safe native binary.
+*   **Deterministic Memory Management:** Uses Rust's ownership model and per-ticket buffer arenas so memory lifecycles are explicit, allowing virtual buffers to be discarded instantly without garbage collector overhead.
+*   **Fearless Deterministic Concurrency:** Uses `tokio` async tasks, threads, and safe synchronization primitives to serve many agents in parallel with stable latency.
+*   **Native Ecosystem & C ABI Interop:** Integrates directly with mature native bindings such as SQLite (`rusqlite`), `tree-sitter` AST parsers, `axum`, `rmcp`, and RustCrypto without a heavy FFI layer.
 
 ### F. MCP Tool Call Queue & Scheduler
-*   **Antrean Terpusat:** Setiap pemanggilan tool MCP masuk ke satu antrean sebelum dieksekusi, sehingga tidak ada tool yang berjalan di luar kendali scheduler.
-*   **Concurrency & Fairness:** Batas paralel global dan per-agen, dengan penjadwalan adil (round-robin/weighted) agar satu agen tidak memonopoli worker.
-*   **Prioritas & Backpressure:** Operasi kritis (`claim_ticket`, `commit_virtual_buffer`) diprioritaskan; saat antrean penuh server memberi backpressure/penolakan eksplisit, bukan men-drop request diam-diam.
-*   **Lifecycle & Timeout:** Status `queued → running → done | failed | timeout | cancelled`, dengan deadline per tool dan dukungan pembatalan.
-*   **Idempotency & Ordering:** Setiap pemanggilan membawa idempotency key; mutasi file dijalankan berurutan lewat satu jalur commit agar tidak ada balapan.
-*   **Isolasi Kegagalan:** Kegagalan satu tool tidak menggagalkan antrean; retry terbatas dan circuit breaker per tool.
+*   **Centralized Queue:** Every MCP tool call enters a single queue before execution, so no tool runs outside the scheduler's control.
+*   **Concurrency & Fairness:** Global and per-agent parallel limits, with fair scheduling (round-robin/weighted) so a single agent cannot monopolize workers.
+*   **Priority & Backpressure:** Critical operations (`claim_ticket`, `commit_virtual_buffer`) are prioritized; when the queue is full, the server applies backpressure/explicit rejection instead of silently dropping requests.
+*   **Lifecycle & Timeout:** Statuses `queued → running → done | failed | timeout | cancelled`, with per-tool deadlines and cancellation support.
+*   **Idempotency & Ordering:** Every call carries an idempotency key; file mutations run in order through a single commit path so there are no races.
+*   **Failure Isolation:** A single tool failure does not bring down the queue; limited retries and a per-tool circuit breaker are used.
 
 ---
 
 ## 3. Telemetry, Observability, & Analytics (Built-in Metrics)
-Untuk memantau performa swarm agent secara *real-time* dan mendeteksi agen yang mengalami *infinite loop* atau salah sasaran, MCP Studio menyertakan modul metrik bawaan:
+To monitor swarm agent performance in *real time* and detect agents stuck in *infinite loops* or going off-target, MCP Studio includes a built-in metrics module:
 
 ### A. Tools Usage by Count (`mcp_metrics_tools`)
-*   **Tracking Frekuensi Pemanggilan:** Mencatat statistik berapa kali setiap tool MCP dipanggil (misalnya: `read_file`, `commit_virtual_buffer`, `claim_ticket`) secara global maupun per `agent_id`.
-*   **Identifikasi Bottleneck:** Membantu mendeteksi apakah agen tertentu terlalu sering memanggil tool baca yang sama berulang-ulang (indikasi kehabisan konteks atau halusinasi).
+*   **Call Frequency Tracking:** Records statistics on how many times each MCP tool is called (for example: `read_file`, `commit_virtual_buffer`, `claim_ticket`) globally and per `agent_id`.
+*   **Bottleneck Identification:** Helps detect whether a particular agent is repeatedly calling the same read tool too often (an indication of context exhaustion or hallucination).
 
 ### B. Execution Queue & Latency Tracking (`mcp_metrics_queue`)
-*   **State Antrean Real-time:** Memonitor status antrean tugas (`pending`, `running`, `waiting_merge`, `failed`).
-*   **Execution Time Profiling:** Mengukur durasi waktu eksekusi dari tiap *pre-flight check*, waktu tunggu *AST stitcher*, hingga latensi respons per agent.
+*   **Real-time Queue State:** Monitors task queue status (`pending`, `running`, `waiting_merge`, `failed`).
+*   **Execution Time Profiling:** Measures execution duration for each *pre-flight check*, *AST stitcher* wait time, and per-agent response latency.
 
 ### C. Agent Activity & Conflict Hotspots (`mcp_metrics_conflicts`)
-*   **Collision Rate:** Melacak seberapa sering dua agen mencoba mengedit blok AST atau file yang sama secara bersamaan.
-*   **Token & Delta Efficiency:** Mencatat ukuran patch (diff) rata-rata yang dikirimkan agen untuk mengukur efisiensi bandwidth dan token.
+*   **Collision Rate:** Tracks how often two agents try to edit the same AST block or file at the same time.
+*   **Token & Delta Efficiency:** Records the average patch (diff) size sent by agents to measure bandwidth and token efficiency.
 
 ### D. Tool Call Queue Telemetry (`mcp_metrics_toolqueue`)
-*   **Queue Depth & Wait Time:** Panjang antrean dan waktu tunggu per tool maupun per `agent_id`.
-*   **Throughput & Saturation:** Jumlah tool yang selesai per detik, utilisasi worker, dan waktu antrean terlama sebagai indikator bottleneck.
-*   **Failure Breakdown:** Rasio status `failed`, `timeout`, `cancelled`, dan jumlah retry per tool, sehingga antrean yang macet terlihat sebelum menjadi kegagalan global.
+*   **Queue Depth & Wait Time:** Queue length and wait time per tool and per `agent_id`.
+*   **Throughput & Saturation:** Number of tools completed per second, worker utilization, and the longest queue wait as a bottleneck indicator.
+*   **Failure Breakdown:** The ratio of `failed`, `timeout`, `cancelled` statuses, and retry counts per tool, so a stuck queue is visible before it becomes a global failure.
 
 ---
 
-## 4. Niat Baik & Dampak Jangka Panjang
-1.  **Menghilangkan Bottleneck AI Coding:** Mengatasi masalah klasik di mana agen AI sering merusak file satu sama lain karena bekerja secara sekuensial atau berebut file utuh.
-2.  **Efisiensi Token Maksimal:** Memangkas pemborosan token LLM dengan mengirimkan hanya potongan AST yang relevan dengan tiket aktif (Smart Semantic Router).
-3.  **Standar Baru Kolaborasi Agentic:** Menciptakan lingkungan kerja software engineering otonom yang rapi, terstruktur, transparan, dan siap pakai untuk skala produksi maupun proyek indie (seperti pengembangan engine dan game).
+## 4. Good Intentions & Long-Term Impact
+1.  **Eliminating the AI Coding Bottleneck:** Solves the classic problem where AI agents often damage each other's files because they work sequentially or contend for whole files.
+2.  **Maximum Token Efficiency:** Cuts LLM token waste by sending only the AST fragments relevant to the active ticket (Smart Semantic Router).
+3.  **A New Standard for Agentic Collaboration:** Creates an autonomous software engineering work environment that is clean, structured, transparent, and ready for both production-scale and indie projects (such as engine and game development).
 
 ---
 
-## 5. Integrasi Simbol: knl-view Opsional + Tree-sitter Fallback
+## 5. Symbol Integration: Optional knl-view + Tree-sitter Fallback
 
-**Keputusan arsitektur:** mcp-studio **tidak meng-embed knl-view** dan **tidak memelihara fitur graph knl-view**. Tracing, module trace, PRD, decision, roasted, change-decision, AnchorDB, dan SQLite bukan scope mcp-studio—itu tetap domain knl-view bila dipakai. Yang mcp-studio butuhkan hanyalah **informasi simbol** untuk mendukung pemahaman kode dan AST-aware slicing.
+**Architectural decision:** mcp-studio **does not embed knl-view** and **does not maintain knl-view graph features**. Tracing, module trace, PRD, decisions, roasted, change-decision, AnchorDB, and SQLite are not in scope for mcp-studio—that remains knl-view's domain when it is used. What mcp-studio needs is only **symbol information** to support code understanding and AST-aware slicing.
 
-### A. Dua Sumber Simbol
+### A. Two Symbol Sources
 
-*   **knl-view jika tersedia:** Saat membutuhkan query simbol, mcp-studio mendeteksi apakah `knl-view` ada (binary di PATH atau endpoint yang dikonfigurasi). Jika ada, mcp-studio mendelegasikan query ke knl-view dan mengonsumsi output JSON-nya. Tidak ada fork, tidak ada vendor, tidak ada dependency build.
-*   **Tree-sitter sebagai fallback mandiri:** Jika `knl-view` tidak tersedia atau tidak bisa dihubungi, mcp-studio tetap berjalan penuh dengan mengekstrak simbol sendiri via tree-sitter (Zig grammar terlebih dahulu, bahasa lain dimuat on-demand).
-*   **Adapter tipis:** Kedua sumber diakses lewat satu antarmuka internal `symbolSource` dengan dua implementasi—`knlview` dan `treesitter`—sehingga tool MCP dan pemanggil lain tidak perlu tahu sumbernya.
+*   **knl-view first when installed:** When `knl-view` is detected in the environment (`PATH` or configured endpoint), mcp-studio prioritizes `knl-view` first for symbol/dependency queries and `.knowledges/` graph sync (`knl-view sources sync`), taking advantage of its mature graph engine and `.knowledges/` integration. No fork, no vendoring, no build dependency.
+*   **Tree-sitter as a standalone fallback:** If `knl-view` is not available or cannot be reached, mcp-studio continues to run fully by extracting symbols itself via tree-sitter (Rust grammar first, other languages loaded on demand).
+*   **Thin adapter:** Both sources are accessed through a single internal `symbolSource` interface with two implementations—`knlview` and `treesitter`—so MCP tools and other callers do not need to know the source.
 
-### B. Batasan
+### B. Boundaries
 
-*   Output tree-sitter hanya untuk kebutuhan internal sesi: definisi simbol, posisi/rentang, dan batas AST—bukan graph persistence, bukan pengganti knl-view.
-*   Tidak ada kegagalan keras saat knl-view tidak ada; fallback selalu tersedia.
-*   Tidak menambahkan runtime Node.js, binary eksternal wajib, atau skema database baru untuk simbol.
-*   Ketersediaan knl-view bersifat *best-effort*: jika hasilnya tidak lengkap, mcp-studio memakai fallback tree-sitter untuk simbol yang tidak ter-cover.
+*   Tree-sitter output is only for internal session needs: symbol definitions, positions/ranges, and AST boundaries—not graph persistence, not a replacement for knl-view.
+*   There is no hard failure when knl-view is absent; a fallback is always available.
+*   No Node.js runtime, no mandatory external binary, and no new database schema for symbols are added.
+*   knl-view availability is *best-effort*: if its results are incomplete, mcp-studio uses the tree-sitter fallback for symbols that are not covered.
 
 ---
 
 ## 6. Agent Interface & Configuration
 
-Permukaan konfigurasi untuk interaksi agen dan pembatasan penggunaan tool. Nilai-nilai ini menjadi input langsung bagi **Tool Call Queue** (2F) dan **Tool Call Queue Telemetry** (3D).
+The configuration surface for agent interaction and tool usage limits. These values become direct inputs to the **Tool Call Queue** (2F) and **Tool Call Queue Telemetry** (3D).
 
-| Key | Nilai / Default | Fungsi |
+| Key | Value / Default | Function |
 | --- | --- | --- |
-| `agent_interface` | `REPL` | Mode antarmuka agen; `REPL` sebagai default interaktif. |
-| `agent_logs` | aktif | Mencatat aktivitas agen dan pemanggilan tool untuk audit/debug. |
-| `line_ending` | `native` | Konvensi akhir baris saat menulis file: `lf`, `crlf`, atau `native`. |
-| `trace_lsp_communication` | `false` | Tracing lalu lintas LSP; opt-in karena mahal dan berisik. |
-| `trusted_dir_projects` | daftar | Direktori proyek yang dipercaya untuk operasi tulis/eksekusi. |
-| `ignored_paths` | daftar | Path yang dikecualikan dari scanning, indexing, dan tracing simbol. |
-| `registered_external_tool` | daftar | Tool eksternal yang terdaftar dan boleh dipanggil scheduler. |
-| `symbol_info_budget` | batas | Budget maksimum informasi simbol yang dikirim per query. |
-| `default_max_tool_answer_chars` | batas | Batas default panjang jawaban tool agar konteks tidak membengkak. |
-| `mcp_timeout` | durasi | Timeout default pemanggilan MCP sebelum dianggap `timeout`. |
+| `agent_interface` | `REPL` | Agent interface mode; `REPL` as the interactive default. |
+| `agent_logs` | enabled | Records agent activity and tool calls for audit/debug. |
+| `line_ending` | `native` | Line-ending convention when writing files: `lf`, `crlf`, or `native`. |
+| `trace_lsp_communication` | `false` | Traces LSP traffic; opt-in because it is expensive and noisy. |
+| `trusted_dir_projects` | list | Trusted project directories for write/execute operations. |
+| `ignored_paths` | list | Paths excluded from scanning, indexing, and symbol tracing. |
+| `registered_external_tool` | list | External tools that are registered and may be called by the scheduler. |
+| `symbol_info_budget` | limit | Maximum symbol information budget sent per query. |
+| `default_max_tool_answer_chars` | limit | Default limit for tool answer length so context does not bloat. |
+| `mcp_timeout` | duration | Default MCP call timeout before it is considered `timeout`. |
 
-*   **Budaya aman:** `trace_lsp_communication` default `false`, dan hanya `trusted_dir_projects` yang boleh menerima operasi mutasi.
-*   **Hemat konteks:** `symbol_info_budget` dan `default_max_tool_answer_chars` membatasi output di hulu, sebelum masuk ke queue dan telemetri.
-
----
-
-## 7. Kebutuhan Kemampuan Inti
-
-Daftar ini adalah kebutuhan produk yang ditulis independen—bukan salinan kode, konfigurasi, atau dokumentasi pihak lain. Fokus pada kapabilitas yang paling berdampak.
-
-1.  **Editing berbasis simbol:** Perubahan diarahkan ke unit simbol (fungsi, struct, method), bukan nomor baris. Termasuk mengganti isi simbol serta menyisipkan kode sebelum/sesudahnya.
-2.  **Keamanan berbasis referensi:** Sebelum rename atau hapus, sistem memeriksa seluruh referensi. Operasi destruktif ditolak bila simbol masih digunakan.
-3.  **Komposisi operasi dalam satu permintaan:** Beberapa langkah dapat dijalankan sekaligus, dan hanya hasil akhir yang masuk konteks agen. Ini mengurangi jumlah tool call dan beban antrean.
-4.  **Pengungkapan bertahap dan pembatasan output:** Daftar kemampuan tersedia di awal; detail diambil sesuai kebutuhan. Ukuran informasi simbol dan jawaban tool dibatasi agar konteks tetap ramping.
-5.  **Memori proyek:** Catatan Markdown yang dapat dibaca manusia, dengan scope proyek dan global, referensi antar-catatan yang tetap konsisten, serta onboarding sekali per proyek untuk mencatat struktur, build, dan test.
+*   **Safe by default:** `trace_lsp_communication` defaults to `false`, and only `trusted_dir_projects` may receive mutation operations.
+*   **Context-efficient:** `symbol_info_budget` and `default_max_tool_answer_chars` limit output upstream, before it enters the queue and telemetry.
 
 ---
 
-## 8. Potensi sebagai MCP Proxy/Gateway
+## 7. Core Capability Requirements
 
-MCP Studio berpotensi menjadi **satu pintu masuk** untuk banyak server MCP, sehingga klien tidak perlu tahu topologi di belakangnya. Ini berbeda dari prinsip *zero external proxy dependency*: mcp-studio tidak membutuhkan proxy eksternal, tetapi dapat berperan sebagai gateway itu sendiri.
+This list states product requirements independently—it is not a copy of code, configuration, or third-party documentation. The focus is on the most impactful capabilities.
 
-*   **Agregasi & routing:** Menggabungkan beberapa upstream MCP menjadi satu endpoint, dengan routing berdasarkan agen, tenant, tiket, atau scope.
-*   **Auth & kebijakan di edge:** Verifikasi token, allowlist/denylist tool, pembatasan scope, dan redaksi secret sebelum request diteruskan ke upstream.
-*   **Kontrol trafik:** Memanfaatkan Tool Call Queue untuk rate limit, prioritas, fairness, backpressure, dan kuota per agen maupun per upstream.
-*   **Observability terpusat:** Metrik, log, dan audit trail per upstream—latensi, error rate, retry, dan volume pemanggilan tool.
-*   **Resiliensi:** Timeout, retry terbatas, circuit breaker, health check, serta failover/fallback antar upstream.
-*   **Kompatibilitas protokol:** Menjembatani stdio, SSE, dan HTTP/streamable, sekaligus menyeragamkan schema dan namespace tool.
-*   **Efisiensi & isolasi:** Caching aman untuk panggilan read-only, idempotensi untuk mencegah efek ganda, dan batas akses per upstream/agen.
+1.  **Symbol-based editing:** Changes are directed at symbol units (functions, structs, methods), not line numbers. This includes replacing a symbol's body and inserting code before/after it.
+2.  **Reference-based safety:** Before rename or delete, the system checks all references. Destructive operations are rejected if the symbol is still in use.
+3.  **Operation composition in a single request:** Multiple steps can be executed at once, and only the final result enters the agent's context. This reduces the number of tool calls and queue load.
+4.  **Progressive disclosure and output limiting:** The list of capabilities is available up front; details are fetched as needed. Symbol information size and tool answer length are limited so context stays lean.
+5.  **Project memory:** Human-readable Markdown notes, with project and global scope, cross-note references that remain consistent, and a one-time per-project onboarding step to record structure, build, and tests.
+
+---
+
+## 8. Potential as an MCP Proxy/Gateway
+
+MCP Studio has the potential to become a **single entry point** for multiple MCP servers, so clients do not need to know the topology behind it. This is different from the *zero external proxy dependency* principle: mcp-studio does not require an external proxy, but it can act as that gateway itself.
+
+*   **Aggregation & routing:** Combines multiple upstream MCP servers into a single endpoint, with routing based on agent, tenant, ticket, or scope.
+*   **Edge auth & policy:** Token verification, tool allowlist/denylist, scope restrictions, and secret redaction before requests are forwarded upstream.
+*   **Traffic control:** Uses the Tool Call Queue for rate limiting, priority, fairness, backpressure, and quotas per agent and per upstream.
+*   **Centralized observability:** Metrics, logs, and audit trails per upstream—latency, error rate, retries, and tool call volume.
+*   **Resilience:** Timeouts, limited retries, circuit breaker, health checks, and failover/fallback across upstreams.
+*   **Protocol compatibility:** Bridges stdio, SSE, and HTTP/streamable, while normalizing tool schemas and namespaces.
+*   **Efficiency & isolation:** Safe caching for read-only calls, idempotency to prevent double effects, and access limits per upstream/agent.
 
 ---
 
 ## 9. Multi-Port, Multi-Project
 
-Satu instance mcp-studio dapat membuka **lebih dari satu port**, masing-masing terikat ke proyek dan identitas yang berbeda.
+A single mcp-studio instance can open **more than one port**, each bound to a different project and identity.
 
-*   **Banyak listener dalam satu proses:** Setiap listener memiliki `port`, `host`, dan `project path` sendiri; default tetap satu listener agar kompatibel.
-*   **Konfigurasi per listener:** Title/branding, token dan scope auth, daftar upstream, batas queue, backend simbol, serta `ignored_paths` ditentukan terpisah per listener.
-*   **Isolasi state:** Antrean, metrik, memori, virtual buffer, dan direktori tepercaya per listener tidak saling bocor.
-*   **Identitas jelas:** Endpoint root/health menampilkan title dan proyek aktif, sehingga klien tahu sedang terhubung ke proyek mana.
-*   **Lifecycle mandiri:** Start/stop/reload per listener; port bentrok terdeteksi dan dapat fallback ke port bebas.
-*   **Operasional:** Health check, log, dan audit per listener; dashboard dapat menampilkan seluruh listener beserta statusnya.
+*   **Multiple listeners in one process:** Each listener has its own `port`, `host`, and `project path`; the default remains a single listener for compatibility.
+*   **Per-listener configuration:** Title/branding, auth token and scope, upstream list, queue limits, symbol backend, and `ignored_paths` are configured separately per listener.
+*   **State isolation:** Queue, metrics, memory, virtual buffers, and trusted directories per listener do not leak into one another.
+*   **Clear identity:** The root/health endpoint displays the title and active project, so clients know which project they are connected to.
+*   **Independent lifecycle:** Start/stop/reload per listener; port conflicts are detected and can fall back to a free port.
+*   **Operational:** Health checks, logs, and audit per listener; the dashboard can display all listeners along with their status.
 
 ---
 
 ## 10. GUI & Dashboard
 
-*   **Web dashboard lokal:** GUI utama berupa web app yang disajikan langsung oleh server Zig. Aset di-embed ke dalam binary, jadi tidak ada runtime Node.js dan tidak ada CDN.
-*   **Frontend ringan:** HTML/CSS/JS dengan komponen ringan (vanilla/Web Components atau Preact). Build dilakukan saat kompilasi; hasil akhirnya aset statis.
-*   **Live update:** Metrik, antrean, dan log diperbarui lewat SSE/WebSocket, dengan polling sebagai fallback.
-*   **Halaman inti:** Queue & tool calls, telemetry, logs, listeners/projects, konfigurasi, serta status upstream.
-*   **TUI opsional:** Untuk lingkungan headless/SSH tanpa browser.
-*   **Desktop opsional:** Pembungkus webview bila suatu saat dibutuhkan aplikasi native, tanpa mengubah inti server.
+*   **Local web dashboard:** The main GUI is a web app served directly by the Rust server. Assets are embedded into the binary, so there is no Node.js runtime and no CDN.
+*   **Lightweight frontend:** HTML/CSS/JS with lightweight components (vanilla/Web Components or Preact). The build happens at compile time; the final result is static assets.
+*   **Live updates:** Metrics, queue, and logs are updated via SSE, with polling as a fallback.
+*   **Core pages:** Queue & tool calls, telemetry, logs, listeners/projects, configuration, and upstream status.
+*   **Optional TUI:** For headless/SSH environments without a browser.
+*   **Optional desktop:** A webview wrapper if a native app is ever needed, without changing the server core.
 
 ```

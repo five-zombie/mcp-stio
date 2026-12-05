@@ -1,11 +1,11 @@
-//! Editing berbasis simbol (T-2.6 replace/insert, T-2.7 rename/delete, F2d):
-//! menerjemahkan operasi simbol menjadi `BlockEdit` trunk-relatif yang
-//! dikonsumsi stitcher/commit pipeline.
+//! Symbol-based editing (T-2.6 replace/insert, T-2.7 rename/delete, F2d):
+//! translates symbol operations into trunk-relative `BlockEdit`s consumed by
+//! the stitcher/commit pipeline.
 //!
-//! Murni terhadap AST trunk (tanpa I/O, tanpa menulis disk). Rebase/deteksi
-//! konflik ditangani stitcher. Catatan MVP: pencarian referensi memakai nama
-//! sederhana; simbol method berkualifikasi (`Type::method`) memakai segmen
-//! terakhirnya.
+//! Pure against the trunk AST (no I/O, no disk writes). Rebase/conflict
+//! detection is handled by the stitcher. MVP note: reference search uses the
+//! simple name; a qualified method symbol (`Type::method`) uses its last
+//! segment.
 
 use std::fmt;
 
@@ -13,14 +13,14 @@ use mcp_studio_ast_engine::{Symbol, definition_name_range, find_references, list
 
 use super::stitcher::BlockEdit;
 
-/// Titik sisip relatif unit.
+/// Insertion point relative to a unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InsertPosition {
     Before,
     After,
 }
 
-/// Error bertipe operasi simbol.
+/// Typed symbol-operation error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SymbolEditError {
     NotFound { symbol: String },
@@ -33,18 +33,18 @@ pub enum SymbolEditError {
 impl fmt::Display for SymbolEditError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            SymbolEditError::NotFound { symbol } => write!(f, "simbol '{symbol}' tidak ditemukan"),
+            SymbolEditError::NotFound { symbol } => write!(f, "symbol '{symbol}' not found"),
             SymbolEditError::Ambiguous { symbol, count } => {
-                write!(f, "simbol '{symbol}' ambigu ({count} definisi)")
+                write!(f, "symbol '{symbol}' is ambiguous ({count} definitions)")
             }
             SymbolEditError::ReferencesExist { symbol, count } => write!(
                 f,
-                "simbol '{symbol}' masih dipakai {count} referensi; hapus butuh force eksplisit"
+                "symbol '{symbol}' is still referenced {count} time(s); deletion requires explicit force"
             ),
             SymbolEditError::InvalidName { name } => {
-                write!(f, "nama '{name}' tidak valid untuk rename")
+                write!(f, "name '{name}' is not valid for rename")
             }
-            SymbolEditError::Ast(m) => write!(f, "parse AST gagal: {m}"),
+            SymbolEditError::Ast(m) => write!(f, "AST parse failed: {m}"),
         }
     }
 }
@@ -55,17 +55,17 @@ fn ast(e: mcp_studio_ast_engine::AstError) -> SymbolEditError {
     SymbolEditError::Ast(e.to_string())
 }
 
-/// Identitas unit untuk blok kontrak stitch.
+/// Unit identity for the stitch contract block.
 fn unit_key(name: &str) -> String {
     format!("sym::{name}")
 }
 
-/// Nama sederhana untuk pencarian referensi (buang kualifikasi `Type::`).
+/// Simple name for reference lookup (strips `Type::` qualification).
 fn search_name(name: &str) -> &str {
     name.rsplit("::").next().unwrap_or(name)
 }
 
-/// Simbol exact-name yang unik di berkas.
+/// An exact-name symbol that is unique in the file.
 fn resolve_unique(trunk: &str, symbol: &str) -> Result<Symbol, SymbolEditError> {
     let matches: Vec<Symbol> = list_symbols(trunk)
         .map_err(ast)?
@@ -138,7 +138,7 @@ fn is_keyword(s: &str) -> bool {
     )
 }
 
-/// Ganti seluruh isi unit `symbol` dengan `new_content`.
+/// Replace the entire contents of unit `symbol` with `new_content`.
 pub fn plan_replace(
     trunk: &str,
     symbol: &str,
@@ -155,7 +155,7 @@ pub fn plan_replace(
     })
 }
 
-/// Sisipkan `text` tepat sebelum/sesudah unit `symbol`.
+/// Insert `text` immediately before/after unit `symbol`.
 pub fn plan_insert(
     trunk: &str,
     symbol: &str,
@@ -177,7 +177,7 @@ pub fn plan_insert(
     })
 }
 
-/// Hapus unit `symbol`; ditolak bila masih direferensikan kecuali `force`.
+/// Delete unit `symbol`; rejected if still referenced unless `force` is set.
 pub fn plan_delete(
     trunk: &str,
     symbol: &str,
@@ -201,8 +201,8 @@ pub fn plan_delete(
     })
 }
 
-/// Rename definisi `old` → `new` dan perbarui seluruh referensinya. Menolak
-/// nama tidak valid/kata kunci atau simbol yang ambigu.
+/// Rename definition `old` → `new` and update all of its references. Rejects
+/// an invalid/keyword name or an ambiguous symbol.
 pub fn plan_rename(
     trunk: &str,
     old: &str,
@@ -255,16 +255,16 @@ mod tests {
     }
 
     #[test]
-    fn replace_isi_unit() {
+    fn replace_content_unit() {
         let new = "pub fn add(a: i32, b: i32) -> i32 { a + b + 1 }";
         let e = plan_replace(TRUNK, "add", new, "t1").unwrap();
         let out = apply(TRUNK, &[e]);
         assert!(out.contains(new));
-        assert!(out.contains("fn helper()"), "unit lain tidak tersentuh");
+        assert!(out.contains("fn helper()"), "other units are untouched");
     }
 
     #[test]
-    fn insert_sebelum_dan_sesudah() {
+    fn insert_before_and_after() {
         let before =
             plan_insert(TRUNK, "add", InsertPosition::Before, "// header\n", "t1").unwrap();
         assert!(apply(TRUNK, &[before]).starts_with("// header\n"));
@@ -281,32 +281,32 @@ mod tests {
         assert!(out.contains("fn extra() {}"));
         assert!(
             out.find("fn extra").unwrap() > out.find("fn helper").unwrap(),
-            "extra disisip setelah helper"
+            "extra inserted after helper"
         );
     }
 
     #[test]
-    fn delete_ditolak_bila_masih_dipakai() {
+    fn delete_rejected_while_still_in_use() {
         let err = plan_delete(TRUNK, "add", false, "t1").unwrap_err();
         assert!(matches!(
             err,
             SymbolEditError::ReferencesExist { count: 1, .. }
         ));
 
-        // force → diizinkan.
+        // force → allowed.
         let e = plan_delete(TRUNK, "add", true, "t1").unwrap();
         let out = apply(TRUNK, &[e]);
         assert!(!out.contains("fn add"));
 
-        // tanpa referensi → boleh tanpa force.
+        // no references → allowed without force.
         let e = plan_delete(TRUNK, "helper", false, "t1").unwrap();
         assert!(!apply(TRUNK, &[e]).contains("fn helper"));
     }
 
     #[test]
-    fn rename_memperbarui_definisi_dan_referensi() {
+    fn rename_updates_definition_and_references() {
         let edits = plan_rename(TRUNK, "add", "plus", "t1").unwrap();
-        assert_eq!(edits.len(), 2, "nama + 1 referensi");
+        assert_eq!(edits.len(), 2, "name + 1 reference");
         let out = apply(TRUNK, &edits);
         assert!(out.contains("fn plus(a: i32, b: i32)"));
         assert!(out.contains("plus(1, 2)"));
@@ -314,7 +314,7 @@ mod tests {
     }
 
     #[test]
-    fn rename_menolak_ambigu_dan_nama_invalid() {
+    fn rename_rejects_ambiguous_and_invalid_name() {
         let dup = "fn dup() {}\nfn dup() {}\n";
         let err = plan_rename(dup, "dup", "x", "t1").unwrap_err();
         assert!(matches!(err, SymbolEditError::Ambiguous { count: 2, .. }));
@@ -334,7 +334,7 @@ mod tests {
     }
 
     #[test]
-    fn simbol_tidak_ditemukan() {
+    fn symbol_not_found() {
         assert!(matches!(
             plan_replace(TRUNK, "missing", "x", "t1").unwrap_err(),
             SymbolEditError::NotFound { .. }

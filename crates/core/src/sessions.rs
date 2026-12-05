@@ -1,11 +1,11 @@
-//! Sesi MCP in-memory (T-0.4): id acak 32-hex, TTL idle.
+//! In-memory MCP sessions (T-0.4): random 32-hex id, idle TTL.
 //!
-//! Sesi memang state memori — mati saat restart; klien MCP melakukan
-//! handshake ulang (lihat docs/mcp-protocol.md). Persistance sesi
-//! tidak direncanakan (D7: queue juga tidak direplay).
+//! A session is indeed memory state — it dies on restart; the MCP client performs
+//! a fresh handshake (see docs/mcp-protocol.md). Session persistence is
+//! not planned (D7: the queue is not replayed either).
 //!
-//! Setiap sesi membawa `binding` (`workspace_id:subject` token pembuatnya, F3c)
-//! agar session tidak dapat dipakai lintas workspace/token.
+//! Each session carries a `binding` (`workspace_id:subject` of the token that created it, F3c)
+//! so a session cannot be used across workspaces/tokens.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -15,7 +15,7 @@ struct Entry {
     binding: String,
 }
 
-/// Batas atas sesi MCP aktif in-memory untuk mencegah memory growth tak terbatas.
+/// Upper bound on in-memory active MCP sessions to prevent unbounded memory growth.
 pub const MAX_SESSIONS: usize = 4096;
 
 pub struct Sessions {
@@ -31,8 +31,8 @@ impl Sessions {
         }
     }
 
-    /// Buat sesi baru; id acak 32-hex. `binding` = identitas workspace+token.
-    /// Memangkas sesi kedaluwarsa dan menegakkan batas `MAX_SESSIONS` (evict terlama).
+    /// Create a new session; random 32-hex id. `binding` = workspace+token identity.
+    /// Trims expired sessions and enforces the `MAX_SESSIONS` limit (evicts oldest).
     pub fn create_bound(&self, now_ms: i64, binding: &str) -> String {
         let mut bytes = [0u8; 16];
         rand::RngCore::fill_bytes(&mut rand::rng(), &mut bytes);
@@ -60,8 +60,8 @@ impl Sessions {
         id
     }
 
-    /// Validasi + perpanjang sesi; false bila tidak ada, kedaluwarsa, atau
-    /// binding tidak cocok (workspace/token berbeda).
+    /// Validate + extend a session; false if missing, expired, or
+    /// binding does not match (different workspace/token).
     pub fn touch_bound(&self, id: &str, binding: &str, now_ms: i64) -> bool {
         let mut map = crate::lock(&self.map);
         match map.get(id) {
@@ -94,34 +94,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn create_dan_touch() {
+    fn create_and_touch() {
         let s = Sessions::new(30_000);
         let id = s.create_bound(1000, "ws:token");
         assert_eq!(id.len(), 32);
         assert_eq!(s.count(), 1);
         assert!(s.touch_bound(&id, "ws:token", 2000));
-        assert!(!s.touch_bound("tidak-ada", "ws:token", 2000));
+        assert!(!s.touch_bound("does-not-exist", "ws:token", 2000));
     }
 
     #[test]
-    fn sesi_kedaluwarsa_ditolak_dan_dihapus() {
+    fn session_expired_rejected_and_deleted() {
         let s = Sessions::new(100);
         let id = s.create_bound(1000, "ws:token");
         assert!(!s.touch_bound(&id, "ws:token", 2000)); // 1000ms > ttl 100ms
-        assert_eq!(s.count(), 0); // dihapus saat dicek
+        assert_eq!(s.count(), 0); // removed when checked
     }
 
     #[test]
-    fn binding_beda_ditolak() {
+    fn different_binding_rejected() {
         let s = Sessions::new(30_000);
         let id = s.create_bound(1000, "ws:a");
-        // token/workspace lain tidak boleh memakai sesi ini
+        // another token/workspace must not use this session
         assert!(!s.touch_bound(&id, "ws:b", 1100));
         assert_eq!(s.count(), 0);
     }
 
     #[test]
-    fn id_unik() {
+    fn id_unique() {
         let s = Sessions::new(60_000);
         let a = s.create_bound(1, "x");
         let b = s.create_bound(1, "x");

@@ -1,8 +1,8 @@
-//! HTTP/1.1 server minimal (T-0.4/T-0.5) di atas std.Io (Zig 0.17).
+//! Minimal HTTP/1.1 server (T-0.4/T-0.5) on top of std.Io (Zig 0.17).
 //!
-//! Sengaja tidak memakai std.http: kebutuhan Fase 0 kecil (request line +
-//! headers + body berbatas) dan kontrol penuh lebih penting. Aturan dari
-//! mcp-protocol.md: batas body, header divalidasi, error selalu eksplisit.
+//! Intentionally does not use std.http: Phase 0 needs are small (request line +
+//! headers + bounded body) and full control matters more. Rules from
+//! mcp-protocol.md: body limit, headers validated, errors always explicit.
 
 const std = @import("std");
 const logmod = @import("log.zig");
@@ -21,7 +21,7 @@ pub const Header = struct {
 pub const Request = struct {
     method: []const u8,
     target: []const u8,
-    path: []const u8, // target tanpa query string
+    path: []const u8, // target without query string
     headers: []const Header,
     body: []const u8,
 
@@ -54,7 +54,7 @@ pub const Server = struct {
     max_body: usize,
     logger: *logmod.Logger,
 
-    /// Bind; port 0 = ephemeral (dipakai test).
+    /// Bind; port 0 = ephemeral (used by tests).
     pub fn bind(
         ctx: iox.Ctx,
         host: []const u8,
@@ -82,11 +82,11 @@ pub const Server = struct {
         return self.tcp.ctx.io;
     }
 
-    /// Loop accept; thread-per-connection. Tidak pernah kembali.
+    /// Accept loop; one thread per connection. Never returns.
     pub fn serve(self: *Server) noreturn {
         while (true) {
             const conn = self.tcp.accept() catch |e| {
-                self.logger.err("accept gagal", &.{logmod.field("error", @errorName(e))});
+                self.logger.err("accept failed", &.{logmod.field("error", @errorName(e))});
                 self.tcp.ctx.sleepMs(50);
                 continue;
             };
@@ -101,7 +101,7 @@ pub const Server = struct {
     fn connWorker(self: *Server, conn: iox.Conn) void {
         defer conn.close();
 
-        // Timeout recv agar thread tidak menggantung selamanya (posix masih ada).
+        // Recv timeout so the thread does not hang forever (posix still around).
         const tv = std.posix.timeval{ .sec = RECV_TIMEOUT_SECS, .usec = 0 };
         std.posix.setsockopt(conn.stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
 
@@ -110,7 +110,7 @@ pub const Server = struct {
                 error.HttpPayloadTooLarge => self.respondSimple(conn, 413, "payload too large"),
                 error.HttpBadRequest => self.respondSimple(conn, 400, "bad request"),
                 error.ConnectionResetByPeer, error.ConnectionTimedOut => {},
-                else => self.logger.err("conn gagal", &.{logmod.field("error", @errorName(e))}),
+                else => self.logger.err("conn failed", &.{logmod.field("error", @errorName(e))}),
             }
         };
     }
@@ -126,7 +126,7 @@ pub const Server = struct {
         defer response_arena.deinit();
 
         const res = self.handler(self.ctx, response_arena.allocator(), &parsed.req) catch |e| {
-            self.logger.err("handler gagal", &.{
+            self.logger.err("handler failed", &.{
                 logmod.field("error", @errorName(e)),
                 logmod.field("code", errors.code(e)),
                 logmod.field("path", parsed.req.path),
@@ -155,7 +155,7 @@ pub const ParsedRequest = struct {
     arena: std.heap.ArenaAllocator,
 };
 
-/// Baca + parse satu HTTP request. Semua byte request milik arena.
+/// Read + parse one HTTP request. All request bytes are owned by the arena.
 pub fn readRequest(io: std.Io, stream: std.Io.net.Stream, parent: std.mem.Allocator, max_body: usize) !ParsedRequest {
     var arena_state = std.heap.ArenaAllocator.init(parent);
     errdefer arena_state.deinit();
@@ -178,7 +178,7 @@ pub fn readRequest(io: std.Io, stream: std.Io.net.Stream, parent: std.mem.Alloca
         const prev = head_len;
         head_len += n;
 
-        // cari \r\n\r\n (mulai 3 byte sebelum area baru agar tidak terlewat)
+        // find \r\n\r\n (start 3 bytes before the new area so it is not missed)
         const search_start = if (prev >= 3) prev - 3 else 0;
         if (std.mem.indexOf(u8, head_buf[search_start..head_len], "\r\n\r\n")) |idx| {
             terminator = search_start + idx;
@@ -210,7 +210,7 @@ pub fn readRequest(io: std.Io, stream: std.Io.net.Stream, parent: std.mem.Alloca
         header_count += 1;
     }
 
-    // Re-slice header ke salinan arena (head_buf adalah stack milik fungsi ini).
+    // Re-slice headers into an arena copy (head_buf is this function's stack buffer).
     const head_copy = try arena.dupe(u8, head);
     const req_headers = try arena.alloc(Header, header_count);
     for (headers_buf[0..header_count], 0..) |h, i| {
@@ -313,13 +313,13 @@ const TestPair = struct {
         return .{ .a_fd = fds[0], .b_fd = fds[1] };
     }
 
-    /// Stream untuk fd; address unused (tidak pernah dibaca di jalur ini).
+    /// Stream for fd; address unused (never read in this path).
     fn streamOf(fd: c_int) std.Io.net.Stream {
         return .{ .socket = .{ .handle = fd, .address = undefined } };
     }
 };
 
-test "parse request sederhana dengan body" {
+test "parse simple request with body" {
     const io = std.testing.io;
     const pair = try TestPair.make();
     defer {
@@ -343,10 +343,10 @@ test "parse request sederhana dengan body" {
     try std.testing.expectEqualStrings("{\"x\":1}", req.body);
     try std.testing.expectEqualStrings("abc123", req.header("Mcp-Session-Id").?);
     try std.testing.expectEqualStrings("application/json", req.header("content-TYPE").?); // case-insensitive
-    try std.testing.expect(req.header("Tidak-Ada") == null);
+    try std.testing.expect(req.header("Missing") == null);
 }
 
-test "parse request tanpa body dan path tanpa query" {
+test "parse request without body and path without query" {
     const io = std.testing.io;
     const pair = try TestPair.make();
     defer {
@@ -368,7 +368,7 @@ test "parse request tanpa body dan path tanpa query" {
     try std.testing.expectEqual(@as(usize, 0), parsed.req.body.len);
 }
 
-test "content-length melebihi batas ditolak" {
+test "content-length over limit is rejected" {
     const io = std.testing.io;
     const pair = try TestPair.make();
     defer {

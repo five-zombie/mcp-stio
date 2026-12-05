@@ -1,4 +1,4 @@
-//! Observability, audit trail, live SSE stream, dan TUI snapshot headless
+//! Observability, audit trail, live SSE stream, and headless TUI snapshot
 //! (F4d: T-4.10–T-4.13; docs/control-plane-api.md §5.8, features/observability.md).
 
 use std::convert::Infallible;
@@ -25,7 +25,7 @@ use mcp_studio_storage::accounts::{self, AuditFilter};
 use mcp_studio_storage::operations::{self, OperationError};
 use mcp_studio_storage::workspaces;
 
-/// Redaksi rekursif seluruh key sensitif dalam JSON metadata audit/log (T-4.11).
+/// Recursively redact all sensitive keys in audit/log JSON metadata (T-4.11).
 pub fn redact_json_value(v: &mut Value) {
     match v {
         Value::Object(map) => {
@@ -63,16 +63,10 @@ fn ensure_workspace(state: &SharedState, id: &str) -> Result<workspaces::Workspa
             ApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal_error",
-                "kesalahan database",
+                "database error",
             )
         })?
-        .ok_or_else(|| {
-            ApiError::new(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                "workspace tidak ditemukan",
-            )
-        })
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "workspace not found"))
 }
 
 // ---------------------------------------------------------------- T-4.10 Metrics / Queue / Tools / Logs
@@ -177,6 +171,18 @@ pub async fn workspace_metrics(
                 "frozen_tickets": frozen_tickets,
                 "unfinished_tickets": unfinished_tickets,
             },
+            "delta_efficiency": {
+                "patch_ops": m.patch_ops,
+                "avg_patch_bytes": m.total_patch_bytes.checked_div(m.patch_ops).unwrap_or(0),
+                "avg_target_file_bytes": m.total_target_file_bytes.checked_div(m.patch_ops).unwrap_or(0),
+                "delta_efficiency_ratio": if m.total_target_file_bytes > 0 {
+                    let saved = m.total_target_file_bytes.saturating_sub(m.total_patch_bytes);
+                    ((saved as f64 / m.total_target_file_bytes as f64) * 10_000.0).round() / 10_000.0
+                } else {
+                    0.0
+                },
+                "estimated_tokens_saved": m.total_target_file_bytes.saturating_sub(m.total_patch_bytes) / 4,
+            },
             "control_plane": {
                 "status": rt.as_ref().map(|r| r.status.as_str()).unwrap_or("stopped"),
                 "preferred_port": ws.preferred_port,
@@ -214,7 +220,7 @@ pub async fn workspace_queue(
                 ApiError::new(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "internal_error",
-                    "gagal membaca queue",
+                    "failed to read queue",
                 )
             })?;
         let rows = stmt
@@ -243,7 +249,7 @@ pub async fn workspace_queue(
                 ApiError::new(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "internal_error",
-                    "gagal membaca queue",
+                    "failed to read queue",
                 )
             })?;
         rows.filter_map(Result::ok).collect()
@@ -299,11 +305,14 @@ pub async fn workspace_logs(
 ) -> Result<Response, ApiError> {
     let now = now_ms();
     session_from(&state, &headers, now)?;
-    let _ws = ensure_workspace(&state, &id)?;
+    let ws = ensure_workspace(&state, &id)?;
 
     let min_level = q.level.as_deref().and_then(Level::parse);
     let limit = q.limit.unwrap_or(100).clamp(1, 500);
-    let entries = state.control.logger.recent(min_level, limit);
+    let entries = state
+        .control
+        .logger
+        .recent_for_workspace(&ws.id, min_level, limit);
 
     let data: Vec<Value> = entries
         .into_iter()
@@ -326,7 +335,38 @@ pub async fn workspace_logs(
     Ok(Json(json!({ "data": data })).into_response())
 }
 
-/// `DELETE /api/v1/operations/{id}` — batalkan operasi bila masih `queued`.
+/// `GET /api/v1/workspaces/{id}/requests` — latest captured HTTP requests (max 20 newest).
+pub async fn workspace_requests(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    session_from(&state, &headers, now)?;
+    let ws = ensure_workspace(&state, &id)?;
+    let entries = state.control.request_traces.recent(&ws.id);
+    Ok(Json(json!({
+        "data": entries,
+        "meta": { "max_items": crate::logging::MAX_WORKSPACE_REQUEST_TRACES },
+    }))
+    .into_response())
+}
+
+/// `DELETE /api/v1/workspaces/{id}/requests` — clear captured HTTP request traces for this workspace.
+pub async fn workspace_requests_clear(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+    let ws = ensure_workspace(&state, &id)?;
+    state.control.request_traces.clear(&ws.id);
+    Ok(Json(json!({ "data": { "cleared": true } })).into_response())
+}
+
+/// `DELETE /api/v1/operations/{id}` — cancel an operation while it is still `queued`.
 pub async fn operations_cancel(
     State(state): State<SharedState>,
     Path(id): Path<String>,
@@ -338,25 +378,21 @@ pub async fn operations_cancel(
 
     let conn = mcp_studio_core::lock(&state.runtime.db);
     operations::cancel(conn.conn(), &id, now).map_err(|e| match e {
-        OperationError::NotFound => ApiError::new(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "operasi tidak ditemukan",
-        ),
+        OperationError::NotFound => {
+            ApiError::new(StatusCode::NOT_FOUND, "not_found", "operation not found")
+        }
         OperationError::InvalidState => ApiError::new(
             StatusCode::CONFLICT,
             "invalid_state",
-            "hanya operasi berstatus queued yang dapat dibatalkan",
+            "only operations with queued status can be cancelled",
         ),
-        OperationError::Busy(_) => ApiError::new(
-            StatusCode::CONFLICT,
-            "workspace_busy",
-            "workspace sedang sibuk",
-        ),
+        OperationError::Busy(_) => {
+            ApiError::new(StatusCode::CONFLICT, "workspace_busy", "workspace is busy")
+        }
         OperationError::Db(_) => ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_error",
-            "kesalahan database operasi",
+            "operation database error",
         ),
     })?;
 
@@ -397,7 +433,7 @@ pub async fn audit_list(
             ApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal_error",
-                "gagal membaca audit_log",
+                "failed to read audit_log",
             )
         })?
     };
@@ -432,8 +468,8 @@ pub async fn audit_list(
 
 #[derive(Deserialize, Default)]
 pub struct EventsQuery {
-    /// Bila `true`, kirim satu burst snapshot (`status` + `metric` + `queue`)
-    /// lalu tutup stream (berguna untuk pengujian & fallback polling).
+    /// When `true`, send a single burst snapshot (`status` + `metric` + `queue`)
+    /// then close the stream (useful for testing & polling fallback).
     #[serde(default)]
     pub once: bool,
 }
@@ -469,6 +505,7 @@ struct LiveEventsStream {
     state: SharedState,
     once: bool,
     sent_initial: bool,
+    event_rx: tokio::sync::mpsc::Receiver<(String, String)>,
     interval: Pin<Box<tokio::time::Interval>>,
 }
 
@@ -485,6 +522,10 @@ impl Stream for LiveEventsStream {
         if self.once {
             return Poll::Ready(None);
         }
+        if let Poll::Ready(Some((ev_name, data))) = self.event_rx.poll_recv(cx) {
+            let ev = Event::default().event(ev_name).data(data);
+            return Poll::Ready(Some(Ok(ev)));
+        }
         match self.interval.as_mut().poll_tick(cx) {
             Poll::Ready(_) => {
                 let snap = build_live_snapshot(&self.state);
@@ -496,7 +537,7 @@ impl Stream for LiveEventsStream {
     }
 }
 
-/// `GET /api/v1/events` — SSE live dashboard (< 1 detik update; fallback polling di UI).
+/// `GET /api/v1/events` — SSE live dashboard (< 1 second updates; polling fallback in the UI).
 pub async fn live_events(
     State(state): State<SharedState>,
     headers: HeaderMap,
@@ -505,6 +546,7 @@ pub async fn live_events(
     let now = now_ms();
     session_from(&state, &headers, now)?;
 
+    let event_rx = state.control.subscribe_events();
     let mut interval = tokio::time::interval(Duration::from_millis(750));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -512,6 +554,7 @@ pub async fn live_events(
         state,
         once: q.once,
         sent_initial: false,
+        event_rx,
         interval: Box::pin(interval),
     };
 
@@ -524,7 +567,7 @@ pub async fn live_events(
 
 // ---------------------------------------------------------------- T-4.13 Headless TUI snapshot
 
-/// Ringkasan terminal untuk mode headless/SSH (`mcp-studio --status`).
+/// Terminal summary for headless/SSH mode (`mcp-studio --status`).
 pub fn render_tui_snapshot(db: &mcp_studio_storage::db::Db, now: i64) -> String {
     let c = db.conn();
     let ws_list = workspaces::list(c).unwrap_or_default();
@@ -631,13 +674,14 @@ mod tests {
         let db_path = dir.join("t.db");
         let db = mcp_studio_storage::db::Db::open(&db_path).unwrap();
         mcp_studio_storage::db::migrate(&db, &db_path, &dir.join("b"), 1).unwrap();
+        mcp_studio_storage::db::seed_dev_workspace(db.conn()).unwrap();
         let rt = ToolRuntime::new(db, 60_000);
         rt.start_queue();
         let cfg = Config::default();
         let logger = Arc::new(Logger::new(Level::Info));
         let state = http::build_state(&cfg, &dir.to_string_lossy(), rt, Some("tok-1"), logger);
 
-        let h = accounts::hash_password("kobar-kuat-2026").unwrap();
+        let h = accounts::hash_password("strong-pass-2026").unwrap();
         let (tok, csrf) = {
             let db = mcp_studio_core::lock(&state.runtime.db);
             accounts::create_user(db.conn(), "admin", "Admin", &h, 10).unwrap();
@@ -669,7 +713,7 @@ mod tests {
     }
 
     #[test]
-    fn redaksi_secret_di_audit_dan_ring_log() {
+    fn secret_redaction_in_audit_and_ring_log() {
         let mut v = json!({
             "user": "admin",
             "password": "plain-password",
@@ -688,10 +732,10 @@ mod tests {
 
         let logger = Logger::new(Level::Info);
         logger.info(
-            "uji log",
+            "test log",
             &[
                 crate::logging::field("workspace", "dev"),
-                crate::logging::field("setup_token", "rahasia-123"),
+                crate::logging::field("setup_token", "secret-123"),
             ],
         );
         let logs = logger.recent(Some(Level::Info), 5);
@@ -704,21 +748,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn f4d_metrics_queue_tools_logs_audit_sse_cancel_dan_tui() {
+    async fn f4d_metrics_queue_tools_logs_audit_sse_cancel_and_tui() {
         let (dir, state, cookie, csrf) = setup_state();
         let ws_id = mcp_studio_storage::tickets::DEFAULT_WORKSPACE;
 
-        // Jalankan satu tool call agar metrics + queue terisi
+        // Run one tool call so metrics + queue get populated
         let _ = state
             .runtime
             .call(
                 "agent-obs",
-                &json!({ "name": "ticket.create", "arguments": { "title": "Pantau Metrik" } }),
+                &json!({
+                    "name": "ticket.create",
+                    "arguments": {
+                        "title": "Monitor Metrics",
+                        "knowledge_refs": [".knowledges/plan.md"]
+                    }
+                }),
             )
             .await
             .unwrap();
 
-        // Sisipkan 2 entri audit (satu membawa field secret untuk uji redaksi) + 1 operasi queued
+        // Insert 2 audit entries (one carries a secret field to test redaction) + 1 queued operation
         let queued_op_id = {
             let db = mcp_studio_core::lock(&state.runtime.db);
             accounts::insert_audit(
@@ -729,7 +779,7 @@ mod tests {
                 Some("workspace"),
                 Some(ws_id),
                 Some("127.0.0.1"),
-                r#"{"token":"mcs_secret_raw","note":"aman"}"#,
+                r#"{"token":"mcs_secret_raw","note":"safe"}"#,
                 1000,
             )
             .unwrap();
@@ -750,9 +800,17 @@ mod tests {
                 .id
         };
 
+        state.control.logger.set_logs_dir(dir.join("logs"));
         state.control.logger.warn(
-            "peringatan uji",
-            &[crate::logging::field("api_key", "super-secret")],
+            "test warning",
+            &[
+                crate::logging::field("workspace_id", ws_id),
+                crate::logging::field("api_key", "super-secret"),
+            ],
+        );
+        state.control.logger.warn(
+            "other workspace warning",
+            &[crate::logging::field("workspace_id", "ws-other-isolated")],
         );
 
         let app = control::router(state.clone());
@@ -833,10 +891,19 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         let logs_json = read_json(res).await;
-        assert!(!logs_json.to_string().contains("super-secret"));
-        assert!(logs_json.to_string().contains("[REDACTED]"));
+        let logs_str = logs_json.to_string();
+        assert!(!logs_str.contains("super-secret"));
+        assert!(logs_str.contains("[REDACTED]"));
+        assert!(logs_str.contains("test warning"));
+        assert!(!logs_str.contains("other workspace warning"));
+        let ws_log_file = dir.join("logs").join(format!("{ws_id}.jsonl"));
+        let persisted = std::fs::read_to_string(&ws_log_file).unwrap();
+        assert!(persisted.contains("test warning"));
+        assert!(persisted.contains("[REDACTED]"));
+        assert!(!persisted.contains("super-secret"));
+        assert!(!persisted.contains("other workspace warning"));
 
-        // 3. GET audit dengan paginasi cursor + redaksi secret
+        // 3. GET audit with cursor pagination + secret redaction
         let res = app
             .clone()
             .oneshot(
@@ -873,7 +940,7 @@ mod tests {
         assert!(!page2.to_string().contains("mcs_secret_raw"));
         assert!(page2.to_string().contains("[REDACTED]"));
 
-        // 4. DELETE /api/v1/operations/{id} membatalkan operasi queued
+        // 4. DELETE /api/v1/operations/{id} cancels the queued operation
         let res = app
             .clone()
             .oneshot(
@@ -891,7 +958,7 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(read_json(res).await["data"]["state"], "cancelled");
 
-        // 5. GET /api/v1/events?once=true mengembalikan SSE stream text/event-stream
+        // 5. GET /api/v1/events?once=true returns an SSE text/event-stream
         let res = app
             .oneshot(
                 Request::builder()
@@ -917,7 +984,7 @@ mod tests {
         assert!(sse_body.contains("event: status"));
         assert!(sse_body.contains("\"tools_total\":1"));
 
-        // 6. TUI snapshot headless
+        // 6. Headless TUI snapshot
         let tui = {
             let db = mcp_studio_core::lock(&state.runtime.db);
             render_tui_snapshot(&db, 5000)

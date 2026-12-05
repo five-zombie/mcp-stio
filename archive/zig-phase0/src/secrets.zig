@@ -1,14 +1,14 @@
-//! Secret service (T-0.6): master key di luar SQLite + AEAD XChaCha20-Poly1305.
+//! Secret service (T-0.6): master key outside SQLite + AEAD XChaCha20-Poly1305.
 //!
-//! Urutan resolusi master key (docs/data-model.md, D15):
-//!   1. env MCP_STUDIO_MASTER_KEY  (hex 64 = 32 byte; dibaca pemanggil dari
-//!      environ map dan diteruskan sebagai parameter — modul ini tidak
-//!      menyentuh proses env langsung agar mudah dites)
-//!   2. file <data_dir>/master.key (hex 64; wajib mode 0600; dibuat bila belum ada)
-//!   (OS keyring: backlog, ditambahkan tanpa mengubah API modul ini)
+//! Master key resolution order (docs/data-model.md, D15):
+//!   1. env MCP_STUDIO_MASTER_KEY  (hex 64 = 32 bytes; read by the caller from
+//!      the environ map and passed as a parameter — this module does not
+//!      touch the process env directly so it is easy to test)
+//!   2. file <data_dir>/master.key (hex 64; must be mode 0600; created if missing)
+//!   (OS keyring: backlog, added without changing this module's API)
 //!
-//! Format blob terenkripsi: "v1" || nonce(24) || ciphertext||tag(16)
-//! AAD: "owner_type:owner_id:name" — disusun pemanggil, bukan di sini.
+//! Encrypted blob format: "v1" || nonce(24) || ciphertext||tag(16)
+//! AAD: "owner_type:owner_id:name" — constructed by the caller, not here.
 
 const std = @import("std");
 const iox = @import("iox.zig");
@@ -36,7 +36,7 @@ pub const KeySource = enum {
 pub const MasterKey = struct {
     key: [KEY_LEN]u8,
     source: KeySource,
-    /// Versi format enkripsi; naik saat rotasi format/kunci (docs: key_version).
+    /// Encryption format version; incremented on format/key rotation (docs: key_version).
     version: u32 = 1,
     path: []const u8 = "",
 };
@@ -47,7 +47,7 @@ pub const ResolveError = error{
     KeyFileMode,
 } || std.mem.Allocator.Error || std.Io.File.OpenError || std.Io.File.StatError || std.Io.File.ReadStreamingError || std.Io.Writer.Error || std.Io.Dir.WriteFileError || std.Io.UnexpectedError;
 
-/// Resolusi master key; membuat file 0600 bila belum ada.
+/// Resolve the master key; creates a 0600 file if none exists.
 pub fn resolveMasterKey(
     ctx: iox.Ctx,
     alloc: std.mem.Allocator,
@@ -57,7 +57,7 @@ pub fn resolveMasterKey(
     // 1. env
     if (env_master_key) |hex| {
         if (hex.len == 0) {
-            // env diset tapi kosong → lanjut ke file seperti tidak ada.
+            // env is set but empty → fall through to file as if not set.
         } else {
             const key = parseHexKey(hex) catch return error.KeyFileInvalid;
             return .{ .key = key, .source = .env };
@@ -74,7 +74,7 @@ pub fn resolveMasterKey(
         return .{ .key = key, .source = .file, .path = path };
     }
 
-    // 3. buat baru
+    // 3. create new
     var key: [KEY_LEN]u8 = undefined;
     ctx.randomBytes(&key);
     const hex = std.fmt.bytesToHex(key, .lower);
@@ -92,7 +92,7 @@ fn parseHexKey(hex: []const u8) !([KEY_LEN]u8) {
     return key;
 }
 
-/// Enkripsi: keluaran = "v1" || nonce || ct||tag. AAD mengikat blob ke owner.
+/// Encrypt: output = "v1" || nonce || ct||tag. AAD binds the blob to its owner.
 pub fn encrypt(
     ctx: iox.Ctx,
     key: *const [KEY_LEN]u8,
@@ -123,7 +123,7 @@ pub fn encrypt(
     return out;
 }
 
-/// Dekripsi balik; error bila header/nonce/tag/AAD tidak cocok.
+/// Decrypt; errors if header/nonce/tag/AAD do not match.
 pub fn decrypt(
     key: *const [KEY_LEN]u8,
     aad: []const u8,
@@ -151,7 +151,7 @@ pub fn decrypt(
     return pt;
 }
 
-/// Susun AAD standar: "owner_type:owner_id:name".
+/// Build the standard AAD: "owner_type:owner_id:name".
 pub fn buildAad(buf: []u8, owner_type: []const u8, owner_id: []const u8, name: []const u8) ![]const u8 {
     return std.fmt.bufPrint(buf, "{s}:{s}:{s}", .{ owner_type, owner_id, name });
 }
@@ -162,7 +162,7 @@ fn testCtx() iox.Ctx {
     return iox.Ctx.init(std.testing.io);
 }
 
-test "resolve: env hex valid dipakai" {
+test "resolve: valid env hex is used" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const mk = try resolveMasterKey(
@@ -176,7 +176,7 @@ test "resolve: env hex valid dipakai" {
     try std.testing.expectEqual(@as(u8, 0x1f), mk.key[31]);
 }
 
-test "resolve: file dibuat 0600 lalu dipakai ulang" {
+test "resolve: file created 0600 then reused" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -192,13 +192,13 @@ test "resolve: file dibuat 0600 lalu dipakai ulang" {
     const mode = (try ctx.fileMode(first.path)).?;
     try std.testing.expectEqual(@as(u32, 0o600), mode);
 
-    // resolusi kedua memakai file yang sama → key identik
+    // second resolution uses the same file → identical key
     const second = try resolveMasterKey(ctx, alloc, data_dir, null);
     try std.testing.expectEqual(KeySource.file, second.source);
     try std.testing.expectEqualSlices(u8, &first.key, &second.key);
 }
 
-test "resolve: file mode longgar ditolak" {
+test "resolve: permissive file mode is rejected" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -213,18 +213,18 @@ test "resolve: file mode longgar ditolak" {
     try std.testing.expectError(error.KeyFileMode, resolveMasterKey(ctx, alloc, data_dir, null));
 }
 
-test "resolve: hex tidak valid ditolak" {
+test "resolve: invalid hex is rejected" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     try std.testing.expectError(error.KeyFileInvalid, resolveMasterKey(
         testCtx(),
         arena.allocator(),
         "/tmp/opencode/x",
-        "bukan-hex",
+        "not-hex",
     ));
 }
 
-test "resolve: env kosong jatuh ke file" {
+test "resolve: empty env falls back to file" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -250,21 +250,21 @@ test "encrypt/decrypt roundtrip + AAD + tamper" {
     var aad_buf: [128]u8 = undefined;
     const aad = try buildAad(&aad_buf, "upstream", "ws-1", "authorization");
 
-    const blob = try encrypt(ctx, &key, aad, "Bearer rahasia", alloc);
+    const blob = try encrypt(ctx, &key, aad, "Bearer secret", alloc);
     defer alloc.free(blob);
 
-    // header + nonce + tag: panjang minimal tepat
-    try std.testing.expect(blob.len == BLOB_HEADER.len + NONCE_LEN + "Bearer rahasia".len + TAG_LEN);
+    // header + nonce + tag: exact minimum length
+    try std.testing.expect(blob.len == BLOB_HEADER.len + NONCE_LEN + "Bearer secret".len + TAG_LEN);
 
     const pt = try decrypt(&key, aad, blob, alloc);
     defer alloc.free(pt);
-    try std.testing.expectEqualStrings("Bearer rahasia", pt);
+    try std.testing.expectEqualStrings("Bearer secret", pt);
 
-    // AAD salah → gagal
+    // wrong AAD → fails
     const wrong_aad = try buildAad(&aad_buf, "upstream", "ws-2", "authorization");
     try std.testing.expectError(error.SecretCryptoFailed, decrypt(&key, wrong_aad, blob, alloc));
 
-    // tamper 1 byte ciphertext → gagal
+    // tamper 1 byte of ciphertext → fails
     var tampered = try alloc.dupe(u8, blob);
     defer alloc.free(tampered);
     tampered[BLOB_HEADER.len + NONCE_LEN] ^= 1;

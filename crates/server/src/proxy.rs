@@ -1,10 +1,10 @@
 //! Proxy / Gateway runtime engine (F6: T-6.1–T-6.6, T-6.9):
 //! - Upstream manager & HTTP/streamable + HTTP+SSE protocol bridge
-//! - SSRF guard saat runtime (validasi URL, resolved DNS IP, manual redirect
-//!   maks 3 hop, dan pelucutan kredensial lintas origin)
-//! - Agregasi `tools/list` dengan namespace `<upstream>.<tool>`
-//! - Routing, circuit breaker, retry aman (read-only / idempotency_key),
-//!   failover antar upstream, cache read-only, redaksi secret, dan metrik.
+//! - SSRF guard at runtime (URL validation, resolved DNS IP, manual redirect
+//!   max 3 hops, and credential stripping across origins)
+//! - `tools/list` aggregation with the `<upstream>.<tool>` namespace
+//! - Routing, circuit breaker, safe retry (read-only / idempotency_key),
+//!   failover between upstreams, read-only cache, secret redaction, and metrics.
 
 use std::collections::HashMap;
 use std::net::ToSocketAddrs;
@@ -113,7 +113,7 @@ impl ProxyManager {
         mcp_studio_core::lock(&self.cache).stats()
     }
 
-    /// Snapshot metrik & circuit breaker untuk observability & connection API.
+    /// Metrics & circuit breaker snapshot for observability & the connection API.
     pub fn snapshot_upstream(&self, connection_id: &str) -> Value {
         let slots = mcp_studio_core::lock(&self.slots);
         if let Some(s) = slots.get(connection_id) {
@@ -146,7 +146,7 @@ impl ProxyManager {
         }
     }
 
-    /// Snapshot seluruh upstream pada workspace untuk `workspace_metrics`.
+    /// Snapshot of all upstreams in the workspace for `workspace_metrics`.
     pub fn workspace_metrics_json(&self, state: &SharedState, workspace_id: &str) -> Value {
         let conns = {
             let db = mcp_studio_core::lock(&state.runtime.db);
@@ -176,7 +176,7 @@ impl ProxyManager {
         })
     }
 
-    /// Daftar tool bernamespace `<upstream>.<tool>` yang telah ditemukan pada workspace.
+    /// List of namespaced `<upstream>.<tool>` tools discovered in the workspace.
     pub fn aggregated_tools_json(
         &self,
         state: &SharedState,
@@ -198,7 +198,7 @@ impl ProxyManager {
                 let needed_scope = if t.read_only {
                     "tools:read"
                 } else {
-                    "tools:write"
+                    "proxy:write"
                 };
                 if !state.runtime.is_tool_allowed(workspace_id, &full_name) {
                     continue;
@@ -206,10 +206,30 @@ impl ProxyManager {
                 if !mcp_studio_storage::auth::has_scope(scopes, needed_scope) {
                     continue;
                 }
+                let mut schema = if t.input_schema.is_object() {
+                    t.input_schema.clone()
+                } else {
+                    json!({ "type": "object" })
+                };
+                if let Some(obj) = schema.as_object_mut() {
+                    let props = obj.entry("properties").or_insert_with(|| json!({}));
+                    if let Some(p_obj) = props.as_object_mut() {
+                        p_obj.insert(
+                            "session_id".to_string(),
+                            crate::tools::session_id_property_schema(),
+                        );
+                    }
+                    let req = obj.entry("required").or_insert_with(|| json!([]));
+                    if let Some(r_arr) = req.as_array_mut()
+                        && !r_arr.iter().any(|v| v.as_str() == Some("session_id"))
+                    {
+                        r_arr.push(Value::String("session_id".to_string()));
+                    }
+                }
                 out.push(json!({
                     "name": full_name,
                     "description": t.description,
-                    "inputSchema": t.input_schema,
+                    "inputSchema": schema,
                     "annotations": {
                         "readOnlyHint": t.read_only,
                         "upstream": c.name,
@@ -220,7 +240,7 @@ impl ProxyManager {
         out
     }
 
-    /// Apakah `full_tool_name` merujuk ke upstream terdaftar pada workspace ini?
+    /// Does `full_tool_name` refer to an upstream registered in this workspace?
     pub fn is_upstream_tool(
         &self,
         state: &SharedState,
@@ -240,7 +260,7 @@ impl ProxyManager {
             .is_some()
     }
 
-    /// Apakah tool upstream ini bertanda `readOnlyHint`?
+    /// Is this upstream tool marked `readOnlyHint`?
     pub fn is_upstream_tool_read_only(
         &self,
         state: &SharedState,
@@ -267,7 +287,7 @@ impl ProxyManager {
             .is_some_and(|t| t.read_only)
     }
 
-    /// Uji koneksi upstream: `initialize` + `tools/list` (T-6.8 / T-6.5 / T-6.9).
+    /// Test the upstream connection: `initialize` + `tools/list` (T-6.8 / T-6.5 / T-6.9).
     pub fn test_connection(
         &self,
         state: &SharedState,
@@ -367,8 +387,8 @@ impl ProxyManager {
         })
     }
 
-    /// Panggil tool pada upstream dengan circuit breaker, retry aman, cache read-only,
-    /// failover ke upstream sehat lain yang mengekspos tool sama, dan redaksi secret.
+    /// Call a tool on an upstream with a circuit breaker, safe retry, read-only cache,
+    /// failover to another healthy upstream exposing the same tool, and secret redaction.
     pub fn call_upstream_tool(
         &self,
         state: &SharedState,
@@ -382,7 +402,7 @@ impl ProxyManager {
             return Err(ProxyError::new(
                 400,
                 "invalid_tool_name",
-                "nama tool upstream harus berformat <upstream>.<tool>",
+                "upstream tool name must be in the form <upstream>.<tool>",
             ));
         };
 
@@ -391,20 +411,20 @@ impl ProxyManager {
             upstreams::get_by_name(db.conn(), workspace_id, upstream_name)
                 .map_err(|e| ProxyError::new(500, "db_error", e.to_string()))?
                 .ok_or_else(|| {
-                    ProxyError::new(403, "upstream_denied", "upstream tidak terdaftar")
+                    ProxyError::new(403, "upstream_denied", "upstream is not registered")
                 })?
         };
         if !primary.enabled {
             return Err(ProxyError::new(
                 503,
                 "upstream_disabled",
-                "connection upstream dinonaktifkan",
+                "upstream connection is disabled",
             ));
         }
 
         let is_read_only = self.is_upstream_tool_read_only(state, workspace_id, full_tool_name);
 
-        // T-6.6: cek cache read-only sebelum menyentuh upstream.
+        // T-6.6: check the read-only cache before touching the upstream.
         let cache_key = if is_read_only {
             let key = ReadCache::make_key(workspace_id, &primary.id, raw_tool, arguments);
             if let Some(hit) = mcp_studio_core::lock(&self.cache).get(&key, now_ms) {
@@ -415,8 +435,8 @@ impl ProxyManager {
             None
         };
 
-        // Siapkan kandidat failover: primary dulu, lalu upstream sehat lain di workspace
-        // yang mengekspos `raw_tool` yang sama.
+        // Prepare failover candidates: primary first, then other healthy upstreams in the workspace
+        // that expose the same `raw_tool`.
         let mut candidates = vec![primary.id.clone()];
         {
             let all = {
@@ -442,7 +462,7 @@ impl ProxyManager {
         let mut last_err: Option<ProxyError> = None;
 
         for (idx, conn_id) in candidates.iter().enumerate() {
-            // Cek circuit breaker
+            // Check the circuit breaker
             let allowed = {
                 let mut slots = mcp_studio_core::lock(&self.slots);
                 slots
@@ -455,7 +475,7 @@ impl ProxyManager {
                 last_err = Some(ProxyError::new(
                     503,
                     "circuit_open",
-                    "circuit breaker upstream sedang terbuka",
+                    "the upstream circuit breaker is open",
                 ));
                 continue;
             }
@@ -555,7 +575,7 @@ impl ProxyManager {
             ProxyError::new(
                 502,
                 "upstream_unreachable",
-                "semua upstream gagal dihubungi",
+                "all upstreams failed to respond",
             )
         }))
     }
@@ -568,7 +588,7 @@ fn load_connection_with_secrets(
     let db = mcp_studio_core::lock(&state.runtime.db);
     let conn = upstreams::get(db.conn(), connection_id)
         .map_err(|e| ProxyError::new(500, "db_error", e.to_string()))?
-        .ok_or_else(|| ProxyError::new(404, "not_found", "connection upstream tidak ditemukan"))?;
+        .ok_or_else(|| ProxyError::new(404, "not_found", "upstream connection not found"))?;
     let meta = secrets::list_secret_meta(
         db.conn(),
         SecretOwnerType::UpstreamConnection,
@@ -616,11 +636,11 @@ fn persist_runtime(
     );
 }
 
-/// Kirim request JSON-RPC ke upstream dengan penegakan SSRF penuh (T-6.9):
-/// - validasi URL + DNS resolved IP sebelum koneksi
-/// - `redirects(0)` + loop manual maks `MAX_REDIRECTS` dengan validasi ulang tiap hop
-/// - kredensial dilucuti saat redirect ke origin berbeda
-/// - mendukung respons `application/json` (streamable) dan `text/event-stream` (SSE).
+/// Send a JSON-RPC request to the upstream with full SSRF enforcement (T-6.9):
+/// - URL validation + DNS resolved IP before connecting
+/// - `redirects(0)` + a manual loop of at most `MAX_REDIRECTS` re-validating each hop
+/// - credentials stripped when redirecting to a different origin
+/// - supports `application/json` (streamable) and `text/event-stream` (SSE) responses.
 fn send_jsonrpc_with_ssrf(
     conn: &UpstreamConnection,
     secret_headers: &[(String, String)],
@@ -645,7 +665,7 @@ fn send_jsonrpc_with_ssrf(
         .map_err(|e| ProxyError::new(500, "serialize_error", e.to_string()))?;
 
     for _hop in 0..=MAX_REDIRECTS {
-        // Cek DNS resolved IP setiap hop (anti DNS-rebinding)
+        // Check the DNS resolved IP on every hop (anti DNS-rebinding)
         verify_resolved_ips(&current_parsed.host, current_parsed.port, policy)?;
 
         let mut req = agent
@@ -666,38 +686,40 @@ fn send_jsonrpc_with_ssrf(
 
         let resp = match req.send_bytes(&body_bytes) {
             Ok(r) => r,
-            Err(ureq::Error::Status(code, r)) if (300..400).contains(&code) => {
-                let Some(loc) = r.header("location") else {
-                    return Err(ProxyError::new(
-                        502,
-                        "upstream_unreachable",
-                        format!("redirect {code} tanpa header Location"),
-                    ));
-                };
-                let next_parsed = validate_upstream_url(loc, policy)
-                    .map_err(|e| ProxyError::new(422, "unsafe_upstream", e.to_string()))?;
-                if !should_forward_credentials(&initial_parsed, &next_parsed) {
-                    forward_creds = false;
-                }
-                current_url = loc.to_string();
-                current_parsed = next_parsed;
-                continue;
-            }
             Err(ureq::Error::Status(code, _)) => {
                 return Err(ProxyError::new(
                     502,
                     "upstream_unreachable",
-                    format!("upstream mengembalikan HTTP {code}"),
+                    format!("upstream returned HTTP {code}"),
                 ));
             }
             Err(ureq::Error::Transport(t)) => {
                 return Err(ProxyError::new(
                     502,
                     "upstream_unreachable",
-                    format!("gagal menghubungi upstream: {t}"),
+                    format!("failed to reach upstream: {t}"),
                 ));
             }
         };
+
+        let status = resp.status();
+        if (300..400).contains(&status) {
+            let Some(loc) = resp.header("location") else {
+                return Err(ProxyError::new(
+                    502,
+                    "upstream_unreachable",
+                    format!("redirect {status} without a Location header"),
+                ));
+            };
+            let next_parsed = validate_upstream_url(loc, policy)
+                .map_err(|e| ProxyError::new(422, "unsafe_upstream", e.to_string()))?;
+            if !should_forward_credentials(&initial_parsed, &next_parsed) {
+                forward_creds = false;
+            }
+            current_url = loc.to_string();
+            current_parsed = next_parsed;
+            continue;
+        }
 
         let resp_sid = resp.header("mcp-session-id").map(|s| s.to_string());
         let content_type = resp.content_type().to_ascii_lowercase();
@@ -709,21 +731,21 @@ fn send_jsonrpc_with_ssrf(
             ProxyError::new(
                 502,
                 "upstream_unreachable",
-                format!("gagal baca respons: {e}"),
+                format!("failed to read response: {e}"),
             )
         })?;
         if buf.len() > MAX_UPSTREAM_RESPONSE_BYTES {
             return Err(ProxyError::new(
                 502,
                 "upstream_response_too_large",
-                "respons upstream melebihi batas ukuran",
+                "upstream response exceeds the size limit",
             ));
         }
         let text = String::from_utf8(buf).map_err(|_| {
             ProxyError::new(
                 502,
                 "upstream_invalid_response",
-                "respons bukan UTF-8 valid",
+                "response is not valid UTF-8",
             )
         })?;
 
@@ -734,7 +756,7 @@ fn send_jsonrpc_with_ssrf(
                     ProxyError::new(
                         502,
                         "upstream_invalid_response",
-                        "respons SSE upstream tidak memuat JSON-RPC valid",
+                        "upstream SSE response does not contain valid JSON-RPC",
                     )
                 })?
         } else {
@@ -742,7 +764,7 @@ fn send_jsonrpc_with_ssrf(
                 ProxyError::new(
                     502,
                     "upstream_invalid_response",
-                    "respons upstream bukan JSON valid",
+                    "upstream response is not valid JSON",
                 )
             })?
         };
@@ -752,14 +774,14 @@ fn send_jsonrpc_with_ssrf(
     Err(ProxyError::new(
         502,
         "upstream_too_many_redirects",
-        "terlalu banyak redirect dari upstream",
+        "too many redirects from upstream",
     ))
 }
 
 fn verify_resolved_ips(host: &str, port: u16, policy: SsrfPolicy) -> Result<(), ProxyError> {
     let addrs = (host, port)
         .to_socket_addrs()
-        .map_err(|e| ProxyError::new(502, "upstream_unreachable", format!("DNS gagal: {e}")))?;
+        .map_err(|e| ProxyError::new(502, "upstream_unreachable", format!("DNS failed: {e}")))?;
     for addr in addrs {
         check_ip_allowed(addr.ip(), policy)
             .map_err(|e| ProxyError::new(422, "unsafe_upstream", e.to_string()))?;

@@ -1,5 +1,5 @@
-//! `public_contract_hash` (D24 #3): refactor internal tidak mengubah hash,
-//! perubahan permukaan publik mengubahnya.
+//! `public_contract_hash` (D24 #3): internal refactors do not affect the hash,
+//! public-surface changes do.
 
 use mcp_studio_ast_engine::{ContractHash, public_contract_hash, public_contract_hash_detail};
 
@@ -30,11 +30,11 @@ fn hash(src: &str, symbol: &str) -> Option<String> {
 #[test]
 fn private_and_missing_symbols_have_no_public_contract() {
     assert_eq!(hash(BASE, "internal"), None);
-    assert_eq!(hash(BASE, "tidak_ada"), None);
+    assert_eq!(hash(BASE, "does_not_exist"), None);
 }
 
 #[test]
-fn detail_membedakan_publik_privat_dan_tidak_ada() {
+fn detail_distinguishes_public_private_and_missing() {
     assert!(matches!(
         public_contract_hash_detail(BASE, "add").unwrap(),
         ContractHash::Public(_)
@@ -44,7 +44,7 @@ fn detail_membedakan_publik_privat_dan_tidak_ada() {
         ContractHash::NonPublic
     );
     assert_eq!(
-        public_contract_hash_detail(BASE, "tidak_ada").unwrap(),
+        public_contract_hash_detail(BASE, "does_not_exist").unwrap(),
         ContractHash::NotFound
     );
 }
@@ -53,7 +53,7 @@ fn detail_membedakan_publik_privat_dan_tidak_ada() {
 fn internal_refactor_keeps_hash() {
     let base = hash(BASE, "add").expect("add pub");
 
-    // Ganti nama parameter + badan, permukaan publik identik.
+    // Rename parameters + change the body; the public surface stays identical.
     let refactored = BASE.replace(
         "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}",
         "pub fn add(first: i32, second: i32) -> i32 {\n    first + second + 1\n}",
@@ -85,15 +85,15 @@ fn signature_change_changes_hash() {
 fn struct_hash_ignores_private_fields_but_not_public_ones() {
     let base = hash(BASE, "Point").expect("Point pub");
 
-    // Ubah tipe field privat → tidak berubah.
+    // Change a private field type → no change.
     let private_change = BASE.replace("    y: i32,\n", "    y: i64,\n");
     assert_eq!(hash(&private_change, "Point"), Some(base.clone()));
 
-    // Ubah tipe field publik → berubah.
+    // Change a public field type → changes.
     let public_change = BASE.replace("    pub x: i32,\n", "    pub x: i64,\n");
     assert_ne!(hash(&public_change, "Point"), Some(base.clone()));
 
-    // Tambah field publik → berubah.
+    // Add a public field → changes.
     let add_public = BASE.replace("    y: i32,\n", "    y: i32,\n    pub z: bool,\n");
     assert_ne!(hash(&add_public, "Point"), Some(base));
 }

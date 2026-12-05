@@ -1,18 +1,18 @@
-//! Auth workspace (F3c) untuk listener MCP: bearer (T-3.4) + OAuth resource
+//! Workspace auth (F3c) for the MCP listener: bearer (T-3.4) + OAuth resource
 //! server (T-3.5/T-3.11).
 //!
-//! Urutan: workspace memilih `auth_mode` (`bearer`/`oauth`/`none`). Untuk
-//! `bearer`/`oauth`, request wajib membawa `Authorization: Bearer` yang sah
-//! sebelum menyentuh core. `none` hanya sah untuk listener loopback (dev);
-//! validasi host non-loopback + tunnel ada di F3b/F5.
+//! Order: the workspace chooses an `auth_mode` (`bearer`/`oauth`/`none`). For
+//! `bearer`/`oauth`, a request must carry a valid `Authorization: Bearer`
+//! before touching the core. `none` is valid only for a loopback listener (dev);
+//! non-loopback host validation + tunnel live in F3b/F5.
 //!
-//! OAuth: server adalah resource server (bukan IdP). Token akses JWT
-//! diverifikasi terhadap JWKS issuer + `iss`/`aud`/`exp`/scope; metadata
-//! RFC 9728 dipublikasikan via `/.well-known/oauth-protected-resource` dan
-//! `401` challenge menyertakan `resource_metadata`.
+//! OAuth: the server is a resource server (not an IdP). The JWT access token
+//! is verified against the issuer JWKS + `iss`/`aud`/`exp`/scope; RFC 9728
+//! metadata is published via `/.well-known/oauth-protected-resource` and the
+//! `401` challenge includes `resource_metadata`.
 //!
-//! Catatan concurrency: fungsi async tidak pernah menahan lock DB melintasi
-//! `.await` (fetch JWKS via `spawn_blocking`).
+//! Concurrency note: async functions never hold the DB lock across
+//! `.await` (JWKS fetch via `spawn_blocking`).
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -25,14 +25,15 @@ use crate::tools::ToolRuntime;
 use mcp_studio_storage::auth as repo;
 use mcp_studio_storage::auth::OAuthConfig;
 
-/// Workspace default listener MCP (single-project sampai F7).
+/// Test fixture workspace ID (production has no built-in default workspace).
+#[cfg(test)]
 pub fn default_workspace() -> &'static str {
     mcp_studio_storage::tickets::DEFAULT_WORKSPACE
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrincipalKind {
-    /// `auth: none` (dev loopback), tanpa token.
+    /// `auth: none` (dev loopback), without a token.
     Open,
     Bearer,
     OAuth,
@@ -70,14 +71,27 @@ pub enum AuthResult {
     Denied(AuthDenied),
 }
 
-/// Scope minimum per tool (accounts-auth.md §Bearer). Tanpa scope admin.
+/// Minimum scope per tool (accounts-auth.md §Bearer). No admin scope.
 pub fn required_scope(tool: &str) -> &'static str {
     match tool {
         "ticket.list" | "ticket.read" | "ticket.check" | "ticket.notices" | "ticket.history" => {
             "tickets:read"
         }
-        "job.status" | "job.wait" | "job.list" => "tools:read",
-        "job.start" | "job.cancel" => "tools:write",
+        "job.status" | "job.wait" | "job.list" | "session.alias" | "symbol.list"
+        | "symbol.find" | "symbol.references" | "batch.exec" => "tools:read",
+        "job.start" | "job.cancel" => "tools:job",
+        "buffer.open"
+        | "buffer.patch"
+        | "buffer.preview"
+        | "buffer.commit"
+        | "buffer.discard"
+        | "buffer.branch"
+        | "buffer.branch_drop"
+        | "buffer.branch_promote"
+        | "virtual.merge" => "virtual:write",
+        t if t.starts_with("symbol.") => "virtual:write",
+        "knowledge.list" | "knowledge.read" => "knowledges:read",
+        "knowledge.write" => "knowledges:write",
         _ => "tickets:write",
     }
 }
@@ -86,7 +100,7 @@ fn all_scopes() -> Vec<String> {
     repo::ALLOWED_SCOPES.iter().map(|s| s.to_string()).collect()
 }
 
-/// Tantangan `WWW-Authenticate` untuk klien bearer/oauth.
+/// `WWW-Authenticate` challenge for bearer/oauth clients.
 pub fn challenge_for(rt: &ToolRuntime, workspace_id: &str, resource_base: &str) -> Option<String> {
     let mode = {
         let conn = mcp_studio_core::lock(&rt.db);
@@ -96,7 +110,7 @@ pub fn challenge_for(rt: &ToolRuntime, workspace_id: &str, resource_base: &str) 
     };
     match mode.as_deref() {
         Some("oauth") => Some(format!(
-            "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource\"",
+            "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource/mcp\"",
             resource_base.trim_end_matches('/')
         )),
         _ => Some("Bearer realm=\"mcp-studio\"".to_string()),
@@ -107,8 +121,12 @@ fn bearer_token(headers: &HeaderMap) -> Option<String> {
     let raw = headers
         .get(axum::http::header::AUTHORIZATION)?
         .to_str()
-        .ok()?;
-    let token = raw.strip_prefix("Bearer ")?.trim();
+        .ok()?
+        .trim();
+    if raw.len() < 7 || !raw[..7].eq_ignore_ascii_case("bearer ") {
+        return None;
+    }
+    let token = raw[7..].trim();
     if token.is_empty() {
         None
     } else {
@@ -116,8 +134,18 @@ fn bearer_token(headers: &HeaderMap) -> Option<String> {
     }
 }
 
-/// Autentikasi satu request MCP untuk workspace. `resource_base` dipakai untuk
-/// menyusun `resource_metadata` pada challenge OAuth.
+/// Authenticate a single MCP request for a workspace. `resource_base` is used to
+/// build `resource_metadata` in the OAuth challenge.
+pub async fn authenticate_with_state(
+    state: &crate::http::AppState,
+    workspace_id: &str,
+    headers: &HeaderMap,
+    now: i64,
+    resource_base: &str,
+) -> AuthResult {
+    authenticate(&state.runtime, workspace_id, headers, now, resource_base).await
+}
+
 pub async fn authenticate(
     rt: &ToolRuntime,
     workspace_id: &str,
@@ -133,7 +161,7 @@ pub async fn authenticate(
                 return AuthResult::Denied(AuthDenied::new(
                     500,
                     "internal_error",
-                    "workspace tidak ditemukan",
+                    "workspace not found",
                 ));
             }
             Err(e) => {
@@ -154,7 +182,7 @@ pub async fn authenticate(
                 rt,
                 workspace_id,
                 resource_base,
-                "token Bearer wajib dikirim",
+                "a Bearer token is required",
             )),
             Some(raw) => {
                 let check = {
@@ -172,7 +200,7 @@ pub async fn authenticate(
                         rt,
                         workspace_id,
                         resource_base,
-                        "token bukan milik workspace ini",
+                        "token does not belong to this workspace",
                     )),
                     Err(e) => AuthResult::Denied(need_auth(
                         rt,
@@ -188,9 +216,10 @@ pub async fn authenticate(
                 rt,
                 workspace_id,
                 resource_base,
-                "access token OAuth wajib dikirim",
+                "an OAuth access token is required",
             )),
-            Some(raw) => match authenticate_oauth(rt, workspace_id, &raw, now).await {
+            Some(raw) => match authenticate_oauth(rt, workspace_id, &raw, now, resource_base).await
+            {
                 Ok(p) => AuthResult::Allowed(p),
                 Err(msg) => AuthResult::Denied(need_auth(rt, workspace_id, resource_base, msg)),
             },
@@ -198,7 +227,7 @@ pub async fn authenticate(
         other => AuthResult::Denied(AuthDenied::new(
             500,
             "internal_error",
-            format!("auth_mode tidak dikenal: {other}"),
+            format!("unknown auth_mode: {other}"),
         )),
     }
 }
@@ -214,7 +243,7 @@ fn need_auth(
     d
 }
 
-/// Cek scope principal; kurang → 403 (`forbidden`), bukan 500.
+/// Check the principal scope; missing → 403 (`forbidden`), not 500.
 pub fn check_scope(principal: &Principal, scope: &str) -> Result<(), AuthDenied> {
     if repo::has_scope(&principal.scopes, scope) {
         Ok(())
@@ -222,7 +251,7 @@ pub fn check_scope(principal: &Principal, scope: &str) -> Result<(), AuthDenied>
         Err(AuthDenied::new(
             403,
             "forbidden",
-            format!("scope '{scope}' tidak dimiliki token"),
+            format!("token does not have scope '{scope}'"),
         ))
     }
 }
@@ -234,19 +263,20 @@ async fn authenticate_oauth(
     workspace_id: &str,
     token: &str,
     now: i64,
+    resource_base: &str,
 ) -> Result<Principal, String> {
-    let cfg = {
-        let conn = mcp_studio_core::lock(&rt.db);
-        repo::get_oauth_config(conn.conn(), workspace_id).map_err(|e| e.to_string())?
-    }
-    .ok_or_else(|| "OAuth workspace belum dikonfigurasi".to_string())?;
-
-    let jwks = jwks_for(&cfg, now).await?;
+    let (cfg, builtin) = crate::oauth_provider::resolved_config(rt, workspace_id, resource_base)
+        .map_err(|e| e.to_string())?;
+    let jwks = if builtin {
+        crate::oauth_provider::workspace_jwks(rt, workspace_id, now)?
+    } else {
+        jwks_for(&cfg, now, rt.ssrf_policy()).await?
+    };
     verify_oauth_jwt(token, &cfg, &jwks, now)
 }
 
-/// Verifikasi JWT akses terhadap JWKS + claim `iss`/`aud`/`exp`/scope.
-/// Dipisah dari fetch JWKS agar dapat diuji tanpa jaringan.
+/// Verify an access JWT against the JWKS + `iss`/`aud`/`exp`/scope claims.
+/// Split from the JWKS fetch so it can be tested without the network.
 pub fn verify_oauth_jwt(
     token: &str,
     cfg: &OAuthConfig,
@@ -255,7 +285,7 @@ pub fn verify_oauth_jwt(
 ) -> Result<Principal, String> {
     use jsonwebtoken::{DecodingKey, Validation, decode, decode_header};
 
-    let header = decode_header(token).map_err(|e| format!("header JWT tidak valid: {e}"))?;
+    let header = decode_header(token).map_err(|e| format!("invalid JWT header: {e}"))?;
 
     let jwk = jwks
         .keys
@@ -264,8 +294,8 @@ pub fn verify_oauth_jwt(
             (Some(kid), Some(id)) => kid == id,
             _ => true,
         })
-        .ok_or_else(|| "JWKS tidak memuat kid token".to_string())?;
-    let dec = DecodingKey::from_jwk(jwk).map_err(|e| format!("kunci JWKS tidak valid: {e}"))?;
+        .ok_or_else(|| "JWKS does not contain the token kid".to_string())?;
+    let dec = DecodingKey::from_jwk(jwk).map_err(|e| format!("invalid JWKS key: {e}"))?;
 
     let mut validation = Validation::new(header.alg);
     validation.leeway = 60;
@@ -282,7 +312,7 @@ pub fn verify_oauth_jwt(
     }
 
     let data = decode::<Value>(token, &dec, &validation)
-        .map_err(|e| format!("token OAuth ditolak: {e}"))?;
+        .map_err(|e| format!("OAuth token rejected: {e}"))?;
     let claims = &data.claims;
 
     let subject = claims
@@ -292,18 +322,18 @@ pub fn verify_oauth_jwt(
         .to_string();
     let scopes = parse_scopes(claims);
 
-    // `exp` wajib dan belum lewat; jsonwebtoken juga memvalidasinya, tetapi
-    // guard eksplisit di sini memakai `now` pemanggil (deterministik) dan
-    // menolak token tanpa `exp` dengan pesan yang jelas.
+    // `exp` is required and must not have passed; jsonwebtoken also validates
+    // it, but the explicit guard here uses the caller's `now` (deterministic)
+    // and rejects tokens without `exp` with a clear message.
     match claims.get("exp").and_then(|v| v.as_i64()) {
         Some(exp) if exp * 1000 >= now - 60_000 => {}
-        Some(_) => return Err("token OAuth kedaluwarsa".to_string()),
-        None => return Err("token OAuth tanpa klaim exp".to_string()),
+        Some(_) => return Err("OAuth token expired".to_string()),
+        None => return Err("OAuth token missing exp claim".to_string()),
     }
 
-    // Scope token harus beririsan dengan scope workspace (bila dikonfigurasi).
+    // The token scopes must intersect the workspace scopes (when configured).
     if !cfg.scopes.is_empty() && !scopes.iter().any(|s| cfg.scopes.contains(s)) {
-        return Err("scope token tidak diizinkan workspace".to_string());
+        return Err("token scope not allowed by workspace".to_string());
     }
 
     Ok(Principal {
@@ -349,16 +379,16 @@ pub fn protected_resource_metadata(
     workspace_id: &str,
     resource_base: &str,
 ) -> Option<Value> {
-    let cfg = {
-        let conn = mcp_studio_core::lock(&rt.db);
-        repo::get_oauth_config(conn.conn(), workspace_id)
-            .ok()
-            .flatten()
-    }?;
+    let mode =
+        repo::workspace_auth_mode(mcp_studio_core::lock(&rt.db).conn(), workspace_id).ok()??;
+    if mode != "oauth" {
+        return None;
+    }
+    let (cfg, _) = crate::oauth_provider::resolved_config(rt, workspace_id, resource_base).ok()?;
     let resource = cfg
         .resource
         .clone()
-        .unwrap_or_else(|| resource_base.trim_end_matches('/').to_string());
+        .unwrap_or_else(|| format!("{resource_base}/mcp"));
     Some(json!({
         "resource": resource,
         "authorization_servers": [cfg.issuer],
@@ -379,7 +409,11 @@ fn jwks_cache() -> &'static Mutex<HashMap<String, CacheEntry>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-async fn jwks_for(cfg: &OAuthConfig, now: i64) -> Result<jsonwebtoken::jwk::JwkSet, String> {
+async fn jwks_for(
+    cfg: &OAuthConfig,
+    now: i64,
+    policy: mcp_studio_core::proxy::SsrfPolicy,
+) -> Result<jsonwebtoken::jwk::JwkSet, String> {
     if let Ok(cache) = jwks_cache().lock()
         && let Some(entry) = cache.get(&cfg.issuer)
         && now < entry.expires_at
@@ -389,9 +423,9 @@ async fn jwks_for(cfg: &OAuthConfig, now: i64) -> Result<jsonwebtoken::jwk::JwkS
 
     let issuer = cfg.issuer.clone();
     let ttl = cfg.jwks_cache_ttl_ms;
-    let jwks = tokio::task::spawn_blocking(move || fetch_jwks(&issuer))
+    let jwks = tokio::task::spawn_blocking(move || fetch_jwks(&issuer, policy))
         .await
-        .map_err(|_| "gagal menjalankan fetch JWKS".to_string())??;
+        .map_err(|_| "failed to run JWKS fetch".to_string())??;
 
     if let Ok(mut cache) = jwks_cache().lock() {
         cache.insert(
@@ -405,45 +439,45 @@ async fn jwks_for(cfg: &OAuthConfig, now: i64) -> Result<jsonwebtoken::jwk::JwkS
     Ok(jwks)
 }
 
-/// Fetch JWKS: temukan `jwks_uri` dari metadata issuer, lalu unduh JWKS.
-fn fetch_jwks(issuer: &str) -> Result<jsonwebtoken::jwk::JwkSet, String> {
-    let jwks_uri = discover_jwks_uri(issuer)?;
-    let value = http_get_json(&jwks_uri)?;
-    serde_json::from_value(value).map_err(|e| format!("JWKS tidak valid: {e}"))
+/// Fetch the JWKS: discover `jwks_uri` from the issuer metadata, then download the JWKS.
+fn fetch_jwks(
+    issuer: &str,
+    policy: mcp_studio_core::proxy::SsrfPolicy,
+) -> Result<jsonwebtoken::jwk::JwkSet, String> {
+    let jwks_uri = discover_jwks_uri(issuer, policy)?;
+    let value = http_get_json(&jwks_uri, policy)?;
+    serde_json::from_value(value).map_err(|e| format!("invalid JWKS: {e}"))
 }
 
-fn discover_jwks_uri(issuer: &str) -> Result<String, String> {
+fn discover_jwks_uri(
+    issuer: &str,
+    policy: mcp_studio_core::proxy::SsrfPolicy,
+) -> Result<String, String> {
     let base = issuer.trim_end_matches('/');
     for path in [
         "/.well-known/openid-configuration",
         "/.well-known/oauth-authorization-server",
     ] {
-        if let Ok(v) = http_get_json(&format!("{base}{path}"))
+        if let Ok(v) = http_get_json(&format!("{base}{path}"), policy)
             && let Some(uri) = v.get("jwks_uri").and_then(|x| x.as_str())
         {
             return Ok(uri.to_string());
         }
     }
-    Err(format!("jwks_uri tidak ditemukan pada issuer {issuer}"))
+    Err(format!("jwks_uri not found at issuer {issuer}"))
 }
 
 const MAX_JWKS_RESPONSE_BYTES: usize = 512 * 1024;
 
-fn http_get_json(url: &str) -> Result<Value, String> {
-    let resp = ureq::get(url)
-        .timeout(Duration::from_secs(5))
-        .call()
-        .map_err(|e| format!("HTTP GET {url} gagal: {e}"))?;
-    let mut reader = resp.into_reader();
-    let mut buf = Vec::new();
-    let mut limited = std::io::Read::take(&mut reader, (MAX_JWKS_RESPONSE_BYTES + 1) as u64);
-    std::io::Read::read_to_end(&mut limited, &mut buf)
-        .map_err(|e| format!("baca respons {url} gagal: {e}"))?;
-    if buf.len() > MAX_JWKS_RESPONSE_BYTES {
-        return Err(format!("respons {url} melebihi batas ukuran"));
-    }
-    let text = String::from_utf8(buf).map_err(|_| format!("respons {url} bukan UTF-8 valid"))?;
-    serde_json::from_str(&text).map_err(|e| format!("respons {url} bukan JSON: {e}"))
+fn http_get_json(url: &str, policy: mcp_studio_core::proxy::SsrfPolicy) -> Result<Value, String> {
+    let (_status, text) = crate::outbound::http_get_text(
+        url,
+        Duration::from_secs(5),
+        MAX_JWKS_RESPONSE_BYTES,
+        policy,
+    )
+    .map_err(|e| format!("HTTP GET {url} failed: {e}"))?;
+    serde_json::from_str(&text).map_err(|e| format!("response {url} is not JSON: {e}"))
 }
 
 // ---------------------------------------------------------------- tests
@@ -457,7 +491,7 @@ mod tests {
     const ISSUER: &str = "https://idp.example";
     const AUD: &str = "mcp-studio";
 
-    // Fixture RSA 2048 (test-only) — hanya untuk uji verifikasi tanda tangan.
+    // RSA 2048 fixture (test-only) — only for signature verification tests.
     const PRIVATE_PEM: &str = "-----BEGIN PRIVATE KEY-----
 MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCoz4JQZjMvKoUZ
 K7cDwgZKn8cKs5qnFrnnTLYHyipqq822YF7IzeJSMJoN9DSPrUKwKYPznq0EJCIs
@@ -539,7 +573,7 @@ LW+sxsD83UbTkMOaquwR5Ec=
     }
 
     #[test]
-    fn jwt_valid_diterima_dengan_scope() {
+    fn jwt_valid_accepted_with_scope() {
         let token = sign(claims(3600, "tools:read tickets:write", AUD));
         let p = verify_oauth_jwt(&token, &cfg(), &jwks(), now_ms()).unwrap();
         assert_eq!(p.subject, "agent-7");
@@ -548,35 +582,35 @@ LW+sxsD83UbTkMOaquwR5Ec=
     }
 
     #[test]
-    fn jwt_audience_salah_ditolak() {
-        let token = sign(claims(3600, "tools:read", "lain"));
+    fn jwt_wrong_audience_rejected() {
+        let token = sign(claims(3600, "tools:read", "other"));
         let err = verify_oauth_jwt(&token, &cfg(), &jwks(), now_ms()).unwrap_err();
-        assert!(err.contains("ditolak"), "{err}");
+        assert!(err.contains("rejected"), "{err}");
     }
 
     #[test]
-    fn jwt_issuer_salah_ditolak() {
+    fn jwt_wrong_issuer_rejected() {
         let mut c = claims(3600, "tools:read", AUD);
-        c["iss"] = json!("https://jahat.example");
+        c["iss"] = json!("https://evil.example");
         let token = sign(c);
         assert!(verify_oauth_jwt(&token, &cfg(), &jwks(), now_ms()).is_err());
     }
 
     #[test]
-    fn jwt_kedaluwarsa_ditolak() {
+    fn jwt_expired_rejected() {
         let token = sign(claims(-3600, "tools:read", AUD));
         assert!(verify_oauth_jwt(&token, &cfg(), &jwks(), now_ms()).is_err());
     }
 
     #[test]
-    fn jwt_scope_di_luar_workspace_ditolak() {
+    fn jwt_scope_outside_workspace_rejected() {
         let token = sign(claims(3600, "queue:read", AUD));
         let err = verify_oauth_jwt(&token, &cfg(), &jwks(), now_ms()).unwrap_err();
         assert!(err.contains("scope"), "{err}");
     }
 
     #[test]
-    fn jwt_tanda_tangan_rusak_ditolak() {
+    fn jwt_corrupt_signature_rejected() {
         let mut token = sign(claims(3600, "tools:read", AUD));
         token.push('x');
         assert!(verify_oauth_jwt(&token, &cfg(), &jwks(), now_ms()).is_err());
@@ -600,6 +634,7 @@ LW+sxsD83UbTkMOaquwR5Ec=
         let db_path = dir.join("t.db");
         let db = mcp_studio_storage::db::Db::open(&db_path).unwrap();
         mcp_studio_storage::db::migrate(&db, &db_path, &dir.join("b"), 1).unwrap();
+        mcp_studio_storage::db::seed_dev_workspace(db.conn()).unwrap();
         let rt = ToolRuntime::new(db, 60_000);
         {
             let conn = mcp_studio_core::lock(&rt.db);
@@ -635,7 +670,7 @@ LW+sxsD83UbTkMOaquwR5Ec=
     }
 
     #[tokio::test]
-    async fn bearer_tanpa_token_ditolak_401_dengan_challenge() {
+    async fn bearer_without_token_rejected_401_with_challenge() {
         let (dir, rt) = rt_with_auth_mode("bearer");
         let res = authenticate(
             &rt,
@@ -650,13 +685,13 @@ LW+sxsD83UbTkMOaquwR5Ec=
                 assert_eq!(d.status, 401);
                 assert!(d.challenge.unwrap().starts_with("Bearer realm="));
             }
-            _ => panic!("harusnya ditolak"),
+            _ => panic!("expected rejection"),
         }
         std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]
-    async fn bearer_token_valid_diterima_dan_scope_ditegakkan() {
+    async fn bearer_token_valid_accepted_and_scope_enforced() {
         let (dir, rt) = rt_with_auth_mode("bearer");
         let created = {
             let conn = mcp_studio_core::lock(&rt.db);
@@ -682,13 +717,13 @@ LW+sxsD83UbTkMOaquwR5Ec=
                 assert!(check_scope(&p, "tickets:read").is_ok());
                 assert_eq!(check_scope(&p, "tickets:write").unwrap_err().status, 403);
             }
-            _ => panic!("harusnya diterima"),
+            _ => panic!("expected acceptance"),
         }
         std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]
-    async fn auth_none_memberi_scope_penuh() {
+    async fn auth_none_gives_full_scope() {
         let (dir, rt) = rt_with_auth_mode("none");
         let res = authenticate(
             &rt,
@@ -701,15 +736,16 @@ LW+sxsD83UbTkMOaquwR5Ec=
         match res {
             AuthResult::Allowed(p) => {
                 assert_eq!(p.kind, PrincipalKind::Open);
-                assert!(check_scope(&p, "tools:write").is_ok());
+                assert!(check_scope(&p, "virtual:write").is_ok());
+                assert!(check_scope(&p, "tools:job").is_ok());
             }
-            _ => panic!("auth none harus diizinkan"),
+            _ => panic!("auth none must be allowed"),
         }
         std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]
-    async fn oauth_tanpa_token_challenge_resource_metadata() {
+    async fn oauth_without_token_challenge_resource_metadata() {
         let (dir, rt) = rt_with_auth_mode("oauth");
         set_oauth(&rt);
         let res = authenticate(
@@ -725,7 +761,7 @@ LW+sxsD83UbTkMOaquwR5Ec=
                 assert_eq!(d.status, 401);
                 assert!(d.challenge.unwrap().contains("resource_metadata="));
             }
-            _ => panic!("harusnya ditolak"),
+            _ => panic!("expected rejection"),
         }
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -734,15 +770,21 @@ LW+sxsD83UbTkMOaquwR5Ec=
     fn required_scope_mapping() {
         assert_eq!(required_scope("ticket.list"), "tickets:read");
         assert_eq!(required_scope("ticket.update"), "tickets:write");
+        assert_eq!(required_scope("ticket.delete"), "tickets:write");
         assert_eq!(required_scope("escalate_to_architect"), "tickets:write");
         assert_eq!(required_scope("job.status"), "tools:read");
         assert_eq!(required_scope("job.wait"), "tools:read");
         assert_eq!(required_scope("job.list"), "tools:read");
-        assert_eq!(required_scope("job.start"), "tools:write");
-        assert_eq!(required_scope("job.cancel"), "tools:write");
+        assert_eq!(required_scope("job.start"), "tools:job");
+        assert_eq!(required_scope("job.cancel"), "tools:job");
+        assert_eq!(required_scope("buffer.open"), "virtual:write");
+        assert_eq!(required_scope("symbol.replace"), "virtual:write");
+        assert_eq!(required_scope("knowledge.read"), "knowledges:read");
+        assert_eq!(required_scope("knowledge.write"), "knowledges:write");
+        assert_eq!(required_scope("session.alias"), "tools:read");
     }
 
-    /// Jalur penuh: discovery jwks_uri + fetch JWKS via HTTP + verifikasi JWT.
+    /// Full path: jwks_uri discovery + JWKS fetch over HTTP + JWT verification.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn oauth_end_to_end_via_jwks_http() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -776,6 +818,7 @@ LW+sxsD83UbTkMOaquwR5Ec=
         });
 
         let (dir, rt) = rt_with_auth_mode("oauth");
+        rt.set_allow_private_dev(true);
         {
             let conn = mcp_studio_core::lock(&rt.db);
             repo::upsert_oauth_config(
@@ -813,7 +856,7 @@ LW+sxsD83UbTkMOaquwR5Ec=
                 assert_eq!(p.subject, "agent-7");
                 assert!(repo::has_scope(&p.scopes, "tools:read"));
             }
-            AuthResult::Denied(d) => panic!("harusnya diterima: {}", d.message),
+            AuthResult::Denied(d) => panic!("expected acceptance: {}", d.message),
         }
         std::fs::remove_dir_all(&dir).ok();
     }

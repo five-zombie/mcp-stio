@@ -6,12 +6,13 @@ zig-out/
 /target/
 **/*.rs.bk
 
-# Runtime data (lokal, bukan source)
+# Runtime data (local, not source)
 *.db
 *.db-wal
 *.db-shm
 backups/
 data/
+.dev-data/
 master.key
 
 # OS / editor
@@ -19,7 +20,8 @@ master.key
 Thumbs.db
 *.swp
 
-# Knowledge base & docs agen (lokal, tidak di-track)
+# Knowledge base & agent docs (local, not tracked)
 .knowledges/
 AGENTS.md
 .agents/skills/knl-view/
+.serena/

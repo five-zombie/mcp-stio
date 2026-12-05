@@ -1,10 +1,10 @@
-//! Storage tunnel & domain per workspace (F5: T-5.1; docs/data-model.md §5.6).
+//! Tunnel and domain storage per workspace (F5: T-5.1; docs/data-model.md §5.6).
 //!
 //! Aturan:
-//! - Provider sah: `none`, `cloudflare`, `generic`, `external`.
-//! - `provider = 'none'` mengosongkan `hostname` dan `public_url`.
-//! - Satu domain aktif per workspace; `hostname` dan `public_url` unik secara global.
-//! - Token tunnel disimpan di tabel `secrets` (`owner_type = 'tunnel'`, `name = 'token'`).
+//! - Valid providers: `none`, `cloudflare`, `generic`, `external`.
+//! - `provider = 'none'` clears `hostname` and `public_url`.
+//! - One active domain per workspace; `hostname` and `public_url` are globally unique.
+//! - Tunnel tokens are stored in the `secrets` table (`owner_type = 'tunnel'`, `name = 'token'`).
 
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -47,14 +47,17 @@ impl std::fmt::Display for TunnelError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             TunnelError::InvalidProvider => {
-                write!(f, "provider harus none, cloudflare, generic, atau external")
+                write!(f, "provider must be none, cloudflare, generic, or external")
             }
-            TunnelError::InvalidHostname => write!(f, "hostname publik tidak valid"),
-            TunnelError::InvalidPublicUrl => write!(f, "public_url harus URL http/https valid"),
+            TunnelError::InvalidHostname => write!(f, "public hostname is not valid"),
+            TunnelError::InvalidPublicUrl => write!(f, "public_url must be a valid http/https URL"),
             TunnelError::DuplicateDomain => {
-                write!(f, "hostname atau public_url sudah dipakai workspace lain")
+                write!(
+                    f,
+                    "hostname or public_url is already used by another workspace"
+                )
             }
-            TunnelError::Db(m) => write!(f, "database tunnel gagal: {m}"),
+            TunnelError::Db(m) => write!(f, "tunnel database failed: {m}"),
         }
     }
 }
@@ -243,7 +246,7 @@ pub fn upsert_runtime(conn: &Connection, rt: &TunnelRuntime) -> Result<(), Tunne
     Ok(())
 }
 
-/// Rekonsiliasi runtime tunnel saat boot: status aktif dari sesi lama ditandai `stopped`.
+/// Reconcile tunnel runtime on boot: active statuses from a previous session are marked `stopped`.
 pub fn reconcile_runtime_on_boot(conn: &Connection, now: i64) -> Result<usize, TunnelError> {
     conn.execute(
         "UPDATE tunnel_runtime
@@ -271,21 +274,22 @@ mod tests {
         let db_path = dir.join("t.db");
         let db = crate::db::Db::open(&db_path).unwrap();
         crate::db::migrate(&db, &db_path, &dir.join("b"), 1).unwrap();
+        crate::db::seed_dev_workspace(db.conn()).unwrap();
         (dir, db)
     }
 
     #[test]
-    fn tunnel_config_validasi_unik_dan_runtime() {
+    fn tunnel_config_validation_unique_and_runtime() {
         let (dir, db) = temp_db();
         let c = db.conn();
         let ws1 = crate::tickets::DEFAULT_WORKSPACE;
 
-        // Buat workspace kedua untuk uji keunikan domain
+        // Create a second workspace to test domain uniqueness
         let ws2 = crate::workspaces::create(
             c,
             &crate::workspaces::NewWorkspace {
-                slug: "ws-dua".into(),
-                title: "WS Dua".into(),
+                slug: "ws-two".into(),
+                title: "WS Two".into(),
                 description: String::new(),
                 project_dir: String::new(),
                 host: "127.0.0.1".into(),
@@ -306,7 +310,7 @@ mod tests {
             workspace_id: ws1.into(),
             provider: "cloudflare".into(),
             hostname: Some("mcp.example.com".into()),
-            public_url: None, // otomatis diturunkan ke https://mcp.example.com
+            public_url: None, // automatically derived to https://mcp.example.com
             command: None,
             auto_start: false,
             health_path: "/health".into(),
@@ -321,7 +325,7 @@ mod tests {
             Some("https://mcp.example.com")
         );
 
-        // Domain sama di workspace lain ditolak (UNIQUE)
+        // Same domain in another workspace is rejected (UNIQUE)
         let mut dup = cfg1.clone();
         dup.workspace_id = ws2.id.clone();
         assert_eq!(

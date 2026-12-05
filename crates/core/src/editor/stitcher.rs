@@ -1,21 +1,21 @@
-//! Stitcher (T-2.3, F2c, D17): menggabungkan perubahan blok dari beberapa
-//! tiket pada berkas yang sama.
+//! Stitcher (T-2.3, F2c, D17): merges block changes from multiple
+//! tickets on the same file.
 //!
-//! Edit dinyatakan sebagai penggantian rentang byte **relatif terhadap trunk
-//! basis** (`BlockEdit.start/end`). Saat tiket B commit, mungkin sudah ada
-//! perubahan tiket A yang diterapkan ke trunk; `committed` adalah edit A
-//! (relatif basis yang sama) dan `pending` adalah edit B. Unit yang sama
-//! tidak boleh diubah dua kali (first-committer-wins) → `Conflict` dengan
-//! delta untuk rebase. Unit berbeda digeser offset-nya lalu digabung.
+//! Edits are expressed as byte-range replacements **relative to the base
+//! trunk** (`BlockEdit.start/end`). When ticket B commits, ticket A's changes
+//! may already have been applied to trunk; `committed` holds A's edits
+//! (relative to the same base) and `pending` holds B's edits. The same unit
+//! must not be changed twice (first-committer-wins) → `Conflict` with a
+//! rebase delta. Different units have their offsets shifted and are merged.
 //!
-//! Semua fungsi murni (tanpa I/O) agar deterministik dan mudah diuji.
+//! All functions are pure (no I/O) so they are deterministic and easy to test.
 
 use std::collections::BTreeMap;
 use std::fmt;
 
-/// Satu penggantian blok `[start, end)` (relatif trunk basis) dengan
-/// `replacement`. `block` adalah identitas unit AST (mis. `fn::add`); dua
-/// edit dengan `block` sama dianggap konflik meski rentang bytenya beda.
+/// A block replacement `[start, end)` (relative to the base trunk) with
+/// `replacement`. `block` is the AST unit identity (e.g. `fn::add`); two
+/// edits with the same `block` are considered a conflict even if their byte ranges differ.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockEdit {
     pub ticket_id: String,
@@ -27,23 +27,23 @@ pub struct BlockEdit {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StitchError {
-    /// Unit yang sama diubah dua kali: first-committer-wins; `delta` membawa
-    /// materi rebase (isi yang sudah masuk trunk vs isi yang ditolak).
+    /// The same unit was changed twice: first-committer-wins; `delta` carries
+    /// rebase material (content already in trunk vs the rejected content).
     Conflict {
         block: String,
         committed_by: String,
         delta: String,
     },
-    /// Rentang edit di luar isi trunk basis.
+    /// Edit range is outside the base trunk contents.
     OutOfRange {
         block: String,
         start: usize,
         end: usize,
         len: usize,
     },
-    /// Dua edit menyentuh byte yang sama (unit berbeda namun tumpang tindih).
+    /// Two edits touch the same bytes (different units but overlapping).
     Overlap { first: String, second: String },
-    /// Hasil pergeseran offset negatif (tidak seharusnya; dijaga eksplisit).
+    /// Offset shift result was negative (should not happen; guarded explicitly).
     RebaseUnderflow { block: String },
 }
 
@@ -51,10 +51,7 @@ impl fmt::Display for StitchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             StitchError::Conflict { block, .. } => {
-                write!(
-                    f,
-                    "konflik stitch pada unit '{block}': first-committer-wins"
-                )
+                write!(f, "stitch conflict on unit '{block}': first-committer-wins")
             }
             StitchError::OutOfRange {
                 block,
@@ -63,13 +60,16 @@ impl fmt::Display for StitchError {
                 len,
             } => write!(
                 f,
-                "rentang unit '{block}' [{start},{end}) di luar isi trunk ({len} byte)"
+                "unit '{block}' range [{start},{end}) is outside trunk contents ({len} bytes)"
             ),
             StitchError::Overlap { first, second } => {
-                write!(f, "edit unit '{first}' dan '{second}' tumpang tindih byte")
+                write!(
+                    f,
+                    "edits for units '{first}' and '{second}' overlap in bytes"
+                )
             }
             StitchError::RebaseUnderflow { block } => {
-                write!(f, "rebase unit '{block}' menghasilkan offset negatif")
+                write!(f, "rebasing unit '{block}' produced a negative offset")
             }
         }
     }
@@ -77,8 +77,8 @@ impl fmt::Display for StitchError {
 
 impl std::error::Error for StitchError {}
 
-/// Terapkan edit (relatif `base`) ke `base`. Rentang wajib di dalam batas dan
-/// tidak boleh tumpang tindih.
+/// Apply edits (relative to `base`) to `base`. Ranges must be in-bounds and
+/// must not overlap.
 pub fn apply_edits(base: &[u8], edits: &[BlockEdit]) -> Result<Vec<u8>, StitchError> {
     let mut sorted: Vec<&BlockEdit> = edits.iter().collect();
     sorted.sort_by_key(|a| (a.start, a.end));
@@ -115,19 +115,19 @@ pub fn apply_edits(base: &[u8], edits: &[BlockEdit]) -> Result<Vec<u8>, StitchEr
     Ok(out)
 }
 
-/// Gabungkan `pending` (edit tiket) di atas trunk yang sudah berisi
-/// `committed`. Keduanya relatif terhadap `base`.
+/// Merge `pending` (ticket edits) on top of a trunk that already contains
+/// `committed`. Both are relative to `base`.
 ///
-/// - Unit sama antara committed dan pending → `Conflict` + delta.
-/// - Unit berbeda namun tumpang tindih byte → `Overlap`.
-/// - Unit berbeda dan disjoint → digabung setelah offset disesuaikan.
+/// - Same unit in committed and pending → `Conflict` + delta.
+/// - Different units but overlapping bytes → `Overlap`.
+/// - Different and disjoint units → merged after offset adjustment.
 pub fn stitch(
     base: &[u8],
     committed: &[BlockEdit],
     pending: &[BlockEdit],
 ) -> Result<Vec<u8>, StitchError> {
-    // Deteksi konflik identitas unit lebih dulu (committed vs pending, lalu
-    // antar-pending) agar tidak bergantung pada offset.
+    // Detect unit-identity conflicts first (committed vs pending, then
+    // among pending) so this does not depend on offsets.
     let mut by_block: BTreeMap<&str, &BlockEdit> = BTreeMap::new();
     for c in committed {
         by_block.insert(c.block.as_str(), c);
@@ -149,12 +149,12 @@ pub fn stitch(
         }
     }
 
-    // Trunk saat ini = base + committed.
+    // Current trunk = base + committed.
     let current = apply_edits(base, committed)?;
 
-    // Geser offset pending mengikuti perubahan (insert/delete) committed yang
-    // berada sebelum rentangnya. Edit committed yang bertumpang byte dengan
-    // pending (unit berbeda) tetap ditolak.
+    // Shift pending offsets by committed changes (insert/delete) that fall
+    // before their range. Committed edits that overlap bytes with pending
+    // (different units) are still rejected.
     let mut placed = Vec::with_capacity(pending.len());
     for p in pending {
         if p.start > p.end || p.end > base.len() {
@@ -170,7 +170,7 @@ pub fn stitch(
             if c.end <= p.start {
                 shift += c.replacement.len() as i64 - (c.end - c.start) as i64;
             } else if c.start >= p.end {
-                // setelah pending: tidak menggeser
+                // after pending: no shift
             } else {
                 return Err(StitchError::Overlap {
                     first: c.block.clone(),
@@ -197,12 +197,12 @@ pub fn stitch(
     apply_edits(&current, &placed)
 }
 
-/// Render materi rebase: apa yang sudah masuk trunk vs apa yang ditolak.
+/// Render rebase material: what is already in trunk vs what was rejected.
 fn render_delta(committed: &BlockEdit, pending: &BlockEdit) -> String {
     format!(
-        "unit '{}' sudah diubah tiket {}; rebase terhadap delta:\n\
-         sudah-commit (tiket {}):\n{}\n\
-         ditolak (tiket {}):\n{}",
+        "unit '{}' was already changed by ticket {}; rebase against the delta:\n\
+         already-committed (ticket {}):\n{}\n\
+         rejected (ticket {}):\n{}",
         pending.block,
         committed.ticket_id,
         committed.ticket_id,
@@ -219,7 +219,7 @@ mod tests {
     const BASE: &str = "fn a() {}\nfn b() {}\n";
 
     fn edit(ticket: &str, block: &str, base: &str, old: &str, new: &str) -> BlockEdit {
-        let start = base.find(old).expect("teks lama ada di basis");
+        let start = base.find(old).expect("old text exists in base");
         BlockEdit {
             ticket_id: ticket.to_string(),
             block: block.to_string(),
@@ -230,7 +230,7 @@ mod tests {
     }
 
     #[test]
-    fn unit_berbeda_digabung() {
+    fn different_units_merged() {
         let committed = vec![edit("A", "fn::a", BASE, "fn a() {}", "fn a() { A }")];
         let pending = vec![edit("B", "fn::b", BASE, "fn b() {}", "fn b() { B }")];
 
@@ -242,7 +242,7 @@ mod tests {
     }
 
     #[test]
-    fn unit_berbeda_tanpa_committed_sama_dengan_pending() {
+    fn different_units_without_committed_equals_pending() {
         let pending = vec![
             edit("B", "fn::a", BASE, "fn a() {}", "fn a() { B }"),
             edit("B", "fn::b", BASE, "fn b() {}", "fn b() { B }"),
@@ -255,7 +255,7 @@ mod tests {
     }
 
     #[test]
-    fn unit_sama_ditolak_dengan_delta() {
+    fn same_unit_rejected_with_delta() {
         let committed = vec![edit("A", "fn::a", BASE, "fn a() {}", "fn a() { A1 }")];
         let pending = vec![edit("B", "fn::a", BASE, "fn a() {}", "fn a() { B }")];
 
@@ -268,15 +268,18 @@ mod tests {
             } => {
                 assert_eq!(block, "fn::a");
                 assert_eq!(committed_by, "A");
-                assert!(delta.contains("A1"), "delta memuat isi committed");
-                assert!(delta.contains("fn a() { B }"), "delta memuat isi ditolak");
+                assert!(delta.contains("A1"), "delta contains committed content");
+                assert!(
+                    delta.contains("fn a() { B }"),
+                    "delta contains rejected content"
+                );
             }
-            other => panic!("harus Conflict, dapat {other:?}"),
+            other => panic!("expected Conflict, got {other:?}"),
         }
     }
 
     #[test]
-    fn offset_digeser_setelah_commit_sebelumnya() {
+    fn offset_shifted_after_previous_commit() {
         let base = b"abcdef";
         let committed = vec![BlockEdit {
             ticket_id: "A".into(),
@@ -298,7 +301,7 @@ mod tests {
     }
 
     #[test]
-    fn tumpang_tindih_unit_berbeda_ditolak() {
+    fn overlapping_different_units_rejected() {
         let base = b"abcdef";
         let committed = vec![BlockEdit {
             ticket_id: "A".into(),
@@ -320,7 +323,7 @@ mod tests {
     }
 
     #[test]
-    fn rentang_luar_batas_ditolak() {
+    fn range_out_of_bounds_rejected() {
         let pending = vec![BlockEdit {
             ticket_id: "B".into(),
             block: "z".into(),
@@ -333,7 +336,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_edits_menolak_tumpang_tindih() {
+    fn apply_edits_rejects_overlap() {
         let edits = vec![
             BlockEdit {
                 ticket_id: "A".into(),

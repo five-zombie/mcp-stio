@@ -1,8 +1,8 @@
-//! MCP handshake + session lifecycle (T-0.4) sesuai docs/mcp-protocol.md:
-//! - HTTP streamable JSON; `initialize` membuat sesi, `Mcp-Session-Id` header.
-//! - Versi protokol target: 2025-06-18.
-//! - Request tanpa sesi valid ditolak (404); method lain belum ada → -32601.
-//! - Semua kegagalan mengembalikan JSON-RPC error, tidak pernah diam-diam.
+//! MCP handshake + session lifecycle (T-0.4) per docs/mcp-protocol.md:
+//! - HTTP streamable JSON; `initialize` creates a session, `Mcp-Session-Id` header.
+//! - Target protocol version: 2025-06-18.
+//! - Requests without a valid session are rejected (404); other methods not yet present → -32601.
+//! - All failures return a JSON-RPC error, never silently.
 
 const std = @import("std");
 const jsonw = @import("jsonw.zig");
@@ -13,8 +13,8 @@ const iox = @import("iox.zig");
 pub const PROTOCOL_VERSION: []const u8 = "2025-06-18";
 pub const SERVER_NAME: []const u8 = "mcp-studio";
 
-/// Sesi in-memory (queue/sesi memang state memori); mati saat restart —
-/// sesi MCP direkonsiliasi saat klien reconnect (F1+).
+/// In-memory session (queue/session is in-memory state); lost on restart —
+/// MCP sessions are reconciled when the client reconnects (F1+).
 pub const Sessions = struct {
     const Map = std.StringHashMapUnmanaged(i64); // id (owned) → last_seen_ms
 
@@ -77,7 +77,7 @@ pub const ServerCtx = struct {
     now_ms: i64,
 };
 
-/// Entry point handler untuk httpd; route POST /mcp.
+/// Entry point handler for httpd; routes POST /mcp.
 pub fn route(ctx: *anyopaque, arena: std.mem.Allocator, req: *const httpd.Request) anyerror!httpd.Response {
     const self: *ServerCtx = @ptrCast(@alignCast(ctx));
 
@@ -92,7 +92,7 @@ pub fn route(ctx: *anyopaque, arena: std.mem.Allocator, req: *const httpd.Reques
     return toResponse(hr, arena);
 }
 
-/// Konversi HandleResult → httpd.Response, menyisipkan header sesi bila ada.
+/// Convert HandleResult → httpd.Response, inserting the session header if present.
 pub fn toResponse(hr: HandleResult, arena: std.mem.Allocator) !httpd.Response {
     var res = httpd.Response{
         .status = hr.status,
@@ -107,9 +107,9 @@ pub fn toResponse(hr: HandleResult, arena: std.mem.Allocator) !httpd.Response {
     return res;
 }
 
-/// Handle satu JSON-RPC request; tidak pernah error — semua gagalan jadi status+body.
+/// Handle one JSON-RPC request; never errors — all failures become status+body.
 pub fn handle(self: *ServerCtx, arena: std.mem.Allocator, req: *const httpd.Request) anyerror!HandleResult {
-    // Content-Type wajib JSON untuk request dengan body.
+    // Content-Type must be JSON for requests with a body.
     if (req.header("content-type")) |ct| {
         if (!std.mem.startsWith(u8, ct, "application/json")) {
             return jsonError(arena, 415, null, -32600, "content-type must be application/json", "");
@@ -121,26 +121,26 @@ pub fn handle(self: *ServerCtx, arena: std.mem.Allocator, req: *const httpd.Requ
     };
     const root = parsed.value;
     if (root != .object) {
-        return jsonError(arena, 400, null, -32600, "invalid request: bukan object", "");
+        return jsonError(arena, 400, null, -32600, "invalid request: not an object", "");
     }
     const obj = root.object;
 
     const method = if (obj.get("method")) |v| switch (v) {
         .string => |s| s,
-        else => return jsonError(arena, 400, null, -32600, "invalid request: method bukan string", ""),
+        else => return jsonError(arena, 400, null, -32600, "invalid request: method is not a string", ""),
     } else {
-        return jsonError(arena, 400, null, -32600, "invalid request: field method hilang", "");
+        return jsonError(arena, 400, null, -32600, "invalid request: method field missing", "");
     };
 
     const is_notification = obj.get("id") == null;
     const req_id: ?std.json.Value = obj.get("id");
 
-    // initialize: membuat sesi; tidak butuh header sesi.
+    // initialize: creates a session; no session header required.
     if (std.mem.eql(u8, method, "initialize")) {
         if (is_notification) {
-            return jsonError(arena, 400, null, -32600, "initialize wajib punya id", "");
+            return jsonError(arena, 400, null, -32600, "initialize must have an id", "");
         }
-        // params.protocolVersion dicatat (negosiasi sederhana: jawab versi server).
+        // params.protocolVersion is noted (simple negotiation: reply with the server version).
         const session = self.sessions.create(self.now_ms) catch {
             return jsonError(arena, 500, req_id, -32603, "internal error", "");
         };
@@ -151,7 +151,7 @@ pub fn handle(self: *ServerCtx, arena: std.mem.Allocator, req: *const httpd.Requ
         };
     }
 
-    // notification tanpa sesi (mis. notifications/initialized) → 202 kosong.
+    // notification without a session (e.g. notifications/initialized) → 202 empty.
     if (is_notification) {
         if (std.mem.eql(u8, method, "notifications/initialized")) {
             return .{ .status = 202 };
@@ -159,15 +159,15 @@ pub fn handle(self: *ServerCtx, arena: std.mem.Allocator, req: *const httpd.Requ
         return .{ .status = 202 };
     }
 
-    // Request non-initialize wajib bawa sesi valid.
+    // Non-initialize requests must carry a valid session.
     const session_header = req.header("Mcp-Session-Id") orelse {
-        return jsonError(arena, 404, req_id, -32001, "sesi tidak ditemukan: kirim initialize dulu", "");
+        return jsonError(arena, 404, req_id, -32001, "session not found: send initialize first", "");
     };
     if (!self.sessions.touch(session_header, self.now_ms)) {
-        return jsonError(arena, 404, req_id, -32001, "sesi tidak valid atau kedaluwarsa", "");
+        return jsonError(arena, 404, req_id, -32001, "session invalid or expired", "");
     }
 
-    // Fase 0: hanya ping yang dijawab; method lain method-not-found (tool mulai F1).
+    // Phase 0: only ping is answered; other methods are method-not-found (tools start in F1).
     if (std.mem.eql(u8, method, "ping")) {
         var buf: [256]u8 = undefined;
         var b = jsonw.Buf.init(&buf);
@@ -177,7 +177,7 @@ pub fn handle(self: *ServerCtx, arena: std.mem.Allocator, req: *const httpd.Requ
         return .{ .status = 200, .body = try arena.dupe(u8, b.slice()) };
     }
 
-    return jsonError(arena, 200, req_id, -32601, "method not found (tool registry mulai Fase 1)", "");
+    return jsonError(arena, 200, req_id, -32601, "method not found (tool registry starts in Phase 1)", "");
 }
 
 fn initializeResult(arena: std.mem.Allocator, server_version: []const u8, req_id: std.json.Value) ![]const u8 {
@@ -227,7 +227,7 @@ fn testCtx() iox.Ctx {
     return iox.Ctx.init(std.testing.io);
 }
 
-test "initialize membuat sesi + header" {
+test "initialize creates session + header" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -253,7 +253,7 @@ test "initialize membuat sesi + header" {
     try std.testing.expectEqual(@as(usize, 1), sessions.count());
 }
 
-test "request tanpa sesi ditolak 404" {
+test "request without session is rejected 404" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -273,7 +273,7 @@ test "request tanpa sesi ditolak 404" {
     try std.testing.expect(std.mem.indexOf(u8, res.body, "-32001") != null);
 }
 
-test "ping dengan sesi valid dijawab" {
+test "ping with valid session is answered" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -294,7 +294,7 @@ test "ping dengan sesi valid dijawab" {
     try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":\"abc\",\"result\":{}}", res.body);
 }
 
-test "sesi kedaluwarsa ditolak" {
+test "expired session is rejected" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -315,7 +315,7 @@ test "sesi kedaluwarsa ditolak" {
     try std.testing.expectEqual(@as(u16, 404), res.status);
 }
 
-test "notification initialized → 202 tanpa body" {
+test "notification initialized → 202 with no body" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -334,7 +334,7 @@ test "notification initialized → 202 tanpa body" {
     try std.testing.expectEqual(@as(u16, 202), res.status);
 }
 
-test "method tidak dikenal → -32601 dengan status 200" {
+test "unknown method → -32601 with status 200" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -355,7 +355,7 @@ test "method tidak dikenal → -32601 dengan status 200" {
     try std.testing.expect(std.mem.indexOf(u8, res.body, "-32601") != null);
 }
 
-test "JSON rusak → -32700" {
+test "broken JSON → -32700" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -368,14 +368,14 @@ test "JSON rusak → -32700" {
         .target = "/mcp",
         .path = "/mcp",
         .headers = &.{},
-        .body = "{bukan-json",
+        .body = "{not-json",
     };
     const res = try handle(&ctx, alloc, &req);
     try std.testing.expectEqual(@as(u16, 400), res.status);
     try std.testing.expect(std.mem.indexOf(u8, res.body, "-32700") != null);
 }
 
-test "content-type salah → 415" {
+test "wrong content-type → 415" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -394,7 +394,7 @@ test "content-type salah → 415" {
     try std.testing.expectEqual(@as(u16, 415), res.status);
 }
 
-test "route GET /mcp → 405, path lain → 404" {
+test "route GET /mcp → 405, other path → 404" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();

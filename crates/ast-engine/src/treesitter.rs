@@ -1,9 +1,9 @@
-//! Implementasi `SymbolSource` dengan binding resmi tree-sitter (grammar Rust)
-//! dan perhitungan `public_contract_hash` (D24 #3).
+//! `SymbolSource` implementation using the official tree-sitter bindings (Rust
+//! grammar) and `public_contract_hash` computation (D24 #3).
 //!
-//! Grammar dimuat sekali per pemanggilan parser; pemanggil (server) sudah
-//! menyerialkan dispatch tool lewat `Mutex<Db>`, jadi tidak ada state parser
-//! bersama yang perlu diproteksi.
+//! The grammar is loaded once per parser invocation; the caller (server)
+//! already serializes tool dispatch through `Mutex<Db>`, so no shared parser
+//! state needs protection.
 
 use tree_sitter::{Node, Parser, Tree};
 
@@ -13,9 +13,9 @@ use crate::symbol::{
     AstError, ContractHash, Position, Range, Reference, Symbol, SymbolKind, SyntaxError,
 };
 
-/// Sumber simbol berbasis tree-sitter. Saat ini hanya grammar Rust (D20);
-/// bahasa lain dimuat on-demand saat kebutuhan nyata muncul (YAGNI).
-#[derive(Debug, Default)]
+/// Tree-sitter-based symbol source. Currently only the Rust grammar (D20);
+/// other languages are loaded on demand when a real need arises (YAGNI).
+#[derive(Debug, Default, Clone, Copy)]
 pub struct TreeSitterSource;
 
 impl TreeSitterSource {
@@ -83,7 +83,7 @@ fn has_visibility(node: Node<'_>) -> bool {
         .any(|c| c.kind() == "visibility_modifier")
 }
 
-/// Nama + kind untuk item yang punya kontrak.
+/// Name + kind for an item that has a contract.
 fn name_and_kind(node: Node<'_>, source: &str) -> Option<(String, SymbolKind)> {
     let kind = match node.kind() {
         "function_item" => SymbolKind::Function,
@@ -139,9 +139,9 @@ fn collect_symbols(root: Node<'_>, source: &str) -> Vec<Symbol> {
     out
 }
 
-// ---------------------------------------------------------------- operasi
+// ---------------------------------------------------------------- operations
 
-/// Semua definisi simbol (top-level + method impl), terurut sesuai sumber.
+/// All symbol definitions (top-level + impl methods), in source order.
 pub fn list_symbols(source: &str) -> Result<Vec<Symbol>, AstError> {
     let tree = parse(source)?;
     Ok(collect_symbols(tree.root_node(), source))
@@ -151,8 +151,8 @@ pub fn find_definition(source: &str, name: &str) -> Result<Option<Symbol>, AstEr
     Ok(list_symbols(source)?.into_iter().find(|s| s.name == name))
 }
 
-/// Rentang token nama item `symbol` (mendukung `Type::method`) untuk operasi
-/// rename berbasis simbol (T-2.7). `None` bila item tidak ditemukan.
+/// Range of the name token for the `symbol` item (supports `Type::method`) for
+/// symbol-based rename operations (T-2.7). `None` if the item is not found.
 pub fn definition_name_range(source: &str, symbol: &str) -> Result<Option<Range>, AstError> {
     let tree = parse(source)?;
     Ok(find_item_node(tree.root_node(), source, symbol)
@@ -160,7 +160,7 @@ pub fn definition_name_range(source: &str, symbol: &str) -> Result<Option<Range>
         .map(range_of))
 }
 
-/// Cari node item untuk `name` (mendukung `Type::method`).
+/// Find the item node for `name` (supports `Type::method`).
 fn find_item_node<'t>(root: Node<'t>, source: &str, name: &str) -> Option<Node<'t>> {
     let mut cursor = root.walk();
     for child in root.named_children(&mut cursor) {
@@ -206,7 +206,7 @@ fn is_identifier(kind: &str) -> bool {
     matches!(kind, "identifier" | "type_identifier" | "field_identifier")
 }
 
-/// True bila node adalah node `name` milik deklarasi item — bukan referensi.
+/// True if the node is the `name` node of an item declaration — not a reference.
 fn is_definition_name(node: Node<'_>) -> bool {
     let Some(parent) = node.parent() else {
         return false;
@@ -285,9 +285,9 @@ pub fn ast_boundaries(source: &str) -> Result<Vec<Range>, AstError> {
     Ok(out)
 }
 
-/// Cek sintaks Rust: `Err(SyntaxError)` bila AST memuat node `ERROR`/`MISSING`
-/// (tree-sitter memulihkan diri sehingga sintaks rusak tampak sebagai node,
-/// bukan `Err` parse). Dipakai preflight commit (T-2.4).
+/// Check Rust syntax: `Err(SyntaxError)` when the AST contains an `ERROR`/`MISSING`
+/// node (tree-sitter recovers on its own, so broken syntax appears as a node,
+/// not as a parse `Err`). Used by the commit preflight (T-2.4).
 pub fn check_syntax(source: &str) -> Result<(), SyntaxError> {
     let tree = parse(source).map_err(|e| SyntaxError {
         message: e.to_string(),
@@ -304,9 +304,9 @@ fn first_syntax_error(node: Node<'_>) -> Option<SyntaxError> {
     if node.is_error() || node.is_missing() {
         let kind = node.kind();
         let message = if node.is_missing() {
-            format!("token wajib hilang: {kind}")
+            format!("missing required token: {kind}")
         } else {
-            format!("node error: {kind}")
+            format!("error node: {kind}")
         };
         return Some(SyntaxError {
             message,
@@ -323,13 +323,13 @@ fn first_syntax_error(node: Node<'_>) -> Option<SyntaxError> {
     None
 }
 
-/// Hash kontrak publik satu simbol (D24 #3), dengan pembeda publik/privat/
-/// tidak-ditemukan.
+/// Public contract hash for a single symbol (D24 #3), distinguishing
+/// public/private/not-found.
 ///
-/// - `Public(hash)` bila simbol `pub` ditemukan.
-/// - `NonPublic` bila simbol ada tetapi tidak `pub`.
-/// - `NotFound` bila simbol tidak ada (atau kind tanpa kontrak).
-/// - `Err` bila sumber tidak bisa diparse menjadi AST.
+/// - `Public(hash)` when a `pub` symbol is found.
+/// - `NonPublic` when the symbol exists but is not `pub`.
+/// - `NotFound` when the symbol does not exist (or its kind has no contract).
+/// - `Err` when the source cannot be parsed into an AST.
 pub fn public_contract_hash_detail(source: &str, symbol: &str) -> Result<ContractHash, AstError> {
     let tree = parse(source)?;
     let Some(node) = find_item_node(tree.root_node(), source, symbol) else {
@@ -346,7 +346,7 @@ pub fn public_contract_hash_detail(source: &str, symbol: &str) -> Result<Contrac
     }
 }
 
-/// Versi ringkas: `Some(hash)` hanya bila simbol publik ada.
+/// Shorthand version: `Some(hash)` only when a public symbol exists.
 pub fn public_contract_hash(source: &str, symbol: &str) -> Result<Option<String>, AstError> {
     Ok(match public_contract_hash_detail(source, symbol)? {
         ContractHash::Public(h) => Some(h),
