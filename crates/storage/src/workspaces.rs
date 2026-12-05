@@ -484,10 +484,33 @@ pub fn update(
 /// Hapus workspace (cascade runtime/tokens/tickets; `audit_log` tetap utuh;
 /// direktori proyek di disk tidak pernah disentuh).
 pub fn delete(conn: &Connection, id: &str) -> Result<bool, DbError> {
-    let n = conn
-        .execute("DELETE FROM workspaces WHERE id = ?1", params![id])
+    conn.execute_batch("BEGIN IMMEDIATE;").map_err(map)?;
+    let res = (|| -> Result<bool, DbError> {
+        // Bersihkan seluruh secret polimorfik milik workspace & upstream-nya (data-model.md §5.5).
+        conn.execute(
+            "DELETE FROM secrets
+              WHERE (owner_type IN ('tunnel', 'workspace_oauth') AND owner_id = ?1)
+                 OR (owner_type = 'upstream_connection'
+                     AND owner_id IN (SELECT id FROM upstream_connections WHERE workspace_id = ?1))",
+            params![id],
+        )
         .map_err(map)?;
-    Ok(n > 0)
+        let n = conn
+            .execute("DELETE FROM workspaces WHERE id = ?1", params![id])
+            .map_err(map)?;
+        Ok(n > 0)
+    })();
+    match res {
+        Ok(deleted) => {
+            conn.execute_batch("COMMIT;").map_err(map)?;
+            Ok(deleted)
+        }
+        Err(e) => {
+            // Rollback best-effort pada transaksi yang sudah gagal.
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
 }
 
 /// Ganti header response + header wajib masuk. `None` tidak mengubah kolom.
