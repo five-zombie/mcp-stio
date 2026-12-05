@@ -1517,11 +1517,10 @@ mod tests {
         assert_eq!(init_resp["result"]["serverInfo"]["name"], "kobar-mcp");
         assert_eq!(init_resp["result"]["serverInfo"]["version"], "2.3.4");
         let instr = init_resp["result"]["instructions"].as_str().unwrap();
+        assert!(instr.starts_with("Use the mid-poly asset."));
+        assert!(instr.contains("session_id"));
         if crate::knowledges::is_knl_view_installed() {
-            assert!(instr.starts_with("Use the mid-poly asset."));
             assert!(instr.contains("knl-view"));
-        } else {
-            assert_eq!(instr, "Use the mid-poly asset.");
         }
 
         // 5. Add a bearer token to the source workspace then CLONE → the clone does NOT carry the token (T-4.14)
