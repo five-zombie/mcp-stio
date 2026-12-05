@@ -510,6 +510,112 @@ pub fn insert_audit(
     Ok(())
 }
 
+// ---------------------------------------------------------------- Audit query & redaction (F4d: T-4.11)
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditEntry {
+    pub id: String,
+    pub actor_type: String,
+    pub actor_id: Option<String>,
+    pub action: String,
+    pub workspace_id: Option<String>,
+    pub target_type: Option<String>,
+    pub target_id: Option<String>,
+    pub ip: Option<String>,
+    pub metadata_json: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AuditFilter<'a> {
+    pub action: Option<&'a str>,
+    pub workspace_id: Option<&'a str>,
+    /// Cursor opaque berbentuk `<created_at>:<id>` untuk paginasi stabil.
+    pub cursor: Option<&'a str>,
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditPage {
+    pub items: Vec<AuditEntry>,
+    pub next_cursor: Option<String>,
+}
+
+fn parse_cursor(c: &str) -> Option<(i64, String)> {
+    let (ts, id) = c.split_once(':')?;
+    let ts = ts.parse::<i64>().ok()?;
+    if id.is_empty() {
+        return None;
+    }
+    Some((ts, id.to_string()))
+}
+
+/// Baca log audit dengan filter opsional (`action`, `workspace_id`) dan paginasi
+/// cursor (terbaru dulu).
+pub fn list_audit(conn: &Connection, filter: &AuditFilter<'_>) -> Result<AuditPage, AccountError> {
+    let limit = filter.limit.clamp(1, 200);
+    let fetch_limit = (limit + 1) as i64;
+    let cursor = filter.cursor.and_then(parse_cursor);
+    let (cur_ts, cur_id) = match cursor {
+        Some((ts, id)) => (Some(ts), Some(id)),
+        None => (None, None),
+    };
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, actor_type, actor_id, action, workspace_id, target_type,
+                    target_id, ip, metadata_json, created_at
+               FROM audit_log
+              WHERE (?1 IS NULL OR action = ?1)
+                AND (?2 IS NULL OR workspace_id = ?2)
+                AND (?3 IS NULL OR (created_at < ?3 OR (created_at = ?3 AND id < ?4)))
+              ORDER BY created_at DESC, id DESC
+              LIMIT ?5",
+        )
+        .map_err(sql)?;
+    let rows = stmt
+        .query_map(
+            params![
+                filter.action,
+                filter.workspace_id,
+                cur_ts,
+                cur_id,
+                fetch_limit,
+            ],
+            |r| {
+                Ok(AuditEntry {
+                    id: r.get(0)?,
+                    actor_type: r.get(1)?,
+                    actor_id: r.get(2)?,
+                    action: r.get(3)?,
+                    workspace_id: r.get(4)?,
+                    target_type: r.get(5)?,
+                    target_id: r.get(6)?,
+                    ip: r.get(7)?,
+                    metadata_json: r.get(8)?,
+                    created_at: r.get(9)?,
+                })
+            },
+        )
+        .map_err(sql)?;
+
+    let mut items = Vec::new();
+    for r in rows {
+        items.push(r.map_err(sql)?);
+    }
+
+    let next_cursor = if items.len() > limit {
+        items.truncate(limit);
+        items
+            .last()
+            .map(|last| format!("{}:{}", last.created_at, last.id))
+    } else {
+        None
+    };
+
+    Ok(AuditPage { items, next_cursor })
+}
+
 // ---------------------------------------------------------------- Dashboard OAuth (F3d: T-3.10)
 
 #[derive(Debug, Clone, PartialEq, Eq)]

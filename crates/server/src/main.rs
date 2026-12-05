@@ -18,6 +18,7 @@ mod http;
 mod lifecycle;
 mod logging;
 mod mcp;
+mod observability;
 mod tools;
 mod workspaces_api;
 
@@ -125,6 +126,13 @@ async fn run(cfg: config::Config, env: EnvLookup) {
     // Perintah CLI maintenance (F3a: T-3.3, T-3.12) berjalan tanpa menyalakan listener.
     match &cfg.command {
         config::CliCommand::Serve => {}
+        config::CliCommand::StatusTui => {
+            print!(
+                "{}",
+                observability::render_tui_snapshot(&database, started_at)
+            );
+            return;
+        }
         config::CliCommand::ResetPassword { username } => {
             run_reset_password(&database, username, &env, started_at, &logger);
             return;

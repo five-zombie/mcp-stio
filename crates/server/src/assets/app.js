@@ -51,7 +51,63 @@ async function loadDashboard() {
   await refreshSessions();
   await refreshSettings();
   await refreshWorkspace();
+  await refreshAudit();
+  startLiveStream();
   show("view-dashboard");
+}
+
+let liveSource = null;
+let pollTimer = null;
+
+function renderLiveSnapshot(snap) {
+  const el = $("live-metrics");
+  if (!el || !snap) return;
+  const m = snap.metrics || {};
+  const wsSummary = (snap.workspaces || [])
+    .map((w) => `${w.slug}:${w.status}${w.actual_port ? `(:${w.actual_port})` : ""}`)
+    .join(", ");
+  el.textContent = `queue=${m.queue_depth ?? 0} total=${m.tools_total ?? 0} ok=${m.tools_succeeded ?? 0} fail=${m.tools_failed ?? 0} | ${wsSummary}`;
+}
+
+function startPollingFallback() {
+  if (pollTimer) return;
+  $("live-mode").textContent = "(polling)";
+  const tick = async () => {
+    const res = await api.get("/healthz");
+    if (res.ok && res.data) renderLiveSnapshot({ metrics: res.data.metrics, workspaces: [] });
+  };
+  tick();
+  pollTimer = setInterval(tick, 1000);
+}
+
+function startLiveStream() {
+  if (liveSource) { liveSource.close(); liveSource = null; }
+  if (typeof EventSource === "undefined") { startPollingFallback(); return; }
+  $("live-mode").textContent = "(SSE)";
+  liveSource = new EventSource("/api/v1/events", { withCredentials: true });
+  const onData = (e) => {
+    try { renderLiveSnapshot(JSON.parse(e.data)); } catch { /* ignore */ }
+  };
+  liveSource.addEventListener("status", onData);
+  liveSource.addEventListener("metric", onData);
+  liveSource.onerror = () => {
+    if (liveSource) { liveSource.close(); liveSource = null; }
+    startPollingFallback();
+  };
+}
+
+async function refreshAudit() {
+  const res = await api.get("/api/v1/audit?limit=10");
+  const list = $("audit-list");
+  if (!list) return;
+  list.textContent = "";
+  if (!res.ok) return;
+  for (const a of res.data.data) {
+    const li = document.createElement("li");
+    const ts = new Date(a.created_at).toLocaleTimeString();
+    li.textContent = `${ts} — ${a.action} (${a.actor_type}:${a.actor_id || "-"})`;
+    list.appendChild(li);
+  }
 }
 
 async function refreshSessions() {

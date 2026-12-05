@@ -24,6 +24,7 @@ pub struct Operation {
 pub enum OperationError {
     /// Workspace sedang menjalankan operasi aktif lain (memuat ID operasi aktif).
     Busy(String),
+    InvalidState,
     NotFound,
     Db(String),
 }
@@ -33,6 +34,9 @@ impl std::fmt::Display for OperationError {
         match self {
             OperationError::Busy(id) => {
                 write!(f, "workspace sedang menjalankan operasi lain ({id})")
+            }
+            OperationError::InvalidState => {
+                write!(f, "operasi tidak dalam state yang dapat dibatalkan")
             }
             OperationError::NotFound => write!(f, "operasi tidak ditemukan"),
             OperationError::Db(m) => write!(f, "database operasi gagal: {m}"),
@@ -148,6 +152,22 @@ pub fn mark_finished(
     if n == 0 {
         return Err(OperationError::NotFound);
     }
+    Ok(())
+}
+
+/// Batalkan operasi hanya bila masih `queued` (docs/control-plane-api.md §5.8/§6).
+pub fn cancel(conn: &Connection, id: &str, now: i64) -> Result<(), OperationError> {
+    let existing = get(conn, id)?.ok_or(OperationError::NotFound)?;
+    if existing.state != "queued" {
+        return Err(OperationError::InvalidState);
+    }
+    conn.execute(
+        "UPDATE operations
+            SET state = 'cancelled', updated_at = ?2, finished_at = ?2
+          WHERE id = ?1 AND state = 'queued'",
+        params![id, now],
+    )
+    .map_err(map_err)?;
     Ok(())
 }
 

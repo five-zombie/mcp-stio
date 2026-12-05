@@ -274,8 +274,28 @@ pub fn router(state: SharedState) -> Router {
         )
         .route(
             "/api/v1/operations/{id}",
-            get(crate::workspaces_api::operations_get),
+            get(crate::workspaces_api::operations_get)
+                .delete(crate::observability::operations_cancel),
         )
+        // F4d — observability, audit trail & live SSE (T-4.10–T-4.12)
+        .route(
+            "/api/v1/workspaces/{id}/metrics",
+            get(crate::observability::workspace_metrics),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/queue",
+            get(crate::observability::workspace_queue),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/tools",
+            get(crate::observability::workspace_tools),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/logs",
+            get(crate::observability::workspace_logs),
+        )
+        .route("/api/v1/audit", get(crate::observability::audit_list))
+        .route("/api/v1/events", get(crate::observability::live_events))
         // F4c — editor config, auth UI, diagnostik, snippet (T-4.6–T-4.9)
         .route(
             "/api/v1/workspaces/{id}/headers",

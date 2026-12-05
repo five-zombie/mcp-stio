@@ -78,6 +78,11 @@ fn map_op_err(e: OperationError) -> ApiError {
             "workspace_busy",
             "workspace sedang menjalankan operasi lain",
         ),
+        OperationError::InvalidState => ApiError::new(
+            StatusCode::CONFLICT,
+            "invalid_state",
+            "operasi tidak dalam state yang sah",
+        ),
         OperationError::NotFound => ApiError::new(
             StatusCode::NOT_FOUND,
             "not_found",

@@ -42,6 +42,7 @@ impl Level {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
     Serve,
+    StatusTui,
     ResetPassword { username: String },
     RotateMasterKey,
     ResetSecrets,
@@ -166,6 +167,7 @@ Opsi:
   --data-dir <path>          direktori data (default ~/.local/share/mcp-studio)
   --trusted-dir <path>       tambah direktori proyek tepercaya (dapat diulang)
   --log-level <level>        debug|info|warn|err  (default info)
+  --status                   tampilkan ringkasan status TUI headless/SSH
   --reset-password <user>    reset password akun dashboard lewat CLI lokal
   --rotate-master-key        rotasi master key + re-enkripsi seluruh secret
   --reset-secrets            hapus secret tak terbaca & buat master key baru
@@ -420,6 +422,9 @@ fn apply_cli(cfg: &mut Config, args: &[String], diag: &mut Diag) -> Result<(), L
             }
             "--rotate-master-key" => {
                 cfg.command = CliCommand::RotateMasterKey;
+            }
+            "--status" => {
+                cfg.command = CliCommand::StatusTui;
             }
             "--reset-secrets" => {
                 cfg.command = CliCommand::ResetSecrets;

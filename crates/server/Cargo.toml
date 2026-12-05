@@ -21,6 +21,7 @@ rand = { workspace = true }
 hex = { workspace = true }
 jsonwebtoken = { workspace = true }
 ureq = { workspace = true }
+futures-core = "0.3" 
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

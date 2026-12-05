@@ -150,13 +150,29 @@ impl Metrics {
     }
 }
 
-/// Metrik terisolasi per workspace (T-3.9).
+/// Metrik per-tool untuk agregasi observability (T-4.10).
+#[derive(Debug, Default, Clone)]
+pub struct ToolStat {
+    pub calls: u64,
+    pub succeeded: u64,
+    pub failed: u64,
+    pub total_latency_ms: u64,
+    pub max_latency_ms: u64,
+}
+
+/// Metrik terisolasi per workspace (T-3.9, T-4.10).
 #[derive(Debug, Default, Clone)]
 pub struct WorkspaceMetrics {
     pub tools_total: u64,
     pub tools_succeeded: u64,
     pub tools_failed: u64,
+    pub timed_out: u64,
+    pub expired: u64,
+    pub cancelled: u64,
     pub policy_denied: u64,
+    pub total_latency_ms: u64,
+    pub max_latency_ms: u64,
+    pub by_tool: HashMap<String, ToolStat>,
 }
 
 /// Konteks eksekusi tool (dibagikan ke worker queue).
@@ -241,7 +257,6 @@ impl ToolRuntime {
         guard.get(workspace_id).is_none_or(|p| p.is_allowed(tool))
     }
 
-    #[cfg(test)]
     pub fn metrics_for(&self, workspace_id: &str) -> WorkspaceMetrics {
         let guard = mcp_studio_core::lock(&self.ws_metrics);
         guard.get(workspace_id).cloned().unwrap_or_default()
@@ -290,10 +305,20 @@ impl ToolRuntime {
         );
 
         let now2 = now_ms();
+        let latency_ms = now2.saturating_sub(now).max(0) as u64;
         match &result {
             Ok(_) => {
                 self.metrics.tools_succeeded.fetch_add(1, Ordering::Relaxed);
-                self.record_ws_metric(&job.workspace_id, |m| m.tools_succeeded += 1);
+                self.record_ws_metric(&job.workspace_id, |m| {
+                    m.tools_succeeded += 1;
+                    m.total_latency_ms = m.total_latency_ms.saturating_add(latency_ms);
+                    m.max_latency_ms = m.max_latency_ms.max(latency_ms);
+                    let entry = m.by_tool.entry(job.tool.clone()).or_default();
+                    entry.calls += 1;
+                    entry.succeeded += 1;
+                    entry.total_latency_ms = entry.total_latency_ms.saturating_add(latency_ms);
+                    entry.max_latency_ms = entry.max_latency_ms.max(latency_ms);
+                });
                 let conn = mcp_studio_core::lock(&self.db);
                 // Hasil tool sudah dieksekusi — kegagalan pencatatan riwayat
                 // tidak boleh mengubah jawaban agen, tetapi WAJIB terlihat:
@@ -305,7 +330,22 @@ impl ToolRuntime {
             }
             Err(f) => {
                 self.metrics.tools_failed.fetch_add(1, Ordering::Relaxed);
-                self.record_ws_metric(&job.workspace_id, |m| m.tools_failed += 1);
+                self.record_ws_metric(&job.workspace_id, |m| {
+                    m.tools_failed += 1;
+                    match f.code.as_str() {
+                        "timed_out" => m.timed_out += 1,
+                        "expired" => m.expired += 1,
+                        "cancelled" => m.cancelled += 1,
+                        _ => {}
+                    }
+                    m.total_latency_ms = m.total_latency_ms.saturating_add(latency_ms);
+                    m.max_latency_ms = m.max_latency_ms.max(latency_ms);
+                    let entry = m.by_tool.entry(job.tool.clone()).or_default();
+                    entry.calls += 1;
+                    entry.failed += 1;
+                    entry.total_latency_ms = entry.total_latency_ms.saturating_add(latency_ms);
+                    entry.max_latency_ms = entry.max_latency_ms.max(latency_ms);
+                });
                 let state: &str = if f.code == "timed_out" || f.code == "expired" {
                     &f.code
                 } else {

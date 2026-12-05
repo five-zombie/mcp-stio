@@ -698,6 +698,7 @@ name = "mcp-studio-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "futures-core",
  "hex",
  "http-body-util",
  "jsonwebtoken",
