@@ -366,6 +366,293 @@ fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// Summary of `.knowledges/` completeness across Tier 1 (docs), Tier 2 (features), and Tier 3 (roadmap) (D32).
+#[derive(Debug, Clone)]
+pub struct KnowledgeTierReport {
+    pub tier1_ready: bool,
+    pub tier1_present: Vec<String>,
+    pub tier1_missing: Vec<String>,
+    pub tier2_features: Vec<String>,
+    pub tier3_roadmap: Vec<String>,
+    pub missing_recommended: Vec<String>,
+}
+
+const TIER1_REQUIRED: &[&str] = &[
+    ".knowledges/docs/prd.md",
+    ".knowledges/docs/architecture.md",
+];
+const TIER1_RECOMMENDED: &[&str] = &[
+    ".knowledges/docs/data-model.md",
+    ".knowledges/docs/decisions.md",
+];
+const TIER3_RECOMMENDED: &[&str] = &[
+    ".knowledges/roadmap/roadmap.md",
+    ".knowledges/roadmap/execution-plan.md",
+];
+
+/// Inspect `.knowledges/` directory and classify documents by Tier 1 / Tier 2 / Tier 3 (`D32 / T-12.2`).
+pub fn inspect_knowledge_tiers(project_dir: &Path) -> KnowledgeTierReport {
+    let files = list_knowledge_files(project_dir).unwrap_or_default();
+    let has = |p: &str| files.iter().any(|f| f == p);
+
+    let mut tier1_present = Vec::new();
+    let mut tier1_missing = Vec::new();
+    for &req in TIER1_REQUIRED {
+        if has(req) {
+            tier1_present.push(req.to_string());
+        } else {
+            tier1_missing.push(req.to_string());
+        }
+    }
+
+    let mut missing_recommended = tier1_missing.clone();
+    for &rec in TIER1_RECOMMENDED {
+        if has(rec) {
+            tier1_present.push(rec.to_string());
+        } else {
+            missing_recommended.push(rec.to_string());
+        }
+    }
+
+    let tier2_features: Vec<String> = files
+        .iter()
+        .filter(|f| f.starts_with(".knowledges/features/") && f.ends_with(".md"))
+        .cloned()
+        .collect();
+
+    let tier3_roadmap: Vec<String> = files
+        .iter()
+        .filter(|f| f.starts_with(".knowledges/roadmap/") && f.ends_with(".md"))
+        .cloned()
+        .collect();
+    for &rec in TIER3_RECOMMENDED {
+        if !has(rec) {
+            missing_recommended.push(rec.to_string());
+        }
+    }
+
+    KnowledgeTierReport {
+        tier1_ready: tier1_missing.is_empty(),
+        tier1_present,
+        tier1_missing,
+        tier2_features,
+        tier3_roadmap,
+        missing_recommended,
+    }
+}
+
+fn validate_kebab_slug(raw: &str) -> Result<String, String> {
+    let s = raw.trim().trim_end_matches(".md");
+    if s.is_empty()
+        || s.len() > 64
+        || s.starts_with('-')
+        || s.ends_with('-')
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err("feature_slug must be 1..=64 kebab-case characters ([a-z0-9-])".to_string());
+    }
+    Ok(s.to_string())
+}
+
+fn title_from_slug(slug: &str) -> String {
+    slug.split('-')
+        .filter(|p| !p.is_empty())
+        .map(|w| {
+            let mut chs = w.chars();
+            match chs.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chs.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Bootstrap `.knowledges/` templates by preset (`minimal`, `full`, `feature`) idempotently (`D32 / T-12.3`).
+pub fn scaffold_knowledge(
+    project_dir: &Path,
+    preset: &str,
+    feature_slug: Option<&str>,
+    project_name: Option<&str>,
+    overwrite: bool,
+) -> Result<Value, String> {
+    let proj = project_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Project");
+    let preset_norm = preset.trim().to_ascii_lowercase();
+
+    let mut templates: Vec<(String, String)> = Vec::new();
+    match preset_norm.as_str() {
+        "minimal" => {
+            templates.push((
+                ".knowledges/README.md".into(),
+                format!(
+                    "# {proj} Knowledge Base\n\nPusat dokumentasi produk, arsitektur, fitur, dan roadmap proyek `{proj}`.\n\n## Peta Baca\n\n- `docs/prd.md` — Product Requirements Document (`FR-*`, `NFR-*`).\n- `docs/architecture.md` — Arsitektur sistem, modul, dan batasan keamanan.\n"
+                ),
+            ));
+            templates.push((
+                ".knowledges/docs/prd.md".into(),
+                format!(
+                    "# Product Requirements Document — {proj}\n\n- **Status:** Draft\n\n## 1. Masalah & Tujuan\n\nJelaskan masalah utama yang diselesaikan proyek ini dan target hasilnya.\n\n## 2. Kebutuhan Fungsional (`FR-*`)\n\n- **FR-1:** (isi kebutuhan fungsional pertama)\n\n## 3. Kebutuhan Non-Fungsional (`NFR-*`)\n\n- **NFR-1:** (isi batas performa/keamanan/reliabilitas)\n"
+                ),
+            ));
+            templates.push((
+                ".knowledges/docs/architecture.md".into(),
+                format!(
+                    "# Architecture — {proj}\n\n- **Status:** Draft\n\n## 1. Struktur Modul\n\nDaftar modul/komponen utama dan tanggung jawab masing-masing.\n\n## 2. Alur Data & Batasan Keamanan\n\nRingkas alur request utama, penyimpanan data, serta trust boundary.\n"
+                ),
+            ));
+        }
+        "full" => {
+            templates.push((
+                ".knowledges/README.md".into(),
+                format!(
+                    "# {proj} Knowledge Base\n\nPusat dokumentasi produk, arsitektur, fitur, dan roadmap proyek `{proj}`.\n\n## Peta Baca\n\n- `docs/prd.md` — Product Requirements Document (`FR-*`, `NFR-*`).\n- `docs/architecture.md` — Arsitektur sistem dan batas modul.\n- `docs/data-model.md` — Skema penyimpanan data dan invarian.\n- `docs/decisions.md` — Catatan keputusan arsitektur (ADR).\n- `roadmap/roadmap.md` — Fase, deliverable, dan exit criteria.\n- `roadmap/execution-plan.md` — Rincian task dan decision gate.\n- `features/` — Spesifikasi detail per fitur.\n"
+                ),
+            ));
+            templates.push((
+                ".knowledges/docs/prd.md".into(),
+                format!(
+                    "# Product Requirements Document — {proj}\n\n- **Status:** Draft\n\n## 1. Masalah & Tujuan\n\nJelaskan masalah utama yang diselesaikan proyek ini.\n\n## 2. Kebutuhan Fungsional (`FR-*`)\n\n- **FR-1:** (isi kebutuhan fungsional)\n\n## 3. Kebutuhan Non-Fungsional (`NFR-*`)\n\n- **NFR-1:** (isi kebutuhan non-fungsional)\n"
+                ),
+            ));
+            templates.push((
+                ".knowledges/docs/architecture.md".into(),
+                format!(
+                    "# Architecture — {proj}\n\n- **Status:** Draft\n\n## 1. Struktur Modul\n\nDaftar modul utama dan batas tanggung jawabnya.\n\n## 2. Alur Data & Keamanan\n\nAlur request, concurrency, dan batasan keamanan.\n"
+                ),
+            ));
+            templates.push((
+                ".knowledges/docs/data-model.md".into(),
+                format!(
+                    "# Data Model — {proj}\n\n- **Status:** Draft\n\n## 1. Entitas & Skema\n\nDaftar tabel/entitas inti dan relasinya.\n\n## 2. Invarian\n\n- (daftar invarian data wajib)\n"
+                ),
+            ));
+            templates.push((
+                ".knowledges/docs/decisions.md".into(),
+                format!(
+                    "# Architecture Decision Records — {proj}\n\n- **Status:** Draft\n\n## D1 — Keputusan Awal\n\n**Konteks:** ...\n\n**Keputusan:** ...\n\n**Konsekuensi:** ...\n"
+                ),
+            ));
+            templates.push((
+                ".knowledges/roadmap/roadmap.md".into(),
+                format!(
+                    "# Roadmap — {proj}\n\n- **Status:** Draft\n\n## Fase 1 — Fondasi\n\n**Tujuan:** ...\n\n**Exit criteria:**\n- ...\n"
+                ),
+            ));
+            templates.push((
+                ".knowledges/roadmap/execution-plan.md".into(),
+                format!(
+                    "# Execution Plan — {proj}\n\n- **Status:** Draft\n\n## Fase 1\n\n| ID | Task | Output |\n| --- | --- | --- |\n| T-1.1 | Inisialisasi | Kerangka dasar |\n"
+                ),
+            ));
+            templates.push((
+                ".knowledges/map.json".into(),
+                serde_json::to_string_pretty(&json!({
+                    "title": proj,
+                    "sections": {
+                        "docs": {
+                            "title": "Dokumen",
+                            "order": 1,
+                            "docs": {
+                                "prd.md": { "title": "PRD", "order": 1 },
+                                "architecture.md": { "title": "Arsitektur", "order": 2 },
+                                "data-model.md": { "title": "Data Model", "order": 3 },
+                                "decisions.md": { "title": "Keputusan", "order": 4 }
+                            }
+                        },
+                        "roadmap": {
+                            "title": "Roadmap",
+                            "order": 2,
+                            "docs": {
+                                "roadmap.md": { "title": "Roadmap", "order": 1 },
+                                "execution-plan.md": { "title": "Execution Plan", "order": 2 }
+                            }
+                        },
+                        "features": {
+                            "title": "Fitur",
+                            "order": 3,
+                            "docs": {}
+                        }
+                    }
+                }))
+                .unwrap_or_else(|_| "{}".to_string())
+                    + "\n",
+            ));
+        }
+        "feature" => {
+            let slug =
+                validate_kebab_slug(feature_slug.ok_or_else(|| {
+                    "feature_slug is required when preset is 'feature'".to_string()
+                })?)?;
+            let title = title_from_slug(&slug);
+            templates.push((
+                format!(".knowledges/features/{slug}.md"),
+                format!(
+                    "# {title}\n\n- **Status:** Draft\n- **PRD:** FR-1\n\nRingkasan tujuan dan ruang lingkup fitur `{title}`.\n\n## Perilaku & Kontrak\n\n- (jelaskan input, output, dan kontrak utama)\n\n## Edge Case\n\n- (daftar edge case penting)\n\n## Acceptance Criteria\n\n- [ ] (kriteria penerimaan pertama)\n"
+                ),
+            ));
+        }
+        other => {
+            return Err(format!(
+                "invalid preset '{other}': must be one of minimal, full, or feature"
+            ));
+        }
+    }
+
+    let mut created = Vec::new();
+    let mut skipped = Vec::new();
+    for (rel, body) in templates {
+        let (norm, abs) = resolve_knowledge_path(project_dir, &rel, false)?;
+        if abs.exists() && !overwrite {
+            skipped.push(norm);
+            continue;
+        }
+        atomic_write(&abs, body.as_bytes())?;
+        created.push(norm);
+    }
+
+    // For `feature` preset, register the new feature doc in `map.json` if `map.json` exists.
+    if preset_norm == "feature"
+        && let Some(raw_slug) = feature_slug
+        && let Ok(slug) = validate_kebab_slug(raw_slug)
+        && let Ok((_, map_path)) = resolve_knowledge_path(project_dir, ".knowledges/map.json", true)
+        && let Ok(raw_map) = fs::read_to_string(&map_path)
+        && let Ok(mut map_val) = serde_json::from_str::<Value>(&raw_map)
+        && let Some(features_docs) = map_val
+            .pointer_mut("/sections/features/docs")
+            .and_then(|v| v.as_object_mut())
+    {
+        let fname = format!("{slug}.md");
+        if !features_docs.contains_key(&fname) {
+            let next_order = features_docs.len() + 1;
+            features_docs.insert(
+                fname,
+                json!({ "title": title_from_slug(&slug), "order": next_order }),
+            );
+            if let Ok(pretty) = serde_json::to_string_pretty(&map_val) {
+                let _ = atomic_write(&map_path, format!("{pretty}\n").as_bytes());
+            }
+        }
+    }
+
+    let knl_view = is_knl_view_installed();
+    Ok(json!({
+        "preset": preset_norm,
+        "created": created,
+        "skipped": skipped,
+        "knl_view_detected": knl_view,
+        "sync_hint": if knl_view {
+            "knl-view detected in PATH; run `knl-view sources sync` after editing .knowledges/."
+        } else {
+            "knowledge scaffold written directly under .knowledges/."
+        }
+    }))
+}
+
 /// Detect whether `knl-view` is installed on `PATH`.
 pub fn is_knl_view_installed() -> bool {
     let bin = if cfg!(windows) {
@@ -441,6 +728,8 @@ mod tests {
         let ticket = Ticket {
             id: "t_01".into(),
             workspace_id: "ws-1".into(),
+            plan_id: None,
+            milestone: String::new(),
             title: "Build task board".into(),
             description: String::new(),
             ticket_type: None,

@@ -234,6 +234,7 @@ let liveSource = null;
 let pollTimer = null;
 let tokenScopeBuilder = null;
 let oauthScopeBuilder = null;
+let allPlans = [];
 let allTickets = [];
 let selectedTicketId = null;
 let activeWorkspaceTab = "listener";
@@ -809,6 +810,7 @@ async function openWorkspace(id, initialTab = "listener", updateHash = true) {
   renderTicketDetailEmpty();
 
   await Promise.all([
+    loadPlans(),
     loadTickets(),
     loadWsSessions(),
     loadTokens(),
@@ -2184,6 +2186,158 @@ function renderWsSessions(sessions) {
   }
 }
 
+
+function planStatusBadgeClass(status) {
+  if (status === "completed") return "badge badge-emerald";
+  if (status === "promoted" || status === "ready") return "badge badge-sky";
+  if (status === "cancelled") return "badge badge-rose";
+  return "badge badge-amber";
+}
+
+async function loadPlans() {
+  if (!currentWs) return;
+  const list = $("plan-list");
+  if (!list) return;
+  const res = await api.get(`/api/v1/workspaces/${currentWs.id}/plans`);
+  const data = (res.ok && res.data && res.data.data) || {};
+  allPlans = Array.isArray(data.plans) ? data.plans : [];
+  const cb = $("ws-require-plan-approval");
+  if (cb && typeof data.require_plan_approval === "boolean") {
+    cb.checked = data.require_plan_approval;
+  }
+  renderPlanFilterOptions();
+  renderPlanList();
+}
+
+function renderPlanFilterOptions() {
+  const sel = $("ticket-filter-plan");
+  if (!sel) return;
+  const prev = sel.value || "all";
+  sel.textContent = "";
+  const allOpt = document.createElement("option");
+  allOpt.value = "all";
+  allOpt.textContent = "All Plans";
+  sel.appendChild(allOpt);
+  for (const p of allPlans) {
+    const opt = document.createElement("option");
+    opt.value = p.id;
+    opt.textContent = `${p.title} (${p.status})`;
+    sel.appendChild(opt);
+  }
+  if (prev === "all" || allPlans.some((p) => p.id === prev)) {
+    sel.value = prev;
+  }
+}
+
+function renderPlanList() {
+  const list = $("plan-list");
+  if (!list) return;
+  list.textContent = "";
+  if (!allPlans.length) {
+    const li = document.createElement("li");
+    li.className = "muted xs list-empty-note";
+    li.textContent = "No plans created in this workspace yet. Agents can create multi-ticket sprint/milestone plans via plan.create.";
+    list.appendChild(li);
+    return;
+  }
+  for (const p of allPlans) {
+    const li = document.createElement("li");
+    li.className = "item-row";
+    const main = document.createElement("div");
+    main.className = "item-row-main";
+
+    const top = document.createElement("div");
+    top.className = "chip-group";
+    const title = document.createElement("strong");
+    title.textContent = p.title;
+    const kindBadge = document.createElement("span");
+    kindBadge.className = "badge badge-slate";
+    kindBadge.textContent = p.kind;
+    const stBadge = document.createElement("span");
+    stBadge.className = planStatusBadgeClass(p.status);
+    stBadge.textContent = p.status;
+    top.append(title, kindBadge, stBadge);
+    if (p.approved) {
+      const appBadge = document.createElement("span");
+      appBadge.className = "badge badge-emerald";
+      appBadge.textContent = `Approved by ${p.approved_by || "operator"}`;
+      top.appendChild(appBadge);
+    }
+
+    const sub = document.createElement("span");
+    sub.className = "muted xs";
+    const prog = p.progress || { total: 0, done: 0 };
+    const msCount = Array.isArray(p.milestones) ? p.milestones.length : 0;
+    const progressTxt = prog.total > 0
+      ? `${prog.done}/${prog.total} tickets done`
+      : `${p.draft_ticket_count || 0} draft tickets`;
+    sub.textContent = `${p.id} · ${msCount} milestone${msCount === 1 ? "" : "s"} · ${progressTxt}${p.goal ? ` · ${p.goal}` : ""}`;
+    main.append(top, sub);
+
+    const actions = document.createElement("div");
+    actions.className = "plan-actions";
+
+    if (p.status === "draft" || p.status === "ready") {
+      if (!p.approved) {
+        const approveBtn = document.createElement("button");
+        approveBtn.type = "button";
+        approveBtn.className = "btn btn-emerald btn-sm";
+        approveBtn.textContent = "Approve";
+        approveBtn.addEventListener("click", async () => {
+          if (!currentWs) return;
+          const res = await api.post(
+            `/api/v1/workspaces/${currentWs.id}/plans/${encodeURIComponent(p.id)}/approve`,
+            {},
+            api.csrf
+          );
+          if (res.ok) {
+            toast(`Plan "${p.title}" approved`, true);
+            await loadPlans();
+          } else {
+            toast(errMsg(res.data, "Failed to approve plan"), false);
+          }
+        });
+        actions.appendChild(approveBtn);
+      }
+      const rejectBtn = document.createElement("button");
+      rejectBtn.type = "button";
+      rejectBtn.className = "btn btn-danger-soft btn-sm";
+      rejectBtn.textContent = "Return to Draft";
+      rejectBtn.addEventListener("click", async () => {
+        if (!currentWs) return;
+        const res = await api.post(
+          `/api/v1/workspaces/${currentWs.id}/plans/${encodeURIComponent(p.id)}/reject`,
+          { reason: "Returned to draft from Dashboard" },
+          api.csrf
+        );
+        if (res.ok) {
+          toast(`Plan "${p.title}" returned to draft`, true);
+          await loadPlans();
+        } else {
+          toast(errMsg(res.data, "Failed to return plan to draft"), false);
+        }
+      });
+      actions.appendChild(rejectBtn);
+    } else {
+      const filterBtn = document.createElement("button");
+      filterBtn.type = "button";
+      filterBtn.className = "btn btn-secondary btn-sm";
+      filterBtn.textContent = "Filter Tickets";
+      filterBtn.addEventListener("click", () => {
+        const sel = $("ticket-filter-plan");
+        if (sel) {
+          sel.value = p.id;
+          renderTicketList();
+        }
+      });
+      actions.appendChild(filterBtn);
+    }
+
+    li.append(main, actions);
+    list.appendChild(li);
+  }
+}
+
 async function loadTickets() {
   if (!currentWs) return;
   const filterEl = $("ticket-filter-state");
@@ -2213,7 +2367,19 @@ function renderTicketList() {
     list.appendChild(li);
     return;
   }
-  for (const t of allTickets) {
+  const planFilterEl = $("ticket-filter-plan");
+  const planFilter = planFilterEl ? planFilterEl.value : "all";
+  const visibleTickets = planFilter && planFilter !== "all"
+    ? allTickets.filter((t) => t.plan_id === planFilter)
+    : allTickets;
+  if (!visibleTickets.length) {
+    const li = document.createElement("li");
+    li.className = "muted xs";
+    li.textContent = "No tickets match the selected filter.";
+    list.appendChild(li);
+    return;
+  }
+  for (const t of visibleTickets) {
     const li = document.createElement("li");
     li.className = t.id === selectedTicketId ? "item-row ticket-row is-selected" : "item-row ticket-row";
     const main = document.createElement("div");
@@ -2235,6 +2401,12 @@ function renderTicketList() {
       typeBadge.className = ticketTypeBadgeClass(t.ticket_type);
       typeBadge.textContent = t.ticket_type;
       badges.appendChild(typeBadge);
+    }
+    if (t.milestone) {
+      const msBadge = document.createElement("span");
+      msBadge.className = "badge badge-sky";
+      msBadge.textContent = t.milestone;
+      badges.appendChild(msBadge);
     }
     const stBadge = document.createElement("span");
     stBadge.className = ticketStateBadgeClass(t.state);
@@ -2282,6 +2454,15 @@ function renderTicketDetail(detail) {
       typeEl.textContent = t.ticket_type;
     } else {
       typeEl.hidden = true;
+    }
+  }
+  const msEl = $("td-milestone");
+  if (msEl) {
+    if (t.milestone) {
+      msEl.hidden = false;
+      msEl.textContent = t.milestone;
+    } else {
+      msEl.hidden = true;
     }
   }
   const stEl = $("td-state");
@@ -2470,6 +2651,14 @@ function startLiveStream() {
       const ev = JSON.parse(e.data);
       if (currentWs && ev.workspace_id === currentWs.id) {
         loadTickets();
+      }
+    } catch { /* ignore */ }
+  });
+  liveSource.addEventListener("plan.updated", (e) => {
+    try {
+      const ev = JSON.parse(e.data);
+      if (currentWs && ev.workspace_id === currentWs.id) {
+        loadPlans();
       }
     } catch { /* ignore */ }
   });
@@ -3181,10 +3370,33 @@ function bind() {
 
   $("btn-refresh-audit").addEventListener("click", refreshAudit);
 
-  // Task Board Tickets & Active AI Sessions (D27–D29)
-  $("btn-refresh-tickets").addEventListener("click", () => Promise.all([loadTickets(), loadWsSessions()]));
+  // Task Board Plans, Tickets & Active AI Sessions (D27–D32)
+  $("btn-refresh-plans").addEventListener("click", () => loadPlans());
+  $("ws-require-plan-approval").addEventListener("change", async (e) => {
+    if (!currentWs) return;
+    const enabled = Boolean(e.target.checked);
+    const res = await api.patch(
+      `/api/v1/workspaces/${currentWs.id}`,
+      { require_plan_approval: enabled },
+      api.csrf
+    );
+    if (res.ok) {
+      toast(
+        enabled
+          ? "Operator approval is now required before plan.promote"
+          : "Operator approval requirement disabled for plan.promote",
+        true
+      );
+      await loadPlans();
+    } else {
+      e.target.checked = !enabled;
+      toast(errMsg(res.data, "Failed to update plan approval policy"), false);
+    }
+  });
+  $("btn-refresh-tickets").addEventListener("click", () => Promise.all([loadPlans(), loadTickets(), loadWsSessions()]));
   $("btn-refresh-ws-sessions").addEventListener("click", () => loadWsSessions());
   $("ticket-filter-state").addEventListener("change", () => loadTickets());
+  $("ticket-filter-plan").addEventListener("change", () => renderTicketList());
 
   $("ticket-note-form").addEventListener("submit", async (e) => {
     e.preventDefault();

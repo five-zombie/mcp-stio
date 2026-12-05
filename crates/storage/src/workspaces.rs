@@ -35,6 +35,7 @@ pub struct Workspace {
     pub response_headers_json: String,
     pub require_headers_json: String,
     pub cors_json: String,
+    pub require_plan_approval: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -83,6 +84,7 @@ pub struct WorkspacePatch {
     pub maintenance: Option<bool>,
     pub symbol_source: Option<String>,
     pub ignored_paths_json: Option<String>,
+    pub require_plan_approval: Option<bool>,
 }
 
 /// Workspace config export representation — WITHOUT tokens/secrets (workspaces.md).
@@ -271,7 +273,7 @@ pub fn is_loopback_host(host: &str) -> bool {
 const SELECT_COLS: &str = "id, slug, title, description, project_dir, host, preferred_port,
     mcp_name, mcp_version, mcp_instructions, auth_mode, enabled, auto_start,
     maintenance, symbol_source, ignored_paths_json, response_headers_json,
-    require_headers_json, cors_json, created_at, updated_at";
+    require_headers_json, cors_json, require_plan_approval, created_at, updated_at";
 
 fn row_to_workspace(r: &rusqlite::Row<'_>) -> rusqlite::Result<Workspace> {
     Ok(Workspace {
@@ -294,8 +296,9 @@ fn row_to_workspace(r: &rusqlite::Row<'_>) -> rusqlite::Result<Workspace> {
         response_headers_json: r.get(16)?,
         require_headers_json: r.get(17)?,
         cors_json: r.get(18)?,
-        created_at: r.get(19)?,
-        updated_at: r.get(20)?,
+        require_plan_approval: r.get::<_, i64>(19)? != 0,
+        created_at: r.get(20)?,
+        updated_at: r.get(21)?,
     })
 }
 
@@ -548,13 +551,17 @@ pub fn update(
         .ignored_paths_json
         .clone()
         .unwrap_or(existing.ignored_paths_json);
+    let require_plan_approval = patch
+        .require_plan_approval
+        .unwrap_or(existing.require_plan_approval);
 
     conn.execute(
         "UPDATE workspaces
             SET title = ?2, description = ?3, project_dir = ?4, host = ?5, preferred_port = ?6,
                 mcp_name = ?7, mcp_version = ?8, mcp_instructions = ?9,
                 enabled = ?10, auto_start = ?11, maintenance = ?12,
-                symbol_source = ?13, ignored_paths_json = ?14, updated_at = ?15
+                symbol_source = ?13, ignored_paths_json = ?14, require_plan_approval = ?15,
+                updated_at = ?16
           WHERE id = ?1",
         params![
             id,
@@ -571,6 +578,7 @@ pub fn update(
             i64::from(maintenance),
             symbol_source,
             ignored_paths_json,
+            i64::from(require_plan_approval),
             now,
         ],
     )

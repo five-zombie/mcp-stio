@@ -889,6 +889,19 @@ input[readonly] {
   background: var(--surface-2);
   font-size: 0.76rem;
 }
+.checkbox-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  color: var(--text);
+}
+.plan-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
 .note-item {
   display: grid;
   gap: 6px;

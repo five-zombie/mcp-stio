@@ -396,8 +396,28 @@
           </article>
         </div>
 
-        <!-- TAB TICKETS: TASK BOARD & OPERATOR EARLY-ACTION NOTES (D27–D29) -->
+        <!-- TAB TICKETS: PLANS, MILESTONES, TASK BOARD & OPERATOR NOTES (D27–D32) -->
         <div id="tab-tickets" class="tab-panel" hidden>
+          <article class="card card-mb">
+            <div class="card-head-row">
+              <div>
+                <h2>Plans &amp; Milestones</h2>
+                <p class="muted xs">Review multi-ticket sprint/milestone plans before agents promote them to the Task Board.</p>
+              </div>
+              <div class="session-actions">
+                <label class="checkbox-inline xs">
+                  <input id="ws-require-plan-approval" type="checkbox">
+                  <span>Require operator approval before <code>plan.promote</code></span>
+                </label>
+                <button id="btn-refresh-plans" type="button" class="btn btn-ghost btn-sm">
+                  <span class="ico" data-icon="refresh"></span>
+                  <span>Refresh</span>
+                </button>
+              </div>
+            </div>
+            <ul id="plan-list" class="item-list"></ul>
+          </article>
+
           <div class="tickets-layout">
             <article class="card">
               <div class="card-head-row">
@@ -426,6 +446,12 @@
                     <option value="cancelled">Cancelled</option>
                   </select>
                 </label>
+                <label class="field">
+                  <span>Filter Plan</span>
+                  <select id="ticket-filter-plan">
+                    <option value="all">All Plans</option>
+                  </select>
+                </label>
               </div>
               <ul id="ticket-list" class="item-list"></ul>
             </article>
@@ -441,6 +467,7 @@
                     <div class="meta-row xs muted">
                       <code id="td-id">-</code>
                       <span id="td-type" class="badge badge-slate" hidden></span>
+                      <span id="td-milestone" class="badge badge-sky" hidden></span>
                       <span id="td-state" class="badge badge-slate">open</span>
                       <span id="td-pending-reason" class="badge badge-amber" hidden></span>
                       <span id="td-owner">Unassigned</span>

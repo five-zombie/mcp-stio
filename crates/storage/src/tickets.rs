@@ -29,6 +29,8 @@ pub const DEFAULT_WORKSPACE: &str = "ws-dev-0001";
 pub struct Ticket {
     pub id: String,
     pub workspace_id: String,
+    pub plan_id: Option<String>,
+    pub milestone: String,
     pub title: String,
     pub description: String,
     pub ticket_type: Option<String>,
@@ -221,15 +223,48 @@ pub fn create_ticket_with_manifest(
     expires_at: Option<i64>,
     now: i64,
 ) -> Result<Ticket, TicketError> {
+    create_ticket_for_plan(
+        conn,
+        ws,
+        None,
+        "",
+        title,
+        description,
+        ticket_type,
+        scope_json,
+        files_json,
+        knowledge_refs_json,
+        expires_at,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)] // maps 1:1 to SQL columns / audit fields; struct adds boilerplate
+pub fn create_ticket_for_plan(
+    conn: &Connection,
+    ws: &str,
+    plan_id: Option<&str>,
+    milestone: &str,
+    title: &str,
+    description: &str,
+    ticket_type: Option<TicketCategory>,
+    scope_json: &str,
+    files_json: &str,
+    knowledge_refs_json: &str,
+    expires_at: Option<i64>,
+    now: i64,
+) -> Result<Ticket, TicketError> {
     let id = new_id("t");
     let type_str = ticket_type.map(|t| t.as_str());
     conn.execute(
-        "INSERT INTO tickets (id, workspace_id, title, description, ticket_type, state, pending_reason,
+        "INSERT INTO tickets (id, workspace_id, plan_id, milestone, title, description, ticket_type, state, pending_reason,
              scope_json, files_json, knowledge_refs_json, expires_at, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, 'open', '', ?6, ?7, ?8, ?9, ?10, ?10)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'open', '', ?8, ?9, ?10, ?11, ?12, ?12)",
         params![
             id,
             ws,
+            plan_id,
+            milestone,
             title,
             description,
             type_str,
@@ -284,7 +319,7 @@ fn serde_json_string(s: &str) -> String {
 
 pub fn get_ticket(conn: &Connection, ws: &str, id: &str) -> Result<Option<Ticket>, TicketError> {
     conn.query_row(
-        "SELECT id, workspace_id, title, description, ticket_type, state, pending_reason, owner_agent,
+        "SELECT id, workspace_id, plan_id, milestone, title, description, ticket_type, state, pending_reason, owner_agent,
                 mcp_session_id, scope_json, files_json, knowledge_refs_json, claim_expires_at, expires_at,
                 plan_version, contract_mutations, plan_frozen, plan_frozen_reason, created_at, updated_at
          FROM tickets WHERE workspace_id = ?1 AND id = ?2",
@@ -299,24 +334,26 @@ fn row_to_ticket(row: &rusqlite::Row) -> rusqlite::Result<Ticket> {
     Ok(Ticket {
         id: row.get(0)?,
         workspace_id: row.get(1)?,
-        title: row.get(2)?,
-        description: row.get(3)?,
-        ticket_type: row.get(4)?,
-        state: row.get(5)?,
-        pending_reason: row.get(6)?,
-        owner_agent: row.get(7)?,
-        mcp_session_id: row.get(8)?,
-        scope_json: row.get(9)?,
-        files_json: row.get(10)?,
-        knowledge_refs_json: row.get(11)?,
-        claim_expires_at: row.get(12)?,
-        expires_at: row.get(13)?,
-        plan_version: row.get(14)?,
-        contract_mutations: row.get(15)?,
-        plan_frozen: row.get::<_, i64>(16)? != 0,
-        plan_frozen_reason: row.get(17)?,
-        created_at: row.get(18)?,
-        updated_at: row.get(19)?,
+        plan_id: row.get(2)?,
+        milestone: row.get(3)?,
+        title: row.get(4)?,
+        description: row.get(5)?,
+        ticket_type: row.get(6)?,
+        state: row.get(7)?,
+        pending_reason: row.get(8)?,
+        owner_agent: row.get(9)?,
+        mcp_session_id: row.get(10)?,
+        scope_json: row.get(11)?,
+        files_json: row.get(12)?,
+        knowledge_refs_json: row.get(13)?,
+        claim_expires_at: row.get(14)?,
+        expires_at: row.get(15)?,
+        plan_version: row.get(16)?,
+        contract_mutations: row.get(17)?,
+        plan_frozen: row.get::<_, i64>(18)? != 0,
+        plan_frozen_reason: row.get(19)?,
+        created_at: row.get(20)?,
+        updated_at: row.get(21)?,
     })
 }
 
@@ -327,7 +364,7 @@ pub fn list_tickets(
 ) -> Result<Vec<Ticket>, TicketError> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, workspace_id, title, description, ticket_type, state, pending_reason, owner_agent,
+            "SELECT id, workspace_id, plan_id, milestone, title, description, ticket_type, state, pending_reason, owner_agent,
                     mcp_session_id, scope_json, files_json, knowledge_refs_json, claim_expires_at, expires_at,
                     plan_version, contract_mutations, plan_frozen, plan_frozen_reason, created_at, updated_at
              FROM tickets WHERE workspace_id = ?1 AND (?2 IS NULL OR state = ?2)
@@ -460,6 +497,9 @@ fn transition_inner(
     if to == TicketState::Done {
         // Count of restored children is not needed by transition_inner; errors propagate via `?`.
         let _ = restore_unblocked_pending_children(conn, ws, ticket_id, now)?;
+        if let Some(ref pid) = t.plan_id {
+            crate::plans::maybe_complete_plan(conn, ws, pid, now)?;
+        }
     }
     get_ticket(conn, ws, ticket_id)?.ok_or(TicketError::NotFound)
 }

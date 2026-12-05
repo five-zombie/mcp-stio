@@ -1544,6 +1544,7 @@ fn workspace_identity(
 ) -> (String, String, String, String) {
     let db = mcp_studio_core::lock(&runtime.db);
     let knl_installed = crate::knowledges::is_knl_view_installed();
+    let workflow_hint = "Guided workflow (D32): call `workflow.status` first to inspect the active stage (`bootstrap_knowledge` -> `planning` -> `execution` -> `review_and_sync`). Never create tickets before relevant `.knowledges/` docs exist (`knowledge.scaffold` / `knowledge.write`). For multi-ticket sprints or milestones (>= 2 tickets), create a Plan (`plan.create` -> `plan.validate` -> `plan.promote`); use direct `ticket.create` only for a single isolated task; if `ready_to_claim` is non-empty, call `ticket.claim`.";
     let session_hint = "Session contract: every tool call requires `session_id` (string UUID or null). Pass `session_id: null` ONLY on your first tool call to claim a new session UUID; thereafter ALWAYS pass that exact returned `session_id` UUID on every subsequent tool call.";
     match mcp_studio_storage::workspaces::get(db.conn(), workspace_id) {
         Ok(Some(ws)) => {
@@ -1557,8 +1558,11 @@ fn workspace_identity(
                 }
             }
             if instructions.is_empty() {
-                instructions = session_hint.to_string();
-            } else if !instructions.contains("session_id") {
+                instructions = workflow_hint.to_string();
+            } else if !instructions.contains("workflow.status") {
+                instructions = format!("{instructions}\n\n{workflow_hint}");
+            }
+            if !instructions.contains("session_id") {
                 instructions = format!("{instructions}\n\n{session_hint}");
             }
             let title = if ws.title.trim().is_empty() {

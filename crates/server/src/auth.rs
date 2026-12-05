@@ -74,9 +74,8 @@ pub enum AuthResult {
 /// Minimum scope per tool (accounts-auth.md §Bearer). No admin scope.
 pub fn required_scope(tool: &str) -> &'static str {
     match tool {
-        "ticket.list" | "ticket.read" | "ticket.check" | "ticket.notices" | "ticket.history" => {
-            "tickets:read"
-        }
+        "workflow.status" | "plan.list" | "plan.read" | "plan.validate" | "ticket.list"
+        | "ticket.read" | "ticket.check" | "ticket.notices" | "ticket.history" => "tickets:read",
         "job.status" | "job.wait" | "job.list" | "session.alias" | "symbol.list"
         | "symbol.find" | "symbol.references" | "batch.exec" => "tools:read",
         "job.start" | "job.cancel" => "tools:job",
@@ -91,7 +90,7 @@ pub fn required_scope(tool: &str) -> &'static str {
         | "virtual.merge" => "virtual:write",
         t if t.starts_with("symbol.") => "virtual:write",
         "knowledge.list" | "knowledge.read" => "knowledges:read",
-        "knowledge.write" => "knowledges:write",
+        "knowledge.write" | "knowledge.scaffold" => "knowledges:write",
         _ => "tickets:write",
     }
 }

@@ -440,6 +440,23 @@ pub fn router(state: SharedState) -> Router {
         )
         .route("/api/v1/workspaces/{id}/diagnostics", post(ws_diagnostics))
         .route("/api/v1/workspaces/{id}/snippets", get(ws_snippets))
+        // F12 — Guided Workflow Plans & Milestones (D32 / T-12.6)
+        .route(
+            "/api/v1/workspaces/{id}/plans",
+            get(crate::tickets_api::plans_list),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/plans/{plan_id}",
+            get(crate::tickets_api::plan_get),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/plans/{plan_id}/approve",
+            post(crate::tickets_api::plan_approve),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/plans/{plan_id}/reject",
+            post(crate::tickets_api::plan_reject),
+        )
         // F9 — Task Board Tickets & Operator Notes (D27 / T-9.7)
         .route(
             "/api/v1/workspaces/{id}/tickets",

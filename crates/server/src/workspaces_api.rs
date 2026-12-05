@@ -140,6 +140,7 @@ fn workspace_detail_json(ws: &Workspace, rt: Option<&WorkspaceRuntime>) -> Value
         "auto_start": ws.auto_start,
         "maintenance": ws.maintenance,
         "symbol_source": ws.symbol_source,
+        "require_plan_approval": ws.require_plan_approval,
         "ignored_paths": ignored,
         "runtime": runtime_json(rt),
         "created_at": ws.created_at,
@@ -415,6 +416,7 @@ pub struct PatchWorkspaceBody {
     pub maintenance: Option<bool>,
     pub symbol_source: Option<String>,
     pub ignored_paths: Option<Vec<String>>,
+    pub require_plan_approval: Option<bool>,
 }
 
 /// `PATCH /api/v1/workspaces/{id}` — change the safe workspace config.
@@ -449,6 +451,7 @@ pub async fn workspaces_patch(
         ignored_paths_json: body
             .ignored_paths
             .map(|v| serde_json::to_string(&v).unwrap_or_else(|_| "[]".into())),
+        require_plan_approval: body.require_plan_approval,
     };
 
     let (ws, rt) = {

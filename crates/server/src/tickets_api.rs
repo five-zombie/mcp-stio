@@ -84,6 +84,8 @@ fn ticket_summary_json(
     json!({
         "id": t.id,
         "workspace_id": t.workspace_id,
+        "plan_id": t.plan_id,
+        "milestone": if t.milestone.is_empty() { None } else { Some(t.milestone.as_str()) },
         "title": t.title,
         "description": t.description,
         "ticket_type": t.ticket_type,
@@ -652,6 +654,273 @@ pub async fn workspace_session_set_knowledge_write_delegate(
         .into_response())
 }
 
+// ---------------------------------------------------------------- Plans & Milestones API (D32 / T-12.6)
+
+#[derive(Deserialize, Default)]
+pub struct PlansQuery {
+    pub status: Option<String>,
+    pub kind: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct RejectPlanBody {
+    pub reason: Option<String>,
+}
+
+fn plan_summary_json(
+    p: &mcp_studio_storage::plans::Plan,
+    prog: &mcp_studio_storage::plans::PlanProgress,
+) -> Value {
+    let milestones = mcp_studio_storage::plans::parse_milestones(&p.milestones_json);
+    let drafts = mcp_studio_storage::plans::parse_draft_tickets(&p.draft_tickets_json);
+    json!({
+        "id": p.id,
+        "workspace_id": p.workspace_id,
+        "title": p.title,
+        "goal": p.goal,
+        "kind": p.kind,
+        "status": p.status,
+        "knowledge_refs": parse_json_array(&p.knowledge_refs_json),
+        "milestones": milestones,
+        "draft_ticket_count": drafts.len(),
+        "approved": p.approved_at.is_some(),
+        "approved_by": p.approved_by,
+        "approved_at": p.approved_at,
+        "created_by_agent": p.created_by_agent,
+        "progress": {
+            "total": prog.total_tickets,
+            "done": prog.done_tickets,
+            "active": prog.active_tickets,
+            "open": prog.open_tickets,
+        },
+        "created_at": p.created_at,
+        "updated_at": p.updated_at,
+    })
+}
+
+/// `GET /api/v1/workspaces/{id}/plans?status=&kind=`
+pub async fn plans_list(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Query(q): Query<PlansQuery>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, _auth) = session_from(&state, &headers, now)?;
+    let ws = ensure_workspace(&state, &id)?;
+    let status_filter = q
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+    let kind_filter = q
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+
+    let items: Vec<Value> = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let list =
+            mcp_studio_storage::plans::list_plans(conn.conn(), &ws.id, status_filter, kind_filter)
+                .map_err(|_| {
+                    ApiError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "db_error",
+                        "database error",
+                    )
+                })?;
+        let mut out = Vec::with_capacity(list.len());
+        for p in &list {
+            let prog = mcp_studio_storage::plans::plan_progress(conn.conn(), &ws.id, &p.id)
+                .unwrap_or_default();
+            out.push(plan_summary_json(p, &prog));
+        }
+        out
+    };
+
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "data": {
+                "workspace_id": ws.id,
+                "require_plan_approval": ws.require_plan_approval,
+                "plans": items,
+            }
+        })),
+    )
+        .into_response())
+}
+
+/// `GET /api/v1/workspaces/{id}/plans/{plan_id}`
+pub async fn plan_get(
+    State(state): State<SharedState>,
+    Path((id, plan_id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, _auth) = session_from(&state, &headers, now)?;
+    let ws = ensure_workspace(&state, &id)?;
+
+    let detail = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let p = mcp_studio_storage::plans::get_plan(conn.conn(), &ws.id, &plan_id)
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "db_error",
+                    "database error",
+                )
+            })?
+            .ok_or_else(|| {
+                ApiError::new(StatusCode::NOT_FOUND, "plan_not_found", "plan not found")
+            })?;
+        let prog = mcp_studio_storage::plans::plan_progress(conn.conn(), &ws.id, &p.id)
+            .unwrap_or_default();
+        let drafts = mcp_studio_storage::plans::parse_draft_tickets(&p.draft_tickets_json);
+        let tickets = mcp_studio_storage::plans::list_plan_tickets(conn.conn(), &ws.id, &p.id)
+            .unwrap_or_default();
+        let aliases = mcp_studio_storage::mcp_sessions::alias_map(conn.conn(), &ws.id);
+        let ticket_items: Vec<Value> = tickets
+            .iter()
+            .map(|t| {
+                let alias = t
+                    .mcp_session_id
+                    .as_ref()
+                    .and_then(|s| aliases.get(s))
+                    .map(String::as_str);
+                ticket_summary_json(t, alias, 0, 0)
+            })
+            .collect();
+        json!({
+            "plan": plan_summary_json(&p, &prog),
+            "draft_tickets": drafts,
+            "tickets": ticket_items,
+        })
+    };
+
+    Ok((StatusCode::OK, Json(json!({ "data": detail }))).into_response())
+}
+
+/// `POST /api/v1/workspaces/{id}/plans/{plan_id}/approve`
+pub async fn plan_approve(
+    State(state): State<SharedState>,
+    Path((id, plan_id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+    let ws = ensure_workspace(&state, &id)?;
+
+    let (updated, prog) = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let username = mcp_studio_storage::accounts::get_user(conn.conn())
+            .ok()
+            .flatten()
+            .map(|u| u.username)
+            .unwrap_or_else(|| format!("user:{}", auth.user_id));
+        let p =
+            mcp_studio_storage::plans::approve_plan(conn.conn(), &ws.id, &plan_id, &username, now)
+                .map_err(|e| match e {
+                    mcp_studio_storage::plans::PlanError::NotFound => {
+                        ApiError::new(StatusCode::NOT_FOUND, "plan_not_found", "plan not found")
+                    }
+                    mcp_studio_storage::plans::PlanError::AlreadyPromoted => ApiError::new(
+                        StatusCode::CONFLICT,
+                        "plan_already_promoted",
+                        "plan has already been promoted",
+                    ),
+                    _ => ApiError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "db_error",
+                        "database error",
+                    ),
+                })?;
+        let prog = mcp_studio_storage::plans::plan_progress(conn.conn(), &ws.id, &p.id)
+            .unwrap_or_default();
+        (p, prog)
+    };
+
+    state.control.publish_event(
+        "plan.updated",
+        json!({ "workspace_id": ws.id, "plan_id": updated.id, "status": updated.status })
+            .to_string(),
+    );
+
+    Ok((
+        StatusCode::OK,
+        Json(json!({ "data": { "plan": plan_summary_json(&updated, &prog) } })),
+    )
+        .into_response())
+}
+
+/// `POST /api/v1/workspaces/{id}/plans/{plan_id}/reject`
+pub async fn plan_reject(
+    State(state): State<SharedState>,
+    Path((id, plan_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<RejectPlanBody>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+    let ws = ensure_workspace(&state, &id)?;
+    let reason = body
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("returned to draft by operator");
+
+    let (updated, prog) = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let username = mcp_studio_storage::accounts::get_user(conn.conn())
+            .ok()
+            .flatten()
+            .map(|u| u.username)
+            .unwrap_or_else(|| format!("user:{}", auth.user_id));
+        let p = mcp_studio_storage::plans::reject_plan(
+            conn.conn(),
+            &ws.id,
+            &plan_id,
+            &username,
+            reason,
+            now,
+        )
+        .map_err(|e| match e {
+            mcp_studio_storage::plans::PlanError::NotFound => {
+                ApiError::new(StatusCode::NOT_FOUND, "plan_not_found", "plan not found")
+            }
+            mcp_studio_storage::plans::PlanError::AlreadyPromoted => ApiError::new(
+                StatusCode::CONFLICT,
+                "plan_already_promoted",
+                "plan has already been promoted",
+            ),
+            _ => ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "db_error",
+                "database error",
+            ),
+        })?;
+        let prog = mcp_studio_storage::plans::plan_progress(conn.conn(), &ws.id, &p.id)
+            .unwrap_or_default();
+        (p, prog)
+    };
+
+    state.control.publish_event(
+        "plan.updated",
+        json!({ "workspace_id": ws.id, "plan_id": updated.id, "status": updated.status })
+            .to_string(),
+    );
+
+    Ok((
+        StatusCode::OK,
+        Json(json!({ "data": { "plan": plan_summary_json(&updated, &prog) } })),
+    )
+        .into_response())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -997,6 +1266,208 @@ mod tests {
         let hist_after =
             std::fs::read_to_string(proj.join(".knowledges/ticket-history.md")).unwrap();
         assert!(hist_after.contains(&ticket.id));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn f12_control_plane_plans_list_detail_approve_reject_and_sse() {
+        let dir = std::env::temp_dir().join(format!(
+            "mcp-studio-plans-api-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let proj = dir.join("proj");
+        std::fs::create_dir_all(proj.join(".knowledges/docs")).unwrap();
+        std::fs::write(proj.join(".knowledges/docs/prd.md"), "# PRD\n").unwrap();
+
+        let db_path = dir.join("t.db");
+        let db = mcp_studio_storage::db::Db::open(&db_path).unwrap();
+        mcp_studio_storage::db::migrate(&db, &db_path, &dir.join("b"), 1).unwrap();
+        let ws = mcp_studio_storage::workspaces::create(
+            db.conn(),
+            &mcp_studio_storage::workspaces::NewWorkspace {
+                slug: "plans-ws".into(),
+                title: "Plans WS".into(),
+                description: String::new(),
+                project_dir: proj.to_string_lossy().into_owned(),
+                host: "127.0.0.1".into(),
+                preferred_port: None,
+                mcp_name: "mcp-plans".into(),
+                mcp_version: "0.1.0".into(),
+                mcp_instructions: String::new(),
+                auth_mode: "bearer".into(),
+                auto_start: false,
+                symbol_source: "auto".into(),
+                ignored_paths_json: "[]".into(),
+            },
+            10,
+        )
+        .unwrap();
+        let plan = mcp_studio_storage::plans::create_plan(
+            db.conn(),
+            &ws.id,
+            &mcp_studio_storage::plans::NewPlan {
+                title: "Sprint 1",
+                goal: "Ship guided workflow",
+                kind: mcp_studio_core::plans::PlanKind::Sprint,
+                knowledge_refs_json: r#"[".knowledges/docs/prd.md"]"#,
+                milestones_json: r#"[{"id":"M1","title":"Core","exit_criteria":["tests green"]}]"#,
+                draft_tickets_json: r#"[{"ref_key":"T1","milestone":"M1","title":"Create mod","files":[{"op":"create","path":"src/m.rs"}]}]"#,
+                created_by_agent: Some("agent-1"),
+            },
+            20,
+        )
+        .unwrap();
+
+        let rt = ToolRuntime::new(db, 60_000);
+        let state = build_state(
+            &Config::default(),
+            &dir.to_string_lossy(),
+            rt,
+            Some("tok-f12-api"),
+            Arc::new(Logger::new(Level::Error)),
+        );
+        let app = control::router(state.clone());
+
+        let mut setup_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/setup")
+            .header(header::HOST, CP_HOST)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-setup-token", "tok-f12-api")
+            .body(Body::from(
+                json!({
+                    "username": "operator",
+                    "display_name": "Operator",
+                    "password": "password-f12-strong-2026"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        setup_req
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 45001))));
+        let setup_res = app.clone().oneshot(setup_req).await.unwrap();
+        assert_eq!(setup_res.status(), StatusCode::CREATED);
+        let cookie = setup_res
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .strip_prefix(&format!("{SESSION_COOKIE}="))
+            .unwrap()
+            .to_string();
+        let csrf = read_json(setup_res).await["data"]["csrf_token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let mut sse_rx = state.control.subscribe_events();
+
+        // 1. GET /plans
+        let list_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/v1/workspaces/{}/plans", ws.id))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, format!("{SESSION_COOKIE}={cookie}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_res.status(), StatusCode::OK);
+        let list_body = read_json(list_res).await;
+        assert_eq!(list_body["data"]["plans"].as_array().unwrap().len(), 1);
+        assert_eq!(list_body["data"]["plans"][0]["id"], plan.id);
+
+        // 2. POST /plans/{plan_id}/approve -> status ready + approved=true + SSE `plan.updated`
+        let approve_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!(
+                        "/api/v1/workspaces/{}/plans/{}/approve",
+                        ws.id, plan.id
+                    ))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, format!("{SESSION_COOKIE}={cookie}"))
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(approve_res.status(), StatusCode::OK);
+        let approve_body = read_json(approve_res).await;
+        assert_eq!(approve_body["data"]["plan"]["approved"], true);
+        assert_eq!(approve_body["data"]["plan"]["status"], "ready");
+
+        let mut plan_ev = None;
+        while let Ok((ev_name, ev_data)) = sse_rx.try_recv() {
+            if ev_name == "plan.updated" {
+                plan_ev = Some(ev_data);
+                break;
+            }
+        }
+        assert!(plan_ev.is_some(), "expected plan.updated SSE event");
+
+        // 3. GET /plans/{plan_id}
+        let get_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/v1/workspaces/{}/plans/{}", ws.id, plan.id))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, format!("{SESSION_COOKIE}={cookie}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_res.status(), StatusCode::OK);
+        let get_body = read_json(get_res).await;
+        assert_eq!(
+            get_body["data"]["draft_tickets"].as_array().unwrap().len(),
+            1
+        );
+
+        // 4. POST /plans/{plan_id}/reject -> returns to draft & clears approval
+        let reject_res = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!(
+                        "/api/v1/workspaces/{}/plans/{}/reject",
+                        ws.id, plan.id
+                    ))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("{SESSION_COOKIE}={cookie}"))
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::from(
+                        json!({ "reason": "Split M1 into 2 tickets" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reject_res.status(), StatusCode::OK);
+        let reject_body = read_json(reject_res).await;
+        assert_eq!(reject_body["data"]["plan"]["approved"], false);
+        assert_eq!(reject_body["data"]["plan"]["status"], "draft");
 
         std::fs::remove_dir_all(&dir).ok();
     }

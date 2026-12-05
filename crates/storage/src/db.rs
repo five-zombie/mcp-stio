@@ -85,6 +85,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "intent_driven_ticket_manifest",
         sql: include_str!("migrations/0015_intent_driven_ticket_manifest.sql"),
     },
+    Migration {
+        version: 16,
+        name: "workflow_plans",
+        sql: include_str!("migrations/0016_workflow_plans.sql"),
+    },
 ];
 
 pub struct Migration {
@@ -339,18 +344,18 @@ mod tests {
 
         let db = Db::open(&db_path).unwrap();
 
-        // first migration: applied 15, no backup (new DB)
+        // first migration: applied 16, no backup (new DB)
         let r1 = migrate(&db, &db_path, &backup_dir, 1_796_342_400_000).unwrap();
-        assert_eq!(r1.applied, 15);
+        assert_eq!(r1.applied, 16);
         assert_eq!(r1.from_version, 0);
-        assert_eq!(r1.to_version, 15);
+        assert_eq!(r1.to_version, 16);
         assert_eq!(r1.backup_path, None);
 
         // idempotent: second run does nothing
         let r2 = migrate(&db, &db_path, &backup_dir, 1_796_342_400_001).unwrap();
         assert_eq!(r2.applied, 0);
-        assert_eq!(r2.from_version, 15);
-        assert_eq!(r2.to_version, 15);
+        assert_eq!(r2.from_version, 16);
+        assert_eq!(r2.to_version, 16);
 
         // fresh DB has no default workspace
         let ws_count = db
@@ -457,8 +462,8 @@ mod tests {
 
         let rep = migrate(&db, &db_path, &backup_dir, 20).unwrap();
         assert_eq!(rep.from_version, 10);
-        assert_eq!(rep.to_version, 15);
-        assert_eq!(rep.applied, 5);
+        assert_eq!(rep.to_version, 16);
+        assert_eq!(rep.applied, 6);
 
         let scopes = db
             .query_str("SELECT scopes_json FROM api_tokens WHERE id = 'tok_old';")

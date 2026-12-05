@@ -20,8 +20,36 @@ use mcp_studio_storage::tickets::TicketError;
 /// Registry: tools exposed through `tools/list` (Phase 1 = ticket domain).
 pub const TOOLS: &[ToolDef] = &[
     ToolDef {
+        name: "workflow.status",
+        description: "Inspect the workspace guided workflow stage (bootstrap_knowledge, planning, execution, review_and_sync), .knowledges/ Tier 1-3 completeness, active plans, ready tickets, and next recommended action (D32).",
+    },
+    ToolDef {
+        name: "plan.create",
+        description: "Create a multi-ticket Plan (sprint, milestone, epic, hotfix) with milestones and draft_tickets before promoting to the Task Board (D32).",
+    },
+    ToolDef {
+        name: "plan.update",
+        description: "Update a draft or ready Plan (title, goal, kind, knowledge_refs, milestones, draft_tickets; resets operator approval, D32).",
+    },
+    ToolDef {
+        name: "plan.list",
+        description: "List Plans in the workspace with optional status/kind filters and ticket completion progress (D32).",
+    },
+    ToolDef {
+        name: "plan.read",
+        description: "Read full details of a Plan including milestones, draft_tickets, approval state, and promoted tickets (D32).",
+    },
+    ToolDef {
+        name: "plan.validate",
+        description: "Run dry-run readiness gate validation on a Plan (knowledge_refs, DAG dependencies, and cross-ticket D31 manifest checks) without creating tickets (D32).",
+    },
+    ToolDef {
+        name: "plan.promote",
+        description: "Atomically promote a validated Plan into N real tickets + ticket_dependencies in one SQLite transaction (enforces require_plan_approval when enabled, D32).",
+    },
+    ToolDef {
         name: "ticket.create",
-        description: "Create a new ticket with a scope and plan contract.",
+        description: "Create a single ticket with a declarative files manifest (op/path/symbol) and knowledge_refs. Use plan.create -> plan.promote for multi-ticket sprints or milestones.",
     },
     ToolDef {
         name: "ticket.claim",
@@ -158,6 +186,10 @@ pub const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "knowledge.write",
         description: "Write or append a document under the workspace .knowledges/ directory (knowledges:write).",
+    },
+    ToolDef {
+        name: "knowledge.scaffold",
+        description: "Bootstrap 3-Tier .knowledges/ documentation templates (preset: minimal | full | feature) idempotently under knowledges:write + session delegation (D32).",
     },
     ToolDef {
         name: "job.start",
@@ -796,7 +828,14 @@ impl ToolRuntime {
             "batch.exec" => {
                 return self.handle_batch_exec(workspace_id, agent_id, session_id, args, _call_id);
             }
-            "knowledge.list" | "knowledge.read" | "knowledge.write" => {
+            "workflow.status" => {
+                return self.handle_workflow_status(workspace_id);
+            }
+            "plan.create" | "plan.update" | "plan.list" | "plan.read" | "plan.validate"
+            | "plan.promote" => {
+                return self.handle_plan_tool(workspace_id, tool, agent_id, args, now);
+            }
+            "knowledge.list" | "knowledge.read" | "knowledge.write" | "knowledge.scaffold" => {
                 return self.handle_knowledge_tool(workspace_id, tool, session_id, args, now);
             }
             _ => {}
@@ -1237,6 +1276,8 @@ impl ToolRuntime {
                             };
                             json!({
                                 "id": t.id,
+                                "plan_id": t.plan_id,
+                                "milestone": if t.milestone.is_empty() { None } else { Some(t.milestone.as_str()) },
                                 "title": t.title,
                                 "ticket_type": t.ticket_type,
                                 "state": t.state,
@@ -1422,6 +1463,8 @@ impl ToolRuntime {
                 let contracts = repo::list_contracts(conn, workspace_id, &tid).map_err(fail)?;
                 Ok(json!({
                     "ticket_id": plan.id,
+                    "plan_id": plan.plan_id,
+                    "milestone": if plan.milestone.is_empty() { None } else { Some(plan.milestone.as_str()) },
                     "ticket_type": plan.ticket_type,
                     "state": plan.state,
                     "pending_reason": plan.pending_reason,
@@ -3020,6 +3063,848 @@ impl ToolRuntime {
             .collect()
     }
 
+    /// Read-only guided workflow orientation (`workflow.status`, D32 / T-12.2):
+    /// inspects `.knowledges/` Tier 1-3 completeness, active Plans, and Tickets to
+    /// determine `current_stage` and `next_recommended_action`.
+    fn handle_workflow_status(&self, workspace_id: &str) -> Result<Value, ToolFailure> {
+        let (proj_dir, require_approval, plans, tickets, deps_not_done) = {
+            let conn = mcp_studio_core::lock(&self.db);
+            let ws = mcp_studio_storage::workspaces::get(conn.conn(), workspace_id)
+                .map_err(|e| ToolFailure::new("db_error", e.to_string()))?
+                .ok_or_else(|| ToolFailure::new("not_found", "workspace not found"))?;
+            let dir = if ws.project_dir.trim().is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(&ws.project_dir))
+            };
+            let plans =
+                mcp_studio_storage::plans::list_plans(conn.conn(), workspace_id, None, None)
+                    .unwrap_or_default();
+            let tickets = repo::list_tickets(conn.conn(), workspace_id, None).unwrap_or_default();
+            // Collect ticket IDs that have at least one non-done dependency.
+            let mut blocked_by_dep = std::collections::HashSet::new();
+            if let Ok(mut stmt) = conn.conn().prepare(
+                "SELECT d.ticket_id
+                 FROM ticket_dependencies d
+                 JOIN tickets t2 ON t2.workspace_id = d.workspace_id AND t2.id = d.depends_on_id
+                 WHERE d.workspace_id = ?1 AND t2.state != 'done'",
+            ) && let Ok(rows) = stmt.query_map(params![workspace_id], |r| r.get::<_, String>(0))
+            {
+                for tid in rows.flatten() {
+                    blocked_by_dep.insert(tid);
+                }
+            }
+            (
+                dir,
+                ws.require_plan_approval,
+                plans,
+                tickets,
+                blocked_by_dep,
+            )
+        };
+
+        let tier_report = proj_dir
+            .as_deref()
+            .map(crate::knowledges::inspect_knowledge_tiers);
+        let tier1_ready = tier_report.as_ref().is_some_and(|r| r.tier1_ready);
+
+        let mut ready_to_claim = Vec::new();
+        let mut in_progress = Vec::new();
+        let mut blocked = Vec::new();
+        let mut pending = Vec::new();
+        let mut review_or_done_count = 0usize;
+
+        for t in &tickets {
+            let summary = json!({
+                "id": t.id,
+                "plan_id": t.plan_id,
+                "milestone": if t.milestone.is_empty() { None } else { Some(t.milestone.as_str()) },
+                "title": t.title,
+                "ticket_type": t.ticket_type,
+                "state": t.state,
+            });
+            match t.state.as_str() {
+                "open" => {
+                    if deps_not_done.contains(&t.id) {
+                        blocked.push(summary);
+                    } else {
+                        ready_to_claim.push(summary);
+                    }
+                }
+                "claimed" | "in_progress" | "unfinished" => in_progress.push(summary),
+                "blocked" => blocked.push(summary),
+                "pending" => pending.push(summary),
+                "review" | "done" => review_or_done_count += 1,
+                _ => {}
+            }
+        }
+
+        let draft_plans = plans.iter().filter(|p| p.status == "draft").count();
+        let ready_plans = plans.iter().filter(|p| p.status == "ready").count();
+        let promoted_plans = plans.iter().filter(|p| p.status == "promoted").count();
+        let active_plans_json: Vec<Value> = plans
+            .iter()
+            .filter(|p| matches!(p.status.as_str(), "draft" | "ready" | "promoted"))
+            .map(|p| {
+                let drafts = mcp_studio_storage::plans::parse_draft_tickets(&p.draft_tickets_json);
+                json!({
+                    "plan_id": p.id,
+                    "title": p.title,
+                    "kind": p.kind,
+                    "status": p.status,
+                    "draft_ticket_count": drafts.len(),
+                    "approved": p.approved_at.is_some(),
+                })
+            })
+            .collect();
+
+        let (current_stage, next_tool, next_reason) = if !tier1_ready {
+            (
+                "bootstrap_knowledge",
+                "knowledge.scaffold",
+                "Tier 1 .knowledges/ foundation docs (docs/prd.md, docs/architecture.md) are missing. Run knowledge.scaffold (or knowledge.write) before creating plans or tickets.".to_string(),
+            )
+        } else if !ready_to_claim.is_empty() {
+            let first_id = ready_to_claim[0]["id"].as_str().unwrap_or("");
+            (
+                "execution",
+                "ticket.claim",
+                format!(
+                    "Ticket '{first_id}' is open and unblocked; call ticket.claim instead of creating duplicate tickets."
+                ),
+            )
+        } else if !in_progress.is_empty() || !pending.is_empty() {
+            (
+                "execution",
+                "buffer.open",
+                "Active or pending tickets exist in this workspace; continue working on your claimed/in_progress ticket or resume pending tickets.".to_string(),
+            )
+        } else if let Some(p) = plans.iter().find(|p| p.status == "ready") {
+            if require_approval && p.approved_at.is_none() {
+                (
+                    "planning",
+                    "plan.read",
+                    format!(
+                        "Plan '{}' is ready but awaiting operator approval in the Dashboard before plan.promote.",
+                        p.id
+                    ),
+                )
+            } else {
+                (
+                    "planning",
+                    "plan.promote",
+                    format!(
+                        "Plan '{}' is ready; call plan.promote to materialize all draft_tickets atomically.",
+                        p.id
+                    ),
+                )
+            }
+        } else if let Some(p) = plans.iter().find(|p| p.status == "draft") {
+            (
+                "planning",
+                "plan.validate",
+                format!(
+                    "Plan '{}' is in draft; run plan.validate to verify manifest & dependencies before promoting.",
+                    p.id
+                ),
+            )
+        } else if review_or_done_count > 0 && blocked.is_empty() {
+            (
+                "review_and_sync",
+                "plan.create",
+                "All active tickets are in review/done. Verify with job.start, archive completed tickets via ticket.delete (auto-syncs .knowledges/), or start the next Plan.".to_string(),
+            )
+        } else {
+            (
+                "planning",
+                "plan.create",
+                "Foundation .knowledges/ docs exist and no active tickets/plans are queued. Create a Plan (plan.create) for multi-ticket sprints/milestones, or ticket.create for a single isolated task.".to_string(),
+            )
+        };
+
+        let knowledge_json = match tier_report {
+            Some(r) => json!({
+                "tier1_ready": r.tier1_ready,
+                "tier1_present": r.tier1_present,
+                "tier1_missing": r.tier1_missing,
+                "tier2_features": r.tier2_features,
+                "tier3_roadmap": r.tier3_roadmap,
+                "missing_recommended": r.missing_recommended,
+            }),
+            None => json!({
+                "tier1_ready": false,
+                "tier1_present": [],
+                "tier1_missing": [".knowledges/docs/prd.md", ".knowledges/docs/architecture.md"],
+                "tier2_features": [],
+                "tier3_roadmap": [],
+                "missing_recommended": ["workspace project_dir is not configured"],
+            }),
+        };
+
+        Ok(json!({
+            "workspace_id": workspace_id,
+            "current_stage": current_stage,
+            "knl_view_detected": crate::knowledges::is_knl_view_installed(),
+            "require_plan_approval": require_approval,
+            "knowledge": knowledge_json,
+            "plans": {
+                "draft": draft_plans,
+                "ready": ready_plans,
+                "promoted": promoted_plans,
+                "active": active_plans_json,
+            },
+            "tickets": {
+                "ready_to_claim": ready_to_claim,
+                "in_progress": in_progress,
+                "blocked": blocked,
+                "pending": pending,
+            },
+            "next_recommended_action": {
+                "tool": next_tool,
+                "reason": next_reason,
+                "rules": [
+                    "Call workflow.status first to identify the active stage.",
+                    "Do not create tickets before relevant .knowledges/ docs exist (Tier 1 -> Tier 2 -> Tier 3).",
+                    "Use plan.create -> plan.validate -> plan.promote for multi-ticket sprints or milestones (>= 2 tickets).",
+                    "Use direct ticket.create only for a single isolated bugfix/cleanup on documented features.",
+                    "If ready_to_claim is non-empty, call ticket.claim instead of creating duplicate tickets."
+                ]
+            }
+        }))
+    }
+
+    /// Run full D32 readiness gate validation for a Plan (structure, DAG, knowledge_refs,
+    /// and cross-ticket D31 manifest dry-run in topological creation order).
+    #[allow(clippy::type_complexity)]
+    fn validate_plan_readiness(
+        &self,
+        conn: &rusqlite::Connection,
+        workspace_id: &str,
+        plan: &mcp_studio_storage::plans::Plan,
+    ) -> Result<
+        (
+            Vec<mcp_studio_core::plans::DraftTicketSpec>,
+            Vec<String>,
+            Vec<mcp_studio_core::plans::PlanValidationIssue>,
+        ),
+        ToolFailure,
+    > {
+        use mcp_studio_core::plans::{PlanValidationIssue, validate_plan_structure};
+        let milestones = mcp_studio_storage::plans::parse_milestones(&plan.milestones_json);
+        let raw_drafts = mcp_studio_storage::plans::parse_draft_tickets(&plan.draft_tickets_json);
+        let plan_krefs: Vec<String> =
+            serde_json::from_str(&plan.knowledge_refs_json).unwrap_or_default();
+
+        let (norm_drafts, topo_order) =
+            match validate_plan_structure(&plan.title, &plan.goal, &milestones, &raw_drafts) {
+                Ok(v) => v,
+                Err(issues) => return Ok((Vec::new(), plan_krefs, issues)),
+            };
+
+        let mut issues: Vec<PlanValidationIssue> = Vec::new();
+        let ws_info = mcp_studio_storage::workspaces::get(conn, workspace_id)
+            .ok()
+            .flatten();
+        let proj_dir = ws_info
+            .as_ref()
+            .map(|w| w.project_dir.clone())
+            .filter(|p| !p.trim().is_empty())
+            .map(PathBuf::from);
+        let ignored_paths: Vec<String> = ws_info
+            .as_ref()
+            .and_then(|w| serde_json::from_str(&w.ignored_paths_json).ok())
+            .unwrap_or_default();
+        let symbol_source_mode = ws_info
+            .as_ref()
+            .map(|w| w.symbol_source.clone())
+            .unwrap_or_else(|| "auto".to_string());
+
+        // 1. Validate plan-level `knowledge_refs` (>= 1 valid `.knowledges/` doc).
+        let mut normalized_plan_krefs = Vec::new();
+        if plan_krefs.is_empty() {
+            issues.push(PlanValidationIssue::plan(
+                "missing_knowledge_refs",
+                "plan must declare at least one valid .knowledges/ file in knowledge_refs",
+            ));
+        } else {
+            for r in &plan_krefs {
+                if let Some(ref dir) = proj_dir {
+                    match crate::knowledges::validate_ticket_knowledge_ref(dir, r) {
+                        Ok((norm, _)) => normalized_plan_krefs.push(norm),
+                        Err(e) => {
+                            issues.push(PlanValidationIssue::plan("invalid_knowledge_ref", e))
+                        }
+                    }
+                } else if r.starts_with(".knowledges/")
+                    && !r.contains("..")
+                    && !r.contains('\0')
+                    && !r.contains('\\')
+                    && !r.contains(".knl-data")
+                {
+                    normalized_plan_krefs.push(r.clone());
+                } else {
+                    issues.push(PlanValidationIssue::plan(
+                        "invalid_knowledge_ref",
+                        format!("invalid knowledge_ref '{r}'"),
+                    ));
+                }
+            }
+        }
+
+        // 2. Validate draft tickets in topological order, tracking simulated created files.
+        let mut ordered_drafts = Vec::with_capacity(topo_order.len());
+        let mut simulated_created: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        let enforce_trusted = !self.trusted_dir_projects.is_empty();
+        let mode =
+            mcp_studio_ast_engine::SymbolSourceMode::parse(&symbol_source_mode).unwrap_or_default();
+        use mcp_studio_ast_engine::SymbolSource;
+
+        for idx in topo_order {
+            let mut dt = norm_drafts[idx].clone();
+
+            // Validate ticket-level knowledge_refs (if explicitly provided).
+            if !dt.knowledge_refs.is_empty() {
+                let mut norm_tk_krefs = Vec::new();
+                for r in &dt.knowledge_refs {
+                    if let Some(ref dir) = proj_dir {
+                        match crate::knowledges::validate_ticket_knowledge_ref(dir, r) {
+                            Ok((norm, _)) => norm_tk_krefs.push(norm),
+                            Err(e) => issues.push(PlanValidationIssue::ticket(
+                                &dt.ref_key,
+                                "invalid_knowledge_ref",
+                                e,
+                            )),
+                        }
+                    } else {
+                        norm_tk_krefs.push(r.clone());
+                    }
+                }
+                dt.knowledge_refs = norm_tk_krefs;
+            }
+
+            // Collect files created by external `depends_on_tickets`.
+            let mut ext_created = std::collections::HashSet::new();
+            for ext_tid in &dt.depends_on_tickets {
+                match repo::get_ticket(conn, workspace_id, ext_tid).map_err(fail)? {
+                    Some(dep_t) => {
+                        for df in repo::parse_ticket_files(&dep_t.files_json) {
+                            if df.op == domain::FileOp::Create {
+                                ext_created.insert(df.path);
+                            }
+                        }
+                    }
+                    None => {
+                        issues.push(PlanValidationIssue::ticket(
+                            &dt.ref_key,
+                            "unknown_external_dependency",
+                            format!("depends_on_tickets '{ext_tid}' not found in workspace"),
+                        ));
+                    }
+                }
+            }
+
+            let manifest_paths = domain::scope_paths_from_manifest(&dt.files);
+            for target in &dt.files {
+                if crate::virtual_editor::is_knowledges_path(&target.path) {
+                    issues.push(PlanValidationIssue::ticket(
+                        &dt.ref_key,
+                        "scope_denied",
+                        format!("target '{}' cannot point inside .knowledges/", target.path),
+                    ));
+                    continue;
+                }
+
+                if target.op == domain::FileOp::Create
+                    && let Some(prev_key) = simulated_created.get(&target.path)
+                {
+                    issues.push(PlanValidationIssue::ticket(
+                        &dt.ref_key,
+                        "duplicate_file_create",
+                        format!(
+                            "file '{}' is already created by earlier draft ticket '{prev_key}' in this plan",
+                            target.path
+                        ),
+                    ));
+                    continue;
+                }
+
+                if let Some(ref dir) = proj_dir {
+                    let safe_abs = match mcp_studio_core::policy::resolve_safe_path(
+                        dir,
+                        &target.path,
+                        &ignored_paths,
+                        enforce_trusted,
+                        &self.trusted_dir_projects,
+                    ) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            issues.push(PlanValidationIssue::ticket(
+                                &dt.ref_key,
+                                "scope_denied",
+                                e.to_string(),
+                            ));
+                            continue;
+                        }
+                    };
+
+                    match target.op {
+                        domain::FileOp::Create => {
+                            if safe_abs.exists() {
+                                issues.push(PlanValidationIssue::ticket(
+                                    &dt.ref_key,
+                                    "file_already_exists",
+                                    format!(
+                                        "cannot create '{}': file already exists on disk",
+                                        target.path
+                                    ),
+                                ));
+                            } else {
+                                simulated_created.insert(target.path.clone(), dt.ref_key.clone());
+                            }
+                        }
+                        domain::FileOp::Update | domain::FileOp::Delete => {
+                            let created_earlier = simulated_created.contains_key(&target.path)
+                                || ext_created.contains(&target.path);
+                            if !safe_abs.exists() {
+                                if created_earlier {
+                                    continue;
+                                }
+                                issues.push(PlanValidationIssue::ticket(
+                                    &dt.ref_key,
+                                    "file_not_found",
+                                    format!(
+                                        "target file '{}' does not exist on disk and is not created by an upstream ticket",
+                                        target.path
+                                    ),
+                                ));
+                                continue;
+                            }
+                            if let Some(ref sym) = target.symbol {
+                                match std::fs::read_to_string(&safe_abs) {
+                                    Ok(src) => {
+                                        let resolver =
+                                            mcp_studio_ast_engine::CompositeSymbolSource::new(
+                                                mode, dir,
+                                            )
+                                            .with_file_path(&target.path);
+                                        match resolver.find_definition(&src, sym) {
+                                            Ok(Some(_)) => {}
+                                            Ok(None) => issues.push(PlanValidationIssue::ticket(
+                                                &dt.ref_key,
+                                                "symbol_not_found",
+                                                format!(
+                                                    "symbol '{}' not found in '{}'",
+                                                    sym, target.path
+                                                ),
+                                            )),
+                                            Err(e) => issues.push(PlanValidationIssue::ticket(
+                                                &dt.ref_key,
+                                                "ast_error",
+                                                e.to_string(),
+                                            )),
+                                        }
+                                    }
+                                    Err(e) => issues.push(PlanValidationIssue::ticket(
+                                        &dt.ref_key,
+                                        "io_error",
+                                        format!("failed to read '{}': {e}", target.path),
+                                    )),
+                                }
+                            } else if target.op == domain::FileOp::Delete {
+                                let dangling =
+                                    crate::virtual_editor::find_dangling_rust_module_refs(
+                                        dir,
+                                        &target.path,
+                                        &manifest_paths,
+                                    );
+                                if !dangling.is_empty() {
+                                    issues.push(PlanValidationIssue::ticket(
+                                        &dt.ref_key,
+                                        "dangling_module_refs",
+                                        format!(
+                                            "cannot delete '{}': active Rust module/import references remain at {}",
+                                            target.path,
+                                            dangling.join(", ")
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                } else if target.op == domain::FileOp::Create {
+                    simulated_created.insert(target.path.clone(), dt.ref_key.clone());
+                }
+            }
+
+            ordered_drafts.push(dt);
+        }
+
+        Ok((ordered_drafts, normalized_plan_krefs, issues))
+    }
+
+    /// Plan CRUD, readiness gate validation (`plan.validate`), and atomic batch promotion
+    /// (`plan.promote`, D32 / T-12.4 & T-12.5).
+    fn handle_plan_tool(
+        &self,
+        workspace_id: &str,
+        tool: &str,
+        agent_id: &str,
+        args: &Value,
+        now: i64,
+    ) -> Result<Value, ToolFailure> {
+        use mcp_studio_core::plans::{DraftTicketSpec, MilestoneSpec, PlanKind};
+        use mcp_studio_storage::plans as plan_repo;
+
+        let conn_guard = mcp_studio_core::lock(&self.db);
+        let conn = conn_guard.conn();
+
+        match tool {
+            "plan.create" => {
+                let title = args
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "title is required"))?;
+                let goal = args
+                    .get("goal")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                let kind_str = args
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("sprint");
+                let kind = PlanKind::parse(kind_str).ok_or_else(|| {
+                    ToolFailure::new(
+                        "invalid_params",
+                        "kind must be one of sprint, milestone, epic, or hotfix",
+                    )
+                })?;
+
+                let knowledge_refs: Vec<String> = args
+                    .get("knowledge_refs")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let milestones: Vec<MilestoneSpec> = match args.get("milestones") {
+                    Some(v) if !v.is_null() => serde_json::from_value(v.clone()).map_err(|e| {
+                        ToolFailure::new("invalid_params", format!("invalid milestones: {e}"))
+                    })?,
+                    _ => Vec::new(),
+                };
+                let draft_tickets: Vec<DraftTicketSpec> = match args.get("draft_tickets") {
+                    Some(v) if !v.is_null() => serde_json::from_value(v.clone()).map_err(|e| {
+                        ToolFailure::new("invalid_params", format!("invalid draft_tickets: {e}"))
+                    })?,
+                    _ => Vec::new(),
+                };
+
+                let krefs_json =
+                    serde_json::to_string(&knowledge_refs).unwrap_or_else(|_| "[]".into());
+                let ms_json = serde_json::to_string(&milestones).unwrap_or_else(|_| "[]".into());
+                let dt_json = serde_json::to_string(&draft_tickets).unwrap_or_else(|_| "[]".into());
+
+                let created = plan_repo::create_plan(
+                    conn,
+                    workspace_id,
+                    &plan_repo::NewPlan {
+                        title,
+                        goal,
+                        kind,
+                        knowledge_refs_json: &krefs_json,
+                        milestones_json: &ms_json,
+                        draft_tickets_json: &dt_json,
+                        created_by_agent: Some(agent_id),
+                    },
+                    now,
+                )
+                .map_err(|e| ToolFailure::new("plan_error", e.to_string()))?;
+
+                Ok(json!({
+                    "plan_id": created.id,
+                    "title": created.title,
+                    "kind": created.kind,
+                    "status": created.status,
+                    "milestone_count": milestones.len(),
+                    "draft_ticket_count": draft_tickets.len(),
+                }))
+            }
+            "plan.update" => {
+                let plan_id = args
+                    .get("plan_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "plan_id is required"))?;
+                let title = args.get("title").and_then(|v| v.as_str());
+                let goal = args.get("goal").and_then(|v| v.as_str());
+                let kind = match args.get("kind").and_then(|v| v.as_str()) {
+                    Some(raw) => Some(PlanKind::parse(raw).ok_or_else(|| {
+                        ToolFailure::new(
+                            "invalid_params",
+                            "kind must be one of sprint, milestone, epic, or hotfix",
+                        )
+                    })?),
+                    None => None,
+                };
+                let krefs_json = match args.get("knowledge_refs") {
+                    Some(v) if !v.is_null() => {
+                        let arr: Vec<String> = serde_json::from_value(v.clone()).map_err(|e| {
+                            ToolFailure::new(
+                                "invalid_params",
+                                format!("invalid knowledge_refs: {e}"),
+                            )
+                        })?;
+                        Some(serde_json::to_string(&arr).unwrap_or_else(|_| "[]".into()))
+                    }
+                    _ => None,
+                };
+                let ms_json = match args.get("milestones") {
+                    Some(v) if !v.is_null() => {
+                        let ms: Vec<MilestoneSpec> =
+                            serde_json::from_value(v.clone()).map_err(|e| {
+                                ToolFailure::new(
+                                    "invalid_params",
+                                    format!("invalid milestones: {e}"),
+                                )
+                            })?;
+                        Some(serde_json::to_string(&ms).unwrap_or_else(|_| "[]".into()))
+                    }
+                    _ => None,
+                };
+                let dt_json = match args.get("draft_tickets") {
+                    Some(v) if !v.is_null() => {
+                        let dt: Vec<DraftTicketSpec> =
+                            serde_json::from_value(v.clone()).map_err(|e| {
+                                ToolFailure::new(
+                                    "invalid_params",
+                                    format!("invalid draft_tickets: {e}"),
+                                )
+                            })?;
+                        Some(serde_json::to_string(&dt).unwrap_or_else(|_| "[]".into()))
+                    }
+                    _ => None,
+                };
+
+                let updated = plan_repo::update_plan(
+                    conn,
+                    workspace_id,
+                    plan_id,
+                    &plan_repo::UpdatePlan {
+                        title,
+                        goal,
+                        kind,
+                        knowledge_refs_json: krefs_json.as_deref(),
+                        milestones_json: ms_json.as_deref(),
+                        draft_tickets_json: dt_json.as_deref(),
+                    },
+                    Some(agent_id),
+                    now,
+                )
+                .map_err(|e| match e {
+                    plan_repo::PlanError::NotFound => {
+                        ToolFailure::new("not_found", "plan not found")
+                    }
+                    plan_repo::PlanError::NotEditable(st) => ToolFailure::new(
+                        "invalid_state",
+                        format!("plan in state '{st}' is not editable"),
+                    ),
+                    other => ToolFailure::new("plan_error", other.to_string()),
+                })?;
+
+                Ok(json!({
+                    "plan_id": updated.id,
+                    "title": updated.title,
+                    "kind": updated.kind,
+                    "status": updated.status,
+                    "updated_at": updated.updated_at,
+                }))
+            }
+            "plan.list" => {
+                let status = args
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+                let kind = args
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+                let list = plan_repo::list_plans(conn, workspace_id, status, kind)
+                    .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
+                let mut out = Vec::with_capacity(list.len());
+                for p in &list {
+                    let prog =
+                        plan_repo::plan_progress(conn, workspace_id, &p.id).unwrap_or_default();
+                    let drafts = plan_repo::parse_draft_tickets(&p.draft_tickets_json);
+                    out.push(json!({
+                        "plan_id": p.id,
+                        "title": p.title,
+                        "goal": p.goal,
+                        "kind": p.kind,
+                        "status": p.status,
+                        "draft_ticket_count": drafts.len(),
+                        "approved": p.approved_at.is_some(),
+                        "approved_by": p.approved_by,
+                        "progress": {
+                            "total": prog.total_tickets,
+                            "done": prog.done_tickets,
+                            "active": prog.active_tickets,
+                            "open": prog.open_tickets,
+                        },
+                        "created_at": p.created_at,
+                        "updated_at": p.updated_at,
+                    }));
+                }
+                Ok(json!({ "plans": out }))
+            }
+            "plan.read" => {
+                let plan_id = args
+                    .get("plan_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "plan_id is required"))?;
+                let p = plan_repo::get_plan(conn, workspace_id, plan_id)
+                    .map_err(|e| ToolFailure::new("db_error", e.to_string()))?
+                    .ok_or_else(|| ToolFailure::new("not_found", "plan not found"))?;
+                let prog = plan_repo::plan_progress(conn, workspace_id, &p.id).unwrap_or_default();
+                let promoted_tickets =
+                    plan_repo::list_plan_tickets(conn, workspace_id, &p.id).unwrap_or_default();
+                Ok(json!({
+                    "plan_id": p.id,
+                    "title": p.title,
+                    "goal": p.goal,
+                    "kind": p.kind,
+                    "status": p.status,
+                    "knowledge_refs": serde_json::from_str::<Value>(&p.knowledge_refs_json).unwrap_or(json!([])),
+                    "milestones": plan_repo::parse_milestones(&p.milestones_json),
+                    "draft_tickets": plan_repo::parse_draft_tickets(&p.draft_tickets_json),
+                    "approved": p.approved_at.is_some(),
+                    "approved_by": p.approved_by,
+                    "approved_at": p.approved_at,
+                    "progress": {
+                        "total": prog.total_tickets,
+                        "done": prog.done_tickets,
+                        "active": prog.active_tickets,
+                        "open": prog.open_tickets,
+                    },
+                    "tickets": promoted_tickets.iter().map(|t| json!({
+                        "id": t.id,
+                        "milestone": if t.milestone.is_empty() { None } else { Some(t.milestone.as_str()) },
+                        "title": t.title,
+                        "ticket_type": t.ticket_type,
+                        "state": t.state,
+                        "owner": t.owner_agent,
+                    })).collect::<Vec<_>>(),
+                }))
+            }
+            "plan.validate" => {
+                let plan_id = args
+                    .get("plan_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "plan_id is required"))?;
+                let p = plan_repo::get_plan(conn, workspace_id, plan_id)
+                    .map_err(|e| ToolFailure::new("db_error", e.to_string()))?
+                    .ok_or_else(|| ToolFailure::new("not_found", "plan not found"))?;
+                let (ordered, _krefs, issues) =
+                    self.validate_plan_readiness(conn, workspace_id, &p)?;
+                let valid = issues.is_empty();
+                let mut status = p.status.clone();
+                if valid && p.status == "draft" {
+                    let updated = plan_repo::mark_plan_ready(conn, workspace_id, plan_id, now)
+                        .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
+                    status = updated.status;
+                }
+                let require_approval = mcp_studio_storage::workspaces::get(conn, workspace_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|w| w.require_plan_approval);
+                Ok(json!({
+                    "plan_id": p.id,
+                    "valid": valid,
+                    "status": status,
+                    "require_plan_approval": require_approval,
+                    "approved": p.approved_at.is_some(),
+                    "execution_order": ordered.iter().map(|d| d.ref_key.as_str()).collect::<Vec<_>>(),
+                    "issues": issues,
+                }))
+            }
+            "plan.promote" => {
+                let plan_id = args
+                    .get("plan_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "plan_id is required"))?;
+                let p = plan_repo::get_plan(conn, workspace_id, plan_id)
+                    .map_err(|e| ToolFailure::new("db_error", e.to_string()))?
+                    .ok_or_else(|| ToolFailure::new("not_found", "plan not found"))?;
+                let (ordered, norm_krefs, issues) =
+                    self.validate_plan_readiness(conn, workspace_id, &p)?;
+                if !issues.is_empty() {
+                    return Err(ToolFailure::new(
+                        "plan_not_ready",
+                        serde_json::to_string(&json!({
+                            "message": "plan failed readiness gate validation",
+                            "issues": issues,
+                        }))
+                        .unwrap_or_else(|_| "plan failed readiness gate validation".into()),
+                    ));
+                }
+                let require_approval = mcp_studio_storage::workspaces::get(conn, workspace_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|w| w.require_plan_approval);
+                let (promoted_plan, tickets) = plan_repo::promote_plan_atomic(
+                    conn,
+                    workspace_id,
+                    plan_id,
+                    &ordered,
+                    &norm_krefs,
+                    require_approval,
+                    Some(agent_id),
+                    now,
+                )
+                .map_err(|e| match e {
+                    plan_repo::PlanError::ApprovalRequired => {
+                        ToolFailure::new("plan_approval_required", e.to_string())
+                    }
+                    plan_repo::PlanError::AlreadyPromoted => {
+                        ToolFailure::new("plan_already_promoted", e.to_string())
+                    }
+                    plan_repo::PlanError::NotFound => {
+                        ToolFailure::new("not_found", "plan not found")
+                    }
+                    other => ToolFailure::new("plan_error", other.to_string()),
+                })?;
+
+                Ok(json!({
+                    "plan_id": promoted_plan.id,
+                    "status": promoted_plan.status,
+                    "tickets_created": tickets.len(),
+                    "tickets": tickets.iter().map(|t| json!({
+                        "ref_key": t.ref_key,
+                        "ticket_id": t.ticket_id,
+                        "milestone": if t.milestone.is_empty() { None } else { Some(t.milestone.as_str()) },
+                        "title": t.title,
+                    })).collect::<Vec<_>>(),
+                }))
+            }
+            _ => Err(ToolFailure::new("tool_not_found", "unknown plan tool")),
+        }
+    }
+
     fn handle_knowledge_tool(
         &self,
         workspace_id: &str,
@@ -3091,6 +3976,45 @@ impl ToolRuntime {
                     .unwrap_or(false);
                 crate::knowledges::write_knowledge_file(&proj_dir, path, content, append)
                     .map_err(|e| ToolFailure::new("knowledge_error", e))
+            }
+            "knowledge.scaffold" => {
+                let delegated = match session_id {
+                    Some(sid) => {
+                        let conn = mcp_studio_core::lock(&self.db);
+                        mcp_studio_storage::mcp_sessions::has_knowledge_write_delegate(
+                            conn.conn(),
+                            workspace_id,
+                            sid,
+                            now,
+                        )
+                        .unwrap_or(false)
+                    }
+                    None => false,
+                };
+                if !delegated {
+                    return Err(ToolFailure::new(
+                        "knowledge_write_not_delegated",
+                        "session does not have knowledge.write delegation; grant it from the workspace Connected Sessions panel in the dashboard",
+                    ));
+                }
+                let preset = args
+                    .get("preset")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("minimal");
+                let feature_slug = args.get("feature_slug").and_then(|v| v.as_str());
+                let project_name = args.get("project_name").and_then(|v| v.as_str());
+                let overwrite = args
+                    .get("overwrite")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                crate::knowledges::scaffold_knowledge(
+                    &proj_dir,
+                    preset,
+                    feature_slug,
+                    project_name,
+                    overwrite,
+                )
+                .map_err(|e| ToolFailure::new("knowledge_error", e))
             }
             _ => Err(ToolFailure::new("tool_not_found", "unknown knowledge tool")),
         }
@@ -4953,6 +5877,335 @@ pub fn caller() -> i32 { compute(5) }
         let router_final = std::fs::read_to_string(proj.join("src/router.rs")).unwrap();
         assert!(router_final.contains("register_routes() -> usize { 2 }"));
         assert!(router_final.contains("pub fn health() -> bool { false }"));
+
+        std::fs::remove_dir_all(&proj).ok();
+    }
+
+    #[tokio::test]
+    async fn f12_guided_workflow_scaffold_plan_validate_promote_and_autocomplete() {
+        let rt = runtime();
+        rt.start_queue();
+
+        let proj = std::env::temp_dir().join(format!(
+            "mcp-studio-f12-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(proj.join("src")).unwrap();
+        std::fs::write(
+            proj.join("src/router.rs"),
+            "pub fn register_routes() -> usize { 1 }\n",
+        )
+        .unwrap();
+
+        let ws_id = {
+            let conn = mcp_studio_core::lock(&rt.db);
+            mcp_studio_storage::workspaces::create(
+                conn.conn(),
+                &mcp_studio_storage::workspaces::NewWorkspace {
+                    slug: "f12-ws".into(),
+                    title: "F12 Workflow WS".into(),
+                    description: String::new(),
+                    project_dir: proj.to_string_lossy().into_owned(),
+                    host: "127.0.0.1".into(),
+                    preferred_port: None,
+                    mcp_name: "mcp-f12".into(),
+                    mcp_version: "0.1.0".into(),
+                    mcp_instructions: String::new(),
+                    auth_mode: "bearer".into(),
+                    auto_start: false,
+                    symbol_source: "auto".into(),
+                    ignored_paths_json: "[]".into(),
+                },
+                100,
+            )
+            .unwrap()
+            .id
+        };
+
+        // 1. Fresh project without .knowledges/ -> workflow.status reports `bootstrap_knowledge`.
+        let st0 = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({ "name": "workflow.status", "arguments": {} }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(st0["current_stage"], "bootstrap_knowledge");
+        assert_eq!(st0["next_recommended_action"]["tool"], "knowledge.scaffold");
+        assert_eq!(st0["knowledge"]["tier1_ready"], false);
+
+        // 2. knowledge.scaffold requires active session delegation (`knowledge_write_delegated`).
+        let sess_id = "22222222-3333-4444-5555-666666666666";
+        {
+            let conn = mcp_studio_core::lock(&rt.db);
+            mcp_studio_storage::mcp_sessions::upsert_session(
+                conn.conn(),
+                &ws_id,
+                sess_id,
+                mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID,
+                Some("agent-1"),
+                "2025-06-18",
+                mcp_studio_storage::mcp_sessions::BODY_UUID_SESSION_IDLE_MS,
+                now_ms(),
+            )
+            .unwrap();
+        }
+        let err_unauth = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "agent-1",
+                Some(sess_id),
+                &json!({
+                    "name": "knowledge.scaffold",
+                    "arguments": { "preset": "full", "project_name": "Demo App" }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_unauth.code, "knowledge_write_not_delegated");
+
+        // Delegate knowledge.write to session and scaffold full + feature docs idempotently.
+        {
+            let conn = mcp_studio_core::lock(&rt.db);
+            mcp_studio_storage::mcp_sessions::set_knowledge_write_delegate(
+                conn.conn(),
+                &ws_id,
+                sess_id,
+                true,
+                "user",
+                Some("operator"),
+                now_ms(),
+            )
+            .unwrap();
+        }
+        let scaf_full = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "agent-1",
+                Some(sess_id),
+                &json!({
+                    "name": "knowledge.scaffold",
+                    "arguments": { "preset": "full", "project_name": "Demo App" }
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            scaf_full["created"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == ".knowledges/docs/prd.md")
+        );
+        let scaf_feat = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "agent-1",
+                Some(sess_id),
+                &json!({
+                    "name": "knowledge.scaffold",
+                    "arguments": { "preset": "feature", "feature_slug": "jwt-auth" }
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            scaf_feat["created"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == ".knowledges/features/jwt-auth.md")
+        );
+        let map_text = std::fs::read_to_string(proj.join(".knowledges/map.json")).unwrap();
+        assert!(map_text.contains("jwt-auth.md"));
+
+        // 3. After scaffolding Tier 1-3 -> workflow.status transitions to `planning`.
+        let st1 = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({ "name": "workflow.status", "arguments": {} }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(st1["current_stage"], "planning");
+        assert_eq!(st1["knowledge"]["tier1_ready"], true);
+        assert_eq!(st1["next_recommended_action"]["tool"], "plan.create");
+
+        // 4. Create a multi-ticket sprint Plan where T2 depends on file created by T1.
+        let created_plan = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({
+                    "name": "plan.create",
+                    "arguments": {
+                        "title": "Sprint 1 - Auth",
+                        "goal": "Implement JWT auth module and mount routes",
+                        "kind": "sprint",
+                        "knowledge_refs": [".knowledges/features/jwt-auth.md"],
+                        "milestones": [
+                            { "id": "M1", "title": "Core Auth", "exit_criteria": ["JWT helper & router tests pass"] }
+                        ],
+                        "draft_tickets": [
+                            {
+                                "ref_key": "T2",
+                                "milestone": "M1",
+                                "title": "Update router and newly created jwt file",
+                                "ticket_type": "feature",
+                                "files": [
+                                    { "op": "update", "path": "src/router.rs", "symbol": "register_routes" },
+                                    { "op": "update", "path": "src/jwt.rs" }
+                                ],
+                                "depends_on_keys": ["T1"]
+                            },
+                            {
+                                "ref_key": "T1",
+                                "milestone": "M1",
+                                "title": "Create jwt module",
+                                "ticket_type": "feature",
+                                "files": [
+                                    { "op": "create", "path": "src/jwt.rs" }
+                                ]
+                            }
+                        ]
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        let plan_id = created_plan["plan_id"].as_str().unwrap().to_string();
+        assert_eq!(created_plan["status"], "draft");
+
+        // 5. plan.validate runs readiness gate & topological order (`T1` before `T2`).
+        let validated = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({ "name": "plan.validate", "arguments": { "plan_id": plan_id } }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(validated["valid"], true);
+        assert_eq!(validated["status"], "ready");
+        assert_eq!(validated["execution_order"], json!(["T1", "T2"]));
+
+        // 6. Enable require_plan_approval -> plan.promote blocked until approved.
+        {
+            let conn = mcp_studio_core::lock(&rt.db);
+            mcp_studio_storage::workspaces::update(
+                conn.conn(),
+                &ws_id,
+                &mcp_studio_storage::workspaces::WorkspacePatch {
+                    require_plan_approval: Some(true),
+                    ..Default::default()
+                },
+                now_ms(),
+            )
+            .unwrap();
+        }
+        let err_unapproved = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({ "name": "plan.promote", "arguments": { "plan_id": plan_id } }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_unapproved.code, "plan_approval_required");
+
+        // Approve plan -> plan.promote atomically creates T1 and T2 with dependency edge.
+        {
+            let conn = mcp_studio_core::lock(&rt.db);
+            mcp_studio_storage::plans::approve_plan(
+                conn.conn(),
+                &ws_id,
+                &plan_id,
+                "operator",
+                now_ms(),
+            )
+            .unwrap();
+        }
+        let promoted = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({ "name": "plan.promote", "arguments": { "plan_id": plan_id } }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(promoted["status"], "promoted");
+        assert_eq!(promoted["tickets_created"], 2);
+        let t1_id = promoted["tickets"][0]["ticket_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let t2_id = promoted["tickets"][1]["ticket_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 7. workflow.status now reports `execution` with T1 in `ready_to_claim` and T2 in `blocked`.
+        let st2 = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({ "name": "workflow.status", "arguments": {} }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(st2["current_stage"], "execution");
+        assert_eq!(st2["next_recommended_action"]["tool"], "ticket.claim");
+        assert_eq!(
+            st2["tickets"]["ready_to_claim"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(st2["tickets"]["blocked"].as_array().unwrap().len(), 1);
+
+        // 8. Complete T1 and T2 -> Plan auto-completes and workflow.status reaches `review_and_sync`.
+        for tid in [&t1_id, &t2_id] {
+            rt.call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({ "name": "ticket.claim", "arguments": { "ticket_id": tid } }),
+            )
+            .await
+            .unwrap();
+            for st in ["in_progress", "review", "done"] {
+                rt.call_in_workspace(
+                    &ws_id,
+                    "agent-1",
+                    &json!({ "name": "ticket.update", "arguments": { "ticket_id": tid, "state": st } }),
+                )
+                .await
+                .unwrap();
+            }
+        }
+        let read_done = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({ "name": "plan.read", "arguments": { "plan_id": plan_id } }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read_done["status"], "completed");
+        assert_eq!(read_done["progress"]["done"], 2);
+
+        let st3 = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({ "name": "workflow.status", "arguments": {} }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(st3["current_stage"], "review_and_sync");
 
         std::fs::remove_dir_all(&proj).ok();
     }

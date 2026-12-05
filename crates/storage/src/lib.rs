@@ -12,6 +12,7 @@ pub mod auth;
 pub mod db;
 pub mod mcp_sessions;
 pub mod operations;
+pub mod plans;
 pub mod secrets;
 pub mod tickets;
 pub mod tunnels;

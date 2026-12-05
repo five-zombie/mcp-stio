@@ -1,0 +1,717 @@
+//! Plan repository (Phase 12 / D32 / T-12.1 & T-12.5):
+//! - CRUD for sprint/milestone/epic/hotfix plans (`plans` table)
+//! - Approval / rejection workflow for operator Control Plane (`require_plan_approval`)
+//! - Atomic batch promotion (`promote_plan_atomic`) creating N tickets + `ticket_dependencies`
+//!   in a single `BEGIN IMMEDIATE` transaction
+//! - Auto-completion (`maybe_complete_plan`) when all tickets of a promoted plan reach `done`.
+
+use std::collections::HashMap;
+
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::db::{DbError, map_sql_err};
+use crate::tickets::{Ticket, TicketError, add_dependency, audit, create_ticket_for_plan, new_id};
+use mcp_studio_core::plans::{DraftTicketSpec, MilestoneSpec, PlanKind, PlanStatus};
+use mcp_studio_core::tickets::scope_paths_from_manifest;
+
+#[derive(Debug, Clone)]
+pub struct Plan {
+    pub id: String,
+    pub workspace_id: String,
+    pub title: String,
+    pub goal: String,
+    pub kind: String,
+    pub status: String,
+    pub knowledge_refs_json: String,
+    pub milestones_json: String,
+    pub draft_tickets_json: String,
+    pub approved_by: Option<String>,
+    pub approved_at: Option<i64>,
+    pub created_by_agent: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PlanProgress {
+    pub total_tickets: u32,
+    pub done_tickets: u32,
+    pub active_tickets: u32,
+    pub open_tickets: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewPlan<'a> {
+    pub title: &'a str,
+    pub goal: &'a str,
+    pub kind: PlanKind,
+    pub knowledge_refs_json: &'a str,
+    pub milestones_json: &'a str,
+    pub draft_tickets_json: &'a str,
+    pub created_by_agent: Option<&'a str>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpdatePlan<'a> {
+    pub title: Option<&'a str>,
+    pub goal: Option<&'a str>,
+    pub kind: Option<PlanKind>,
+    pub knowledge_refs_json: Option<&'a str>,
+    pub milestones_json: Option<&'a str>,
+    pub draft_tickets_json: Option<&'a str>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PromotedTicketResult {
+    pub ref_key: String,
+    pub ticket_id: String,
+    pub milestone: String,
+    pub title: String,
+}
+
+#[derive(Debug)]
+pub enum PlanError {
+    Db(DbError),
+    NotFound,
+    NotEditable(String),
+    AlreadyPromoted,
+    ApprovalRequired,
+    Ticket(TicketError),
+}
+
+impl std::fmt::Display for PlanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PlanError::Db(e) => write!(f, "{e}"),
+            PlanError::NotFound => write!(f, "plan not found"),
+            PlanError::NotEditable(st) => {
+                write!(f, "plan in state '{st}' cannot be edited")
+            }
+            PlanError::AlreadyPromoted => write!(f, "plan has already been promoted"),
+            PlanError::ApprovalRequired => write!(
+                f,
+                "operator approval is required before promoting this plan (approve it in the Dashboard)"
+            ),
+            PlanError::Ticket(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl From<DbError> for PlanError {
+    fn from(e: DbError) -> Self {
+        PlanError::Db(e)
+    }
+}
+
+impl From<TicketError> for PlanError {
+    fn from(e: TicketError) -> Self {
+        PlanError::Ticket(e)
+    }
+}
+
+fn db_err(e: rusqlite::Error) -> DbError {
+    map_sql_err(e, "plans")
+}
+
+fn row_to_plan(r: &rusqlite::Row<'_>) -> rusqlite::Result<Plan> {
+    Ok(Plan {
+        id: r.get(0)?,
+        workspace_id: r.get(1)?,
+        title: r.get(2)?,
+        goal: r.get(3)?,
+        kind: r.get(4)?,
+        status: r.get(5)?,
+        knowledge_refs_json: r.get(6)?,
+        milestones_json: r.get(7)?,
+        draft_tickets_json: r.get(8)?,
+        approved_by: r.get(9)?,
+        approved_at: r.get(10)?,
+        created_by_agent: r.get(11)?,
+        created_at: r.get(12)?,
+        updated_at: r.get(13)?,
+    })
+}
+
+const SELECT_PLAN_COLS: &str = "id, workspace_id, title, goal, kind, status, knowledge_refs_json,
+    milestones_json, draft_tickets_json, approved_by, approved_at, created_by_agent,
+    created_at, updated_at";
+
+pub fn parse_milestones(raw: &str) -> Vec<MilestoneSpec> {
+    serde_json::from_str::<Vec<MilestoneSpec>>(raw).unwrap_or_default()
+}
+
+pub fn parse_draft_tickets(raw: &str) -> Vec<DraftTicketSpec> {
+    serde_json::from_str::<Vec<DraftTicketSpec>>(raw).unwrap_or_default()
+}
+
+pub fn create_plan(
+    conn: &Connection,
+    ws: &str,
+    spec: &NewPlan<'_>,
+    now: i64,
+) -> Result<Plan, PlanError> {
+    let id = new_id("pl");
+    conn.execute(
+        "INSERT INTO plans (
+            id, workspace_id, title, goal, kind, status, knowledge_refs_json,
+            milestones_json, draft_tickets_json, created_by_agent, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, 'draft', ?6, ?7, ?8, ?9, ?10, ?10)",
+        params![
+            id,
+            ws,
+            spec.title.trim(),
+            spec.goal.trim(),
+            spec.kind.as_str(),
+            spec.knowledge_refs_json,
+            spec.milestones_json,
+            spec.draft_tickets_json,
+            spec.created_by_agent,
+            now,
+        ],
+    )
+    .map_err(db_err)?;
+    audit(
+        conn,
+        "oauth",
+        spec.created_by_agent,
+        "plan.create",
+        Some(ws),
+        Some("plan"),
+        Some(&id),
+        &serde_json::json!({
+            "title": spec.title.trim(),
+            "kind": spec.kind.as_str(),
+        })
+        .to_string(),
+        now,
+    )?;
+    get_plan(conn, ws, &id)?.ok_or(PlanError::NotFound)
+}
+
+pub fn get_plan(conn: &Connection, ws: &str, id: &str) -> Result<Option<Plan>, PlanError> {
+    let sql = format!("SELECT {SELECT_PLAN_COLS} FROM plans WHERE workspace_id = ?1 AND id = ?2");
+    conn.query_row(&sql, params![ws, id], row_to_plan)
+        .optional()
+        .map_err(|e| PlanError::Db(db_err(e)))
+}
+
+pub fn list_plans(
+    conn: &Connection,
+    ws: &str,
+    status: Option<&str>,
+    kind: Option<&str>,
+) -> Result<Vec<Plan>, PlanError> {
+    let sql = format!(
+        "SELECT {SELECT_PLAN_COLS} FROM plans
+         WHERE workspace_id = ?1
+           AND (?2 IS NULL OR status = ?2)
+           AND (?3 IS NULL OR kind = ?3)
+         ORDER BY created_at DESC LIMIT 200"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+    let rows = stmt
+        .query_map(params![ws, status, kind], row_to_plan)
+        .map_err(db_err)?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| PlanError::Db(db_err(e)))
+}
+
+pub fn update_plan(
+    conn: &Connection,
+    ws: &str,
+    plan_id: &str,
+    patch: &UpdatePlan<'_>,
+    actor_id: Option<&str>,
+    now: i64,
+) -> Result<Plan, PlanError> {
+    let existing = get_plan(conn, ws, plan_id)?.ok_or(PlanError::NotFound)?;
+    let st = PlanStatus::parse(&existing.status).unwrap_or(PlanStatus::Draft);
+    if !st.is_editable() {
+        return Err(PlanError::NotEditable(existing.status));
+    }
+
+    let title = patch.title.map(str::trim).unwrap_or(&existing.title);
+    let goal = patch.goal.map(str::trim).unwrap_or(&existing.goal);
+    let kind = patch.kind.map(|k| k.as_str()).unwrap_or(&existing.kind);
+    let krefs = patch
+        .knowledge_refs_json
+        .unwrap_or(&existing.knowledge_refs_json);
+    let milestones = patch.milestones_json.unwrap_or(&existing.milestones_json);
+    let drafts = patch
+        .draft_tickets_json
+        .unwrap_or(&existing.draft_tickets_json);
+
+    // Modifying a plan resets any prior approval and returns status to `draft`.
+    conn.execute(
+        "UPDATE plans
+            SET title = ?1, goal = ?2, kind = ?3, status = 'draft',
+                knowledge_refs_json = ?4, milestones_json = ?5, draft_tickets_json = ?6,
+                approved_by = NULL, approved_at = NULL, updated_at = ?7
+          WHERE workspace_id = ?8 AND id = ?9",
+        params![
+            title, goal, kind, krefs, milestones, drafts, now, ws, plan_id,
+        ],
+    )
+    .map_err(db_err)?;
+    audit(
+        conn,
+        "oauth",
+        actor_id,
+        "plan.update",
+        Some(ws),
+        Some("plan"),
+        Some(plan_id),
+        &serde_json::json!({ "title": title, "kind": kind }).to_string(),
+        now,
+    )?;
+    get_plan(conn, ws, plan_id)?.ok_or(PlanError::NotFound)
+}
+
+pub fn mark_plan_ready(
+    conn: &Connection,
+    ws: &str,
+    plan_id: &str,
+    now: i64,
+) -> Result<Plan, PlanError> {
+    let existing = get_plan(conn, ws, plan_id)?.ok_or(PlanError::NotFound)?;
+    if existing.status == "draft" {
+        conn.execute(
+            "UPDATE plans SET status = 'ready', updated_at = ?1
+              WHERE workspace_id = ?2 AND id = ?3",
+            params![now, ws, plan_id],
+        )
+        .map_err(db_err)?;
+    }
+    get_plan(conn, ws, plan_id)?.ok_or(PlanError::NotFound)
+}
+
+pub fn approve_plan(
+    conn: &Connection,
+    ws: &str,
+    plan_id: &str,
+    approver: &str,
+    now: i64,
+) -> Result<Plan, PlanError> {
+    let existing = get_plan(conn, ws, plan_id)?.ok_or(PlanError::NotFound)?;
+    let st = PlanStatus::parse(&existing.status).unwrap_or(PlanStatus::Draft);
+    if !st.can_promote() {
+        return Err(PlanError::AlreadyPromoted);
+    }
+    conn.execute(
+        "UPDATE plans SET status = 'ready', approved_by = ?1, approved_at = ?2, updated_at = ?2
+          WHERE workspace_id = ?3 AND id = ?4",
+        params![approver, now, ws, plan_id],
+    )
+    .map_err(db_err)?;
+    audit(
+        conn,
+        "user",
+        Some(approver),
+        "plan.approve",
+        Some(ws),
+        Some("plan"),
+        Some(plan_id),
+        &serde_json::json!({ "approved_by": approver }).to_string(),
+        now,
+    )?;
+    get_plan(conn, ws, plan_id)?.ok_or(PlanError::NotFound)
+}
+
+pub fn reject_plan(
+    conn: &Connection,
+    ws: &str,
+    plan_id: &str,
+    actor: &str,
+    reason: &str,
+    now: i64,
+) -> Result<Plan, PlanError> {
+    let existing = get_plan(conn, ws, plan_id)?.ok_or(PlanError::NotFound)?;
+    let st = PlanStatus::parse(&existing.status).unwrap_or(PlanStatus::Draft);
+    if !st.can_promote() {
+        return Err(PlanError::AlreadyPromoted);
+    }
+    conn.execute(
+        "UPDATE plans SET status = 'draft', approved_by = NULL, approved_at = NULL, updated_at = ?1
+          WHERE workspace_id = ?2 AND id = ?3",
+        params![now, ws, plan_id],
+    )
+    .map_err(db_err)?;
+    audit(
+        conn,
+        "user",
+        Some(actor),
+        "plan.reject",
+        Some(ws),
+        Some("plan"),
+        Some(plan_id),
+        &serde_json::json!({ "reason": reason }).to_string(),
+        now,
+    )?;
+    get_plan(conn, ws, plan_id)?.ok_or(PlanError::NotFound)
+}
+
+pub fn plan_progress(
+    conn: &Connection,
+    ws: &str,
+    plan_id: &str,
+) -> Result<PlanProgress, PlanError> {
+    let mut stmt = conn
+        .prepare("SELECT state FROM tickets WHERE workspace_id = ?1 AND plan_id = ?2")
+        .map_err(db_err)?;
+    let rows = stmt
+        .query_map(params![ws, plan_id], |r| r.get::<_, String>(0))
+        .map_err(db_err)?;
+    let mut p = PlanProgress::default();
+    for row in rows {
+        let st = row.map_err(db_err)?;
+        p.total_tickets += 1;
+        match st.as_str() {
+            "done" => p.done_tickets += 1,
+            "open" => p.open_tickets += 1,
+            "claimed" | "in_progress" | "review" | "unfinished" => p.active_tickets += 1,
+            _ => {}
+        }
+    }
+    Ok(p)
+}
+
+pub fn list_plan_tickets(
+    conn: &Connection,
+    ws: &str,
+    plan_id: &str,
+) -> Result<Vec<Ticket>, TicketError> {
+    let all = crate::tickets::list_tickets(conn, ws, None)?;
+    Ok(all
+        .into_iter()
+        .filter(|t| t.plan_id.as_deref() == Some(plan_id))
+        .collect())
+}
+
+/// Atomically promote a validated Plan into N real tickets + `ticket_dependencies`
+/// in a single `BEGIN IMMEDIATE` transaction (D32 / T-12.5).
+#[allow(clippy::too_many_arguments)]
+pub fn promote_plan_atomic(
+    conn: &Connection,
+    ws: &str,
+    plan_id: &str,
+    ordered_drafts: &[DraftTicketSpec],
+    plan_knowledge_refs: &[String],
+    require_approval: bool,
+    actor_id: Option<&str>,
+    now: i64,
+) -> Result<(Plan, Vec<PromotedTicketResult>), PlanError> {
+    conn.execute_batch("BEGIN IMMEDIATE;").map_err(db_err)?;
+    let res = (|| -> Result<(Plan, Vec<PromotedTicketResult>), PlanError> {
+        let plan = get_plan(conn, ws, plan_id)?.ok_or(PlanError::NotFound)?;
+        let st = PlanStatus::parse(&plan.status).unwrap_or(PlanStatus::Draft);
+        if !st.can_promote() {
+            return Err(PlanError::AlreadyPromoted);
+        }
+        if require_approval && plan.approved_at.is_none() {
+            return Err(PlanError::ApprovalRequired);
+        }
+
+        let mut key_to_ticket_id: HashMap<String, String> = HashMap::new();
+        let mut promoted = Vec::with_capacity(ordered_drafts.len());
+
+        for draft in ordered_drafts {
+            let scope_paths = scope_paths_from_manifest(&draft.files);
+            let scope_json =
+                serde_json::to_string(&scope_paths).unwrap_or_else(|_| "[]".to_string());
+            let files_json =
+                serde_json::to_string(&draft.files).unwrap_or_else(|_| "[]".to_string());
+            let eff_krefs = if draft.knowledge_refs.is_empty() {
+                plan_knowledge_refs
+            } else {
+                &draft.knowledge_refs
+            };
+            let krefs_json = serde_json::to_string(eff_krefs).unwrap_or_else(|_| "[]".to_string());
+            let ms = draft.milestone.as_deref().unwrap_or("");
+
+            let created = create_ticket_for_plan(
+                conn,
+                ws,
+                Some(plan_id),
+                ms,
+                &draft.title,
+                &draft.description,
+                draft.ticket_type,
+                &scope_json,
+                &files_json,
+                &krefs_json,
+                None,
+                now,
+            )?;
+
+            for dep_key in &draft.depends_on_keys {
+                if let Some(dep_tid) = key_to_ticket_id.get(dep_key) {
+                    add_dependency(conn, ws, &created.id, dep_tid)?;
+                }
+            }
+            for ext_tid in &draft.depends_on_tickets {
+                add_dependency(conn, ws, &created.id, ext_tid)?;
+            }
+
+            key_to_ticket_id.insert(draft.ref_key.clone(), created.id.clone());
+            promoted.push(PromotedTicketResult {
+                ref_key: draft.ref_key.clone(),
+                ticket_id: created.id,
+                milestone: ms.to_string(),
+                title: draft.title.clone(),
+            });
+        }
+
+        conn.execute(
+            "UPDATE plans SET status = 'promoted', updated_at = ?1
+              WHERE workspace_id = ?2 AND id = ?3",
+            params![now, ws, plan_id],
+        )
+        .map_err(db_err)?;
+
+        audit(
+            conn,
+            "oauth",
+            actor_id,
+            "plan.promote",
+            Some(ws),
+            Some("plan"),
+            Some(plan_id),
+            &serde_json::json!({
+                "tickets_created": promoted.len(),
+            })
+            .to_string(),
+            now,
+        )?;
+
+        let updated = get_plan(conn, ws, plan_id)?.ok_or(PlanError::NotFound)?;
+        Ok((updated, promoted))
+    })();
+
+    match res {
+        Ok(v) => {
+            conn.execute_batch("COMMIT;").map_err(db_err)?;
+            Ok(v)
+        }
+        Err(e) => {
+            // Best-effort rollback on a failed transaction; original error propagates.
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
+}
+
+/// Automatically transition a `promoted` plan to `completed` when all of its tickets are `done`.
+pub(crate) fn maybe_complete_plan(
+    conn: &Connection,
+    ws: &str,
+    plan_id: &str,
+    now: i64,
+) -> Result<(), TicketError> {
+    let remaining: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM tickets
+              WHERE workspace_id = ?1 AND plan_id = ?2 AND state != 'done'",
+            params![ws, plan_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| TicketError::Db(db_err(e)))?;
+    let total: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM tickets WHERE workspace_id = ?1 AND plan_id = ?2",
+            params![ws, plan_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| TicketError::Db(db_err(e)))?;
+    if total > 0 && remaining == 0 {
+        let updated = conn
+            .execute(
+                "UPDATE plans SET status = 'completed', updated_at = ?1
+                  WHERE workspace_id = ?2 AND id = ?3 AND status = 'promoted'",
+                params![now, ws, plan_id],
+            )
+            .map_err(|e| TicketError::Db(db_err(e)))?;
+        if updated > 0 {
+            audit(
+                conn,
+                "system",
+                None,
+                "plan.completed",
+                Some(ws),
+                Some("plan"),
+                Some(plan_id),
+                &serde_json::json!({ "total_tickets": total }).to_string(),
+                now,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{Db, migrate, seed_dev_workspace};
+    use crate::tickets::{DEFAULT_WORKSPACE, get_ticket, transition, try_claim};
+    use mcp_studio_core::tickets::{Actor, FileOp, FileTarget, TicketCategory, TicketState};
+
+    fn test_db() -> (std::path::PathBuf, Db) {
+        let dir = std::env::temp_dir().join(format!(
+            "mcp-studio-plans-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.db");
+        let db = Db::open(&path).unwrap();
+        migrate(&db, &path, &dir.join("b"), 1).unwrap();
+        seed_dev_workspace(db.conn()).unwrap();
+        (dir, db)
+    }
+
+    #[test]
+    fn f12_plan_promote_atomic_approval_and_auto_complete() {
+        let (dir, db) = test_db();
+        let c = db.conn();
+        let now = 10_000;
+
+        let drafts = vec![
+            DraftTicketSpec {
+                ref_key: "T1".into(),
+                milestone: Some("M1".into()),
+                title: "Create jwt module".into(),
+                description: "JWT helper".into(),
+                ticket_type: Some(TicketCategory::Feature),
+                files: vec![FileTarget {
+                    op: FileOp::Create,
+                    path: "src/jwt.rs".into(),
+                    symbol: None,
+                }],
+                depends_on_keys: vec![],
+                depends_on_tickets: vec![],
+                knowledge_refs: vec![],
+            },
+            DraftTicketSpec {
+                ref_key: "T2".into(),
+                milestone: Some("M1".into()),
+                title: "Wire router".into(),
+                description: "Mount route".into(),
+                ticket_type: Some(TicketCategory::Feature),
+                files: vec![FileTarget {
+                    op: FileOp::Update,
+                    path: "src/router.rs".into(),
+                    symbol: None,
+                }],
+                depends_on_keys: vec!["T1".into()],
+                depends_on_tickets: vec![],
+                knowledge_refs: vec![],
+            },
+        ];
+
+        let plan = create_plan(
+            c,
+            DEFAULT_WORKSPACE,
+            &NewPlan {
+                title: "Sprint 1",
+                goal: "Ship JWT auth",
+                kind: PlanKind::Sprint,
+                knowledge_refs_json: r#"[".knowledges/docs/prd.md"]"#,
+                milestones_json: r#"[{"id":"M1","title":"Auth","exit_criteria":["tests green"]}]"#,
+                draft_tickets_json: &serde_json::to_string(&drafts).unwrap(),
+                created_by_agent: Some("agent-1"),
+            },
+            now,
+        )
+        .unwrap();
+        assert_eq!(plan.status, "draft");
+
+        // Approval required blocks promote until approved
+        let err = promote_plan_atomic(
+            c,
+            DEFAULT_WORKSPACE,
+            &plan.id,
+            &drafts,
+            &[".knowledges/docs/prd.md".into()],
+            true,
+            Some("agent-1"),
+            now + 1,
+        )
+        .unwrap_err();
+        assert!(matches!(err, PlanError::ApprovalRequired));
+
+        let approved = approve_plan(c, DEFAULT_WORKSPACE, &plan.id, "operator", now + 2).unwrap();
+        assert_eq!(approved.status, "ready");
+        assert_eq!(approved.approved_by.as_deref(), Some("operator"));
+
+        let (promoted_plan, promoted_tickets) = promote_plan_atomic(
+            c,
+            DEFAULT_WORKSPACE,
+            &plan.id,
+            &drafts,
+            &[".knowledges/docs/prd.md".into()],
+            true,
+            Some("agent-1"),
+            now + 3,
+        )
+        .unwrap();
+        assert_eq!(promoted_plan.status, "promoted");
+        assert_eq!(promoted_tickets.len(), 2);
+
+        let t1_id = &promoted_tickets[0].ticket_id;
+        let t2_id = &promoted_tickets[1].ticket_id;
+        let t1 = get_ticket(c, DEFAULT_WORKSPACE, t1_id).unwrap().unwrap();
+        assert_eq!(t1.plan_id.as_deref(), Some(plan.id.as_str()));
+        assert_eq!(t1.milestone, "M1");
+
+        // T2 is blocked by T1 dependency until T1 is done
+        assert!(try_claim(c, DEFAULT_WORKSPACE, t2_id, "agent-2", now + 4, 30_000).is_err());
+
+        // Complete T1 then T2 -> plan automatically transitions to `completed`
+        for tid in [t1_id, t2_id] {
+            try_claim(c, DEFAULT_WORKSPACE, tid, "agent-1", now + 5, 30_000).unwrap();
+            transition(
+                c,
+                DEFAULT_WORKSPACE,
+                tid,
+                TicketState::InProgress,
+                Actor::Agent,
+                Some("agent-1"),
+                "",
+                now + 6,
+            )
+            .unwrap();
+            transition(
+                c,
+                DEFAULT_WORKSPACE,
+                tid,
+                TicketState::Review,
+                Actor::Agent,
+                Some("agent-1"),
+                "",
+                now + 7,
+            )
+            .unwrap();
+            transition(
+                c,
+                DEFAULT_WORKSPACE,
+                tid,
+                TicketState::Done,
+                Actor::Agent,
+                Some("agent-1"),
+                "",
+                now + 8,
+            )
+            .unwrap();
+        }
+
+        let done_plan = get_plan(c, DEFAULT_WORKSPACE, &plan.id).unwrap().unwrap();
+        assert_eq!(done_plan.status, "completed");
+        let prog = plan_progress(c, DEFAULT_WORKSPACE, &plan.id).unwrap();
+        assert_eq!(prog.total_tickets, 2);
+        assert_eq!(prog.done_tickets, 2);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
