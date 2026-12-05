@@ -19,6 +19,8 @@ mod lifecycle;
 mod logging;
 mod mcp;
 mod observability;
+mod proxy;
+mod proxy_api;
 mod tools;
 mod tunnel;
 mod tunnel_api;

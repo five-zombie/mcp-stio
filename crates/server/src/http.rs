@@ -286,25 +286,48 @@ async fn mcp_post_for(
             if let Err(d) = auth::check_scope(&principal, "tools:read") {
                 return apply_response_headers(auth_denied(d), &response_headers);
             }
-            to_response(mcp::HandleResult::ok(
-                parsed.req_id.as_ref(),
-                tools::tools_list_json_filtered(
-                    &state.runtime,
-                    &principal.workspace_id,
-                    &principal.scopes,
-                ),
-            ))
+            let mut list_val = tools::tools_list_json_filtered(
+                &state.runtime,
+                &principal.workspace_id,
+                &principal.scopes,
+            );
+            let upstream_tools = state.control.proxy.aggregated_tools_json(
+                &state,
+                &principal.workspace_id,
+                &principal.scopes,
+            );
+            if let Some(arr) = list_val.get_mut("tools").and_then(|v| v.as_array_mut()) {
+                arr.extend(upstream_tools);
+            }
+            to_response(mcp::HandleResult::ok(parsed.req_id.as_ref(), list_val))
         }
         "tools/call" => {
-            // Scope + allowlist/denylist tool dicek SEBELUM queue.
-            if let Some(name) = tool_name(&body) {
-                if let Err(d) = auth::check_scope(&principal, auth::required_scope(&name)) {
+            // Scope + allowlist/denylist tool dicek SEBELUM queue / proxy.
+            let called_name = tool_name(&body);
+            let is_upstream = called_name.as_deref().is_some_and(|n| {
+                state
+                    .control
+                    .proxy
+                    .is_upstream_tool(&state, &principal.workspace_id, n)
+            });
+            if let Some(name) = called_name.as_deref() {
+                let needed_scope = if is_upstream {
+                    if state.control.proxy.is_upstream_tool_read_only(
+                        &state,
+                        &principal.workspace_id,
+                        name,
+                    ) {
+                        "tools:read"
+                    } else {
+                        "tools:write"
+                    }
+                } else {
+                    auth::required_scope(name)
+                };
+                if let Err(d) = auth::check_scope(&principal, needed_scope) {
                     return apply_response_headers(auth_denied(d), &response_headers);
                 }
-                if !state
-                    .runtime
-                    .is_tool_allowed(&principal.workspace_id, &name)
-                {
+                if !state.runtime.is_tool_allowed(&principal.workspace_id, name) {
                     return apply_response_headers(
                         auth_denied(AuthDenied {
                             status: 403,
@@ -323,20 +346,66 @@ async fn mcp_post_for(
                 .to_string();
             match crate::mcp::extract_params(&body) {
                 Ok(params) => {
-                    let res = tools::call_agent_in_workspace(
-                        &state.runtime,
-                        &principal.workspace_id,
-                        &agent_id,
-                        &params,
-                    )
-                    .await;
-                    to_response_with_notices(
-                        parsed.req_id,
-                        res,
-                        &state.runtime,
-                        &principal.workspace_id,
-                        &agent_id,
-                    )
+                    if is_upstream && let Some(name) = called_name {
+                        let args = params
+                            .get("arguments")
+                            .cloned()
+                            .unwrap_or_else(|| serde_json::json!({}));
+                        let idem = headers
+                            .get("x-idempotency-key")
+                            .and_then(|v| v.to_str().ok())
+                            .map(|s| s.to_string())
+                            .or_else(|| {
+                                args.get("idempotency_key")
+                                    .and_then(|v| v.as_str())
+                                    .map(|s| s.to_string())
+                            });
+                        let st_bg = state.clone();
+                        let ws_bg = principal.workspace_id.clone();
+                        let res = tokio::task::spawn_blocking(move || {
+                            st_bg.control.proxy.call_upstream_tool(
+                                &st_bg,
+                                &ws_bg,
+                                &name,
+                                &args,
+                                idem.as_deref(),
+                                now,
+                            )
+                        })
+                        .await;
+                        match res {
+                            Ok(Ok(val)) => {
+                                to_response(mcp::HandleResult::ok(parsed.req_id.as_ref(), val))
+                            }
+                            Ok(Err(e)) => to_response(mcp::HandleResult::error(
+                                200,
+                                parsed.req_id.as_ref(),
+                                -32000,
+                                &format!("{}: {}", e.code, e.message),
+                            )),
+                            Err(_) => to_response(mcp::HandleResult::error(
+                                200,
+                                parsed.req_id.as_ref(),
+                                -32603,
+                                "upstream proxy worker gagal",
+                            )),
+                        }
+                    } else {
+                        let res = tools::call_agent_in_workspace(
+                            &state.runtime,
+                            &principal.workspace_id,
+                            &agent_id,
+                            &params,
+                        )
+                        .await;
+                        to_response_with_notices(
+                            parsed.req_id,
+                            res,
+                            &state.runtime,
+                            &principal.workspace_id,
+                            &agent_id,
+                        )
+                    }
                 }
                 Err(e) => to_response(e),
             }

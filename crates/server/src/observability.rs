@@ -183,6 +183,7 @@ pub async fn workspace_metrics(
                 "actual_port": rt.as_ref().and_then(|r| r.actual_port),
                 "active_dashboard_sessions": active_sessions,
             },
+            "proxy": state.control.proxy.workspace_metrics_json(&state, &ws.id),
         }
     }))
     .into_response())

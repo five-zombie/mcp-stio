@@ -14,4 +14,5 @@ pub mod operations;
 pub mod secrets;
 pub mod tickets;
 pub mod tunnels;
+pub mod upstreams;
 pub mod workspaces;

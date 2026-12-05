@@ -50,6 +50,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "fase5",
         sql: include_str!("migrations/0008_fase5.sql"),
     },
+    Migration {
+        version: 9,
+        name: "fase6",
+        sql: include_str!("migrations/0009_fase6.sql"),
+    },
 ];
 
 pub struct Migration {
@@ -277,18 +282,18 @@ mod tests {
 
         let db = Db::open(&db_path).unwrap();
 
-        // migrasi pertama: applied 8, tanpa backup (DB baru)
+        // migrasi pertama: applied 9, tanpa backup (DB baru)
         let r1 = migrate(&db, &db_path, &backup_dir, 1_796_342_400_000).unwrap();
-        assert_eq!(r1.applied, 8);
+        assert_eq!(r1.applied, 9);
         assert_eq!(r1.from_version, 0);
-        assert_eq!(r1.to_version, 8);
+        assert_eq!(r1.to_version, 9);
         assert_eq!(r1.backup_path, None);
 
         // idempoten: kedua kali tidak melakukan apa-apa
         let r2 = migrate(&db, &db_path, &backup_dir, 1_796_342_400_001).unwrap();
         assert_eq!(r2.applied, 0);
-        assert_eq!(r2.from_version, 8);
-        assert_eq!(r2.to_version, 8);
+        assert_eq!(r2.from_version, 9);
+        assert_eq!(r2.to_version, 9);
 
         // app_meta terisi oleh baseline + fase3a (key_version)
         let v = db

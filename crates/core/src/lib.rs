@@ -7,6 +7,7 @@
 pub mod cors;
 pub mod editor;
 pub mod policy;
+pub mod proxy;
 pub mod queue;
 pub mod sessions;
 pub mod tickets;

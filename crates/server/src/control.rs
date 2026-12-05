@@ -111,6 +111,7 @@ pub struct ControlState {
     pub oauth_states: Mutex<crate::dashboard_oauth::OauthStateStore>,
     pub supervisor: crate::lifecycle::WorkspaceSupervisor,
     pub tunnels: crate::tunnel::TunnelSupervisor,
+    pub proxy: crate::proxy::ProxyManager,
     pub logger: Arc<Logger>,
 }
 
@@ -165,6 +166,7 @@ impl ControlState {
             oauth_states: Mutex::new(crate::dashboard_oauth::OauthStateStore::default()),
             supervisor: crate::lifecycle::WorkspaceSupervisor::default(),
             tunnels: crate::tunnel::TunnelSupervisor::default(),
+            proxy: crate::proxy::ProxyManager::default(),
             logger,
         }
     }
@@ -318,6 +320,21 @@ pub fn router(state: SharedState) -> Router {
         .route(
             "/api/v1/workspaces/{id}/tunnel/verify",
             post(crate::tunnel_api::tunnel_verify),
+        )
+        // F6 — upstream connections / proxy gateway (T-6.1–T-6.9)
+        .route(
+            "/api/v1/workspaces/{id}/connections",
+            get(crate::proxy_api::connections_list).post(crate::proxy_api::connections_create),
+        )
+        .route(
+            "/api/v1/connections/{id}",
+            get(crate::proxy_api::connections_get)
+                .patch(crate::proxy_api::connections_patch)
+                .delete(crate::proxy_api::connections_delete),
+        )
+        .route(
+            "/api/v1/connections/{id}/test",
+            post(crate::proxy_api::connections_test),
         )
         // F4c — editor config, auth UI, diagnostik, snippet (T-4.6–T-4.9)
         .route(

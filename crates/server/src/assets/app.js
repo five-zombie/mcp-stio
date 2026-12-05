@@ -145,7 +145,7 @@ async function refreshWorkspace() {
   panel.hidden = false;
   $("ws-title").textContent = `${ws.title} (${ws.slug})`;
   $("auth-form").mode.value = ws.auth_mode;
-  await Promise.all([loadTokens(), loadHeaders(), loadSnippet(), loadTunnel()]);
+  await Promise.all([loadTokens(), loadHeaders(), loadSnippet(), loadTunnel(), loadConnections()]);
 }
 
 async function loadTokens() {
@@ -232,6 +232,37 @@ async function loadTunnel() {
   const st = $("tunnel-status");
   if (st) {
     st.textContent = `status=${d.runtime.runtime_status} dns=${d.runtime.dns_status} ${d.dns_instructions || ""}`;
+  }
+}
+
+async function loadConnections() {
+  const ul = $("conn-list");
+  if (!ul) return;
+  const res = await api.get(`/api/v1/workspaces/${ws.id}/connections`);
+  ul.textContent = "";
+  if (!res.ok) return;
+  for (const c of res.data.data.connections || []) {
+    const li = document.createElement("li");
+    li.textContent = `${c.name} (${c.transport}) — ${c.runtime.status} [${c.url}] `;
+    const testBtn = document.createElement("button");
+    testBtn.type = "button";
+    testBtn.textContent = "Test";
+    testBtn.onclick = async () => {
+      const r = await api.post(`/api/v1/connections/${c.id}/test`, {}, api.csrf);
+      wsMsg(r.ok ? `${c.name}: ${r.data.data.status} (${r.data.data.tool_count} tools)` : errMsg(r.data, "test gagal"), r.ok);
+      loadConnections();
+    };
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.textContent = "Hapus";
+    delBtn.onclick = async () => {
+      const r = await api.del(`/api/v1/connections/${c.id}`, api.csrf);
+      wsMsg(r.ok ? `${c.name} dihapus` : errMsg(r.data, "hapus gagal"), r.ok);
+      loadConnections();
+    };
+    li.appendChild(testBtn);
+    li.appendChild(delBtn);
+    ul.appendChild(li);
   }
 }
 
@@ -357,6 +388,24 @@ function bind() {
     wsMsg(res.ok ? `DNS: ${res.data.data.dns_status}` : errMsg(res.data, "gagal verifikasi"), res.ok);
     loadTunnel();
   });
+
+  const connForm = $("conn-form");
+  if (connForm) {
+    connForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const f = e.target;
+      const body = {
+        name: f.name.value,
+        url: f.url.value,
+        transport: f.transport.value,
+        auth_mode: f.bearer_token.value ? "bearer" : "none",
+      };
+      if (f.bearer_token.value) body.bearer_token = f.bearer_token.value;
+      const res = await api.post(`/api/v1/workspaces/${ws.id}/connections`, body, api.csrf);
+      wsMsg(res.ok ? "upstream tersimpan" : errMsg(res.data, "gagal menyimpan upstream"), res.ok);
+      if (res.ok) { f.reset(); loadConnections(); }
+    });
+  }
 
   $("snippet-copy").addEventListener("click", async () => {
     try {

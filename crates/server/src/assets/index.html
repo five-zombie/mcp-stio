@@ -125,6 +125,19 @@
             <button id="tunnel-verify" type="button">Verify domain</button>
           </form>
 
+          <h3>Upstream Connections (Proxy)</h3>
+          <ul id="conn-list"></ul>
+          <form id="conn-form">
+            <input name="name" placeholder="github" required>
+            <input name="url" placeholder="https://mcp.example.com/mcp" required>
+            <select name="transport">
+              <option value="streamable">streamable</option>
+              <option value="sse">sse</option>
+            </select>
+            <input name="bearer_token" type="password" placeholder="Bearer token (opsional)">
+            <button type="submit">Tambah upstream</button>
+          </form>
+
           <h3>Snippet klien</h3>
           <pre id="snippet"></pre>
           <button id="snippet-copy" type="button">Salin snippet</button>
