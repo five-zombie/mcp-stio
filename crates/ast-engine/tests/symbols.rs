@@ -1,4 +1,4 @@
-//! Ekstraksi simbol + referensi + batas AST (grammar Rust).
+//! Symbol extraction + references + AST boundaries (Rust grammar).
 
 use mcp_studio_ast_engine::{SymbolKind, SymbolSource, TreeSitterSource};
 
@@ -73,7 +73,7 @@ fn classifies_kind_and_visibility() {
         symbols
             .iter()
             .find(|s| s.name == name)
-            .unwrap_or_else(|| panic!("simbol {name} tidak ada"))
+            .unwrap_or_else(|| panic!("symbol {name} not found"))
     };
 
     assert_eq!(get("Point").kind, SymbolKind::Struct);
@@ -104,14 +104,14 @@ fn finds_definition_by_name() {
 #[test]
 fn references_exclude_the_definition() {
     let src = TreeSitterSource::new();
-    // `add` tidak dipakai di mana pun → nol referensi (definisi tidak dihitung).
+    // `add` is not used anywhere → zero references (the definition is not counted).
     assert!(
         src.find_references(FIXTURE, "add")
             .expect("parse")
             .is_empty()
     );
 
-    // `Point` dipakai di `impl Point` dan `Point { .. }` → dua referensi.
+    // `Point` is used in `impl Point` and `Point { .. }` → two references.
     let refs = src.find_references(FIXTURE, "Point").expect("parse");
     assert_eq!(refs.len(), 2, "refs={refs:?}");
 }

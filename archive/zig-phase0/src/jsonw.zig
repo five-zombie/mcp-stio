@@ -1,6 +1,6 @@
-//! JSON writer kecil tanpa alokasi: semua respons/log dibangun ke buffer
-//! fixed-size. Kecil dan eksplisit lebih baik daripada dependensi std yang
-//! berubah antar versi.
+//! Small, allocation-free JSON writer: all responses/logs are built into a
+//! fixed-size buffer. Small and explicit is better than std dependencies that
+//! change between versions.
 
 const std = @import("std");
 
@@ -30,7 +30,7 @@ pub const Buf = struct {
         self.len += 1;
     }
 
-    /// Tulis string dengan kutip + escape JSON.
+    /// Write a quoted, JSON-escaped string.
     pub fn str(self: *Buf, s: []const u8) Error!void {
         try self.byte('"');
         for (s) |ch| {
@@ -84,7 +84,7 @@ pub const Buf = struct {
         try self.int(value);
     }
 
-    /// Tulis fragmen JSON mentah (mis. echo `id` yang bisa string/angka/null).
+    /// Write a raw JSON fragment (e.g. echo `id` which may be string/number/null).
     pub fn fragment(self: *Buf, v: std.json.Value) Error!void {
         switch (v) {
             .null => try self.raw("null"),
@@ -102,14 +102,14 @@ pub const Buf = struct {
     }
 };
 
-test "jsonw escape dasar" {
+test "jsonw basic escape" {
     var storage: [128]u8 = undefined;
     var b = Buf.init(&storage);
     try b.str("a\"b\\c\nd\x01");
     try std.testing.expectEqualStrings("\"a\\\"b\\\\c\\nd\\u0001\"", b.slice());
 }
 
-test "jsonw kv dan fragment" {
+test "jsonw kv and fragment" {
     var storage: [128]u8 = undefined;
     var b = Buf.init(&storage);
     try b.raw("{\"id\":");
@@ -118,8 +118,8 @@ test "jsonw kv dan fragment" {
     try std.testing.expectEqualStrings("{\"id\":\"abc\"}", b.slice());
 }
 
-test "jsonw buffer kecil menghasilkan error" {
+test "jsonw small buffer returns error" {
     var storage: [4]u8 = undefined;
     var b = Buf.init(&storage);
-    try std.testing.expectError(Error.BufTooSmall, b.str("terlalu panjang"));
+    try std.testing.expectError(Error.BufTooSmall, b.str("too long"));
 }

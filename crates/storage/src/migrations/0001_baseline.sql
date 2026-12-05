@@ -1,7 +1,7 @@
--- 0001_baseline: fondasi migrasi.
--- Tabel operasional (workspaces, tickets, tool_calls, dst.) ditambahkan
--- per fase sesuai .knowledges/docs/data-model.md; jangan mendefinisikannya
--- di sini sebelum fasenya tiba.
+-- 0001_baseline: migration foundation.
+-- Operational tables (workspaces, tickets, tool_calls, etc.) are added
+-- per phase per .knowledges/docs/data-model.md; do not define them
+-- here before their phase arrives.
 
 CREATE TABLE IF NOT EXISTS app_meta (
   key   TEXT PRIMARY KEY,

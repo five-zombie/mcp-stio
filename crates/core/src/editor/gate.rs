@@ -1,18 +1,18 @@
-//! Quiesce per berkas (T-2.3, F2c, D17): menahan edit/read pada berkas
-//! terdampak selama commit berjalan.
+//! Per-file quiesce (T-2.3, F2c, D17): holds edit/read access on an affected
+//! file while a commit is in progress.
 //!
-//! State machine murni (waktu eksplisit lewat `now_ms`) agar deterministik
-//! untuk diuji; penjadwalan async nyata ada di lapisan atas. Siklus:
-//! `begin` (ambil hold atau menunggu) → selama hold, `access` edit/read
-//! dikembalikan `Blocked` dan dicatat → `finish` melepas hold, melanjutkan
-//! akses tertahan, dan mempromosikan commit yang menunggu.
+//! Pure state machine (explicit time via `now_ms`) so it is deterministic to
+//! test; real async scheduling lives in the upper layer. Cycle:
+//! `begin` (acquire hold or wait) → during hold, `access` edit/read is
+//! returned as `Blocked` and recorded → `finish` releases the hold, resumes
+//! held accesses, and promotes a waiting commit.
 //!
-//! Hold berdeadline: `expire` melepas hold yang melewati batas sehingga
-//! kegagalan preflight/stitch tidak berubah menjadi deadlock (D17).
+//! Deadline-bounded hold: `expire` releases holds past the limit so a
+//! preflight/stitch failure does not turn into a deadlock (D17).
 
 use std::collections::BTreeMap;
 
-/// Jenis akses yang bisa ditahan selama quiesce.
+/// Kind of access that can be held during quiesce.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {
     Edit,
@@ -21,36 +21,36 @@ pub enum Access {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Begin {
-    /// Hold didapat; `deadline_at` batas durasi quiesce.
+    /// Hold acquired; `deadline_at` is the quiesce duration limit.
     Acquired { deadline_at: i64 },
-    /// Berkas sedang di-hold commit lain → tunggu; dilanjutkan saat lepas.
+    /// File is held by another commit → wait; resumed on release.
     Deferred,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AccessResult {
     Allowed,
-    /// Ditahan selama quiesce; pemanggil menunggu `finish`/`expire`.
+    /// Held during quiesce; caller waits for `finish`/`expire`.
     Blocked,
 }
 
-/// Aksi edit/read yang ditahan selama quiesce.
+/// An edit/read action held during quiesce.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockedOp {
     pub ticket_id: String,
     pub access: Access,
 }
 
-/// Hasil pelepasan hold.
+/// Result of releasing a hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Released {
-    /// Akses yang tertahan selama hold, untuk dilanjutkan terhadap trunk baru.
+    /// Accesses held during the hold, to be resumed against the new trunk.
     pub resumed: Vec<BlockedOp>,
-    /// Commit yang menunggu berkas ini dan kini menjadi pemegang hold.
+    /// A commit waiting on this file that now becomes the hold owner.
     pub promoted: Option<String>,
 }
 
-/// Hasil hold yang kedaluwarsa (dilepas paksa oleh `expire`).
+/// Result of an expired hold (force-released by `expire`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Expired {
     pub path: String,
@@ -78,8 +78,8 @@ impl FileGate {
     }
 }
 
-/// Gerbang quiesce per berkas. Satu berkas dipegang paling banyak satu commit;
-/// berkas berbeda independen (commit file lain tidak tertahan).
+/// Per-file quiesce gate. A file is held by at most one commit;
+/// different files are independent (a commit on another file is not blocked).
 #[derive(Debug)]
 pub struct QuiesceGate {
     timeout_ms: i64,
@@ -98,8 +98,8 @@ impl QuiesceGate {
         self.timeout_ms
     }
 
-    /// Ambil hold untuk `commit_id` pada `path`. Bila berkas sedang dipegang
-    /// commit lain, request ini masuk daftar tunggu (`Deferred`).
+    /// Acquire a hold for `commit_id` on `path`. If the file is held by
+    /// another commit, this request is queued (`Deferred`).
     pub fn begin(&mut self, path: &str, commit_id: &str, now_ms: i64) -> Begin {
         let timeout = self.timeout_ms;
         let gate = self.files.entry(path.to_string()).or_default();
@@ -124,8 +124,8 @@ impl QuiesceGate {
         }
     }
 
-    /// Coba edit/read. Bila berkas sedang di-hold commit lain → `Blocked` dan
-    /// aksi dicatat untuk dilanjutkan. Pemegang hold sendiri selalu `Allowed`.
+    /// Attempt an edit/read. If the file is held by another commit → `Blocked` and
+    /// the action is recorded for resumption. The hold owner itself is always `Allowed`.
     pub fn access(
         &mut self,
         path: &str,
@@ -148,8 +148,8 @@ impl QuiesceGate {
         }
     }
 
-    /// Lepas hold milik `commit_id`; lanjutkan akses tertahan dan promosikan
-    /// commit yang menunggu. Idempoten bila bukan pemegang hold.
+    /// Release the hold owned by `commit_id`; resume held accesses and promote
+    /// a waiting commit. Idempotent if not the hold owner.
     pub fn finish(&mut self, path: &str, commit_id: &str, now_ms: i64) -> Released {
         let timeout = self.timeout_ms;
         let Some(gate) = self.files.get_mut(path) else {
@@ -187,7 +187,7 @@ impl QuiesceGate {
         Released { resumed, promoted }
     }
 
-    /// Lepas semua hold yang melewati deadline (anti-deadlock).
+    /// Release all holds past the deadline (anti-deadlock).
     pub fn expire(&mut self, now_ms: i64) -> Vec<Expired> {
         let expired: Vec<(String, String)> = self
             .files
@@ -228,7 +228,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hold_menahan_edit_read_lalu_dilanjutkan() {
+    fn hold_blocks_edit_read_then_resumes() {
         let mut gate = QuiesceGate::new(1_000);
         assert_eq!(
             gate.begin("a.rs", "A", 0),
@@ -245,7 +245,7 @@ mod tests {
         );
         assert_eq!(gate.blocked_count("a.rs"), 2);
 
-        // Pemegang hold boleh mengakses berkasnya sendiri (tidak self-deadlock).
+        // The hold owner may access its own file (no self-deadlock).
         assert_eq!(
             gate.access("a.rs", "A", Access::Edit, 12),
             AccessResult::Allowed
@@ -256,7 +256,7 @@ mod tests {
         assert_eq!(released.resumed.len(), 2);
         assert_eq!(gate.blocked_count("a.rs"), 0);
 
-        // Setelah lepas, akses B diizinkan.
+        // After release, B's access is allowed.
         assert_eq!(
             gate.access("a.rs", "B", Access::Edit, 21),
             AccessResult::Allowed
@@ -264,18 +264,18 @@ mod tests {
     }
 
     #[test]
-    fn commit_lain_menunggu_lalu_dipromosikan() {
+    fn other_commit_waits_then_is_promoted() {
         let mut gate = QuiesceGate::new(500);
         assert!(matches!(gate.begin("a.rs", "A", 0), Begin::Acquired { .. }));
         assert_eq!(gate.begin("a.rs", "B", 1), Begin::Deferred);
-        // Menunggu berulang tidak menggandakan entri.
+        // Repeated waits do not duplicate the entry.
         assert_eq!(gate.begin("a.rs", "B", 2), Begin::Deferred);
 
         let released = gate.finish("a.rs", "A", 3);
         assert_eq!(released.promoted, Some("B".to_string()));
-        assert!(gate.is_held("a.rs"), "hold diteruskan ke B");
+        assert!(gate.is_held("a.rs"), "hold is passed to B");
 
-        // B kini pemegang: begin idempoten.
+        // B is now the holder: begin is idempotent.
         assert!(matches!(gate.begin("a.rs", "B", 4), Begin::Acquired { .. }));
         let done = gate.finish("a.rs", "B", 5);
         assert_eq!(done.promoted, None);
@@ -283,7 +283,7 @@ mod tests {
     }
 
     #[test]
-    fn deadline_melepas_hold_dan_melanjutkan_akses() {
+    fn deadline_releases_hold_and_resumes_access() {
         let mut gate = QuiesceGate::new(100);
         assert_eq!(
             gate.begin("a.rs", "A", 0),
@@ -294,11 +294,11 @@ mod tests {
             AccessResult::Blocked
         );
 
-        // Belum lewat deadline.
+        // Not past the deadline yet.
         assert!(gate.expire(99).is_empty());
         assert!(gate.is_held("a.rs"));
 
-        // Lewat deadline → hold dilepas paksa, akses tertahan dilanjutkan.
+        // Past the deadline → hold is force-released, held accesses are resumed.
         let expired = gate.expire(100);
         assert_eq!(expired.len(), 1);
         assert_eq!(expired[0].commit_id, "A");
@@ -307,17 +307,17 @@ mod tests {
     }
 
     #[test]
-    fn berkas_berbeda_tidak_saling_menahan() {
+    fn different_files_do_not_block_each_other() {
         let mut gate = QuiesceGate::new(1_000);
         assert!(matches!(gate.begin("a.rs", "A", 0), Begin::Acquired { .. }));
-        // Hold di a.rs tidak menahan berkas lain.
+        // Hold on a.rs does not block another file.
         assert_eq!(
             gate.access("b.rs", "A", Access::Edit, 1),
             AccessResult::Allowed
         );
         assert!(matches!(gate.begin("b.rs", "B", 1), Begin::Acquired { .. }));
 
-        // Masing-masing tetap menahan berkasnya sendiri.
+        // Each still blocks its own file.
         assert_eq!(
             gate.access("a.rs", "B", Access::Edit, 2),
             AccessResult::Blocked
@@ -329,7 +329,7 @@ mod tests {
     }
 
     #[test]
-    fn finish_bukan_pemegang_tidak_berefek() {
+    fn finish_by_non_holder_has_no_effect() {
         let mut gate = QuiesceGate::new(1_000);
         gate.begin("a.rs", "A", 0);
         let released = gate.finish("a.rs", "B", 1);
@@ -340,6 +340,6 @@ mod tests {
                 promoted: None
             }
         );
-        assert!(gate.is_held("a.rs"), "hold A tetap ada");
+        assert!(gate.is_held("a.rs"), "A's hold remains");
     }
 }

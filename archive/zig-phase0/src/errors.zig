@@ -1,6 +1,6 @@
-//! Error model: satu set domain + pemetaan ke pesan/kode log yang stabil.
-//! Angka target: setiap error yang tiba di boundary punya kode yang bisa
-//! dicari di log, bukan string acak.
+//! Error model: a single domain set + mapping to stable log messages/codes.
+//! Goal: every error that reaches a boundary has a code that can be
+//! looked up in logs, not a random string.
 
 const std = @import("std");
 
@@ -34,7 +34,7 @@ pub const AppError = error{
     UnsupportedMedia,
 };
 
-/// Kode log stabil per error — dipakai di log terstruktur dan respons.
+/// Stable log code per error — used in structured logs and responses.
 pub fn code(e: anyerror) []const u8 {
     return switch (e) {
         error.ConfigInvalid => "config_invalid",
@@ -65,39 +65,39 @@ pub fn code(e: anyerror) []const u8 {
     };
 }
 
-/// Pesan manusia untuk operator (log startup / CLI).
+/// Human-readable message for operators (startup / CLI logs).
 pub fn describe(e: anyerror) []const u8 {
     return switch (e) {
-        error.ConfigInvalid => "konfigurasi tidak valid",
-        error.ConfigFileRead => "file konfigurasi tidak dapat dibaca",
-        error.ConfigFileParse => "file konfigurasi bukan JSON valid",
-        error.ConfigUnsupportedKey => "kunci konfigurasi tidak dikenal",
-        error.DbOpenFailed => "SQLite tidak dapat dibuka",
-        error.DbSqlFailed => "perintah SQL gagal",
-        error.DbConstraint => "pelanggaran constraint",
-        error.DbBusy => "database sibuk (busy timeout habis)",
-        error.MigrationFailed => "migrasi skema gagal",
-        error.BackupFailed => "backup pra-migrasi gagal",
-        error.KeyMissing => "master key tidak tersedia",
-        error.KeyFileInvalid => "file master key tidak valid",
-        error.KeyFileMode => "permission file master key terlalu longgar",
-        error.SecretCryptoFailed => "operasi kripto secret gagal",
-        error.ListenFailed => "gagal bind/listen",
-        error.HttpBadRequest => "HTTP request tidak valid",
-        error.HttpPayloadTooLarge => "body melebihi batas",
-        error.JsonInvalid => "JSON tidak valid",
-        error.JsonBufTooSmall => "buffer respons terlalu kecil",
-        error.SessionNotFound => "sesi tidak ditemukan",
-        error.MethodNotFound => "method tidak dikenal",
-        error.InvalidRequest => "request tidak valid",
-        error.UnsupportedMedia => "content-type tidak didukung",
+        error.ConfigInvalid => "configuration is invalid",
+        error.ConfigFileRead => "config file could not be read",
+        error.ConfigFileParse => "config file is not valid JSON",
+        error.ConfigUnsupportedKey => "unknown config key",
+        error.DbOpenFailed => "SQLite could not be opened",
+        error.DbSqlFailed => "SQL command failed",
+        error.DbConstraint => "constraint violation",
+        error.DbBusy => "database busy (busy timeout exhausted)",
+        error.MigrationFailed => "schema migration failed",
+        error.BackupFailed => "pre-migration backup failed",
+        error.KeyMissing => "master key not available",
+        error.KeyFileInvalid => "master key file is invalid",
+        error.KeyFileMode => "master key file permissions are too permissive",
+        error.SecretCryptoFailed => "secret crypto operation failed",
+        error.ListenFailed => "failed to bind/listen",
+        error.HttpBadRequest => "invalid HTTP request",
+        error.HttpPayloadTooLarge => "body exceeds limit",
+        error.JsonInvalid => "invalid JSON",
+        error.JsonBufTooSmall => "response buffer too small",
+        error.SessionNotFound => "session not found",
+        error.MethodNotFound => "unknown method",
+        error.InvalidRequest => "invalid request",
+        error.UnsupportedMedia => "unsupported content-type",
         else => @errorName(e),
     };
 }
 
-test "code stabil untuk error domain" {
+test "code is stable for domain errors" {
     try std.testing.expectEqualStrings("config_invalid", code(error.ConfigInvalid));
     try std.testing.expectEqualStrings("db_open_failed", code(error.DbOpenFailed));
-    // error di luar domain jatuh ke nama error-nya.
+    // errors outside the domain fall back to their error name.
     try std.testing.expectEqualStrings("DivideByZero", code(error.DivideByZero));
 }

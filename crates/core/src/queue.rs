@@ -1,9 +1,9 @@
 //! Queue core (T-1.2–T-1.4): admission (depth + per-agent), worker pool,
-//! deadline, cancel. Queue in-memory (D7); riwayat persisten di `tool_calls`
-//! (ditulis executor di server).
+//! deadline, cancel. In-memory queue (D7); persistent history in `tool_calls`
+//! (written by the executor in the server).
 //!
-//! Fairness MVP: FIFO + batas in-flight per agen; scheduler cerdas menyusul
-//! bila butuh (YAGNI sekarang).
+//! MVP fairness: FIFO + per-agent in-flight limit; a smarter scheduler can follow
+//! if needed (YAGNI for now).
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -16,11 +16,11 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 
 #[derive(Debug, Clone)]
 pub struct QueueConfig {
-    /// Batas total job dalam queue (admission; backpressure eksplisit).
+    /// Total job limit in the queue (admission; explicit backpressure).
     pub max_depth: usize,
-    /// Batas paralel eksekusi (worker pool).
+    /// Parallel execution limit (worker pool).
     pub workers: usize,
-    /// Batas in-flight per agen.
+    /// Per-agent in-flight limit.
     pub per_agent_inflight: usize,
 }
 
@@ -37,18 +37,20 @@ impl Default for QueueConfig {
 #[derive(Debug, Clone)]
 pub struct Job {
     pub call_id: String,
+    pub workspace_id: String,
     pub tool: String,
     pub agent_id: String,
+    pub session_id: Option<String>,
     pub ticket_id: Option<String>,
     pub args: Value,
-    /// Deadline absolut (ms epoch). Lewat sebelum dijalankan → `expired`;
-    /// eksekusi melewatinya → `timed_out`.
+    /// Absolute deadline (ms epoch). Past before execution → `expired`;
+    /// execution past it → `timed_out`.
     pub deadline_at: i64,
 }
 
 #[derive(Debug)]
 pub enum EnqueueError {
-    /// Backpressure eksplisit (T-1.4): depth penuh atau batas per-agen.
+    /// Explicit backpressure (T-1.4): full depth or per-agent limit.
     QueueFull,
 }
 
@@ -75,7 +77,7 @@ impl ToolFailure {
     }
 }
 
-/// Eksekutor tool — dibangun di server (dispatcher ke handler tiket dsb.).
+/// Tool executor — built in the server (dispatches to ticket handlers, etc.).
 pub type Executor = Arc<
     dyn Fn(Job) -> Pin<Box<dyn Future<Output = Result<Value, ToolFailure>> + Send>> + Send + Sync,
 >;
@@ -93,7 +95,7 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Queue in-memory dengan admission eksplisit.
+/// In-memory queue with explicit admission.
 pub struct Queue {
     tx: mpsc::Sender<(String, oneshot::Sender<Result<Value, ToolFailure>>)>,
     inner: Arc<Mutex<Inner>>,
@@ -101,9 +103,9 @@ pub struct Queue {
 }
 
 impl Queue {
-    /// Start queue + dispatcher. `workers` = batas paralel eksekusi;
-    /// persistence status `tool_calls` (queued → running → final) menjadi
-    /// tanggung jawab executor.
+    /// Start the queue + dispatcher. `workers` = parallel execution limit;
+    /// `tool_calls` status persistence (queued → running → final) is the
+    /// responsibility of the executor.
     pub fn start(cfg: QueueConfig, executor: Executor) -> Arc<Queue> {
         let (tx, mut rx) = mpsc::channel::<(String, oneshot::Sender<Result<Value, ToolFailure>>)>(
             cfg.max_depth.max(1),
@@ -115,24 +117,24 @@ impl Queue {
         }));
         let permits = Arc::new(Semaphore::new(cfg.workers.max(1)));
 
-        // Dispatcher tunggal: FIFO sesuai urutan submit; eksekusi paralel
-        // dibatasi semaphore (worker pool).
+        // Single dispatcher: FIFO by submit order; parallel execution
+        // is bounded by the semaphore (worker pool).
         let inner_for_dispatcher = inner.clone();
         tokio::spawn(async move {
             let inner = inner_for_dispatcher;
             while let Some((call_id, done)) = rx.recv().await {
                 let permit = match permits.clone().acquire_owned().await {
                     Ok(p) => p,
-                    Err(_) => break, // semaphore ditutup
+                    Err(_) => break, // semaphore closed
                 };
                 let inner = inner.clone();
                 let executor = executor.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
 
-                    // Ambil job. None = dicancel saat masih antre (pending
-                    // sudah dihapus cancel(); depth sudah dikoreksi di sana)
-                    // → receiver mendapat Err karena channel ditutup di sini.
+                    // Take job. None = canceled while still queued (pending
+                    // was already removed by cancel(); depth was corrected there)
+                    // → receiver gets Err because the channel is closed here.
                     let Some(job) = ({
                         let mut g = crate::lock(&inner);
                         let job = g.pending.remove(&call_id);
@@ -148,10 +150,10 @@ impl Queue {
                     let agent_id = job.agent_id.clone();
                     let now = now_ms();
                     let result = if now >= job.deadline_at {
-                        // Deadline lewat sebelum berjalan → `expired` (bukan timed_out).
+                        // Deadline passed before execution → `expired` (not timed_out).
                         Err(ToolFailure::new(
                             "expired",
-                            "deadline lewat sebelum eksekusi",
+                            "deadline passed before execution",
                         ))
                     } else {
                         let remaining = Duration::from_millis(
@@ -160,19 +162,19 @@ impl Queue {
                         match tokio::time::timeout(remaining, executor(job)).await {
                             Ok(r) => r,
                             Err(_) => {
-                                Err(ToolFailure::new("timed_out", "eksekusi melewati deadline"))
+                                Err(ToolFailure::new("timed_out", "execution exceeded deadline"))
                             }
                         }
                     };
 
-                    // Selesai: lepaskan batas in-flight per agen.
+                    // Done: release the per-agent in-flight limit.
                     {
                         let mut g = crate::lock(&inner);
                         release_agent(&mut g, &agent_id);
                     }
-                    // Receiver bisa saja sudah pergi (agent disconnect):
-                    // hasil tetap tercatat oleh executor (tool_calls) —
-                    // kegagalan kirim hanya berarti tidak ada penerima.
+                    // The receiver may already be gone (agent disconnect):
+                    // the result is still recorded by the executor (tool_calls) —
+                    // a send failure only means there is no receiver.
                     let _ = done.send(result);
                 });
             }
@@ -181,8 +183,8 @@ impl Queue {
         Arc::new(Queue { tx, inner, cfg })
     }
 
-    /// Admission + enqueue. Mengembalikan receiver hasil; persistence status
-    /// `tool_calls` (queued → running → final) menjadi tanggung jawab executor.
+    /// Admission + enqueue. Returns a result receiver; `tool_calls` status
+    /// persistence (queued → running → final) is the executor's responsibility.
     pub fn submit(
         &self,
         job: Job,
@@ -210,7 +212,7 @@ impl Queue {
         Ok(done_rx)
     }
 
-    /// Cancel job yang masih antre (belum diambil worker).
+    /// Cancel a job still queued (not yet taken by a worker).
     pub fn cancel(&self, call_id: &str) -> bool {
         let mut g = crate::lock(&self.inner);
         if let Some(job) = g.pending.remove(call_id) {
@@ -222,7 +224,7 @@ impl Queue {
         }
     }
 
-    /// Depth saat ini (telemetri T-1.7).
+    /// Current depth (T-1.7 telemetry).
     pub fn depth(&self) -> usize {
         crate::lock(&self.inner).depth
     }
@@ -246,8 +248,10 @@ mod tests {
     fn job(call_id: &str, agent: &str, deadline_ms: u64) -> Job {
         Job {
             call_id: call_id.to_string(),
+            workspace_id: "ws-dev-0001".into(),
             tool: "test.tool".into(),
             agent_id: agent.to_string(),
+            session_id: None,
             ticket_id: None,
             args: serde_json::json!({}),
             deadline_at: now_ms() + deadline_ms as i64,
@@ -261,7 +265,7 @@ mod tests {
             .unwrap_or(0)
     }
 
-    /// Helper test: kirim sinyal release sekali (executor gantung).
+    /// Test helper: send the release signal once (hanging executor).
     type HangParts = (
         Executor,
         Arc<Mutex<Option<oneshot::Sender<()>>>>,
@@ -276,7 +280,7 @@ mod tests {
         let executor: Executor = Arc::new(move |_job| {
             let holder = holder_for_exec.clone();
             Box::pin(async move {
-                // Kirim sinyal release sekali (take dari Mutex).
+                // Send the release signal once (take from the Mutex).
                 if let Some(tx) = holder.lock().unwrap().take() {
                     let _ = tx.send(());
                 }
@@ -288,7 +292,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn submit_eksekusi_dan_hasil() {
+    async fn submit_execution_and_result() {
         let q = Queue::start(
             QueueConfig::default(),
             Arc::new(|job| {
@@ -304,8 +308,8 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn queue_full_ketika_semua_worker_menggantung() {
-        // max_depth 1: job pertama menggantung → submit kedua ditolak.
+    async fn queue_full_when_all_workers_hang() {
+        // max_depth 1: first job hangs → second submit is rejected.
         let (executor, _holder, release_rx) = hanging_executor();
         let q = Queue::start(
             QueueConfig {
@@ -343,8 +347,8 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn deadline_lama_expired() {
-        // Deadline sudah lewat sebelum eksekusi → `expired` (bukan timed_out).
+    async fn long_deadline_expired() {
+        // Deadline already passed before execution → `expired` (not timed_out).
         let q = Queue::start(
             QueueConfig::default(),
             Arc::new(|_job| Box::pin(async move { Ok(serde_json::json!({})) })),
@@ -357,7 +361,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn cancel_sebelum_eksekusi() {
+    async fn cancel_before_execution() {
         let (executor, _holder, release_rx) = hanging_executor();
         let q = Queue::start(
             QueueConfig {
@@ -368,15 +372,15 @@ mod tests {
             executor,
         );
 
-        let first = q.submit(job("c1", "agent-1", 5000)).unwrap(); // menahan satu-satunya worker
+        let first = q.submit(job("c1", "agent-1", 5000)).unwrap(); // holds the only worker
         tokio::time::sleep(Duration::from_millis(20)).await;
 
         let second = q.submit(job("c2", "agent-1", 5000)).unwrap(); // antre
-        assert!(q.cancel("c2"), "c2 masih antre → cancel berhasil");
-        // Channel ditutup dispatcher → RecvError = dibatalkan.
+        assert!(q.cancel("c2"), "c2 still queued → cancel succeeds");
+        // Channel closed by dispatcher → RecvError = cancelled.
         let res = second
             .await
-            .unwrap_or_else(|_| Err(ToolFailure::new("cancelled", "channel ditutup")))
+            .unwrap_or_else(|_| Err(ToolFailure::new("cancelled", "channel closed")))
             .unwrap_err();
         assert_eq!(res.code, "cancelled");
 
@@ -385,7 +389,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn per_agent_inflight_dibatasi() {
+    async fn per_agent_inflight_is_bounded() {
         let (executor, _holder, release_rx) = hanging_executor();
         let q = Queue::start(
             QueueConfig {
@@ -401,7 +405,7 @@ mod tests {
         let err = q.submit(job("c3", "agent-1", 5000)).unwrap_err();
         assert!(matches!(err, EnqueueError::QueueFull));
 
-        // agen lain tidak terpengaruh
+        // other agents are unaffected
         assert!(q.submit(job("c4", "agent-2", 5000)).is_ok());
 
         let _ = release_rx.await;

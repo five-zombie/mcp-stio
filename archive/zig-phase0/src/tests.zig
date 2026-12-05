@@ -1,4 +1,4 @@
-//! Agregator test: mengimpor semua modul agar test block ikut dijalankan.
+//! Test aggregator: imports all modules so their test blocks are collected.
 
 test {
     _ = @import("iox.zig");

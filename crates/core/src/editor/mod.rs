@@ -1,7 +1,7 @@
-//! Virtual editor (Fase 2). F2b menyediakan buffer per tiket + journal delta
-//! SSD (D18). F2c menyediakan stitcher (gabung/tolak blok), gerbang quiesce
-//! per berkas (D17), dan commit pipeline (publish atomik). F2d menambah
-//! preflight sintaks, branch copy-on-write, dan editing berbasis simbol.
+//! Virtual editor (Phase 2). F2b provides a per-ticket buffer + SSD delta
+//! journal (D18). F2c provides the stitcher (merge/reject blocks), per-file
+//! quiesce gate (D17), and commit pipeline (atomic publish). F2d adds
+//! syntax preflight, copy-on-write branch, and symbol-based editing.
 
 pub mod buffer;
 pub mod commit;

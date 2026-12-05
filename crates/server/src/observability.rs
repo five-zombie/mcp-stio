@@ -1,0 +1,997 @@
+//! Observability, audit trail, live SSE stream, and headless TUI snapshot
+//! (F4d: T-4.10–T-4.13; docs/control-plane-api.md §5.8, features/observability.md).
+
+use std::convert::Infallible;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use futures_core::Stream;
+use rusqlite::params;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::config::Level;
+use crate::control::{ApiError, now_ms, require_csrf, session_from};
+use crate::http::SharedState;
+use crate::logging::is_sensitive_key;
+use crate::tools;
+use mcp_studio_storage::accounts::{self, AuditFilter};
+use mcp_studio_storage::operations::{self, OperationError};
+use mcp_studio_storage::workspaces;
+
+/// Recursively redact all sensitive keys in audit/log JSON metadata (T-4.11).
+pub fn redact_json_value(v: &mut Value) {
+    match v {
+        Value::Object(map) => {
+            for (k, val) in map.iter_mut() {
+                if is_sensitive_key(k) {
+                    *val = Value::String("[REDACTED]".to_string());
+                } else {
+                    redact_json_value(val);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                redact_json_value(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_and_redact_meta(raw: &str) -> Value {
+    match serde_json::from_str::<Value>(raw) {
+        Ok(mut v) => {
+            redact_json_value(&mut v);
+            v
+        }
+        Err(_) => json!({}),
+    }
+}
+
+fn ensure_workspace(state: &SharedState, id: &str) -> Result<workspaces::Workspace, ApiError> {
+    let conn = mcp_studio_core::lock(&state.runtime.db);
+    workspaces::get(conn.conn(), id)
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "database error",
+            )
+        })?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "workspace not found"))
+}
+
+// ---------------------------------------------------------------- T-4.10 Metrics / Queue / Tools / Logs
+
+/// `GET /api/v1/workspaces/{id}/metrics`
+pub async fn workspace_metrics(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    session_from(&state, &headers, now)?;
+    let ws = ensure_workspace(&state, &id)?;
+
+    let m = state.runtime.metrics_for(&ws.id);
+    let completed = m.tools_succeeded.saturating_add(m.tools_failed);
+    let avg_latency_ms = m.total_latency_ms.checked_div(completed).unwrap_or(0);
+
+    let by_tool: Vec<Value> = m
+        .by_tool
+        .iter()
+        .map(|(name, st)| {
+            let avg = st.total_latency_ms.checked_div(st.calls).unwrap_or(0);
+            json!({
+                "tool": name,
+                "calls": st.calls,
+                "succeeded": st.succeeded,
+                "failed": st.failed,
+                "avg_latency_ms": avg,
+                "max_latency_ms": st.max_latency_ms,
+            })
+        })
+        .collect();
+
+    let (rt, total_calls_db, failed_calls_db, frozen_tickets, unfinished_tickets, active_sessions) = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let c = conn.conn();
+        let rt = workspaces::get_runtime(c, &ws.id).ok().flatten();
+        let total_db: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM tool_calls WHERE workspace_id = ?1",
+                params![ws.id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let failed_db: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM tool_calls WHERE workspace_id = ?1 AND state IN ('failed','timed_out','expired','cancelled')",
+                params![ws.id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let frozen: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM tickets WHERE workspace_id = ?1 AND plan_frozen = 1",
+                params![ws.id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let unfinished: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM tickets WHERE workspace_id = ?1 AND state = 'unfinished'",
+                params![ws.id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let sessions_n: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE expires_at > ?1",
+                params![now],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        (rt, total_db, failed_db, frozen, unfinished, sessions_n)
+    };
+
+    Ok(Json(json!({
+        "data": {
+            "workspace_id": ws.id,
+            "slug": ws.slug,
+            "queue": {
+                "depth": state.runtime.queue_depth(),
+                "persisted_total": total_calls_db,
+                "persisted_failed": failed_calls_db,
+            },
+            "tools": {
+                "total": m.tools_total,
+                "succeeded": m.tools_succeeded,
+                "failed": m.tools_failed,
+                "avg_latency_ms": avg_latency_ms,
+                "max_latency_ms": m.max_latency_ms,
+                "by_tool": by_tool,
+            },
+            "failures": {
+                "timed_out": m.timed_out,
+                "expired": m.expired,
+                "cancelled": m.cancelled,
+                "policy_denied": m.policy_denied,
+                "persist_errors": state.runtime.metrics.persist_errors.load(std::sync::atomic::Ordering::Relaxed),
+            },
+            "conflicts": {
+                "frozen_tickets": frozen_tickets,
+                "unfinished_tickets": unfinished_tickets,
+            },
+            "delta_efficiency": {
+                "patch_ops": m.patch_ops,
+                "avg_patch_bytes": m.total_patch_bytes.checked_div(m.patch_ops).unwrap_or(0),
+                "avg_target_file_bytes": m.total_target_file_bytes.checked_div(m.patch_ops).unwrap_or(0),
+                "delta_efficiency_ratio": if m.total_target_file_bytes > 0 {
+                    let saved = m.total_target_file_bytes.saturating_sub(m.total_patch_bytes);
+                    ((saved as f64 / m.total_target_file_bytes as f64) * 10_000.0).round() / 10_000.0
+                } else {
+                    0.0
+                },
+                "estimated_tokens_saved": m.total_target_file_bytes.saturating_sub(m.total_patch_bytes) / 4,
+            },
+            "control_plane": {
+                "status": rt.as_ref().map(|r| r.status.as_str()).unwrap_or("stopped"),
+                "preferred_port": ws.preferred_port,
+                "actual_port": rt.as_ref().and_then(|r| r.actual_port),
+                "active_dashboard_sessions": active_sessions,
+            },
+            "proxy": state.control.proxy.workspace_metrics_json(&state, &ws.id),
+        }
+    }))
+    .into_response())
+}
+
+/// `GET /api/v1/workspaces/{id}/queue`
+pub async fn workspace_queue(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    session_from(&state, &headers, now)?;
+    let ws = ensure_workspace(&state, &id)?;
+
+    let recent: Vec<Value> = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let mut stmt = conn
+            .conn()
+            .prepare(
+                "SELECT id, ticket_id, agent_id, tool_name, state, error_code, created_at, started_at, finished_at
+                   FROM tool_calls
+                  WHERE workspace_id = ?1
+                  ORDER BY created_at DESC
+                  LIMIT 50",
+            )
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "failed to read queue",
+                )
+            })?;
+        let rows = stmt
+            .query_map(params![ws.id], |r| {
+                let created: i64 = r.get(6)?;
+                let started: Option<i64> = r.get(7)?;
+                let finished: Option<i64> = r.get(8)?;
+                let wait_ms = started.map(|s| s.saturating_sub(created).max(0));
+                let exec_ms = match (started, finished) {
+                    (Some(s), Some(f)) => Some(f.saturating_sub(s).max(0)),
+                    _ => None,
+                };
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "ticket_id": r.get::<_, Option<String>>(1)?,
+                    "agent_id": r.get::<_, Option<String>>(2)?,
+                    "tool": r.get::<_, String>(3)?,
+                    "state": r.get::<_, String>(4)?,
+                    "error_code": r.get::<_, Option<String>>(5)?,
+                    "wait_ms": wait_ms,
+                    "exec_ms": exec_ms,
+                    "created_at": created,
+                }))
+            })
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "failed to read queue",
+                )
+            })?;
+        rows.filter_map(Result::ok).collect()
+    };
+
+    Ok(Json(json!({
+        "data": {
+            "workspace_id": ws.id,
+            "depth": state.runtime.queue_depth(),
+            "recent": recent,
+        }
+    }))
+    .into_response())
+}
+
+/// `GET /api/v1/workspaces/{id}/tools`
+pub async fn workspace_tools(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    session_from(&state, &headers, now)?;
+    let ws = ensure_workspace(&state, &id)?;
+
+    let list: Vec<Value> = tools::TOOLS
+        .iter()
+        .map(|t| {
+            json!({
+                "name": t.name,
+                "description": t.description,
+                "required_scope": crate::auth::required_scope(t.name),
+                "allowed": state.runtime.is_tool_allowed(&ws.id, t.name),
+            })
+        })
+        .collect();
+
+    Ok(Json(json!({ "data": list })).into_response())
+}
+
+#[derive(Deserialize, Default)]
+pub struct LogsQuery {
+    pub level: Option<String>,
+    pub limit: Option<usize>,
+}
+
+/// `GET /api/v1/workspaces/{id}/logs?level=warn&limit=200`
+pub async fn workspace_logs(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Query(q): Query<LogsQuery>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    session_from(&state, &headers, now)?;
+    let ws = ensure_workspace(&state, &id)?;
+
+    let min_level = q.level.as_deref().and_then(Level::parse);
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    let entries = state
+        .control
+        .logger
+        .recent_for_workspace(&ws.id, min_level, limit);
+
+    let data: Vec<Value> = entries
+        .into_iter()
+        .map(|e| {
+            let fields: serde_json::Map<String, Value> = e
+                .fields
+                .into_iter()
+                .map(|(k, v)| (k, Value::String(v)))
+                .collect();
+            json!({
+                "ts": e.ts,
+                "ts_ms": e.ts_ms,
+                "level": e.level.label(),
+                "msg": e.msg,
+                "fields": fields,
+            })
+        })
+        .collect();
+
+    Ok(Json(json!({ "data": data })).into_response())
+}
+
+/// `GET /api/v1/workspaces/{id}/requests` — latest captured HTTP requests (max 20 newest).
+pub async fn workspace_requests(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    session_from(&state, &headers, now)?;
+    let ws = ensure_workspace(&state, &id)?;
+    let entries = state.control.request_traces.recent(&ws.id);
+    Ok(Json(json!({
+        "data": entries,
+        "meta": { "max_items": crate::logging::MAX_WORKSPACE_REQUEST_TRACES },
+    }))
+    .into_response())
+}
+
+/// `DELETE /api/v1/workspaces/{id}/requests` — clear captured HTTP request traces for this workspace.
+pub async fn workspace_requests_clear(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+    let ws = ensure_workspace(&state, &id)?;
+    state.control.request_traces.clear(&ws.id);
+    Ok(Json(json!({ "data": { "cleared": true } })).into_response())
+}
+
+/// `DELETE /api/v1/operations/{id}` — cancel an operation while it is still `queued`.
+pub async fn operations_cancel(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+
+    let conn = mcp_studio_core::lock(&state.runtime.db);
+    operations::cancel(conn.conn(), &id, now).map_err(|e| match e {
+        OperationError::NotFound => {
+            ApiError::new(StatusCode::NOT_FOUND, "not_found", "operation not found")
+        }
+        OperationError::InvalidState => ApiError::new(
+            StatusCode::CONFLICT,
+            "invalid_state",
+            "only operations with queued status can be cancelled",
+        ),
+        OperationError::Busy(_) => {
+            ApiError::new(StatusCode::CONFLICT, "workspace_busy", "workspace is busy")
+        }
+        OperationError::Db(_) => ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "operation database error",
+        ),
+    })?;
+
+    Ok(Json(json!({ "data": { "id": id, "state": "cancelled" } })).into_response())
+}
+
+// ---------------------------------------------------------------- T-4.11 Audit Trail API
+
+#[derive(Deserialize, Default)]
+pub struct AuditQuery {
+    pub action: Option<String>,
+    pub workspace_id: Option<String>,
+    pub cursor: Option<String>,
+    pub limit: Option<usize>,
+}
+
+/// `GET /api/v1/audit?action=&workspace_id=&cursor=&limit=`
+pub async fn audit_list(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Query(q): Query<AuditQuery>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    session_from(&state, &headers, now)?;
+
+    let page = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        accounts::list_audit(
+            conn.conn(),
+            &AuditFilter {
+                action: q.action.as_deref().filter(|s| !s.is_empty()),
+                workspace_id: q.workspace_id.as_deref().filter(|s| !s.is_empty()),
+                cursor: q.cursor.as_deref().filter(|s| !s.is_empty()),
+                limit: q.limit.unwrap_or(50),
+            },
+        )
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "failed to read audit_log",
+            )
+        })?
+    };
+
+    let data: Vec<Value> = page
+        .items
+        .into_iter()
+        .map(|e| {
+            json!({
+                "id": e.id,
+                "actor_type": e.actor_type,
+                "actor_id": e.actor_id,
+                "action": e.action,
+                "workspace_id": e.workspace_id,
+                "target_type": e.target_type,
+                "target_id": e.target_id,
+                "ip": e.ip,
+                "metadata": parse_and_redact_meta(&e.metadata_json),
+                "created_at": e.created_at,
+            })
+        })
+        .collect();
+
+    Ok(Json(json!({
+        "data": data,
+        "meta": { "next_cursor": page.next_cursor },
+    }))
+    .into_response())
+}
+
+// ---------------------------------------------------------------- T-4.12 Live SSE stream
+
+#[derive(Deserialize, Default)]
+pub struct EventsQuery {
+    /// When `true`, send a single burst snapshot (`status` + `metric` + `queue`)
+    /// then close the stream (useful for testing & polling fallback).
+    #[serde(default)]
+    pub once: bool,
+}
+
+fn build_live_snapshot(state: &SharedState) -> Value {
+    let now = now_ms();
+    let workspaces_summary: Vec<Value> = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        workspaces::list(conn.conn())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|w| {
+                let rt = workspaces::get_runtime(conn.conn(), &w.id).ok().flatten();
+                json!({
+                    "id": w.id,
+                    "slug": w.slug,
+                    "status": rt.as_ref().map(|r| r.status.as_str()).unwrap_or("stopped"),
+                    "actual_port": rt.as_ref().and_then(|r| r.actual_port),
+                })
+            })
+            .collect()
+    };
+    let metrics = state.runtime.metrics.snapshot(state.runtime.queue_depth());
+    json!({
+        "ts_ms": now,
+        "uptime_ms": now.saturating_sub(state.control.started_at_ms),
+        "workspaces": workspaces_summary,
+        "metrics": metrics,
+    })
+}
+
+struct LiveEventsStream {
+    state: SharedState,
+    once: bool,
+    sent_initial: bool,
+    event_rx: tokio::sync::mpsc::Receiver<(String, String)>,
+    interval: Pin<Box<tokio::time::Interval>>,
+}
+
+impl Stream for LiveEventsStream {
+    type Item = Result<Event, Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if !self.sent_initial {
+            self.sent_initial = true;
+            let snap = build_live_snapshot(&self.state);
+            let ev = Event::default().event("status").data(snap.to_string());
+            return Poll::Ready(Some(Ok(ev)));
+        }
+        if self.once {
+            return Poll::Ready(None);
+        }
+        if let Poll::Ready(Some((ev_name, data))) = self.event_rx.poll_recv(cx) {
+            let ev = Event::default().event(ev_name).data(data);
+            return Poll::Ready(Some(Ok(ev)));
+        }
+        match self.interval.as_mut().poll_tick(cx) {
+            Poll::Ready(_) => {
+                let snap = build_live_snapshot(&self.state);
+                let ev = Event::default().event("metric").data(snap.to_string());
+                Poll::Ready(Some(Ok(ev)))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+/// `GET /api/v1/events` — SSE live dashboard (< 1 second updates; polling fallback in the UI).
+pub async fn live_events(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Query(q): Query<EventsQuery>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    let now = now_ms();
+    session_from(&state, &headers, now)?;
+
+    let event_rx = state.control.subscribe_events();
+    let mut interval = tokio::time::interval(Duration::from_millis(750));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let stream = LiveEventsStream {
+        state,
+        once: q.once,
+        sent_initial: false,
+        event_rx,
+        interval: Box::pin(interval),
+    };
+
+    Ok(Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("heartbeat"),
+    ))
+}
+
+// ---------------------------------------------------------------- T-4.13 Headless TUI snapshot
+
+/// Terminal summary for headless/SSH mode (`mcp-studio --status`).
+pub fn render_tui_snapshot(db: &mcp_studio_storage::db::Db, now: i64) -> String {
+    let c = db.conn();
+    let ws_list = workspaces::list(c).unwrap_or_default();
+    let ops = operations::list(c, None, 5).unwrap_or_default();
+    let audit = accounts::list_audit(
+        c,
+        &AuditFilter {
+            limit: 5,
+            ..Default::default()
+        },
+    )
+    .map(|p| p.items)
+    .unwrap_or_default();
+
+    let mut out = String::new();
+    out.push_str("=== MCP Studio Status (Headless TUI) ===\n");
+    out.push_str(&format!(
+        "Timestamp : {}\n",
+        crate::logging::iso_timestamp(now)
+    ));
+    out.push_str(&format!("Workspaces: {}\n\n", ws_list.len()));
+
+    out.push_str("SLUG                 STATUS     AUTH     PREF   ACTUAL  TITLE\n");
+    out.push_str("--------------------------------------------------------------------\n");
+    for w in &ws_list {
+        let rt = workspaces::get_runtime(c, &w.id).ok().flatten();
+        let st = rt.as_ref().map(|r| r.status.as_str()).unwrap_or("stopped");
+        let pref = w
+            .preferred_port
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "auto".into());
+        let act = rt
+            .as_ref()
+            .and_then(|r| r.actual_port)
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "-".into());
+        out.push_str(&format!(
+            "{:<20} {:<10} {:<8} {:<6} {:<7} {}\n",
+            w.slug, st, w.auth_mode, pref, act, w.title
+        ));
+    }
+
+    if !ops.is_empty() {
+        out.push_str("\nRecent Operations:\n");
+        for o in &ops {
+            out.push_str(&format!(
+                "  {}  {:<18} {:<10} ws={}\n",
+                o.id,
+                o.kind,
+                o.state,
+                o.workspace_id.as_deref().unwrap_or("-")
+            ));
+        }
+    }
+
+    if !audit.is_empty() {
+        out.push_str("\nRecent Audit:\n");
+        for a in &audit {
+            out.push_str(&format!(
+                "  {}  {:<24} actor={}:{}\n",
+                crate::logging::iso_timestamp(a.created_at),
+                a.action,
+                a.actor_type,
+                a.actor_id.as_deref().unwrap_or("-")
+            ));
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- tests
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode, header};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::config::Config;
+    use crate::control;
+    use crate::http::{self, SharedState};
+    use crate::logging::Logger;
+    use crate::tools::ToolRuntime;
+
+    const CP_HOST: &str = "127.0.0.1:8787";
+
+    fn setup_state() -> (std::path::PathBuf, SharedState, String, String) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "mcp-studio-f4d-{}-{n}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("t.db");
+        let db = mcp_studio_storage::db::Db::open(&db_path).unwrap();
+        mcp_studio_storage::db::migrate(&db, &db_path, &dir.join("b"), 1).unwrap();
+        mcp_studio_storage::db::seed_dev_workspace(db.conn()).unwrap();
+        let rt = ToolRuntime::new(db, 60_000);
+        rt.start_queue();
+        let cfg = Config::default();
+        let logger = Arc::new(Logger::new(Level::Info));
+        let state = http::build_state(&cfg, &dir.to_string_lossy(), rt, Some("tok-1"), logger);
+
+        let h = accounts::hash_password("strong-pass-2026").unwrap();
+        let (tok, csrf) = {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            accounts::create_user(db.conn(), "admin", "Admin", &h, 10).unwrap();
+            let t = accounts::new_token();
+            let c = accounts::new_token();
+            let th = accounts::token_hash(&t);
+            let ch = accounts::token_hash(&c);
+            accounts::insert_session(
+                db.conn(),
+                &accounts::NewSession {
+                    token_hash: &th,
+                    csrf_hash: &ch,
+                    user_id: 1,
+                    now: now_ms(),
+                    expires_at: now_ms() + 3_600_000,
+                    ip: Some("127.0.0.1"),
+                    user_agent: None,
+                },
+            )
+            .unwrap();
+            (t, c)
+        };
+        (dir, state, format!("mcp_studio_session={tok}"), csrf)
+    }
+
+    async fn read_json(res: Response) -> Value {
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[test]
+    fn secret_redaction_in_audit_and_ring_log() {
+        let mut v = json!({
+            "user": "admin",
+            "password": "plain-password",
+            "nested": {
+                "client_secret": "s3cr3t",
+                "authorization": "Bearer xyz",
+                "safe": "ok"
+            }
+        });
+        redact_json_value(&mut v);
+        assert_eq!(v["user"], "admin");
+        assert_eq!(v["password"], "[REDACTED]");
+        assert_eq!(v["nested"]["client_secret"], "[REDACTED]");
+        assert_eq!(v["nested"]["authorization"], "[REDACTED]");
+        assert_eq!(v["nested"]["safe"], "ok");
+
+        let logger = Logger::new(Level::Info);
+        logger.info(
+            "test log",
+            &[
+                crate::logging::field("workspace", "dev"),
+                crate::logging::field("setup_token", "secret-123"),
+            ],
+        );
+        let logs = logger.recent(Some(Level::Info), 5);
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].fields[0], ("workspace".into(), "dev".into()));
+        assert_eq!(
+            logs[0].fields[1],
+            ("setup_token".into(), "[REDACTED]".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn f4d_metrics_queue_tools_logs_audit_sse_cancel_and_tui() {
+        let (dir, state, cookie, csrf) = setup_state();
+        let ws_id = mcp_studio_storage::tickets::DEFAULT_WORKSPACE;
+
+        // Run one tool call so metrics + queue get populated
+        let _ = state
+            .runtime
+            .call(
+                "agent-obs",
+                &json!({
+                    "name": "ticket.create",
+                    "arguments": {
+                        "title": "Monitor Metrics",
+                        "knowledge_refs": [".knowledges/plan.md"]
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+
+        // Insert 2 audit entries (one carries a secret field to test redaction) + 1 queued operation
+        let queued_op_id = {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            accounts::insert_audit(
+                db.conn(),
+                "user",
+                Some("1"),
+                "test.action_a",
+                Some("workspace"),
+                Some(ws_id),
+                Some("127.0.0.1"),
+                r#"{"token":"mcs_secret_raw","note":"safe"}"#,
+                1000,
+            )
+            .unwrap();
+            accounts::insert_audit(
+                db.conn(),
+                "user",
+                Some("1"),
+                "test.action_b",
+                Some("workspace"),
+                Some(ws_id),
+                Some("127.0.0.1"),
+                r#"{"ok":true}"#,
+                2000,
+            )
+            .unwrap();
+            operations::enqueue(db.conn(), Some(ws_id), "workspace.reload", 3000)
+                .unwrap()
+                .id
+        };
+
+        state.control.logger.set_logs_dir(dir.join("logs"));
+        state.control.logger.warn(
+            "test warning",
+            &[
+                crate::logging::field("workspace_id", ws_id),
+                crate::logging::field("api_key", "super-secret"),
+            ],
+        );
+        state.control.logger.warn(
+            "other workspace warning",
+            &[crate::logging::field("workspace_id", "ws-other-isolated")],
+        );
+
+        let app = control::router(state.clone());
+
+        // 1. GET metrics
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/v1/workspaces/{ws_id}/metrics"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let m = read_json(res).await;
+        assert_eq!(m["data"]["tools"]["total"], 1);
+        assert_eq!(m["data"]["tools"]["succeeded"], 1);
+        assert_eq!(m["data"]["queue"]["persisted_total"], 1);
+
+        // 2. GET queue & tools & logs
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/v1/workspaces/{ws_id}/queue"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            read_json(res).await["data"]["recent"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/v1/workspaces/{ws_id}/tools"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(!read_json(res).await["data"].as_array().unwrap().is_empty());
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!(
+                        "/api/v1/workspaces/{ws_id}/logs?level=warn&limit=10"
+                    ))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let logs_json = read_json(res).await;
+        let logs_str = logs_json.to_string();
+        assert!(!logs_str.contains("super-secret"));
+        assert!(logs_str.contains("[REDACTED]"));
+        assert!(logs_str.contains("test warning"));
+        assert!(!logs_str.contains("other workspace warning"));
+        let ws_log_file = dir.join("logs").join(format!("{ws_id}.jsonl"));
+        let persisted = std::fs::read_to_string(&ws_log_file).unwrap();
+        assert!(persisted.contains("test warning"));
+        assert!(persisted.contains("[REDACTED]"));
+        assert!(!persisted.contains("super-secret"));
+        assert!(!persisted.contains("other workspace warning"));
+
+        // 3. GET audit with cursor pagination + secret redaction
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/audit?limit=1")
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let page1 = read_json(res).await;
+        assert_eq!(page1["data"].as_array().unwrap().len(), 1);
+        let cursor = page1["meta"]["next_cursor"].as_str().unwrap().to_string();
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/v1/audit?limit=10&cursor={cursor}"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let page2 = read_json(res).await;
+        assert!(!page2.to_string().contains("mcs_secret_raw"));
+        assert!(page2.to_string().contains("[REDACTED]"));
+
+        // 4. DELETE /api/v1/operations/{id} cancels the queued operation
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/api/v1/operations/{queued_op_id}"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(read_json(res).await["data"]["state"], "cancelled");
+
+        // 5. GET /api/v1/events?once=true returns an SSE text/event-stream
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/events?once=true")
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let ct = res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(ct.starts_with("text/event-stream"));
+        let sse_body =
+            String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec())
+                .unwrap();
+        assert!(sse_body.contains("event: status"));
+        assert!(sse_body.contains("\"tools_total\":1"));
+
+        // 6. Headless TUI snapshot
+        let tui = {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            render_tui_snapshot(&db, 5000)
+        };
+        assert!(tui.contains("MCP Studio Status"));
+        assert!(tui.contains("dev"));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

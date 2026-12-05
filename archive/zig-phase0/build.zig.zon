@@ -1,7 +1,7 @@
 .{
     .name = .mcp_studio,
     .version = "0.1.0",
-    .fingerprint = 0x2059f40cdba52121, // Diberikan zig build saat paket baru dibuat.
+    .fingerprint = 0x2059f40cdba52121, // Assigned by zig build when the package was first created.
     .minimum_zig_version = "0.17.1",
     .dependencies = .{},
     .paths = .{""},

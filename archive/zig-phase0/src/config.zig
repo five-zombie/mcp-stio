@@ -1,11 +1,11 @@
-//! Config loader (T-0.2), mengikuti .knowledges/docs/agent-interface-config.md:
+//! Config loader (T-0.2), following .knowledges/docs/agent-interface-config.md:
 //!
 //!   Instance config : default → file → env → CLI
-//!   Workspace config: default → file → DB (ditambahkan di Fase 3)
+//!   Workspace config: default → file → DB (added in Phase 3)
 //!
-//! Semua string dialokasi di arena milik pemanggil; Config tidak punya
-//! ownership sendiri. Layer env hanya memengaruhi instance config —
-//! env/CLI tidak pernah menimpa config workspace (keputusan D2).
+//! All strings are allocated in the caller's arena; Config does not
+//! own them. The env layer only affects instance config —
+//! env/CLI never override workspace config (decision D2).
 
 const std = @import("std");
 const logmod = @import("log.zig");
@@ -16,11 +16,11 @@ pub const Config = struct {
     control_plane_host: []const u8 = "127.0.0.1",
     control_plane_port: u16 = 8787,
     mcp_host: []const u8 = "127.0.0.1",
-    mcp_port: u16 = 9845, // dev listener Fase 0; port per workspace mulai F3/F7
-    data_dir: []const u8 = "", // kosong → defaultDataDir()
+    mcp_port: u16 = 9845, // Phase 0 dev listener; per-workspace port starts in F3/F7
+    data_dir: []const u8 = "", // empty → defaultDataDir()
     log_level: logmod.Level = .info,
     mcp_timeout_ms: u32 = 60_000,
-    max_body_bytes: usize = 1_048_576, // 1 MiB, sesuai batas mcp-protocol.md
+    max_body_bytes: usize = 1_048_576, // 1 MiB, per mcp-protocol.md limit
 
     pub fn resolveDataDir(self: *const Config, alloc: std.mem.Allocator, env: iox.EnvLookup) ![]const u8 {
         if (self.data_dir.len > 0) return self.data_dir;
@@ -52,7 +52,7 @@ pub const LoadError = error{
     HelpRequested,
 } || std.mem.Allocator.Error || std.Io.File.OpenError || std.Io.File.StatError || std.Io.File.ReadStreamingError || std.Io.Writer.Error || std.Io.UnexpectedError;
 
-/// Load lengkap: default → file → env → CLI → validasi.
+/// Full load: default → file → env → CLI → validation.
 pub fn load(
     ctx: iox.Ctx,
     alloc: std.mem.Allocator,
@@ -62,9 +62,9 @@ pub fn load(
 ) LoadError!Config {
     var cfg = Config{};
 
-    // 1. default (struct init) — data_dir default diisi saat resolve bila kosong.
+    // 1. default (struct init) — default data_dir is filled on resolve if empty.
 
-    // 2. file konfigurasi (--config)
+    // 2. config file (--config)
     var config_path: ?[]const u8 = null;
     for (args, 0..) |a, i| {
         if (std.mem.eql(u8, a, "--config") and i + 1 < args.len) {
@@ -82,11 +82,11 @@ pub fn load(
     try applyEnv(&cfg, alloc, env, diag);
     if (diag.len != 0) return LoadError.ConfigInvalid;
 
-    // 4. CLI (menang)
+    // 4. CLI (wins)
     try applyCli(&cfg, args, diag);
     if (diag.len != 0) return LoadError.ConfigInvalid;
 
-    // 5. validasi
+    // 5. validation
     try validate(&cfg, diag);
     if (diag.len != 0) return LoadError.ConfigInvalid;
 
@@ -95,84 +95,84 @@ pub fn load(
 
 fn applyFile(ctx: iox.Ctx, cfg: *Config, alloc: std.mem.Allocator, path: []const u8, diag: *Diag) !void {
     const text = ctx.readFileAlloc(alloc, path, 1 << 20) catch |e| {
-        diag.set("config: gagal membaca {s}: {s}", .{ path, errors.code(e) });
+        diag.set("config: failed to read {s}: {s}", .{ path, errors.code(e) });
         return error.ConfigFileRead;
     };
 
-    // Leaky parse: string JSON dialokasi di arena pemanggil (hidup selama proses).
+    // Leaky parse: JSON strings are allocated in the caller's arena (lives for the process).
     const root = std.json.parseFromSliceLeaky(std.json.Value, alloc, text, .{}) catch {
-        diag.set("config: {s} bukan JSON valid", .{path});
+        diag.set("config: {s} is not valid JSON", .{path});
         return error.ConfigFileParse;
     };
     const obj_root = switch (root) {
         .object => |o| o,
         else => {
-            diag.set("config: root {s} harus object", .{path});
+            diag.set("config: root of {s} must be an object", .{path});
             return error.ConfigFileParse;
         },
     };
 
     if (obj_root.get("control_plane")) |cp| {
         const obj = asObject(cp) orelse {
-            diag.set("config: control_plane harus object", .{});
+            diag.set("config: control_plane must be an object", .{});
             return error.ConfigInvalid;
         };
         if (obj.get("host")) |v| {
             cfg.control_plane_host = asString(v) orelse {
-                diag.set("config: control_plane.host harus string", .{});
+                diag.set("config: control_plane.host must be a string", .{});
                 return error.ConfigInvalid;
             };
         }
         if (obj.get("port")) |v| {
             cfg.control_plane_port = asPort(v) orelse {
-                diag.set("config: control_plane.port harus 1..65535", .{});
+                diag.set("config: control_plane.port must be 1..65535", .{});
                 return error.ConfigInvalid;
             };
         }
     }
     if (obj_root.get("mcp")) |m| {
         const obj = asObject(m) orelse {
-            diag.set("config: mcp harus object", .{});
+            diag.set("config: mcp must be an object", .{});
             return error.ConfigInvalid;
         };
         if (obj.get("host")) |v| {
             cfg.mcp_host = asString(v) orelse {
-                diag.set("config: mcp.host harus string", .{});
+                diag.set("config: mcp.host must be a string", .{});
                 return error.ConfigInvalid;
             };
         }
         if (obj.get("port")) |v| {
             cfg.mcp_port = asPort(v) orelse {
-                diag.set("config: mcp.port harus 1..65535", .{});
+                diag.set("config: mcp.port must be 1..65535", .{});
                 return error.ConfigInvalid;
             };
         }
     }
     if (obj_root.get("data_dir")) |v| {
         cfg.data_dir = asString(v) orelse {
-            diag.set("config: data_dir harus string", .{});
+            diag.set("config: data_dir must be a string", .{});
             return error.ConfigInvalid;
         };
     }
     if (obj_root.get("log_level")) |v| {
         const sval = asString(v) orelse {
-            diag.set("config: log_level harus string", .{});
+            diag.set("config: log_level must be a string", .{});
             return error.ConfigInvalid;
         };
         cfg.log_level = logmod.Level.parse(sval) orelse {
-            diag.set("config: log_level tidak dikenal '{s}'", .{sval});
+            diag.set("config: unknown log_level '{s}'", .{sval});
             return error.ConfigInvalid;
         };
     }
     if (obj_root.get("mcp_timeout_ms")) |v| {
         cfg.mcp_timeout_ms = asTimeoutMs(v) orelse {
-            diag.set("config: mcp_timeout_ms harus durasi (60s / 500ms / angka ms)", .{});
+            diag.set("config: mcp_timeout_ms must be a duration (60s / 500ms / numeric ms)", .{});
             return error.ConfigInvalid;
         };
     }
     if (obj_root.get("max_body_bytes")) |v| {
         cfg.max_body_bytes = asUsize(v) orelse {
-            diag.set("config: max_body_bytes harus angka", .{});
+            diag.set("config: max_body_bytes must be a number", .{});
             return error.ConfigInvalid;
         };
     }
@@ -195,8 +195,8 @@ fn applyEnv(cfg: *Config, alloc: std.mem.Allocator, env: iox.EnvLookup, diag: *D
 
     for (pairs) |p| {
         const raw = env.get(p.env) orelse continue;
-        // Nilai env diborrow dari environ map (proses-lifetime) atau arena
-        // test — dup ke arena pemanggil agar konsisten.
+        // The env value is borrowed from the environ map (process lifetime) or the
+        // test arena — dup into the caller's arena for consistency.
         const owned = try alloc.dupe(u8, raw);
         switch (p.kind) {
             .host_cp => cfg.control_plane_host = owned,
@@ -204,31 +204,31 @@ fn applyEnv(cfg: *Config, alloc: std.mem.Allocator, env: iox.EnvLookup, diag: *D
             .data_dir => cfg.data_dir = owned,
             .port_cp => {
                 cfg.control_plane_port = std.fmt.parseInt(u16, owned, 10) catch {
-                    diag.set("env {s}: bukan port '{s}'", .{ p.env, owned });
+                    diag.set("env {s}: not a port '{s}'", .{ p.env, owned });
                     return error.ConfigInvalid;
                 };
             },
             .port_mcp => {
                 cfg.mcp_port = std.fmt.parseInt(u16, owned, 10) catch {
-                    diag.set("env {s}: bukan port '{s}'", .{ p.env, owned });
+                    diag.set("env {s}: not a port '{s}'", .{ p.env, owned });
                     return error.ConfigInvalid;
                 };
             },
             .log_level => {
                 cfg.log_level = logmod.Level.parse(owned) orelse {
-                    diag.set("env {s}: level tidak dikenal '{s}'", .{ p.env, owned });
+                    diag.set("env {s}: unknown level '{s}'", .{ p.env, owned });
                     return error.ConfigInvalid;
                 };
             },
             .timeout => {
                 cfg.mcp_timeout_ms = parseDurationMs(owned) orelse {
-                    diag.set("env {s}: bukan durasi '{s}'", .{ p.env, owned });
+                    diag.set("env {s}: not a duration '{s}'", .{ p.env, owned });
                     return error.ConfigInvalid;
                 };
             },
             .body_max => {
                 cfg.max_body_bytes = std.fmt.parseInt(usize, owned, 10) catch {
-                    diag.set("env {s}: bukan angka '{s}'", .{ p.env, owned });
+                    diag.set("env {s}: not a number '{s}'", .{ p.env, owned });
                     return error.ConfigInvalid;
                 };
             },
@@ -241,7 +241,7 @@ fn applyCli(cfg: *Config, args: []const []const u8, diag: *Diag) !void {
     while (i < args.len) : (i += 1) {
         const a = args[i];
         if (std.mem.eql(u8, a, "--config")) {
-            i += 1; // sudah diproses di layer file
+            i += 1; // already processed in the file layer
         } else if (std.mem.eql(u8, a, "--host")) {
             cfg.control_plane_host = try cliValue(args, &i, "--host", diag);
         } else if (std.mem.eql(u8, a, "--port")) {
@@ -255,11 +255,11 @@ fn applyCli(cfg: *Config, args: []const []const u8, diag: *Diag) !void {
         } else if (std.mem.eql(u8, a, "--log-level")) {
             const v = try cliValue(args, &i, "--log-level", diag);
             cfg.log_level = logmod.Level.parse(v) orelse {
-                diag.set("CLI --log-level: level tidak dikenal '{s}'", .{v});
+                diag.set("CLI --log-level: unknown level '{s}'", .{v});
                 return error.ConfigInvalid;
             };
         } else {
-            diag.set("CLI: opsi tidak dikenal '{s}'", .{a});
+            diag.set("CLI: unknown option '{s}'", .{a});
             return error.ConfigInvalid;
         }
     }
@@ -267,7 +267,7 @@ fn applyCli(cfg: *Config, args: []const []const u8, diag: *Diag) !void {
 
 fn cliValue(args: []const []const u8, i: *usize, flag: []const u8, diag: *Diag) ![]const u8 {
     if (i.* + 1 >= args.len) {
-        diag.set("CLI {s}: butuh nilai", .{flag});
+        diag.set("CLI {s}: value required", .{flag});
         return error.ConfigInvalid;
     }
     i.* += 1;
@@ -277,35 +277,35 @@ fn cliValue(args: []const []const u8, i: *usize, flag: []const u8, diag: *Diag) 
 fn cliPort(args: []const []const u8, i: *usize, flag: []const u8, diag: *Diag) !u16 {
     const v = try cliValue(args, i, flag, diag);
     return std.fmt.parseInt(u16, v, 10) catch {
-        diag.set("CLI {s}: bukan port '{s}'", .{ flag, v });
+        diag.set("CLI {s}: not a port '{s}'", .{ flag, v });
         return error.ConfigInvalid;
     };
 }
 
 fn validate(cfg: *const Config, diag: *Diag) !void {
     if (!iox.validHost(cfg.control_plane_host)) {
-        diag.set("config: control_plane.host '{s}' bukan IP/localhost", .{cfg.control_plane_host});
+        diag.set("config: control_plane.host '{s}' is not an IP/localhost", .{cfg.control_plane_host});
         return error.ConfigInvalid;
     }
     if (!iox.validHost(cfg.mcp_host)) {
-        diag.set("config: mcp.host '{s}' bukan IP/localhost", .{cfg.mcp_host});
+        diag.set("config: mcp.host '{s}' is not an IP/localhost", .{cfg.mcp_host});
         return error.ConfigInvalid;
     }
     if (cfg.control_plane_port == cfg.mcp_port and cfg.control_plane_port != 0) {
-        // Data plane dan control plane tidak boleh menyatu (keputusan terkunci).
-        diag.set("config: port control plane ({d}) tidak boleh sama dengan port MCP ({d})", .{ cfg.control_plane_port, cfg.mcp_port });
+        // Data plane and control plane must not be the same (locked decision).
+        diag.set("config: control plane port ({d}) must not be the same as MCP port ({d})", .{ cfg.control_plane_port, cfg.mcp_port });
         return error.ConfigInvalid;
     }
     if (cfg.mcp_timeout_ms == 0) {
-        diag.set("config: mcp_timeout_ms harus > 0", .{});
+        diag.set("config: mcp_timeout_ms must be > 0", .{});
         return error.ConfigInvalid;
     }
     if (cfg.max_body_bytes < 1024) {
-        diag.set("config: max_body_bytes minimal 1024", .{});
+        diag.set("config: max_body_bytes must be at least 1024", .{});
         return error.ConfigInvalid;
     }
     if (cfg.max_body_bytes > 64 * 1024 * 1024) {
-        diag.set("config: max_body_bytes maksimal 64 MiB", .{});
+        diag.set("config: max_body_bytes must be at most 64 MiB", .{});
         return error.ConfigInvalid;
     }
 }
@@ -371,19 +371,19 @@ fn asTimeoutMs(v: std.json.Value) ?u32 {
 
 pub fn usage(writer_buf: []u8) []const u8 {
     return std.fmt.bufPrint(writer_buf,
-        \\mcp-studio — MCP server native Zig (control plane + MCP listener)
+        \\mcp-studio — native Zig MCP server (control plane + MCP listener)
         \\
-        \\Pemakaian: mcp-studio [opsi]
+        \\Usage: mcp-studio [options]
         \\
-        \\Opsi:
-        \\  --config <path>      file konfigurasi JSON (layer antara default dan env)
-        \\  --host <ip>          host control plane   (default 127.0.0.1)
-        \\  --port <n>           port control plane   (default 8787)
-        \\  --mcp-host <ip>      host MCP listener    (default 127.0.0.1)
-        \\  --mcp-port <n>       port MCP listener    (default 9845)
-        \\  --data-dir <path>    direktori data (default ~/.local/share/mcp-studio)
+        \\Options:
+        \\  --config <path>      JSON config file (layer between default and env)
+        \\  --host <ip>          control plane host   (default 127.0.0.1)
+        \\  --port <n>           control plane port   (default 8787)
+        \\  --mcp-host <ip>      MCP listener host    (default 127.0.0.1)
+        \\  --mcp-port <n>       MCP listener port    (default 9845)
+        \\  --data-dir <path>    data directory (default ~/.local/share/mcp-studio)
         \\  --log-level <level>  debug|info|warn|err  (default info)
-        \\  -h, --help           tampilkan bantuan
+        \\  -h, --help           show this help
         \\
         \\Env: MCP_STUDIO_CONTROL_PLANE_HOST/PORT, MCP_STUDIO_MCP_HOST/PORT,
         \\     MCP_STUDIO_DATA_DIR, MCP_STUDIO_LOG_LEVEL, MCP_STUDIO_MCP_TIMEOUT_MS,
@@ -398,7 +398,7 @@ fn testCtx() iox.Ctx {
     return iox.Ctx.init(std.testing.io);
 }
 
-test "default precedence: hanya default" {
+test "default precedence: defaults only" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var diag = Diag{};
@@ -408,7 +408,7 @@ test "default precedence: hanya default" {
     try std.testing.expectEqual(logmod.Level.info, cfg.log_level);
 }
 
-test "cli menimpa default" {
+test "cli overrides default" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var diag = Diag{};
@@ -418,7 +418,7 @@ test "cli menimpa default" {
     try std.testing.expectEqual(logmod.Level.debug, cfg.log_level);
 }
 
-test "env menimpa default, CLI menimpa env" {
+test "env overrides default, CLI overrides env" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const pairs = [_][2][]const u8{
@@ -434,36 +434,36 @@ test "env menimpa default, CLI menimpa env" {
 
     const cfg2 = try load(testCtx(), arena.allocator(), &.{ "--port", "9400" }, .{ .pairs = &pairs }, &diag);
     try std.testing.expectEqual(@as(u16, 9400), cfg2.control_plane_port);
-    try std.testing.expectEqual(logmod.Level.warn, cfg2.log_level); // env tetap berlaku
+    try std.testing.expectEqual(logmod.Level.warn, cfg2.log_level); // env still applies
 }
 
-test "opsi CLI tidak dikenal ditolak dengan pesan" {
+test "unknown CLI option is rejected with a message" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var diag = Diag{};
-    const result = load(testCtx(), arena.allocator(), &.{"--tidak-ada"}, .{}, &diag);
+    const result = load(testCtx(), arena.allocator(), &.{"--nope"}, .{}, &diag);
     try std.testing.expectError(error.ConfigInvalid, result);
-    try std.testing.expect(std.mem.indexOf(u8, diag.msg(), "--tidak-ada") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diag.msg(), "--nope") != null);
 }
 
-test "port ganda ditolak" {
+test "duplicate port is rejected" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var diag = Diag{};
     const result = load(testCtx(), arena.allocator(), &.{ "--port", "9000", "--mcp-port", "9000" }, .{}, &diag);
     try std.testing.expectError(error.ConfigInvalid, result);
-    try std.testing.expect(std.mem.indexOf(u8, diag.msg(), "tidak boleh sama") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diag.msg(), "must not be the same") != null);
 }
 
-test "host tidak valid ditolak" {
+test "invalid host is rejected" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var diag = Diag{};
-    const result = load(testCtx(), arena.allocator(), &.{ "--host", "bukan-ip!" }, .{}, &diag);
+    const result = load(testCtx(), arena.allocator(), &.{ "--host", "not-an-ip!" }, .{}, &diag);
     try std.testing.expectError(error.ConfigInvalid, result);
 }
 
-test "file config JSON diterapkan lalu CLI menimpa" {
+test "JSON config file is applied then CLI overrides" {
     const ctx = testCtx();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -492,12 +492,12 @@ test "file config JSON diterapkan lalu CLI menimpa" {
     try std.testing.expectEqual(@as(u32, 90_000), cfg.mcp_timeout_ms);
     try std.testing.expectEqual(@as(usize, 2097152), cfg.max_body_bytes);
 
-    // CLI menang di atas file.
+    // CLI wins over the file.
     cfg = try load(ctx, alloc, &.{ "--config", rel_path, "--port", "8111" }, .{}, &diag);
     try std.testing.expectEqual(@as(u16, 8111), cfg.control_plane_port);
 }
 
-test "file config rusak ditolak dengan pesan" {
+test "broken config file is rejected with a message" {
     const ctx = testCtx();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -506,7 +506,7 @@ test "file config rusak ditolak dengan pesan" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const rel_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/bad.json", .{tmp.sub_path});
-    try ctx.writeFile(rel_path, "{ bukan json", .fromMode(0o600), false);
+    try ctx.writeFile(rel_path, "{ not json", .fromMode(0o600), false);
 
     var diag = Diag{};
     const result = load(ctx, alloc, &.{ "--config", rel_path }, .{}, &diag);
@@ -521,7 +521,7 @@ test "parseDurationMs" {
     try std.testing.expectEqual(@as(?u32, null), parseDurationMs("abc"));
 }
 
-test "usage masuk buffer" {
+test "usage fits in buffer" {
     var buf: [1024]u8 = undefined;
     const u = usage(&buf);
     try std.testing.expect(std.mem.indexOf(u8, u, "--config") != null);

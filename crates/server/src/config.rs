@@ -1,9 +1,9 @@
-//! Config loader (T-0.2), mengikuti .knowledges/docs/agent-interface-config.md:
+//! Config loader (T-0.2), following .knowledges/docs/agent-interface-config.md:
 //!
 //!   Instance config : default → file → env → CLI
-//!   Workspace config: default → file → DB (ditambahkan di Fase 3)
+//!   Workspace config: default → file → DB (added in Phase 3)
 //!
-//! env/CLI tidak pernah menimpa config workspace (keputusan D2).
+//! env/CLI never override workspace config (decision D2).
 
 use std::collections::HashMap;
 use std::fmt;
@@ -39,16 +39,38 @@ impl Level {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliCommand {
+    Serve,
+    StatusTui,
+    ResetPassword { username: String },
+    RotateMasterKey,
+    ResetSecrets,
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub control_plane_host: String,
     pub control_plane_port: u16,
-    pub mcp_host: String,
-    pub mcp_port: u16,
+    /// Control plane can be disabled (headless mode); the MCP listener stays up.
+    pub control_plane_enabled: bool,
     pub data_dir: Option<PathBuf>, // None → defaultDataDir()
     pub log_level: Level,
     pub mcp_timeout_ms: u32,
     pub max_body_bytes: usize,
+    /// Trusted project directories for mutation operations (T-3.8; deny by default).
+    pub trusted_dir_projects: Vec<PathBuf>,
+    /// Trusted reverse-proxy CIDRs for the control plane (X-Forwarded-Proto HTTPS / Secure cookie).
+    pub control_plane_trusted_proxy_cidrs: Vec<String>,
+    /// Optional explicit path to the `cloudflared` binary.
+    pub cloudflared_bin: Option<PathBuf>,
+    /// Maximum byte/character budget for symbol query responses (`T-10.4`).
+    pub symbol_info_budget: usize,
+    /// Default maximum character limit for MCP tool text answers (`T-10.4`).
+    pub default_max_tool_answer_chars: usize,
+    /// Line-ending convention when publishing files to disk (`native` | `lf` | `crlf`, `T-10.4`).
+    pub line_ending: mcp_studio_core::editor::commit::LineEnding,
+    pub command: CliCommand,
 }
 
 impl Default for Config {
@@ -56,12 +78,18 @@ impl Default for Config {
         Config {
             control_plane_host: "127.0.0.1".into(),
             control_plane_port: 8787,
-            mcp_host: "127.0.0.1".into(),
-            mcp_port: 9845, // dev listener Fase 0; port per workspace mulai F3/F7
+            control_plane_enabled: true,
             data_dir: None,
             log_level: Level::Info,
             mcp_timeout_ms: 60_000,
-            max_body_bytes: 1_048_576, // 1 MiB, sesuai batas mcp-protocol.md
+            max_body_bytes: 1_048_576, // 1 MiB, per the mcp-protocol.md limit
+            trusted_dir_projects: Vec::new(),
+            control_plane_trusted_proxy_cidrs: Vec::new(),
+            cloudflared_bin: None,
+            symbol_info_budget: 8_192,
+            default_max_tool_answer_chars: 32_768,
+            line_ending: mcp_studio_core::editor::commit::LineEnding::Native,
+            command: CliCommand::Serve,
         }
     }
 }
@@ -75,7 +103,7 @@ impl Config {
     }
 }
 
-/// Lookup env injectable: runtime dari proses, test dari pasangan statis.
+/// Injectable env lookup: runtime from the process, tests from static pairs.
 pub struct EnvLookup {
     pairs: HashMap<String, String>,
 }
@@ -102,7 +130,7 @@ impl EnvLookup {
     }
 }
 
-/// Diagnostik error config: pesan terakhir untuk operator.
+/// Config error diagnostics: the last message for the operator.
 #[derive(Default)]
 pub struct Diag {
     msg: Option<String>,
@@ -114,7 +142,7 @@ impl Diag {
     }
 
     pub fn msg(&self) -> &str {
-        self.msg.as_deref().unwrap_or("config tidak valid")
+        self.msg.as_deref().unwrap_or("invalid config")
     }
 }
 
@@ -128,9 +156,9 @@ pub enum LoadError {
 impl fmt::Display for LoadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            LoadError::Invalid => write!(f, "config tidak valid"),
-            LoadError::FileRead(p, e) => write!(f, "gagal membaca {}: {e}", p.display()),
-            LoadError::FileParse(p, e) => write!(f, "{} bukan JSON valid: {e}", p.display()),
+            LoadError::Invalid => write!(f, "invalid config"),
+            LoadError::FileRead(p, e) => write!(f, "failed to read {}: {e}", p.display()),
+            LoadError::FileParse(p, e) => write!(f, "{} is not valid JSON: {e}", p.display()),
         }
     }
 }
@@ -138,30 +166,38 @@ impl fmt::Display for LoadError {
 pub const USAGE: &str = "\
 mcp-studio — MCP server native Rust (control plane + MCP listener)
 
-Pemakaian: mcp-studio [opsi]
+Usage: mcp-studio [options]
 
-Opsi:
-  --config <path>      file konfigurasi JSON (layer antara default dan env)
-  --host <ip>          host control plane   (default 127.0.0.1)
-  --port <n>           port control plane   (default 8787)
-  --mcp-host <ip>      host MCP listener    (default 127.0.0.1)
-  --mcp-port <n>       port MCP listener    (default 9845)
-  --data-dir <path>    direktori data (default ~/.local/share/mcp-studio)
-  --log-level <level>  debug|info|warn|err  (default info)
-  -h, --help           tampilkan bantuan
+Options:
+  --config <path>      JSON configuration file (layer between defaults and env)
+  --host <ip>          control plane host   (default 127.0.0.1)
+  --port <n>           control plane port   (default 8787)
+  --no-control-plane   disable the control plane (headless mode; auto-start workspace listeners stay up)
+  --data-dir <path>          data directory (default ~/.local/share/mcp-studio)
+  --trusted-dir <path>       add a trusted project directory (repeatable)
+  --log-level <level>        debug|info|warn|err  (default info)
+  --symbol-info-budget <n>   max symbol payload budget in bytes (default 8192)
+  --max-tool-answer-chars <n> max characters per tool answer (default 32768)
+  --line-ending <mode>       native|lf|crlf when writing files (default native)
+  --status                   show a headless/SSH TUI status summary
+  --reset-password <user>    reset the dashboard account password via the local CLI
+  --rotate-master-key        rotate the master key + re-encrypt all secrets
+  --reset-secrets            drop unreadable secrets & create a new master key
+  -h, --help                 show help
 
-Env: MCP_STUDIO_CONTROL_PLANE_HOST/PORT, MCP_STUDIO_MCP_HOST/PORT,
-     MCP_STUDIO_DATA_DIR, MCP_STUDIO_LOG_LEVEL, MCP_STUDIO_MCP_TIMEOUT_MS,
+Env: MCP_STUDIO_CONTROL_PLANE_HOST/PORT,
+     MCP_STUDIO_CONTROL_PLANE_ENABLED, MCP_STUDIO_DATA_DIR,
+     MCP_STUDIO_LOG_LEVEL, MCP_STUDIO_MCP_TIMEOUT_MS,
      MCP_STUDIO_MAX_BODY_BYTES, MCP_STUDIO_MASTER_KEY
 ";
 
-/// Load lengkap: default → file → env → CLI → validasi.
+/// Full load: default → file → env → CLI → validation.
 pub fn load(args: &[String], env: &EnvLookup, diag: &mut Diag) -> Result<Config, LoadError> {
     let mut cfg = Config::default();
 
-    // 1. default (struct init) — data_dir default di-resolve saat pemakaian.
+    // 1. default (struct init) — the default data_dir is resolved on use.
 
-    // 2. file konfigurasi (--config)
+    // 2. config file (--config)
     let config_path = args
         .iter()
         .position(|a| a == "--config")
@@ -171,7 +207,7 @@ pub fn load(args: &[String], env: &EnvLookup, diag: &mut Diag) -> Result<Config,
             Ok(()) => {}
             Err(LoadError::Invalid) => {
                 diag.set(format!(
-                    "config: {p} berisi kunci/nilai tidak valid (lihat log)"
+                    "config: {p} contains an invalid key/value (see log)"
                 ));
                 return Err(LoadError::Invalid);
             }
@@ -185,10 +221,10 @@ pub fn load(args: &[String], env: &EnvLookup, diag: &mut Diag) -> Result<Config,
     // 3. env
     apply_env(&mut cfg, env, diag)?;
 
-    // 4. CLI (menang)
+    // 4. CLI (wins)
     apply_cli(&mut cfg, args, diag)?;
 
-    // 5. validasi
+    // 5. validation
     validate(&cfg, diag)?;
 
     Ok(cfg)
@@ -199,12 +235,11 @@ fn apply_file(cfg: &mut Config, path: &Path) -> Result<(), LoadError> {
         std::fs::read_to_string(path).map_err(|e| LoadError::FileRead(path.to_path_buf(), e))?;
     let root: serde_json::Value = serde_json::from_str(&text)
         .map_err(|e| LoadError::FileParse(path.to_path_buf(), e.to_string()))?;
-    let obj = root
-        .as_object()
-        .ok_or_else(|| LoadError::FileParse(path.to_path_buf(), "root harus object".to_string()))?;
+    let obj = root.as_object().ok_or_else(|| {
+        LoadError::FileParse(path.to_path_buf(), "root must be an object".to_string())
+    })?;
 
-    let invalid =
-        || LoadError::FileParse(path.to_path_buf(), "kunci/nilai tidak valid".to_string());
+    let invalid = || LoadError::FileParse(path.to_path_buf(), "invalid key/value".to_string());
 
     if let Some(cp) = obj.get("control_plane").and_then(|v| v.as_object()) {
         if let Some(v) = cp.get("host") {
@@ -213,13 +248,27 @@ fn apply_file(cfg: &mut Config, path: &Path) -> Result<(), LoadError> {
         if let Some(v) = cp.get("port") {
             cfg.control_plane_port = v.as_u64().filter(|p| *p <= 65535).ok_or_else(invalid)? as u16;
         }
-    }
-    if let Some(m) = obj.get("mcp").and_then(|v| v.as_object()) {
-        if let Some(v) = m.get("host") {
-            cfg.mcp_host = v.as_str().ok_or_else(invalid)?.to_string();
+        if let Some(v) = cp.get("enabled") {
+            cfg.control_plane_enabled = v.as_bool().ok_or_else(invalid)?;
         }
-        if let Some(v) = m.get("port") {
-            cfg.mcp_port = v.as_u64().filter(|p| *p <= 65535).ok_or_else(invalid)? as u16;
+        if let Some(v) = cp.get("trusted_proxy_cidrs") {
+            let arr = v.as_array().ok_or_else(invalid)?;
+            let mut cidrs = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item.as_str().ok_or_else(invalid)?;
+                if !s.trim().is_empty() {
+                    cidrs.push(s.trim().to_string());
+                }
+            }
+            cfg.control_plane_trusted_proxy_cidrs = cidrs;
+        }
+    }
+    if let Some(t) = obj.get("tunnel").and_then(|v| v.as_object())
+        && let Some(v) = t.get("cloudflared_bin")
+    {
+        let s = v.as_str().ok_or_else(invalid)?.trim();
+        if !s.is_empty() {
+            cfg.cloudflared_bin = Some(PathBuf::from(s));
         }
     }
     if let Some(v) = obj.get("data_dir") {
@@ -245,6 +294,28 @@ fn apply_file(cfg: &mut Config, path: &Path) -> Result<(), LoadError> {
     if let Some(v) = obj.get("max_body_bytes") {
         cfg.max_body_bytes = v.as_u64().ok_or_else(invalid)? as usize;
     }
+    if let Some(v) = obj.get("symbol_info_budget") {
+        cfg.symbol_info_budget = v.as_u64().ok_or_else(invalid)? as usize;
+    }
+    if let Some(v) = obj.get("default_max_tool_answer_chars") {
+        cfg.default_max_tool_answer_chars = v.as_u64().ok_or_else(invalid)? as usize;
+    }
+    if let Some(v) = obj.get("line_ending") {
+        let s = v.as_str().ok_or_else(invalid)?;
+        cfg.line_ending =
+            mcp_studio_core::editor::commit::LineEnding::parse(s).ok_or_else(invalid)?;
+    }
+    if let Some(v) = obj.get("trusted_dir_projects") {
+        let arr = v.as_array().ok_or_else(invalid)?;
+        let mut dirs = Vec::with_capacity(arr.len());
+        for item in arr {
+            let s = item.as_str().ok_or_else(invalid)?;
+            if !s.trim().is_empty() {
+                dirs.push(PathBuf::from(s.trim()));
+            }
+        }
+        cfg.trusted_dir_projects = dirs;
+    }
     Ok(())
 }
 
@@ -252,23 +323,36 @@ fn apply_env(cfg: &mut Config, env: &EnvLookup, diag: &mut Diag) -> Result<(), L
     let kind_env = [
         ("MCP_STUDIO_CONTROL_PLANE_HOST", Kind::HostCp),
         ("MCP_STUDIO_CONTROL_PLANE_PORT", Kind::PortCp),
-        ("MCP_STUDIO_MCP_HOST", Kind::HostMcp),
-        ("MCP_STUDIO_MCP_PORT", Kind::PortMcp),
+        ("MCP_STUDIO_CONTROL_PLANE_ENABLED", Kind::CpEnabled),
         ("MCP_STUDIO_DATA_DIR", Kind::DataDir),
         ("MCP_STUDIO_LOG_LEVEL", Kind::LogLevel),
         ("MCP_STUDIO_MCP_TIMEOUT_MS", Kind::Timeout),
         ("MCP_STUDIO_MAX_BODY_BYTES", Kind::BodyMax),
+        ("MCP_STUDIO_TRUSTED_DIRS", Kind::TrustedDirs),
+        (
+            "MCP_STUDIO_CONTROL_PLANE_TRUSTED_PROXY_CIDRS",
+            Kind::TrustedProxyCidrs,
+        ),
+        ("MCP_STUDIO_CLOUDFLARED_BIN", Kind::CloudflaredBin),
+        ("MCP_STUDIO_SYMBOL_INFO_BUDGET", Kind::SymbolBudget),
+        ("MCP_STUDIO_MAX_TOOL_ANSWER_CHARS", Kind::AnswerChars),
+        ("MCP_STUDIO_LINE_ENDING", Kind::LineEnding),
     ];
     #[derive(Clone, Copy)]
     enum Kind {
         HostCp,
         PortCp,
-        HostMcp,
-        PortMcp,
+        CpEnabled,
         DataDir,
         LogLevel,
         Timeout,
         BodyMax,
+        TrustedDirs,
+        TrustedProxyCidrs,
+        CloudflaredBin,
+        SymbolBudget,
+        AnswerChars,
+        LineEnding,
     }
 
     for (key, kind) in kind_env {
@@ -276,40 +360,79 @@ fn apply_env(cfg: &mut Config, env: &EnvLookup, diag: &mut Diag) -> Result<(), L
         let raw = raw.to_string();
         match kind {
             Kind::HostCp => cfg.control_plane_host = raw,
-            Kind::HostMcp => cfg.mcp_host = raw,
+            Kind::CpEnabled => match parse_bool(&raw) {
+                Some(b) => cfg.control_plane_enabled = b,
+                None => {
+                    diag.set(format!("env {key}: not a boolean '{raw}'"));
+                    return Err(LoadError::Invalid);
+                }
+            },
             Kind::DataDir => cfg.data_dir = Some(PathBuf::from(raw)),
             Kind::PortCp => match raw.parse::<u16>() {
                 Ok(p) => cfg.control_plane_port = p,
                 Err(_) => {
-                    diag.set(format!("env {key}: bukan port '{raw}'"));
-                    return Err(LoadError::Invalid);
-                }
-            },
-            Kind::PortMcp => match raw.parse::<u16>() {
-                Ok(p) => cfg.mcp_port = p,
-                Err(_) => {
-                    diag.set(format!("env {key}: bukan port '{raw}'"));
+                    diag.set(format!("env {key}: not a port '{raw}'"));
                     return Err(LoadError::Invalid);
                 }
             },
             Kind::LogLevel => match Level::parse(&raw) {
                 Some(l) => cfg.log_level = l,
                 None => {
-                    diag.set(format!("env {key}: level tidak dikenal '{raw}'"));
+                    diag.set(format!("env {key}: unknown level '{raw}'"));
                     return Err(LoadError::Invalid);
                 }
             },
             Kind::Timeout => match parse_duration_ms(&raw) {
                 Some(ms) => cfg.mcp_timeout_ms = ms,
                 None => {
-                    diag.set(format!("env {key}: bukan durasi '{raw}'"));
+                    diag.set(format!("env {key}: not a duration '{raw}'"));
                     return Err(LoadError::Invalid);
                 }
             },
             Kind::BodyMax => match raw.parse::<usize>() {
                 Ok(n) => cfg.max_body_bytes = n,
                 Err(_) => {
-                    diag.set(format!("env {key}: bukan angka '{raw}'"));
+                    diag.set(format!("env {key}: not a number '{raw}'"));
+                    return Err(LoadError::Invalid);
+                }
+            },
+            Kind::TrustedDirs => {
+                cfg.trusted_dir_projects = std::env::split_paths(&raw)
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .collect();
+            }
+            Kind::TrustedProxyCidrs => {
+                cfg.control_plane_trusted_proxy_cidrs = raw
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+            }
+            Kind::CloudflaredBin => {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    cfg.cloudflared_bin = Some(PathBuf::from(trimmed));
+                }
+            }
+            Kind::SymbolBudget => match raw.parse::<usize>() {
+                Ok(n) => cfg.symbol_info_budget = n,
+                Err(_) => {
+                    diag.set(format!("env {key}: not a number '{raw}'"));
+                    return Err(LoadError::Invalid);
+                }
+            },
+            Kind::AnswerChars => match raw.parse::<usize>() {
+                Ok(n) => cfg.default_max_tool_answer_chars = n,
+                Err(_) => {
+                    diag.set(format!("env {key}: not a number '{raw}'"));
+                    return Err(LoadError::Invalid);
+                }
+            },
+            Kind::LineEnding => match mcp_studio_core::editor::commit::LineEnding::parse(&raw) {
+                Some(le) => cfg.line_ending = le,
+                None => {
+                    diag.set(format!("env {key}: expected native, lf, or crlf ('{raw}')"));
                     return Err(LoadError::Invalid);
                 }
             },
@@ -325,40 +448,87 @@ fn apply_cli(cfg: &mut Config, args: &[String], diag: &mut Diag) -> Result<(), L
         let mut value = |i: &mut usize, flag: &str| -> Result<String, LoadError> {
             *i += 1;
             args.get(*i).cloned().ok_or_else(|| {
-                diag.set(format!("CLI {flag}: butuh nilai"));
+                diag.set(format!("CLI {flag}: value required"));
                 LoadError::Invalid
             })
         };
         match a {
             "--config" => {
-                value(&mut i, "--config")?; // sudah diproses di layer file
+                value(&mut i, "--config")?; // already handled at the file layer
             }
             "--host" => cfg.control_plane_host = value(&mut i, "--host")?,
-            "--mcp-host" => cfg.mcp_host = value(&mut i, "--mcp-host")?,
+            "--no-control-plane" => cfg.control_plane_enabled = false,
             "--data-dir" => cfg.data_dir = Some(PathBuf::from(value(&mut i, "--data-dir")?)),
+            "--trusted-dir" => {
+                let d = value(&mut i, "--trusted-dir")?;
+                cfg.trusted_dir_projects.push(PathBuf::from(d));
+            }
+            "--trusted-proxy-cidr" => {
+                let c = value(&mut i, "--trusted-proxy-cidr")?;
+                if !c.trim().is_empty() {
+                    cfg.control_plane_trusted_proxy_cidrs
+                        .push(c.trim().to_string());
+                }
+            }
+            "--cloudflared-bin" => {
+                let p = value(&mut i, "--cloudflared-bin")?;
+                if !p.trim().is_empty() {
+                    cfg.cloudflared_bin = Some(PathBuf::from(p.trim()));
+                }
+            }
             "--port" => {
                 let v = value(&mut i, "--port")?;
                 cfg.control_plane_port = v.parse().map_err(|_| {
-                    diag.set(format!("CLI --port: bukan port '{v}'"));
-                    LoadError::Invalid
-                })?;
-            }
-            "--mcp-port" => {
-                let v = value(&mut i, "--mcp-port")?;
-                cfg.mcp_port = v.parse().map_err(|_| {
-                    diag.set(format!("CLI --mcp-port: bukan port '{v}'"));
+                    diag.set(format!("CLI --port: not a port '{v}'"));
                     LoadError::Invalid
                 })?;
             }
             "--log-level" => {
                 let v = value(&mut i, "--log-level")?;
                 cfg.log_level = Level::parse(&v).ok_or_else(|| {
-                    diag.set(format!("CLI --log-level: level tidak dikenal '{v}'"));
+                    diag.set(format!("CLI --log-level: unknown level '{v}'"));
                     LoadError::Invalid
                 })?;
             }
+            "--symbol-info-budget" => {
+                let v = value(&mut i, "--symbol-info-budget")?;
+                cfg.symbol_info_budget = v.parse().map_err(|_| {
+                    diag.set(format!("CLI --symbol-info-budget: not a number '{v}'"));
+                    LoadError::Invalid
+                })?;
+            }
+            "--max-tool-answer-chars" => {
+                let v = value(&mut i, "--max-tool-answer-chars")?;
+                cfg.default_max_tool_answer_chars = v.parse().map_err(|_| {
+                    diag.set(format!("CLI --max-tool-answer-chars: not a number '{v}'"));
+                    LoadError::Invalid
+                })?;
+            }
+            "--line-ending" => {
+                let v = value(&mut i, "--line-ending")?;
+                cfg.line_ending = mcp_studio_core::editor::commit::LineEnding::parse(&v)
+                    .ok_or_else(|| {
+                        diag.set(format!(
+                            "CLI --line-ending: expected native, lf, or crlf ('{v}')"
+                        ));
+                        LoadError::Invalid
+                    })?;
+            }
+            "--reset-password" => {
+                let u = value(&mut i, "--reset-password")?;
+                cfg.command = CliCommand::ResetPassword { username: u };
+            }
+            "--rotate-master-key" => {
+                cfg.command = CliCommand::RotateMasterKey;
+            }
+            "--status" => {
+                cfg.command = CliCommand::StatusTui;
+            }
+            "--reset-secrets" => {
+                cfg.command = CliCommand::ResetSecrets;
+            }
             other => {
-                diag.set(format!("CLI: opsi tidak dikenal '{other}'"));
+                diag.set(format!("CLI: unknown option '{other}'"));
                 return Err(LoadError::Invalid);
             }
         }
@@ -370,39 +540,36 @@ fn apply_cli(cfg: &mut Config, args: &[String], diag: &mut Diag) -> Result<(), L
 fn validate(cfg: &Config, diag: &mut Diag) -> Result<(), LoadError> {
     if !valid_host(&cfg.control_plane_host) {
         diag.set(format!(
-            "config: control_plane.host '{}' bukan IP/localhost",
+            "config: control_plane.host '{}' is not an IP/localhost",
             cfg.control_plane_host
         ));
         return Err(LoadError::Invalid);
     }
-    if !valid_host(&cfg.mcp_host) {
-        diag.set(format!(
-            "config: mcp.host '{}' bukan IP/localhost",
-            cfg.mcp_host
-        ));
-        return Err(LoadError::Invalid);
-    }
-    if cfg.control_plane_port == cfg.mcp_port && cfg.control_plane_port != 0 {
-        // Data plane dan control plane tidak boleh menyatu (keputusan terkunci).
-        diag.set(format!(
-            "config: port control plane ({}) tidak boleh sama dengan port MCP ({})",
-            cfg.control_plane_port, cfg.mcp_port
-        ));
-        return Err(LoadError::Invalid);
-    }
     if cfg.mcp_timeout_ms == 0 {
-        diag.set("config: mcp_timeout_ms harus > 0");
+        diag.set("config: mcp_timeout_ms must be > 0");
         return Err(LoadError::Invalid);
     }
     if !(1024..=64 * 1024 * 1024).contains(&cfg.max_body_bytes) {
-        diag.set("config: max_body_bytes harus 1024..64 MiB");
+        diag.set("config: max_body_bytes must be 1024..64 MiB");
+        return Err(LoadError::Invalid);
+    }
+    if !(256..=1_048_576).contains(&cfg.symbol_info_budget) {
+        diag.set("config: symbol_info_budget must be 256..1048576");
+        return Err(LoadError::Invalid);
+    }
+    if !(512..=4_194_304).contains(&cfg.default_max_tool_answer_chars) {
+        diag.set("config: default_max_tool_answer_chars must be 512..4194304");
+        return Err(LoadError::Invalid);
+    }
+    if let Err(e) = mcp_studio_core::cors::parse_cidrs(&cfg.control_plane_trusted_proxy_cidrs) {
+        diag.set(format!("config: control_plane.trusted_proxy_cidrs: {e}"));
         return Err(LoadError::Invalid);
     }
     Ok(())
 }
 
-/// "localhost" dipetakan ke 127.0.0.1 (loopback); sisanya harus IP literal —
-/// DNS tidak dipakai (denial SSRF/rebinding, threat model T1).
+/// "localhost" is mapped to 127.0.0.1 (loopback); everything else must be an IP literal —
+/// DNS is not used (SSRF/rebinding denial, threat model T1).
 pub fn valid_host(host: &str) -> bool {
     if host == "localhost" {
         return true;
@@ -415,10 +582,19 @@ pub fn bind_address(host: &str, port: u16) -> Result<std::net::SocketAddr, Strin
     let ip: IpAddr = if host == "localhost" {
         "127.0.0.1".parse::<IpAddr>().map_err(|e| e.to_string())?
     } else {
-        host.parse()
-            .map_err(|e: std::net::AddrParseError| format!("host '{host}' bukan IP literal: {e}"))?
+        host.parse().map_err(|e: std::net::AddrParseError| {
+            format!("host '{host}' is not an IP literal: {e}")
+        })?
     };
     Ok(std::net::SocketAddr::new(ip, port))
+}
+
+pub fn parse_bool(text: &str) -> Option<bool> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
 }
 
 pub fn parse_duration_ms(text: &str) -> Option<u32> {
@@ -458,32 +634,23 @@ mod tests {
         let mut diag = Diag::default();
         let cfg = load_ok(&[], &EnvLookup::from_pairs(&[]), &mut diag);
         assert_eq!(cfg.control_plane_port, 8787);
-        assert_eq!(cfg.mcp_port, 9845);
         assert_eq!(cfg.log_level, Level::Info);
     }
 
     #[test]
-    fn cli_menimpa_default() {
+    fn cli_overrides_default() {
         let mut diag = Diag::default();
         let cfg = load_ok(
-            &[
-                "--port",
-                "9999",
-                "--mcp-port",
-                "7777",
-                "--log-level",
-                "debug",
-            ],
+            &["--port", "9999", "--log-level", "debug"],
             &EnvLookup::from_pairs(&[]),
             &mut diag,
         );
         assert_eq!(cfg.control_plane_port, 9999);
-        assert_eq!(cfg.mcp_port, 7777);
         assert_eq!(cfg.log_level, Level::Debug);
     }
 
     #[test]
-    fn env_menimpa_default_cli_menimpa_env() {
+    fn env_overrides_default_cli_overrides_env() {
         let env = EnvLookup::from_pairs(&[
             ("MCP_STUDIO_CONTROL_PLANE_PORT", "9300"),
             ("MCP_STUDIO_LOG_LEVEL", "warn"),
@@ -497,54 +664,51 @@ mod tests {
 
         let cfg2 = load_ok(&["--port", "9400"], &env, &mut diag);
         assert_eq!(cfg2.control_plane_port, 9400);
-        assert_eq!(cfg2.log_level, Level::Warn); // env tetap berlaku
+        assert_eq!(cfg2.log_level, Level::Warn); // env still applies
     }
 
     #[test]
-    fn opsi_tidak_dikenal_ditolak_dengan_pesan() {
+    fn unknown_option_rejected_with_message() {
         let mut diag = Diag::default();
         let err = load(
-            &["--tidak-ada".to_string()],
+            &["--does-not-exist".to_string()],
             &EnvLookup::from_pairs(&[]),
             &mut diag,
         )
         .unwrap_err();
         assert!(matches!(err, LoadError::Invalid));
-        assert!(diag.msg().contains("--tidak-ada"));
+        assert!(diag.msg().contains("--does-not-exist"));
     }
 
     #[test]
-    fn port_ganda_ditolak() {
+    fn removed_default_mcp_flags_rejected() {
+        for flag in ["--mcp-port", "--mcp-host"] {
+            let mut diag = Diag::default();
+            let err = load(
+                &[flag.into(), "9845".into()],
+                &EnvLookup::from_pairs(&[]),
+                &mut diag,
+            )
+            .unwrap_err();
+            assert!(matches!(err, LoadError::Invalid));
+            assert!(diag.msg().contains(flag));
+        }
+    }
+
+    #[test]
+    fn invalid_host_rejected() {
         let mut diag = Diag::default();
         let err = load(
-            &[
-                "--port".into(),
-                "9000".into(),
-                "--mcp-port".into(),
-                "9000".into(),
-            ],
+            &["--host".into(), "not-an-ip!".into()],
             &EnvLookup::from_pairs(&[]),
             &mut diag,
         )
         .unwrap_err();
         assert!(matches!(err, LoadError::Invalid));
-        assert!(diag.msg().contains("tidak boleh sama"));
     }
 
     #[test]
-    fn host_tidak_valid_ditolak() {
-        let mut diag = Diag::default();
-        let err = load(
-            &["--host".into(), "bukan-ip!".into()],
-            &EnvLookup::from_pairs(&[]),
-            &mut diag,
-        )
-        .unwrap_err();
-        assert!(matches!(err, LoadError::Invalid));
-    }
-
-    #[test]
-    fn file_config_diterapkan_lalu_cli_menimpa() {
+    fn file_config_applied_then_cli_overrides() {
         let dir = std::env::temp_dir().join(format!("mcp-studio-cfg-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("studio.json");
@@ -552,7 +716,6 @@ mod tests {
             &path,
             r#"{
                 "control_plane": { "host": "127.0.0.1", "port": 8100 },
-                "mcp": { "port": 8200 },
                 "log_level": "warn",
                 "mcp_timeout_ms": "90s",
                 "max_body_bytes": 2097152
@@ -567,12 +730,11 @@ mod tests {
             &mut diag,
         );
         assert_eq!(cfg.control_plane_port, 8100);
-        assert_eq!(cfg.mcp_port, 8200);
         assert_eq!(cfg.log_level, Level::Warn);
         assert_eq!(cfg.mcp_timeout_ms, 90_000);
         assert_eq!(cfg.max_body_bytes, 2_097_152);
 
-        // CLI menang di atas file.
+        // CLI wins over the file.
         let cfg2 = load_ok(
             &["--config", path.to_str().unwrap(), "--port", "8111"],
             &EnvLookup::from_pairs(&[]),
@@ -584,11 +746,11 @@ mod tests {
     }
 
     #[test]
-    fn file_config_rusak_ditolak_dengan_pesan() {
+    fn corrupt_config_file_rejected_with_message() {
         let dir = std::env::temp_dir().join(format!("mcp-studio-cfgbad-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("bad.json");
-        std::fs::write(&path, "{ bukan json").unwrap();
+        std::fs::write(&path, "{ not json").unwrap();
 
         let mut diag = Diag::default();
         let err = load(
@@ -598,7 +760,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, LoadError::FileParse(..)));
-        assert!(diag.msg().contains("JSON valid"));
+        assert!(diag.msg().contains("valid JSON"));
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -621,9 +783,100 @@ mod tests {
     }
 
     #[test]
-    fn bind_localhost_dipetakan() {
+    fn parse_bool_variants() {
+        for t in ["1", "true", "TRUE", " yes ", "on"] {
+            assert_eq!(parse_bool(t), Some(true), "input {t}");
+        }
+        for f in ["0", "false", "no", "off"] {
+            assert_eq!(parse_bool(f), Some(false), "input {f}");
+        }
+        assert_eq!(parse_bool("maybe"), None);
+    }
+
+    #[test]
+    fn control_plane_enabled_via_cli_and_env() {
+        let mut diag = Diag::default();
+        let cfg = load_ok(
+            &["--no-control-plane"],
+            &EnvLookup::from_pairs(&[]),
+            &mut diag,
+        );
+        assert!(!cfg.control_plane_enabled);
+
+        // env disables it
+        let env_off = EnvLookup::from_pairs(&[("MCP_STUDIO_CONTROL_PLANE_ENABLED", "false")]);
+        let mut diag = Diag::default();
+        assert!(!load_ok(&[], &env_off, &mut diag).control_plane_enabled);
+
+        // env enables it
+        let env_on = EnvLookup::from_pairs(&[("MCP_STUDIO_CONTROL_PLANE_ENABLED", "on")]);
+        let mut diag = Diag::default();
+        assert!(load_ok(&[], &env_on, &mut diag).control_plane_enabled);
+
+        // CLI wins over env
+        let mut diag = Diag::default();
+        assert!(!load_ok(&["--no-control-plane"], &env_on, &mut diag).control_plane_enabled);
+
+        // non-boolean env is rejected
+        let env_bad = EnvLookup::from_pairs(&[("MCP_STUDIO_CONTROL_PLANE_ENABLED", "maybe")]);
+        let mut diag = Diag::default();
+        let err = load(&[], &env_bad, &mut diag).unwrap_err();
+        assert!(matches!(err, LoadError::Invalid));
+    }
+
+    #[test]
+    fn localhost_bind_is_mapped() {
         let a = bind_address("localhost", 8787).unwrap();
         assert_eq!(a.port(), 8787);
         assert!(a.ip().is_loopback());
+    }
+
+    #[test]
+    fn cli_maintenance_commands_parsed() {
+        let env = EnvLookup::from_pairs(&[]);
+        let mut diag = Diag::default();
+        assert_eq!(load_ok(&[], &env, &mut diag).command, CliCommand::Serve);
+        assert_eq!(
+            load_ok(&["--reset-password", "admin"], &env, &mut diag).command,
+            CliCommand::ResetPassword {
+                username: "admin".into()
+            }
+        );
+        assert_eq!(
+            load_ok(&["--rotate-master-key"], &env, &mut diag).command,
+            CliCommand::RotateMasterKey
+        );
+        assert_eq!(
+            load_ok(&["--reset-secrets"], &env, &mut diag).command,
+            CliCommand::ResetSecrets
+        );
+    }
+
+    #[test]
+    fn trusted_proxy_cidrs_and_cloudflared_bin_parsed_and_validated() {
+        let env = EnvLookup::from_pairs(&[
+            (
+                "MCP_STUDIO_CONTROL_PLANE_TRUSTED_PROXY_CIDRS",
+                "127.0.0.1/32, 10.0.0.0/8",
+            ),
+            ("MCP_STUDIO_CLOUDFLARED_BIN", "/opt/bin/cloudflared"),
+        ]);
+        let mut diag = Diag::default();
+        let cfg = load_ok(&[], &env, &mut diag);
+        assert_eq!(
+            cfg.control_plane_trusted_proxy_cidrs,
+            vec!["127.0.0.1/32".to_string(), "10.0.0.0/8".to_string()]
+        );
+        assert_eq!(
+            cfg.cloudflared_bin,
+            Some(PathBuf::from("/opt/bin/cloudflared"))
+        );
+
+        let bad_env = EnvLookup::from_pairs(&[(
+            "MCP_STUDIO_CONTROL_PLANE_TRUSTED_PROXY_CIDRS",
+            "not-a-cidr",
+        )]);
+        let mut bad_diag = Diag::default();
+        assert!(load(&[], &bad_env, &mut bad_diag).is_err());
     }
 }

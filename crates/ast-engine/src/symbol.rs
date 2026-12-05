@@ -1,12 +1,12 @@
-//! Tipe dasar simbol: `SymbolKind`, `Symbol`, `Range`, dan error bertipe.
+//! Core symbol types: `SymbolKind`, `Symbol`, `Range`, and typed errors.
 //!
-//! Modul ini tidak menyentuh grammar; ia adalah kosakata yang dipakai
-//! implementasi `SymbolSource` dan perhitungan `public_contract_hash`.
+//! This module does not touch the grammar; it is the vocabulary used by
+//! `SymbolSource` implementations and by `public_contract_hash` computation.
 
-/// Jenis unit AST yang dipakai kontrak tiket.
+/// The AST unit kinds used by ticket contracts.
 ///
-/// Set sengaja disamakan dengan `ticket_contracts.kind` (data-model.md):
-/// `function`, `struct`, `enum`, `trait`, `module`.
+/// This set is intentionally aligned with `ticket_contracts.kind`
+/// (data-model.md): `function`, `struct`, `enum`, `trait`, `module`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SymbolKind {
     Function,
@@ -17,7 +17,7 @@ pub enum SymbolKind {
 }
 
 impl SymbolKind {
-    /// Representasi kanonik (samakan dengan CHECK constraint `ticket_contracts`).
+    /// Canonical representation (aligned with the `ticket_contracts` CHECK constraint).
     pub fn as_str(self) -> &'static str {
         match self {
             SymbolKind::Function => "function",
@@ -28,7 +28,7 @@ impl SymbolKind {
         }
     }
 
-    /// Parse dari string `ticket_contracts.kind`.
+    /// Parse from a `ticket_contracts.kind` string.
     pub fn parse(s: &str) -> Option<SymbolKind> {
         match s {
             "function" => Some(SymbolKind::Function),
@@ -41,14 +41,14 @@ impl SymbolKind {
     }
 }
 
-/// Posisi 0-based (baris, kolom) — konvensi tree-sitter.
+/// 0-based position (row, column) — tree-sitter convention.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Position {
     pub row: usize,
     pub column: usize,
 }
 
-/// Rentang byte + posisi simbol di dalam satu file.
+/// Byte range + position of a symbol within a single file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Range {
     pub start_byte: usize,
@@ -57,11 +57,11 @@ pub struct Range {
     pub end: Position,
 }
 
-/// Satu definisi simbol.
+/// A single symbol definition.
 ///
-/// `name` memakai nama sederhana untuk item top-level (`add`, `Point`) dan
-/// nama berkualifikasi untuk method (`Point::init`) agar dua impl pada tipe
-/// berbeda tidak bentrok.
+/// `name` uses a simple name for top-level items (`add`, `Point`) and a
+/// qualified name for methods (`Point::init`) so impls on different types do
+/// not collide.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Symbol {
     pub name: String,
@@ -70,50 +70,56 @@ pub struct Symbol {
     pub range: Range,
 }
 
-/// Satu kemunculan referensi (pemakaian nama) di suatu rentang.
+/// A single reference occurrence (name usage) at a range.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reference {
     pub name: String,
     pub range: Range,
 }
 
-/// Hasil pencarian hash kontrak publik sebuah simbol — membedakan simbol
-/// publik, simbol privat, dan simbol yang tidak ditemukan agar pemanggil bisa
-/// memberi error eksplisit alih-alih degradasi diam-diam.
+/// Result of looking up a symbol's public contract hash — distinguishes a
+/// public symbol, a private symbol, and a missing symbol so callers can return
+/// an explicit error instead of silently degrading.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContractHash {
-    /// Simbol publik ditemukan; berisi hash permukaan publik.
+    /// Public symbol found; contains the public-surface hash.
     Public(String),
-    /// Simbol ada tetapi tidak `pub` → tidak ada kontrak publik yang dijaga.
+    /// The symbol exists but is not `pub` → no public contract to protect.
     NonPublic,
-    /// Simbol tidak ditemukan di AST (atau kind tanpa kontrak).
+    /// The symbol was not found in the AST (or its kind has no contract).
     NotFound,
 }
 
-/// Error bertipe modul (tanpa `anyhow`; gaya crate lain di workspace).
+/// Typed module error (no `anyhow`; follows the style of other workspace crates).
 #[derive(Debug)]
 pub enum AstError {
-    /// Grammar tidak bisa dipasang ke parser (binding tidak kompatibel).
+    /// The grammar could not be set on the parser (incompatible binding).
     Language(String),
-    /// Parser mengembalikan `None` (biasanya OOM, bukan syntax error — syntax
-    /// error tetap menghasilkan tree dengan node `ERROR`).
+    /// The parser returned `None` (usually OOM, not a syntax error — a syntax
+    /// error still produces a tree containing `ERROR` nodes).
     ParseFailed,
+    /// Mandatory external symbol source (`knl-view`) is not installed or unreachable.
+    ExternalUnavailable(String),
 }
 
 impl std::fmt::Display for AstError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            AstError::Language(m) => write!(f, "gagal memasang grammar: {m}"),
-            AstError::ParseFailed => write!(f, "parser gagal menghasilkan AST"),
+            AstError::Language(m) => write!(f, "failed to set grammar: {m}"),
+            AstError::ParseFailed => write!(f, "parser failed to produce an AST"),
+            AstError::ExternalUnavailable(m) => {
+                write!(f, "external symbol source unavailable: {m}")
+            }
         }
     }
 }
 
 impl std::error::Error for AstError {}
 
-/// Kesalahan sintaks: posisi node `ERROR`/`MISSING` pertama dari hasil parse
-/// (tree-sitter memulihkan diri, jadi sintaks rusak tampak sebagai node, bukan
-/// `Err`). Dipakai preflight commit (F2d) agar kode invalid tak masuk trunk.
+/// Syntax error: position of the first `ERROR`/`MISSING` node from the parse
+/// result (tree-sitter recovers on its own, so broken syntax appears as a node,
+/// not as an `Err`). Used by the commit preflight (F2d) so invalid code does not
+/// enter the trunk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyntaxError {
     pub message: String,
@@ -125,7 +131,7 @@ impl std::fmt::Display for SyntaxError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "sintaks tidak valid pada [{}..{}]: {}",
+            "invalid syntax at [{}..{}]: {}",
             self.start_byte, self.end_byte, self.message
         )
     }

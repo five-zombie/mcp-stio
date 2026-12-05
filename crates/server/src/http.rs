@@ -1,5 +1,5 @@
-//! Router axum: control plane (healthz + metrics) + MCP listener
-//! (T-0.4/T-0.5/T-1.8). Control plane dan data plane tidak pernah satu port.
+//! axum router: control plane (healthz + metrics) + MCP listener
+//! (T-0.4/T-0.5/T-1.8). The control plane and data plane never share a port.
 
 use std::sync::Arc;
 
@@ -11,6 +11,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 
 use crate::VERSION;
+use crate::auth::{self, AuthDenied, AuthResult};
 use crate::config::Config;
 use crate::mcp::{self, SESSION_HEADER};
 use crate::tools::{self, ToolRuntime};
@@ -20,122 +21,1228 @@ pub struct AppState {
     pub sessions: Sessions,
     pub max_body: usize,
     pub runtime: Arc<ToolRuntime>,
+    pub control: crate::control::ControlState,
 }
 
 pub type SharedState = Arc<AppState>;
 
-pub fn build_state(cfg: &Config, runtime: Arc<ToolRuntime>) -> SharedState {
-    Arc::new(AppState {
-        sessions: Sessions::new(30 * 60 * 1000), // idle 30 menit
+/// Default MCP header session idle TTL (20 minutes in milliseconds, D29 / T-9.9).
+pub const DEFAULT_MCP_SESSION_IDLE_MS: i64 =
+    mcp_studio_storage::mcp_sessions::HEADER_SESSION_IDLE_MS;
+
+pub fn build_state(
+    cfg: &Config,
+    data_dir: &str,
+    runtime: Arc<ToolRuntime>,
+    setup_token: Option<&str>,
+    logger: Arc<crate::logging::Logger>,
+) -> SharedState {
+    let started_at_ms = now_ms();
+    let instance = crate::control::InstanceView::from_config(cfg, data_dir);
+    let trusted_proxy_cidrs =
+        mcp_studio_core::cors::parse_cidrs(&cfg.control_plane_trusted_proxy_cidrs)
+            .unwrap_or_default();
+    let state = Arc::new(AppState {
+        sessions: Sessions::new(DEFAULT_MCP_SESSION_IDLE_MS),
         max_body: cfg.max_body_bytes,
         runtime,
-    })
+        control: crate::control::ControlState::new(
+            instance,
+            started_at_ms,
+            started_at_ms,
+            setup_token,
+            logger.clone(),
+            trusted_proxy_cidrs,
+            cfg.cloudflared_bin.clone(),
+        ),
+    });
+    let weak = Arc::downgrade(&state);
+    logger.set_workspace_log_hook(Arc::new(move |ws_id, entry| {
+        if let Some(st) = weak.upgrade() {
+            let fields: serde_json::Map<String, serde_json::Value> = entry
+                .fields
+                .iter()
+                .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+                .collect();
+            let payload = serde_json::json!({
+                "workspace_id": ws_id,
+                "entry": {
+                    "ts": entry.ts,
+                    "ts_ms": entry.ts_ms,
+                    "level": entry.level.label(),
+                    "msg": entry.msg,
+                    "fields": fields,
+                }
+            });
+            st.control
+                .publish_event("workspace.log", payload.to_string());
+        }
+    }));
+    state
 }
 
-/// Control plane: GET /healthz (tanpa auth) + metrics, sisanya 404 JSON.
-pub fn control_router() -> Router<SharedState> {
+/// Production MCP listener router for a single workspace with live HTTP request/response
+/// capture (max 20 newest entries per workspace; older entries evicted automatically).
+pub fn mcp_app_for_workspace(workspace_id: String, state: SharedState) -> Router {
+    let ws_for_trace = workspace_id.clone();
+    mcp_router_for_workspace(workspace_id, state.max_body)
+        .layer(axum::middleware::from_fn_with_state(
+            (state.clone(), ws_for_trace),
+            trace_mcp_http,
+        ))
+        .with_state(state)
+}
+
+const MAX_TRACE_BODY_PREVIEW: usize = 32 * 1024;
+const MAX_TRACE_RESPONSE_CAPTURE: usize = 2 * 1024 * 1024;
+
+fn mask_sensitive_header_value(name: &str, raw_val: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    if lower == "authorization" || lower == "proxy-authorization" {
+        if let Some((scheme, _)) = raw_val.trim().split_once(' ') {
+            return format!("{scheme} [REDACTED]");
+        }
+        return "[REDACTED]".to_string();
+    }
+    if lower == "cookie" || lower == "set-cookie" || crate::logging::is_sensitive_key(&lower) {
+        return "[REDACTED]".to_string();
+    }
+    raw_val.to_string()
+}
+
+fn capture_headers(headers: &HeaderMap) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|(k, v)| {
+            let name = k.as_str().to_string();
+            let raw = v.to_str().unwrap_or("<non-utf8>");
+            let safe = mask_sensitive_header_value(&name, raw);
+            (name, safe)
+        })
+        .collect()
+}
+
+fn redact_query_string(raw: &str) -> String {
+    raw.split('&')
+        .map(|pair| {
+            if let Some((k, v)) = pair.split_once('=') {
+                if crate::logging::is_sensitive_key(k) || k.eq_ignore_ascii_case("code") {
+                    format!("{k}=[REDACTED]")
+                } else {
+                    format!("{k}={v}")
+                }
+            } else {
+                pair.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn format_body_preview(bytes: &[u8], content_type: Option<&str>) -> (String, bool) {
+    if bytes.is_empty() {
+        return (String::new(), false);
+    }
+    let ct = content_type.unwrap_or("").to_ascii_lowercase();
+    let rendered = if ct.starts_with("application/x-www-form-urlencoded") {
+        let raw = String::from_utf8_lossy(bytes);
+        redact_query_string(&raw)
+    } else if let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(bytes) {
+        crate::observability::redact_json_value(&mut v);
+        serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    };
+
+    if rendered.len() > MAX_TRACE_BODY_PREVIEW {
+        let mut end = MAX_TRACE_BODY_PREVIEW;
+        while end > 0 && !rendered.is_char_boundary(end) {
+            end -= 1;
+        }
+        (rendered[..end].to_string(), true)
+    } else {
+        (rendered, false)
+    }
+}
+
+fn extract_rpc_method(path: &str, body: &[u8]) -> Option<String> {
+    if path != "/mcp" || body.is_empty() {
+        return None;
+    }
+    let root: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let method = root.get("method")?.as_str()?;
+    if method == "tools/call"
+        && let Some(tool) = root
+            .get("params")
+            .and_then(|p| p.get("name"))
+            .and_then(|n| n.as_str())
+    {
+        return Some(format!("{method}:{tool}"));
+    }
+    Some(method.to_string())
+}
+
+async fn trace_mcp_http(
+    State((state, workspace_id)): State<(SharedState, String)>,
+    req: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let started = std::time::Instant::now();
+    let ts_ms = now_ms();
+    let method = req.method().as_str().to_string();
+    let path = req.uri().path().to_string();
+    let query = req.uri().query().map(redact_query_string);
+    let request_headers = capture_headers(req.headers());
+    let req_ct = req
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+    let (parts, body) = req.into_parts();
+    let max_read = state.max_body.saturating_add(2);
+    let (req_bytes, read_overflow) = match axum::body::to_bytes(body, max_read).await {
+        Ok(b) => (b, false),
+        Err(_) => (axum::body::Bytes::new(), true),
+    };
+
+    let rpc_method = extract_rpc_method(&path, &req_bytes);
+    let (request_body, req_truncated) = if read_overflow {
+        ("[request body exceeded max_body limit]".to_string(), true)
+    } else {
+        format_body_preview(&req_bytes, req_ct.as_deref())
+    };
+    let request_body_bytes = req_bytes.len();
+
+    let resp = if read_overflow {
+        to_response(mcp::HandleResult::error(
+            413,
+            None,
+            -32600,
+            "payload too large",
+        ))
+    } else {
+        let rebuilt = Request::from_parts(parts, Body::from(req_bytes));
+        next.run(rebuilt).await
+    };
+
+    let duration_ms = started.elapsed().as_millis() as u64;
+    let status = resp.status().as_u16();
+    let response_headers = capture_headers(resp.headers());
+    let resp_ct = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+    let (resp_parts, resp_body) = resp.into_parts();
+    let resp_bytes = axum::body::to_bytes(resp_body, MAX_TRACE_RESPONSE_CAPTURE)
+        .await
+        .unwrap_or_default();
+    let response_body_bytes = resp_bytes.len();
+    let (response_body, resp_truncated) = format_body_preview(&resp_bytes, resp_ct.as_deref());
+
+    let entry = crate::logging::HttpTraceEntry {
+        id: state.control.request_traces.next_id(),
+        ts: crate::logging::iso_timestamp(ts_ms),
+        ts_ms,
+        workspace_id: workspace_id.clone(),
+        method,
+        path,
+        query,
+        rpc_method,
+        status,
+        duration_ms,
+        request_headers,
+        request_body,
+        request_body_bytes,
+        request_body_truncated: req_truncated,
+        response_headers,
+        response_body,
+        response_body_bytes,
+        response_body_truncated: resp_truncated,
+    };
+    let sse_payload = serde_json::json!({
+        "workspace_id": workspace_id,
+        "trace": &entry,
+    });
+    state.control.request_traces.record(entry);
+    state
+        .control
+        .publish_event("workspace.trace", sse_payload.to_string());
+
+    Response::from_parts(resp_parts, Body::from(resp_bytes))
+}
+
+/// Test helper: MCP router bound to the dev fixture workspace (production always uses `mcp_app_for_workspace`).
+#[cfg(test)]
+pub fn mcp_router(max_body: usize) -> Router<SharedState> {
+    mcp_router_for_workspace(auth::default_workspace().to_string(), max_body)
+}
+
+fn log_mcp_route(
+    state: &AppState,
+    workspace_id: &str,
+    method: &str,
+    path: &str,
+    status: StatusCode,
+    detail: &str,
+) {
+    let code = status.as_u16();
+    let level = if code >= 500 {
+        crate::config::Level::Error
+    } else if code >= 400 {
+        crate::config::Level::Warn
+    } else if path.starts_with("/.well-known/") {
+        crate::config::Level::Debug
+    } else {
+        crate::config::Level::Info
+    };
+    state.control.logger.log(
+        level,
+        "mcp listener request",
+        &[
+            crate::logging::field("workspace_id", workspace_id),
+            crate::logging::field("method", method),
+            crate::logging::field("path", path),
+            crate::logging::int_field("status", i64::from(code)),
+            crate::logging::field("detail", detail),
+        ],
+    );
+}
+
+fn mcp_method_not_allowed_empty() -> Response {
+    Response::builder()
+        .status(StatusCode::METHOD_NOT_ALLOWED)
+        .header("allow", "POST, OPTIONS")
+        .body(Body::empty())
+        .unwrap_or_else(|_| StatusCode::METHOD_NOT_ALLOWED.into_response())
+}
+
+/// MCP listener bound to a single `workspace_id` (F4b: T-4.4, T-4.5; F5: T-5.6–T-5.7; F7: T-7.1).
+pub fn mcp_router_for_workspace(workspace_id: String, max_body: usize) -> Router<SharedState> {
+    let ws_post = workspace_id.clone();
+    let ws_opt = workspace_id.clone();
+    let ws_get_mcp = workspace_id.clone();
+    let ws_del_mcp = workspace_id.clone();
+    let ws_meta = workspace_id.clone();
+    let ws_meta_mcp = workspace_id.clone();
+    let ws_as_meta = workspace_id.clone();
+    let ws_as_meta_mcp = workspace_id.clone();
+    let ws_oidc_meta = workspace_id.clone();
+    let ws_oidc_meta_mcp = workspace_id.clone();
+    let ws_jwks = workspace_id.clone();
+    let ws_register = workspace_id.clone();
+    let ws_auth_get = workspace_id.clone();
+    let ws_token = workspace_id.clone();
+    let ws_revoke = workspace_id.clone();
+    let ws_root = workspace_id.clone();
+    let ws_health = workspace_id.clone();
+    let ws_healthz = workspace_id.clone();
+    let ws_fallback = workspace_id;
     Router::new()
-        .route("/healthz", get(healthz))
-        .fallback(not_found)
+        .route(
+            "/",
+            get(move |state| {
+                let ws = ws_root.clone();
+                async move { workspace_health_for(state, ws).await }
+            }),
+        )
+        .route(
+            "/health",
+            get(move |state| {
+                let ws = ws_health.clone();
+                async move { workspace_health_for(state, ws).await }
+            }),
+        )
+        .route(
+            "/healthz",
+            get(move |state| {
+                let ws = ws_healthz.clone();
+                async move { workspace_health_for(state, ws).await }
+            }),
+        )
+        .route(
+            "/mcp",
+            post(move |state, headers, body| {
+                let ws = ws_post.clone();
+                async move { mcp_post_for(state, ws, headers, body).await }
+            })
+            .options(move |state, headers| {
+                let ws = ws_opt.clone();
+                async move { mcp_options_for(state, ws, headers).await }
+            })
+            .get(
+                move |State(state): State<SharedState>, headers: HeaderMap| {
+                    let ws = ws_get_mcp.clone();
+                    async move {
+                        let accept = headers
+                            .get("accept")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        let has_auth = headers.contains_key("authorization");
+                        let resp = mcp_method_not_allowed_empty();
+                        log_mcp_route(
+                            &state,
+                            &ws,
+                            "GET",
+                            "/mcp",
+                            resp.status(),
+                            &format!("accept={accept} has_auth={has_auth}"),
+                        );
+                        resp
+                    }
+                },
+            )
+            .delete(move |State(state): State<SharedState>| {
+                let ws = ws_del_mcp.clone();
+                async move {
+                    let resp = mcp_method_not_allowed_empty();
+                    log_mcp_route(&state, &ws, "DELETE", "/mcp", resp.status(), "");
+                    resp
+                }
+            }),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(move |state: State<SharedState>| {
+                let ws = ws_meta.clone();
+                async move {
+                    let st = state.0.clone();
+                    let resp = protected_resource_for(state, ws.clone()).await;
+                    log_mcp_route(
+                        &st,
+                        &ws,
+                        "GET",
+                        "/.well-known/oauth-protected-resource",
+                        resp.status(),
+                        "",
+                    );
+                    resp
+                }
+            }),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/mcp",
+            get(move |state: State<SharedState>| {
+                let ws = ws_meta_mcp.clone();
+                async move {
+                    let st = state.0.clone();
+                    let resp = protected_resource_for(state, ws.clone()).await;
+                    log_mcp_route(
+                        &st,
+                        &ws,
+                        "GET",
+                        "/.well-known/oauth-protected-resource/mcp",
+                        resp.status(),
+                        "",
+                    );
+                    resp
+                }
+            }),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(move |state: State<SharedState>| {
+                let ws = ws_as_meta.clone();
+                async move {
+                    let st = state.0.clone();
+                    let resp =
+                        crate::oauth_provider::authorization_server_metadata(state, ws.clone())
+                            .await;
+                    log_mcp_route(
+                        &st,
+                        &ws,
+                        "GET",
+                        "/.well-known/oauth-authorization-server",
+                        resp.status(),
+                        "",
+                    );
+                    resp
+                }
+            }),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server/mcp",
+            get(move |state: State<SharedState>| {
+                let ws = ws_as_meta_mcp.clone();
+                async move {
+                    let st = state.0.clone();
+                    let resp =
+                        crate::oauth_provider::authorization_server_metadata(state, ws.clone())
+                            .await;
+                    log_mcp_route(
+                        &st,
+                        &ws,
+                        "GET",
+                        "/.well-known/oauth-authorization-server/mcp",
+                        resp.status(),
+                        "",
+                    );
+                    resp
+                }
+            }),
+        )
+        .route(
+            "/.well-known/openid-configuration",
+            get(move |state: State<SharedState>| {
+                let ws = ws_oidc_meta.clone();
+                async move {
+                    let st = state.0.clone();
+                    let resp =
+                        crate::oauth_provider::authorization_server_metadata(state, ws.clone())
+                            .await;
+                    log_mcp_route(
+                        &st,
+                        &ws,
+                        "GET",
+                        "/.well-known/openid-configuration",
+                        resp.status(),
+                        "",
+                    );
+                    resp
+                }
+            }),
+        )
+        .route(
+            "/.well-known/openid-configuration/mcp",
+            get(move |state: State<SharedState>| {
+                let ws = ws_oidc_meta_mcp.clone();
+                async move {
+                    let st = state.0.clone();
+                    let resp =
+                        crate::oauth_provider::authorization_server_metadata(state, ws.clone())
+                            .await;
+                    log_mcp_route(
+                        &st,
+                        &ws,
+                        "GET",
+                        "/.well-known/openid-configuration/mcp",
+                        resp.status(),
+                        "",
+                    );
+                    resp
+                }
+            }),
+        )
+        .route(
+            "/.well-known/jwks.json",
+            get(move |state: State<SharedState>| {
+                let ws = ws_jwks.clone();
+                async move {
+                    let st = state.0.clone();
+                    let resp = crate::oauth_provider::jwks_endpoint(state, ws.clone()).await;
+                    log_mcp_route(&st, &ws, "GET", "/.well-known/jwks.json", resp.status(), "");
+                    resp
+                }
+            }),
+        )
+        .route(
+            "/oauth/register",
+            post(move |state: State<SharedState>, body| {
+                let ws = ws_register.clone();
+                async move {
+                    let st = state.0.clone();
+                    let resp =
+                        crate::oauth_provider::register_client(state, ws.clone(), body).await;
+                    log_mcp_route(&st, &ws, "POST", "/oauth/register", resp.status(), "");
+                    resp
+                }
+            }),
+        )
+        .route(
+            "/oauth/authorize",
+            get(move |state: State<SharedState>, query| {
+                let ws = ws_auth_get.clone();
+                async move {
+                    let st = state.0.clone();
+                    let resp = crate::oauth_provider::authorize_get(state, ws.clone(), query).await;
+                    log_mcp_route(&st, &ws, "GET", "/oauth/authorize", resp.status(), "");
+                    resp
+                }
+            }),
+        )
+        .route(
+            "/oauth/token",
+            post(move |state: State<SharedState>, headers, body| {
+                let ws = ws_token.clone();
+                async move {
+                    let st = state.0.clone();
+                    let resp =
+                        crate::oauth_provider::token_endpoint(state, ws.clone(), headers, body)
+                            .await;
+                    log_mcp_route(&st, &ws, "POST", "/oauth/token", resp.status(), "");
+                    resp
+                }
+            }),
+        )
+        .route(
+            "/oauth/revoke",
+            post(move |state: State<SharedState>, body| {
+                let ws = ws_revoke.clone();
+                async move {
+                    let st = state.0.clone();
+                    let resp =
+                        crate::oauth_provider::revoke_endpoint(state, ws.clone(), body).await;
+                    log_mcp_route(&st, &ws, "POST", "/oauth/revoke", resp.status(), "");
+                    resp
+                }
+            }),
+        )
+        // Hard transport cap at max_body + 1 so Axum rejects multi-MiB floods early while
+        // still letting requests just over max_body return the JSON-RPC 413 envelope + CORS.
+        .layer(axum::extract::DefaultBodyLimit::max(
+            max_body.saturating_add(1),
+        ))
+        .fallback(move |state: State<SharedState>, request: Request| {
+            let ws = ws_fallback.clone();
+            async move { mcp_fallback(state, ws, request).await }
+        })
 }
 
-/// MCP listener: POST /mcp; GET /mcp → 405; sisanya 404 JSON.
-pub fn mcp_router() -> Router<SharedState> {
-    Router::new()
-        .route("/mcp", post(mcp_post))
-        .fallback(mcp_fallback)
+/// Public identity & health of the workspace listener (`/` / `/health` / `/healthz`, F7: T-7.1).
+/// Never contains a token/secret.
+async fn workspace_health_for(State(state): State<SharedState>, workspace_id: String) -> Response {
+    let (ws, rt) = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        let ws = mcp_studio_storage::workspaces::get(db.conn(), &workspace_id)
+            .ok()
+            .flatten();
+        let rt = mcp_studio_storage::workspaces::get_runtime(db.conn(), &workspace_id)
+            .ok()
+            .flatten();
+        (ws, rt)
+    };
+    let live_port = state.control.supervisor.actual_port(&workspace_id);
+    match ws {
+        Some(w) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "ok",
+                "version": VERSION,
+                "workspace_id": w.id,
+                "slug": w.slug,
+                "title": w.title,
+                "project_dir": w.project_dir,
+                "mcp_name": mcp_studio_storage::workspaces::effective_mcp_name(&w.mcp_name, &w.title, &w.slug),
+                "mcp_version": if w.mcp_version.is_empty() { VERSION.to_string() } else { w.mcp_version },
+                "auth_mode": w.auth_mode,
+                "host": w.host,
+                "preferred_port": w.preferred_port,
+                "actual_port": live_port.map(i64::from).or_else(|| rt.and_then(|r| r.actual_port)),
+            })),
+        )
+            .into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "error": { "code": "not_found", "message": "workspace not found" }
+            })),
+        )
+            .into_response(),
+    }
 }
 
-async fn healthz(State(state): State<SharedState>) -> impl IntoResponse {
-    let metrics = state.runtime.metrics.snapshot(state.runtime.queue_depth());
-    Json(serde_json::json!({
-        "status": "ok",
-        "version": VERSION,
-        "metrics": metrics,
-    }))
+/// RFC 9728 resource server metadata (no auth; contains public info only).
+async fn protected_resource_for(
+    State(state): State<SharedState>,
+    workspace_id: String,
+) -> Response {
+    let base = resource_base(&state, &workspace_id);
+    match auth::protected_resource_metadata(&state.runtime, &workspace_id, &base) {
+        Some(v) => (StatusCode::OK, Json(v)).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "error": { "code": "not_found", "message": "workspace OAuth is not configured" }
+            })),
+        )
+            .into_response(),
+    }
 }
 
 async fn not_found() -> Response {
     (
         StatusCode::NOT_FOUND,
         Json(serde_json::json!({
-            "error": { "code": "not_found", "message": "endpoint belum tersedia pada Fase 1" }
+            "error": { "code": "not_found", "message": "unknown MCP endpoint" }
         })),
     )
         .into_response()
 }
 
-async fn mcp_post(
+/// Preflight `OPTIONS /mcp`: answered WITHOUT auth per T-5.7; foreign origin → 403 without ACAO.
+async fn mcp_options_for(
     State(state): State<SharedState>,
+    workspace_id: String,
+    headers: HeaderMap,
+) -> Response {
+    let decision = evaluate_workspace_cors(&state.runtime, &workspace_id, &headers, true);
+    let status = if decision.allowed {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::FORBIDDEN
+    };
+    let resp = Response::builder()
+        .status(status)
+        .body(Body::empty())
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    apply_response_headers(resp, &decision.headers)
+}
+
+fn evaluate_workspace_cors(
+    runtime: &ToolRuntime,
+    workspace_id: &str,
+    headers: &HeaderMap,
+    is_preflight: bool,
+) -> mcp_studio_core::cors::CorsDecision {
+    let origin = headers.get("origin").and_then(|v| v.to_str().ok());
+    let (cors_cfg, req_headers, public_url) = {
+        let db = mcp_studio_core::lock(&runtime.db);
+        let ws = mcp_studio_storage::workspaces::get(db.conn(), workspace_id)
+            .ok()
+            .flatten();
+        let tunnel = mcp_studio_storage::tunnels::get_config(db.conn(), workspace_id)
+            .ok()
+            .flatten();
+        let cfg = ws
+            .as_ref()
+            .map(|w| mcp_studio_core::cors::CorsConfig::from_json(&w.cors_json))
+            .unwrap_or_default();
+        let req_h: Vec<String> = ws
+            .as_ref()
+            .and_then(|w| serde_json::from_str(&w.require_headers_json).ok())
+            .unwrap_or_default();
+        let pub_u = tunnel.and_then(|t| t.public_url);
+        (cfg, req_h, pub_u)
+    };
+    mcp_studio_core::cors::evaluate_cors(
+        &cors_cfg,
+        origin,
+        public_url.as_deref(),
+        &req_headers,
+        is_preflight,
+    )
+}
+
+async fn mcp_post_for(
+    State(state): State<SharedState>,
+    workspace_id: String,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
+    // Evaluate CORS for browser requests (when an Origin is present). Auth is still required afterwards.
+    let cors_decision = evaluate_workspace_cors(&state.runtime, &workspace_id, &headers, false);
+    if headers.contains_key("origin") && !cors_decision.allowed {
+        let origin = headers
+            .get("origin")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        log_mcp_route(
+            &state,
+            &workspace_id,
+            "POST",
+            "/mcp",
+            StatusCode::FORBIDDEN,
+            &format!("cors_denied origin={origin}"),
+        );
+        return apply_response_headers(
+            to_response(mcp::HandleResult::error(
+                403,
+                None,
+                -32001,
+                "origin not allowed by the workspace CORS policy",
+            )),
+            &cors_decision.headers,
+        );
+    }
+
     if body.len() > state.max_body {
-        return to_response(mcp::HandleResult::error(
-            413,
-            None,
-            -32600,
-            "payload too large",
-        ));
+        return apply_response_headers(
+            to_response(mcp::HandleResult::error(
+                413,
+                None,
+                -32600,
+                "payload too large",
+            )),
+            &cors_decision.headers,
+        );
     }
     if let Err(e) = mcp::check_content_type(&headers) {
-        return to_response(e);
+        let ct = headers
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        log_mcp_route(
+            &state,
+            &workspace_id,
+            "POST",
+            "/mcp",
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            &format!("bad_content_type={ct}"),
+        );
+        return apply_response_headers(to_response(e), &cors_decision.headers);
     }
 
     let now = now_ms();
-    let parsed = match mcp::parse(&body) {
-        Ok(p) => p,
-        Err(e) => return to_response(e),
-    };
-
-    // initialize: buat sesi (tidak butuh sesi sebelumnya).
-    if parsed.method == "initialize" {
-        if parsed.is_notification {
-            return to_response(mcp::HandleResult::error(
+    let base = resource_base(&state, &workspace_id);
+    // Auth before touching the core (F3c): all requests, including initialize.
+    let principal =
+        match auth::authenticate_with_state(&state, &workspace_id, &headers, now, &base).await {
+            AuthResult::Allowed(p) => p,
+            AuthResult::Denied(d) => {
+                let has_auth = headers.contains_key("authorization");
+                let st = StatusCode::from_u16(d.status).unwrap_or(StatusCode::UNAUTHORIZED);
+                log_mcp_route(
+                    &state,
+                    &workspace_id,
+                    "POST",
+                    "/mcp",
+                    st,
+                    &format!(
+                        "auth_denied code={} has_auth={} msg={}",
+                        d.code, has_auth, d.message
+                    ),
+                );
+                return apply_response_headers(auth_denied(d), &cors_decision.headers);
+            }
+        };
+    // Required inbound headers & response headers + per-workspace CORS (F3b/F5).
+    let (require_headers, mut response_headers) =
+        workspace_headers(&state.runtime, &principal.workspace_id);
+    response_headers.extend(cors_decision.headers);
+    if let Some(missing) = check_required_headers(&headers, &require_headers) {
+        return apply_response_headers(
+            to_response(mcp::HandleResult::error(
                 400,
                 None,
                 -32600,
-                "initialize wajib punya id",
-            ));
+                &format!("required header missing: {missing}"),
+            )),
+            &response_headers,
+        );
+    }
+
+    let binding = format!(
+        "{}:{}:{:?}",
+        principal.workspace_id, principal.subject, principal.kind
+    );
+
+    let parsed = match mcp::parse(&body) {
+        Ok(p) => p,
+        Err(e) => return apply_response_headers(to_response(e), &response_headers),
+    };
+
+    let req_agent_id_header = headers
+        .get("x-agent-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let body_session = extract_body_session_id(&body);
+
+    // initialize: create an ephemeral transport session (`Mcp-Session-Id`) without persisting
+    // per-handshake rows in SQLite `mcp_sessions` (stateless clients like Gemini Web re-initialize
+    // before every tool call; persistent sessions are claimed via `session_id: string | null`).
+    if parsed.method == "initialize" {
+        if parsed.is_notification {
+            return apply_response_headers(
+                to_response(mcp::HandleResult::error(
+                    400,
+                    None,
+                    -32600,
+                    "initialize must have an id",
+                )),
+                &response_headers,
+            );
         }
-        return to_response(mcp::initialize(
+        if let BodySessionId::Invalid(ref msg) = body_session {
+            return apply_response_headers(
+                to_response(mcp::HandleResult::error(
+                    400,
+                    parsed.req_id.as_ref(),
+                    -32602,
+                    msg,
+                )),
+                &response_headers,
+            );
+        }
+        let requested_protocol = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| {
+                v.get("params")
+                    .and_then(|p| p.get("protocolVersion"))
+                    .and_then(|pv| pv.as_str())
+                    .map(str::to_string)
+            });
+        let negotiated = mcp::negotiate_protocol_version(requested_protocol.as_deref());
+        let (name, title, ver, instr) = workspace_identity(&state.runtime, &principal.workspace_id);
+        let init_res = mcp::initialize_with_identity(
             &state.sessions,
-            VERSION,
+            &name,
+            Some(&title),
+            &ver,
+            &instr,
+            requested_protocol.as_deref(),
             now,
             parsed.req_id.unwrap_or(serde_json::Value::Null),
-        ));
+            &binding,
+        );
+        if let BodySessionId::Uuid(ref uuid) = body_session {
+            let agent_label = req_agent_id_header
+                .clone()
+                .unwrap_or_else(|| format!("session:{uuid}"));
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            let _ = mcp_studio_storage::mcp_sessions::upsert_session(
+                conn.conn(),
+                &principal.workspace_id,
+                uuid,
+                mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID,
+                Some(&agent_label),
+                negotiated,
+                mcp_studio_storage::mcp_sessions::BODY_UUID_SESSION_IDLE_MS,
+                now,
+            );
+            drop(conn);
+            state.control.publish_event(
+                "workspace.session_updated",
+                serde_json::json!({ "workspace_id": principal.workspace_id }).to_string(),
+            );
+        }
+        log_mcp_route(
+            &state,
+            &workspace_id,
+            "POST",
+            "/mcp",
+            StatusCode::OK,
+            &format!(
+                "rpc=initialize req_proto={} negotiated={}",
+                requested_protocol.as_deref().unwrap_or(""),
+                negotiated
+            ),
+        );
+        return apply_response_headers(to_response(init_res), &response_headers);
     }
 
-    // notification (tanpa id) → 202 kosong.
+    // notification (no id) → empty 202.
     if parsed.is_notification {
-        return to_response(mcp::HandleResult {
-            status: 202,
-            body: serde_json::json!({}),
-            session_id: None,
-        });
+        log_mcp_route(
+            &state,
+            &workspace_id,
+            "POST",
+            "/mcp",
+            StatusCode::ACCEPTED,
+            &format!("notification={}", parsed.method),
+        );
+        return apply_response_headers(
+            to_response(mcp::HandleResult {
+                status: 202,
+                body: serde_json::json!({}),
+                session_id: None,
+            }),
+            &response_headers,
+        );
     }
 
-    // Semua request lain wajib sesi valid.
-    if let Err(e) = mcp::check_session(&state.sessions, &headers, now) {
-        return to_response(e);
+    if parsed.method != "tools/call" {
+        match body_session {
+            BodySessionId::Invalid(ref msg) => {
+                return apply_response_headers(
+                    to_response(mcp::HandleResult::error(
+                        400,
+                        parsed.req_id.as_ref(),
+                        -32602,
+                        msg,
+                    )),
+                    &response_headers,
+                );
+            }
+            BodySessionId::Uuid(ref uuid) => {
+                let agent_label = req_agent_id_header
+                    .clone()
+                    .unwrap_or_else(|| format!("session:{uuid}"));
+                let conn = mcp_studio_core::lock(&state.runtime.db);
+                let _ = mcp_studio_storage::mcp_sessions::expire_idle_sessions(conn.conn(), now);
+                let _ = mcp_studio_storage::mcp_sessions::upsert_session(
+                    conn.conn(),
+                    &principal.workspace_id,
+                    uuid,
+                    mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID,
+                    Some(&agent_label),
+                    mcp::PROTOCOL_VERSION,
+                    mcp_studio_storage::mcp_sessions::BODY_UUID_SESSION_IDLE_MS,
+                    now,
+                );
+            }
+            BodySessionId::Missing | BodySessionId::Null => {
+                if let Err(e) = mcp::check_session(&state.sessions, &headers, now, &binding) {
+                    return apply_response_headers(to_response(e), &response_headers);
+                }
+            }
+        }
     }
 
-    match parsed.method.as_str() {
+    let resp = match parsed.method.as_str() {
         "ping" => to_response(mcp::ping_result(parsed.req_id)),
-        "tools/list" => to_response(mcp::HandleResult::ok(
-            parsed.req_id.as_ref(),
-            tools::tools_list_json(),
-        )),
+        "tools/list" => {
+            if let Err(d) = auth::check_scope(&principal, "tools:read") {
+                return apply_response_headers(auth_denied(d), &response_headers);
+            }
+            let mut list_val = tools::tools_list_json_filtered(
+                &state.runtime,
+                &principal.workspace_id,
+                &principal.scopes,
+            );
+            let upstream_tools = state.control.proxy.aggregated_tools_json(
+                &state,
+                &principal.workspace_id,
+                &principal.scopes,
+            );
+            if let Some(arr) = list_val.get_mut("tools").and_then(|v| v.as_array_mut()) {
+                arr.extend(upstream_tools);
+            }
+            to_response(mcp::HandleResult::ok(parsed.req_id.as_ref(), list_val))
+        }
         "tools/call" => {
-            let agent_id = headers
-                .get("x-agent-id")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("agent-1")
-                .to_string();
+            // Enforce `session_id: string | null` on every tools/call so 1 agent conversation
+            // maps 1:1 to 1 persistent session in `mcp-studio` (even across stateless HTTP reconnects
+            // or multiple accounts sharing the same OAuth subject).
+            let (effective_session_id, newly_claimed) = match body_session {
+                BodySessionId::Missing => {
+                    return apply_response_headers(
+                        to_response(mcp::HandleResult::error(
+                            400,
+                            parsed.req_id.as_ref(),
+                            -32602,
+                            "missing required 'session_id': pass your existing session UUID string, or pass null on your first call to claim a new session",
+                        )),
+                        &response_headers,
+                    );
+                }
+                BodySessionId::Invalid(msg) => {
+                    return apply_response_headers(
+                        to_response(mcp::HandleResult::error(
+                            400,
+                            parsed.req_id.as_ref(),
+                            -32602,
+                            &msg,
+                        )),
+                        &response_headers,
+                    );
+                }
+                BodySessionId::Null => (mcp_studio_storage::mcp_sessions::new_uuid(), true),
+                BodySessionId::Uuid(uuid) => {
+                    let existed = {
+                        let conn = mcp_studio_core::lock(&state.runtime.db);
+                        mcp_studio_storage::mcp_sessions::get_session(
+                            conn.conn(),
+                            &principal.workspace_id,
+                            &uuid,
+                        )
+                        .ok()
+                        .flatten()
+                        .is_some()
+                    };
+                    (uuid, !existed)
+                }
+            };
+            let effective_agent_id = req_agent_id_header
+                .clone()
+                .unwrap_or_else(|| format!("session:{effective_session_id}"));
+            {
+                let conn = mcp_studio_core::lock(&state.runtime.db);
+                let _ = mcp_studio_storage::mcp_sessions::expire_idle_sessions(conn.conn(), now);
+                let _ = mcp_studio_storage::mcp_sessions::upsert_session(
+                    conn.conn(),
+                    &principal.workspace_id,
+                    &effective_session_id,
+                    mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID,
+                    Some(&effective_agent_id),
+                    mcp::PROTOCOL_VERSION,
+                    mcp_studio_storage::mcp_sessions::BODY_UUID_SESSION_IDLE_MS,
+                    now,
+                );
+            }
+            if newly_claimed {
+                state.control.publish_event(
+                    "workspace.session_updated",
+                    serde_json::json!({ "workspace_id": principal.workspace_id }).to_string(),
+                );
+            }
+
+            // Scope + tool allowlist/denylist are checked BEFORE queue / proxy.
+            let called_name = tool_name(&body);
+            let is_upstream = called_name.as_deref().is_some_and(|n| {
+                state
+                    .control
+                    .proxy
+                    .is_upstream_tool(&state, &principal.workspace_id, n)
+            });
+            if let Some(name) = called_name.as_deref() {
+                let needed_scope = if is_upstream {
+                    if state.control.proxy.is_upstream_tool_read_only(
+                        &state,
+                        &principal.workspace_id,
+                        name,
+                    ) {
+                        "tools:read"
+                    } else {
+                        "proxy:write"
+                    }
+                } else {
+                    auth::required_scope(name)
+                };
+                if let Err(d) = auth::check_scope(&principal, needed_scope) {
+                    return apply_response_headers(auth_denied(d), &response_headers);
+                }
+                if !state.runtime.is_tool_allowed(&principal.workspace_id, name) {
+                    return apply_response_headers(
+                        auth_denied(AuthDenied {
+                            status: 403,
+                            code: "tool_denied",
+                            message: "tool not allowed by the workspace policy".into(),
+                            challenge: None,
+                        }),
+                        &response_headers,
+                    );
+                }
+                // Per-session delegation gate for `knowledge.write` (token scope alone is not enough).
+                if name == "knowledge.write" {
+                    let delegated = {
+                        let conn = mcp_studio_core::lock(&state.runtime.db);
+                        mcp_studio_storage::mcp_sessions::has_knowledge_write_delegate(
+                            conn.conn(),
+                            &principal.workspace_id,
+                            &effective_session_id,
+                            now,
+                        )
+                        .unwrap_or(false)
+                    };
+                    if !delegated {
+                        return apply_response_headers(
+                            auth_denied(AuthDenied {
+                                status: 403,
+                                code: "knowledge_write_not_delegated",
+                                message: "session does not have knowledge.write delegation; grant it from the workspace Connected Sessions panel in the dashboard".into(),
+                                challenge: None,
+                            }),
+                            &response_headers,
+                        );
+                    }
+                }
+                // Phase 10 (T-10.3): enforce per-step scope, knowledge.write delegation & job binary policy on `batch.exec`.
+                if name == "batch.exec"
+                    && let Err(d) = check_batch_steps_auth(
+                        &state,
+                        &principal,
+                        &effective_session_id,
+                        now,
+                        &body,
+                    )
+                {
+                    return apply_response_headers(auth_denied(d), &response_headers);
+                }
+                // Phase 9 (D28 / T-9.6): enforce forbidden binary blocklist & dynamic `cmd:{program}` scope on job.start.
+                if name == "job.start"
+                    && let Some(prog) = tool_arg_str(&body, "program")
+                {
+                    if mcp_studio_core::policy::is_forbidden_job_program(&prog) {
+                        return apply_response_headers(
+                            auth_denied(AuthDenied {
+                                status: 403,
+                                code: "policy_denied",
+                                message: format!(
+                                    "program '{prog}' is blocked by the background job security policy"
+                                ),
+                                challenge: None,
+                            }),
+                            &response_headers,
+                        );
+                    }
+                    if principal.kind != auth::PrincipalKind::Open {
+                        let cmd_scope = format!("cmd:{prog}");
+                        if let Err(d) = auth::check_scope(&principal, &cmd_scope) {
+                            return apply_response_headers(auth_denied(d), &response_headers);
+                        }
+                    }
+                }
+            }
+            let agent_id = effective_agent_id.clone();
             match crate::mcp::extract_params(&body) {
                 Ok(params) => {
-                    let res = tools::call_agent(&state.runtime, &agent_id, &params).await;
-                    to_response_with_notices(parsed.req_id, res, &state.runtime, &agent_id)
+                    if is_upstream && let Some(name) = called_name {
+                        let mut args = params
+                            .get("arguments")
+                            .cloned()
+                            .unwrap_or_else(|| serde_json::json!({}));
+                        if let Some(obj) = args.as_object_mut() {
+                            obj.remove("session_id");
+                            obj.remove("session-id");
+                        }
+                        let idem = headers
+                            .get("x-idempotency-key")
+                            .and_then(|v| v.to_str().ok())
+                            .map(|s| s.to_string())
+                            .or_else(|| {
+                                args.get("idempotency_key")
+                                    .and_then(|v| v.as_str())
+                                    .map(|s| s.to_string())
+                            });
+                        let st_bg = state.clone();
+                        let ws_bg = principal.workspace_id.clone();
+                        let res = tokio::task::spawn_blocking(move || {
+                            st_bg.control.proxy.call_upstream_tool(
+                                &st_bg,
+                                &ws_bg,
+                                &name,
+                                &args,
+                                idem.as_deref(),
+                                now,
+                            )
+                        })
+                        .await;
+                        match res {
+                            Ok(Ok(mut val)) => {
+                                if let Some(obj) = val.as_object_mut() {
+                                    obj.insert(
+                                        "session_id".to_string(),
+                                        serde_json::Value::String(effective_session_id.clone()),
+                                    );
+                                }
+                                to_response(mcp::HandleResult::ok(parsed.req_id.as_ref(), val))
+                            }
+                            Ok(Err(e)) => to_response(mcp::HandleResult::error(
+                                200,
+                                parsed.req_id.as_ref(),
+                                -32000,
+                                &format!("{}: {}", e.code, e.message),
+                            )),
+                            Err(_) => to_response(mcp::HandleResult::error(
+                                200,
+                                parsed.req_id.as_ref(),
+                                -32603,
+                                "upstream proxy worker failed",
+                            )),
+                        }
+                    } else {
+                        let res = tools::call_agent_in_workspace_with_session(
+                            &state.runtime,
+                            &principal.workspace_id,
+                            &agent_id,
+                            Some(&effective_session_id),
+                            &params,
+                        )
+                        .await;
+                        to_response_with_notices(
+                            parsed.req_id,
+                            res,
+                            &state.runtime,
+                            &principal.workspace_id,
+                            &agent_id,
+                            Some(&effective_session_id),
+                        )
+                    }
                 }
                 Err(e) => to_response(e),
             }
@@ -144,17 +1251,178 @@ async fn mcp_post(
             200,
             parsed.req_id.as_ref(),
             -32601,
-            &format!("method '{other}' tidak dikenal (tool registry: tools/list)"),
+            &format!("unknown method '{other}' (tool registry: tools/list)"),
         )),
-    }
+    };
+    log_mcp_route(
+        &state,
+        &workspace_id,
+        "POST",
+        "/mcp",
+        resp.status(),
+        &format!("rpc={}", parsed.method),
+    );
+    apply_response_headers(resp, &response_headers)
 }
 
-async fn mcp_fallback(request: Request) -> Response {
-    if request.uri().path() == "/mcp" {
+/// Tool name in `tools/call` (None when params are invalid).
+fn tool_name(body: &[u8]) -> Option<String> {
+    let root: serde_json::Value = serde_json::from_slice(body).ok()?;
+    root.get("params")?
+        .get("name")?
+        .as_str()
+        .map(str::to_string)
+}
+
+fn tool_arg_str(body: &[u8], key: &str) -> Option<String> {
+    let root: serde_json::Value = serde_json::from_slice(body).ok()?;
+    root.get("params")?
+        .get("arguments")?
+        .get(key)?
+        .as_str()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+enum BodySessionId {
+    Missing,
+    Null,
+    Uuid(String),
+    Invalid(String),
+}
+
+/// Extract `session_id` (or legacy `session-id`) from the JSON-RPC body (checks
+/// `params.arguments`, `params`, and top-level). Accepts `null` or canonical UUID string.
+fn extract_body_session_id(body: &[u8]) -> BodySessionId {
+    let Ok(root) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return BodySessionId::Missing;
+    };
+    let raw = root
+        .get("params")
+        .and_then(|p| p.get("arguments"))
+        .and_then(|a| a.get("session_id").or_else(|| a.get("session-id")))
+        .or_else(|| {
+            root.get("params")
+                .and_then(|p| p.get("session_id").or_else(|| p.get("session-id")))
+        })
+        .or_else(|| root.get("session_id").or_else(|| root.get("session-id")));
+    let Some(val) = raw else {
+        return BodySessionId::Missing;
+    };
+    if val.is_null() {
+        return BodySessionId::Null;
+    }
+    let Some(s) = val.as_str() else {
+        return BodySessionId::Invalid(
+            "session_id must be a valid UUID string or null".to_string(),
+        );
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return BodySessionId::Invalid(
+            "session_id cannot be empty; pass null to claim a new session or a valid UUID"
+                .to_string(),
+        );
+    }
+    if !mcp_studio_storage::mcp_sessions::is_valid_uuid(trimmed) {
+        return BodySessionId::Invalid(format!(
+            "session_id '{trimmed}' is not a valid UUID (expected 8-4-4-4-12 hex)"
+        ));
+    }
+    BodySessionId::Uuid(trimmed.to_ascii_lowercase())
+}
+
+/// OAuth issuer selection is a trust decision. Use the configured tunnel or
+/// listener address, never a request's Host or forwarding headers.
+pub(crate) fn resource_base(state: &AppState, workspace_id: &str) -> String {
+    let port = state.control.supervisor.actual_port(workspace_id);
+    {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        if let Ok(Some(t)) = mcp_studio_storage::tunnels::get_config(db.conn(), workspace_id)
+            && t.provider != "none"
+        {
+            if let Some(pub_url) = t.public_url.as_deref()
+                && !pub_url.trim().is_empty()
+            {
+                return pub_url.trim().trim_end_matches('/').to_string();
+            }
+            if let Some(hostname) = t.hostname.as_deref()
+                && !hostname.trim().is_empty()
+            {
+                return format!("https://{}", hostname.trim().trim_end_matches('/'));
+            }
+        }
+        if let Ok(Some(ws)) = mcp_studio_storage::workspaces::get(db.conn(), workspace_id) {
+            let effective_port = port.or_else(|| {
+                ws.preferred_port
+                    .and_then(|p| u16::try_from(p).ok())
+                    .filter(|&p| p != 0)
+            });
+            if let Some(p) = effective_port
+                && let Ok(addr) = crate::config::bind_address(&ws.host, p)
+            {
+                return format!("http://{addr}");
+            }
+            return format!("http://{}", crate::control::host_bracket(&ws.host));
+        }
+    }
+    format!("http://{}", std::net::Ipv4Addr::LOCALHOST)
+}
+
+/// 401/403 response with `WWW-Authenticate` (when present) + JSON-RPC envelope.
+fn auth_denied(d: AuthDenied) -> Response {
+    let AuthDenied {
+        status,
+        code,
+        message,
+        challenge,
+    } = d;
+    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": serde_json::Value::Null,
+        "error": { "code": -32001, "message": message, "data": { "code": code } }
+    });
+    let mut builder = Response::builder()
+        .status(status)
+        .header("content-type", "application/json");
+    if let Some(ch) = challenge
+        && let Ok(v) = axum::http::HeaderValue::from_str(&ch)
+    {
+        builder = builder.header("www-authenticate", v);
+    }
+    builder
+        .body(Body::from(body.to_string()))
+        .unwrap_or_else(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"internal error\"}}",
+            )
+                .into_response()
+        })
+}
+
+async fn mcp_fallback(
+    State(state): State<SharedState>,
+    workspace_id: String,
+    request: Request,
+) -> Response {
+    let method = request.method().as_str().to_string();
+    let path = request.uri().path().to_string();
+    let resp = if path == "/mcp" {
         to_response(mcp::method_not_allowed())
     } else {
         not_found().await
-    }
+    };
+    log_mcp_route(
+        &state,
+        &workspace_id,
+        &method,
+        &path,
+        resp.status(),
+        "fallback",
+    );
+    resp
 }
 
 fn to_response(res: mcp::HandleResult) -> Response {
@@ -162,6 +1430,15 @@ fn to_response(res: mcp::HandleResult) -> Response {
     let mut builder = Response::builder().status(status);
     if let Some(sid) = &res.session_id {
         builder = builder.header(SESSION_HEADER, sid);
+    }
+    if status == StatusCode::ACCEPTED {
+        return builder.body(Body::empty()).unwrap_or_else(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"internal error\"}}",
+            )
+                .into_response()
+        });
     }
     builder
         .header("content-type", "application/json")
@@ -175,31 +1452,265 @@ fn to_response(res: mcp::HandleResult) -> Response {
         })
 }
 
-/// tools/call: hasil dibungkus envelope MCP + notice piggyback (D23).
+fn check_batch_steps_auth(
+    state: &AppState,
+    principal: &auth::Principal,
+    effective_session_id: &str,
+    now: i64,
+    body: &[u8],
+) -> Result<(), AuthDenied> {
+    let Ok(root) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return Ok(());
+    };
+    let Some(steps) = root
+        .get("params")
+        .and_then(|p| p.get("arguments"))
+        .and_then(|a| a.get("steps"))
+        .and_then(|s| s.as_array())
+    else {
+        return Ok(());
+    };
+    for step in steps {
+        let Some(step_name) = step.get("name").and_then(|v| v.as_str()).map(str::trim) else {
+            continue;
+        };
+        if step_name.is_empty() {
+            continue;
+        }
+        let needed = auth::required_scope(step_name);
+        auth::check_scope(principal, needed)?;
+        if !state
+            .runtime
+            .is_tool_allowed(&principal.workspace_id, step_name)
+        {
+            return Err(AuthDenied {
+                status: 403,
+                code: "tool_denied",
+                message: format!(
+                    "batch step tool '{step_name}' is not allowed by workspace policy"
+                ),
+                challenge: None,
+            });
+        }
+        if step_name == "knowledge.write" {
+            let delegated = {
+                let conn = mcp_studio_core::lock(&state.runtime.db);
+                mcp_studio_storage::mcp_sessions::has_knowledge_write_delegate(
+                    conn.conn(),
+                    &principal.workspace_id,
+                    effective_session_id,
+                    now,
+                )
+                .unwrap_or(false)
+            };
+            if !delegated {
+                return Err(AuthDenied {
+                    status: 403,
+                    code: "knowledge_write_not_delegated",
+                    message: "session does not have knowledge.write delegation; grant it from the workspace Connected Sessions panel in the dashboard".into(),
+                    challenge: None,
+                });
+            }
+        }
+        if step_name == "job.start"
+            && let Some(prog) = step
+                .get("arguments")
+                .and_then(|a| a.get("program"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            if mcp_studio_core::policy::is_forbidden_job_program(prog) {
+                return Err(AuthDenied {
+                    status: 403,
+                    code: "policy_denied",
+                    message: format!(
+                        "program '{prog}' is blocked by the background job security policy"
+                    ),
+                    challenge: None,
+                });
+            }
+            if principal.kind != auth::PrincipalKind::Open {
+                auth::check_scope(principal, &format!("cmd:{prog}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn workspace_identity(
+    runtime: &ToolRuntime,
+    workspace_id: &str,
+) -> (String, String, String, String) {
+    let db = mcp_studio_core::lock(&runtime.db);
+    let knl_installed = crate::knowledges::is_knl_view_installed();
+    let session_hint = "Session contract: every tool call requires `session_id` (string UUID or null). Pass `session_id: null` ONLY on your first tool call to claim a new session UUID; thereafter ALWAYS pass that exact returned `session_id` UUID on every subsequent tool call.";
+    match mcp_studio_storage::workspaces::get(db.conn(), workspace_id) {
+        Ok(Some(ws)) => {
+            let mut instructions = ws.mcp_instructions;
+            if knl_installed && ws.symbol_source != "treesitter" {
+                let hint = "knl-view is installed: prioritize `knl-view` first for symbol/graph tracing (`knl-view sources trace`) and `.knowledges/` synchronization (`knl-view sources sync`, D22/D30).";
+                if instructions.is_empty() {
+                    instructions = hint.to_string();
+                } else if !instructions.contains("knl-view") {
+                    instructions = format!("{instructions}\n\n{hint}");
+                }
+            }
+            if instructions.is_empty() {
+                instructions = session_hint.to_string();
+            } else if !instructions.contains("session_id") {
+                instructions = format!("{instructions}\n\n{session_hint}");
+            }
+            let title = if ws.title.trim().is_empty() {
+                mcp::SERVER_NAME.to_string()
+            } else {
+                ws.title.trim().to_string()
+            };
+            let resolved_name =
+                mcp_studio_storage::workspaces::effective_mcp_name(&ws.mcp_name, &title, &ws.slug);
+            let name = if resolved_name.is_empty() {
+                mcp::SERVER_NAME.to_string()
+            } else {
+                resolved_name
+            };
+            (
+                name,
+                title,
+                if ws.mcp_version.is_empty() {
+                    VERSION.to_string()
+                } else {
+                    ws.mcp_version
+                },
+                instructions,
+            )
+        }
+        _ => (
+            mcp::SERVER_NAME.to_string(),
+            mcp::SERVER_NAME.to_string(),
+            VERSION.to_string(),
+            if knl_installed {
+                format!(
+                    "knl-view is installed: prioritize `knl-view` first for symbol/graph tracing (`knl-view sources trace`) and `.knowledges/` synchronization (`knl-view sources sync`, D22/D30).\n\n{session_hint}"
+                )
+            } else {
+                session_hint.to_string()
+            },
+        ),
+    }
+}
+
+fn workspace_headers(
+    runtime: &ToolRuntime,
+    workspace_id: &str,
+) -> (Vec<String>, Vec<(String, String)>) {
+    let db = mcp_studio_core::lock(&runtime.db);
+    let Ok(Some(ws)) = mcp_studio_storage::workspaces::get(db.conn(), workspace_id) else {
+        return (Vec::new(), Vec::new());
+    };
+    let req: Vec<String> = serde_json::from_str(&ws.require_headers_json).unwrap_or_default();
+    let resp: Vec<(String, String)> = serde_json::from_str::<
+        std::collections::HashMap<String, String>,
+    >(&ws.response_headers_json)
+    .unwrap_or_default()
+    .into_iter()
+    .collect();
+    (req, resp)
+}
+
+fn check_required_headers<'a>(headers: &HeaderMap, required: &'a [String]) -> Option<&'a str> {
+    for name in required {
+        let present = headers
+            .get(name.as_str())
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| !v.trim().is_empty());
+        if !present {
+            return Some(name.as_str());
+        }
+    }
+    None
+}
+
+fn apply_response_headers(mut resp: Response, extra: &[(String, String)]) -> Response {
+    for (k, v) in extra {
+        if let (Ok(name), Ok(val)) = (
+            axum::http::header::HeaderName::from_bytes(k.as_bytes()),
+            axum::http::header::HeaderValue::from_str(v),
+        ) {
+            resp.headers_mut().insert(name, val);
+        }
+    }
+    resp
+}
+
+/// tools/call: result wrapped in the MCP envelope + piggyback notices (D23).
 fn to_response_with_notices(
     req_id: Option<serde_json::Value>,
     result: Result<serde_json::Value, mcp_studio_core::queue::ToolFailure>,
     runtime: &ToolRuntime,
+    workspace_id: &str,
     agent_id: &str,
+    session_id: Option<&str>,
 ) -> Response {
-    let notices = tools::pending_notices_for(runtime, agent_id);
+    let notices = tools::pending_notices_for_workspace_with_session(
+        runtime,
+        workspace_id,
+        agent_id,
+        session_id,
+    );
+    let operator_notes =
+        tools::pending_operator_notes_for_workspace(runtime, workspace_id, agent_id, session_id);
+    let max_chars = runtime.max_tool_answer_chars();
     let (body, _is_error) = match result {
-        Ok(v) => (
-            serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": req_id.clone().unwrap_or(serde_json::Value::Null),
-                "result": {
-                    "content": [{ "type": "text", "text": v.to_string() }],
-                    "notices": notices,
+        Ok(mut v) => {
+            let mut extra_session_block: Option<serde_json::Value> = None;
+            if let Some(sid) = session_id {
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert(
+                        "session_id".to_string(),
+                        serde_json::Value::String(sid.to_string()),
+                    );
+                } else {
+                    extra_session_block = Some(serde_json::json!({
+                        "type": "text",
+                        "text": serde_json::json!({ "session_id": sid }).to_string(),
+                    }));
                 }
-            }),
-            false,
-        ),
+            }
+            let raw_text = v.to_string();
+            let (bounded_text, truncated) = tools::truncate_utf8_chars(&raw_text, max_chars);
+            let mut content = vec![serde_json::json!({ "type": "text", "text": bounded_text })];
+            if let Some(block) = extra_session_block {
+                content.push(block);
+            }
+            (
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id.clone().unwrap_or(serde_json::Value::Null),
+                    "result": {
+                        "session_id": session_id,
+                        "content": content,
+                        "truncated": truncated,
+                        "notices": notices,
+                        "_operator_notes": operator_notes,
+                    }
+                }),
+                false,
+            )
+        }
         Err(f) => (
             serde_json::json!({
                 "jsonrpc": "2.0",
                 "id": req_id.clone().unwrap_or(serde_json::Value::Null),
-                "error": { "code": -32000, "message": f.message, "data": { "code": f.code, "notices": notices } }
+                "error": {
+                    "code": -32000,
+                    "message": f.message,
+                    "data": {
+                        "code": f.code,
+                        "session_id": session_id,
+                        "notices": notices,
+                        "_operator_notes": operator_notes,
+                    }
+                }
             }),
             true,
         ),
@@ -216,4 +1727,1122 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------- tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Method, Request};
+    use http_body_util::BodyExt;
+    use rusqlite::params;
+    use tower::ServiceExt;
+
+    const HOST: &str = "127.0.0.1:9845";
+
+    fn bearer_state(scopes: &[&str]) -> (SharedState, String) {
+        let dir = std::env::temp_dir().join(format!(
+            "mcp-studio-http-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("t.db");
+        let db = mcp_studio_storage::db::Db::open(&db_path).unwrap();
+        mcp_studio_storage::db::migrate(&db, &db_path, &dir.join("b"), 1).unwrap();
+        mcp_studio_storage::db::seed_dev_workspace(db.conn()).unwrap();
+        let runtime = crate::tools::ToolRuntime::new(db, 60_000);
+        let cfg = crate::config::Config::default();
+        let state = build_state(
+            &cfg,
+            "/tmp/mcp-studio-http-test",
+            runtime.clone(),
+            None,
+            Arc::new(crate::logging::Logger::new(crate::config::Level::Error)),
+        );
+        let scopes: Vec<String> = scopes.iter().map(|s| s.to_string()).collect();
+        let token = {
+            let conn = mcp_studio_core::lock(&runtime.db);
+            conn.conn()
+                .execute(
+                    "UPDATE workspaces SET auth_mode = 'bearer' WHERE id = ?1",
+                    params![auth::default_workspace()],
+                )
+                .unwrap();
+            mcp_studio_storage::auth::create_token(
+                conn.conn(),
+                auth::default_workspace(),
+                &scopes,
+                None,
+                1,
+                &runtime.token_pepper,
+            )
+            .unwrap()
+            .plaintext
+        };
+        (state, token)
+    }
+
+    fn request(
+        method: Method,
+        path: &str,
+        token: Option<&str>,
+        session: Option<&str>,
+    ) -> Request<Body> {
+        let body = if method == Method::POST {
+            Body::from(
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+            )
+        } else {
+            Body::empty()
+        };
+        let mut b = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", HOST)
+            .header("content-type", "application/json");
+        if let Some(t) = token {
+            b = b.header("authorization", format!("Bearer {t}"));
+        }
+        if let Some(s) = session {
+            b = b.header(mcp::SESSION_HEADER, s);
+        }
+        b.body(body).unwrap()
+    }
+
+    fn initialize_body() -> Body {
+        Body::from(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+        )
+    }
+
+    async fn json_body(res: Response) -> serde_json::Value {
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
+    }
+
+    #[tokio::test]
+    async fn mcp_without_token_401_with_www_authenticate() {
+        let (state, _token) = bearer_state(&["tools:read"]);
+        let app = mcp_router(state.max_body).with_state(state);
+        let r = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp")
+            .header("host", HOST)
+            .header("content-type", "application/json")
+            .body(initialize_body())
+            .unwrap();
+        let res = app.oneshot(r).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        let ch = res
+            .headers()
+            .get("www-authenticate")
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        assert!(ch.starts_with("Bearer realm="), "{ch}");
+        let j = json_body(res).await;
+        assert_eq!(j["error"]["code"], -32001);
+    }
+
+    #[tokio::test]
+    async fn mcp_with_token_initialize_then_filtered_tools_list() {
+        let (state, token) = bearer_state(&["tools:read"]);
+        let app = mcp_router(state.max_body).with_state(state);
+
+        // initialize with a token → 200 + session
+        let res = app
+            .clone()
+            .oneshot(request(Method::POST, "/mcp", Some(&token), None))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let sid = res
+            .headers()
+            .get(mcp::SESSION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_string();
+
+        // tools/list with session+token → 200, filtered to the tickets:read scope?
+        // The token only has tools:read → ticket tools (need tickets:*) are filtered out.
+        let body = Body::from(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#);
+        let r = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp")
+            .header("host", HOST)
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .header(mcp::SESSION_HEADER, &sid)
+            .body(body)
+            .unwrap();
+        let res = app.oneshot(r).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let j = json_body(res).await;
+        let tools = j["result"]["tools"].as_array().unwrap();
+        let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert!(
+            !names
+                .iter()
+                .any(|n| n.starts_with("ticket.") || *n == "job.start" || *n == "job.cancel"),
+            "token tools:read must not see ticket or mutation job tools: {names:?}"
+        );
+        assert!(names.contains(&"job.status"));
+        assert!(names.contains(&"job.wait"));
+        assert!(names.contains(&"job.list"));
+    }
+
+    #[tokio::test]
+    async fn mcp_token_insufficient_scope_403() {
+        // token without the tools:read scope → tools/list rejected 403
+        let (state, token) = bearer_state(&["tickets:read"]);
+        let app = mcp_router(state.max_body).with_state(state);
+        let res = app
+            .clone()
+            .oneshot(request(Method::POST, "/mcp", Some(&token), None))
+            .await
+            .unwrap();
+        let sid = res
+            .headers()
+            .get(mcp::SESSION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_string();
+
+        let body = Body::from(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#);
+        let r = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp")
+            .header("host", HOST)
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .header(mcp::SESSION_HEADER, &sid)
+            .body(body)
+            .unwrap();
+        let res = app.oneshot(r).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn mcp_session_bound_to_other_token_rejected() {
+        let (state, token) = bearer_state(&["tools:read"]);
+        let app = mcp_router(state.max_body).with_state(state);
+        let res = app
+            .clone()
+            .oneshot(request(Method::POST, "/mcp", Some(&token), None))
+            .await
+            .unwrap();
+        let sid = res
+            .headers()
+            .get(mcp::SESSION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_string();
+
+        // valid session but no token → 401 (auth first, before the session)
+        let res = app
+            .clone()
+            .oneshot(request(Method::POST, "/mcp", None, Some(&sid)))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn mcp_require_headers_and_response_headers_enforced() {
+        let (state, token) = bearer_state(&["tools:read"]);
+        {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            mcp_studio_storage::workspaces::set_headers(
+                db.conn(),
+                auth::default_workspace(),
+                Some(r#"{"X-Studio-Ws":"dev"}"#),
+                Some(r#"["X-Client-Key"]"#),
+                10,
+            )
+            .unwrap();
+        }
+        let app = mcp_router(state.max_body).with_state(state);
+
+        // Without the required header → 400 + still carries the workspace response header
+        let res = app
+            .clone()
+            .oneshot(request(Method::POST, "/mcp", Some(&token), None))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            res.headers()
+                .get("x-studio-ws")
+                .and_then(|v| v.to_str().ok()),
+            Some("dev")
+        );
+
+        // With the required header → 200 OK
+        let mut req = request(Method::POST, "/mcp", Some(&token), None);
+        req.headers_mut().insert(
+            axum::http::header::HeaderName::from_static("x-client-key"),
+            axum::http::header::HeaderValue::from_static("ok-1"),
+        );
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers()
+                .get("x-studio-ws")
+                .and_then(|v| v.to_str().ok()),
+            Some("dev")
+        );
+    }
+
+    #[tokio::test]
+    async fn f9_job_cmd_scope_and_operator_notes_piggyback_and_ack() {
+        let (state, tok_no_cmd) =
+            bearer_state(&["tools:job", "tools:read", "tickets:read", "tickets:write"]);
+        state.runtime.start_queue();
+
+        // Create a second token that explicitly includes `cmd:echo`.
+        let tok_with_cmd = {
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            mcp_studio_storage::auth::create_token(
+                conn.conn(),
+                auth::default_workspace(),
+                &[
+                    "tools:job".into(),
+                    "cmd:echo".into(),
+                    "tools:read".into(),
+                    "tickets:read".into(),
+                    "tickets:write".into(),
+                ],
+                None,
+                1,
+                &state.runtime.token_pepper,
+            )
+            .unwrap()
+            .plaintext
+        };
+
+        let app = mcp_router(state.max_body).with_state(state.clone());
+
+        // Helper to initialize an MCP session for a token
+        async fn init_session(app: &Router, tok: &str) -> String {
+            let res = app
+                .clone()
+                .oneshot(request(Method::POST, "/mcp", Some(tok), None))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            res.headers()
+                .get(mcp::SESSION_HEADER)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string()
+        }
+
+        let sid_no_cmd = init_session(&app, &tok_no_cmd).await;
+        let sid_with_cmd = init_session(&app, &tok_with_cmd).await;
+
+        // 1. Token with `tools:job` but WITHOUT `cmd:echo` is denied 403 on job.start(echo)
+        let call_no_cmd = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp")
+            .header("host", HOST)
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {tok_no_cmd}"))
+            .header(mcp::SESSION_HEADER, &sid_no_cmd)
+            .body(Body::from(
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "job.start",
+                        "arguments": { "session_id": null, "program": "echo", "args": ["hi"] }
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let res = app.clone().oneshot(call_no_cmd).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        // 2. Forbidden shell `sh` is denied 403 policy_denied even with tools:job
+        let call_sh = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp")
+            .header("host", HOST)
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {tok_with_cmd}"))
+            .header(mcp::SESSION_HEADER, &sid_with_cmd)
+            .body(Body::from(
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "job.start",
+                        "arguments": { "session_id": null, "program": "sh", "args": ["-c", "id"] }
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let res = app.clone().oneshot(call_sh).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        // 3. Token with `tools:job` + `cmd:echo` succeeds on job.start(echo)
+        let call_ok = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp")
+            .header("host", HOST)
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {tok_with_cmd}"))
+            .header(mcp::SESSION_HEADER, &sid_with_cmd)
+            .body(Body::from(
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "job.start",
+                        "arguments": { "session_id": null, "program": "echo", "args": ["ok-cmd"] }
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let res = app.clone().oneshot(call_ok).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // 4. Operator note piggybacked in `_operator_notes`, then auto-acked on `ticket.read`
+        let tid = {
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            let t = mcp_studio_storage::tickets::create_ticket_with_refs(
+                conn.conn(),
+                auth::default_workspace(),
+                "Scoped task",
+                "desc",
+                r#"["src/lib.rs"]"#,
+                r#"[".knowledges/plan.md"]"#,
+                None,
+                10,
+            )
+            .unwrap();
+            mcp_studio_storage::tickets::add_ticket_note(
+                conn.conn(),
+                auth::default_workspace(),
+                &t.id,
+                "operator",
+                mcp_studio_core::tickets::NoteCategory::EarlyAction,
+                "Narrow the scope to auth.rs",
+                11,
+            )
+            .unwrap();
+            t.id
+        };
+
+        let list_req = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp")
+            .header("host", HOST)
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {tok_with_cmd}"))
+            .header(mcp::SESSION_HEADER, &sid_with_cmd)
+            .header("x-agent-id", "agent-piggy")
+            .body(Body::from(
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": { "name": "ticket.list", "arguments": { "session_id": null } }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let res = app.clone().oneshot(list_req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let notes = body["result"]["_operator_notes"].as_array().unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0]["ticket_id"], tid);
+        assert_eq!(notes[0]["note"], "Narrow the scope to auth.rs");
+
+        // Call ticket.read -> auto-acks operator notes so next call has empty `_operator_notes`
+        let read_req = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp")
+            .header("host", HOST)
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {tok_with_cmd}"))
+            .header(mcp::SESSION_HEADER, &sid_with_cmd)
+            .header("x-agent-id", "agent-piggy")
+            .body(Body::from(
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "tools/call",
+                    "params": { "name": "ticket.read", "arguments": { "session_id": null, "ticket_id": tid } }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let res = app.oneshot(read_req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            body["result"]["_operator_notes"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn t9_9_body_session_id_precedence_multi_session_alias_and_idle_reopen() {
+        let (state, tok) = bearer_state(&["tools:read", "tickets:read", "tickets:write"]);
+        state.runtime.start_queue();
+        let app = mcp_router(state.max_body).with_state(state.clone());
+
+        async fn post_mcp(
+            app: &Router,
+            tok: &str,
+            hdr_sid: Option<&str>,
+            payload: serde_json::Value,
+        ) -> (StatusCode, Option<String>, serde_json::Value) {
+            let mut b = Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .header("host", HOST)
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {tok}"))
+                .header("x-agent-id", "same-agent");
+            if let Some(s) = hdr_sid {
+                b = b.header(mcp::SESSION_HEADER, s);
+            }
+            let res = app
+                .clone()
+                .oneshot(b.body(Body::from(payload.to_string())).unwrap())
+                .await
+                .unwrap();
+            let status = res.status();
+            let sid = res
+                .headers()
+                .get(mcp::SESSION_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let bytes = res.into_body().collect().await.unwrap().to_bytes();
+            (
+                status,
+                sid,
+                serde_json::from_slice(&bytes).unwrap_or_default(),
+            )
+        }
+
+        let init = |id| serde_json::json!({"jsonrpc":"2.0","id":id,"method":"initialize","params":{"protocolVersion":"2025-06-18"}});
+        let (s1, h1, _) = post_mcp(&app, &tok, None, init(1)).await;
+        let (s2, h2, _) = post_mcp(&app, &tok, None, init(2)).await;
+        assert_eq!((s1, s2), (StatusCode::OK, StatusCode::OK));
+        let (h1, h2) = (h1.unwrap(), h2.unwrap());
+        assert_ne!(h1, h2);
+
+        // initialize alone does NOT pollute SQLite `mcp_sessions` with transport header rows
+        {
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            assert!(
+                mcp_studio_storage::mcp_sessions::get_session(
+                    conn.conn(),
+                    auth::default_workspace(),
+                    &h1,
+                )
+                .unwrap()
+                .is_none()
+            );
+        }
+
+        // Missing `session_id` on tools/call -> rejected 400 (-32602)
+        let (smiss, _, jmiss) = post_mcp(
+            &app,
+            &tok,
+            Some(&h1),
+            serde_json::json!({
+                "jsonrpc":"2.0","id":30,"method":"tools/call",
+                "params":{"name":"ticket.list","arguments":{}}
+            }),
+        )
+        .await;
+        assert_eq!(smiss, StatusCode::BAD_REQUEST);
+        assert_eq!(jmiss["error"]["code"], -32602);
+
+        // Passing `session_id: null` claims a fresh UUID v4 session and returns it in the response
+        let (_, _, jc) = post_mcp(&app, &tok, Some(&h1), serde_json::json!({
+            "jsonrpc":"2.0","id":3,"method":"tools/call",
+            "params":{"name":"ticket.create","arguments":{"session_id":null,"title":"Scoped","scope":["src/lib.rs"],"knowledge_refs":[".knowledges/plan.md"]}}
+        })).await;
+        let created_payload = serde_json::from_str::<serde_json::Value>(
+            jc["result"]["content"][0]["text"].as_str().unwrap(),
+        )
+        .unwrap();
+        let tid = created_payload["ticket_id"].as_str().unwrap().to_string();
+        let claimed_uuid = created_payload["session_id"].as_str().unwrap().to_string();
+        assert!(mcp_studio_storage::mcp_sessions::is_valid_uuid(
+            &claimed_uuid
+        ));
+        assert_eq!(jc["result"]["session_id"], claimed_uuid);
+
+        // Reuse explicit UUID (even across a brand new `initialize` header `h2`) -> stays same session!
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        let (_, _, jcl) = post_mcp(
+            &app,
+            &tok,
+            Some(&h2),
+            serde_json::json!({
+                "jsonrpc":"2.0","id":4,"method":"tools/call",
+                "params":{"name":"ticket.claim","arguments":{"session_id":uuid,"ticket_id":tid}}
+            }),
+        )
+        .await;
+        let cl = serde_json::from_str::<serde_json::Value>(
+            jcl["result"]["content"][0]["text"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cl["mcp_session_id"], uuid);
+        assert_eq!(cl["session_id"], uuid);
+
+        {
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            let rb = mcp_studio_storage::mcp_sessions::get_session(
+                conn.conn(),
+                auth::default_workspace(),
+                uuid,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                rb.session_source,
+                mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID
+            );
+            assert_eq!(
+                rb.idle_ttl_ms,
+                mcp_studio_storage::mcp_sessions::BODY_UUID_SESSION_IDLE_MS
+            );
+        }
+
+        // session.alias = "Sinta" persists on `uuid` across fresh handshakes
+        let (_, _, jal) = post_mcp(
+            &app,
+            &tok,
+            Some(&h1),
+            serde_json::json!({
+                "jsonrpc":"2.0","id":5,"method":"tools/call",
+                "params":{"name":"session.alias","arguments":{"session_id":uuid,"alias":"Sinta"}}
+            }),
+        )
+        .await;
+        let al = serde_json::from_str::<serde_json::Value>(
+            jal["result"]["content"][0]["text"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(al["alias"], "Sinta");
+
+        // Same agent on different session `claimed_uuid` cannot release ticket owned by `uuid`
+        let (_, _, jrel) = post_mcp(
+            &app,
+            &tok,
+            Some(&h2),
+            serde_json::json!({
+                "jsonrpc":"2.0","id":6,"method":"tools/call",
+                "params":{"name":"ticket.release","arguments":{"session_id":claimed_uuid,"ticket_id":tid,"reason":"hijack"}}
+            }),
+        )
+        .await;
+        assert_eq!(jrel["error"]["data"]["code"], "ticket_not_owned");
+
+        // Invalid non-UUID body `session_id` -> 400
+        let (sbad, _, _) = post_mcp(
+            &app,
+            &tok,
+            Some(&h1),
+            serde_json::json!({
+                "jsonrpc":"2.0","id":7,"method":"tools/call",
+                "params":{"name":"ticket.list","arguments":{"session_id":"bad-uuid"}}
+            }),
+        )
+        .await;
+        assert_eq!(sbad, StatusCode::BAD_REQUEST);
+
+        // Idle expiry on `uuid` -> janitor reopens ticket to `open`
+        {
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            conn.conn().execute(
+                "UPDATE mcp_sessions SET expires_at = 1 WHERE workspace_id = ?1 AND session_key = ?2",
+                params![auth::default_workspace(), uuid],
+            ).unwrap();
+        }
+        state.runtime.run_janitor_tick(now_ms()).unwrap();
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let t =
+            mcp_studio_storage::tickets::get_ticket(conn.conn(), auth::default_workspace(), &tid)
+                .unwrap()
+                .unwrap();
+        assert_eq!(t.state, "open");
+        assert!(t.owner_agent.is_none());
+        assert!(t.mcp_session_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn f10_http_batch_scope_guard_and_answer_char_truncation() {
+        // Token only has `tickets:read` and `tools:read` (no `tickets:write` or `virtual:write`).
+        let (state, tok) = bearer_state(&["tickets:read", "tools:read"]);
+        state.runtime.set_output_budgets(8_192, 512);
+        let tid = {
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            let long_desc = "x".repeat(640);
+            mcp_studio_storage::tickets::create_ticket_with_refs(
+                conn.conn(),
+                auth::default_workspace(),
+                "Truncation test ticket",
+                &long_desc,
+                r#"["src/lib.rs"]"#,
+                r#"[".knowledges/plan.md"]"#,
+                None,
+                10,
+            )
+            .unwrap()
+            .id
+        };
+        state.runtime.start_queue();
+        let app = mcp_router(state.max_body).with_state(state.clone());
+
+        async fn post_mcp(
+            app: &Router,
+            tok: &str,
+            hdr_sid: Option<&str>,
+            payload: serde_json::Value,
+        ) -> (StatusCode, Option<String>, serde_json::Value) {
+            let mut b = Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .header("host", HOST)
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {tok}"))
+                .header("x-agent-id", "batch-agent");
+            if let Some(s) = hdr_sid {
+                b = b.header(mcp::SESSION_HEADER, s);
+            }
+            let res = app
+                .clone()
+                .oneshot(b.body(Body::from(payload.to_string())).unwrap())
+                .await
+                .unwrap();
+            let status = res.status();
+            let sid = res
+                .headers()
+                .get(mcp::SESSION_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let bytes = res.into_body().collect().await.unwrap().to_bytes();
+            (
+                status,
+                sid,
+                serde_json::from_slice(&bytes).unwrap_or_default(),
+            )
+        }
+
+        let (_, sid, _) = post_mcp(
+            &app,
+            &tok,
+            None,
+            serde_json::json!({
+                "jsonrpc":"2.0","id":1,"method":"initialize",
+                "params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"c","version":"1"}}
+            }),
+        )
+        .await;
+        let h = sid.unwrap();
+
+        // 1. batch.exec containing `ticket.create` (requires `tickets:write`) must be denied 403 at HTTP boundary
+        let (st_denied, _, j_denied) = post_mcp(
+            &app,
+            &tok,
+            Some(&h),
+            serde_json::json!({
+                "jsonrpc":"2.0","id":2,"method":"tools/call",
+                "params":{
+                    "name":"batch.exec",
+                    "arguments":{
+                        "session_id":null,
+                        "steps":[
+                            { "name": "ticket.list", "arguments": {} },
+                            { "name": "ticket.create", "arguments": { "title": "blocked", "knowledge_refs": [".knowledges/x.md"] } }
+                        ]
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st_denied, StatusCode::FORBIDDEN);
+        assert_eq!(j_denied["error"]["data"]["code"], "forbidden");
+
+        // 2. Read-only batch.exec succeeds and respects `default_max_tool_answer_chars = 512` (min clamp)
+        let (st_ok, _, j_ok) = post_mcp(
+            &app,
+            &tok,
+            Some(&h),
+            serde_json::json!({
+                "jsonrpc":"2.0","id":3,"method":"tools/call",
+                "params":{
+                    "name":"batch.exec",
+                    "arguments":{
+                        "session_id":null,
+                        "return_only_final": false,
+                        "steps":[
+                            { "name": "ticket.list", "arguments": {} },
+                            { "name": "ticket.notices", "arguments": {} },
+                            { "name": "ticket.read", "arguments": { "ticket_id": tid } }
+                        ]
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st_ok, StatusCode::OK);
+        assert_eq!(j_ok["result"]["truncated"], true);
+        let text = j_ok["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.chars().count() <= 512);
+    }
+
+    #[tokio::test]
+    async fn mcp_notification_returns_202_empty_body_without_content_type() {
+        let (state, token) = bearer_state(&["tools:read"]);
+        let app = mcp_router(state.max_body).with_state(state);
+
+        let init_res = app
+            .clone()
+            .oneshot(request(Method::POST, "/mcp", Some(&token), None))
+            .await
+            .unwrap();
+        assert_eq!(init_res.status(), StatusCode::OK);
+        let sid = init_res
+            .headers()
+            .get(mcp::SESSION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_string();
+
+        let notif = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp")
+            .header("host", HOST)
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .header(mcp::SESSION_HEADER, &sid)
+            .body(Body::from(
+                r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            ))
+            .unwrap();
+        let res = app.oneshot(notif).await.unwrap();
+        assert_eq!(res.status(), StatusCode::ACCEPTED);
+        assert!(
+            res.headers().get("content-type").is_none(),
+            "202 Accepted must not include content-type header"
+        );
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        assert!(bytes.is_empty(), "202 Accepted must have an empty body");
+    }
+
+    #[tokio::test]
+    async fn mcp_trace_captures_headers_bodies_and_evicts_past_20() {
+        let (state, token) = bearer_state(&["tools:read"]);
+        let ws_id = auth::default_workspace().to_string();
+        let app = mcp_app_for_workspace(ws_id.clone(), state.clone());
+
+        // 1. Initialize request (seq 0)
+        let init_req = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp")
+            .header("host", HOST)
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .header("x-custom-client", "inspector-init")
+            .body(initialize_body())
+            .unwrap();
+        let init_res = app.clone().oneshot(init_req).await.unwrap();
+        assert_eq!(init_res.status(), StatusCode::OK);
+        let sid = init_res
+            .headers()
+            .get(mcp::SESSION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_string();
+
+        // 2. Send 24 ping requests (total = 25 requests -> oldest 5 must be evicted, keeping 20 newest)
+        for seq in 1..=24u32 {
+            let ping_req = Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .header("host", HOST)
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .header(mcp::SESSION_HEADER, &sid)
+                .header("x-test-seq", seq.to_string())
+                .body(Body::from(
+                    serde_json::json!({"jsonrpc":"2.0","id":seq + 1,"method":"ping"}).to_string(),
+                ))
+                .unwrap();
+            let res = app.clone().oneshot(ping_req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+        }
+
+        let traces = state.control.request_traces.recent(&ws_id);
+        assert_eq!(
+            traces.len(),
+            crate::logging::MAX_WORKSPACE_REQUEST_TRACES,
+            "trace store must retain at most 20 newest requests"
+        );
+
+        // Newest entry is seq 24; oldest retained entry is seq 5 (init + seq 1..=4 evicted)
+        let newest = &traces[0];
+        let oldest = &traces[traces.len() - 1];
+        assert_eq!(newest.method, "POST");
+        assert_eq!(newest.path, "/mcp");
+        assert_eq!(newest.rpc_method.as_deref(), Some("ping"));
+        assert_eq!(newest.status, 200);
+        assert!(
+            newest
+                .request_headers
+                .iter()
+                .any(|(k, v)| k == "x-test-seq" && v == "24"),
+            "newest trace must preserve received custom request headers"
+        );
+        assert!(
+            newest
+                .request_headers
+                .iter()
+                .any(|(k, v)| k == "authorization" && v == "Bearer [REDACTED]"),
+            "authorization header value must be redacted while keeping scheme"
+        );
+        assert!(
+            !newest
+                .request_headers
+                .iter()
+                .any(|(_, v)| v.contains(&token)),
+            "raw bearer token must never appear in captured headers"
+        );
+        assert!(
+            newest
+                .response_headers
+                .iter()
+                .any(|(k, v)| k == "content-type" && v.contains("application/json")),
+            "response headers must be captured"
+        );
+        assert!(newest.request_body.contains(r#""method": "ping""#));
+        assert!(newest.response_body.contains(r#""result""#));
+
+        assert!(
+            oldest
+                .request_headers
+                .iter()
+                .any(|(k, v)| k == "x-test-seq" && v == "5"),
+            "oldest retained entry must be seq 5 after 25 total requests"
+        );
+        assert!(
+            !traces.iter().any(|t| t
+                .request_headers
+                .iter()
+                .any(|(k, _)| k == "x-custom-client")),
+            "initial request must have been evicted once count exceeded 20"
+        );
+
+        state.control.request_traces.clear(&ws_id);
+        assert!(state.control.request_traces.recent(&ws_id).is_empty());
+    }
+
+    #[tokio::test]
+    async fn mcp_knowledge_write_requires_both_scope_and_session_delegation() {
+        let (state, token) = bearer_state(&["tools:read", "knowledges:read", "knowledges:write"]);
+        state.runtime.start_queue();
+        let proj = std::env::temp_dir().join(format!(
+            "mcp-studio-kw-proj-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(proj.join(".knowledges")).unwrap();
+        let ws_id = auth::default_workspace().to_string();
+        {
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            mcp_studio_storage::workspaces::update(
+                conn.conn(),
+                &ws_id,
+                &mcp_studio_storage::workspaces::WorkspacePatch {
+                    project_dir: Some(proj.to_string_lossy().into_owned()),
+                    ..Default::default()
+                },
+                now_ms(),
+            )
+            .unwrap();
+        }
+        let app = mcp_router(state.max_body).with_state(state.clone());
+
+        let init_res = app
+            .clone()
+            .oneshot(request(Method::POST, "/mcp", Some(&token), None))
+            .await
+            .unwrap();
+        assert_eq!(init_res.status(), StatusCode::OK);
+        let sid = init_res
+            .headers()
+            .get(mcp::SESSION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_string();
+
+        let kw_sid = "99999999-2222-4333-8444-555555555555";
+        let kw_payload = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "knowledge.write",
+                "arguments": { "session_id": kw_sid, "path": "notes.md", "content": "# Delegated\n" }
+            }
+        });
+
+        // 1. Token has knowledges:write, but session is NOT delegated -> 403 knowledge_write_not_delegated
+        let r_denied = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/mcp")
+                    .header("host", HOST)
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header(mcp::SESSION_HEADER, &sid)
+                    .body(Body::from(kw_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_denied.status(), StatusCode::FORBIDDEN);
+        let j_denied = json_body(r_denied).await;
+        assert_eq!(
+            j_denied["error"]["data"]["code"],
+            "knowledge_write_not_delegated"
+        );
+
+        // 2. Also blocked via batch.exec without session delegation
+        let batch_payload = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "batch.exec",
+                "arguments": {
+                    "session_id": kw_sid,
+                    "steps": [
+                        { "name": "knowledge.write", "arguments": { "path": "notes.md", "content": "# Batch\n" } }
+                    ]
+                }
+            }
+        });
+        let r_batch_denied = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/mcp")
+                    .header("host", HOST)
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header(mcp::SESSION_HEADER, &sid)
+                    .body(Body::from(batch_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_batch_denied.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            json_body(r_batch_denied).await["error"]["data"]["code"],
+            "knowledge_write_not_delegated"
+        );
+
+        // 3. Grant per-session delegation -> knowledge.write succeeds (200 OK)
+        {
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            mcp_studio_storage::mcp_sessions::set_knowledge_write_delegate(
+                conn.conn(),
+                &ws_id,
+                kw_sid,
+                true,
+                "user",
+                Some("operator"),
+                now_ms(),
+            )
+            .unwrap()
+            .unwrap();
+        }
+        let r_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/mcp")
+                    .header("host", HOST)
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header(mcp::SESSION_HEADER, &sid)
+                    .body(Body::from(kw_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_ok.status(), StatusCode::OK);
+        assert!(proj.join(".knowledges/notes.md").is_file());
+
+        // 4. Revoke delegation -> rejected again (403)
+        {
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            mcp_studio_storage::mcp_sessions::set_knowledge_write_delegate(
+                conn.conn(),
+                &ws_id,
+                kw_sid,
+                false,
+                "user",
+                Some("operator"),
+                now_ms(),
+            )
+            .unwrap()
+            .unwrap();
+        }
+        let r_revoked = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/mcp")
+                    .header("host", HOST)
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header(mcp::SESSION_HEADER, &sid)
+                    .body(Body::from(kw_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_revoked.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            json_body(r_revoked).await["error"]["data"]["code"],
+            "knowledge_write_not_delegated"
+        );
+
+        let _ = std::fs::remove_dir_all(&proj);
+    }
 }

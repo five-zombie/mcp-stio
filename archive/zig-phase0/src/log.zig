@@ -1,6 +1,6 @@
-//! Logging terstruktur: JSON Lines ke stderr, tanpa alokasi dinamis.
+//! Structured logging: JSON Lines to stderr, no dynamic allocation.
 //! Format: {"ts":"...","level":"info","msg":"...","<field>":...}
-//! Aturan: tidak pernah mengisi field dengan secret (lihat threat model T3).
+//! Rule: never put a secret into any field (see threat model T3).
 
 const std = @import("std");
 const jsonw = @import("jsonw.zig");
@@ -49,14 +49,14 @@ pub fn intField(name: []const u8, v: i64) Field {
     return .{ .name = name, .value = .{ .i = v } };
 }
 
-/// ISO-8601 UTC dari epoch ms; algoritma civil-from-days.
+/// ISO-8601 UTC from epoch ms; civil-from-days algorithm.
 pub fn writeIsoTimestamp(out: []u8, epoch_ms: i64) []const u8 {
     const secs = @divFloor(epoch_ms, 1000);
     const millis = @as(u32, @intCast(@mod(epoch_ms, 1000)));
     const days = @divFloor(secs, 86400);
     const secs_of_day = secs - days * 86400;
 
-    // civilFromDays (valid untuk tahun > 0)
+    // civilFromDays (valid for year > 0)
     const z = days + 719468;
     const era = @divFloor(z, 146097);
     const doe = z - era * 146097; // [0, 146096]
@@ -72,7 +72,7 @@ pub fn writeIsoTimestamp(out: []u8, epoch_ms: i64) []const u8 {
     const mm = @divFloor(@mod(secs_of_day, 3600), 60);
     const ss = @mod(secs_of_day, 60);
 
-    // Semua komponen positif — cetak sebagai unsigned agar tanpa tanda '+'.
+    // All components are positive — print as unsigned to avoid a '+' sign.
     const year_u: u32 = @intCast(year);
     const m_u: u8 = @intCast(m);
     const d_u: u8 = @intCast(d);
@@ -152,14 +152,14 @@ test "level parse" {
 
 test "iso timestamp" {
     var buf: [40]u8 = undefined;
-    // 2026-12-04T00:00:00Z = 1796342400 detik
+    // 2026-12-04T00:00:00Z = 1796342400 seconds
     const out = writeIsoTimestamp(&buf, 1796342400_000);
     try std.testing.expectEqualStrings("2026-12-04T00:00:00.000Z", out);
 }
 
-test "log line json valid" {
+test "log line is valid json" {
     const ctx = iox.Ctx.init(std.testing.io);
     var lg = Logger.init(ctx, .debug);
     lg.info("hello", &.{ field("ws", "main"), intField("port", 8787) });
-    // Tidak ada assert; yang penting tidak crash dan format terkomposisi.
+    // No assert; the important thing is that it does not crash and the format composes.
 }

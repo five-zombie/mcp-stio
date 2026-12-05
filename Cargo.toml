@@ -16,15 +16,21 @@ license = "Apache-2.0"
 # async / http
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"] }
 axum = { version = "0.8", features = ["http1"] }
-# serialisasi
+# serialization
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # storage
 rusqlite = { version = "0.41", features = ["bundled", "backup"] }
-# kripto (RustCrypto)
+# cryptography (RustCrypto)
+argon2 = "0.5"
 chacha20poly1305 = "0.10"
+sha2 = "0.10"
 rand = "0.9"
 hex = "0.4"
 zeroize = "1"
+# OAuth resource server (F3c): JWT verification (JWKS) + JWKS fetch.
+jsonwebtoken = "9"
+ureq = "2"
 # util
 
 [profile.release]

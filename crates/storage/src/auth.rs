@@ -1,0 +1,1124 @@
+//! Auth workspace (F3c): bearer token (T-3.4) + konfigurasi OAuth resource
+//! server (T-3.5/T-3.11).
+//!
+//! Tokens are stored as `SHA-256(token + pepper)` + `prefix`; the raw token
+//! is never stored. Scopes are validated against a fixed allowlist — no hidden
+//! wildcards and no admin scope for workspace tokens.
+
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::db::DbError;
+use crate::tickets::new_id;
+
+/// Static scopes allowed for workspace tokens (D28; accounts-auth.md §Bearer).
+/// Legacy scope `tools:write` is removed and migrated to `virtual:write`.
+pub const ALLOWED_SCOPES: &[&str] = &[
+    "tools:read",
+    "tools:job",
+    "virtual:write",
+    "proxy:write",
+    "tickets:read",
+    "tickets:write",
+    "knowledges:read",
+    "knowledges:write",
+    "queue:read",
+    "metrics:read",
+];
+
+#[derive(Debug)]
+pub enum AuthError {
+    Db(DbError),
+    InvalidScope(String),
+    TokenNotFound,
+    TokenExpired,
+    TokenRevoked,
+}
+
+impl std::fmt::Display for AuthError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AuthError::Db(e) => write!(f, "{e}"),
+            AuthError::InvalidScope(s) => write!(f, "unknown scope: {s}"),
+            AuthError::TokenNotFound => write!(f, "token not found"),
+            AuthError::TokenExpired => write!(f, "token expired"),
+            AuthError::TokenRevoked => write!(f, "token already revoked"),
+        }
+    }
+}
+
+impl From<DbError> for AuthError {
+    fn from(e: DbError) -> Self {
+        AuthError::Db(e)
+    }
+}
+
+fn from_db(e: rusqlite::Error) -> AuthError {
+    AuthError::Db(crate::db::map_sql_err(e, "auth"))
+}
+
+/// `SHA-256(token + pepper)` — the pepper prevents precomputation against random
+/// tokens and is not stored alongside the token.
+pub fn hash_token(raw: &str, pepper: &[u8]) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(raw.as_bytes());
+    h.update(pepper);
+    h.finalize().to_vec()
+}
+
+/// Derive a token-specific pepper from the master key (domain separation; the master key
+/// is never used directly for token hashing).
+pub fn derive_pepper(master_key: &[u8]) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(master_key);
+    h.update(b"mcp-studio:token-pepper:v1");
+    h.finalize().to_vec()
+}
+
+/// Create (plaintext, prefix). The plaintext is returned only once.
+pub fn generate_token() -> (String, String) {
+    use rand::RngCore;
+    let mut bytes = [0u8; 20];
+    rand::rng().fill_bytes(&mut bytes);
+    let body = hex::encode(bytes);
+    let prefix = format!("mcs_{}", &body[..8]);
+    let plaintext = format!("{prefix}_{}", &body[8..]);
+    (plaintext, prefix)
+}
+
+/// True when a scope follows the safe dynamic format `cmd:{execution_name}` (D28).
+pub fn is_valid_cmd_scope(scope: &str) -> bool {
+    let Some(cmd) = scope.strip_prefix("cmd:") else {
+        return false;
+    };
+    if cmd.is_empty() || cmd.len() > 64 || cmd == "." || cmd == ".." {
+        return false;
+    }
+    cmd.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Validate + dedupe scopes; error if any scope is unknown.
+pub fn normalize_scopes(scopes: &[String]) -> Result<Vec<String>, AuthError> {
+    let mut out: Vec<String> = Vec::new();
+    for s in scopes {
+        let s = s.trim();
+        if !ALLOWED_SCOPES.contains(&s) && !is_valid_cmd_scope(s) {
+            return Err(AuthError::InvalidScope(s.to_string()));
+        }
+        if !out.iter().any(|x| x == s) {
+            out.push(s.to_string());
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone)]
+pub struct ApiToken {
+    pub id: String,
+    pub workspace_id: String,
+    pub prefix: String,
+    pub scopes: Vec<String>,
+    pub expires_at: Option<i64>,
+    pub last_used_at: Option<i64>,
+    pub revoked_at: Option<i64>,
+    pub created_at: i64,
+}
+
+#[derive(Debug)]
+pub struct CreatedToken {
+    pub token: ApiToken,
+    /// Plaintext; may only appear in the create/rotate response.
+    pub plaintext: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct TokenPrincipal {
+    pub token_id: String,
+    pub workspace_id: String,
+    pub prefix: String,
+    pub scopes: Vec<String>,
+}
+
+fn scopes_json(scopes: &[String]) -> String {
+    serde_json::to_string(scopes).unwrap_or_else(|_| "[]".to_string())
+}
+
+fn scopes_parse(raw: &str) -> Vec<String> {
+    serde_json::from_str::<Vec<String>>(raw).unwrap_or_default()
+}
+
+/// True when the principal has `scope`.
+/// Per D28, `virtual:write` automatically inherits the `tools:read` permission.
+pub fn has_scope(scopes: &[String], scope: &str) -> bool {
+    if scopes.iter().any(|s| s == scope) {
+        return true;
+    }
+    if scope == "tools:read" && scopes.iter().any(|s| s == "virtual:write") {
+        return true;
+    }
+    false
+}
+
+pub fn create_token(
+    conn: &Connection,
+    workspace_id: &str,
+    scopes: &[String],
+    expires_at: Option<i64>,
+    now: i64,
+    pepper: &[u8],
+) -> Result<CreatedToken, AuthError> {
+    let scopes = normalize_scopes(scopes)?;
+    let (plaintext, prefix) = generate_token();
+    let id = new_id("tok");
+    conn.execute(
+        "INSERT INTO api_tokens
+           (id, workspace_id, token_hash, prefix, scopes_json, expires_at, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            id,
+            workspace_id,
+            hash_token(&plaintext, pepper),
+            prefix,
+            scopes_json(&scopes),
+            expires_at,
+            now
+        ],
+    )
+    .map_err(from_db)?;
+    Ok(CreatedToken {
+        token: ApiToken {
+            id,
+            workspace_id: workspace_id.to_string(),
+            prefix,
+            scopes,
+            expires_at,
+            last_used_at: None,
+            revoked_at: None,
+            created_at: now,
+        },
+        plaintext,
+    })
+}
+
+pub fn list_tokens(conn: &Connection, workspace_id: &str) -> Result<Vec<ApiToken>, AuthError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, workspace_id, prefix, scopes_json, expires_at, last_used_at,
+                    revoked_at, created_at
+               FROM api_tokens WHERE workspace_id = ?1
+              ORDER BY created_at DESC",
+        )
+        .map_err(from_db)?;
+    let rows = stmt
+        .query_map(params![workspace_id], |r| {
+            Ok(ApiToken {
+                id: r.get(0)?,
+                workspace_id: r.get(1)?,
+                prefix: r.get(2)?,
+                scopes: scopes_parse(&r.get::<_, String>(3)?),
+                expires_at: r.get(4)?,
+                last_used_at: r.get(5)?,
+                revoked_at: r.get(6)?,
+                created_at: r.get(7)?,
+            })
+        })
+        .map_err(from_db)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(from_db)?);
+    }
+    Ok(out)
+}
+
+pub fn verify_token(
+    conn: &Connection,
+    raw: &str,
+    now: i64,
+    pepper: &[u8],
+) -> Result<TokenPrincipal, AuthError> {
+    let hash = hash_token(raw, pepper);
+    let found = conn
+        .query_row(
+            "SELECT id, workspace_id, prefix, scopes_json, expires_at, revoked_at
+               FROM api_tokens WHERE token_hash = ?1",
+            params![hash],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<i64>>(4)?,
+                    r.get::<_, Option<i64>>(5)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(from_db)?;
+
+    let Some((id, workspace_id, prefix, scopes, expires_at, revoked_at)) = found else {
+        return Err(AuthError::TokenNotFound);
+    };
+    if revoked_at.is_some() {
+        return Err(AuthError::TokenRevoked);
+    }
+    if expires_at.is_some_and(|e| e <= now) {
+        return Err(AuthError::TokenExpired);
+    }
+    conn.execute(
+        "UPDATE api_tokens SET last_used_at = ?2 WHERE id = ?1",
+        params![id, now],
+    )
+    .map_err(from_db)?;
+    Ok(TokenPrincipal {
+        token_id: id,
+        workspace_id,
+        prefix,
+        scopes: scopes_parse(&scopes),
+    })
+}
+
+pub fn revoke_token(conn: &Connection, id: &str, now: i64) -> Result<bool, AuthError> {
+    let n = conn
+        .execute(
+            "UPDATE api_tokens SET revoked_at = ?2 WHERE id = ?1 AND revoked_at IS NULL",
+            params![id, now],
+        )
+        .map_err(from_db)?;
+    Ok(n > 0)
+}
+
+/// Rotation: revoke the old token + create a new token with the same scope/expiry, in
+/// a single transaction so no token is lost in between.
+pub fn rotate_token(
+    conn: &Connection,
+    id: &str,
+    now: i64,
+    pepper: &[u8],
+) -> Result<CreatedToken, AuthError> {
+    let found = conn
+        .query_row(
+            "SELECT workspace_id, scopes_json, expires_at FROM api_tokens
+              WHERE id = ?1 AND revoked_at IS NULL",
+            params![id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(from_db)?;
+    let Some((workspace_id, scopes, expires_at)) = found else {
+        return Err(AuthError::TokenNotFound);
+    };
+
+    conn.execute_batch("BEGIN IMMEDIATE;").map_err(from_db)?;
+    let result = (|| -> Result<CreatedToken, AuthError> {
+        if !revoke_token(conn, id, now)? {
+            return Err(AuthError::TokenRevoked);
+        }
+        create_token(
+            conn,
+            &workspace_id,
+            &scopes_parse(&scopes),
+            expires_at,
+            now,
+            pepper,
+        )
+    })();
+    match result {
+        Ok(t) => {
+            conn.execute_batch("COMMIT;").map_err(from_db)?;
+            Ok(t)
+        }
+        Err(e) => {
+            // Best-effort rollback: the transaction auto-aborts if a statement fails;
+            // a second rollback failure adds no information.
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
+}
+
+pub fn purge_expired_tokens(conn: &Connection, now: i64) -> Result<usize, AuthError> {
+    let n = conn
+        .execute(
+            "DELETE FROM api_tokens WHERE expires_at IS NOT NULL AND expires_at <= ?1",
+            params![now],
+        )
+        .map_err(from_db)?;
+    Ok(n)
+}
+
+/// Workspace auth mode (`bearer`/`oauth`/`none`); None if the workspace does not exist.
+pub fn workspace_auth_mode(
+    conn: &Connection,
+    workspace_id: &str,
+) -> Result<Option<String>, AuthError> {
+    conn.query_row(
+        "SELECT auth_mode FROM workspaces WHERE id = ?1",
+        params![workspace_id],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(from_db)
+}
+
+// ---------------------------------------------------------------- oauth config
+
+#[derive(Debug, Clone)]
+pub struct OAuthConfig {
+    pub workspace_id: String,
+    pub issuer: String,
+    pub client_id: Option<String>,
+    pub scopes: Vec<String>,
+    pub audience: Option<String>,
+    pub resource: Option<String>,
+    pub pkce_required: bool,
+    pub jwks_cache_ttl_ms: i64,
+    pub introspection: bool,
+    pub updated_at: i64,
+}
+
+pub fn upsert_oauth_config(
+    conn: &Connection,
+    cfg: &OAuthConfig,
+    now: i64,
+) -> Result<(), AuthError> {
+    conn.execute(
+        "INSERT INTO workspace_oauth_config
+           (workspace_id, issuer, client_id, scopes_json, audience, resource,
+            pkce_required, jwks_cache_ttl_ms, introspection, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ON CONFLICT(workspace_id) DO UPDATE SET
+            issuer = excluded.issuer,
+            client_id = excluded.client_id,
+            scopes_json = excluded.scopes_json,
+            audience = excluded.audience,
+            resource = excluded.resource,
+            pkce_required = excluded.pkce_required,
+            jwks_cache_ttl_ms = excluded.jwks_cache_ttl_ms,
+            introspection = excluded.introspection,
+            updated_at = excluded.updated_at",
+        params![
+            cfg.workspace_id,
+            cfg.issuer,
+            cfg.client_id,
+            scopes_json(&cfg.scopes),
+            cfg.audience,
+            cfg.resource,
+            i64::from(cfg.pkce_required),
+            cfg.jwks_cache_ttl_ms,
+            i64::from(cfg.introspection),
+            now
+        ],
+    )
+    .map_err(from_db)?;
+    Ok(())
+}
+
+pub fn get_oauth_config(
+    conn: &Connection,
+    workspace_id: &str,
+) -> Result<Option<OAuthConfig>, AuthError> {
+    conn.query_row(
+        "SELECT workspace_id, issuer, client_id, scopes_json, audience, resource,
+                pkce_required, jwks_cache_ttl_ms, introspection, updated_at
+           FROM workspace_oauth_config WHERE workspace_id = ?1",
+        params![workspace_id],
+        |r| {
+            Ok(OAuthConfig {
+                workspace_id: r.get(0)?,
+                issuer: r.get(1)?,
+                client_id: r.get(2)?,
+                scopes: scopes_parse(&r.get::<_, String>(3)?),
+                audience: r.get(4)?,
+                resource: r.get(5)?,
+                pkce_required: r.get::<_, i64>(6)? != 0,
+                jwks_cache_ttl_ms: r.get(7)?,
+                introspection: r.get::<_, i64>(8)? != 0,
+                updated_at: r.get(9)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(from_db)
+}
+
+pub fn delete_oauth_config(conn: &Connection, workspace_id: &str) -> Result<bool, AuthError> {
+    let n = conn
+        .execute(
+            "DELETE FROM workspace_oauth_config WHERE workspace_id = ?1",
+            params![workspace_id],
+        )
+        .map_err(from_db)?;
+    Ok(n > 0)
+}
+
+// ---------------------------------------------------------------- OAuth 2.1 DCR & Authorization Server store
+
+#[derive(Debug, Clone)]
+pub struct DynamicOAuthClient {
+    pub client_id: String,
+    pub workspace_id: String,
+    pub client_name: String,
+    pub redirect_uris: Vec<String>,
+    pub grant_types: Vec<String>,
+    pub response_types: Vec<String>,
+    pub token_endpoint_auth_method: String,
+    pub scopes: Vec<String>,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+}
+
+pub struct NewDynamicOAuthClient<'a> {
+    pub workspace_id: &'a str,
+    pub client_name: &'a str,
+    pub redirect_uris: &'a [String],
+    pub grant_types: &'a [String],
+    pub response_types: &'a [String],
+    pub token_endpoint_auth_method: &'a str,
+    pub client_secret_hash: Option<&'a [u8]>,
+    pub scopes: &'a [String],
+    pub now: i64,
+}
+
+pub fn generate_dcr_client_id() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 16];
+    rand::rng().fill_bytes(&mut bytes);
+    format!("dcr_{}", hex::encode(bytes))
+}
+
+pub fn create_dynamic_client(
+    conn: &Connection,
+    spec: &NewDynamicOAuthClient<'_>,
+) -> Result<DynamicOAuthClient, AuthError> {
+    let client_id = generate_dcr_client_id();
+    conn.execute(
+        "INSERT INTO oauth_dynamic_clients
+           (client_id, workspace_id, client_name, redirect_uris_json, grant_types_json,
+            response_types_json, token_endpoint_auth_method, client_secret_hash, scopes_json, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            client_id,
+            spec.workspace_id,
+            spec.client_name,
+            scopes_json(spec.redirect_uris),
+            scopes_json(spec.grant_types),
+            scopes_json(spec.response_types),
+            spec.token_endpoint_auth_method,
+            spec.client_secret_hash,
+            scopes_json(spec.scopes),
+            spec.now,
+        ],
+    )
+    .map_err(from_db)?;
+
+    Ok(DynamicOAuthClient {
+        client_id,
+        workspace_id: spec.workspace_id.to_string(),
+        client_name: spec.client_name.to_string(),
+        redirect_uris: spec.redirect_uris.to_vec(),
+        grant_types: spec.grant_types.to_vec(),
+        response_types: spec.response_types.to_vec(),
+        token_endpoint_auth_method: spec.token_endpoint_auth_method.to_string(),
+        scopes: spec.scopes.to_vec(),
+        created_at: spec.now,
+        last_used_at: None,
+    })
+}
+
+pub fn get_dynamic_client(
+    conn: &Connection,
+    workspace_id: &str,
+    client_id: &str,
+) -> Result<Option<DynamicOAuthClient>, AuthError> {
+    conn.query_row(
+        "SELECT client_id, workspace_id, client_name, redirect_uris_json, grant_types_json,
+                response_types_json, token_endpoint_auth_method, scopes_json, created_at, last_used_at
+           FROM oauth_dynamic_clients
+          WHERE workspace_id = ?1 AND client_id = ?2",
+        params![workspace_id, client_id],
+        |r| {
+            Ok(DynamicOAuthClient {
+                client_id: r.get(0)?,
+                workspace_id: r.get(1)?,
+                client_name: r.get(2)?,
+                redirect_uris: scopes_parse(&r.get::<_, String>(3)?),
+                grant_types: scopes_parse(&r.get::<_, String>(4)?),
+                response_types: scopes_parse(&r.get::<_, String>(5)?),
+                token_endpoint_auth_method: r.get(6)?,
+                scopes: scopes_parse(&r.get::<_, String>(7)?),
+                created_at: r.get(8)?,
+                last_used_at: r.get(9)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(from_db)
+}
+
+pub fn list_dynamic_clients(
+    conn: &Connection,
+    workspace_id: &str,
+) -> Result<Vec<DynamicOAuthClient>, AuthError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT client_id, workspace_id, client_name, redirect_uris_json, grant_types_json,
+                    response_types_json, token_endpoint_auth_method, scopes_json, created_at, last_used_at
+               FROM oauth_dynamic_clients
+              WHERE workspace_id = ?1
+              ORDER BY created_at DESC",
+        )
+        .map_err(from_db)?;
+    let rows = stmt
+        .query_map(params![workspace_id], |r| {
+            Ok(DynamicOAuthClient {
+                client_id: r.get(0)?,
+                workspace_id: r.get(1)?,
+                client_name: r.get(2)?,
+                redirect_uris: scopes_parse(&r.get::<_, String>(3)?),
+                grant_types: scopes_parse(&r.get::<_, String>(4)?),
+                response_types: scopes_parse(&r.get::<_, String>(5)?),
+                token_endpoint_auth_method: r.get(6)?,
+                scopes: scopes_parse(&r.get::<_, String>(7)?),
+                created_at: r.get(8)?,
+                last_used_at: r.get(9)?,
+            })
+        })
+        .map_err(from_db)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(from_db)?);
+    }
+    Ok(out)
+}
+
+pub fn delete_dynamic_client(
+    conn: &Connection,
+    workspace_id: &str,
+    client_id: &str,
+) -> Result<bool, AuthError> {
+    conn.execute(
+        "UPDATE oauth_refresh_tokens SET revoked_at = 1
+          WHERE workspace_id = ?1 AND client_id = ?2 AND revoked_at IS NULL",
+        params![workspace_id, client_id],
+    )
+    .map_err(from_db)?;
+    let n = conn
+        .execute(
+            "DELETE FROM oauth_dynamic_clients WHERE workspace_id = ?1 AND client_id = ?2",
+            params![workspace_id, client_id],
+        )
+        .map_err(from_db)?;
+    Ok(n > 0)
+}
+
+pub fn touch_dynamic_client(
+    conn: &Connection,
+    workspace_id: &str,
+    client_id: &str,
+    now: i64,
+) -> Result<(), AuthError> {
+    conn.execute(
+        "UPDATE oauth_dynamic_clients SET last_used_at = ?3
+          WHERE workspace_id = ?1 AND client_id = ?2",
+        params![workspace_id, client_id, now],
+    )
+    .map_err(from_db)?;
+    Ok(())
+}
+
+pub fn verify_dynamic_client_secret(
+    conn: &Connection,
+    workspace_id: &str,
+    client_id: &str,
+    secret: Option<&str>,
+    pepper: &[u8],
+) -> Result<bool, AuthError> {
+    let stored: Option<Option<Vec<u8>>> = conn
+        .query_row(
+            "SELECT client_secret_hash FROM oauth_dynamic_clients
+              WHERE workspace_id = ?1 AND client_id = ?2",
+            params![workspace_id, client_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(from_db)?;
+    let Some(maybe_hash) = stored else {
+        return Ok(false);
+    };
+    match maybe_hash {
+        None => Ok(true),
+        Some(expected) => {
+            let Some(raw) = secret else {
+                return Ok(false);
+            };
+            let actual = hash_token(raw, pepper);
+            if actual.len() != expected.len() {
+                return Ok(false);
+            }
+            let mut diff = 0u8;
+            for (a, b) in actual.iter().zip(expected.iter()) {
+                diff |= a ^ b;
+            }
+            Ok(diff == 0)
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AuthCodeRecord {
+    pub workspace_id: String,
+    pub client_id: String,
+    pub user_id: i64,
+    pub redirect_uri: String,
+    pub code_challenge: String,
+    pub code_challenge_method: String,
+    pub scopes: Vec<String>,
+    pub resource: Option<String>,
+}
+
+pub struct NewAuthCode<'a> {
+    pub raw_code: &'a str,
+    pub workspace_id: &'a str,
+    pub client_id: &'a str,
+    pub user_id: i64,
+    pub redirect_uri: &'a str,
+    pub code_challenge: &'a str,
+    pub code_challenge_method: &'a str,
+    pub scopes: &'a [String],
+    pub resource: Option<&'a str>,
+    pub expires_at: i64,
+    pub now: i64,
+    pub pepper: &'a [u8],
+}
+
+pub fn store_auth_code(conn: &Connection, spec: &NewAuthCode<'_>) -> Result<(), AuthError> {
+    conn.execute(
+        "DELETE FROM oauth_auth_codes WHERE expires_at <= ?1",
+        params![spec.now],
+    )
+    .map_err(from_db)?;
+    let hash = hash_token(spec.raw_code, spec.pepper);
+    conn.execute(
+        "INSERT INTO oauth_auth_codes
+           (code_hash, workspace_id, client_id, user_id, redirect_uri, code_challenge,
+            code_challenge_method, scopes_json, resource, expires_at, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            hash,
+            spec.workspace_id,
+            spec.client_id,
+            spec.user_id,
+            spec.redirect_uri,
+            spec.code_challenge,
+            spec.code_challenge_method,
+            scopes_json(spec.scopes),
+            spec.resource,
+            spec.expires_at,
+            spec.now,
+        ],
+    )
+    .map_err(from_db)?;
+    Ok(())
+}
+
+/// Atomically consume a single-use authorization code. If replayed after use,
+/// revokes refresh tokens issued for that `(workspace_id, client_id)` per OAuth 2.1.
+pub fn consume_auth_code(
+    conn: &Connection,
+    workspace_id: &str,
+    raw_code: &str,
+    now: i64,
+    pepper: &[u8],
+) -> Result<Option<AuthCodeRecord>, AuthError> {
+    let hash = hash_token(raw_code, pepper);
+    let row = conn
+        .query_row(
+            "SELECT workspace_id, client_id, user_id, redirect_uri, code_challenge,
+                    code_challenge_method, scopes_json, resource, expires_at, used_at
+               FROM oauth_auth_codes
+              WHERE code_hash = ?1 AND workspace_id = ?2",
+            params![hash, workspace_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, i64>(8)?,
+                    r.get::<_, Option<i64>>(9)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(from_db)?;
+
+    let Some((
+        ws_id,
+        client_id,
+        user_id,
+        redirect_uri,
+        code_challenge,
+        code_challenge_method,
+        scopes_raw,
+        resource,
+        expires_at,
+        used_at,
+    )) = row
+    else {
+        return Ok(None);
+    };
+
+    if used_at.is_some() {
+        conn.execute(
+            "UPDATE oauth_refresh_tokens SET revoked_at = ?3
+              WHERE workspace_id = ?1 AND client_id = ?2 AND revoked_at IS NULL",
+            params![ws_id, client_id, now],
+        )
+        .map_err(from_db)?;
+        return Ok(None);
+    }
+
+    if expires_at <= now {
+        return Ok(None);
+    }
+
+    let updated = conn
+        .execute(
+            "UPDATE oauth_auth_codes SET used_at = ?2 WHERE code_hash = ?1 AND used_at IS NULL",
+            params![hash, now],
+        )
+        .map_err(from_db)?;
+    if updated == 0 {
+        return Ok(None);
+    }
+
+    Ok(Some(AuthCodeRecord {
+        workspace_id: ws_id,
+        client_id,
+        user_id,
+        redirect_uri,
+        code_challenge,
+        code_challenge_method,
+        scopes: scopes_parse(&scopes_raw),
+        resource,
+    }))
+}
+
+#[derive(Debug, Clone)]
+pub struct RefreshTokenRecord {
+    pub workspace_id: String,
+    pub client_id: String,
+    pub user_id: i64,
+    pub scopes: Vec<String>,
+    pub resource: Option<String>,
+}
+
+pub struct NewRefreshToken<'a> {
+    pub raw_token: &'a str,
+    pub workspace_id: &'a str,
+    pub client_id: &'a str,
+    pub user_id: i64,
+    pub scopes: &'a [String],
+    pub resource: Option<&'a str>,
+    pub expires_at: i64,
+    pub now: i64,
+    pub pepper: &'a [u8],
+}
+
+pub fn store_refresh_token(conn: &Connection, tok: &NewRefreshToken<'_>) -> Result<(), AuthError> {
+    let hash = hash_token(tok.raw_token, tok.pepper);
+    conn.execute(
+        "INSERT INTO oauth_refresh_tokens
+           (token_hash, workspace_id, client_id, user_id, scopes_json, resource, expires_at, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            hash,
+            tok.workspace_id,
+            tok.client_id,
+            tok.user_id,
+            scopes_json(tok.scopes),
+            tok.resource,
+            tok.expires_at,
+            tok.now,
+        ],
+    )
+    .map_err(from_db)?;
+    Ok(())
+}
+
+/// Rotate an active refresh token (single-use; replay revokes all tokens for the client).
+pub fn consume_refresh_token(
+    conn: &Connection,
+    workspace_id: &str,
+    raw_token: &str,
+    now: i64,
+    pepper: &[u8],
+) -> Result<Option<RefreshTokenRecord>, AuthError> {
+    let hash = hash_token(raw_token, pepper);
+    let row = conn
+        .query_row(
+            "SELECT workspace_id, client_id, user_id, scopes_json, resource, expires_at, revoked_at
+               FROM oauth_refresh_tokens
+              WHERE token_hash = ?1 AND workspace_id = ?2",
+            params![hash, workspace_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, Option<i64>>(6)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(from_db)?;
+
+    let Some((ws_id, client_id, user_id, scopes_raw, resource, expires_at, revoked_at)) = row
+    else {
+        return Ok(None);
+    };
+
+    if revoked_at.is_some() {
+        conn.execute(
+            "UPDATE oauth_refresh_tokens SET revoked_at = ?3
+              WHERE workspace_id = ?1 AND client_id = ?2 AND revoked_at IS NULL",
+            params![ws_id, client_id, now],
+        )
+        .map_err(from_db)?;
+        return Ok(None);
+    }
+
+    if expires_at <= now {
+        return Ok(None);
+    }
+
+    let updated = conn
+        .execute(
+            "UPDATE oauth_refresh_tokens SET revoked_at = ?2 WHERE token_hash = ?1 AND revoked_at IS NULL",
+            params![hash, now],
+        )
+        .map_err(from_db)?;
+    if updated == 0 {
+        return Ok(None);
+    }
+
+    Ok(Some(RefreshTokenRecord {
+        workspace_id: ws_id,
+        client_id,
+        user_id,
+        scopes: scopes_parse(&scopes_raw),
+        resource,
+    }))
+}
+
+pub fn revoke_refresh_token(
+    conn: &Connection,
+    workspace_id: &str,
+    raw_token: &str,
+    now: i64,
+    pepper: &[u8],
+) -> Result<bool, AuthError> {
+    let hash = hash_token(raw_token, pepper);
+    let n = conn
+        .execute(
+            "UPDATE oauth_refresh_tokens SET revoked_at = ?3
+              WHERE token_hash = ?1 AND workspace_id = ?2 AND revoked_at IS NULL",
+            params![hash, workspace_id, now],
+        )
+        .map_err(from_db)?;
+    Ok(n > 0)
+}
+
+// ---------------------------------------------------------------- tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PEPPER: &[u8] = b"test-pepper";
+
+    fn conn() -> (std::path::PathBuf, Connection) {
+        let dir = std::env::temp_dir().join(format!(
+            "mcp-studio-auth-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("t.db");
+        let db = crate::db::Db::open(&db_path).unwrap();
+        crate::db::migrate(&db, &db_path, &dir.join("b"), 1).unwrap();
+        crate::db::seed_dev_workspace(db.conn()).unwrap();
+        (dir, rusqlite::Connection::open(&db_path).unwrap())
+    }
+
+    fn dev_ws() -> &'static str {
+        crate::tickets::DEFAULT_WORKSPACE
+    }
+
+    #[test]
+    fn token_create_use_revoke() {
+        let (dir, c) = conn();
+        let scopes = vec!["tools:read".to_string(), "tickets:write".to_string()];
+        let created = create_token(&c, dev_ws(), &scopes, None, 100, PEPPER).unwrap();
+        assert!(created.plaintext.starts_with("mcs_"));
+        assert!(created.token.prefix.starts_with("mcs_"));
+
+        let p = verify_token(&c, &created.plaintext, 200, PEPPER).unwrap();
+        assert_eq!(p.token_id, created.token.id);
+        assert_eq!(p.scopes, scopes);
+
+        // fake token is rejected
+        assert!(matches!(
+            verify_token(&c, "mcs_fake_not-found", 200, PEPPER),
+            Err(AuthError::TokenNotFound)
+        ));
+
+        assert!(revoke_token(&c, &created.token.id, 300).unwrap());
+        assert!(matches!(
+            verify_token(&c, &created.plaintext, 400, PEPPER),
+            Err(AuthError::TokenRevoked)
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn expired_token_rejected() {
+        let (dir, c) = conn();
+        let created = create_token(
+            &c,
+            dev_ws(),
+            &["tools:read".to_string()],
+            Some(500),
+            100,
+            PEPPER,
+        )
+        .unwrap();
+        assert!(matches!(
+            verify_token(&c, &created.plaintext, 600, PEPPER),
+            Err(AuthError::TokenExpired)
+        ));
+        assert!(verify_token(&c, &created.plaintext, 400, PEPPER).is_ok());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn unknown_scope_rejected() {
+        let (dir, c) = conn();
+        let err = create_token(&c, dev_ws(), &["admin".to_string()], None, 1, PEPPER).unwrap_err();
+        assert!(matches!(err, AuthError::InvalidScope(_)));
+        let legacy =
+            create_token(&c, dev_ws(), &["tools:write".to_string()], None, 1, PEPPER).unwrap_err();
+        assert!(matches!(legacy, AuthError::InvalidScope(_)));
+        let bad_cmd =
+            create_token(&c, dev_ws(), &["cmd:../sh".to_string()], None, 1, PEPPER).unwrap_err();
+        assert!(matches!(bad_cmd, AuthError::InvalidScope(_)));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn scope_d28_inheritance_and_dynamic_cmd() {
+        let scopes = vec![
+            "virtual:write".to_string(),
+            "tools:job".to_string(),
+            "cmd:cargo".to_string(),
+            "knowledges:read".to_string(),
+        ];
+        let norm = normalize_scopes(&scopes).unwrap();
+        assert_eq!(norm.len(), 4);
+        assert!(has_scope(&norm, "virtual:write"));
+        assert!(has_scope(&norm, "tools:read"));
+        assert!(has_scope(&norm, "tools:job"));
+        assert!(has_scope(&norm, "cmd:cargo"));
+        assert!(!has_scope(&norm, "proxy:write"));
+    }
+
+    #[test]
+    fn rotation_revokes_old_creates_new() {
+        let (dir, c) = conn();
+        let created =
+            create_token(&c, dev_ws(), &["tools:read".to_string()], None, 100, PEPPER).unwrap();
+        let rotated = rotate_token(&c, &created.token.id, 200, PEPPER).unwrap();
+        assert_ne!(rotated.plaintext, created.plaintext);
+        assert!(verify_token(&c, &created.plaintext, 200, PEPPER).is_err());
+        assert!(verify_token(&c, &rotated.plaintext, 200, PEPPER).is_ok());
+        // scope ikut terbawa
+        assert_eq!(rotated.token.scopes, vec!["tools:read".to_string()]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn list_and_purge() {
+        let (dir, c) = conn();
+        create_token(&c, dev_ws(), &[], Some(10), 1, PEPPER).unwrap();
+        create_token(&c, dev_ws(), &[], None, 2, PEPPER).unwrap();
+        assert_eq!(list_tokens(&c, dev_ws()).unwrap().len(), 2);
+        assert_eq!(purge_expired_tokens(&c, 100).unwrap(), 1);
+        assert_eq!(list_tokens(&c, dev_ws()).unwrap().len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn oauth_config_upsert_get_delete() {
+        let (dir, c) = conn();
+        let cfg = OAuthConfig {
+            workspace_id: dev_ws().to_string(),
+            issuer: "https://idp.example".to_string(),
+            client_id: Some("client-1".to_string()),
+            scopes: vec!["tools:read".to_string()],
+            audience: Some("mcp-studio".to_string()),
+            resource: Some("http://127.0.0.1:9845".to_string()),
+            pkce_required: true,
+            jwks_cache_ttl_ms: 600_000,
+            introspection: false,
+            updated_at: 0,
+        };
+        upsert_oauth_config(&c, &cfg, 5).unwrap();
+        let got = get_oauth_config(&c, dev_ws()).unwrap().unwrap();
+        assert_eq!(got.issuer, "https://idp.example");
+        assert!(got.pkce_required);
+        assert_eq!(got.scopes, vec!["tools:read".to_string()]);
+
+        // upsert overwrites
+        let mut cfg2 = cfg.clone();
+        cfg2.issuer = "https://idp2.example".to_string();
+        upsert_oauth_config(&c, &cfg2, 6).unwrap();
+        assert_eq!(
+            get_oauth_config(&c, dev_ws()).unwrap().unwrap().issuer,
+            "https://idp2.example"
+        );
+
+        assert!(delete_oauth_config(&c, dev_ws()).unwrap());
+        assert!(get_oauth_config(&c, dev_ws()).unwrap().is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn workspace_auth_mode_read() {
+        let (dir, c) = conn();
+        assert_eq!(
+            workspace_auth_mode(&c, dev_ws()).unwrap().as_deref(),
+            Some("none")
+        );
+        assert!(workspace_auth_mode(&c, "does-not-exist").unwrap().is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
