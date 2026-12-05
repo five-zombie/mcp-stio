@@ -92,7 +92,43 @@ pub fn check_content_type(headers: &HeaderMap) -> Result<(), HandleResult> {
     Ok(())
 }
 
+/// initialize dengan identitas MCP per workspace (T-4.5).
+pub fn initialize_with_identity(
+    sessions: &Sessions,
+    server_name: &str,
+    server_version: &str,
+    instructions: &str,
+    now_ms: i64,
+    req_id: Value,
+    binding: &str,
+) -> HandleResult {
+    let session = sessions.create_bound(now_ms, binding);
+    let mut result = serde_json::json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "capabilities": {},
+        "serverInfo": { "name": server_name, "version": server_version }
+    });
+    if !instructions.trim().is_empty()
+        && let Some(obj) = result.as_object_mut()
+    {
+        obj.insert(
+            "instructions".to_string(),
+            Value::String(instructions.trim().to_string()),
+        );
+    }
+    HandleResult {
+        status: 200,
+        body: serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": result,
+        }),
+        session_id: Some(session),
+    }
+}
+
 /// initialize: membuat sesi; mengembalikan HandleResult dengan session_id.
+#[cfg(test)]
 pub fn initialize(
     sessions: &Sessions,
     server_version: &str,
@@ -100,20 +136,15 @@ pub fn initialize(
     req_id: Value,
     binding: &str,
 ) -> HandleResult {
-    let session = sessions.create_bound(now_ms, binding);
-    HandleResult {
-        status: 200,
-        body: serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": req_id.clone(),
-            "result": {
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {},
-                "serverInfo": { "name": SERVER_NAME, "version": server_version }
-            }
-        }),
-        session_id: Some(session),
-    }
+    initialize_with_identity(
+        sessions,
+        SERVER_NAME,
+        server_version,
+        "",
+        now_ms,
+        req_id,
+        binding,
+    )
 }
 
 /// Validasi sesi non-initialize; gagal → HandleResult 404.

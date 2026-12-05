@@ -49,21 +49,41 @@ pub fn build_state(
     })
 }
 
-/// MCP listener: POST /mcp; metadata OAuth publik; sisanya 404 JSON.
+/// MCP listener default workspace: POST /mcp; metadata OAuth publik; sisanya 404 JSON.
 pub fn mcp_router() -> Router<SharedState> {
+    mcp_router_for_workspace(auth::default_workspace().to_string())
+}
+
+/// MCP listener terikat ke satu `workspace_id` (F4b: T-4.4, T-4.5).
+pub fn mcp_router_for_workspace(workspace_id: String) -> Router<SharedState> {
+    let ws_post = workspace_id.clone();
+    let ws_meta = workspace_id;
     Router::new()
-        .route("/mcp", post(mcp_post))
+        .route(
+            "/mcp",
+            post(move |state, headers, body| {
+                let ws = ws_post.clone();
+                async move { mcp_post_for(state, ws, headers, body).await }
+            }),
+        )
         .route(
             "/.well-known/oauth-protected-resource",
-            get(protected_resource),
+            get(move |state, headers| {
+                let ws = ws_meta.clone();
+                async move { protected_resource_for(state, ws, headers).await }
+            }),
         )
         .fallback(mcp_fallback)
 }
 
 /// Metadata resource server RFC 9728 (tanpa auth; hanya memuat info publik).
-async fn protected_resource(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+async fn protected_resource_for(
+    State(state): State<SharedState>,
+    workspace_id: String,
+    headers: HeaderMap,
+) -> Response {
     let base = resource_base(&state, &headers);
-    match auth::protected_resource_metadata(&state.runtime, auth::default_workspace(), &base) {
+    match auth::protected_resource_metadata(&state.runtime, &workspace_id, &base) {
         Some(v) => (StatusCode::OK, Json(v)).into_response(),
         None => (
             StatusCode::NOT_FOUND,
@@ -85,8 +105,9 @@ async fn not_found() -> Response {
         .into_response()
 }
 
-async fn mcp_post(
+async fn mcp_post_for(
     State(state): State<SharedState>,
+    workspace_id: String,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
@@ -105,18 +126,11 @@ async fn mcp_post(
     let now = now_ms();
     let base = resource_base(&state, &headers);
     // Auth sebelum menyentuh core (F3c): semua request, termasuk initialize.
-    let principal = match auth::authenticate(
-        &state.runtime,
-        auth::default_workspace(),
-        &headers,
-        now,
-        &base,
-    )
-    .await
-    {
-        AuthResult::Allowed(p) => p,
-        AuthResult::Denied(d) => return auth_denied(d),
-    };
+    let principal =
+        match auth::authenticate(&state.runtime, &workspace_id, &headers, now, &base).await {
+            AuthResult::Allowed(p) => p,
+            AuthResult::Denied(d) => return auth_denied(d),
+        };
     // Header wajib masuk & header response per workspace (F3b: T-3.7/T-3.8).
     let (require_headers, response_headers) =
         workspace_headers(&state.runtime, &principal.workspace_id);
@@ -155,10 +169,13 @@ async fn mcp_post(
                 &response_headers,
             );
         }
+        let (name, ver, instr) = workspace_identity(&state.runtime, &principal.workspace_id);
         return apply_response_headers(
-            to_response(mcp::initialize(
+            to_response(mcp::initialize_with_identity(
                 &state.sessions,
-                VERSION,
+                &name,
+                &ver,
+                &instr,
                 now,
                 parsed.req_id.unwrap_or(serde_json::Value::Null),
                 &binding,
@@ -334,6 +351,30 @@ fn to_response(res: mcp::HandleResult) -> Response {
             )
                 .into_response()
         })
+}
+
+fn workspace_identity(runtime: &ToolRuntime, workspace_id: &str) -> (String, String, String) {
+    let db = mcp_studio_core::lock(&runtime.db);
+    match mcp_studio_storage::workspaces::get(db.conn(), workspace_id) {
+        Ok(Some(ws)) => (
+            if ws.mcp_name.is_empty() {
+                mcp::SERVER_NAME.to_string()
+            } else {
+                ws.mcp_name
+            },
+            if ws.mcp_version.is_empty() {
+                VERSION.to_string()
+            } else {
+                ws.mcp_version
+            },
+            ws.mcp_instructions,
+        ),
+        _ => (
+            mcp::SERVER_NAME.to_string(),
+            VERSION.to_string(),
+            String::new(),
+        ),
+    }
 }
 
 fn workspace_headers(

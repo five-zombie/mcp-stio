@@ -608,6 +608,80 @@ pub fn reconcile_runtime_on_boot(conn: &Connection, now: i64) -> Result<usize, D
     .map_err(map)
 }
 
+/// Clone workspace (T-4.14): menduplikasi config aman dengan slug/port baru,
+/// status awal `stopped`, `auto_start = false`, dan TANPA token/secret/OAuth.
+pub fn clone_workspace(
+    conn: &Connection,
+    source_id: &str,
+    new_slug: Option<&str>,
+    new_port: Option<u16>,
+    now: i64,
+) -> Result<Workspace, WorkspaceError> {
+    let src = get(conn, source_id)
+        .map_err(|e| WorkspaceError::Db(e.to_string()))?
+        .ok_or(WorkspaceError::NotFound)?;
+
+    if let Some(p) = new_port
+        && !valid_port(p)
+    {
+        return Err(WorkspaceError::InvalidPort);
+    }
+
+    let slug = match new_slug.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => {
+            if !valid_slug(s) {
+                return Err(WorkspaceError::InvalidSlug);
+            }
+            s.to_string()
+        }
+        None => {
+            let mut candidate = format!("{}-copy", src.slug);
+            let mut idx = 2u32;
+            while get_by_slug(conn, &candidate)
+                .map_err(|e| WorkspaceError::Db(e.to_string()))?
+                .is_some()
+            {
+                candidate = format!("{}-copy-{idx}", src.slug);
+                idx = idx.saturating_add(1);
+            }
+            candidate
+        }
+    };
+
+    let spec = NewWorkspace {
+        slug,
+        title: format!("{} (Copy)", src.title),
+        description: src.description.clone(),
+        project_dir: src.project_dir.clone(),
+        host: src.host.clone(),
+        preferred_port: new_port,
+        mcp_name: src.mcp_name.clone(),
+        mcp_version: src.mcp_version.clone(),
+        mcp_instructions: src.mcp_instructions.clone(),
+        auth_mode: src.auth_mode.clone(),
+        auto_start: false,
+        symbol_source: src.symbol_source.clone(),
+        ignored_paths_json: src.ignored_paths_json.clone(),
+    };
+
+    let created = create(conn, &spec, now)?;
+    // Salin header & CORS non-secret (token & secret TIDAK disalin).
+    let _ = set_headers(
+        conn,
+        &created.id,
+        Some(&src.response_headers_json),
+        Some(&src.require_headers_json),
+        now,
+    )
+    .map_err(|e| WorkspaceError::Db(e.to_string()))?;
+    let _ = set_cors(conn, &created.id, &src.cors_json, now)
+        .map_err(|e| WorkspaceError::Db(e.to_string()))?;
+
+    get(conn, &created.id)
+        .map_err(|e| WorkspaceError::Db(e.to_string()))?
+        .ok_or(WorkspaceError::NotFound)
+}
+
 /// Ekspor config workspace tanpa secret/token (aman untuk version control).
 pub fn export_config(ws: &Workspace) -> WorkspaceExport {
     WorkspaceExport {

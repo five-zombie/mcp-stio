@@ -109,6 +109,7 @@ pub struct ControlState {
     pub login: Mutex<LoginLimiter>,
     pub setup_limit: Mutex<LoginLimiter>,
     pub oauth_states: Mutex<crate::dashboard_oauth::OauthStateStore>,
+    pub supervisor: crate::lifecycle::WorkspaceSupervisor,
     pub logger: Arc<Logger>,
 }
 
@@ -161,6 +162,7 @@ impl ControlState {
             login: Mutex::new(LoginLimiter::default()),
             setup_limit: Mutex::new(LoginLimiter::default()),
             oauth_states: Mutex::new(crate::dashboard_oauth::OauthStateStore::default()),
+            supervisor: crate::lifecycle::WorkspaceSupervisor::default(),
             logger,
         }
     }
@@ -223,8 +225,58 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/v1/sessions/{id}", delete(session_delete))
         .route("/api/v1/system/info", get(system_info))
         .route("/api/v1/system/settings", get(system_settings))
+        // F4b — workspace CRUD, lifecycle, port check, clone, export, operations (T-4.3–T-4.5, T-4.14)
+        .route(
+            "/api/v1/workspaces",
+            get(workspaces_list).post(crate::workspaces_api::workspaces_create),
+        )
+        .route(
+            "/api/v1/workspaces/{id}",
+            get(crate::workspaces_api::workspaces_get)
+                .patch(crate::workspaces_api::workspaces_patch)
+                .delete(crate::workspaces_api::workspaces_delete),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/clone",
+            post(crate::workspaces_api::workspaces_clone),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/export",
+            get(crate::workspaces_api::workspaces_export),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/actions/start",
+            post(crate::workspaces_api::action_start),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/actions/stop",
+            post(crate::workspaces_api::action_stop),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/actions/restart",
+            post(crate::workspaces_api::action_restart),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/actions/reload",
+            post(crate::workspaces_api::action_reload),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/status",
+            get(crate::workspaces_api::workspace_status),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/port/check",
+            post(crate::workspaces_api::workspace_port_check),
+        )
+        .route(
+            "/api/v1/operations",
+            get(crate::workspaces_api::operations_list),
+        )
+        .route(
+            "/api/v1/operations/{id}",
+            get(crate::workspaces_api::operations_get),
+        )
         // F4c — editor config, auth UI, diagnostik, snippet (T-4.6–T-4.9)
-        .route("/api/v1/workspaces", get(workspaces_list))
         .route(
             "/api/v1/workspaces/{id}/headers",
             get(ws_headers_get).put(ws_headers_put),

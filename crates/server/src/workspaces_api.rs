@@ -1,0 +1,1341 @@
+//! Control Plane API untuk workspace CRUD, lifecycle, port fallback, clone,
+//! dan operations asinkron (F4b: T-4.3–T-4.5, T-4.14; docs/control-plane-api.md §5.3).
+
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::control::{ApiError, ApiJson, audit_conn, now_ms, require_csrf, session_from};
+use crate::http::SharedState;
+use crate::lifecycle::WorkspaceSupervisor;
+use mcp_studio_storage::operations::{self, Operation, OperationError};
+use mcp_studio_storage::workspaces::{
+    self, NewWorkspace, Workspace, WorkspaceError, WorkspacePatch, WorkspaceRuntime,
+};
+
+fn map_ws_err(e: WorkspaceError) -> ApiError {
+    match e {
+        WorkspaceError::InvalidSlug => ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_config",
+            "slug workspace tidak valid (huruf kecil, angka, tanda hubung)",
+        ),
+        WorkspaceError::InvalidTitle => ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_config",
+            "title workspace tidak boleh kosong",
+        ),
+        WorkspaceError::InvalidPort => ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_config",
+            "port workspace harus di rentang 1024..65535",
+        ),
+        WorkspaceError::InvalidAuthMode => ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_config",
+            "auth_mode harus bearer, oauth, atau none",
+        ),
+        WorkspaceError::InsecureAuthNone => ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "insecure_config",
+            "auth_mode 'none' hanya diizinkan pada host loopback",
+        ),
+        WorkspaceError::InvalidSymbolSource => ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_config",
+            "symbol_source harus auto, treesitter, atau external",
+        ),
+        WorkspaceError::InvalidJson => ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_config",
+            "format JSON config tidak valid",
+        ),
+        WorkspaceError::DuplicateSlug => ApiError::new(
+            StatusCode::CONFLICT,
+            "duplicate_slug",
+            "slug workspace sudah dipakai",
+        ),
+        WorkspaceError::NotFound => ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "workspace tidak ditemukan",
+        ),
+        WorkspaceError::Db(_) => ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "kesalahan database workspace",
+        ),
+    }
+}
+
+fn map_op_err(e: OperationError) -> ApiError {
+    match e {
+        OperationError::Busy(_) => ApiError::new(
+            StatusCode::CONFLICT,
+            "workspace_busy",
+            "workspace sedang menjalankan operasi lain",
+        ),
+        OperationError::NotFound => ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "operasi tidak ditemukan",
+        ),
+        OperationError::Db(_) => ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "kesalahan database operasi",
+        ),
+    }
+}
+
+fn runtime_json(rt: Option<&WorkspaceRuntime>) -> Value {
+    match rt {
+        Some(r) => json!({
+            "status": r.status,
+            "actual_port": r.actual_port,
+            "pid": r.pid,
+            "started_at": r.started_at,
+            "last_error": r.last_error,
+            "updated_at": r.updated_at,
+        }),
+        None => json!({
+            "status": "stopped",
+            "actual_port": null,
+            "pid": null,
+            "started_at": null,
+            "last_error": null,
+            "updated_at": 0,
+        }),
+    }
+}
+
+fn workspace_detail_json(ws: &Workspace, rt: Option<&WorkspaceRuntime>) -> Value {
+    let ignored: Vec<String> = serde_json::from_str(&ws.ignored_paths_json).unwrap_or_default();
+    let status = rt.map(|r| r.status.as_str()).unwrap_or("stopped");
+    let actual_port = rt.and_then(|r| r.actual_port);
+    json!({
+        "id": ws.id,
+        "slug": ws.slug,
+        "title": ws.title,
+        "description": ws.description,
+        "project_dir": ws.project_dir,
+        "host": ws.host,
+        "preferred_port": ws.preferred_port,
+        "actual_port": actual_port,
+        "status": status,
+        "mcp_name": ws.mcp_name,
+        "mcp_version": ws.mcp_version,
+        "mcp_instructions": ws.mcp_instructions,
+        "auth_mode": ws.auth_mode,
+        "enabled": ws.enabled,
+        "auto_start": ws.auto_start,
+        "maintenance": ws.maintenance,
+        "symbol_source": ws.symbol_source,
+        "ignored_paths": ignored,
+        "runtime": runtime_json(rt),
+        "created_at": ws.created_at,
+        "updated_at": ws.updated_at,
+    })
+}
+
+fn op_json(op: &Operation) -> Value {
+    json!({
+        "id": op.id,
+        "operation_id": op.id,
+        "workspace_id": op.workspace_id,
+        "kind": op.kind,
+        "state": op.state,
+        "error_code": op.error_code,
+        "error_message": op.error_message,
+        "created_at": op.created_at,
+        "updated_at": op.updated_at,
+        "finished_at": op.finished_at,
+    })
+}
+
+// ---------------------------------------------------------------- CRUD
+
+#[derive(Deserialize)]
+pub struct CreateWorkspaceBody {
+    pub slug: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub project_dir: String,
+    #[serde(default = "default_host")]
+    pub host: String,
+    pub preferred_port: Option<u16>,
+    #[serde(default)]
+    pub mcp_name: String,
+    #[serde(default = "default_mcp_version")]
+    pub mcp_version: String,
+    #[serde(default)]
+    pub mcp_instructions: String,
+    #[serde(default = "default_auth_mode")]
+    pub auth_mode: String,
+    #[serde(default)]
+    pub auto_start: bool,
+    #[serde(default = "default_symbol_source")]
+    pub symbol_source: String,
+    #[serde(default)]
+    pub ignored_paths: Vec<String>,
+}
+
+fn default_host() -> String {
+    "127.0.0.1".into()
+}
+fn default_mcp_version() -> String {
+    crate::VERSION.into()
+}
+fn default_auth_mode() -> String {
+    "bearer".into()
+}
+fn default_symbol_source() -> String {
+    "auto".into()
+}
+
+/// `POST /api/v1/workspaces` — buat workspace baru (`201 Created`).
+pub async fn workspaces_create(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<CreateWorkspaceBody>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+
+    // Validasi `project_dir` terhadap `trusted_dir_projects` bila dikonfigurasi.
+    let canonical_dir = if body.project_dir.trim().is_empty() {
+        String::new()
+    } else {
+        let p = std::path::Path::new(body.project_dir.trim());
+        if !state.runtime.trusted_dir_projects.is_empty() {
+            let canon = mcp_studio_core::policy::validate_project_dir(
+                p,
+                &state.runtime.trusted_dir_projects,
+            )
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "untrusted_project_dir",
+                    "project_dir tidak valid atau di luar trusted_dir_projects",
+                )
+            })?;
+            canon.to_string_lossy().into_owned()
+        } else {
+            let canon = std::fs::canonicalize(p).map_err(|_| {
+                ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "invalid_project_dir",
+                    "project_dir tidak ditemukan",
+                )
+            })?;
+            if !canon.is_dir() {
+                return Err(ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "invalid_project_dir",
+                    "project_dir bukan direktori",
+                ));
+            }
+            canon.to_string_lossy().into_owned()
+        }
+    };
+
+    let spec = NewWorkspace {
+        slug: body.slug,
+        title: body.title,
+        description: body.description,
+        project_dir: canonical_dir.clone(),
+        host: body.host,
+        preferred_port: body.preferred_port,
+        mcp_name: body.mcp_name,
+        mcp_version: body.mcp_version,
+        mcp_instructions: body.mcp_instructions,
+        auth_mode: body.auth_mode,
+        auto_start: body.auto_start,
+        symbol_source: body.symbol_source,
+        ignored_paths_json: serde_json::to_string(&body.ignored_paths)
+            .unwrap_or_else(|_| "[]".into()),
+    };
+
+    let (ws, rt, shared_dir_count) = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let ws = workspaces::create(conn.conn(), &spec, now).map_err(map_ws_err)?;
+        let rt = workspaces::get_runtime(conn.conn(), &ws.id).ok().flatten();
+        let shared = if !canonical_dir.is_empty() {
+            workspaces::find_by_project_dir(conn.conn(), &canonical_dir)
+                .map(|v| v.len())
+                .unwrap_or(1)
+        } else {
+            1
+        };
+        audit_conn(
+            &state.control.logger,
+            conn.conn(),
+            "user",
+            Some("1"),
+            "workspace.create",
+            now,
+        );
+        (ws, rt, shared)
+    };
+
+    let mut warnings: Vec<&str> = Vec::new();
+    if shared_dir_count > 1 {
+        warnings.push("project_dir dipakai lebih dari satu workspace; waspadai konflik tulis");
+    }
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "data": workspace_detail_json(&ws, rt.as_ref()),
+            "meta": { "warnings": warnings },
+        })),
+    )
+        .into_response())
+}
+
+/// `GET /api/v1/workspaces/{id}` — detail config + runtime.
+pub async fn workspaces_get(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    session_from(&state, &headers, now)?;
+    let (ws, rt) = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let ws = workspaces::get(conn.conn(), &id)
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "kesalahan database",
+                )
+            })?
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    "workspace tidak ditemukan",
+                )
+            })?;
+        let rt = workspaces::get_runtime(conn.conn(), &ws.id).ok().flatten();
+        (ws, rt)
+    };
+    Ok(Json(json!({ "data": workspace_detail_json(&ws, rt.as_ref()) })).into_response())
+}
+
+#[derive(Deserialize)]
+pub struct PatchWorkspaceBody {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub host: Option<String>,
+    pub preferred_port: Option<Option<u16>>,
+    pub mcp_name: Option<String>,
+    pub mcp_version: Option<String>,
+    pub mcp_instructions: Option<String>,
+    pub enabled: Option<bool>,
+    pub auto_start: Option<bool>,
+    pub maintenance: Option<bool>,
+    pub symbol_source: Option<String>,
+    pub ignored_paths: Option<Vec<String>>,
+}
+
+/// `PATCH /api/v1/workspaces/{id}` — ubah config aman workspace.
+pub async fn workspaces_patch(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<PatchWorkspaceBody>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+
+    let patch = WorkspacePatch {
+        title: body.title,
+        description: body.description,
+        host: body.host,
+        preferred_port: body.preferred_port,
+        mcp_name: body.mcp_name,
+        mcp_version: body.mcp_version,
+        mcp_instructions: body.mcp_instructions,
+        enabled: body.enabled,
+        auto_start: body.auto_start,
+        maintenance: body.maintenance,
+        symbol_source: body.symbol_source,
+        ignored_paths_json: body
+            .ignored_paths
+            .map(|v| serde_json::to_string(&v).unwrap_or_else(|_| "[]".into())),
+    };
+
+    let (ws, rt) = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let ws = workspaces::update(conn.conn(), &id, &patch, now).map_err(map_ws_err)?;
+        let rt = workspaces::get_runtime(conn.conn(), &ws.id).ok().flatten();
+        audit_conn(
+            &state.control.logger,
+            conn.conn(),
+            "user",
+            Some("1"),
+            "workspace.update",
+            now,
+        );
+        (ws, rt)
+    };
+
+    Ok(Json(json!({ "data": workspace_detail_json(&ws, rt.as_ref()) })).into_response())
+}
+
+#[derive(Deserialize)]
+pub struct DeleteWorkspaceBody {
+    pub confirm_slug: String,
+}
+
+/// `DELETE /api/v1/workspaces/{id}` — hentikan listener lalu hapus;
+/// wajib `{ "confirm_slug": "<slug>" }`. Tidak pernah menghapus `project_dir`.
+pub async fn workspaces_delete(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<DeleteWorkspaceBody>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+
+    let ws = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        workspaces::get(conn.conn(), &id)
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "kesalahan database",
+                )
+            })?
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    "workspace tidak ditemukan",
+                )
+            })?
+    };
+
+    if body.confirm_slug.trim() != ws.slug {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_config",
+            "confirm_slug tidak cocok dengan slug workspace",
+        ));
+    }
+
+    // Hentikan listener bila sedang berjalan.
+    state.control.supervisor.stop(&state, &ws.id, now).await;
+
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        workspaces::delete(conn.conn(), &ws.id).map_err(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "gagal menghapus workspace",
+            )
+        })?;
+        audit_conn(
+            &state.control.logger,
+            conn.conn(),
+            "user",
+            Some("1"),
+            "workspace.delete",
+            now,
+        );
+    }
+
+    Ok(Json(json!({ "data": { "deleted": true, "id": ws.id } })).into_response())
+}
+
+#[derive(Deserialize, Default)]
+pub struct CloneWorkspaceBody {
+    pub slug: Option<String>,
+    pub preferred_port: Option<u16>,
+}
+
+/// `POST /api/v1/workspaces/{id}/clone` — duplikasi config aman tanpa secret/token.
+pub async fn workspaces_clone(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<CloneWorkspaceBody>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+
+    let (ws, rt) = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let ws = workspaces::clone_workspace(
+            conn.conn(),
+            &id,
+            body.slug.as_deref(),
+            body.preferred_port,
+            now,
+        )
+        .map_err(map_ws_err)?;
+        let rt = workspaces::get_runtime(conn.conn(), &ws.id).ok().flatten();
+        audit_conn(
+            &state.control.logger,
+            conn.conn(),
+            "user",
+            Some("1"),
+            "workspace.clone",
+            now,
+        );
+        (ws, rt)
+    };
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "data": workspace_detail_json(&ws, rt.as_ref()) })),
+    )
+        .into_response())
+}
+
+/// `GET /api/v1/workspaces/{id}/export` — export config JSON tanpa secret.
+pub async fn workspaces_export(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    session_from(&state, &headers, now)?;
+    let ws = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        workspaces::get(conn.conn(), &id)
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "kesalahan database",
+                )
+            })?
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    "workspace tidak ditemukan",
+                )
+            })?
+    };
+    let exp = workspaces::export_config(&ws);
+    let ignored: Vec<String> = serde_json::from_str(&exp.ignored_paths_json).unwrap_or_default();
+    let resp_headers: Value =
+        serde_json::from_str(&exp.response_headers_json).unwrap_or_else(|_| json!({}));
+    let req_headers: Vec<String> =
+        serde_json::from_str(&exp.require_headers_json).unwrap_or_default();
+    let cors: Value = serde_json::from_str(&exp.cors_json).unwrap_or_else(|_| json!({}));
+
+    Ok(Json(json!({
+        "data": {
+            "slug": exp.slug,
+            "title": exp.title,
+            "description": exp.description,
+            "project_dir": exp.project_dir,
+            "host": exp.host,
+            "preferred_port": exp.preferred_port,
+            "mcp_name": exp.mcp_name,
+            "mcp_version": exp.mcp_version,
+            "mcp_instructions": exp.mcp_instructions,
+            "auth_mode": exp.auth_mode,
+            "auto_start": exp.auto_start,
+            "symbol_source": exp.symbol_source,
+            "ignored_paths": ignored,
+            "response_headers": resp_headers,
+            "require_headers": req_headers,
+            "cors": cors,
+        }
+    }))
+    .into_response())
+}
+
+// ---------------------------------------------------------------- Lifecycle actions (202)
+
+#[derive(Deserialize)]
+pub struct StartActionBody {
+    /// Bila true (default), pilih port bebas otomatis saat preferred_port bentrok.
+    #[serde(default = "default_true")]
+    pub port_fallback: bool,
+}
+
+impl Default for StartActionBody {
+    fn default() -> Self {
+        Self {
+            port_fallback: true,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn parse_optional_json<T: serde::de::DeserializeOwned + Default>(
+    bytes: &axum::body::Bytes,
+) -> Result<T, ApiError> {
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(T::default());
+    }
+    serde_json::from_slice(bytes).map_err(|_| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_json",
+            "body JSON tidak valid",
+        )
+    })
+}
+
+/// `POST /api/v1/workspaces/{id}/actions/start`
+pub async fn action_start(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+    let parsed: StartActionBody = parse_optional_json(&body)?;
+    let port_fallback = parsed.port_fallback;
+
+    ensure_workspace_exists(&state, &id)?;
+    let op = enqueue_op(&state, &id, "workspace.start", now)?;
+    mark_op_running(&state, &op.id, now);
+
+    match state
+        .control
+        .supervisor
+        .start(&state, &id, port_fallback, now)
+        .await
+    {
+        Ok(outcome) => {
+            let done_at = now_ms();
+            finish_op(&state, &op.id, "succeeded", None, None, done_at);
+            write_ws_audit(&state, "workspace.start", done_at);
+            Ok((
+                StatusCode::ACCEPTED,
+                Json(json!({
+                    "data": {
+                        "operation_id": op.id,
+                        "state": "succeeded",
+                        "actual_port": outcome.actual_port,
+                        "fallback_used": outcome.fallback_used,
+                    }
+                })),
+            )
+                .into_response())
+        }
+        Err(err) => {
+            let done_at = now_ms();
+            finish_op(
+                &state,
+                &op.id,
+                "failed",
+                Some(err.code),
+                Some(&err.message),
+                done_at,
+            );
+            Ok((
+                StatusCode::ACCEPTED,
+                Json(json!({
+                    "data": {
+                        "operation_id": op.id,
+                        "state": "failed",
+                        "error_code": err.code,
+                        "error_message": err.message,
+                    }
+                })),
+            )
+                .into_response())
+        }
+    }
+}
+
+/// `POST /api/v1/workspaces/{id}/actions/stop`
+pub async fn action_stop(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+
+    ensure_workspace_exists(&state, &id)?;
+    let op = enqueue_op(&state, &id, "workspace.stop", now)?;
+    mark_op_running(&state, &op.id, now);
+
+    state.control.supervisor.stop(&state, &id, now).await;
+    let done_at = now_ms();
+    finish_op(&state, &op.id, "succeeded", None, None, done_at);
+    write_ws_audit(&state, "workspace.stop", done_at);
+
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "data": {
+                "operation_id": op.id,
+                "state": "succeeded",
+            }
+        })),
+    )
+        .into_response())
+}
+
+/// `POST /api/v1/workspaces/{id}/actions/restart`
+pub async fn action_restart(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+    let parsed: StartActionBody = parse_optional_json(&body)?;
+    let port_fallback = parsed.port_fallback;
+
+    ensure_workspace_exists(&state, &id)?;
+    let op = enqueue_op(&state, &id, "workspace.restart", now)?;
+    mark_op_running(&state, &op.id, now);
+
+    match state
+        .control
+        .supervisor
+        .restart(&state, &id, port_fallback, now)
+        .await
+    {
+        Ok(outcome) => {
+            let done_at = now_ms();
+            finish_op(&state, &op.id, "succeeded", None, None, done_at);
+            write_ws_audit(&state, "workspace.restart", done_at);
+            Ok((
+                StatusCode::ACCEPTED,
+                Json(json!({
+                    "data": {
+                        "operation_id": op.id,
+                        "state": "succeeded",
+                        "actual_port": outcome.actual_port,
+                        "fallback_used": outcome.fallback_used,
+                    }
+                })),
+            )
+                .into_response())
+        }
+        Err(err) => {
+            let done_at = now_ms();
+            finish_op(
+                &state,
+                &op.id,
+                "failed",
+                Some(err.code),
+                Some(&err.message),
+                done_at,
+            );
+            Ok((
+                StatusCode::ACCEPTED,
+                Json(json!({
+                    "data": {
+                        "operation_id": op.id,
+                        "state": "failed",
+                        "error_code": err.code,
+                        "error_message": err.message,
+                    }
+                })),
+            )
+                .into_response())
+        }
+    }
+}
+
+/// `POST /api/v1/workspaces/{id}/actions/reload`
+pub async fn action_reload(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+
+    ensure_workspace_exists(&state, &id)?;
+    let op = enqueue_op(&state, &id, "workspace.reload", now)?;
+    mark_op_running(&state, &op.id, now);
+
+    match state.control.supervisor.reload(&state, &id, now) {
+        Ok(()) => {
+            let done_at = now_ms();
+            finish_op(&state, &op.id, "succeeded", None, None, done_at);
+            write_ws_audit(&state, "workspace.reload", done_at);
+            Ok((
+                StatusCode::ACCEPTED,
+                Json(json!({
+                    "data": {
+                        "operation_id": op.id,
+                        "state": "succeeded",
+                    }
+                })),
+            )
+                .into_response())
+        }
+        Err(err) => {
+            let done_at = now_ms();
+            finish_op(
+                &state,
+                &op.id,
+                "failed",
+                Some(err.code),
+                Some(&err.message),
+                done_at,
+            );
+            Ok((
+                StatusCode::ACCEPTED,
+                Json(json!({
+                    "data": {
+                        "operation_id": op.id,
+                        "state": "failed",
+                        "error_code": err.code,
+                        "error_message": err.message,
+                    }
+                })),
+            )
+                .into_response())
+        }
+    }
+}
+
+/// `GET /api/v1/workspaces/{id}/status` — status runtime ringkas.
+pub async fn workspace_status(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    session_from(&state, &headers, now)?;
+    let (ws, rt) = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let ws = workspaces::get(conn.conn(), &id)
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "kesalahan database",
+                )
+            })?
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    "workspace tidak ditemukan",
+                )
+            })?;
+        let rt = workspaces::get_runtime(conn.conn(), &ws.id).ok().flatten();
+        (ws, rt)
+    };
+    let live = state.control.supervisor.is_running(&ws.id);
+    Ok(Json(json!({
+        "data": {
+            "workspace_id": ws.id,
+            "slug": ws.slug,
+            "preferred_port": ws.preferred_port,
+            "actual_port": rt.as_ref().and_then(|r| r.actual_port),
+            "status": rt.as_ref().map(|r| r.status.as_str()).unwrap_or("stopped"),
+            "live": live,
+            "last_error": rt.as_ref().and_then(|r| r.last_error.as_deref()),
+        }
+    }))
+    .into_response())
+}
+
+#[derive(Deserialize, Default)]
+pub struct PortCheckBody {
+    pub port: Option<u16>,
+}
+
+/// `POST /api/v1/workspaces/{id}/port/check` — cek ketersediaan port.
+pub async fn workspace_port_check(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+
+    let parsed: PortCheckBody = parse_optional_json(&body)?;
+    let ws = ensure_workspace_exists(&state, &id)?;
+    let port = parsed
+        .port
+        .or_else(|| ws.preferred_port.map(|p| p as u16))
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_config",
+                "port wajib diisi bila preferred_port kosong",
+            )
+        })?;
+    if !workspaces::valid_port(port) {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_config",
+            "port harus di rentang 1024..65535",
+        ));
+    }
+
+    let available = WorkspaceSupervisor::check_port(&ws.host, port)
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "port_check_failed",
+                "gagal memeriksa ketersediaan port",
+            )
+        })?;
+    Ok(Json(json!({
+        "data": {
+            "host": ws.host,
+            "port": port,
+            "available": available,
+        }
+    }))
+    .into_response())
+}
+
+// ---------------------------------------------------------------- Operations API
+
+#[derive(Deserialize, Default)]
+pub struct ListOpsQuery {
+    pub workspace_id: Option<String>,
+    pub limit: Option<usize>,
+}
+
+/// `GET /api/v1/operations`
+pub async fn operations_list(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Query(q): Query<ListOpsQuery>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    session_from(&state, &headers, now)?;
+    let items = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        operations::list(
+            conn.conn(),
+            q.workspace_id.as_deref(),
+            q.limit.unwrap_or(50),
+        )
+        .map_err(map_op_err)?
+    };
+    let data: Vec<Value> = items.iter().map(op_json).collect();
+    Ok(Json(json!({ "data": data })).into_response())
+}
+
+/// `GET /api/v1/operations/{id}`
+pub async fn operations_get(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    session_from(&state, &headers, now)?;
+    let op = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        operations::get(conn.conn(), &id)
+            .map_err(map_op_err)?
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    "operasi tidak ditemukan",
+                )
+            })?
+    };
+    Ok(Json(json!({ "data": op_json(&op) })).into_response())
+}
+
+// ---------------------------------------------------------------- helpers
+
+fn ensure_workspace_exists(state: &SharedState, id: &str) -> Result<Workspace, ApiError> {
+    let conn = mcp_studio_core::lock(&state.runtime.db);
+    workspaces::get(conn.conn(), id)
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "kesalahan database",
+            )
+        })?
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "workspace tidak ditemukan",
+            )
+        })
+}
+
+fn enqueue_op(
+    state: &SharedState,
+    ws_id: &str,
+    kind: &str,
+    now: i64,
+) -> Result<Operation, ApiError> {
+    let conn = mcp_studio_core::lock(&state.runtime.db);
+    operations::enqueue(conn.conn(), Some(ws_id), kind, now).map_err(map_op_err)
+}
+
+fn mark_op_running(state: &SharedState, op_id: &str, now: i64) {
+    let conn = mcp_studio_core::lock(&state.runtime.db);
+    if let Err(e) = operations::mark_running(conn.conn(), op_id, now) {
+        state.control.logger.warn(
+            "gagal menandai operasi running",
+            &[crate::logging::field("error", &e.to_string())],
+        );
+    }
+}
+
+fn finish_op(
+    state: &SharedState,
+    op_id: &str,
+    op_state: &str,
+    code: Option<&str>,
+    msg: Option<&str>,
+    now: i64,
+) {
+    let conn = mcp_studio_core::lock(&state.runtime.db);
+    if let Err(e) = operations::mark_finished(conn.conn(), op_id, op_state, code, msg, now) {
+        state.control.logger.warn(
+            "gagal menandai operasi selesai",
+            &[crate::logging::field("error", &e.to_string())],
+        );
+    }
+}
+
+fn write_ws_audit(state: &SharedState, action: &str, now: i64) {
+    let conn = mcp_studio_core::lock(&state.runtime.db);
+    audit_conn(
+        &state.control.logger,
+        conn.conn(),
+        "user",
+        Some("1"),
+        action,
+        now,
+    );
+}
+
+// ---------------------------------------------------------------- tests
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode, header};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::config::Config;
+    use crate::control;
+    use crate::http::{self, SharedState};
+    use crate::logging::Logger;
+    use crate::tools::ToolRuntime;
+
+    const CP_HOST: &str = "127.0.0.1:8787";
+
+    fn setup_state() -> (std::path::PathBuf, SharedState, String, String) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "mcp-studio-f4b-{}-{n}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let proj = dir.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let db_path = dir.join("t.db");
+        let db = mcp_studio_storage::db::Db::open(&db_path).unwrap();
+        mcp_studio_storage::db::migrate(&db, &db_path, &dir.join("b"), 1).unwrap();
+        let rt = ToolRuntime::new(db, 60_000);
+        let cfg = Config::default();
+        let logger = Arc::new(Logger::new(crate::config::Level::Error));
+        let state = http::build_state(&cfg, &dir.to_string_lossy(), rt, Some("tok-1"), logger);
+
+        // Buat akun + sesi langsung lewat storage
+        let h = mcp_studio_storage::accounts::hash_password("kobar-kuat-2026").unwrap();
+        let (tok, csrf) = {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            mcp_studio_storage::accounts::create_user(db.conn(), "admin", "Admin", &h, 10).unwrap();
+            let t = mcp_studio_storage::accounts::new_token();
+            let c = mcp_studio_storage::accounts::new_token();
+            let th = mcp_studio_storage::accounts::token_hash(&t);
+            let ch = mcp_studio_storage::accounts::token_hash(&c);
+            mcp_studio_storage::accounts::insert_session(
+                db.conn(),
+                &mcp_studio_storage::accounts::NewSession {
+                    token_hash: &th,
+                    csrf_hash: &ch,
+                    user_id: 1,
+                    now: now_ms(),
+                    expires_at: now_ms() + 3_600_000,
+                    ip: Some("127.0.0.1"),
+                    user_agent: None,
+                },
+            )
+            .unwrap();
+            (t, c)
+        };
+        (dir, state, format!("mcp_studio_session={tok}"), csrf)
+    }
+
+    async fn read_json(res: Response) -> Value {
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn f4b_crud_lifecycle_port_fallback_identity_clone_dan_delete() {
+        let (dir, state, cookie, csrf) = setup_state();
+        let proj = dir.join("proj");
+        let app = control::router(state.clone());
+
+        // Ikat satu port sementara untuk mensimulasikan bentrok port preferred
+        let blocker = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let busy_port = blocker.local_addr().unwrap().port();
+
+        // 1. Create workspace dengan preferred_port = busy_port + identitas MCP kustom
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/workspaces")
+                    .header(header::HOST, CP_HOST)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::from(
+                        json!({
+                            "slug": "kobar-game",
+                            "title": "Kobar Game",
+                            "project_dir": proj.to_string_lossy(),
+                            "host": "127.0.0.1",
+                            "preferred_port": busy_port,
+                            "mcp_name": "kobar-mcp",
+                            "mcp_version": "2.3.4",
+                            "mcp_instructions": "Gunakan aset mid-poly.",
+                            "auth_mode": "none",
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let created = read_json(res).await;
+        let ws_id = created["data"]["id"].as_str().unwrap().to_string();
+        assert_eq!(created["data"]["status"], "stopped");
+        assert_eq!(created["data"]["preferred_port"], busy_port);
+
+        // 2. Port check melaporkan busy_port tidak tersedia
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/v1/workspaces/{ws_id}/port/check"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(read_json(res).await["data"]["available"], false);
+
+        // 3. Start workspace → fallback ke port bebas + operation_id tercatat
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/v1/workspaces/{ws_id}/actions/start"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::from(r#"{"port_fallback":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::ACCEPTED);
+        let start_json = read_json(res).await;
+        assert_eq!(start_json["data"]["state"], "succeeded");
+        assert_eq!(start_json["data"]["fallback_used"], true);
+        let actual_port = start_json["data"]["actual_port"].as_u64().unwrap() as u16;
+        assert_ne!(actual_port, busy_port);
+        let op_id = start_json["data"]["operation_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Operasi dapat dibaca lewat GET /api/v1/operations/{id}
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/v1/operations/{op_id}"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(read_json(res).await["data"]["state"], "succeeded");
+
+        // 4. Kirim MCP `initialize` langsung ke listener aktual → verifikasi mcp_name/version/instructions (T-4.5)
+        let init_resp: Value = tokio::task::spawn_blocking(move || {
+            let host = "127.0.0.1";
+            let url = format!("http://{host}:{actual_port}/mcp");
+            let r = ureq::post(&url)
+                .set("content-type", "application/json")
+                .send_string(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
+                .unwrap();
+            serde_json::from_str(&r.into_string().unwrap()).unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(init_resp["result"]["serverInfo"]["name"], "kobar-mcp");
+        assert_eq!(init_resp["result"]["serverInfo"]["version"], "2.3.4");
+        assert_eq!(
+            init_resp["result"]["instructions"],
+            "Gunakan aset mid-poly."
+        );
+
+        // 5. Tambahkan bearer token di workspace asal lalu CLONE → clone TIDAK membawa token (T-4.14)
+        {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            mcp_studio_storage::auth::create_token(
+                db.conn(),
+                &ws_id,
+                &["tools:read".into()],
+                None,
+                now_ms(),
+                &state.runtime.token_pepper,
+            )
+            .unwrap();
+        }
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/v1/workspaces/{ws_id}/clone"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let cloned = read_json(res).await;
+        let clone_id = cloned["data"]["id"].as_str().unwrap().to_string();
+        assert_eq!(cloned["data"]["slug"], "kobar-game-copy");
+        assert_eq!(cloned["data"]["status"], "stopped");
+        assert!(cloned["data"]["preferred_port"].is_null());
+        {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            assert!(
+                mcp_studio_storage::auth::list_tokens(db.conn(), &clone_id)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+
+        // 6. Stop workspace asal
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/v1/workspaces/{ws_id}/actions/stop"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::ACCEPTED);
+
+        // 7. Delete dengan confirm_slug salah → 422; confirm_slug benar → hapus DB, direktori proyek tetap ada
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/api/v1/workspaces/{ws_id}"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::from(r#"{"confirm_slug":"salah"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/api/v1/workspaces/{ws_id}"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::from(r#"{"confirm_slug":"kobar-game"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(proj.is_dir()); // direktori proyek TIDAK pernah dihapus
+
+        drop(blocker);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

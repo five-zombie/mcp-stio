@@ -10,6 +10,7 @@
 pub mod accounts;
 pub mod auth;
 pub mod db;
+pub mod operations;
 pub mod secrets;
 pub mod tickets;
 pub mod workspaces;

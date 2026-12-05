@@ -15,9 +15,11 @@ mod config;
 mod control;
 mod dashboard_oauth;
 mod http;
+mod lifecycle;
 mod logging;
 mod mcp;
 mod tools;
+mod workspaces_api;
 
 use std::path::PathBuf;
 use std::sync::Arc;
