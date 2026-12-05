@@ -39,8 +39,23 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      - name: Build release binary
-        run: cargo build --release --locked --target ${{ matrix.target }} --bin mcp-studio
+      - name: Build release binary (Unix)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
+          RUSTUP_HOME_DIR="${RUSTUP_HOME:-$HOME/.rustup}"
+          export RUSTFLAGS="--remap-path-prefix=${GITHUB_WORKSPACE}=/src --remap-path-prefix=${CARGO_HOME_DIR}=/cargo --remap-path-prefix=${RUSTUP_HOME_DIR}=/rustup"
+          export CFLAGS="-ffile-prefix-map=${CARGO_HOME_DIR}=/cargo -ffile-prefix-map=${GITHUB_WORKSPACE}=/src"
+          cargo build --release --locked --target ${{ matrix.target }} --bin mcp-studio
+      - name: Build release binary (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+          $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE ".rustup" }
+          $env:RUSTFLAGS = "--remap-path-prefix=$($env:GITHUB_WORKSPACE)=/src --remap-path-prefix=$cargoHome=/cargo --remap-path-prefix=$rustupHome=/rustup"
+          cargo build --release --locked --target ${{ matrix.target }} --bin mcp-studio
       - name: Package (Unix)
         if: matrix.archive == 'tar.gz'
         shell: bash
