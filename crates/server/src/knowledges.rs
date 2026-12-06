@@ -634,7 +634,7 @@ pub fn scaffold_knowledge(
                 json!({ "title": title_from_slug(&slug), "order": next_order }),
             );
             if let Ok(pretty) = serde_json::to_string_pretty(&map_val) {
-                let _ = atomic_write(&map_path, format!("{pretty}\n").as_bytes());
+                atomic_write(&map_path, format!("{pretty}\n").as_bytes())?;
             }
         }
     }

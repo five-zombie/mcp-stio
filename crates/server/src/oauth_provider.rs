@@ -494,7 +494,7 @@ pub async fn register_client(
             },
         ) {
             Ok(c) => {
-                let _ = accounts::insert_audit(
+                if let Err(e) = accounts::insert_audit(
                     conn.conn(),
                     "oauth_dcr",
                     Some(&c.client_id),
@@ -504,7 +504,15 @@ pub async fn register_client(
                     None,
                     &json!({ "client_name": client_name }).to_string(),
                     now,
-                );
+                ) {
+                    state.control.logger.warn(
+                        "oauth dcr audit insert failed",
+                        &[
+                            crate::logging::field("workspace_id", &workspace_id),
+                            crate::logging::field("err", &e.to_string()),
+                        ],
+                    );
+                }
                 c
             }
             Err(e) => {
@@ -1158,6 +1166,7 @@ fn authenticate_token_client(
         {
             return Err(oauth_invalid_client("client authentication failed"));
         }
+        // Best-effort `last_used_at` timestamp update; client authentication already succeeded.
         let _ = repo::touch_dynamic_client(conn.conn(), workspace_id, expected_client_id, now);
     }
 
@@ -1535,13 +1544,19 @@ pub async fn revoke_endpoint(
     {
         let now = now_ms();
         let conn = mcp_studio_core::lock(&state.runtime.db);
-        let _ = repo::revoke_refresh_token(
+        if let Err(e) = repo::revoke_refresh_token(
             conn.conn(),
             &workspace_id,
             tok,
             now,
             &state.runtime.token_pepper,
-        );
+        ) {
+            return oauth_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                &e.to_string(),
+            );
+        }
     }
     (StatusCode::OK, Json(json!({ "revoked": true }))).into_response()
 }

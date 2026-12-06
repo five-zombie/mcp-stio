@@ -2,17 +2,31 @@
 
 This guide covers installation, configuration, operations, upgrades, and troubleshooting for running **MCP Studio** outside a development environment.
 
-## 1. Installation & Build
+## 1. Installation, Release & Debug Modes
 
 MCP Studio is compiled as a native Rust **single binary** with no Node.js runtime, no CDN, and with embedded SQLite (`rusqlite` bundled).
 
+### Prebuilt Release Archive (GitHub Releases)
+
+1. Download the archive matching your OS/architecture (`mcp-studio-x86_64-unknown-linux-gnu.tar.gz`, `mcp-studio-aarch64-apple-darwin.tar.gz`, `mcp-studio-x86_64-apple-darwin.tar.gz`, or `mcp-studio-x86_64-pc-windows-msvc.zip`).
+2. Verify checksums with `sha256sum -c SHA256SUMS.txt`, extract, and run:
+
 ```sh
-cargo build --release --locked
-# Compiled binary:
-./target/release/mcp-studio --help
+./mcp-studio --trusted-dir /path/to/projects
 ```
 
-For packaged releases (`.tar.gz` / `.zip`), verify integrity with `sha256sum -c SHA256SUMS.txt` before running.
+### Build Release from Source
+
+```sh
+cargo build --release --locked
+./target/release/mcp-studio --data-dir ./data --trusted-dir /path/to/projects --help
+```
+
+### Run Debug Mode from Source
+
+```sh
+cargo run --bin mcp-studio --   --data-dir ./.dev-data   --host 127.0.0.1 --port 8787   --trusted-dir /path/to/projects   --log-level debug
+```
 
 ## 2. Configuration Precedence Order
 
@@ -29,6 +43,9 @@ default → JSON file (--config) → environment variable → CLI flag
 | `--data-dir` | `MCP_STUDIO_DATA_DIR` | `~/.local/share/mcp-studio` | Location of SQLite, backups, buffer journal, master key, and per-workspace JSONL logs (`logs/<workspace_id>.jsonl`) |
 | `--trusted-dir` | — | `[]` | Trusted project root directory for mutations (can be repeated; deny by default) |
 | `--log-level` | `MCP_STUDIO_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `err` |
+| `--symbol-info-budget` | — | `8192` | Max symbol query payload budget in bytes |
+| `--max-tool-answer-chars` | — | `32768` | Max characters per MCP tool answer |
+| `--line-ending` | — | `native` | Line-ending normalization when publishing files (`native`, `lf`, `crlf`) |
 
 ## 3. First-Run Setup & Operator Account
 
