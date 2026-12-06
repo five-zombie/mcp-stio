@@ -79,6 +79,8 @@ pub enum CliCommand {
     Restore { path: PathBuf },
     WorkspaceSyncExport { slug: String },
     WorkspaceSyncApply { slug: String },
+    ReplicationExport { path: PathBuf },
+    ReplicationApply { path: PathBuf },
 }
 
 #[derive(Debug, Clone)]
@@ -112,6 +114,11 @@ pub struct Config {
     /// When true (`--desktop-only`), skip binding the Control Plane TCP port so the
     /// dashboard runs purely in-process over `mcpstudio://localhost` (F21: T-21.1).
     pub desktop_only: bool,
+    /// Cross-machine replication CLI options (F21: T-21.2).
+    pub replication_strategy: String,
+    pub replication_since_ts: i64,
+    pub replication_key: Option<String>,
+    pub replication_machine_id: Option<String>,
     pub command: CliCommand,
 }
 
@@ -135,6 +142,10 @@ impl Default for Config {
             line_ending: mcp_studio_core::editor::commit::LineEnding::Native,
             replay_policy: mcp_studio_core::queue::ReplayPolicy::None,
             desktop_only: false,
+            replication_strategy: "abort_on_conflict".into(),
+            replication_since_ts: 0,
+            replication_key: None,
+            replication_machine_id: None,
             command: CliCommand::Serve,
         }
     }
@@ -241,11 +252,19 @@ Options:
                              export workspace config to <project_dir>/mcp-studio.workspace.json
   --workspace-sync-apply <slug>
                              apply <project_dir>/mcp-studio.workspace.json into workspace DB
+  --replication-export <file>
+                             export encrypted cross-machine state delta bundle (AEAD)
+  --replication-apply <file> apply encrypted cross-machine state delta bundle
+  --strategy <mode>          preview|prefer_local|prefer_remote|abort_on_conflict (default abort_on_conflict)
+  --replication-since <ms>   export delta watermark in epoch ms (default 0 = full)
+  --replication-key <key>    shared sync passphrase (or set MCP_STUDIO_REPLICATION_KEY)
+  --machine-id <id>          source machine identifier for --replication-export
   -h, --help                 show help
 
 Env: MCP_STUDIO_CONTROL_PLANE_HOST/PORT, MCP_STUDIO_DATA_DIR,
      MCP_STUDIO_LOG_LEVEL, MCP_STUDIO_MCP_TIMEOUT_MS,
-     MCP_STUDIO_MAX_BODY_BYTES, MCP_STUDIO_MASTER_KEY
+     MCP_STUDIO_MAX_BODY_BYTES, MCP_STUDIO_MASTER_KEY,
+     MCP_STUDIO_REPLICATION_KEY
 ";
 
 /// Full load: default → file → env → CLI → validation.
@@ -695,6 +714,45 @@ fn apply_cli(cfg: &mut Config, args: &[String], diag: &mut Diag) -> Result<(), L
                 let slug = value(&mut i, "--workspace-sync-apply")?;
                 cfg.command = CliCommand::WorkspaceSyncApply { slug };
             }
+            "--replication-export" => {
+                let p = value(&mut i, "--replication-export")?;
+                cfg.command = CliCommand::ReplicationExport {
+                    path: PathBuf::from(p),
+                };
+            }
+            "--replication-apply" => {
+                let p = value(&mut i, "--replication-apply")?;
+                cfg.command = CliCommand::ReplicationApply {
+                    path: PathBuf::from(p),
+                };
+            }
+            "--strategy" => {
+                let raw = value(&mut i, "--strategy")?;
+                let parsed = mcp_studio_storage::replication::ConflictStrategy::parse(&raw)
+                    .ok_or_else(|| {
+                        diag.set(format!(
+                            "CLI --strategy: expected preview|prefer_local|prefer_remote|abort_on_conflict, got '{raw}'"
+                        ));
+                        LoadError::Invalid
+                    })?;
+                cfg.replication_strategy = parsed.as_str().to_string();
+            }
+            "--replication-since" => {
+                let raw = value(&mut i, "--replication-since")?;
+                let ts: i64 = raw.trim().parse().map_err(|_| {
+                    diag.set(format!("CLI --replication-since: not an integer '{raw}'"));
+                    LoadError::Invalid
+                })?;
+                cfg.replication_since_ts = ts.max(0);
+            }
+            "--replication-key" => {
+                let k = value(&mut i, "--replication-key")?;
+                cfg.replication_key = Some(k);
+            }
+            "--machine-id" => {
+                let id = value(&mut i, "--machine-id")?;
+                cfg.replication_machine_id = Some(id);
+            }
             other => {
                 diag.set(format!("CLI: unknown option '{other}'"));
                 return Err(LoadError::Invalid);
@@ -1109,6 +1167,44 @@ mod tests {
                 slug: "alpha".into()
             }
         );
+        let repl_exp = load_ok(
+            &[
+                "--replication-export",
+                "/tmp/delta.json",
+                "--replication-since",
+                "12345",
+                "--machine-id",
+                "laptop-1",
+            ],
+            &env,
+            &mut diag,
+        );
+        assert_eq!(
+            repl_exp.command,
+            CliCommand::ReplicationExport {
+                path: PathBuf::from("/tmp/delta.json")
+            }
+        );
+        assert_eq!(repl_exp.replication_since_ts, 12345);
+        assert_eq!(repl_exp.replication_machine_id.as_deref(), Some("laptop-1"));
+
+        let repl_app = load_ok(
+            &[
+                "--replication-apply",
+                "/tmp/delta.json",
+                "--strategy",
+                "prefer_remote",
+            ],
+            &env,
+            &mut diag,
+        );
+        assert_eq!(
+            repl_app.command,
+            CliCommand::ReplicationApply {
+                path: PathBuf::from("/tmp/delta.json")
+            }
+        );
+        assert_eq!(repl_app.replication_strategy, "prefer_remote");
     }
 
     #[test]

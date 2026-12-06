@@ -321,6 +321,19 @@ pub fn router(state: SharedState) -> Router {
         // F18 (T-18.1) — operational backup & restore (scoped to <data_dir>/backups/<name>)
         .route("/api/v1/system/backup", post(system_backup))
         .route("/api/v1/system/restore", post(system_restore))
+        // F21 (T-21.2) — encrypted cross-machine state replication (workspaces, templates, FR-10 memories)
+        .route(
+            "/api/v1/system/replication/export",
+            post(system_replication_export),
+        )
+        .route(
+            "/api/v1/system/replication/preview",
+            post(system_replication_preview),
+        )
+        .route(
+            "/api/v1/system/replication/apply",
+            post(system_replication_apply),
+        )
         .route("/api/v1/fs/browse", get(crate::workspaces_api::fs_browse))
         // F19 (T-19.2, T-19.3) — stack auto-detect, workspace templates & portable clone bundle
         .route(
@@ -1755,6 +1768,190 @@ async fn system_restore(
         }
     }))
     .into_response())
+}
+
+// ---------------------------------------------------------------- F21 (T-21.2) cross-machine replication
+
+fn map_replication_err(e: &mcp_studio_storage::replication::ReplicationError) -> ApiError {
+    use mcp_studio_storage::replication::ReplicationError as E;
+    match e {
+        E::InvalidSyncKey(_) => ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_sync_key",
+            "sync_key must be at least 8 characters",
+        ),
+        E::InvalidEnvelope(_) => ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_replication_bundle",
+            "replication envelope is invalid or corrupted",
+        ),
+        E::UnsupportedFormat { .. } | E::SchemaEpochMismatch { .. } => ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "incompatible_replication_bundle",
+            "replication bundle format or schema_epoch is incompatible",
+        ),
+        E::AuthFailed => ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "replication_auth_failed",
+            "replication decryption failed: wrong sync_key or tampered envelope",
+        ),
+        E::ConflictAborted(_) => ApiError::new(
+            StatusCode::CONFLICT,
+            "replication_conflict",
+            "replication aborted due to conflict(s) under abort_on_conflict strategy",
+        ),
+        E::Db(_) => ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "replication database operation failed",
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct ReplicationExportBody {
+    sync_key: String,
+    #[serde(default)]
+    source_machine_id: Option<String>,
+    #[serde(default)]
+    since_ts: i64,
+}
+
+async fn system_replication_export(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<ReplicationExportBody>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+
+    let machine_id = body
+        .source_machine_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("mcp-studio-{}", state.control.instance.control_plane_port));
+
+    let (envelope, summary) = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let res = mcp_studio_storage::replication::export_replication(
+            conn.conn(),
+            &body.sync_key,
+            &machine_id,
+            body.since_ts.max(0),
+            now,
+        )
+        .map_err(|e| map_replication_err(&e))?;
+        let uid_s = auth.user_id.to_string();
+        audit_conn_target(
+            &state.control.logger,
+            conn.conn(),
+            "user",
+            Some(&uid_s),
+            "system.replication.export",
+            Some("system"),
+            Some(&machine_id),
+            now,
+        );
+        res
+    };
+
+    Ok(Json(json!({
+        "data": {
+            "envelope": envelope,
+            "summary": summary,
+        }
+    }))
+    .into_response())
+}
+
+#[derive(Deserialize)]
+struct ReplicationPreviewBody {
+    sync_key: String,
+    envelope: mcp_studio_storage::replication::ReplicationEnvelope,
+}
+
+async fn system_replication_preview(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<ReplicationPreviewBody>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+
+    let report = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        mcp_studio_storage::replication::preview_replication(
+            conn.conn(),
+            &body.envelope,
+            &body.sync_key,
+        )
+        .map_err(|e| map_replication_err(&e))?
+    };
+
+    Ok(Json(json!({ "data": { "report": report } })).into_response())
+}
+
+#[derive(Deserialize)]
+struct ReplicationApplyBody {
+    sync_key: String,
+    envelope: mcp_studio_storage::replication::ReplicationEnvelope,
+    #[serde(default)]
+    strategy: Option<String>,
+}
+
+async fn system_replication_apply(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<ReplicationApplyBody>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+
+    let strategy = match body.strategy.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => {
+            mcp_studio_storage::replication::ConflictStrategy::parse(raw).ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "invalid_strategy",
+                    "strategy must be preview, prefer_local, prefer_remote, or abort_on_conflict",
+                )
+            })?
+        }
+        _ => mcp_studio_storage::replication::ConflictStrategy::AbortOnConflict,
+    };
+
+    let report = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let rep = mcp_studio_storage::replication::apply_replication(
+            conn.conn(),
+            &body.envelope,
+            &body.sync_key,
+            strategy,
+            now,
+        )
+        .map_err(|e| map_replication_err(&e))?;
+        if rep.applied {
+            let uid_s = auth.user_id.to_string();
+            audit_conn_target(
+                &state.control.logger,
+                conn.conn(),
+                "user",
+                Some(&uid_s),
+                "system.replication.apply",
+                Some("system"),
+                Some(&rep.source_machine_id),
+                now,
+            );
+        }
+        rep
+    };
+
+    Ok(Json(json!({ "data": { "report": report } })).into_response())
 }
 
 // ---------------------------------------------------------------- F4c workspaces
@@ -4956,5 +5153,297 @@ mod tests {
         std::fs::remove_dir_all(&bundle_dir).ok();
         std::fs::remove_dir_all(&corrupt_dir).ok();
         std::fs::remove_file(&pre_restore_path).ok();
+    }
+
+    #[tokio::test]
+    async fn f21_t2_system_replication_export_preview_apply_and_conflicts() {
+        let st_a = test_state(Some("tok-f21-a"));
+        let app_a = router(st_a.clone());
+        let (cookie_a, csrf_a) = setup_operator(&app_a, "tok-f21-a").await;
+
+        let st_b = test_state(Some("tok-f21-b"));
+        let app_b = router(st_b.clone());
+        let (cookie_b, csrf_b) = setup_operator(&app_b, "tok-f21-b").await;
+
+        // Seed Machine A with a workspace + project memory + global memory.
+        let ws_a_id = {
+            let conn = mcp_studio_core::lock(&st_a.runtime.db);
+            let ws = mcp_studio_storage::workspaces::create(
+                conn.conn(),
+                &mcp_studio_storage::workspaces::NewWorkspace {
+                    slug: "repl-alpha".into(),
+                    title: "Repl Alpha".into(),
+                    description: "Synced workspace".into(),
+                    project_dir: "/machine-a/secret-local-path".into(),
+                    host: "127.0.0.1".into(),
+                    preferred_port: None,
+                    mcp_name: "mcp-repl-alpha".into(),
+                    mcp_version: "0.1.0".into(),
+                    mcp_instructions: "Follow replication rules".into(),
+                    auth_mode: "bearer".into(),
+                    auto_start: false,
+                    symbol_source: "auto".into(),
+                    ignored_paths_json: "[]".into(),
+                },
+                2_000,
+            )
+            .unwrap();
+            mcp_studio_storage::memories::write(
+                conn.conn(),
+                &ws.id,
+                mcp_studio_storage::memories::SCOPE_PROJECT,
+                "design",
+                "v1-from-a",
+                false,
+                2_100,
+            )
+            .unwrap();
+            mcp_studio_storage::memories::write(
+                conn.conn(),
+                "",
+                mcp_studio_storage::memories::SCOPE_GLOBAL,
+                "rules",
+                "global-v1",
+                false,
+                2_200,
+            )
+            .unwrap();
+            ws.id
+        };
+
+        let sync_key = "cross-machine-sync-passphrase-2026!";
+
+        // 1. Export encrypted delta from Machine A
+        let exp = app_a
+            .clone()
+            .oneshot(req(
+                Method::POST,
+                "/api/v1/system/replication/export",
+                Some(&cookie_a),
+                Some(&csrf_a),
+                Some(json!({
+                    "sync_key": sync_key,
+                    "source_machine_id": "machine-a",
+                    "since_ts": 0
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(exp.status(), StatusCode::OK);
+        let (_, exp_j) = cookie_and_json(exp).await;
+        assert_eq!(exp_j["data"]["summary"]["workspaces_exported"], 2);
+        assert_eq!(exp_j["data"]["summary"]["memories_exported"], 2);
+        let envelope = exp_j["data"]["envelope"].clone();
+
+        // 2. Wrong sync key rejected on Machine B (422 replication_auth_failed)
+        let bad_key = app_b
+            .clone()
+            .oneshot(req(
+                Method::POST,
+                "/api/v1/system/replication/preview",
+                Some(&cookie_b),
+                Some(&csrf_b),
+                Some(json!({
+                    "sync_key": "wrong-passphrase-999!",
+                    "envelope": envelope
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(bad_key.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let (_, bad_j) = cookie_and_json(bad_key).await;
+        assert_eq!(bad_j["error"]["code"], "replication_auth_failed");
+
+        // 3. Preview on Machine B reports 3 fast_forward items without mutating DB
+        let prev = app_b
+            .clone()
+            .oneshot(req(
+                Method::POST,
+                "/api/v1/system/replication/preview",
+                Some(&cookie_b),
+                Some(&csrf_b),
+                Some(json!({
+                    "sync_key": sync_key,
+                    "envelope": envelope
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(prev.status(), StatusCode::OK);
+        let (_, prev_j) = cookie_and_json(prev).await;
+        assert_eq!(prev_j["data"]["report"]["applied"], false);
+        assert_eq!(prev_j["data"]["report"]["fast_forward"], 3);
+        assert_eq!(prev_j["data"]["report"]["conflicts"], 0);
+
+        // 4. Apply on Machine B -> 200 OK, idempotent replay -> unchanged: 3
+        let app_res = app_b
+            .clone()
+            .oneshot(req(
+                Method::POST,
+                "/api/v1/system/replication/apply",
+                Some(&cookie_b),
+                Some(&csrf_b),
+                Some(json!({
+                    "sync_key": sync_key,
+                    "envelope": envelope,
+                    "strategy": "abort_on_conflict"
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(app_res.status(), StatusCode::OK);
+        let (_, app_j) = cookie_and_json(app_res).await;
+        assert_eq!(app_j["data"]["report"]["applied"], true);
+        assert_eq!(app_j["data"]["report"]["fast_forward"], 3);
+
+        let replay = app_b
+            .clone()
+            .oneshot(req(
+                Method::POST,
+                "/api/v1/system/replication/apply",
+                Some(&cookie_b),
+                Some(&csrf_b),
+                Some(json!({
+                    "sync_key": sync_key,
+                    "envelope": envelope,
+                    "strategy": "abort_on_conflict"
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), StatusCode::OK);
+        let (_, rep_j) = cookie_and_json(replay).await;
+        assert_eq!(rep_j["data"]["report"]["unchanged"], 4);
+        assert_eq!(rep_j["data"]["report"]["fast_forward"], 0);
+
+        // 5. Divergent edits on Machine A and Machine B -> conflict resolution strategies
+        {
+            let conn_a = mcp_studio_core::lock(&st_a.runtime.db);
+            mcp_studio_storage::memories::write(
+                conn_a.conn(),
+                &ws_a_id,
+                mcp_studio_storage::memories::SCOPE_PROJECT,
+                "design",
+                "v2-remote",
+                false,
+                5_000,
+            )
+            .unwrap();
+        }
+        let ws_b_id = {
+            let conn_b = mcp_studio_core::lock(&st_b.runtime.db);
+            let ws_b = mcp_studio_storage::workspaces::get_by_slug(conn_b.conn(), "repl-alpha")
+                .unwrap()
+                .unwrap();
+            assert_eq!(ws_b.project_dir, "");
+            mcp_studio_storage::memories::write(
+                conn_b.conn(),
+                &ws_b.id,
+                mcp_studio_storage::memories::SCOPE_PROJECT,
+                "design",
+                "v2-local",
+                false,
+                5_100,
+            )
+            .unwrap();
+            ws_b.id
+        };
+
+        let exp2 = app_a
+            .clone()
+            .oneshot(req(
+                Method::POST,
+                "/api/v1/system/replication/export",
+                Some(&cookie_a),
+                Some(&csrf_a),
+                Some(json!({
+                    "sync_key": sync_key,
+                    "source_machine_id": "machine-a",
+                    "since_ts": 4_000
+                })),
+            ))
+            .await
+            .unwrap();
+        let (_, exp2_j) = cookie_and_json(exp2).await;
+        let delta_env = exp2_j["data"]["envelope"].clone();
+
+        // 5a. abort_on_conflict -> 409 replication_conflict
+        let aborted = app_b
+            .clone()
+            .oneshot(req(
+                Method::POST,
+                "/api/v1/system/replication/apply",
+                Some(&cookie_b),
+                Some(&csrf_b),
+                Some(json!({
+                    "sync_key": sync_key,
+                    "envelope": delta_env,
+                    "strategy": "abort_on_conflict"
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(aborted.status(), StatusCode::CONFLICT);
+        let (_, ab_j) = cookie_and_json(aborted).await;
+        assert_eq!(ab_j["error"]["code"], "replication_conflict");
+
+        // 5b. prefer_local -> 200 OK, keeps v2-local
+        let kept = app_b
+            .clone()
+            .oneshot(req(
+                Method::POST,
+                "/api/v1/system/replication/apply",
+                Some(&cookie_b),
+                Some(&csrf_b),
+                Some(json!({
+                    "sync_key": sync_key,
+                    "envelope": delta_env,
+                    "strategy": "prefer_local"
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(kept.status(), StatusCode::OK);
+        {
+            let conn_b = mcp_studio_core::lock(&st_b.runtime.db);
+            let m = mcp_studio_storage::memories::read(
+                conn_b.conn(),
+                &ws_b_id,
+                mcp_studio_storage::memories::SCOPE_PROJECT,
+                "design",
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(m.content, "v2-local");
+        }
+
+        // 5c. prefer_remote -> 200 OK, overwrites with v2-remote
+        let over = app_b
+            .oneshot(req(
+                Method::POST,
+                "/api/v1/system/replication/apply",
+                Some(&cookie_b),
+                Some(&csrf_b),
+                Some(json!({
+                    "sync_key": sync_key,
+                    "envelope": delta_env,
+                    "strategy": "prefer_remote"
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(over.status(), StatusCode::OK);
+        {
+            let conn_b = mcp_studio_core::lock(&st_b.runtime.db);
+            let m = mcp_studio_storage::memories::read(
+                conn_b.conn(),
+                &ws_b_id,
+                mcp_studio_storage::memories::SCOPE_PROJECT,
+                "design",
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(m.content, "v2-remote");
+        }
     }
 }

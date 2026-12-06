@@ -171,7 +171,37 @@ server {
 - **Project & Global Markdown Memories (`FR-10` / `T-20.2`):** manage persistent Markdown notes via MCP tools (`memory.list`, `memory.read`, `memory.write`, `memory.rename`, `memory.delete`, `memory.onboarding`) or Control Plane API (`GET/POST /api/v1/workspaces/{id}/memories`, `GET/PUT/DELETE .../memories/{name}`, `POST .../memories/{name}/rename`). Renaming a memory atomically rewrites `` `mem:<name>` `` references across mutable memories while skipping `read_only` entries.
 - **Cross-Language Semantic Merge (`T-20.3`):** the commit pipeline automatically selects `stitch_semantic` for Rust, TypeScript/TSX/JavaScript, Python, Go, and GDScript files so disjoint additions to shared import/re-export blocks and distinct nested symbols merge deterministically without false conflicts, while conflicting edits to the same item still fail with a rebase delta.
 
-## 9. Upgrade & Troubleshooting
+## 9. Desktop Wrapper (`mcp-studio-desktop`) & Cross-Machine Replication (`F21`)
+
+### Zero-Port Native Desktop Wrapper (`T-21.1`)
+- `mcp-studio-desktop` embeds the Control Plane Dashboard **in-process** over the custom protocol `mcpstudio://localhost/` (`tao` + `wry` under `--features native-webview`) with a native system tray (`tray-icon`) and **zero open Control Plane TCP sockets**.
+- Build locally with native webview enabled:
+  ```sh
+  cargo build --release --locked -p mcp-studio-desktop --features native-webview
+  ./target/release/mcp-studio-desktop --data-dir ~/.local/share/mcp-studio --trusted-dir ~/projects
+  ```
+- **Per-OS Packaging (`.github/workflows/desktop-release.yml`):**
+  - **Linux (`.deb` / AppImage):** installs `libgtk-3-dev`, `libwebkit2gtk-4.1-dev`, and `libayatana-appindicator3-dev`, packages `mcp-studio-desktop-<target>.deb` via `dpkg-deb`, and emits a portable `MCPStudio.AppDir` tarball ready for `appimagetool`.
+  - **macOS (`.app`):** builds `x86_64-apple-darwin` and `aarch64-apple-darwin` bundles (`MCP Studio.app` with `Info.plist`) archived as `mcp-studio-desktop-<target>-app.tar.gz`.
+  - **Windows (`.exe` / `.msi`):** builds `mcp-studio-desktop.exe` (uses the built-in Edge WebView2 runtime, packaged as `mcp-studio-desktop-x86_64-pc-windows-msvc.zip`; wrap with WiX `candle`/`light` or `cargo-wix` when producing an `.msi` installer).
+
+### Encrypted Cross-Machine State Replication (`T-21.2`)
+- Synchronize non-secret workspace configurations, built-in template metadata, and project/global Markdown memories (`FR-10`) across machines using an AEAD-encrypted (`XChaCha20-Poly1305` + `Argon2id` KDF) `ReplicationEnvelope`. Local `master.key`, workspace secrets/tokens, and machine-local `project_dir` paths are **never** included.
+- **Control Plane API (session + CSRF required):**
+  - `POST /api/v1/system/replication/export` — body `{ "sync_key", "source_machine_id"?, "since_ts"? }` → returns `{ envelope, summary }`.
+  - `POST /api/v1/system/replication/preview` — body `{ "sync_key", "envelope" }` → decrypts and classifies every entity as `unchanged`, `fast_forward`, or `conflict` without mutating SQLite.
+  - `POST /api/v1/system/replication/apply` — body `{ "sync_key", "envelope", "strategy": "preview" | "prefer_local" | "prefer_remote" | "abort_on_conflict" }` → applies atomically in a single `BEGIN IMMEDIATE` transaction (returns `409 replication_conflict` on conflict under `abort_on_conflict`, `422 replication_auth_failed` on wrong key or tampered envelope).
+- **CLI Commands:**
+  ```sh
+  # Machine A — export encrypted delta bundle
+  MCP_STUDIO_REPLICATION_KEY="your-shared-passphrase"     mcp-studio --replication-export ./delta.enc.json --machine-id laptop-a --replication-since 0
+
+  # Machine B — preview then apply with explicit conflict strategy
+  MCP_STUDIO_REPLICATION_KEY="your-shared-passphrase"     mcp-studio --replication-apply ./delta.enc.json --strategy preview
+  MCP_STUDIO_REPLICATION_KEY="your-shared-passphrase"     mcp-studio --replication-apply ./delta.enc.json --strategy prefer_remote
+  ```
+
+## 10. Upgrade & Troubleshooting
 
 ### Upgrade Procedure
 1. Stop the old `mcp-studio` process gracefully (`SIGINT` / `SIGTERM`).

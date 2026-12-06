@@ -1,0 +1,178 @@
+name: Desktop Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  package-desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: linux-x86_64
+            target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            kind: linux
+          - id: macos-x86_64
+            target: x86_64-apple-darwin
+            os: macos-latest
+            kind: macos
+          - id: macos-aarch64
+            target: aarch64-apple-darwin
+            os: macos-latest
+            kind: macos
+          - id: windows-x86_64
+            target: x86_64-pc-windows-msvc
+            os: windows-latest
+            kind: windows
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux WebKitGTK / Tray build dependencies
+        if: matrix.kind == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y             libgtk-3-dev             libwebkit2gtk-4.1-dev             libayatana-appindicator3-dev             librsvg2-dev             dpkg-dev
+
+      - name: Build mcp-studio-desktop (Unix, native-webview)
+        if: matrix.kind != 'windows'
+        shell: bash
+        run: |
+          CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
+          RUSTUP_HOME_DIR="${RUSTUP_HOME:-$HOME/.rustup}"
+          export RUSTFLAGS="--remap-path-prefix=${GITHUB_WORKSPACE}=/src --remap-path-prefix=${CARGO_HOME_DIR}=/cargo --remap-path-prefix=${RUSTUP_HOME_DIR}=/rustup"
+          export CFLAGS="-ffile-prefix-map=${CARGO_HOME_DIR}=/cargo -ffile-prefix-map=${GITHUB_WORKSPACE}=/src"
+          cargo build --release --locked --target ${{ matrix.target }} -p mcp-studio-desktop --features native-webview
+
+      - name: Build mcp-studio-desktop (Windows, native-webview)
+        if: matrix.kind == 'windows'
+        shell: pwsh
+        run: |
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+          $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE ".rustup" }
+          $env:RUSTFLAGS = "--remap-path-prefix=$($env:GITHUB_WORKSPACE)=/src --remap-path-prefix=$cargoHome=/cargo --remap-path-prefix=$rustupHome=/rustup"
+          cargo build --release --locked --target ${{ matrix.target }} -p mcp-studio-desktop --features native-webview
+
+      - name: Package Linux (.deb + portable AppDir tarball)
+        if: matrix.kind == 'linux'
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [[ "$VERSION" == "$GITHUB_REF_NAME" ]]; then VERSION="0.1.0"; fi
+          BIN="target/${{ matrix.target }}/release/mcp-studio-desktop"
+
+          # 1. Debian package (.deb)
+          PKG_ROOT="pkg-deb"
+          mkdir -p "${PKG_ROOT}/DEBIAN" "${PKG_ROOT}/usr/bin" "${PKG_ROOT}/usr/share/applications" "${PKG_ROOT}/usr/share/icons/hicolor/scalable/apps"
+          cp "${BIN}" "${PKG_ROOT}/usr/bin/mcp-studio-desktop"
+          chmod 0755 "${PKG_ROOT}/usr/bin/mcp-studio-desktop"
+          cp logo.svg "${PKG_ROOT}/usr/share/icons/hicolor/scalable/apps/mcp-studio.svg"
+          cat > "${PKG_ROOT}/usr/share/applications/mcp-studio-desktop.desktop" <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=MCP Studio
+          Comment=Lightweight zero-port native desktop control plane for MCP Studio
+          Exec=/usr/bin/mcp-studio-desktop
+          Icon=mcp-studio
+          Categories=Development;Utility;
+          Terminal=false
+          EOF
+          cat > "${PKG_ROOT}/DEBIAN/control" <<EOF
+          Package: mcp-studio-desktop
+          Version: ${VERSION}
+          Section: devel
+          Priority: optional
+          Architecture: amd64
+          Depends: libgtk-3-0, libwebkit2gtk-4.1-0
+          Maintainer: MCP Studio Team <ops@mcp-studio.local>
+          Description: Lightweight zero-port in-process desktop wrapper for MCP Studio
+          EOF
+          dpkg-deb --build "${PKG_ROOT}" "mcp-studio-desktop-${{ matrix.target }}.deb"
+
+          # 2. AppDir portable tarball (ready for appimagetool)
+          APPDIR="MCPStudio.AppDir"
+          mkdir -p "${APPDIR}/usr/bin"
+          cp "${BIN}" "${APPDIR}/usr/bin/mcp-studio-desktop"
+          cp "${PKG_ROOT}/usr/share/applications/mcp-studio-desktop.desktop" "${APPDIR}/mcp-studio-desktop.desktop"
+          cp logo.svg "${APPDIR}/mcp-studio.svg"
+          cat > "${APPDIR}/AppRun" <<'EOF'
+          #!/bin/sh
+          exec "$(dirname "$0")/usr/bin/mcp-studio-desktop" "$@"
+          EOF
+          chmod 0755 "${APPDIR}/AppRun"
+          tar -czf "mcp-studio-desktop-${{ matrix.target }}-AppDir.tar.gz" "${APPDIR}"
+
+      - name: Package macOS (.app bundle)
+        if: matrix.kind == 'macos'
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [[ "$VERSION" == "$GITHUB_REF_NAME" ]]; then VERSION="0.1.0"; fi
+          APP="MCP Studio.app"
+          mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Resources"
+          cp "target/${{ matrix.target }}/release/mcp-studio-desktop" "${APP}/Contents/MacOS/mcp-studio-desktop"
+          chmod 0755 "${APP}/Contents/MacOS/mcp-studio-desktop"
+          cp logo.svg "${APP}/Contents/Resources/mcp-studio.svg"
+          cat > "${APP}/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>MCP Studio</string>
+            <key>CFBundleDisplayName</key><string>MCP Studio</string>
+            <key>CFBundleIdentifier</key><string>dev.mcpstudio.desktop</string>
+            <key>CFBundleVersion</key><string>${VERSION}</string>
+            <key>CFBundleShortVersionString</key><string>${VERSION}</string>
+            <key>CFBundleExecutable</key><string>mcp-studio-desktop</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          EOF
+          tar -czf "mcp-studio-desktop-${{ matrix.target }}-app.tar.gz" "${APP}"
+
+      - name: Package Windows (.exe zip)
+        if: matrix.kind == 'windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-desktop | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/mcp-studio-desktop.exe" dist-desktop/
+          Copy-Item README.md, docs/operator-guide.md, logo.svg dist-desktop/
+          Compress-Archive -Path dist-desktop/* -DestinationPath "mcp-studio-desktop-${{ matrix.target }}.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mcp-studio-desktop-${{ matrix.id }}
+          path: |
+            mcp-studio-desktop-*.deb
+            mcp-studio-desktop-*.tar.gz
+            mcp-studio-desktop-*.zip
+
+  publish-desktop:
+    needs: package-desktop
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Generate Desktop SHA256SUMS
+        run: |
+          cd artifacts
+          sha256sum mcp-studio-desktop-* > SHA256SUMS-desktop.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*

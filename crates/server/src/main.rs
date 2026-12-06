@@ -239,6 +239,37 @@ async fn run(cfg: config::Config, env: EnvLookup) {
             );
             return;
         }
+        config::CliCommand::ReplicationExport { path } => {
+            let sync_key = cfg
+                .replication_key
+                .as_deref()
+                .or_else(|| env.get("MCP_STUDIO_REPLICATION_KEY"));
+            run_replication_export_cli(
+                &database,
+                path,
+                sync_key,
+                cfg.replication_machine_id.as_deref(),
+                cfg.replication_since_ts,
+                started_at,
+                &logger,
+            );
+            return;
+        }
+        config::CliCommand::ReplicationApply { path } => {
+            let sync_key = cfg
+                .replication_key
+                .as_deref()
+                .or_else(|| env.get("MCP_STUDIO_REPLICATION_KEY"));
+            run_replication_apply_cli(
+                &database,
+                path,
+                sync_key,
+                &cfg.replication_strategy,
+                started_at,
+                &logger,
+            );
+            return;
+        }
     }
 
     // master key (the value is NEVER logged)
@@ -917,6 +948,226 @@ fn run_workspace_sync_apply_cli(
             logger.error(
                 "workspace config apply failed",
                 &[field("slug", &ws.slug), field("error", e.message())],
+            );
+            std::process::exit(2);
+        }
+    }
+}
+
+fn run_replication_export_cli(
+    database: &db::Db,
+    out_path: &std::path::Path,
+    sync_key: Option<&str>,
+    machine_id: Option<&str>,
+    since_ts: i64,
+    now: i64,
+    logger: &Logger,
+) {
+    let Some(key) = sync_key.filter(|k| !k.is_empty()) else {
+        logger.error(
+            "replication sync key is required (--replication-key or MCP_STUDIO_REPLICATION_KEY)",
+            &[],
+        );
+        std::process::exit(2);
+    };
+    let source_id = machine_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            std::env::var("HOSTNAME")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_else(|| "mcp-studio-local".to_string());
+
+    match mcp_studio_storage::replication::export_replication(
+        database.conn(),
+        key,
+        &source_id,
+        since_ts,
+        now,
+    ) {
+        Ok((envelope, summary)) => {
+            let json_bytes = match serde_json::to_vec_pretty(&envelope) {
+                Ok(b) => b,
+                Err(e) => {
+                    logger.error(
+                        "failed to serialize replication envelope",
+                        &[field("error", &e.to_string())],
+                    );
+                    std::process::exit(2);
+                }
+            };
+            if let Some(parent) = out_path.parent()
+                && !parent.as_os_str().is_empty()
+                && let Err(e) = std::fs::create_dir_all(parent)
+            {
+                logger.error(
+                    "failed to create replication output directory",
+                    &[field("error", &e.to_string())],
+                );
+                std::process::exit(2);
+            }
+            if let Err(e) = std::fs::write(out_path, &json_bytes) {
+                logger.error(
+                    "failed to write replication bundle file",
+                    &[
+                        field("file_path", &out_path.to_string_lossy()),
+                        field("error", &e.to_string()),
+                    ],
+                );
+                std::process::exit(2);
+            }
+            if let Err(e) = mcp_studio_storage::accounts::insert_audit(
+                database.conn(),
+                "cli",
+                None,
+                "system.replication.export",
+                Some("system"),
+                Some(&source_id),
+                None,
+                &format!(
+                    r#"{{"workspaces":{},"memories":{},"since_ts":{}}}"#,
+                    summary.workspaces_exported, summary.memories_exported, summary.since_ts
+                ),
+                now,
+            ) {
+                logger.warn(
+                    "failed to write replication export audit entry",
+                    &[field("error", &e.to_string())],
+                );
+            }
+            logger.info(
+                "replication delta bundle exported",
+                &[
+                    field("file_path", &out_path.to_string_lossy()),
+                    field("source_machine_id", &summary.source_machine_id),
+                    int_field("workspaces", summary.workspaces_exported as i64),
+                    int_field("templates", summary.templates_exported as i64),
+                    int_field("memories", summary.memories_exported as i64),
+                ],
+            );
+        }
+        Err(e) => {
+            logger.error(
+                "replication export failed",
+                &[field("error", &e.to_string())],
+            );
+            std::process::exit(2);
+        }
+    }
+}
+
+fn run_replication_apply_cli(
+    database: &db::Db,
+    in_path: &std::path::Path,
+    sync_key: Option<&str>,
+    strategy_str: &str,
+    now: i64,
+    logger: &Logger,
+) {
+    let Some(key) = sync_key.filter(|k| !k.is_empty()) else {
+        logger.error(
+            "replication sync key is required (--replication-key or MCP_STUDIO_REPLICATION_KEY)",
+            &[],
+        );
+        std::process::exit(2);
+    };
+    let Some(strategy) = mcp_studio_storage::replication::ConflictStrategy::parse(strategy_str)
+    else {
+        logger.error(
+            "invalid replication strategy",
+            &[field("strategy", strategy_str)],
+        );
+        std::process::exit(2);
+    };
+    let raw = match std::fs::read_to_string(in_path) {
+        Ok(s) => s,
+        Err(e) => {
+            logger.error(
+                "failed to read replication bundle file",
+                &[
+                    field("file_path", &in_path.to_string_lossy()),
+                    field("error", &e.to_string()),
+                ],
+            );
+            std::process::exit(2);
+        }
+    };
+    let envelope: mcp_studio_storage::replication::ReplicationEnvelope =
+        match serde_json::from_str(&raw) {
+            Ok(env) => env,
+            Err(e) => {
+                logger.error(
+                    "invalid replication bundle JSON",
+                    &[field("error", &e.to_string())],
+                );
+                std::process::exit(2);
+            }
+        };
+
+    match mcp_studio_storage::replication::apply_replication(
+        database.conn(),
+        &envelope,
+        key,
+        strategy,
+        now,
+    ) {
+        Ok(rep) => {
+            if rep.applied
+                && let Err(e) = mcp_studio_storage::accounts::insert_audit(
+                    database.conn(),
+                    "cli",
+                    None,
+                    "system.replication.apply",
+                    Some("system"),
+                    Some(&rep.source_machine_id),
+                    None,
+                    &format!(
+                        r#"{{"strategy":"{}","fast_forward":{},"conflicts":{},"unchanged":{}}}"#,
+                        rep.strategy.as_str(),
+                        rep.fast_forward,
+                        rep.conflicts,
+                        rep.unchanged
+                    ),
+                    now,
+                )
+            {
+                logger.warn(
+                    "failed to write replication apply audit entry",
+                    &[field("error", &e.to_string())],
+                );
+            }
+            logger.info(
+                if rep.applied {
+                    "replication delta bundle applied"
+                } else {
+                    "replication delta bundle previewed"
+                },
+                &[
+                    field("source_machine_id", &rep.source_machine_id),
+                    field("strategy", rep.strategy.as_str()),
+                    int_field("unchanged", rep.unchanged as i64),
+                    int_field("fast_forward", rep.fast_forward as i64),
+                    int_field("conflicts", rep.conflicts as i64),
+                ],
+            );
+        }
+        Err(mcp_studio_storage::replication::ReplicationError::ConflictAborted(rep)) => {
+            logger.error(
+                "replication aborted due to conflicts",
+                &[
+                    field("source_machine_id", &rep.source_machine_id),
+                    int_field("conflicts", rep.conflicts as i64),
+                ],
+            );
+            std::process::exit(3);
+        }
+        Err(e) => {
+            logger.error(
+                "replication apply failed",
+                &[field("error", &e.to_string())],
             );
             std::process::exit(2);
         }

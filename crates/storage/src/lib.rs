@@ -15,6 +15,7 @@ pub mod memories;
 pub mod operations;
 pub mod plans;
 pub mod queue;
+pub mod replication;
 pub mod secrets;
 pub mod symbol_index;
 pub mod tickets;
