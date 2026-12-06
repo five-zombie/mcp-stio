@@ -49,6 +49,7 @@ const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-
 const INDEX_HTML: &str = include_str!("assets/index.html");
 const APP_CSS: &str = include_str!("assets/app.css");
 const APP_JS: &str = include_str!("assets/app.js");
+const FAVICON_SVG: &str = include_str!("../../../logo.svg");
 
 /// Snapshot of instance settings (read-only; no sensitive values here).
 #[derive(Debug, Clone)]
@@ -260,6 +261,7 @@ pub fn router(state: SharedState) -> Router {
         .route("/", get(index))
         .route("/assets/app.css", get(asset_css))
         .route("/assets/app.js", get(asset_js))
+        .route("/favicon.ico", get(asset_favicon))
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/version", get(version))
@@ -616,11 +618,20 @@ pub fn router(state: SharedState) -> Router {
 
 async fn guard(State(state): State<SharedState>, mut req: Request, next: Next) -> Response {
     let direct_tls = state.control.tls_mode == crate::config::TlsMode::File;
-    let host_ok = req
+
+    // Allow in-process custom protocol origin (mcpstudio://localhost) for zero-port desktop mode.
+    let is_desktop_protocol = req
         .headers()
-        .get(header::HOST)
+        .get(header::ORIGIN)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|h| host_matches(h, &state.control.instance));
+        .is_some_and(|o| o.starts_with("mcpstudio://"));
+
+    let host_ok = is_desktop_protocol
+        || req
+            .headers()
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|h| host_matches(h, &state.control.instance));
     if !host_ok {
         return with_security_headers(
             ApiError::new(StatusCode::FORBIDDEN, "invalid_host", "Unknown host").into_response(),
@@ -639,13 +650,15 @@ async fn guard(State(state): State<SharedState>, mut req: Request, next: Next) -
         .headers()
         .get(header::ORIGIN)
         .and_then(|v| v.to_str().ok())
-        && !origin_matches(origin, &state.control.instance, is_https)
     {
-        return with_security_headers(
-            ApiError::new(StatusCode::FORBIDDEN, "invalid_origin", "Origin rejected")
-                .into_response(),
-            is_https,
-        );
+        let is_desktop_allowed = origin.starts_with("mcpstudio://");
+        if !is_desktop_allowed && !origin_matches(origin, &state.control.instance, is_https) {
+            return with_security_headers(
+                ApiError::new(StatusCode::FORBIDDEN, "invalid_origin", "Origin rejected")
+                    .into_response(),
+                is_https,
+            );
+        }
     }
 
     req.extensions_mut().insert(RequestHttps(is_https));
@@ -763,6 +776,10 @@ async fn asset_js() -> impl IntoResponse {
     )
 }
 
+async fn asset_favicon() -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "image/svg+xml")], FAVICON_SVG)
+}
+
 async fn healthz(State(state): State<SharedState>) -> Response {
     let metrics = state.runtime.metrics.snapshot(state.runtime.queue_depth());
     Json(json!({"status": "ok", "version": VERSION, "metrics": metrics})).into_response()
@@ -824,7 +841,11 @@ async fn setup(
 ) -> Result<Response, ApiError> {
     let now = now_ms();
 
-    if !peer.ip().is_loopback() {
+    let is_desktop_protocol = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|o| o.starts_with("mcpstudio://"));
+    if !is_desktop_protocol && !peer.ip().is_loopback() {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "setup_loopback_only",

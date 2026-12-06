@@ -1597,9 +1597,14 @@ dependencies = [
 name = "mcp-studio-desktop"
 version = "0.1.0"
 dependencies = [
+ "axum",
+ "mcp-studio-core",
+ "mcp-studio-server",
+ "mcp-studio-storage",
  "tao",
+ "tokio",
+ "tower",
  "tray-icon",
- "ureq",
  "wry",
 ]
 

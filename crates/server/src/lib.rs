@@ -1,0 +1,33 @@
+//! Server library exports for `mcp-studio` (supporting zero-port desktop in-process embedding, F21: T-21.1).
+
+pub mod auth;
+pub mod config;
+pub mod control;
+pub mod dashboard_oauth;
+pub mod diagnostics_parser;
+pub mod gh_ops;
+pub mod git_ops;
+pub mod http;
+pub mod knowledges;
+pub mod lifecycle;
+pub mod logging;
+pub mod mcp;
+pub mod mcp_guides;
+pub mod memories_api;
+pub mod oauth_provider;
+pub mod observability;
+pub mod outbound;
+pub mod proxy;
+pub mod proxy_api;
+pub mod tickets_api;
+pub mod tls;
+pub mod tools;
+pub mod tunnel;
+pub mod tunnel_api;
+pub mod virtual_editor;
+pub mod workspaces_api;
+
+pub use config::Config;
+pub use http::{AppState, SharedState, build_state};
+
+pub const VERSION: &str = "0.1.0";

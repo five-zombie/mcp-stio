@@ -109,6 +109,9 @@ pub struct Config {
     pub line_ending: mcp_studio_core::editor::commit::LineEnding,
     /// Boot-time durable queue recovery policy (`none` | `idempotent_only`, F20: T-20.1).
     pub replay_policy: mcp_studio_core::queue::ReplayPolicy,
+    /// When true (`--desktop-only`), skip binding the Control Plane TCP port so the
+    /// dashboard runs purely in-process over `mcpstudio://localhost` (F21: T-21.1).
+    pub desktop_only: bool,
     pub command: CliCommand,
 }
 
@@ -131,6 +134,7 @@ impl Default for Config {
             default_max_tool_answer_chars: 32_768,
             line_ending: mcp_studio_core::editor::commit::LineEnding::Native,
             replay_policy: mcp_studio_core::queue::ReplayPolicy::None,
+            desktop_only: false,
             command: CliCommand::Serve,
         }
     }
@@ -140,7 +144,7 @@ impl Config {
     pub fn resolve_data_dir(&self, env: &EnvLookup) -> PathBuf {
         match &self.data_dir {
             Some(p) => p.clone(),
-            None => default_data_dir(env).unwrap_or_else(|_| PathBuf::from(".mcp-studio-data")),
+            None => default_data_dir(env).unwrap_or_else(|| PathBuf::from(".mcp-studio-data")),
         }
     }
 }
@@ -224,6 +228,7 @@ Options:
   --max-tool-answer-chars <n> max characters per tool answer (default 32768)
   --line-ending <mode>       native|lf|crlf when writing files (default native)
   --replay-policy <mode>     none|idempotent_only durable queue boot replay (default none)
+  --desktop-only             skip binding the Control Plane TCP port (zero-port desktop mode)
   --status                   show a headless/SSH TUI status summary
   --reset-password <user>    reset the dashboard account password via the local CLI
   --reset-mfa <user>         disable TOTP MFA and revoke dashboard sessions via the local CLI
@@ -375,6 +380,9 @@ fn apply_file(cfg: &mut Config, path: &Path) -> Result<(), LoadError> {
     if let Some(v) = obj.get("replay_policy") {
         let s = v.as_str().ok_or_else(invalid)?;
         cfg.replay_policy = mcp_studio_core::queue::ReplayPolicy::parse(s).ok_or_else(invalid)?;
+    }
+    if let Some(v) = obj.get("desktop_only") {
+        cfg.desktop_only = v.as_bool().ok_or_else(invalid)?;
     }
     if let Some(v) = obj.get("trusted_dir_projects") {
         let arr = v.as_array().ok_or_else(invalid)?;
@@ -644,6 +652,9 @@ fn apply_cli(cfg: &mut Config, args: &[String], diag: &mut Diag) -> Result<(), L
                         LoadError::Invalid
                     })?;
             }
+            "--desktop-only" => {
+                cfg.desktop_only = true;
+            }
             "--reset-password" => {
                 let u = value(&mut i, "--reset-password")?;
                 cfg.command = CliCommand::ResetPassword { username: u };
@@ -786,12 +797,12 @@ pub fn parse_duration_ms(text: &str) -> Option<u32> {
     None
 }
 
-pub fn default_data_dir(env: &EnvLookup) -> Result<PathBuf, ()> {
+pub fn default_data_dir(env: &EnvLookup) -> Option<PathBuf> {
     if let Some(xdg) = env.get("XDG_DATA_HOME").filter(|s| !s.is_empty()) {
-        return Ok(Path::new(xdg).join("mcp-studio"));
+        return Some(Path::new(xdg).join("mcp-studio"));
     }
-    let home = env.get("HOME").ok_or(())?;
-    Ok(Path::new(home).join(".local/share/mcp-studio"))
+    let home = env.get("HOME")?;
+    Some(Path::new(home).join(".local/share/mcp-studio"))
 }
 
 // ---------------------------------------------------------------- tests

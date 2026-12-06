@@ -8,6 +8,10 @@ license.workspace = true
 name = "mcp-studio"
 path = "src/main.rs"
 
+[lib]
+name = "mcp_studio_server"
+path = "src/lib.rs"
+
 [dependencies]
 mcp-studio-core = { path = "../core" }
 mcp-studio-storage = { path = "../storage" }

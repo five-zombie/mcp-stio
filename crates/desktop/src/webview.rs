@@ -1,20 +1,16 @@
-//! Webview & system tray runtime (F21: T-21.1).
+//! Webview & system tray runtime (F21: T-21.1) — Zero-Port In-Process Architecture.
 //!
 //! - When compiled with `--features native-webview`: opens a native OS webview window
-//!   (`tao` + `wry`) locked to the local Control Plane origin via [`NavigationPolicy`]
-//!   plus a native system tray (`tray-icon`) with *Open Dashboard*, *Server Status*,
-//!   *Restart Server*, and *Quit*.
-//! - When compiled with default (headless-safe) features: launches the supervised
-//!   `mcp-studio` server, optionally opens the local Control Plane URL in the OS browser,
-//!   and waits for exit while keeping graceful cleanup intact.
+//!   (`tao` + `wry`) intercepting `mcpstudio://localhost/...` requests and dispatching them
+//!   directly in-process via `InProcessSupervisor`, plus a native system tray (`tray-icon`).
+//! - When compiled with default (headless-safe) features: initializes the in-process server,
+//!   prints status, and waits for exit.
 
 use crate::config::DesktopConfig;
-use crate::navigation::NavigationPolicy;
-use crate::supervisor::ServerSupervisor;
+use crate::supervisor::InProcessSupervisor;
 
 #[cfg(feature = "native-webview")]
-pub fn run(cfg: DesktopConfig, mut supervisor: ServerSupervisor) -> Result<(), String> {
-    use std::cell::RefCell;
+pub fn run(cfg: DesktopConfig, supervisor: InProcessSupervisor) -> Result<(), String> {
     use std::rc::Rc;
 
     use tao::event::{Event, WindowEvent};
@@ -27,9 +23,6 @@ pub fn run(cfg: DesktopConfig, mut supervisor: ServerSupervisor) -> Result<(), S
     use crate::navigation::{NavigationDecision, open_in_os_browser};
     use crate::tray::{TrayAction, TrayMenuItem, default_tray_menu};
 
-    let url = supervisor.url();
-    let policy = NavigationPolicy::for_local_control_plane(supervisor.host(), supervisor.port());
-
     let event_loop = EventLoopBuilder::new().build();
     let window = WindowBuilder::new()
         .with_title(&cfg.window_title)
@@ -40,21 +33,57 @@ pub fn run(cfg: DesktopConfig, mut supervisor: ServerSupervisor) -> Result<(), S
         .build(&event_loop)
         .map_err(|e| format!("failed to create desktop window: {e}"))?;
 
-    let nav_policy = policy.clone();
-    let webview = WebViewBuilder::new()
-        .with_url(&url)
-        .with_navigation_handler(move |target_url| match nav_policy.evaluate(&target_url) {
-            NavigationDecision::AllowInWebview => true,
-            NavigationDecision::OpenExternalBrowser(ext) => {
-                let _ = open_in_os_browser(&ext);
-                false
+    let sup = Rc::new(supervisor);
+    let sup_custom = sup.clone();
+
+    let _webview = WebViewBuilder::new()
+        .with_url("mcpstudio://localhost/")
+        .with_custom_protocol("mcpstudio".into(), move |_webview_id, request| {
+            let uri = request.uri();
+            let path_and_query = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
+            let method = request.method().as_str();
+            let req_headers: Vec<(String, String)> = request
+                .headers()
+                .iter()
+                .filter_map(|(k, v)| {
+                    v.to_str()
+                        .ok()
+                        .map(|s| (k.as_str().to_string(), s.to_string()))
+                })
+                .collect();
+            let body = request.body().clone();
+
+            let (status, headers, bytes) =
+                sup_custom.dispatch_blocking(path_and_query, method, &req_headers, body);
+
+            let mut resp_builder = axum::http::Response::builder().status(status.as_u16());
+            for (k, v) in headers.iter() {
+                resp_builder = resp_builder.header(k.as_str(), v.as_bytes());
             }
-            NavigationDecision::Deny(_) => false,
+            resp_builder
+                .body(std::borrow::Cow::Owned(bytes))
+                .unwrap_or_else(|_| {
+                    axum::http::Response::new(std::borrow::Cow::Borrowed(
+                        b"internal error".as_slice(),
+                    ))
+                })
+        })
+        .with_navigation_handler(move |target_url| {
+            if target_url.starts_with("mcpstudio://") {
+                return true;
+            }
+            match crate::navigation::NavigationPolicy::evaluate_external(&target_url) {
+                NavigationDecision::OpenExternalBrowser(ext) => {
+                    let _ = open_in_os_browser(&ext);
+                    false
+                }
+                NavigationDecision::Deny(_) => false,
+                NavigationDecision::AllowInWebview => true,
+            }
         })
         .build(&window)
         .map_err(|e| format!("failed to create native webview: {e}"))?;
 
-    // Build native system tray menu (best-effort if desktop environment has no tray host).
     let tray_menu = Menu::new();
     for item in default_tray_menu() {
         let mi = MenuItem::with_id(item.id, item.label, true, None);
@@ -66,7 +95,6 @@ pub fn run(cfg: DesktopConfig, mut supervisor: ServerSupervisor) -> Result<(), S
         .build()
         .ok();
 
-    let sup = Rc::new(RefCell::new(supervisor));
     let menu_rx = MenuEvent::receiver();
 
     event_loop.run(move |event, _, control_flow| {
@@ -77,26 +105,20 @@ pub fn run(cfg: DesktopConfig, mut supervisor: ServerSupervisor) -> Result<(), S
                 match action {
                     TrayAction::OpenDashboard => {
                         window.set_visible(true);
+                        window.set_window_icon(None);
                         window.set_focus();
-                        let target = sup.borrow().url();
-                        let _ = webview.load_url(&target);
                     }
                     TrayAction::ServerStatus => {
-                        let st = sup.borrow_mut().status();
-                        eprintln!("[mcp-studio-desktop] server status: {st}");
+                        eprintln!(
+                            "[mcp-studio-desktop] zero-port in-process Control Plane active (0 TCP sockets)"
+                        );
                     }
-                    TrayAction::RestartServer => match sup.borrow_mut().restart() {
-                        Ok(st) => {
-                            eprintln!("[mcp-studio-desktop] server restarted: {st}");
-                            let target = sup.borrow().url();
-                            let _ = webview.load_url(&target);
-                        }
-                        Err(e) => {
-                            eprintln!("[mcp-studio-desktop] server restart failed: {e}");
-                        }
-                    },
+                    TrayAction::RestartServer => {
+                        eprintln!(
+                            "[mcp-studio-desktop] in-process state reset not required (zero-port)"
+                        );
+                    }
                     TrayAction::Quit => {
-                        sup.borrow_mut().stop();
                         *control_flow = ControlFlow::Exit;
                     }
                 }
@@ -108,31 +130,24 @@ pub fn run(cfg: DesktopConfig, mut supervisor: ServerSupervisor) -> Result<(), S
             ..
         } = event
         {
-            sup.borrow_mut().stop();
             *control_flow = ControlFlow::Exit;
         }
     });
 }
 
 #[cfg(not(feature = "native-webview"))]
-pub fn run(cfg: DesktopConfig, mut supervisor: ServerSupervisor) -> Result<(), String> {
-    use crate::navigation::open_in_os_browser;
-
-    let url = supervisor.url();
-    let _policy = NavigationPolicy::for_local_control_plane(supervisor.host(), supervisor.port());
-    let status = supervisor.status();
-    eprintln!("[mcp-studio-desktop] Control Plane ready: {status}");
+pub fn run(cfg: DesktopConfig, _supervisor: InProcessSupervisor) -> Result<(), String> {
+    eprintln!("[mcp-studio-desktop] In-process zero-port Control Plane ready.");
     eprintln!(
-        "[mcp-studio-desktop] Built without `native-webview` feature; rebuild with `--features native-webview` for embedded tao+wry window & system tray."
+        "[mcp-studio-desktop] Built without `native-webview` feature; rebuild with `--features native-webview` for embedded tao+wry window."
     );
     if cfg.open_browser_fallback {
-        let _ = open_in_os_browser(&url);
+        eprintln!(
+            "[mcp-studio-desktop] Note: In zero-port desktop mode without native-webview, UI runs in-process via custom protocol. Start mcp-studio normally for browser access."
+        );
     }
-
-    // Keep supervisor alive until the user presses Enter or sends SIGINT/SIGTERM.
-    eprintln!("[mcp-studio-desktop] Press Enter to stop mcp-studio and exit...");
+    eprintln!("[mcp-studio-desktop] Press Enter to exit...");
     let mut line = String::new();
     let _ = std::io::stdin().read_line(&mut line);
-    supervisor.stop();
     Ok(())
 }

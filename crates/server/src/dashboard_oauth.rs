@@ -545,7 +545,7 @@ pub struct CallbackQuery {
 }
 
 /// `GET /api/v1/auth/oauth/callback` — served by the control plane only.
-pub async fn auth_oauth_callback(
+pub(crate) async fn auth_oauth_callback(
     State(state): State<SharedState>,
     axum::extract::Extension(RequestHttps(is_https)): axum::extract::Extension<RequestHttps>,
     headers: HeaderMap,

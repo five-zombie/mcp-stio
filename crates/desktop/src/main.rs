@@ -2,10 +2,12 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-use mcp_studio_desktop::config::{
-    ConfigError, DesktopConfig, pick_loopback_port, resolve_server_binary,
-};
-use mcp_studio_desktop::supervisor::ServerSupervisor;
+use std::sync::Arc;
+
+use mcp_studio_desktop::config::{ConfigError, DesktopConfig};
+use mcp_studio_desktop::supervisor::InProcessSupervisor;
+use mcp_studio_server::config::{Config as ServerConfig, EnvLookup, Level};
+use mcp_studio_server::logging::Logger;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -21,30 +23,20 @@ fn main() {
         }
     };
 
-    let current_exe = std::env::current_exe().ok();
-    let path_env = std::env::var_os("PATH");
-    let Some(server_bin) = resolve_server_binary(
-        cfg.server_bin.as_deref(),
-        current_exe.as_deref(),
-        path_env.as_deref(),
-    ) else {
-        eprintln!("error: {}", ConfigError::ServerBinaryNotFound);
-        std::process::exit(2);
-    };
+    let data_dir = cfg
+        .data_dir
+        .clone()
+        .unwrap_or_else(|| ServerConfig::default().resolve_data_dir(&EnvLookup::from_process()));
+    let logger = Arc::new(Logger::new(Level::Info));
 
-    let port = match pick_loopback_port(&cfg.host, cfg.preferred_port) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("error: {e}");
-            std::process::exit(2);
-        }
-    };
-
-    let mut supervisor = ServerSupervisor::new(server_bin, cfg.clone(), port);
-    if let Err(e) = supervisor.start() {
-        eprintln!("error: {e}");
-        std::process::exit(1);
-    }
+    let supervisor =
+        match InProcessSupervisor::init_and_start(data_dir, cfg.trusted_dirs.clone(), logger) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        };
 
     if let Err(e) = mcp_studio_desktop::webview::run(cfg, supervisor) {
         eprintln!("error: {e}");

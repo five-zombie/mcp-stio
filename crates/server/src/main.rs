@@ -366,6 +366,23 @@ async fn run(cfg: config::Config, env: EnvLookup) {
         .start_auto_workspaces(&state, started_at)
         .await;
 
+    let active = state.control.supervisor.list_active().len() as i64;
+    let control_app: Router = control::router(state.clone());
+
+    if cfg.desktop_only {
+        logger.info(
+            "mcp-studio running in desktop-only zero-port mode",
+            &[
+                field("version", VERSION),
+                int_field("active_workspaces", active),
+                field("data_dir", &data_dir.to_string_lossy()),
+            ],
+        );
+        // Keep process alive in desktop-only mode while workspace servers run in background.
+        std::future::pending::<()>().await;
+        return;
+    }
+
     let control_addr = match config::bind_address(&cfg.control_plane_host, cfg.control_plane_port) {
         Ok(a) => a,
         Err(e) => {
@@ -411,9 +428,6 @@ async fn run(cfg: config::Config, env: EnvLookup) {
     } else {
         None
     };
-
-    let active = state.control.supervisor.list_active().len() as i64;
-    let control_app: Router = control::router(state);
 
     logger.info(
         "mcp-studio running",

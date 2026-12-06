@@ -26,6 +26,24 @@ pub struct NavigationPolicy {
 }
 
 impl NavigationPolicy {
+    pub fn evaluate_external(raw_url: &str) -> NavigationDecision {
+        let trimmed = raw_url.trim();
+        if trimmed.is_empty() {
+            return NavigationDecision::Deny("empty URL".into());
+        }
+        if trimmed.eq_ignore_ascii_case("about:blank") {
+            return NavigationDecision::AllowInWebview;
+        }
+        let Some((scheme, _)) = trimmed.split_once("://") else {
+            return NavigationDecision::Deny("non-http URL".into());
+        };
+        let sc = scheme.to_ascii_lowercase();
+        if sc == "http" || sc == "https" {
+            NavigationDecision::OpenExternalBrowser(trimmed.to_string())
+        } else {
+            NavigationDecision::Deny(format!("disallowed scheme '{sc}'"))
+        }
+    }
     pub fn for_local_control_plane(host: &str, port: u16) -> Self {
         Self {
             allowed_host: host.trim().to_ascii_lowercase(),

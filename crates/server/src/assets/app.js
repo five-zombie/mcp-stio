@@ -136,8 +136,8 @@ function hydrateIcons(root = document) {
 
 const api = {
   csrf: "",
-  async req(method, path, body, csrf) {
-    const headers = { Accept: "application/json" };
+  async req(method, path, body, csrf, extraHeaders) {
+    const headers = { Accept: "application/json", ...(extraHeaders || {}) };
     if (body !== undefined) headers["Content-Type"] = "application/json";
     if (csrf) headers["X-CSRF-Token"] = csrf;
     const res = await fetch(path, {
@@ -151,7 +151,7 @@ const api = {
     return { status: res.status, ok: res.ok, data };
   },
   get(p) { return this.req("GET", p); },
-  post(p, b, c) { return this.req("POST", p, b, c); },
+  post(p, b, c, h) { return this.req("POST", p, b, c, h); },
   put(p, b, c) { return this.req("PUT", p, b, c); },
   patch(p, b, c) { return this.req("PATCH", p, b, c); },
   del(p, c, b) { return this.req("DELETE", p, b, c); },
@@ -2923,12 +2923,16 @@ function bind() {
   $("setup-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const f = e.target;
-    const res = await api.post("/api/v1/setup/complete", {
-      setup_token: f.setup_token.value,
-      username: f.username.value,
-      display_name: f.display_name.value,
-      password: f.password.value,
-    });
+    const res = await api.post(
+      "/api/v1/setup",
+      {
+        username: f.username.value,
+        display_name: f.display_name.value,
+        password: f.password.value,
+      },
+      undefined,
+      { "X-Setup-Token": f.setup_token.value.trim() },
+    );
     if (res.ok) { f.reset(); await loadDashboard(); toast("Operator account created successfully", true); }
     else $("setup-msg").textContent = errMsg(res.data, "Setup failed");
   });

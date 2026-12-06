@@ -1,267 +1,241 @@
-//! Local `mcp-studio` process supervisor: spawn, `/healthz` probe, restart & graceful shutdown.
+//! In-process `mcp-studio` runtime supervisor & zero-port router dispatcher (F21: T-21.1).
 //!
-//! Zero `unsafe` code: on Unix sends `SIGTERM` via `kill -TERM` (with short grace period)
-//! before falling back to `Child::kill()`; on `Drop`, always cleans up the child process
-//! so no orphan server remains when the desktop app closes.
+//! Replaces child-process TCP server management with direct in-process `SharedState`
+//! and `axum::Router` dispatch via `tower::ServiceExt::oneshot`. Zero TCP sockets
+//! are opened for the Control Plane Dashboard.
 
-use std::fmt;
+use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
-use crate::config::{DesktopConfig, control_plane_url, healthz_url};
+use axum::Router;
+use axum::body::Body;
+use axum::http::{HeaderMap, Method, Request, StatusCode};
+use tower::ServiceExt;
 
-const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(3);
-const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(120);
+use mcp_studio_server::SharedState;
+use mcp_studio_server::config::Config;
+use mcp_studio_server::control;
+use mcp_studio_server::logging::{Logger, field};
+use mcp_studio_storage::{db, secrets};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ServerStatus {
-    Stopped,
-    Running { pid: u32, port: u16, url: String },
-    Unhealthy { pid: Option<u32>, reason: String },
+pub struct InProcessSupervisor {
+    rt: tokio::runtime::Runtime,
+    state: SharedState,
 }
 
-impl fmt::Display for ServerStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ServerStatus::Stopped => write!(f, "stopped"),
-            ServerStatus::Running { pid, port, url } => {
-                write!(f, "running (pid={pid}, port={port}, url={url})")
-            }
-            ServerStatus::Unhealthy { pid, reason } => match pid {
-                Some(p) => write!(f, "unhealthy (pid={p}): {reason}"),
-                None => write!(f, "unhealthy: {reason}"),
-            },
-        }
-    }
-}
+impl InProcessSupervisor {
+    pub fn init_and_start(
+        data_dir: PathBuf,
+        trusted_dirs: Vec<PathBuf>,
+        logger: Arc<Logger>,
+    ) -> Result<Self, String> {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("failed to build tokio runtime: {e}"))?;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SupervisorError {
-    SpawnFailed(String),
-    ExitedEarly(String),
-    HealthTimeout(String),
-}
+        std::fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
+        let db_path = data_dir.join("mcp-studio.db");
+        let database = db::Db::open(&db_path).map_err(|e| e.to_string())?;
+        let backups_dir = data_dir.join("backups");
+        std::fs::create_dir_all(&backups_dir).map_err(|e| e.to_string())?;
 
-impl fmt::Display for SupervisorError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            SupervisorError::SpawnFailed(e) => write!(f, "failed to spawn mcp-studio: {e}"),
-            SupervisorError::ExitedEarly(e) => write!(f, "mcp-studio exited before ready: {e}"),
-            SupervisorError::HealthTimeout(e) => {
-                write!(f, "timed out waiting for mcp-studio /healthz: {e}")
-            }
-        }
-    }
-}
+        let started_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
 
-impl std::error::Error for SupervisorError {}
+        db::migrate(&database, &db_path, &backups_dir, started_at).map_err(|e| e.to_string())?;
 
-/// Probe `GET /healthz` on the local Control Plane port with a short timeout.
-pub fn probe_healthz(host: &str, port: u16) -> bool {
-    let url = healthz_url(host, port);
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_millis(400))
-        .timeout_read(Duration::from_millis(400))
-        .build();
-    match agent.get(&url).call() {
-        Ok(resp) => resp.status() == 200,
-        Err(_) => false,
-    }
-}
+        let master_key = secrets::resolve_master_key(&data_dir, None).map_err(|e| e.to_string())?;
+        let token_pepper = mcp_studio_storage::auth::derive_pepper(&master_key.key[..]);
 
-/// Manages a single local `mcp-studio` child process bound to a loopback port.
-pub struct ServerSupervisor {
-    server_bin: PathBuf,
-    cfg: DesktopConfig,
-    port: u16,
-    child: Option<Child>,
-}
-
-impl ServerSupervisor {
-    pub fn new(server_bin: PathBuf, cfg: DesktopConfig, port: u16) -> Self {
-        Self {
-            server_bin,
-            cfg,
-            port,
-            child: None,
-        }
-    }
-
-    pub fn url(&self) -> String {
-        control_plane_url(&self.cfg.host, self.port)
-    }
-
-    pub fn port(&self) -> u16 {
-        self.port
-    }
-
-    pub fn host(&self) -> &str {
-        &self.cfg.host
-    }
-
-    /// Spawn the child process and wait until `GET /healthz` returns `200 OK`.
-    pub fn start(&mut self) -> Result<ServerStatus, SupervisorError> {
-        if self.child.is_some() {
-            return Ok(self.status());
-        }
-
-        let args = self.cfg.build_server_args(self.port);
-        let child = Command::new(&self.server_bin)
-            .args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(|e| SupervisorError::SpawnFailed(e.to_string()))?;
-
-        self.child = Some(child);
-        self.wait_until_healthy(Duration::from_millis(self.cfg.health_timeout_ms))
-    }
-
-    /// Wait until `/healthz` responds `200 OK` or the child exits early.
-    pub fn wait_until_healthy(
-        &mut self,
-        timeout: Duration,
-    ) -> Result<ServerStatus, SupervisorError> {
-        let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline {
-            if let Some(ref mut child) = self.child
-                && let Ok(Some(exit_status)) = child.try_wait()
-            {
-                self.child = None;
-                return Err(SupervisorError::ExitedEarly(format!(
-                    "exit status {exit_status}"
-                )));
-            }
-            if probe_healthz(&self.cfg.host, self.port) {
-                return Ok(self.status());
-            }
-            std::thread::sleep(HEALTH_POLL_INTERVAL);
-        }
-
-        self.stop();
-        Err(SupervisorError::HealthTimeout(healthz_url(
-            &self.cfg.host,
-            self.port,
-        )))
-    }
-
-    /// Inspect current process + `/healthz` status.
-    pub fn status(&mut self) -> ServerStatus {
-        let Some(ref mut child) = self.child else {
-            return ServerStatus::Stopped;
-        };
-        let pid = child.id();
-        match child.try_wait() {
-            Ok(Some(code)) => {
-                self.child = None;
-                ServerStatus::Unhealthy {
-                    pid: Some(pid),
-                    reason: format!("process exited ({code})"),
-                }
-            }
-            Ok(None) => {
-                if probe_healthz(&self.cfg.host, self.port) {
-                    ServerStatus::Running {
-                        pid,
-                        port: self.port,
-                        url: self.url(),
-                    }
-                } else {
-                    ServerStatus::Unhealthy {
-                        pid: Some(pid),
-                        reason: "process alive but /healthz unreachable".into(),
-                    }
-                }
-            }
-            Err(e) => ServerStatus::Unhealthy {
-                pid: Some(pid),
-                reason: format!("failed to poll child: {e}"),
-            },
-        }
-    }
-
-    /// Gracefully stop the supervised `mcp-studio` process (`SIGTERM` then fallback `kill`).
-    pub fn stop(&mut self) {
-        let Some(mut child) = self.child.take() else {
-            return;
-        };
-
-        #[cfg(unix)]
+        if let Err(e) =
+            mcp_studio_storage::workspaces::reconcile_runtime_on_boot(database.conn(), started_at)
         {
-            let pid_str = child.id().to_string();
-            // Best-effort SIGTERM without unsafe FFI; fallback to child.kill() below if needed.
-            let _ = Command::new("kill")
-                .args(["-TERM", &pid_str])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-
-            let deadline = Instant::now() + GRACEFUL_STOP_TIMEOUT;
-            while Instant::now() < deadline {
-                if let Ok(Some(_)) = child.try_wait() {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
+            logger.warn(
+                "workspace runtime reconciliation failed",
+                &[field("error", &e.to_string())],
+            );
+        }
+        if let Err(e) =
+            mcp_studio_storage::tunnels::reconcile_runtime_on_boot(database.conn(), started_at)
+        {
+            logger.warn(
+                "tunnel runtime reconciliation failed",
+                &[field("error", &e.to_string())],
+            );
         }
 
-        let _ = child.kill();
-        let _ = child.wait();
+        let runtime = mcp_studio_server::tools::ToolRuntime::new_with_options(
+            database,
+            60_000,
+            token_pepper,
+            master_key,
+            trusted_dirs,
+        );
+
+        let state = rt.block_on(async {
+            runtime.start_queue();
+            if let Err(e) =
+                runtime.recover_durable_queue_on_boot(mcp_studio_core::queue::ReplayPolicy::None)
+            {
+                logger.warn("durable queue boot recovery failed", &[field("error", &e)]);
+            }
+
+            let setup_token = if control::setup_required(&runtime) {
+                Some(control::new_setup_token())
+            } else {
+                None
+            };
+
+            runtime.set_journal_root(data_dir.join("buffers"));
+            let cfg = Config {
+                desktop_only: true,
+                ..Config::default()
+            };
+
+            let state = mcp_studio_server::http::build_state(
+                &cfg,
+                &data_dir.to_string_lossy(),
+                runtime,
+                setup_token.as_deref(),
+                logger.clone(),
+            );
+
+            state
+                .control
+                .supervisor
+                .start_auto_workspaces(&state, started_at)
+                .await;
+
+            state
+        });
+
+        Ok(Self { rt, state })
     }
 
-    /// Stop and restart the supervised `mcp-studio` process on the same loopback port.
-    pub fn restart(&mut self) -> Result<ServerStatus, SupervisorError> {
-        self.stop();
-        self.start()
-    }
-}
+    /// Dispatch an HTTP request directly to the in-process Control Plane router
+    /// simulating origin `mcpstudio://localhost`.
+    pub async fn dispatch(
+        &self,
+        uri_path: &str,
+        method: &str,
+        req_headers: &[(String, String)],
+        body_bytes: Vec<u8>,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let app: Router = control::router(self.state.clone());
+        let meth = match method.to_ascii_uppercase().as_str() {
+            "POST" => Method::POST,
+            "PUT" => Method::PUT,
+            "PATCH" => Method::PATCH,
+            "DELETE" => Method::DELETE,
+            "HEAD" => Method::HEAD,
+            "OPTIONS" => Method::OPTIONS,
+            _ => Method::GET,
+        };
 
-impl Drop for ServerSupervisor {
-    fn drop(&mut self) {
-        self.stop();
+        let mut builder = Request::builder()
+            .method(meth)
+            .uri(uri_path)
+            .header("host", "127.0.0.1:8787")
+            .header("origin", "mcpstudio://localhost");
+
+        let mut has_content_type = false;
+        for (name, value) in req_headers {
+            let lower = name.to_ascii_lowercase();
+            if lower == "host" || lower == "origin" {
+                continue;
+            }
+            if lower == "content-type" {
+                has_content_type = true;
+            }
+            builder = builder.header(name.as_str(), value.as_str());
+        }
+        if !has_content_type && !body_bytes.is_empty() {
+            builder = builder.header("content-type", "application/json");
+        }
+
+        let req = match builder
+            .extension(axum::extract::ConnectInfo(SocketAddr::from((
+                [127, 0, 0, 1],
+                8787,
+            ))))
+            .body(Body::from(body_bytes))
+        {
+            Ok(r) => r,
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    HeaderMap::new(),
+                    b"invalid request".to_vec(),
+                );
+            }
+        };
+
+        match app.oneshot(req).await {
+            Ok(resp) => {
+                let status = resp.status();
+                let headers = resp.headers().clone();
+                let bytes = axum::body::to_bytes(resp.into_body(), 10 * 1024 * 1024)
+                    .await
+                    .unwrap_or_default()
+                    .to_vec();
+                (status, headers, bytes)
+            }
+            Err(_) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                HeaderMap::new(),
+                b"internal error".to_vec(),
+            ),
+        }
+    }
+
+    /// Synchronous wrapper around [`Self::dispatch`] using the supervisor's owned Tokio runtime.
+    pub fn dispatch_blocking(
+        &self,
+        uri_path: &str,
+        method: &str,
+        req_headers: &[(String, String)],
+        body_bytes: Vec<u8>,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        self.rt
+            .block_on(self.dispatch(uri_path, method, req_headers, body_bytes))
+    }
+
+    pub fn state(&self) -> SharedState {
+        self.state.clone()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
+    use mcp_studio_server::config::Level;
 
     #[test]
-    fn probe_healthz_detects_200_ok_and_unreachable_port() {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
+    fn in_process_supervisor_dispatches_healthz_and_dashboard_without_tcp_port() {
+        let dir =
+            std::env::temp_dir().join(format!("mcp-studio-desktop-inproc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let logger = Arc::new(Logger::new(Level::Error));
 
-        let handle = std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let mut buf = [0u8; 512];
-                let _ = stream.read(&mut buf);
-                let _ = stream.write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
-                );
-            }
-        });
+        let sup = InProcessSupervisor::init_and_start(dir.clone(), Vec::new(), logger)
+            .expect("supervisor init");
 
-        assert!(probe_healthz("127.0.0.1", port));
-        handle.join().unwrap();
+        let (health_status, _headers, health_body) =
+            sup.dispatch_blocking("/healthz", "GET", &[], Vec::new());
+        assert_eq!(health_status, StatusCode::OK);
+        assert!(!health_body.is_empty());
 
-        // After server socket closes, probe returns false cleanly
-        assert!(!probe_healthz("127.0.0.1", port));
-    }
+        let (index_status, _headers, index_body) =
+            sup.dispatch_blocking("/", "GET", &[], Vec::new());
+        assert_eq!(index_status, StatusCode::OK);
+        let html = String::from_utf8_lossy(&index_body);
+        assert!(html.contains("MCP Studio"));
 
-    #[test]
-    fn supervisor_reports_stopped_before_start_and_formats_url() {
-        let mut sup = ServerSupervisor::new(
-            PathBuf::from("/nonexistent/mcp-studio"),
-            DesktopConfig::default(),
-            9455,
-        );
-        assert_eq!(sup.url(), format!("{}://{}:9455", "http", "127.0.0.1"));
-        assert_eq!(sup.status(), ServerStatus::Stopped);
-        assert!(matches!(sup.start(), Err(SupervisorError::SpawnFailed(_))));
+        drop(sup);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
