@@ -396,6 +396,36 @@ fn decrypt_split(
     Ok(Zeroizing::new(pt))
 }
 
+/// Verify that `key` can decrypt all rows currently stored in `secrets` (T-18.1 restore guard).
+/// Returns the number of verified secret rows, or `SecretStoreError::Crypto` on key mismatch.
+pub fn verify_master_key_against_secrets(
+    conn: &rusqlite::Connection,
+    key: &[u8; KEY_LEN],
+) -> Result<usize, SecretStoreError> {
+    let mut stmt = conn
+        .prepare("SELECT owner_type, owner_id, name, nonce, ciphertext FROM secrets")
+        .map_err(map_db)?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Vec<u8>>(3)?,
+                r.get::<_, Vec<u8>>(4)?,
+            ))
+        })
+        .map_err(map_db)?;
+    let mut verified = 0usize;
+    for row in rows {
+        let (owner_type, owner_id, name, nonce, ciphertext) = row.map_err(map_db)?;
+        let aad = build_aad(&owner_type, &owner_id, &name);
+        let _pt = decrypt_split(key, aad.as_bytes(), &nonce, &ciphertext)?;
+        verified += 1;
+    }
+    Ok(verified)
+}
+
 pub fn current_key_version(conn: &rusqlite::Connection) -> Result<u32, SecretStoreError> {
     use rusqlite::OptionalExtension;
     let raw: Option<String> = conn

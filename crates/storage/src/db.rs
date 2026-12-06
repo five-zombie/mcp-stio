@@ -81,6 +81,10 @@ impl Db {
         &self.conn
     }
 
+    pub fn conn_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+
     /// Execute multi-statement SQL.
     pub fn exec(&self, sql: &str) -> Result<(), DbError> {
         self.conn
@@ -286,6 +290,428 @@ fn backup_database(
     Ok(out_path.to_string_lossy().into_owned())
 }
 
+// ---------------------------------------------------------------------------
+// Operational Backup & Restore Bundle (F18: T-18.1)
+// ---------------------------------------------------------------------------
+
+pub const BACKUP_FORMAT_VERSION: u32 = 1;
+pub const BACKUP_MANIFEST_FILE: &str = "manifest.json";
+pub const BACKUP_SNAPSHOT_FILE: &str = "snapshot.db";
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BackupManifest {
+    pub format_version: u32,
+    pub schema_epoch: String,
+    pub schema_version: u32,
+    pub key_version: u32,
+    pub created_at: i64,
+    pub snapshot_file: String,
+    pub snapshot_bytes: u64,
+    pub snapshot_sha256: String,
+    /// Non-secret instance/operational configuration snapshot (never contains master.key or secret values).
+    #[serde(default)]
+    pub config: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupBundleReport {
+    pub bundle_dir: std::path::PathBuf,
+    pub manifest: BackupManifest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreReport {
+    pub manifest: BackupManifest,
+    pub verified_secrets: usize,
+    pub pre_restore_backup: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackupError {
+    InvalidPath(String),
+    TargetExists(String),
+    MissingFile(String),
+    InvalidManifest(String),
+    UnsupportedFormatVersion(u32),
+    SchemaEpochMismatch { expected: String, actual: String },
+    SchemaVersionUnsupported { max_supported: u32, actual: u32 },
+    ChecksumMismatch { expected: String, actual: String },
+    KeyVersionMismatch { expected: u32, actual: u32 },
+    MasterKeyMismatch,
+    CorruptSnapshot(String),
+    Io(String),
+    Sqlite(String),
+}
+
+impl std::fmt::Display for BackupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BackupError::InvalidPath(m) => write!(f, "invalid backup path: {m}"),
+            BackupError::TargetExists(p) => {
+                write!(
+                    f,
+                    "backup target directory already exists and is non-empty: {p}"
+                )
+            }
+            BackupError::MissingFile(p) => write!(f, "backup bundle missing required file: {p}"),
+            BackupError::InvalidManifest(m) => write!(f, "invalid backup manifest: {m}"),
+            BackupError::UnsupportedFormatVersion(v) => {
+                write!(f, "unsupported backup format_version: {v}")
+            }
+            BackupError::SchemaEpochMismatch { expected, actual } => write!(
+                f,
+                "backup schema_epoch mismatch (expected '{expected}', got '{actual}')"
+            ),
+            BackupError::SchemaVersionUnsupported {
+                max_supported,
+                actual,
+            } => write!(
+                f,
+                "backup schema_version {actual} is newer than supported version {max_supported}"
+            ),
+            BackupError::ChecksumMismatch { expected, actual } => write!(
+                f,
+                "backup snapshot SHA-256 mismatch (expected {expected}, got {actual})"
+            ),
+            BackupError::KeyVersionMismatch { expected, actual } => write!(
+                f,
+                "backup key_version mismatch (expected {expected}, got {actual})"
+            ),
+            BackupError::MasterKeyMismatch => write!(
+                f,
+                "master key does not match the encrypted secrets in the backup snapshot"
+            ),
+            BackupError::CorruptSnapshot(m) => write!(f, "backup snapshot is corrupt: {m}"),
+            BackupError::Io(m) => write!(f, "backup I/O failed: {m}"),
+            BackupError::Sqlite(m) => write!(f, "backup SQLite operation failed: {m}"),
+        }
+    }
+}
+
+fn sha256_file_hex(path: &Path) -> Result<(u64, String), BackupError> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| BackupError::Io(format!("{}: {e}", path.display())))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 16_384];
+    let mut total = 0u64;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| BackupError::Io(e.to_string()))?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        hasher.update(&buf[..n]);
+    }
+    Ok((total, hex::encode(hasher.finalize())))
+}
+
+/// Create a consistent SQLite snapshot + non-secret `manifest.json` bundle at `bundle_dir`.
+/// Never writes `master.key` or plaintext secrets into the bundle.
+pub fn create_backup_bundle(
+    db: &Db,
+    bundle_dir: &Path,
+    non_secret_config: serde_json::Value,
+    now_ms: i64,
+) -> Result<BackupBundleReport, BackupError> {
+    if bundle_dir.as_os_str().is_empty() {
+        return Err(BackupError::InvalidPath(
+            "bundle_dir must not be empty".into(),
+        ));
+    }
+    if bundle_dir.exists() {
+        if !bundle_dir.is_dir() {
+            return Err(BackupError::TargetExists(
+                bundle_dir.to_string_lossy().into_owned(),
+            ));
+        }
+        let mut entries =
+            std::fs::read_dir(bundle_dir).map_err(|e| BackupError::Io(e.to_string()))?;
+        if entries.next().is_some() {
+            return Err(BackupError::TargetExists(
+                bundle_dir.to_string_lossy().into_owned(),
+            ));
+        }
+    }
+
+    let parent = bundle_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| BackupError::Io(e.to_string()))?;
+
+    let tmp_dir = parent.join(format!(
+        ".mcp-studio-backup-tmp-{}-{now_ms}",
+        std::process::id()
+    ));
+    if tmp_dir.exists() {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+    std::fs::create_dir_all(&tmp_dir).map_err(|e| BackupError::Io(e.to_string()))?;
+
+    let result = (|| -> Result<BackupManifest, BackupError> {
+        let snapshot_path = tmp_dir.join(BACKUP_SNAPSHOT_FILE);
+        {
+            let mut dst =
+                Connection::open(&snapshot_path).map_err(|e| BackupError::Sqlite(e.to_string()))?;
+            let backup = rusqlite::backup::Backup::new(db.conn(), &mut dst)
+                .map_err(|e| BackupError::Sqlite(e.to_string()))?;
+            backup
+                .run_to_completion(64, std::time::Duration::from_millis(5), None)
+                .map_err(|e| BackupError::Sqlite(e.to_string()))?;
+        }
+
+        let schema_version = db
+            .query_int("SELECT COALESCE(MAX(version), 0) FROM schema_migrations;")
+            .map_err(|e| BackupError::Sqlite(e.to_string()))?
+            .unwrap_or(0) as u32;
+        let schema_epoch = db
+            .query_str("SELECT value FROM app_meta WHERE key = 'schema_epoch';")
+            .map_err(|e| BackupError::Sqlite(e.to_string()))?
+            .unwrap_or_else(|| SCHEMA_EPOCH.to_string());
+        let key_version = crate::secrets::current_key_version(db.conn())
+            .map_err(|e| BackupError::Sqlite(e.to_string()))?;
+
+        let (snapshot_bytes, snapshot_sha256) = sha256_file_hex(&snapshot_path)?;
+        let manifest = BackupManifest {
+            format_version: BACKUP_FORMAT_VERSION,
+            schema_epoch,
+            schema_version,
+            key_version,
+            created_at: now_ms,
+            snapshot_file: BACKUP_SNAPSHOT_FILE.to_string(),
+            snapshot_bytes,
+            snapshot_sha256,
+            config: non_secret_config,
+        };
+        let manifest_json = serde_json::to_string_pretty(&manifest)
+            .map_err(|e| BackupError::InvalidManifest(e.to_string()))?;
+        std::fs::write(tmp_dir.join(BACKUP_MANIFEST_FILE), manifest_json)
+            .map_err(|e| BackupError::Io(e.to_string()))?;
+        Ok(manifest)
+    })();
+
+    let manifest = match result {
+        Ok(m) => m,
+        Err(e) => {
+            // Best-effort cleanup of staging directory on failed backup.
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err(e);
+        }
+    };
+
+    if bundle_dir.exists() {
+        // Empty target directory existed; remove so atomic rename succeeds cleanly.
+        let _ = std::fs::remove_dir(bundle_dir);
+    }
+    if let Err(e) = std::fs::rename(&tmp_dir, bundle_dir) {
+        // Best-effort cleanup of staging directory on rename failure.
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(BackupError::Io(e.to_string()));
+    }
+
+    Ok(BackupBundleReport {
+        bundle_dir: bundle_dir.to_path_buf(),
+        manifest,
+    })
+}
+
+/// Verify a backup bundle without mutating the active database.
+/// Checks manifest schema, SHA-256 checksum, SQLite integrity, `schema_epoch`, `schema_version`,
+/// `key_version`, and (when `master_key` is provided) AEAD decryption of all stored secrets.
+pub fn verify_backup_bundle(
+    bundle_dir: &Path,
+    expected_key_version: Option<u32>,
+    master_key: Option<&[u8; crate::secrets::KEY_LEN]>,
+) -> Result<(BackupManifest, usize), BackupError> {
+    if bundle_dir.as_os_str().is_empty() || !bundle_dir.is_dir() {
+        return Err(BackupError::MissingFile(
+            bundle_dir.to_string_lossy().into_owned(),
+        ));
+    }
+    let manifest_path = bundle_dir.join(BACKUP_MANIFEST_FILE);
+    if !manifest_path.is_file() {
+        return Err(BackupError::MissingFile(
+            manifest_path.to_string_lossy().into_owned(),
+        ));
+    }
+    let manifest_raw =
+        std::fs::read_to_string(&manifest_path).map_err(|e| BackupError::Io(e.to_string()))?;
+    let manifest: BackupManifest = serde_json::from_str(&manifest_raw)
+        .map_err(|e| BackupError::InvalidManifest(e.to_string()))?;
+
+    if manifest.format_version != BACKUP_FORMAT_VERSION {
+        return Err(BackupError::UnsupportedFormatVersion(
+            manifest.format_version,
+        ));
+    }
+    if manifest.snapshot_file != BACKUP_SNAPSHOT_FILE {
+        return Err(BackupError::InvalidManifest(
+            "snapshot_file must be 'snapshot.db'".into(),
+        ));
+    }
+    if manifest.schema_epoch != SCHEMA_EPOCH {
+        return Err(BackupError::SchemaEpochMismatch {
+            expected: SCHEMA_EPOCH.to_string(),
+            actual: manifest.schema_epoch,
+        });
+    }
+    let max_supported = MIGRATIONS.last().map(|m| m.version).unwrap_or(0);
+    if manifest.schema_version == 0 || manifest.schema_version > max_supported {
+        return Err(BackupError::SchemaVersionUnsupported {
+            max_supported,
+            actual: manifest.schema_version,
+        });
+    }
+    if let Some(exp_kv) = expected_key_version
+        && manifest.key_version != exp_kv
+    {
+        return Err(BackupError::KeyVersionMismatch {
+            expected: exp_kv,
+            actual: manifest.key_version,
+        });
+    }
+
+    let snapshot_path = bundle_dir.join(BACKUP_SNAPSHOT_FILE);
+    if !snapshot_path.is_file() {
+        return Err(BackupError::MissingFile(
+            snapshot_path.to_string_lossy().into_owned(),
+        ));
+    }
+    let (actual_bytes, actual_sha) = sha256_file_hex(&snapshot_path)?;
+    if actual_bytes != manifest.snapshot_bytes || actual_sha != manifest.snapshot_sha256 {
+        return Err(BackupError::ChecksumMismatch {
+            expected: manifest.snapshot_sha256,
+            actual: actual_sha,
+        });
+    }
+
+    let src =
+        Connection::open_with_flags(&snapshot_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| BackupError::CorruptSnapshot(e.to_string()))?;
+
+    let integrity: String = src
+        .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+        .map_err(|e| BackupError::CorruptSnapshot(e.to_string()))?;
+    if !integrity.eq_ignore_ascii_case("ok") {
+        return Err(BackupError::CorruptSnapshot(integrity));
+    }
+
+    let db_epoch: Option<String> = src
+        .query_row(
+            "SELECT value FROM app_meta WHERE key = 'schema_epoch'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    if db_epoch.as_deref() != Some(SCHEMA_EPOCH) {
+        return Err(BackupError::SchemaEpochMismatch {
+            expected: SCHEMA_EPOCH.to_string(),
+            actual: db_epoch.unwrap_or_else(|| "<missing>".to_string()),
+        });
+    }
+
+    let db_ver: u32 = src
+        .query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .map_err(|e| BackupError::CorruptSnapshot(e.to_string()))? as u32;
+    if db_ver != manifest.schema_version {
+        return Err(BackupError::InvalidManifest(format!(
+            "manifest schema_version ({}) does not match snapshot ({db_ver})",
+            manifest.schema_version
+        )));
+    }
+
+    let db_kv = crate::secrets::current_key_version(&src)
+        .map_err(|e| BackupError::CorruptSnapshot(e.to_string()))?;
+    if db_kv != manifest.key_version {
+        return Err(BackupError::KeyVersionMismatch {
+            expected: manifest.key_version,
+            actual: db_kv,
+        });
+    }
+
+    let verified_secrets = if let Some(key) = master_key {
+        crate::secrets::verify_master_key_against_secrets(&src, key)
+            .map_err(|_| BackupError::MasterKeyMismatch)?
+    } else {
+        0
+    };
+
+    Ok((manifest, verified_secrets))
+}
+
+/// Validate a backup bundle and atomically restore it into `target_db` via the SQLite Backup API.
+/// If `safety_backup_dir` is provided and `target_db` already has migrations, takes a pre-restore
+/// safety snapshot before overwriting.
+pub fn restore_backup_bundle(
+    target_db: &mut Db,
+    bundle_dir: &Path,
+    expected_key_version: Option<u32>,
+    master_key: Option<&[u8; crate::secrets::KEY_LEN]>,
+    safety_backup_dir: Option<&Path>,
+    now_ms: i64,
+) -> Result<RestoreReport, BackupError> {
+    let (manifest, verified_secrets) =
+        verify_backup_bundle(bundle_dir, expected_key_version, master_key)?;
+
+    let pre_restore_backup = if let Some(bdir) = safety_backup_dir {
+        let has_data = target_db
+            .query_int("SELECT COALESCE(MAX(version), 0) FROM schema_migrations;")
+            .ok()
+            .flatten()
+            .unwrap_or(0)
+            > 0;
+        if has_data {
+            std::fs::create_dir_all(bdir).map_err(|e| BackupError::Io(e.to_string()))?;
+            let safety_path = bdir.join(format!("pre-restore-{now_ms}.db"));
+            let mut dst =
+                Connection::open(&safety_path).map_err(|e| BackupError::Sqlite(e.to_string()))?;
+            let backup = rusqlite::backup::Backup::new(target_db.conn(), &mut dst)
+                .map_err(|e| BackupError::Sqlite(e.to_string()))?;
+            backup
+                .run_to_completion(64, std::time::Duration::from_millis(5), None)
+                .map_err(|e| BackupError::Sqlite(e.to_string()))?;
+            Some(safety_path.to_string_lossy().into_owned())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let snapshot_path = bundle_dir.join(BACKUP_SNAPSHOT_FILE);
+    let src =
+        Connection::open_with_flags(&snapshot_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| BackupError::CorruptSnapshot(e.to_string()))?;
+
+    {
+        let backup = rusqlite::backup::Backup::new(&src, target_db.conn_mut())
+            .map_err(|e| BackupError::Sqlite(e.to_string()))?;
+        backup
+            .run_to_completion(64, std::time::Duration::from_millis(5), None)
+            .map_err(|e| BackupError::Sqlite(e.to_string()))?;
+    }
+
+    // Re-apply pragmas on the restored connection.
+    target_db
+        .exec("PRAGMA foreign_keys=ON;")
+        .map_err(|e| BackupError::Sqlite(e.to_string()))?;
+
+    Ok(RestoreReport {
+        manifest,
+        verified_secrets,
+        pre_restore_backup,
+    })
+}
+
 // ---------------------------------------------------------------- tests
 
 #[cfg(test)]
@@ -416,6 +842,145 @@ mod tests {
         let err = migrate(&db, &db_path, &backup_dir, 20).unwrap_err();
         assert!(matches!(err, DbError::LegacySchemaEpoch(_)));
         assert!(err.to_string().contains("--reset-dev-db"));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn f18_backup_bundle_roundtrip_and_rejection_guards() {
+        let dir = temp_dir("f18-bundle");
+        let src_db_path = dir.join("src.db");
+        let src_db = Db::open(&src_db_path).unwrap();
+        migrate(&src_db, &src_db_path, &dir.join("b"), 100).unwrap();
+        seed_dev_workspace(src_db.conn()).unwrap();
+
+        let key_good = [0x42u8; crate::secrets::KEY_LEN];
+        let key_wrong = [0x99u8; crate::secrets::KEY_LEN];
+        let secret_plaintext = b"super-secret-tunnel-token-999";
+        crate::secrets::put_secret(
+            src_db.conn(),
+            &key_good,
+            1,
+            crate::secrets::SecretOwnerType::Tunnel,
+            crate::tickets::DEFAULT_WORKSPACE,
+            "token",
+            secret_plaintext,
+            101,
+        )
+        .unwrap();
+
+        // Create backup bundle with non-secret config summary
+        let bundle_dir = dir.join("bundle-1");
+        let rep = create_backup_bundle(
+            &src_db,
+            &bundle_dir,
+            serde_json::json!({ "control_plane_port": 8787, "tls_mode": "off" }),
+            200,
+        )
+        .unwrap();
+        assert_eq!(rep.manifest.schema_epoch, SCHEMA_EPOCH);
+        assert_eq!(rep.manifest.schema_version, MIGRATIONS.len() as u32);
+        assert_eq!(rep.manifest.key_version, 1);
+
+        // Verify zero master.key or plaintext secret leakage in bundle
+        assert!(!bundle_dir.join("master.key").exists());
+        let manifest_text = std::fs::read_to_string(bundle_dir.join(BACKUP_MANIFEST_FILE)).unwrap();
+        assert!(!manifest_text.contains("super-secret-tunnel-token-999"));
+        let snap_bytes = std::fs::read(bundle_dir.join(BACKUP_SNAPSHOT_FILE)).unwrap();
+        assert!(
+            !snap_bytes
+                .windows(secret_plaintext.len())
+                .any(|w| w == secret_plaintext),
+            "plaintext secret must never appear in snapshot"
+        );
+
+        // Reject target exists when creating over non-empty bundle dir
+        assert!(matches!(
+            create_backup_bundle(&src_db, &bundle_dir, serde_json::json!({}), 201),
+            Err(BackupError::TargetExists(_))
+        ));
+
+        // 1. Restore to a fresh DB with matching master key succeeds and decrypts secret
+        let dst_db_path = dir.join("dst.db");
+        let mut dst_db = Db::open(&dst_db_path).unwrap();
+        let rest = restore_backup_bundle(
+            &mut dst_db,
+            &bundle_dir,
+            Some(1),
+            Some(&key_good),
+            Some(&dir.join("safety")),
+            300,
+        )
+        .unwrap();
+        assert_eq!(rest.verified_secrets, 1);
+        let recovered = crate::secrets::get_secret(
+            dst_db.conn(),
+            &key_good,
+            crate::secrets::SecretOwnerType::Tunnel,
+            crate::tickets::DEFAULT_WORKSPACE,
+            "token",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(recovered.as_slice(), secret_plaintext);
+
+        // 2. Mismatched master key rejected without touching active DB
+        assert!(matches!(
+            restore_backup_bundle(
+                &mut dst_db,
+                &bundle_dir,
+                Some(1),
+                Some(&key_wrong),
+                None,
+                301,
+            ),
+            Err(BackupError::MasterKeyMismatch)
+        ));
+
+        // 3. Mismatched key_version rejected
+        assert!(matches!(
+            verify_backup_bundle(&bundle_dir, Some(2), Some(&key_good)),
+            Err(BackupError::KeyVersionMismatch {
+                expected: 2,
+                actual: 1
+            })
+        ));
+
+        // 4. Schema epoch mismatch rejected
+        let bad_epoch_dir = dir.join("bundle-bad-epoch");
+        std::fs::create_dir_all(&bad_epoch_dir).unwrap();
+        std::fs::copy(
+            bundle_dir.join(BACKUP_SNAPSHOT_FILE),
+            bad_epoch_dir.join(BACKUP_SNAPSHOT_FILE),
+        )
+        .unwrap();
+        let mut bad_m = rep.manifest.clone();
+        bad_m.schema_epoch = "legacy-pre-squash".to_string();
+        std::fs::write(
+            bad_epoch_dir.join(BACKUP_MANIFEST_FILE),
+            serde_json::to_string(&bad_m).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            verify_backup_bundle(&bad_epoch_dir, Some(1), Some(&key_good)),
+            Err(BackupError::SchemaEpochMismatch { .. })
+        ));
+
+        // 5. Corrupted snapshot checksum rejected
+        let bad_sha_dir = dir.join("bundle-bad-sha");
+        std::fs::create_dir_all(&bad_sha_dir).unwrap();
+        std::fs::copy(
+            bundle_dir.join(BACKUP_MANIFEST_FILE),
+            bad_sha_dir.join(BACKUP_MANIFEST_FILE),
+        )
+        .unwrap();
+        let mut tampered = snap_bytes;
+        tampered[0] ^= 0xFF;
+        std::fs::write(bad_sha_dir.join(BACKUP_SNAPSHOT_FILE), tampered).unwrap();
+        assert!(matches!(
+            verify_backup_bundle(&bad_sha_dir, Some(1), Some(&key_good)),
+            Err(BackupError::ChecksumMismatch { .. })
+        ));
 
         std::fs::remove_dir_all(&dir).ok();
     }

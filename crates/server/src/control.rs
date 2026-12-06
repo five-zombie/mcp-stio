@@ -316,6 +316,9 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/v1/sessions/{id}", delete(session_delete))
         .route("/api/v1/system/info", get(system_info))
         .route("/api/v1/system/settings", get(system_settings))
+        // F18 (T-18.1) — operational backup & restore (scoped to <data_dir>/backups/<name>)
+        .route("/api/v1/system/backup", post(system_backup))
+        .route("/api/v1/system/restore", post(system_restore))
         .route("/api/v1/fs/browse", get(crate::workspaces_api::fs_browse))
         // F4b — workspace CRUD, lifecycle, port check, clone, export, operations (T-4.3–T-4.5, T-4.14)
         .route(
@@ -1437,7 +1440,7 @@ async fn system_info(
             "arch": std::env::consts::ARCH,
             "version": VERSION,
             "uptime_ms": now.saturating_sub(state.control.started_at_ms),
-            "tls": "off",
+            "tls": state.control.tls_mode.label(),
         }
     }))
     .into_response())
@@ -1450,6 +1453,198 @@ async fn system_settings(
     let now = now_ms();
     session_from(&state, &headers, now)?;
     Ok(Json(json!({ "data": { "instance": state.control.instance.to_json() } })).into_response())
+}
+
+fn valid_backup_bundle_name(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty()
+        || s.len() > 64
+        || s == "."
+        || s == ".."
+        || s.contains("..")
+        || s.contains('/')
+        || s.contains('\\')
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+fn map_backup_err(e: &mcp_studio_storage::db::BackupError) -> ApiError {
+    use mcp_studio_storage::db::BackupError;
+    match e {
+        BackupError::InvalidPath(_) => ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_path",
+            "invalid backup bundle name",
+        ),
+        BackupError::TargetExists(_) => ApiError::new(
+            StatusCode::CONFLICT,
+            "backup_exists",
+            "backup bundle already exists",
+        ),
+        BackupError::MissingFile(_) => ApiError::new(
+            StatusCode::NOT_FOUND,
+            "backup_not_found",
+            "backup bundle or required file not found",
+        ),
+        BackupError::InvalidManifest(_) | BackupError::UnsupportedFormatVersion(_) => {
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_backup",
+                "invalid or unsupported backup manifest",
+            )
+        }
+        BackupError::SchemaEpochMismatch { .. } | BackupError::SchemaVersionUnsupported { .. } => {
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "schema_mismatch",
+                "backup schema epoch or version is incompatible",
+            )
+        }
+        BackupError::ChecksumMismatch { .. } | BackupError::CorruptSnapshot(_) => ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "corrupt_backup",
+            "backup snapshot checksum or integrity check failed",
+        ),
+        BackupError::KeyVersionMismatch { .. } | BackupError::MasterKeyMismatch => ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "key_mismatch",
+            "master key or key_version does not match backup",
+        ),
+        BackupError::Io(_) | BackupError::Sqlite(_) => ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "backup_failed",
+            "backup or restore operation failed",
+        ),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct SystemBackupBody {
+    #[serde(default)]
+    name: Option<String>,
+}
+
+async fn system_backup(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<SystemBackupBody>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+
+    let name = match body.name.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => valid_backup_bundle_name(raw).ok_or_else(|| {
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_path",
+                "backup bundle name must be 1..64 safe filename characters without path separators",
+            )
+        })?,
+        _ => format!("backup-{now}"),
+    };
+
+    let backups_root = std::path::PathBuf::from(&state.control.instance.data_dir).join("backups");
+    let bundle_dir = backups_root.join(&name);
+    let non_secret_cfg = state.control.instance.to_json();
+
+    let rep = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let rep =
+            mcp_studio_storage::db::create_backup_bundle(&conn, &bundle_dir, non_secret_cfg, now)
+                .map_err(|e| map_backup_err(&e))?;
+        let uid_s = auth.user_id.to_string();
+        audit_conn_target(
+            &state.control.logger,
+            conn.conn(),
+            "user",
+            Some(&uid_s),
+            "system.backup.create",
+            Some("system"),
+            Some(&name),
+            now,
+        );
+        rep
+    };
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "data": {
+                "name": name,
+                "bundle_dir": rep.bundle_dir.to_string_lossy(),
+                "manifest": rep.manifest,
+            }
+        })),
+    )
+        .into_response())
+}
+
+#[derive(Deserialize)]
+struct SystemRestoreBody {
+    name: String,
+}
+
+async fn system_restore(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<SystemRestoreBody>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+
+    let name = valid_backup_bundle_name(&body.name).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_path",
+            "backup bundle name must be 1..64 safe filename characters without path separators",
+        )
+    })?;
+
+    let backups_root = std::path::PathBuf::from(&state.control.instance.data_dir).join("backups");
+    let bundle_dir = backups_root.join(&name);
+
+    let rep = {
+        let mut conn = mcp_studio_core::lock(&state.runtime.db);
+        let expected_kv = mcp_studio_storage::secrets::current_key_version(conn.conn()).ok();
+        let rep = mcp_studio_storage::db::restore_backup_bundle(
+            &mut conn,
+            &bundle_dir,
+            expected_kv,
+            Some(&state.runtime.master_key.key),
+            Some(&backups_root),
+            now,
+        )
+        .map_err(|e| map_backup_err(&e))?;
+        let uid_s = auth.user_id.to_string();
+        audit_conn_target(
+            &state.control.logger,
+            conn.conn(),
+            "user",
+            Some(&uid_s),
+            "system.backup.restore",
+            Some("system"),
+            Some(&name),
+            now,
+        );
+        rep
+    };
+
+    Ok(Json(json!({
+        "data": {
+            "name": name,
+            "manifest": rep.manifest,
+            "verified_secrets": rep.verified_secrets,
+            "pre_restore_backup": rep.pre_restore_backup,
+        }
+    }))
+    .into_response())
 }
 
 // ---------------------------------------------------------------- F4c workspaces
@@ -4450,5 +4645,159 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         let (_, j) = cookie_and_json(res).await;
         assert_eq!(j["data"]["user"]["mfa_enabled"], false);
+    }
+
+    #[tokio::test]
+    async fn f18_system_backup_and_restore_api_end_to_end() {
+        let state = test_state(Some("tok-f18-bak"));
+        let app = router(state.clone());
+        let (cookie, csrf) = setup_operator(&app, "tok-f18-bak").await;
+
+        // Seed an encrypted secret so restore verifies AEAD decryption too
+        {
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            mcp_studio_storage::secrets::put_secret(
+                conn.conn(),
+                &state.runtime.master_key.key,
+                1,
+                mcp_studio_storage::secrets::SecretOwnerType::Tunnel,
+                "ws-dev-0001",
+                "token",
+                b"api-backup-secret-value-777",
+                now_ms(),
+            )
+            .unwrap();
+        }
+
+        // 1. Path traversal in backup bundle name rejected with 422 invalid_path
+        let bad = app
+            .clone()
+            .oneshot(req(
+                Method::POST,
+                "/api/v1/system/backup",
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({ "name": "../escape" })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let (_, bad_j) = cookie_and_json(bad).await;
+        assert_eq!(bad_j["error"]["code"], "invalid_path");
+
+        let uniq = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let snap_name = format!("snap-{uniq}");
+        let corrupt_name = format!("snap-corrupt-{uniq}");
+
+        // 2. Create backup bundle -> 201 Created, zero master.key or plaintext secret leakage
+        let res = app
+            .clone()
+            .oneshot(req(
+                Method::POST,
+                "/api/v1/system/backup",
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({ "name": snap_name })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let (_, j) = cookie_and_json(res).await;
+        assert_eq!(j["data"]["name"], snap_name);
+        assert_eq!(
+            j["data"]["manifest"]["schema_epoch"],
+            mcp_studio_storage::db::SCHEMA_EPOCH
+        );
+        assert_eq!(j["data"]["manifest"]["key_version"], 1);
+        let bundle_dir = std::path::PathBuf::from(j["data"]["bundle_dir"].as_str().unwrap());
+        assert!(bundle_dir.join("manifest.json").is_file());
+        assert!(bundle_dir.join("snapshot.db").is_file());
+        assert!(!bundle_dir.join("master.key").exists());
+
+        // 3. Mutate account display_name after backup
+        let patch = app
+            .clone()
+            .oneshot(req(
+                Method::PATCH,
+                "/api/v1/account",
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({ "display_name": "Changed After Backup" })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(patch.status(), StatusCode::OK);
+
+        // 4. Restore from snap_name -> 200 OK, display_name reverts to "Op" and secret verified
+        let rest = app
+            .clone()
+            .oneshot(req(
+                Method::POST,
+                "/api/v1/system/restore",
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({ "name": snap_name })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(rest.status(), StatusCode::OK);
+        let (_, rest_j) = cookie_and_json(rest).await;
+        assert_eq!(rest_j["data"]["verified_secrets"], 1);
+        let pre_restore_path = rest_j["data"]["pre_restore_backup"]
+            .as_str()
+            .map(std::path::PathBuf::from)
+            .unwrap();
+
+        let acc = app
+            .clone()
+            .oneshot(req(
+                Method::GET,
+                "/api/v1/account",
+                Some(&cookie),
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(acc.status(), StatusCode::OK);
+        let (_, acc_j) = cookie_and_json(acc).await;
+        assert_eq!(acc_j["data"]["user"]["display_name"], "Op");
+
+        // 5. Corrupt snapshot in a copied bundle -> 422 corrupt_backup
+        let corrupt_dir = bundle_dir.parent().unwrap().join(&corrupt_name);
+        std::fs::create_dir_all(&corrupt_dir).unwrap();
+        std::fs::copy(
+            bundle_dir.join("manifest.json"),
+            corrupt_dir.join("manifest.json"),
+        )
+        .unwrap();
+        let mut bytes = std::fs::read(bundle_dir.join("snapshot.db")).unwrap();
+        bytes[0] ^= 0xFF;
+        std::fs::write(corrupt_dir.join("snapshot.db"), bytes).unwrap();
+
+        let bad_rest = app
+            .oneshot(req(
+                Method::POST,
+                "/api/v1/system/restore",
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({ "name": corrupt_name })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(bad_rest.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let (_, bad_rest_j) = cookie_and_json(bad_rest).await;
+        assert_eq!(bad_rest_j["error"]["code"], "corrupt_backup");
+
+        std::fs::remove_dir_all(&bundle_dir).ok();
+        std::fs::remove_dir_all(&corrupt_dir).ok();
+        std::fs::remove_file(&pre_restore_path).ok();
     }
 }

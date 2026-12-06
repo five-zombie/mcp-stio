@@ -125,7 +125,7 @@ async fn run(cfg: config::Config, env: EnvLookup) {
             }
         }
     }
-    let database = match db::Db::open(&db_path) {
+    let mut database = match db::Db::open(&db_path) {
         Ok(d) => d,
         Err(e) => {
             logger.error(
@@ -190,6 +190,31 @@ async fn run(cfg: config::Config, env: EnvLookup) {
                     field("schema_epoch", db::SCHEMA_EPOCH),
                     int_field("to_version", i64::from(report.to_version)),
                 ],
+            );
+            return;
+        }
+        config::CliCommand::Backup { path } => {
+            let inst_json = serde_json::json!({
+                "control_plane_host": cfg.control_plane_host,
+                "control_plane_port": cfg.control_plane_port,
+                "tls_mode": cfg.control_plane_tls_mode.label(),
+                "log_level": cfg.log_level.label(),
+                "mcp_timeout_ms": cfg.mcp_timeout_ms,
+                "max_body_bytes": cfg.max_body_bytes,
+                "line_ending": cfg.line_ending.as_str(),
+            });
+            run_backup_cli(&database, path, inst_json, started_at, &logger);
+            return;
+        }
+        config::CliCommand::Restore { path } => {
+            run_restore_cli(
+                &mut database,
+                path,
+                &data_dir,
+                &backups_dir,
+                &env,
+                started_at,
+                &logger,
             );
             return;
         }
@@ -598,6 +623,123 @@ fn run_reset_secrets(
             int_field("secrets_cleared", cleared as i64),
         ],
     );
+}
+
+fn run_backup_cli(
+    database: &db::Db,
+    bundle_dir: &std::path::Path,
+    non_secret_config: serde_json::Value,
+    now: i64,
+    logger: &Logger,
+) {
+    match db::create_backup_bundle(database, bundle_dir, non_secret_config, now) {
+        Ok(rep) => {
+            if let Err(e) = mcp_studio_storage::accounts::insert_audit(
+                database.conn(),
+                "cli",
+                None,
+                "system.backup.create",
+                Some("system"),
+                None,
+                None,
+                &format!(
+                    r#"{{"schema_version":{},"key_version":{},"snapshot_bytes":{}}}"#,
+                    rep.manifest.schema_version,
+                    rep.manifest.key_version,
+                    rep.manifest.snapshot_bytes
+                ),
+                now,
+            ) {
+                logger.warn(
+                    "failed to write backup audit entry",
+                    &[field("error", &e.to_string())],
+                );
+            }
+            logger.info(
+                "backup bundle created",
+                &[
+                    field("bundle_dir", &rep.bundle_dir.to_string_lossy()),
+                    field("schema_epoch", &rep.manifest.schema_epoch),
+                    int_field("schema_version", i64::from(rep.manifest.schema_version)),
+                    int_field("key_version", i64::from(rep.manifest.key_version)),
+                    int_field("snapshot_bytes", rep.manifest.snapshot_bytes as i64),
+                ],
+            );
+        }
+        Err(e) => {
+            logger.error("backup failed", &[field("error", &e.to_string())]);
+            std::process::exit(2);
+        }
+    }
+}
+
+fn run_restore_cli(
+    database: &mut db::Db,
+    bundle_dir: &std::path::Path,
+    data_dir: &std::path::Path,
+    backups_dir: &std::path::Path,
+    env: &EnvLookup,
+    now: i64,
+    logger: &Logger,
+) {
+    let master_key = match secrets::resolve_master_key(data_dir, env.get("MCP_STUDIO_MASTER_KEY")) {
+        Ok(k) => k,
+        Err(e) => {
+            logger.error(
+                "failed to resolve master key for restore verification",
+                &[field("error", &e.to_string())],
+            );
+            std::process::exit(2);
+        }
+    };
+    let expected_kv = secrets::current_key_version(database.conn()).ok();
+    match db::restore_backup_bundle(
+        database,
+        bundle_dir,
+        expected_kv,
+        Some(&master_key.key),
+        Some(backups_dir),
+        now,
+    ) {
+        Ok(rep) => {
+            if let Err(e) = mcp_studio_storage::accounts::insert_audit(
+                database.conn(),
+                "cli",
+                None,
+                "system.backup.restore",
+                Some("system"),
+                None,
+                None,
+                &format!(
+                    r#"{{"schema_version":{},"key_version":{},"verified_secrets":{}}}"#,
+                    rep.manifest.schema_version, rep.manifest.key_version, rep.verified_secrets
+                ),
+                now,
+            ) {
+                logger.warn(
+                    "failed to write restore audit entry",
+                    &[field("error", &e.to_string())],
+                );
+            }
+            logger.info(
+                "backup bundle restored",
+                &[
+                    field("bundle_dir", &bundle_dir.to_string_lossy()),
+                    int_field("schema_version", i64::from(rep.manifest.schema_version)),
+                    int_field("key_version", i64::from(rep.manifest.key_version)),
+                    int_field("verified_secrets", rep.verified_secrets as i64),
+                    field(
+                        "pre_restore_backup",
+                        rep.pre_restore_backup.as_deref().unwrap_or(""),
+                    ),
+                ],
+            );
+        }
+        Err(e) => {
+            logger.error("restore failed", &[field("error", &e.to_string())]);
+            std::process::exit(2);
+        }
+    }
 }
 
 fn now_ms() -> i64 {

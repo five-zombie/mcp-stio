@@ -75,6 +75,8 @@ pub enum CliCommand {
     RotateMasterKey,
     ResetSecrets,
     ResetDevDb,
+    Backup { path: PathBuf },
+    Restore { path: PathBuf },
 }
 
 #[derive(Debug, Clone)]
@@ -222,6 +224,8 @@ Options:
   --rotate-master-key        rotate the master key + re-encrypt all secrets
   --reset-secrets            drop unreadable secrets & create a new master key
   --reset-dev-db             drop local SQLite dev DB and re-initialize clean v1 schema
+  --backup <dir>             create a consistent SQLite + non-secret config backup bundle
+  --restore <dir>            validate and restore a backup bundle into data_dir
   -h, --help                 show help
 
 Env: MCP_STUDIO_CONTROL_PLANE_HOST/PORT, MCP_STUDIO_DATA_DIR,
@@ -625,6 +629,18 @@ fn apply_cli(cfg: &mut Config, args: &[String], diag: &mut Diag) -> Result<(), L
             "--reset-dev-db" => {
                 cfg.command = CliCommand::ResetDevDb;
             }
+            "--backup" => {
+                let p = value(&mut i, "--backup")?;
+                cfg.command = CliCommand::Backup {
+                    path: PathBuf::from(p),
+                };
+            }
+            "--restore" => {
+                let p = value(&mut i, "--restore")?;
+                cfg.command = CliCommand::Restore {
+                    path: PathBuf::from(p),
+                };
+            }
             other => {
                 diag.set(format!("CLI: unknown option '{other}'"));
                 return Err(LoadError::Invalid);
@@ -1014,6 +1030,18 @@ mod tests {
         assert_eq!(
             load_ok(&["--reset-dev-db"], &env, &mut diag).command,
             CliCommand::ResetDevDb
+        );
+        assert_eq!(
+            load_ok(&["--backup", "/tmp/b1"], &env, &mut diag).command,
+            CliCommand::Backup {
+                path: PathBuf::from("/tmp/b1")
+            }
+        );
+        assert_eq!(
+            load_ok(&["--restore", "/tmp/b1"], &env, &mut diag).command,
+            CliCommand::Restore {
+                path: PathBuf::from("/tmp/b1")
+            }
         );
     }
 
