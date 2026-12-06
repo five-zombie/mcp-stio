@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::config::Level;
-use crate::control::{ApiError, now_ms, require_csrf, session_from};
+use crate::control::{ApiError, ApiJson, audit_conn_target, now_ms, require_csrf, session_from};
 use crate::http::SharedState;
 use crate::logging::is_sensitive_key;
 use crate::tools;
@@ -218,6 +218,618 @@ pub async fn workspace_metrics(
         }
     }))
     .into_response())
+}
+
+// ---------------------------------------------------------------------------
+// Prometheus Text Exposition & HMAC-SHA256 Webhooks (F18: T-18.4)
+// ---------------------------------------------------------------------------
+
+fn prom_escape_label(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// `GET /api/v1/metrics/prometheus` — Prometheus text exposition (`0.0.4`) with bounded label cardinality.
+pub async fn prometheus_metrics(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    session_from(&state, &headers, now)?;
+
+    let today_bucket = mcp_studio_core::policy::utc_bucket_day(now);
+    let active_ws = state.control.supervisor.list_active().len();
+    let queue_depth = state.runtime.queue_depth();
+    let persist_errors = state
+        .runtime
+        .metrics
+        .persist_errors
+        .load(std::sync::atomic::Ordering::Relaxed);
+
+    let ws_rows = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        let list = workspaces::list(db.conn()).unwrap_or_default();
+        let mut rows = Vec::with_capacity(list.len());
+        for ws in list {
+            let analytics = workspaces::get_token_analytics(db.conn(), &ws.id, &today_bucket)
+                .unwrap_or_default();
+            rows.push((ws.id, ws.slug, analytics));
+        }
+        rows
+    };
+
+    let mut out = String::with_capacity(2048);
+    out.push_str("# HELP mcp_studio_workspaces_total Total configured workspaces.\n");
+    out.push_str("# TYPE mcp_studio_workspaces_total gauge\n");
+    out.push_str(&format!("mcp_studio_workspaces_total {}\n", ws_rows.len()));
+
+    out.push_str("# HELP mcp_studio_workspaces_active Currently running workspace listeners.\n");
+    out.push_str("# TYPE mcp_studio_workspaces_active gauge\n");
+    out.push_str(&format!("mcp_studio_workspaces_active {active_ws}\n"));
+
+    out.push_str(
+        "# HELP mcp_studio_queue_depth Current pending items in the tool execution queue.\n",
+    );
+    out.push_str("# TYPE mcp_studio_queue_depth gauge\n");
+    out.push_str(&format!("mcp_studio_queue_depth {queue_depth}\n"));
+
+    out.push_str(
+        "# HELP mcp_studio_persist_errors_total Persistence errors recorded by runtime.\n",
+    );
+    out.push_str("# TYPE mcp_studio_persist_errors_total counter\n");
+    out.push_str(&format!(
+        "mcp_studio_persist_errors_total {persist_errors}\n"
+    ));
+
+    out.push_str(
+        "# HELP mcp_studio_workspace_tool_calls_total Tool calls executed per workspace.\n",
+    );
+    out.push_str("# TYPE mcp_studio_workspace_tool_calls_total counter\n");
+    out.push_str(
+        "# HELP mcp_studio_workspace_tool_errors_total Failed tool calls per workspace.\n",
+    );
+    out.push_str("# TYPE mcp_studio_workspace_tool_errors_total counter\n");
+    out.push_str(
+        "# HELP mcp_studio_workspace_policy_denied_total Policy-denied tool calls per workspace.\n",
+    );
+    out.push_str("# TYPE mcp_studio_workspace_policy_denied_total counter\n");
+    out.push_str("# HELP mcp_studio_workspace_quota_exceeded_total Quota-rejected tool calls per workspace.\n");
+    out.push_str("# TYPE mcp_studio_workspace_quota_exceeded_total counter\n");
+    out.push_str(
+        "# HELP mcp_studio_workspace_tokens_total Estimated input+output tokens per workspace.\n",
+    );
+    out.push_str("# TYPE mcp_studio_workspace_tokens_total counter\n");
+    out.push_str("# HELP mcp_studio_workspace_delta_saved_tokens_total Estimated tokens saved via AST delta edits.\n");
+    out.push_str("# TYPE mcp_studio_workspace_delta_saved_tokens_total counter\n");
+    out.push_str("# HELP mcp_studio_workspace_estimated_cost_micros_total Estimated token cost in micro-USD per workspace.\n");
+    out.push_str("# TYPE mcp_studio_workspace_estimated_cost_micros_total counter\n");
+
+    for (ws_id, slug, analytics) in ws_rows {
+        let m = state.runtime.metrics_for(&ws_id);
+        let lbl = prom_escape_label(&slug);
+        out.push_str(&format!(
+            "mcp_studio_workspace_tool_calls_total{{workspace=\"{lbl}\"}} {}\n",
+            m.tools_total
+        ));
+        out.push_str(&format!(
+            "mcp_studio_workspace_tool_errors_total{{workspace=\"{lbl}\"}} {}\n",
+            m.tools_failed
+        ));
+        out.push_str(&format!(
+            "mcp_studio_workspace_policy_denied_total{{workspace=\"{lbl}\"}} {}\n",
+            m.policy_denied
+        ));
+        out.push_str(&format!(
+            "mcp_studio_workspace_quota_exceeded_total{{workspace=\"{lbl}\"}} {}\n",
+            m.quota_exceeded
+        ));
+        out.push_str(&format!(
+            "mcp_studio_workspace_tokens_total{{workspace=\"{lbl}\"}} {}\n",
+            analytics.totals.total_tokens
+        ));
+        out.push_str(&format!(
+            "mcp_studio_workspace_delta_saved_tokens_total{{workspace=\"{lbl}\"}} {}\n",
+            analytics.totals.delta_saved_tokens
+        ));
+        out.push_str(&format!(
+            "mcp_studio_workspace_estimated_cost_micros_total{{workspace=\"{lbl}\"}} {}\n",
+            analytics.totals.estimated_cost_micros
+        ));
+    }
+
+    Ok((
+        StatusCode::OK,
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        out,
+    )
+        .into_response())
+}
+
+#[derive(Deserialize, Default)]
+pub struct WebhooksQuery {
+    pub workspace_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct WebhookCreateBody {
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    pub url: String,
+    #[serde(default = "default_webhook_events")]
+    pub events: Vec<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Write-only signing secret for HMAC-SHA256 (`X-Mcp-Studio-Signature-256`).
+    #[serde(default)]
+    pub secret: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct WebhookPatchBody {
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub events: Option<Vec<String>>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// Write-only: empty string removes signing secret, non-empty replaces it.
+    #[serde(default)]
+    pub secret: Option<String>,
+}
+
+fn default_webhook_events() -> Vec<String> {
+    vec![
+        "workspace.error".into(),
+        "ticket.frozen".into(),
+        "plan.promoted".into(),
+        "quota.exceeded".into(),
+    ]
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn webhook_json(rec: &mcp_studio_storage::webhooks::WebhookRecord, has_secret: bool) -> Value {
+    json!({
+        "id": rec.id,
+        "workspace_id": rec.workspace_id,
+        "url": rec.url,
+        "events": rec.events,
+        "enabled": rec.enabled,
+        "has_secret": has_secret,
+        "created_at": rec.created_at,
+        "updated_at": rec.updated_at,
+    })
+}
+
+fn map_webhook_err(e: mcp_studio_storage::webhooks::WebhookError) -> ApiError {
+    use mcp_studio_storage::webhooks::WebhookError;
+    match e {
+        WebhookError::InvalidEvents(_) => ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_events",
+            "webhook events list is empty or contains an unsupported event",
+        ),
+        WebhookError::NotFound => {
+            ApiError::new(StatusCode::NOT_FOUND, "not_found", "webhook not found")
+        }
+        WebhookError::Db(_) => ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "webhook database error",
+        ),
+    }
+}
+
+/// `GET /api/v1/webhooks`
+pub async fn webhooks_list(
+    State(state): State<SharedState>,
+    Query(q): Query<WebhooksQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    session_from(&state, &headers, now)?;
+    let items: Vec<Value> = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        let list = mcp_studio_storage::webhooks::list(db.conn(), q.workspace_id.as_deref())
+            .map_err(map_webhook_err)?;
+        list.iter()
+            .map(|rec| {
+                let has_sec = mcp_studio_storage::secrets::has_secret(
+                    db.conn(),
+                    mcp_studio_storage::secrets::SecretOwnerType::Webhook,
+                    &rec.id,
+                    mcp_studio_storage::webhooks::WEBHOOK_SECRET_NAME,
+                )
+                .unwrap_or(false);
+                webhook_json(rec, has_sec)
+            })
+            .collect()
+    };
+    Ok(Json(json!({ "data": items })).into_response())
+}
+
+/// `POST /api/v1/webhooks`
+pub async fn webhooks_create(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<WebhookCreateBody>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+
+    let policy = state.runtime.ssrf_policy();
+    if mcp_studio_core::proxy::validate_upstream_url(&body.url, policy).is_err() {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unsafe_webhook_url",
+            "webhook URL is rejected by the SSRF policy",
+        ));
+    }
+    if let Some(ref ws_id) = body.workspace_id {
+        ensure_workspace(&state, ws_id)?;
+    }
+
+    let (rec, has_sec) = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        let rec = mcp_studio_storage::webhooks::create(
+            db.conn(),
+            body.workspace_id.as_deref(),
+            &body.url,
+            &body.events,
+            body.enabled,
+            now,
+        )
+        .map_err(map_webhook_err)?;
+
+        let mut has_sec = false;
+        if let Some(ref sec) = body.secret
+            && !sec.is_empty()
+        {
+            let kv = mcp_studio_storage::secrets::current_key_version(db.conn()).unwrap_or(1);
+            mcp_studio_storage::secrets::put_secret(
+                db.conn(),
+                &state.runtime.master_key.key,
+                kv,
+                mcp_studio_storage::secrets::SecretOwnerType::Webhook,
+                &rec.id,
+                mcp_studio_storage::webhooks::WEBHOOK_SECRET_NAME,
+                sec.as_bytes(),
+                now,
+            )
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "secret_error",
+                    "failed to store encrypted webhook secret",
+                )
+            })?;
+            has_sec = true;
+        }
+        let uid = auth.user_id.to_string();
+        audit_conn_target(
+            &state.control.logger,
+            db.conn(),
+            "user",
+            Some(&uid),
+            "webhook.create",
+            Some("webhook"),
+            Some(&rec.id),
+            now,
+        );
+        (rec, has_sec)
+    };
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "data": webhook_json(&rec, has_sec) })),
+    )
+        .into_response())
+}
+
+/// `PATCH /api/v1/webhooks/{id}`
+pub async fn webhooks_patch(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<WebhookPatchBody>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+
+    if let Some(ref url) = body.url {
+        let policy = state.runtime.ssrf_policy();
+        if mcp_studio_core::proxy::validate_upstream_url(url, policy).is_err() {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "unsafe_webhook_url",
+                "webhook URL is rejected by the SSRF policy",
+            ));
+        }
+    }
+
+    let (rec, has_sec) = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        let rec = mcp_studio_storage::webhooks::update(
+            db.conn(),
+            &id,
+            body.url.as_deref(),
+            body.events.as_deref(),
+            body.enabled,
+            now,
+        )
+        .map_err(map_webhook_err)?;
+
+        if let Some(ref sec) = body.secret {
+            if sec.is_empty() {
+                mcp_studio_storage::secrets::delete_secret(
+                    db.conn(),
+                    mcp_studio_storage::secrets::SecretOwnerType::Webhook,
+                    &rec.id,
+                    mcp_studio_storage::webhooks::WEBHOOK_SECRET_NAME,
+                )
+                .map_err(|_| {
+                    ApiError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "secret_error",
+                        "failed to remove webhook secret",
+                    )
+                })?;
+            } else {
+                let kv = mcp_studio_storage::secrets::current_key_version(db.conn()).unwrap_or(1);
+                mcp_studio_storage::secrets::put_secret(
+                    db.conn(),
+                    &state.runtime.master_key.key,
+                    kv,
+                    mcp_studio_storage::secrets::SecretOwnerType::Webhook,
+                    &rec.id,
+                    mcp_studio_storage::webhooks::WEBHOOK_SECRET_NAME,
+                    sec.as_bytes(),
+                    now,
+                )
+                .map_err(|_| {
+                    ApiError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "secret_error",
+                        "failed to save webhook secret",
+                    )
+                })?;
+            }
+        }
+        let has_sec = mcp_studio_storage::secrets::has_secret(
+            db.conn(),
+            mcp_studio_storage::secrets::SecretOwnerType::Webhook,
+            &rec.id,
+            mcp_studio_storage::webhooks::WEBHOOK_SECRET_NAME,
+        )
+        .unwrap_or(false);
+        let uid = auth.user_id.to_string();
+        audit_conn_target(
+            &state.control.logger,
+            db.conn(),
+            "user",
+            Some(&uid),
+            "webhook.update",
+            Some("webhook"),
+            Some(&rec.id),
+            now,
+        );
+        (rec, has_sec)
+    };
+
+    Ok(Json(json!({ "data": webhook_json(&rec, has_sec) })).into_response())
+}
+
+/// `DELETE /api/v1/webhooks/{id}`
+pub async fn webhooks_delete(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+    let deleted = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        let ok = mcp_studio_storage::webhooks::delete_with_secret(db.conn(), &id)
+            .map_err(map_webhook_err)?;
+        if ok {
+            let uid = auth.user_id.to_string();
+            audit_conn_target(
+                &state.control.logger,
+                db.conn(),
+                "user",
+                Some(&uid),
+                "webhook.delete",
+                Some("webhook"),
+                Some(&id),
+                now,
+            );
+        }
+        ok
+    };
+    if !deleted {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "webhook not found",
+        ));
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// `POST /api/v1/webhooks/{id}/test` — send a signed `webhook.test` delivery with retry backoff.
+pub async fn webhooks_test(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+
+    let (rec, secret_bytes) = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        let rec = mcp_studio_storage::webhooks::get(db.conn(), &id)
+            .map_err(map_webhook_err)?
+            .ok_or_else(|| {
+                ApiError::new(StatusCode::NOT_FOUND, "not_found", "webhook not found")
+            })?;
+        let sec = mcp_studio_storage::secrets::get_secret(
+            db.conn(),
+            &state.runtime.master_key.key,
+            mcp_studio_storage::secrets::SecretOwnerType::Webhook,
+            &rec.id,
+            mcp_studio_storage::webhooks::WEBHOOK_SECRET_NAME,
+        )
+        .ok()
+        .flatten()
+        .map(|z| z.to_vec());
+        (rec, sec)
+    };
+
+    let delivery_id = format!("test-{now}");
+    let payload = json!({
+        "event": "webhook.test",
+        "webhook_id": rec.id,
+        "workspace_id": rec.workspace_id,
+        "ts_ms": now,
+    })
+    .to_string();
+    let policy = state.runtime.ssrf_policy();
+    let url = rec.url.clone();
+    let del_bg = delivery_id.clone();
+
+    let res = tokio::task::spawn_blocking(move || {
+        crate::outbound::deliver_webhook_with_retry(
+            &url,
+            "webhook.test",
+            &del_bg,
+            &payload,
+            secret_bytes.as_deref(),
+            policy,
+            3,
+            50,
+        )
+    })
+    .await
+    .map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "webhook test worker failed",
+        )
+    })?;
+
+    match res {
+        Ok(out) => Ok(Json(json!({
+            "data": {
+                "ok": true,
+                "delivery_id": delivery_id,
+                "http_status": out.status,
+                "attempts": out.attempts,
+            }
+        }))
+        .into_response()),
+        Err(crate::outbound::OutboundError::UnsafeUrl(_)) => Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unsafe_webhook_url",
+            "webhook target blocked by SSRF policy",
+        )),
+        Err(e) => Ok(Json(json!({
+            "data": {
+                "ok": false,
+                "delivery_id": delivery_id,
+                "error": e.to_string(),
+            }
+        }))
+        .into_response()),
+    }
+}
+
+/// Asynchronously dispatch all matching enabled webhooks for a critical event.
+pub fn dispatch_webhooks_for_event(
+    state: &SharedState,
+    workspace_id: Option<&str>,
+    event: &str,
+    payload_json: String,
+) {
+    let now = now_ms();
+    let targets: Vec<(String, String, Option<Vec<u8>>)> = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        let Ok(list) =
+            mcp_studio_storage::webhooks::list_matching_event(db.conn(), workspace_id, event)
+        else {
+            return;
+        };
+        list.into_iter()
+            .map(|rec| {
+                let sec = mcp_studio_storage::secrets::get_secret(
+                    db.conn(),
+                    &state.runtime.master_key.key,
+                    mcp_studio_storage::secrets::SecretOwnerType::Webhook,
+                    &rec.id,
+                    mcp_studio_storage::webhooks::WEBHOOK_SECRET_NAME,
+                )
+                .ok()
+                .flatten()
+                .map(|z| z.to_vec());
+                (rec.id, rec.url, sec)
+            })
+            .collect()
+    };
+
+    if targets.is_empty() {
+        return;
+    }
+
+    let policy = state.runtime.ssrf_policy();
+    let logger = state.control.logger.clone();
+    let ev = event.to_string();
+    tokio::spawn(async move {
+        for (wh_id, url, sec) in targets {
+            let delivery_id = format!("{wh_id}-{now}");
+            let payload_clone = payload_json.clone();
+            let ev_clone = ev.clone();
+            let logger_clone = logger.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Err(e) = crate::outbound::deliver_webhook_with_retry(
+                    &url,
+                    &ev_clone,
+                    &delivery_id,
+                    &payload_clone,
+                    sec.as_deref(),
+                    policy,
+                    3,
+                    250,
+                ) {
+                    logger_clone.warn(
+                        "webhook delivery failed",
+                        &[
+                            crate::logging::field("webhook_id", &wh_id),
+                            crate::logging::field("event", &ev_clone),
+                            crate::logging::field("error", &e.to_string()),
+                        ],
+                    );
+                }
+            })
+            .await;
+        }
+    });
 }
 
 /// `GET /api/v1/workspaces/{id}/queue`
@@ -1183,6 +1795,221 @@ mod tests {
             .unwrap();
         assert_eq!(by_session.len(), 1);
         assert_eq!(by_session[0]["session_key"], sess_id);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn f18_prometheus_metrics_and_hmac_webhook_crud_retry_ssrf() {
+        use std::io::{Read, Write};
+        use std::net::Ipv4Addr;
+
+        let (dir, state, cookie, csrf) = setup_state();
+        let ws_id = mcp_studio_storage::tickets::DEFAULT_WORKSPACE;
+        let app = control::router(state.clone());
+
+        // 1. Scrape GET /api/v1/metrics/prometheus
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/metrics/prometheus")
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let ct = res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(ct.starts_with("text/plain; version=0.0.4"), "{ct}");
+        let prom_text =
+            String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec())
+                .unwrap();
+        assert!(prom_text.contains("mcp_studio_workspaces_total 1"));
+        assert!(prom_text.contains("mcp_studio_workspace_tool_calls_total{workspace=\"dev\"}"));
+        assert!(prom_text.contains("mcp_studio_workspace_quota_exceeded_total{workspace=\"dev\"}"));
+        assert!(prom_text.contains("mcp_studio_workspace_tokens_total{workspace=\"dev\"}"));
+
+        // 2. Under default SSRF policy, creating a loopback/metadata webhook is blocked (422 unsafe_webhook_url)
+        let loopback_url = format!("http://{}:9999/hook", Ipv4Addr::LOCALHOST);
+        let bad = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/webhooks")
+                    .header(header::HOST, CP_HOST)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::from(
+                        json!({
+                            "workspace_id": ws_id,
+                            "url": loopback_url,
+                            "events": ["quota.exceeded"],
+                            "secret": "wh-secret-top-99"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(read_json(bad).await["error"]["code"], "unsafe_webhook_url");
+
+        // 3. Enable private dev SSRF policy & spawn mock receiver (503 first, then 200)
+        state.runtime.set_allow_private_dev(true);
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let _mock = std::thread::spawn(move || {
+            for i in 0..2 {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    break;
+                };
+                let mut data = Vec::new();
+                let mut buf = [0u8; 1024];
+                loop {
+                    let n = sock.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    data.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hdr_text = String::from_utf8_lossy(&data[..pos]);
+                        let content_len: usize = hdr_text
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    v.trim().parse().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        if data.len() >= pos + 4 + content_len {
+                            break;
+                        }
+                    }
+                }
+                let _ = tx.send(String::from_utf8_lossy(&data).into_owned());
+                let resp = if i == 0 {
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                };
+                let _ = sock.write_all(resp.as_bytes());
+            }
+        });
+
+        let hook_url = format!("http://{addr}/events");
+        let created = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/webhooks")
+                    .header(header::HOST, CP_HOST)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::from(
+                        json!({
+                            "workspace_id": ws_id,
+                            "url": hook_url,
+                            "events": ["quota.exceeded", "ticket.frozen"],
+                            "secret": "wh-secret-top-99"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let created_j = read_json(created).await;
+        let wh_id = created_j["data"]["id"].as_str().unwrap().to_string();
+        assert_eq!(created_j["data"]["has_secret"], true);
+        assert!(!created_j.to_string().contains("wh-secret-top-99"));
+
+        // 4. GET /api/v1/webhooks lists webhook without secret plaintext
+        let list_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/v1/webhooks?workspace_id={ws_id}"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_res.status(), StatusCode::OK);
+        let list_j = read_json(list_res).await;
+        assert_eq!(list_j["data"].as_array().unwrap().len(), 1);
+        assert!(!list_j.to_string().contains("wh-secret-top-99"));
+
+        // 5. POST /api/v1/webhooks/{id}/test succeeds on attempt 2 with valid HMAC-SHA256 signature
+        let test_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/v1/webhooks/{wh_id}/test"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(test_res.status(), StatusCode::OK);
+        let test_j = read_json(test_res).await;
+        assert_eq!(test_j["data"]["ok"], true);
+        assert_eq!(test_j["data"]["http_status"], 200);
+        assert_eq!(test_j["data"]["attempts"], 2);
+
+        let raw_req = rx.recv().unwrap();
+        let (_hdrs, body_part) = raw_req.split_once("\r\n\r\n").unwrap();
+        let expected_sig = format!(
+            "sha256={}",
+            crate::outbound::hmac_sha256_hex(b"wh-secret-top-99", body_part.as_bytes())
+        );
+        assert!(
+            raw_req.to_ascii_lowercase().contains(&format!(
+                "x-mcp-studio-signature-256: {}",
+                expected_sig.to_ascii_lowercase()
+            )),
+            "{raw_req}"
+        );
+
+        // 6. DELETE /api/v1/webhooks/{id} removes webhook + encrypted secret atomically
+        let del_res = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/api/v1/webhooks/{wh_id}"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_res.status(), StatusCode::NO_CONTENT);
 
         std::fs::remove_dir_all(&dir).ok();
     }

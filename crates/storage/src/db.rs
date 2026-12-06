@@ -47,6 +47,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "quotas_and_token_analytics",
         sql: include_str!("migrations/0007_quotas_and_token_analytics.sql"),
     },
+    Migration {
+        version: 8,
+        name: "webhooks",
+        sql: include_str!("migrations/0008_webhooks.sql"),
+    },
 ];
 
 pub struct Migration {

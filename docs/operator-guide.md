@@ -71,6 +71,12 @@ mcp-studio --reset-secrets
 
 # Headless TUI status snapshot (suitable for SSH/monitoring)
 mcp-studio --status
+
+# Create a consistent SQLite + non-secret config backup bundle (never includes master.key)
+mcp-studio --backup /path/to/backup-bundle-2026
+
+# Verify checksum, schema_epoch, key_version & master.key, then restore atomically
+mcp-studio --restore /path/to/backup-bundle-2026
 ```
 
 ## 4. Master Key Security & SQLite Backup
@@ -143,7 +149,13 @@ server {
 }
 ```
 
-## 6. Upgrade & Troubleshooting
+## 6. Quotas, Prometheus Scraping & Webhook Notifications
+
+- **Workspace Quotas & Token Analytics:** configure per-workspace limits (`max_tool_calls_per_minute`, `max_execution_ms_per_hour`, `max_buffer_bytes`, `max_index_symbols`, `max_daily_tokens`, and optional `cost_per_1k_input_micros` / `cost_per_1k_output_micros`) via `PUT /api/v1/workspaces/{id}/quotas`. Exceeding any limit rejects requests before queue admission with `HTTP 429 quota_exceeded` + `Retry-After`. Per-agent and per-session token/cost/delta-savings summaries are exposed at `GET /api/v1/workspaces/{id}/metrics`.
+- **Prometheus Metrics:** scrape `GET /api/v1/metrics/prometheus` (authenticated dashboard session, `text/plain; version=0.0.4`) for bounded-cardinality counters and gauges (`mcp_studio_workspaces_total`, `mcp_studio_workspaces_active`, `mcp_studio_queue_depth`, `mcp_studio_workspace_tool_calls_total`, `mcp_studio_workspace_quota_exceeded_total`, `mcp_studio_workspace_tokens_total`, `mcp_studio_workspace_delta_saved_tokens_total`).
+- **HMAC-SHA256 Webhooks:** register webhooks via `POST /api/v1/webhooks` (`workspace.error`, `ticket.frozen`, `plan.promoted`, `quota.exceeded`, or `*`) and test with `POST /api/v1/webhooks/{id}/test`. Signing secrets are stored AEAD-encrypted (`owner_type = 'webhook'`). Every delivery includes `X-Mcp-Studio-Event`, `X-Mcp-Studio-Delivery`, and `X-Mcp-Studio-Signature-256: sha256=<hex>` computed as `HMAC-SHA256(secret, raw_json_body)` with SSRF protection and exponential backoff on 5xx errors.
+
+## 7. Upgrade & Troubleshooting
 
 ### Upgrade Procedure
 1. Stop the old `mcp-studio` process gracefully (`SIGINT` / `SIGTERM`).

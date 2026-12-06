@@ -397,6 +397,24 @@ pub fn router(state: SharedState) -> Router {
         )
         .route("/api/v1/audit", get(crate::observability::audit_list))
         .route("/api/v1/events", get(crate::observability::live_events))
+        // F18 (T-18.4) — Prometheus metrics & HMAC-SHA256 notification webhooks
+        .route(
+            "/api/v1/metrics/prometheus",
+            get(crate::observability::prometheus_metrics),
+        )
+        .route(
+            "/api/v1/webhooks",
+            get(crate::observability::webhooks_list).post(crate::observability::webhooks_create),
+        )
+        .route(
+            "/api/v1/webhooks/{id}",
+            axum::routing::patch(crate::observability::webhooks_patch)
+                .delete(crate::observability::webhooks_delete),
+        )
+        .route(
+            "/api/v1/webhooks/{id}/test",
+            post(crate::observability::webhooks_test),
+        )
         // F5 — tunnel, domain & public access (T-5.1–T-5.9)
         .route(
             "/api/v1/tunnel/cloudflared/status",

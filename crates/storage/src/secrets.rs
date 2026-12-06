@@ -309,6 +309,7 @@ pub enum SecretOwnerType {
     UpstreamConnection,
     Tunnel,
     AccountMfa,
+    Webhook,
 }
 
 impl SecretOwnerType {
@@ -319,6 +320,7 @@ impl SecretOwnerType {
             SecretOwnerType::UpstreamConnection => "upstream_connection",
             SecretOwnerType::Tunnel => "tunnel",
             SecretOwnerType::AccountMfa => "account_mfa",
+            SecretOwnerType::Webhook => "webhook",
         }
     }
 }

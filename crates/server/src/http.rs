@@ -1236,16 +1236,23 @@ async fn mcp_post_for(
                     .runtime
                     .check_workspace_quota(&principal.workspace_id, now)
                 {
-                    state.control.publish_event(
+                    let quota_payload = serde_json::json!({
+                        "event": "quota.exceeded",
+                        "workspace_id": principal.workspace_id,
+                        "resource": v.resource,
+                        "limit": v.limit,
+                        "current": v.current,
+                        "retry_after_secs": v.retry_after_secs,
+                    })
+                    .to_string();
+                    state
+                        .control
+                        .publish_event("quota.exceeded", quota_payload.clone());
+                    crate::observability::dispatch_webhooks_for_event(
+                        &state,
+                        Some(&principal.workspace_id),
                         "quota.exceeded",
-                        serde_json::json!({
-                            "workspace_id": principal.workspace_id,
-                            "resource": v.resource,
-                            "limit": v.limit,
-                            "current": v.current,
-                            "retry_after_secs": v.retry_after_secs,
-                        })
-                        .to_string(),
+                        quota_payload,
                     );
                     return apply_response_headers(quota_exceeded_response(v), &response_headers);
                 }

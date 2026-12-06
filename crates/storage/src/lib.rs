@@ -18,4 +18,5 @@ pub mod symbol_index;
 pub mod tickets;
 pub mod tunnels;
 pub mod upstreams;
+pub mod webhooks;
 pub mod workspaces;
