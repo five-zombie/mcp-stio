@@ -215,6 +215,74 @@ pub const TOOLS: &[ToolDef] = &[
         name: "session.alias",
         description: "Set or rename a human-friendly alias (e.g. 'Sinta') for the current active agent session (D29).",
     },
+    ToolDef {
+        name: "git.status",
+        description: "Inspect repository branch, upstream, and staged/unstaged/untracked changes under git:read (D33).",
+    },
+    ToolDef {
+        name: "git.diff",
+        description: "Show unstaged or staged Git diff (optional path filter, bounded output) under git:read (D33).",
+    },
+    ToolDef {
+        name: "git.log",
+        description: "Show recent Git commits (optional ref/path/limit) under git:read (D33).",
+    },
+    ToolDef {
+        name: "git.branch_list",
+        description: "List Git branches and tracking status under git:read (D33).",
+    },
+    ToolDef {
+        name: "git.add",
+        description: "Stage specific safe relative paths (or all_tracked=true) in Git under git:write (D33).",
+    },
+    ToolDef {
+        name: "git.commit",
+        description: "Commit staged changes with a non-empty message under git:write (rejects empty index, D33).",
+    },
+    ToolDef {
+        name: "git.branch_create",
+        description: "Create a new Git branch (optionally checkout) under git:write (D33).",
+    },
+    ToolDef {
+        name: "git.checkout",
+        description: "Checkout a Git branch or ref under git:write (rejects force/discard flags, D33).",
+    },
+    ToolDef {
+        name: "git.push",
+        description: "Push branch to remote under git:write (blocks force-push and protected main/master by default, D33).",
+    },
+    ToolDef {
+        name: "gh.actions_list",
+        description: "List recent GitHub Actions workflow runs via gh CLI under gh:read (D33).",
+    },
+    ToolDef {
+        name: "gh.actions_view",
+        description: "View details and jobs for a GitHub Actions workflow run via gh CLI under gh:read (D33).",
+    },
+    ToolDef {
+        name: "gh.actions_logs",
+        description: "Read bounded logs for a GitHub Actions workflow run or job via gh CLI under gh:read (D33).",
+    },
+    ToolDef {
+        name: "gh.pr_list",
+        description: "List GitHub pull requests via gh CLI under gh:read (D33).",
+    },
+    ToolDef {
+        name: "gh.pr_view",
+        description: "View details of a GitHub pull request via gh CLI under gh:read (D33).",
+    },
+    ToolDef {
+        name: "gh.actions_rerun",
+        description: "Re-run a GitHub Actions workflow run via gh CLI under gh:write (audited, D33).",
+    },
+    ToolDef {
+        name: "gh.pr_create",
+        description: "Create a GitHub pull request via gh CLI under gh:write (audited, D33).",
+    },
+    ToolDef {
+        name: "gh.pr_comment",
+        description: "Comment on a GitHub pull request via gh CLI under gh:write (audited, D33).",
+    },
 ];
 
 pub struct ToolDef {
@@ -837,6 +905,19 @@ impl ToolRuntime {
             }
             "knowledge.list" | "knowledge.read" | "knowledge.write" | "knowledge.scaffold" => {
                 return self.handle_knowledge_tool(workspace_id, tool, session_id, args, now);
+            }
+            "git.status" | "git.diff" | "git.log" | "git.branch_list" => {
+                return self.handle_git_tool(workspace_id, tool, agent_id, args, now, false);
+            }
+            "git.add" | "git.commit" | "git.branch_create" | "git.checkout" | "git.push" => {
+                return self.handle_git_tool(workspace_id, tool, agent_id, args, now, true);
+            }
+            "gh.actions_list" | "gh.actions_view" | "gh.actions_logs" | "gh.pr_list"
+            | "gh.pr_view" => {
+                return self.handle_gh_tool(workspace_id, tool, agent_id, args, now, false);
+            }
+            "gh.actions_rerun" | "gh.pr_create" | "gh.pr_comment" => {
+                return self.handle_gh_tool(workspace_id, tool, agent_id, args, now, true);
             }
             _ => {}
         }
@@ -3905,6 +3986,91 @@ impl ToolRuntime {
         }
     }
 
+    fn handle_git_tool(
+        &self,
+        workspace_id: &str,
+        tool: &str,
+        agent_id: &str,
+        args: &Value,
+        now: i64,
+        is_write: bool,
+    ) -> Result<Value, ToolFailure> {
+        let proj_dir = {
+            let conn = mcp_studio_core::lock(&self.db);
+            workspace_project_dir(conn.conn(), workspace_id).ok_or_else(|| {
+                ToolFailure::new("invalid_params", "workspace project_dir is not configured")
+            })?
+        };
+        let ctx = crate::git_ops::GitCtx {
+            project_dir: &proj_dir,
+            trusted_dir_projects: &self.trusted_dir_projects,
+            max_answer_chars: self.max_tool_answer_chars(),
+        };
+
+        if !is_write {
+            return crate::git_ops::handle_git_read(&ctx, tool, args);
+        }
+
+        let (result, meta) = crate::git_ops::handle_git_write(&ctx, tool, args)?;
+        {
+            let conn = mcp_studio_core::lock(&self.db);
+            repo::audit(
+                conn.conn(),
+                "oauth",
+                Some(agent_id),
+                tool,
+                Some(workspace_id),
+                Some("workspace"),
+                Some(workspace_id),
+                &meta.to_string(),
+                now,
+            )
+            .map_err(|e| fail(TicketError::Db(e)))?;
+        }
+        Ok(result)
+    }
+
+    fn handle_gh_tool(
+        &self,
+        workspace_id: &str,
+        tool: &str,
+        agent_id: &str,
+        args: &Value,
+        now: i64,
+        is_write: bool,
+    ) -> Result<Value, ToolFailure> {
+        let proj_dir = {
+            let conn = mcp_studio_core::lock(&self.db);
+            workspace_project_dir(conn.conn(), workspace_id)
+        };
+        let ctx = crate::gh_ops::GhCtx {
+            project_dir: proj_dir.as_deref(),
+            max_answer_chars: self.max_tool_answer_chars(),
+        };
+
+        if !is_write {
+            return crate::gh_ops::handle_gh_read(&ctx, tool, args);
+        }
+
+        let (result, meta) = crate::gh_ops::handle_gh_write(&ctx, tool, args)?;
+        {
+            let conn = mcp_studio_core::lock(&self.db);
+            repo::audit(
+                conn.conn(),
+                "oauth",
+                Some(agent_id),
+                tool,
+                Some(workspace_id),
+                Some("workspace"),
+                Some(workspace_id),
+                &meta.to_string(),
+                now,
+            )
+            .map_err(|e| fail(TicketError::Db(e)))?;
+        }
+        Ok(result)
+    }
+
     fn handle_knowledge_tool(
         &self,
         workspace_id: &str,
@@ -6208,5 +6374,212 @@ pub fn caller() -> i32 { compute(5) }
         assert_eq!(st3["current_stage"], "review_and_sync");
 
         std::fs::remove_dir_all(&proj).ok();
+    }
+
+    #[tokio::test]
+    async fn f13_git_and_gh_scopes_guardrails_and_workflow() {
+        assert_eq!(crate::auth::required_scope("git.status"), "git:read");
+        assert_eq!(crate::auth::required_scope("git.commit"), "git:write");
+        assert_eq!(crate::auth::required_scope("gh.actions_list"), "gh:read");
+        assert_eq!(crate::auth::required_scope("gh.actions_rerun"), "gh:write");
+
+        let rt = runtime();
+        rt.start_queue();
+
+        let repo_dir = std::env::temp_dir().join(format!(
+            "mcp-studio-f13-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(repo_dir.join("src")).unwrap();
+        std::fs::write(repo_dir.join("src/lib.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
+
+        let init_ok = std::process::Command::new("git")
+            .args(["init", "-b", "main"])
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(init_ok, "git init must succeed in temp test repo");
+        let _ = std::process::Command::new("git")
+            .args(["config", "user.email", "test@example.com"])
+            .current_dir(&repo_dir)
+            .output();
+        let _ = std::process::Command::new("git")
+            .args(["config", "user.name", "Test Agent"])
+            .current_dir(&repo_dir)
+            .output();
+        let _ = std::process::Command::new("git")
+            .args(["add", "."])
+            .current_dir(&repo_dir)
+            .output();
+        let _ = std::process::Command::new("git")
+            .args(["commit", "-m", "initial commit"])
+            .current_dir(&repo_dir)
+            .output();
+
+        let ws_id = {
+            let conn = mcp_studio_core::lock(&rt.db);
+            mcp_studio_storage::workspaces::create(
+                conn.conn(),
+                &mcp_studio_storage::workspaces::NewWorkspace {
+                    slug: "f13-ws".into(),
+                    title: "F13 Git WS".into(),
+                    description: String::new(),
+                    project_dir: repo_dir.to_string_lossy().into_owned(),
+                    host: "127.0.0.1".into(),
+                    preferred_port: None,
+                    mcp_name: "mcp-f13".into(),
+                    mcp_version: "0.1.0".into(),
+                    mcp_instructions: String::new(),
+                    auth_mode: "bearer".into(),
+                    auto_start: false,
+                    symbol_source: "auto".into(),
+                    ignored_paths_json: "[]".into(),
+                },
+                100,
+            )
+            .unwrap()
+            .id
+        };
+
+        // Raw `git` in job.start remains blocked.
+        let job_git_err = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({
+                    "name": "job.start",
+                    "arguments": { "program": "git", "args": ["status"] }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(job_git_err.code, "policy_denied");
+
+        // Create feature branch via git.branch_create.
+        let br = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({
+                    "name": "git.branch_create",
+                    "arguments": { "name": "feat/d33-git-scope" }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(br["created"], true);
+        assert_eq!(br["branch"], "feat/d33-git-scope");
+
+        // Empty commit rejected before staging.
+        let empty_commit_err = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({
+                    "name": "git.commit",
+                    "arguments": { "message": "empty should fail" }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(empty_commit_err.code, "nothing_staged");
+
+        // Path traversal rejected on git.add.
+        let trav_err = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({
+                    "name": "git.add",
+                    "arguments": { "paths": ["../outside.txt"] }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(trav_err.code, "scope_denied");
+
+        // Modify file -> git.status -> git.add -> git.commit -> git.log.
+        std::fs::write(repo_dir.join("src/lib.rs"), "pub fn v() -> u32 { 2 }\n").unwrap();
+        let st = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({ "name": "git.status", "arguments": {} }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(st["branch"], "feat/d33-git-scope");
+        assert_eq!(st["clean"], false);
+
+        rt.call_in_workspace(
+            &ws_id,
+            "agent-1",
+            &json!({
+                "name": "git.add",
+                "arguments": { "paths": ["src/lib.rs"] }
+            }),
+        )
+        .await
+        .unwrap();
+
+        let cmt = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({
+                    "name": "git.commit",
+                    "arguments": { "message": "bump version to 2" }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cmt["committed"], true);
+        assert!(cmt["commit_hash"].as_str().unwrap().len() >= 7);
+
+        let log = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({ "name": "git.log", "arguments": { "limit": 2 } }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(log["commits"][0]["subject"], "bump version to 2");
+
+        // Force push is rejected by safety policy.
+        let force_push_err = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({
+                    "name": "git.push",
+                    "arguments": { "branch": "feat/d33-git-scope", "force": true }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(force_push_err.code, "destructive_op_rejected");
+
+        // Invalid repo format on gh.* is rejected cleanly.
+        let bad_repo_err = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({
+                    "name": "gh.actions_list",
+                    "arguments": { "repo": "not-a-valid-slug" }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(bad_repo_err.code, "invalid_params");
+
+        std::fs::remove_dir_all(&repo_dir).ok();
     }
 }

@@ -21,6 +21,10 @@ pub const ALLOWED_SCOPES: &[&str] = &[
     "tickets:write",
     "knowledges:read",
     "knowledges:write",
+    "git:read",
+    "git:write",
+    "gh:read",
+    "gh:write",
     "queue:read",
     "metrics:read",
 ];
