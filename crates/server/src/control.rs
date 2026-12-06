@@ -320,6 +320,23 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/v1/system/backup", post(system_backup))
         .route("/api/v1/system/restore", post(system_restore))
         .route("/api/v1/fs/browse", get(crate::workspaces_api::fs_browse))
+        // F19 (T-19.2, T-19.3) — stack auto-detect, workspace templates & portable clone bundle
+        .route(
+            "/api/v1/fs/detect-stack",
+            post(crate::workspaces_api::fs_detect_stack),
+        )
+        .route(
+            "/api/v1/workspace-templates",
+            get(crate::workspaces_api::workspace_templates_list),
+        )
+        .route(
+            "/api/v1/workspaces/import-bundle",
+            post(crate::workspaces_api::workspaces_import_bundle),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/portable-bundle",
+            get(crate::workspaces_api::workspaces_portable_bundle),
+        )
         // F4b — workspace CRUD, lifecycle, port check, clone, export, operations (T-4.3–T-4.5, T-4.14)
         .route(
             "/api/v1/workspaces",

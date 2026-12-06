@@ -1158,6 +1158,222 @@ pub fn reconcile_runtime_on_boot(conn: &Connection, now: i64) -> Result<usize, D
     .map_err(map)
 }
 
+// ---------------------------------------------------------------------------
+// Workspace Templates & Portable Cross-Machine Clone Bundle (F19: T-19.3)
+// ---------------------------------------------------------------------------
+
+pub const PORTABLE_BUNDLE_FORMAT_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct WorkspaceTemplateSpec {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub description: &'static str,
+    pub default_auth_mode: &'static str,
+    pub default_symbol_source: &'static str,
+    pub require_plan_approval: bool,
+    pub ignored_paths: &'static [&'static str],
+    pub mcp_instructions: &'static str,
+    pub default_max_tool_calls_per_minute: u64,
+}
+
+pub const WORKSPACE_TEMPLATES: &[WorkspaceTemplateSpec] = &[
+    WorkspaceTemplateSpec {
+        id: "rust-service",
+        title: "Rust Service / Crate",
+        description: "Multi-crate Rust backend or CLI using Cargo, clippy, and AST/LSP symbol navigation.",
+        default_auth_mode: "bearer",
+        default_symbol_source: "auto",
+        require_plan_approval: false,
+        ignored_paths: &[".git", ".env", "target", "Cargo.lock"],
+        mcp_instructions: "Run cargo fmt, cargo clippy -- -D warnings, and cargo test before marking tickets done.",
+        default_max_tool_calls_per_minute: 120,
+    },
+    WorkspaceTemplateSpec {
+        id: "web-ts",
+        title: "TypeScript / Web App",
+        description: "Frontend or full-stack TypeScript/Node workspace ignoring node_modules and build artifacts.",
+        default_auth_mode: "bearer",
+        default_symbol_source: "auto",
+        require_plan_approval: false,
+        ignored_paths: &[".git", ".env", "node_modules", "dist", "build", ".next"],
+        mcp_instructions: "Verify type safety with tsc --noEmit and unit tests before completing changes.",
+        default_max_tool_calls_per_minute: 120,
+    },
+    WorkspaceTemplateSpec {
+        id: "python-uv",
+        title: "Python / uv Service",
+        description: "Python project using uv/ruff/pytest with virtualenvs and caches excluded.",
+        default_auth_mode: "bearer",
+        default_symbol_source: "auto",
+        require_plan_approval: false,
+        ignored_paths: &[
+            ".git",
+            ".env",
+            ".venv",
+            "venv",
+            "__pycache__",
+            ".pytest_cache",
+            ".ruff_cache",
+        ],
+        mcp_instructions: "Run ruff check and pytest before marking tickets done.",
+        default_max_tool_calls_per_minute: 120,
+    },
+    WorkspaceTemplateSpec {
+        id: "godot-game",
+        title: "Godot / GDScript Game",
+        description: "Godot 4 project with GDScript AST indexing and .godot/.import/export exclusions.",
+        default_auth_mode: "bearer",
+        default_symbol_source: "auto",
+        require_plan_approval: false,
+        ignored_paths: &[".git", ".env", ".godot", ".import", "export"],
+        mcp_instructions: "Keep scene/resource references consistent and validate GDScript syntax before committing.",
+        default_max_tool_calls_per_minute: 120,
+    },
+    WorkspaceTemplateSpec {
+        id: "proxy-gateway",
+        title: "MCP Proxy Gateway",
+        description: "Gateway-focused workspace forwarding upstream MCP servers with strict plan approval and quotas.",
+        default_auth_mode: "oauth",
+        default_symbol_source: "treesitter",
+        require_plan_approval: true,
+        ignored_paths: &[".git", ".env"],
+        mcp_instructions: "Use read-only upstream tools where possible; write operations require proxy:write scope.",
+        default_max_tool_calls_per_minute: 60,
+    },
+];
+
+pub fn find_template(id: &str) -> Option<&'static WorkspaceTemplateSpec> {
+    let needle = id.trim();
+    WORKSPACE_TEMPLATES.iter().find(|t| t.id == needle)
+}
+
+/// Cross-machine portable workspace clone bundle (strictly free of tokens, secrets, OAuth, or local paths).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PortableWorkspaceBundle {
+    #[serde(default = "default_portable_format_version")]
+    pub format_version: u32,
+    pub slug: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub mcp_name: String,
+    #[serde(default = "default_portable_mcp_version")]
+    pub mcp_version: String,
+    #[serde(default)]
+    pub mcp_instructions: String,
+    #[serde(default = "default_portable_auth_mode")]
+    pub auth_mode: String,
+    #[serde(default = "default_portable_symbol_source")]
+    pub symbol_source: String,
+    #[serde(default)]
+    pub require_plan_approval: bool,
+    #[serde(default)]
+    pub ignored_paths: Vec<String>,
+    #[serde(default = "default_portable_cors")]
+    pub cors: serde_json::Value,
+    #[serde(default = "default_portable_obj")]
+    pub response_headers: serde_json::Value,
+    #[serde(default)]
+    pub require_headers: Vec<String>,
+    #[serde(default)]
+    pub policy_dsl: mcp_studio_core::policy::PolicyRuleSet,
+    #[serde(default)]
+    pub quotas: mcp_studio_core::policy::WorkspaceQuotaConfig,
+}
+
+fn default_portable_format_version() -> u32 {
+    PORTABLE_BUNDLE_FORMAT_VERSION
+}
+fn default_portable_mcp_version() -> String {
+    "0.1.0".to_string()
+}
+fn default_portable_auth_mode() -> String {
+    "bearer".to_string()
+}
+fn default_portable_symbol_source() -> String {
+    "auto".to_string()
+}
+fn default_portable_cors() -> serde_json::Value {
+    serde_json::json!({ "mode": "auto" })
+}
+fn default_portable_obj() -> serde_json::Value {
+    serde_json::json!({})
+}
+
+/// Export a portable cross-machine clone bundle for `workspace_id` without any secrets, tokens, or local paths.
+pub fn export_portable_bundle(
+    conn: &Connection,
+    workspace_id: &str,
+) -> Result<PortableWorkspaceBundle, WorkspaceError> {
+    let ws = get(conn, workspace_id)
+        .map_err(|e| WorkspaceError::Db(e.to_string()))?
+        .ok_or(WorkspaceError::NotFound)?;
+    let ignored_paths: Vec<String> =
+        serde_json::from_str(&ws.ignored_paths_json).unwrap_or_default();
+    let cors: serde_json::Value =
+        serde_json::from_str(&ws.cors_json).unwrap_or_else(|_| default_portable_cors());
+    let response_headers: serde_json::Value =
+        serde_json::from_str(&ws.response_headers_json).unwrap_or_else(|_| default_portable_obj());
+    let require_headers: Vec<String> =
+        serde_json::from_str(&ws.require_headers_json).unwrap_or_default();
+    let policy_raw =
+        get_policy_dsl(conn, &ws.id).unwrap_or_else(|_| DEFAULT_POLICY_DSL_JSON.into());
+    let policy_dsl = mcp_studio_core::policy::parse_policy_dsl(&policy_raw).unwrap_or_default();
+    let quotas = get_quotas(conn, &ws.id).unwrap_or_default();
+
+    Ok(PortableWorkspaceBundle {
+        format_version: PORTABLE_BUNDLE_FORMAT_VERSION,
+        slug: ws.slug,
+        title: ws.title,
+        description: ws.description,
+        mcp_name: ws.mcp_name,
+        mcp_version: ws.mcp_version,
+        mcp_instructions: ws.mcp_instructions,
+        auth_mode: ws.auth_mode,
+        symbol_source: ws.symbol_source,
+        require_plan_approval: ws.require_plan_approval,
+        ignored_paths,
+        cors,
+        response_headers,
+        require_headers,
+        policy_dsl,
+        quotas,
+    })
+}
+
+/// Apply non-secret policy fields (require_plan_approval, headers, cors, policy_dsl, quotas)
+/// onto a newly created workspace.
+pub fn apply_portable_bundle_policies(
+    conn: &Connection,
+    workspace_id: &str,
+    bundle: &PortableWorkspaceBundle,
+    now: i64,
+) -> Result<(), WorkspaceError> {
+    let resp_json = serde_json::to_string(&bundle.response_headers).unwrap_or_else(|_| "{}".into());
+    let req_json = serde_json::to_string(&bundle.require_headers).unwrap_or_else(|_| "[]".into());
+    let cors_json =
+        serde_json::to_string(&bundle.cors).unwrap_or_else(|_| r#"{"mode":"auto"}"#.into());
+    let policy_json = serde_json::to_string(&bundle.policy_dsl)
+        .unwrap_or_else(|_| DEFAULT_POLICY_DSL_JSON.into());
+
+    conn.execute(
+        "UPDATE workspaces SET require_plan_approval = ?2, updated_at = ?3 WHERE id = ?1",
+        params![workspace_id, i64::from(bundle.require_plan_approval), now],
+    )
+    .map_err(|e| WorkspaceError::Db(map(e).to_string()))?;
+
+    set_headers(conn, workspace_id, Some(&resp_json), Some(&req_json), now)
+        .map_err(|e| WorkspaceError::Db(e.to_string()))?;
+    set_cors(conn, workspace_id, &cors_json, now).map_err(|e| WorkspaceError::Db(e.to_string()))?;
+    set_policy_dsl(conn, workspace_id, &policy_json, now)
+        .map_err(|e| WorkspaceError::Db(e.to_string()))?;
+    set_quotas(conn, workspace_id, &bundle.quotas, now)
+        .map_err(|e| WorkspaceError::Db(e.to_string()))?;
+    Ok(())
+}
+
 /// Clone workspace (T-4.14): duplicates safe config with a new slug/port,
 /// initial status `stopped`, `auto_start = false`, and WITHOUT tokens/secrets/OAuth.
 pub fn clone_workspace(

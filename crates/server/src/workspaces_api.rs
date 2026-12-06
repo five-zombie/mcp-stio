@@ -191,6 +191,9 @@ pub struct CreateWorkspaceBody {
     pub symbol_source: String,
     #[serde(default)]
     pub ignored_paths: Vec<String>,
+    /// Optional workspace template preset id (`rust-service`, `web-ts`, `python-uv`, `godot-game`, `proxy-gateway`).
+    #[serde(default)]
+    pub template: Option<String>,
 }
 
 fn default_host() -> String {
@@ -296,6 +299,22 @@ pub async fn workspaces_create(
     let (_, auth) = session_from(&state, &headers, now)?;
     require_csrf(&headers, &auth)?;
 
+    let tpl = match body
+        .template
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(tid) => Some(workspaces::find_template(tid).ok_or_else(|| {
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_template",
+                "unknown workspace template preset",
+            )
+        })?),
+        None => None,
+    };
+
     // Validate `project_dir` against `trusted_dir_projects` when configured.
     let canonical_dir = resolve_project_dir(&state, &body.project_dir)?;
 
@@ -306,6 +325,28 @@ pub async fn workspaces_create(
         .filter(|s| !s.is_empty())
         .map(String::from);
 
+    let ignored_paths = if body.ignored_paths.is_empty()
+        && let Some(t) = tpl
+    {
+        t.ignored_paths.iter().map(|s| (*s).to_string()).collect()
+    } else {
+        body.ignored_paths
+    };
+    let mcp_instructions = if body.mcp_instructions.trim().is_empty()
+        && let Some(t) = tpl
+    {
+        t.mcp_instructions.to_string()
+    } else {
+        body.mcp_instructions
+    };
+    let description = if body.description.trim().is_empty()
+        && let Some(t) = tpl
+    {
+        t.description.to_string()
+    } else {
+        body.description
+    };
+
     let (ws, rt, shared_dir_count) = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
         let slug = match explicit_slug {
@@ -315,20 +356,41 @@ pub async fn workspaces_create(
         let spec = NewWorkspace {
             slug,
             title: body.title,
-            description: body.description,
+            description,
             project_dir: canonical_dir.clone(),
             host: body.host,
             preferred_port: body.preferred_port,
             mcp_name: body.mcp_name,
             mcp_version: body.mcp_version,
-            mcp_instructions: body.mcp_instructions,
+            mcp_instructions,
             auth_mode: body.auth_mode,
             auto_start: body.auto_start,
             symbol_source: body.symbol_source,
-            ignored_paths_json: serde_json::to_string(&body.ignored_paths)
+            ignored_paths_json: serde_json::to_string(&ignored_paths)
                 .unwrap_or_else(|_| "[]".into()),
         };
-        let ws = workspaces::create(conn.conn(), &spec, now).map_err(map_ws_err)?;
+        let mut ws = workspaces::create(conn.conn(), &spec, now).map_err(map_ws_err)?;
+        if let Some(t) = tpl {
+            if t.require_plan_approval {
+                let _ = workspaces::update(
+                    conn.conn(),
+                    &ws.id,
+                    &workspaces::WorkspacePatch {
+                        require_plan_approval: Some(true),
+                        ..Default::default()
+                    },
+                    now,
+                );
+                ws.require_plan_approval = true;
+            }
+            if t.default_max_tool_calls_per_minute > 0 {
+                let q = mcp_studio_core::policy::WorkspaceQuotaConfig {
+                    max_tool_calls_per_minute: t.default_max_tool_calls_per_minute,
+                    ..Default::default()
+                };
+                let _ = workspaces::set_quotas(conn.conn(), &ws.id, &q, now);
+            }
+        }
         let rt = workspaces::get_runtime(conn.conn(), &ws.id).ok().flatten();
         let shared = if !canonical_dir.is_empty() {
             workspaces::find_by_project_dir(conn.conn(), &canonical_dir)
@@ -583,6 +645,247 @@ pub async fn workspaces_clone(
             now,
         );
         (ws, rt)
+    };
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "data": workspace_detail_json(&ws, rt.as_ref()) })),
+    )
+        .into_response())
+}
+
+// ---------------------------------------------------------------------------
+// Stack Auto-Detect, Workspace Templates & Portable Clone Bundle (F19: T-19.2, T-19.3)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+pub struct DetectStackBody {
+    pub path: String,
+}
+
+/// `POST /api/v1/fs/detect-stack` — inspect `project_dir` and recommend language/PM/template/ignores.
+pub async fn fs_detect_stack(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<DetectStackBody>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+
+    let trimmed = body.path.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_project_dir",
+            "path must not be empty",
+        ));
+    }
+    let canonical = resolve_project_dir(&state, trimmed)?;
+    let detected = mcp_studio_core::policy::detect_project_stack(std::path::Path::new(&canonical))
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_project_dir",
+                "failed to inspect project directory",
+            )
+        })?;
+
+    Ok(Json(json!({
+        "data": {
+            "path": canonical,
+            "stack": detected,
+        }
+    }))
+    .into_response())
+}
+
+/// `GET /api/v1/workspace-templates` — list built-in workspace preset templates.
+pub async fn workspace_templates_list(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    session_from(&state, &headers, now)?;
+    Ok(Json(json!({ "data": workspaces::WORKSPACE_TEMPLATES })).into_response())
+}
+
+/// `GET /api/v1/workspaces/{id}/portable-bundle` — export cross-machine clone bundle without secrets.
+pub async fn workspaces_portable_bundle(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    session_from(&state, &headers, now)?;
+    let bundle = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        workspaces::export_portable_bundle(conn.conn(), &id).map_err(map_ws_err)?
+    };
+    Ok(Json(json!({ "data": bundle })).into_response())
+}
+
+const FORBIDDEN_BUNDLE_SECRET_KEYS: &[&str] = &[
+    "token",
+    "tokens",
+    "secret",
+    "secrets",
+    "password",
+    "master_key",
+    "client_secret",
+    "api_key",
+    "private_key",
+    "signing_secret",
+    "totp_secret",
+    "recovery_codes",
+];
+
+pub fn contains_forbidden_secret_key(v: &Value) -> bool {
+    match v {
+        Value::Object(map) => {
+            for (k, val) in map {
+                let low = k.to_ascii_lowercase();
+                if FORBIDDEN_BUNDLE_SECRET_KEYS.contains(&low.as_str()) {
+                    return true;
+                }
+                if contains_forbidden_secret_key(val) {
+                    return true;
+                }
+            }
+            false
+        }
+        Value::Array(arr) => arr.iter().any(contains_forbidden_secret_key),
+        _ => false,
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ImportBundleBody {
+    pub bundle: Value,
+    #[serde(default)]
+    pub slug: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub project_dir: String,
+    #[serde(default = "default_host")]
+    pub host: String,
+    #[serde(default)]
+    pub preferred_port: Option<u16>,
+}
+
+/// `POST /api/v1/workspaces/import-bundle` — import a portable cross-machine clone bundle (`201 Created`).
+pub async fn workspaces_import_bundle(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<ImportBundleBody>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+
+    if contains_forbidden_secret_key(&body.bundle) {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "secret_field_forbidden",
+            "portable workspace bundle must not contain secret, token, or password fields",
+        ));
+    }
+
+    let bundle: workspaces::PortableWorkspaceBundle =
+        serde_json::from_value(body.bundle).map_err(|_| {
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_bundle",
+                "invalid portable workspace bundle format",
+            )
+        })?;
+
+    if bundle.format_version != workspaces::PORTABLE_BUNDLE_FORMAT_VERSION {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_bundle",
+            "unsupported portable workspace bundle format_version",
+        ));
+    }
+    bundle.policy_dsl.validate().map_err(|_| {
+        ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_policy",
+            "portable bundle contains an invalid policy_dsl",
+        )
+    })?;
+
+    let canonical_dir = resolve_project_dir(&state, &body.project_dir)?;
+    let title = body
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| bundle.title.clone());
+    let requested_slug = body
+        .slug
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let (ws, rt) = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let slug = match requested_slug {
+            Some(s) => s,
+            None => {
+                if workspaces::get_by_slug(conn.conn(), &bundle.slug)
+                    .ok()
+                    .flatten()
+                    .is_none()
+                    && workspaces::valid_slug(&bundle.slug)
+                {
+                    bundle.slug.clone()
+                } else {
+                    auto_slug(conn.conn(), &title)
+                }
+            }
+        };
+        let spec = NewWorkspace {
+            slug,
+            title,
+            description: bundle.description.clone(),
+            project_dir: canonical_dir,
+            host: body.host,
+            preferred_port: body.preferred_port,
+            mcp_name: bundle.mcp_name.clone(),
+            mcp_version: bundle.mcp_version.clone(),
+            mcp_instructions: bundle.mcp_instructions.clone(),
+            auth_mode: bundle.auth_mode.clone(),
+            auto_start: false,
+            symbol_source: bundle.symbol_source.clone(),
+            ignored_paths_json: serde_json::to_string(&bundle.ignored_paths)
+                .unwrap_or_else(|_| "[]".into()),
+        };
+        let ws = workspaces::create(conn.conn(), &spec, now).map_err(map_ws_err)?;
+        workspaces::apply_portable_bundle_policies(conn.conn(), &ws.id, &bundle, now)
+            .map_err(map_ws_err)?;
+        let reloaded = workspaces::get(conn.conn(), &ws.id)
+            .ok()
+            .flatten()
+            .unwrap_or(ws);
+        let rt = workspaces::get_runtime(conn.conn(), &reloaded.id)
+            .ok()
+            .flatten();
+        let uid = auth.user_id.to_string();
+        audit_conn_target(
+            &state.control.logger,
+            conn.conn(),
+            "user",
+            Some(&uid),
+            "workspace.import_bundle",
+            Some("workspace"),
+            Some(&reloaded.id),
+            now,
+        );
+        (reloaded, rt)
     };
 
     Ok((
@@ -2282,6 +2585,192 @@ mod tests {
         assert_eq!(ok_root["restricted"], true);
         let err_out = browse_dirs(&trusted, &outside.to_string_lossy());
         assert!(err_out.is_err());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn f19_stack_detect_templates_and_portable_bundle_roundtrip() {
+        let (dir, state, cookie, csrf) = setup_state();
+        let proj = dir.join("sample-rust-app");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("Cargo.toml"), "[package]\nname = \"sample\"\n").unwrap();
+        let app = control::router(state.clone());
+
+        // 1. POST /api/v1/fs/detect-stack identifies Rust/Cargo and recommends rust-service
+        let det = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/fs/detect-stack")
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "path": proj.to_string_lossy() }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(det.status(), StatusCode::OK);
+        let det_j = read_json(det).await;
+        assert_eq!(det_j["data"]["stack"]["primary_language"], "rust");
+        assert_eq!(det_j["data"]["stack"]["package_manager"], "cargo");
+        assert_eq!(
+            det_j["data"]["stack"]["recommended_template"],
+            "rust-service"
+        );
+
+        // 2. GET /api/v1/workspace-templates returns all 5 preset templates
+        let tpls = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/workspace-templates")
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tpls.status(), StatusCode::OK);
+        let tpls_j = read_json(tpls).await;
+        assert_eq!(tpls_j["data"].as_array().unwrap().len(), 5);
+
+        // 3. Create workspace from `rust-service` template (auto-applies ignored_paths + quotas)
+        let create = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/workspaces")
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "slug": "rust-tpl-ws",
+                            "title": "Rust Template WS",
+                            "project_dir": proj.to_string_lossy(),
+                            "template": "rust-service"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create.status(), StatusCode::CREATED);
+        let created_j = read_json(create).await;
+        let ws_id = created_j["data"]["id"].as_str().unwrap().to_string();
+        let ignores = created_j["data"]["ignored_paths"].as_array().unwrap();
+        assert!(ignores.iter().any(|v| v == "target"));
+
+        // Seed a secret on source workspace to prove portable bundle never leaks it
+        {
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            mcp_studio_storage::secrets::put_secret(
+                conn.conn(),
+                &state.runtime.master_key.key,
+                1,
+                mcp_studio_storage::secrets::SecretOwnerType::Tunnel,
+                &ws_id,
+                "token",
+                b"super-secret-must-not-export",
+                now_ms(),
+            )
+            .unwrap();
+        }
+
+        // 4. Export portable bundle -> contains quotas/ignores, zero secret leakage
+        let exp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/v1/workspaces/{ws_id}/portable-bundle"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exp.status(), StatusCode::OK);
+        let exp_j = read_json(exp).await;
+        assert!(!exp_j.to_string().contains("super-secret-must-not-export"));
+        assert_eq!(exp_j["data"]["quotas"]["max_tool_calls_per_minute"], 120);
+        let bundle_val = exp_j["data"].clone();
+
+        // 5. Importing a bundle with a smuggled secret field is rejected 422 secret_field_forbidden
+        let mut bad_bundle = bundle_val.clone();
+        bad_bundle["token"] = json!("leaked-tok");
+        let bad_imp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/workspaces/import-bundle")
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "bundle": bad_bundle,
+                            "slug": "bad-import",
+                            "title": "Bad Import"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_imp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            read_json(bad_imp).await["error"]["code"],
+            "secret_field_forbidden"
+        );
+
+        // 6. Valid portable bundle import creates a new workspace with matching policies & quotas
+        let imp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/workspaces/import-bundle")
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "bundle": bundle_val,
+                            "slug": "rust-imported",
+                            "title": "Rust Imported WS",
+                            "project_dir": proj.to_string_lossy()
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(imp.status(), StatusCode::CREATED);
+        let imp_j = read_json(imp).await;
+        let imported_id = imp_j["data"]["id"].as_str().unwrap().to_string();
+        assert_eq!(imp_j["data"]["slug"], "rust-imported");
+        let imported_q = {
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            workspaces::get_quotas(conn.conn(), &imported_id).unwrap()
+        };
+        assert_eq!(imported_q.max_tool_calls_per_minute, 120);
 
         std::fs::remove_dir_all(&dir).ok();
     }
