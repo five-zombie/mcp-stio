@@ -14,12 +14,13 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
+use mcp_studio_ast_engine::AstLanguage;
 use mcp_studio_core::editor::buffer::{BufferConfig, BufferStore, DirTrunk};
 use mcp_studio_core::editor::commit::{CommitOutcome, CommitPipeline, CommitRequest, LineEnding};
-use mcp_studio_core::editor::preflight::syntax_preflight;
+use mcp_studio_core::editor::preflight::syntax_preflight_in;
 use mcp_studio_core::editor::stitcher::BlockEdit;
 use mcp_studio_core::editor::symbol::{
-    InsertPosition, plan_delete, plan_insert, plan_rename, plan_replace,
+    InsertPosition, plan_delete_in, plan_insert_in, plan_rename_in, plan_replace_in,
 };
 use mcp_studio_core::tickets::{FileOp, FileTarget};
 
@@ -742,13 +743,14 @@ impl VirtualEditorManager {
 
         let trunk_str = std::str::from_utf8(&sess.base_trunk)
             .map_err(|_| "file is not valid UTF-8 for AST symbol editing".to_string())?;
+        let lang = AstLanguage::from_path(rel_path).unwrap_or(AstLanguage::Rust);
 
         let planned: Vec<BlockEdit> = match op {
             SymbolOp::Replace {
                 symbol,
                 new_content,
             } => vec![
-                plan_replace(trunk_str, &symbol, &new_content, ticket_id)
+                plan_replace_in(trunk_str, &symbol, &new_content, ticket_id, lang)
                     .map_err(|e| e.to_string())?,
             ],
             SymbolOp::Insert {
@@ -756,15 +758,18 @@ impl VirtualEditorManager {
                 position,
                 text,
             } => vec![
-                plan_insert(trunk_str, &symbol, position, &text, ticket_id)
+                plan_insert_in(trunk_str, &symbol, position, &text, ticket_id, lang)
                     .map_err(|e| e.to_string())?,
             ],
             SymbolOp::Rename { old_name, new_name } => {
-                plan_rename(trunk_str, &old_name, &new_name, ticket_id)
+                plan_rename_in(trunk_str, &old_name, &new_name, ticket_id, lang)
                     .map_err(|e| e.to_string())?
             }
             SymbolOp::Delete { symbol, force } => {
-                vec![plan_delete(trunk_str, &symbol, force, ticket_id).map_err(|e| e.to_string())?]
+                vec![
+                    plan_delete_in(trunk_str, &symbol, force, ticket_id, lang)
+                        .map_err(|e| e.to_string())?,
+                ]
             }
         };
 
@@ -993,7 +998,7 @@ impl VirtualEditorManager {
                 .unwrap_or_default();
 
             let store_id = session_store_id(ticket_id, path);
-            let is_rust = path.ends_with(".rs");
+            let detected_lang = AstLanguage::from_path(path);
             let req = CommitRequest {
                 ticket_id: &store_id,
                 path,
@@ -1008,8 +1013,8 @@ impl VirtualEditorManager {
                     &mut ws.store,
                     &req,
                     |bytes| {
-                        if is_rust {
-                            syntax_preflight(bytes)
+                        if let Some(lang) = detected_lang {
+                            syntax_preflight_in(bytes, lang)
                         } else {
                             std::str::from_utf8(bytes)
                                 .map(|_| ())

@@ -1,19 +1,13 @@
-//! AST engine (T-1.6 / T-2.1, Phase 2): AST slicing, the `SymbolSource`
-//! interface, and `public_contract_hash` (D24 #3) via the official tree-sitter
-//! bindings.
-//!
-//! The priority grammar is **Rust** (D20; this project's core is Rust). Other
-//! languages are loaded on demand when a real need arises. The implementation
-//! touches only one source file per query; cross-file indexing is in the
-//! backlog.
-//!
-//! External symbol sources (best-effort) are not implemented yet; `treesitter`
-//! is the mandatory fallback that always runs (features/symbol-integration.md).
+//! AST engine (T-1.6 / T-2.1 / T-15.1): AST slicing, the `SymbolSource`
+//! interface, and `public_contract_hash` (D24 #3, D37) via the official
+//! tree-sitter bindings for Rust, TypeScript/TSX, JavaScript, Python, Go, and
+//! GDScript.
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod contract;
 pub mod knlview;
+pub mod lsp;
 pub mod source;
 pub mod symbol;
 pub mod treesitter;
@@ -23,12 +17,16 @@ pub use knlview::{
     CompositeSymbolSource, GraphEdge, GraphTraceSummary, KnlViewSource, SymbolSourceMode,
     detect_knl_view_in_path,
 };
+pub use lsp::{LspDiagnostic, LspSidecarSource, detect_lsp_in_path};
 pub use source::SymbolSource;
 pub use symbol::{
-    AstError, ContractHash, Position, Range, Reference, Symbol, SymbolKind, SyntaxError,
+    AstError, AstLanguage, ContractHash, Position, Range, Reference, Symbol, SymbolKind,
+    SyntaxError,
 };
 pub use treesitter::{
-    TreeSitterSource, ast_boundaries, check_syntax, definition_name_range, enclosing_symbol,
-    find_definition, find_references, list_symbols, public_contract_hash,
-    public_contract_hash_detail,
+    TreeSitterSource, ast_boundaries, ast_boundaries_in, check_syntax, check_syntax_in,
+    definition_name_range, definition_name_range_in, enclosing_symbol, enclosing_symbol_in,
+    extract_file_index, find_definition, find_definition_in, find_references, find_references_in,
+    list_symbols, list_symbols_in, public_contract_hash, public_contract_hash_detail,
+    public_contract_hash_detail_in, public_contract_hash_in,
 };

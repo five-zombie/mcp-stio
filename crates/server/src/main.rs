@@ -14,6 +14,7 @@ mod auth;
 mod config;
 mod control;
 mod dashboard_oauth;
+mod diagnostics_parser;
 mod gh_ops;
 mod git_ops;
 mod http;

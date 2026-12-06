@@ -147,7 +147,10 @@ impl std::fmt::Display for WorkspaceError {
                 write!(f, "auth_mode 'none' is only allowed on a loopback host")
             }
             WorkspaceError::InvalidSymbolSource => {
-                write!(f, "symbol_source must be auto, treesitter, or external")
+                write!(
+                    f,
+                    "symbol_source must be auto, knl-view, lsp, treesitter, or external"
+                )
             }
             WorkspaceError::InvalidJson => write!(f, "config JSON format is not valid"),
             WorkspaceError::DuplicateSlug => write!(f, "workspace slug is already in use"),
@@ -245,7 +248,7 @@ pub fn valid_auth_mode(mode: &str) -> bool {
 }
 
 pub fn valid_symbol_source(s: &str) -> bool {
-    matches!(s, "auto" | "treesitter" | "external")
+    matches!(s, "auto" | "knl-view" | "lsp" | "treesitter" | "external")
 }
 
 /// Resolve the effective MCP server display name for a workspace.

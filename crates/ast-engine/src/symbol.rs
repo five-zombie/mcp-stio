@@ -3,6 +3,65 @@
 //! This module does not touch the grammar; it is the vocabulary used by
 //! `SymbolSource` implementations and by `public_contract_hash` computation.
 
+/// Supported source languages for built-in tree-sitter AST analysis (`D37`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AstLanguage {
+    #[default]
+    Rust,
+    TypeScript,
+    Tsx,
+    JavaScript,
+    Python,
+    Go,
+    GdScript,
+}
+
+impl AstLanguage {
+    /// Canonical lowercase identifier for this language.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AstLanguage::Rust => "rust",
+            AstLanguage::TypeScript => "typescript",
+            AstLanguage::Tsx => "tsx",
+            AstLanguage::JavaScript => "javascript",
+            AstLanguage::Python => "python",
+            AstLanguage::Go => "go",
+            AstLanguage::GdScript => "gdscript",
+        }
+    }
+
+    /// Parse a language name or file extension alias (case-insensitive).
+    pub fn parse(raw: &str) -> Option<AstLanguage> {
+        match raw
+            .trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "rs" | "rust" => Some(AstLanguage::Rust),
+            "ts" | "mts" | "cts" | "typescript" => Some(AstLanguage::TypeScript),
+            "tsx" => Some(AstLanguage::Tsx),
+            "js" | "jsx" | "mjs" | "cjs" | "javascript" => Some(AstLanguage::JavaScript),
+            "py" | "pyi" | "python" => Some(AstLanguage::Python),
+            "go" | "golang" => Some(AstLanguage::Go),
+            "gd" | "gdscript" => Some(AstLanguage::GdScript),
+            _ => None,
+        }
+    }
+
+    /// Detect the language from a relative or absolute file path's extension.
+    pub fn from_path(path: &str) -> Option<AstLanguage> {
+        let file_name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        let (_, ext) = file_name.rsplit_once('.')?;
+        Self::parse(ext)
+    }
+
+    /// True if `path` has a file extension handled by a built-in grammar.
+    pub fn is_supported_path(path: &str) -> bool {
+        Self::from_path(path).is_some()
+    }
+}
+
 /// The AST unit kinds used by ticket contracts.
 ///
 /// This set is intentionally aligned with `ticket_contracts.kind`

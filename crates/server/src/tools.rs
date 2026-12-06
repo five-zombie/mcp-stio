@@ -1444,10 +1444,23 @@ impl ToolRuntime {
                 // always bumps the version. `ticket.contract` is the implicit path:
                 // when `source` is given, the version only bumps when the public AST surface changes.
                 let explicit = tool == "ticket.propose_contract_change";
+                let contract_lang = arg("language")
+                    .as_deref()
+                    .and_then(mcp_studio_ast_engine::AstLanguage::parse)
+                    .or_else(|| {
+                        arg("path")
+                            .as_deref()
+                            .and_then(mcp_studio_ast_engine::AstLanguage::from_path)
+                    })
+                    .unwrap_or(mcp_studio_ast_engine::AstLanguage::Rust);
                 let public_hash = match arg("source") {
                     Some(src) => {
-                        match mcp_studio_ast_engine::public_contract_hash_detail(&src, &symbol)
-                            .map_err(|e| ToolFailure::new("ast_error", e.to_string()))?
+                        match mcp_studio_ast_engine::public_contract_hash_detail_in(
+                            &src,
+                            &symbol,
+                            contract_lang,
+                        )
+                        .map_err(|e| ToolFailure::new("ast_error", e.to_string()))?
                         {
                             mcp_studio_ast_engine::ContractHash::Public(h) => Some(h),
                             mcp_studio_ast_engine::ContractHash::NonPublic => None,
@@ -1599,12 +1612,13 @@ impl ToolRuntime {
             }
             "ticket.check" => {
                 // the session/agent's pending notices + their tickets' reference staleness
-                let owned: Vec<String> = repo::list_tickets(conn, workspace_id, None)
-                    .map_err(fail)?
+                // + optional structured compiler/linter diagnostics (`T-15.4` / `D37`).
+                let all_tickets = repo::list_tickets(conn, workspace_id, None).map_err(fail)?;
+                let owned_tickets: Vec<repo::Ticket> = all_tickets
                     .into_iter()
                     .filter(|t| ticket_owned_by(t, agent_id, session_id))
-                    .map(|t| t.id)
                     .collect();
+                let owned: Vec<String> = owned_tickets.iter().map(|t| t.id.clone()).collect();
                 let notices = repo::pending_notices(conn, workspace_id, &owned).map_err(fail)?;
                 let mut stale = Vec::new();
                 for t in &owned {
@@ -1612,9 +1626,123 @@ impl ToolRuntime {
                         repo::commit_stale_check(conn, workspace_id, t, &[]).map_err(fail)?,
                     );
                 }
-                Ok(
-                    json!({ "notices": notices.iter().map(notice_json).collect::<Vec<_>>(), "stale": stale }),
-                )
+
+                let run_check = args
+                    .get("run_check")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let checker_hint = arg("checker");
+                let raw_output = arg("raw_output");
+
+                if run_check || checker_hint.is_some() || raw_output.is_some() {
+                    let ws = mcp_studio_storage::workspaces::get(conn, workspace_id)
+                        .map_err(|e| ToolFailure::new("db_error", e.to_string()))?
+                        .ok_or_else(|| ToolFailure::new("not_found", "workspace not found"))?;
+                    let proj_dir = PathBuf::from(&ws.project_dir);
+
+                    let (detected_tool, raw_text) = if let Some(raw) = raw_output {
+                        let (label, _) = crate::diagnostics_parser::parse_auto(
+                            checker_hint.as_deref(),
+                            &raw,
+                            &proj_dir,
+                        );
+                        (label.to_string(), raw)
+                    } else {
+                        if ws.project_dir.trim().is_empty() {
+                            return Err(ToolFailure::new(
+                                "invalid_params",
+                                "workspace project_dir is not configured",
+                            ));
+                        }
+                        let (tool_label, output) =
+                            crate::diagnostics_parser::run_workspace_checker(
+                                &proj_dir,
+                                checker_hint.as_deref(),
+                            )
+                            .map_err(|e| ToolFailure::new("checker_failed", e))?;
+                        (tool_label.to_string(), output)
+                    };
+
+                    let (parsed_tool, mut diags) = crate::diagnostics_parser::parse_auto(
+                        Some(detected_tool.as_str()),
+                        &raw_text,
+                        &proj_dir,
+                    );
+                    let effective_tool = if parsed_tool == "auto" {
+                        detected_tool
+                    } else {
+                        parsed_tool.to_string()
+                    };
+
+                    // Optional path filter (explicit `paths` array or `scope_to_ticket: true`)
+                    let mut path_filter: std::collections::HashSet<String> = args
+                        .get("paths")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str())
+                                .map(|p| {
+                                    crate::diagnostics_parser::normalize_diag_path(p, &proj_dir)
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+
+                    if args
+                        .get("scope_to_ticket")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                    {
+                        for t in &owned_tickets {
+                            for ft in repo::parse_ticket_files(&t.files_json) {
+                                path_filter.insert(crate::diagnostics_parser::normalize_diag_path(
+                                    &ft.path, &proj_dir,
+                                ));
+                            }
+                        }
+                    }
+
+                    if !path_filter.is_empty() {
+                        diags.retain(|d| path_filter.contains(&d.file));
+                    }
+
+                    crate::diagnostics_parser::enrich_diagnostics_with_symbols(
+                        conn,
+                        workspace_id,
+                        &proj_dir,
+                        &mut diags,
+                    );
+
+                    let total = diags.len();
+                    let errors = diags.iter().filter(|d| d.severity == "error").count();
+                    let warnings = diags.iter().filter(|d| d.severity == "warning").count();
+                    let max_diags = args
+                        .get("max_diagnostics")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| (n as usize).clamp(1, 200))
+                        .unwrap_or(50);
+                    let truncated = diags.len() > max_diags;
+                    if truncated {
+                        diags.truncate(max_diags);
+                    }
+
+                    Ok(json!({
+                        "notices": notices.iter().map(notice_json).collect::<Vec<_>>(),
+                        "stale": stale,
+                        "diagnostics": diags,
+                        "diagnostic_summary": {
+                            "checker": effective_tool,
+                            "total": total,
+                            "errors": errors,
+                            "warnings": warnings,
+                            "truncated": truncated,
+                        }
+                    }))
+                } else {
+                    Ok(
+                        json!({ "notices": notices.iter().map(notice_json).collect::<Vec<_>>(), "stale": stale }),
+                    )
+                }
             }
             "ticket.notices" => {
                 let owned: Vec<String> = repo::list_tickets(conn, workspace_id, None)
@@ -2465,6 +2593,160 @@ impl ToolRuntime {
         Ok(json!({ "ticket_id": tid, "discarded": true, "locks_released": released }))
     }
 
+    fn preview_workspace_symbol_rename(
+        &self,
+        workspace_id: &str,
+        args: &Value,
+        now: i64,
+    ) -> Result<Value, ToolFailure> {
+        let old_name = args
+            .get("old_name")
+            .or_else(|| args.get("symbol"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ToolFailure::new("invalid_params", "old_name is required"))?;
+        let new_name = args
+            .get("new_name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ToolFailure::new("invalid_params", "new_name is required"))?;
+        if old_name == new_name {
+            return Err(ToolFailure::new(
+                "invalid_params",
+                "new_name must differ from old_name",
+            ));
+        }
+        let ticket_id_opt = args
+            .get("ticket_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let (defs, refs, manifest_paths) = {
+            let conn = mcp_studio_core::lock(&self.db);
+            let ws = mcp_studio_storage::workspaces::get(conn.conn(), workspace_id)
+                .map_err(|e| ToolFailure::new("db_error", e.to_string()))?
+                .ok_or_else(|| ToolFailure::new("not_found", "workspace not found"))?;
+            if ws.project_dir.trim().is_empty() {
+                return Err(ToolFailure::new(
+                    "invalid_params",
+                    "workspace project_dir is not configured",
+                ));
+            }
+            let ignored: Vec<String> =
+                serde_json::from_str(&ws.ignored_paths_json).unwrap_or_default();
+            let proj_dir = PathBuf::from(&ws.project_dir);
+            mcp_studio_storage::symbol_index::sync_workspace_index(
+                conn.conn(),
+                workspace_id,
+                &proj_dir,
+                &ignored,
+                now,
+            )
+            .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
+
+            let defs = mcp_studio_storage::symbol_index::find_definitions(
+                conn.conn(),
+                workspace_id,
+                old_name,
+                None,
+            )
+            .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
+            let refs = mcp_studio_storage::symbol_index::find_references(
+                conn.conn(),
+                workspace_id,
+                old_name,
+                None,
+            )
+            .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
+
+            let mut mpaths: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+            if let Some(tid) = ticket_id_opt {
+                let ticket = repo::get_ticket(conn.conn(), workspace_id, tid)
+                    .map_err(fail)?
+                    .ok_or_else(|| ToolFailure::new("not_found", "ticket not found"))?;
+                for ft in repo::parse_ticket_files(&ticket.files_json) {
+                    mpaths.insert(ft.path);
+                }
+            }
+            (defs, refs, mpaths)
+        };
+
+        let mut affected_set: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        for d in &defs {
+            affected_set.insert(d.path.clone());
+        }
+        for r in &refs {
+            affected_set.insert(r.path.clone());
+        }
+
+        let affected_files: Vec<String> = affected_set.into_iter().collect();
+        let mut in_manifest_files = Vec::new();
+        let mut out_of_manifest_files = Vec::new();
+        for p in &affected_files {
+            if manifest_paths.contains(p) {
+                in_manifest_files.push(p.clone());
+            } else {
+                out_of_manifest_files.push(p.clone());
+            }
+        }
+        let suggested_manifest_targets: Vec<Value> = out_of_manifest_files
+            .iter()
+            .map(|p| json!({ "op": "update", "path": p }))
+            .collect();
+
+        let defs_json: Vec<Value> = defs
+            .iter()
+            .map(|d| {
+                json!({
+                    "path": d.path,
+                    "language": d.language,
+                    "name": d.name,
+                    "kind": d.kind,
+                    "public": d.is_public,
+                    "start_line": d.start_line,
+                    "end_line": d.end_line,
+                    "in_manifest": manifest_paths.contains(&d.path),
+                })
+            })
+            .collect();
+        let refs_json: Vec<Value> = refs
+            .iter()
+            .map(|r| {
+                json!({
+                    "path": r.path,
+                    "name": r.symbol_name,
+                    "line": r.line,
+                    "column": r.column,
+                    "start_byte": r.start_byte,
+                    "end_byte": r.end_byte,
+                    "in_manifest": manifest_paths.contains(&r.path),
+                })
+            })
+            .collect();
+
+        let total_occurrences = defs_json.len() + refs_json.len();
+        let safe_single_file = out_of_manifest_files.is_empty() && affected_files.len() <= 1;
+
+        Ok(json!({
+            "preview": true,
+            "old_name": old_name,
+            "new_name": new_name,
+            "ticket_id": ticket_id_opt,
+            "definitions": defs_json,
+            "references": refs_json,
+            "total_occurrences": total_occurrences,
+            "affected_files": affected_files,
+            "in_manifest_files": in_manifest_files,
+            "out_of_manifest_files": out_of_manifest_files,
+            "suggested_manifest_targets": suggested_manifest_targets,
+            "safe_single_file": safe_single_file,
+        }))
+    }
+
     fn handle_symbol_op(
         &self,
         workspace_id: &str,
@@ -2474,6 +2756,15 @@ impl ToolRuntime {
         args: &Value,
         now: i64,
     ) -> Result<Value, ToolFailure> {
+        if tool == "symbol.rename"
+            && args
+                .get("preview")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        {
+            return self.preview_workspace_symbol_rename(workspace_id, args, now);
+        }
+
         let tid = args
             .get("ticket_id")
             .and_then(|v| v.as_str())
@@ -2603,6 +2894,56 @@ impl ToolRuntime {
             "edit_count": edit_count,
             "patch_bytes": patch_bytes,
         });
+        if tool == "symbol.rename" {
+            let conn = mcp_studio_core::lock(&self.db);
+            if let (Ok(Some(ws)), Ok(Some(ticket))) = (
+                mcp_studio_storage::workspaces::get(conn.conn(), workspace_id),
+                repo::get_ticket(conn.conn(), workspace_id, tid),
+            ) && !ws.project_dir.trim().is_empty()
+            {
+                let ignored: Vec<String> =
+                    serde_json::from_str(&ws.ignored_paths_json).unwrap_or_default();
+                let proj_dir = PathBuf::from(&ws.project_dir);
+                let _ = mcp_studio_storage::symbol_index::sync_workspace_index(
+                    conn.conn(),
+                    workspace_id,
+                    &proj_dir,
+                    &ignored,
+                    now,
+                );
+                let manifest_paths: std::collections::BTreeSet<String> =
+                    repo::parse_ticket_files(&ticket.files_json)
+                        .into_iter()
+                        .map(|f| f.path)
+                        .collect();
+                let mut out_of_manifest: std::collections::BTreeSet<String> =
+                    std::collections::BTreeSet::new();
+                if let Ok(refs) = mcp_studio_storage::symbol_index::find_references(
+                    conn.conn(),
+                    workspace_id,
+                    &lock_sym,
+                    None,
+                ) {
+                    for r in refs {
+                        if r.path != rel_path && !manifest_paths.contains(&r.path) {
+                            out_of_manifest.insert(r.path);
+                        }
+                    }
+                }
+                if !out_of_manifest.is_empty()
+                    && let Some(obj) = resp.as_object_mut()
+                {
+                    let files: Vec<String> = out_of_manifest.into_iter().collect();
+                    obj.insert(
+                        "cross_file_warnings".to_string(),
+                        json!({
+                            "out_of_manifest_files": files,
+                            "message": "Indexed references exist in files outside this ticket's manifest; run symbol.rename(preview=true) to inspect full cross-file impact."
+                        }),
+                    );
+                }
+            }
+        }
         if let Some(b) = branch
             && !b.trim().is_empty()
             && let Some(obj) = resp.as_object_mut()
@@ -2613,17 +2954,23 @@ impl ToolRuntime {
     }
 
     /// Read-only symbol queries (`symbol.list`, `symbol.find`, `symbol.references`) using
-    /// `knl-view`-first (`CompositeSymbolSource`) with `symbol_info_budget` truncation (`T-10.1`, `T-10.4`).
+    /// `knl-view`-first (`CompositeSymbolSource`) and incremental SQLite `symbol_index`
+    /// with `symbol_info_budget` truncation (`T-10.1`, `T-10.4`, `T-15.2`).
     fn handle_symbol_query(
         &self,
         workspace_id: &str,
         tool: &str,
         args: &Value,
     ) -> Result<Value, ToolFailure> {
-        let rel_path = args
+        let rel_path_opt = args
             .get("path")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| ToolFailure::new("invalid_params", "path is required"))?;
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let scope_workspace = args
+            .get("scope")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("workspace"));
 
         let (proj_dir, ignored, mode_str) = {
             let conn = mcp_studio_core::lock(&self.db);
@@ -2641,6 +2988,169 @@ impl ToolRuntime {
             (PathBuf::from(&ws.project_dir), ignored, ws.symbol_source)
         };
 
+        let budget = self.symbol_info_budget();
+        let now = now_ms();
+
+        // Cross-file workspace index path for `symbol.find` / `symbol.references` when `path` is
+        // omitted or `scope == "workspace"`.
+        if matches!(tool, "symbol.find" | "symbol.references")
+            && (rel_path_opt.is_none() || scope_workspace)
+        {
+            let name = args
+                .get("name")
+                .or_else(|| args.get("symbol"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| ToolFailure::new("invalid_params", "name is required"))?;
+
+            if let Some(p) = rel_path_opt {
+                mcp_studio_core::policy::resolve_safe_path(&proj_dir, p, &ignored, false, &[])
+                    .map_err(|e| ToolFailure::new("scope_denied", e.to_string()))?;
+            }
+
+            let (sync_stats, defs, refs) = {
+                let conn = mcp_studio_core::lock(&self.db);
+                let sync_stats = mcp_studio_storage::symbol_index::sync_workspace_index(
+                    conn.conn(),
+                    workspace_id,
+                    &proj_dir,
+                    &ignored,
+                    now,
+                )
+                .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
+                let defs = mcp_studio_storage::symbol_index::find_definitions(
+                    conn.conn(),
+                    workspace_id,
+                    name,
+                    rel_path_opt,
+                )
+                .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
+                let refs = if tool == "symbol.references" {
+                    mcp_studio_storage::symbol_index::find_references(
+                        conn.conn(),
+                        workspace_id,
+                        name,
+                        rel_path_opt,
+                    )
+                    .map_err(|e| ToolFailure::new("db_error", e.to_string()))?
+                } else {
+                    Vec::new()
+                };
+                (sync_stats, defs, refs)
+            };
+
+            let index_stats_json = json!({
+                "indexed_files": sync_stats.indexed_files,
+                "total_symbols": sync_stats.total_symbols,
+                "total_references": sync_stats.total_references,
+            });
+
+            if tool == "symbol.find" {
+                let total = defs.len();
+                let mut items = Vec::new();
+                let mut used_bytes = 128usize;
+                let mut truncated = false;
+                let snippet_cap = budget.saturating_sub(320).max(96);
+                for d in defs {
+                    let snippet = std::fs::read_to_string(proj_dir.join(&d.path))
+                        .ok()
+                        .and_then(|src| src.get(d.start_byte..d.end_byte).map(str::to_string))
+                        .unwrap_or_default();
+                    let (bounded_snippet, _) = truncate_utf8_chars(&snippet, snippet_cap);
+                    let entry = json!({
+                        "path": d.path,
+                        "language": d.language,
+                        "name": d.name,
+                        "kind": d.kind,
+                        "public": d.is_public,
+                        "start_byte": d.start_byte,
+                        "end_byte": d.end_byte,
+                        "start_line": d.start_line,
+                        "end_line": d.end_line,
+                        "contract_hash": d.contract_hash,
+                        "source": bounded_snippet,
+                    });
+                    let item_len = entry.to_string().len() + 1;
+                    if !items.is_empty() && used_bytes.saturating_add(item_len) > budget {
+                        truncated = true;
+                        break;
+                    }
+                    used_bytes = used_bytes.saturating_add(item_len);
+                    items.push(entry);
+                }
+                let omitted = total.saturating_sub(items.len());
+                return Ok(json!({
+                    "found": total > 0,
+                    "scope": "workspace",
+                    "name": name,
+                    "definitions": items,
+                    "total": total,
+                    "truncated": truncated,
+                    "omitted_count": omitted,
+                    "index_stats": index_stats_json,
+                    "symbol_info_budget": budget,
+                }));
+            } else {
+                let mut affected_set: std::collections::BTreeSet<String> =
+                    std::collections::BTreeSet::new();
+                let defs_json: Vec<Value> = defs
+                    .iter()
+                    .map(|d| {
+                        affected_set.insert(d.path.clone());
+                        json!({
+                            "path": d.path,
+                            "language": d.language,
+                            "name": d.name,
+                            "kind": d.kind,
+                            "public": d.is_public,
+                            "start_line": d.start_line,
+                            "end_line": d.end_line,
+                        })
+                    })
+                    .collect();
+                let total = refs.len();
+                let mut items = Vec::new();
+                let mut used_bytes = 128usize;
+                let mut truncated = false;
+                for r in &refs {
+                    affected_set.insert(r.path.clone());
+                    let entry = json!({
+                        "path": r.path,
+                        "name": r.symbol_name,
+                        "start_byte": r.start_byte,
+                        "end_byte": r.end_byte,
+                        "line": r.line,
+                        "column": r.column,
+                    });
+                    let item_len = entry.to_string().len() + 1;
+                    if !items.is_empty() && used_bytes.saturating_add(item_len) > budget {
+                        truncated = true;
+                        break;
+                    }
+                    used_bytes = used_bytes.saturating_add(item_len);
+                    items.push(entry);
+                }
+                let omitted = total.saturating_sub(items.len());
+                let affected_files: Vec<String> = affected_set.into_iter().collect();
+                return Ok(json!({
+                    "scope": "workspace",
+                    "name": name,
+                    "definitions": defs_json,
+                    "references": items,
+                    "affected_files": affected_files,
+                    "total": total,
+                    "truncated": truncated,
+                    "omitted_count": omitted,
+                    "index_stats": index_stats_json,
+                    "symbol_info_budget": budget,
+                }));
+            }
+        }
+
+        let rel_path =
+            rel_path_opt.ok_or_else(|| ToolFailure::new("invalid_params", "path is required"))?;
+
         let target_path =
             mcp_studio_core::policy::resolve_safe_path(&proj_dir, rel_path, &ignored, false, &[])
                 .map_err(|e| ToolFailure::new("scope_denied", e.to_string()))?;
@@ -2649,11 +3159,24 @@ impl ToolRuntime {
             ToolFailure::new("io_error", format!("failed to read '{rel_path}': {e}"))
         })?;
 
+        // Keep this file's SQLite symbol index fresh on read queries.
+        {
+            let mtime = mcp_studio_storage::symbol_index::file_mtime_ms(&target_path);
+            let conn = mcp_studio_core::lock(&self.db);
+            let _ = mcp_studio_storage::symbol_index::reindex_file(
+                conn.conn(),
+                workspace_id,
+                rel_path,
+                &source_text,
+                mtime,
+                now,
+            );
+        }
+
         let mode = mcp_studio_ast_engine::SymbolSourceMode::parse(&mode_str).unwrap_or_default();
         let resolver = mcp_studio_ast_engine::CompositeSymbolSource::new(mode, &proj_dir)
             .with_file_path(rel_path);
         let backend = resolver.active_backend_label();
-        let budget = self.symbol_info_budget();
 
         use mcp_studio_ast_engine::SymbolSource;
         match tool {
@@ -2811,7 +3334,11 @@ impl ToolRuntime {
         }
     }
 
-    /// Execute multiple MCP tool steps sequentially inside a single request (`T-10.3`).
+    /// Execute multiple MCP tool steps sequentially inside a single request (`T-10.3`, `T-15.5`).
+    ///
+    /// Supports inter-step variable piping (`$step.<id>.<field_path>`, `$prev.<field_path>`,
+    /// and `${step.<id>.<field_path>}` string templates) as well as per-step `filter` and
+    /// `project` field projections to minimize context token consumption.
     fn handle_batch_exec(
         &self,
         workspace_id: &str,
@@ -2846,7 +3373,10 @@ impl ToolRuntime {
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
         let default_ticket_id = args.get("ticket_id").and_then(|v| v.as_str());
+        let top_project = parse_projection_paths(args.get("project"))?;
 
+        let mut step_outputs: std::collections::HashMap<String, Value> =
+            std::collections::HashMap::new();
         let mut results: Vec<Value> = Vec::with_capacity(steps.len());
         let mut last_result = Value::Null;
         let mut all_ok = true;
@@ -2858,6 +3388,12 @@ impl ToolRuntime {
                     format!("step {idx} must be an object with 'name' and optional 'arguments'"),
                 ));
             };
+            let step_id_opt = step_obj
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             let step_tool = step_obj
                 .get("name")
                 .and_then(|v| v.as_str())
@@ -2878,16 +3414,19 @@ impl ToolRuntime {
                     format!("step {idx} tool '{step_tool}' is not allowed by workspace policy"),
                 ));
             }
-            let mut step_args = step_obj
+            let raw_step_args = step_obj
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
+            let mut step_args =
+                interpolate_batch_value(&raw_step_args, &step_outputs, &last_result, idx)?;
             if let Some(tid) = default_ticket_id
                 && let Some(obj) = step_args.as_object_mut()
                 && !obj.contains_key("ticket_id")
             {
                 obj.insert("ticket_id".to_string(), json!(tid));
             }
+            let step_project = parse_projection_paths(step_obj.get("project"))?;
 
             let step_call_id = format!("{call_id}_s{idx}");
             match self.dispatch_args(
@@ -2898,15 +3437,31 @@ impl ToolRuntime {
                 &step_args,
                 &step_call_id,
             ) {
-                Ok(val) => {
+                Ok(mut val) => {
+                    if let Some(filter_spec) = step_obj.get("filter") {
+                        val = apply_batch_filter(val, filter_spec, idx)?;
+                    }
+                    if let Some(ref paths) = step_project {
+                        val = apply_batch_projection(&val, paths);
+                    }
+                    step_outputs.insert(idx.to_string(), val.clone());
+                    if let Some(ref sid) = step_id_opt {
+                        step_outputs.insert(sid.clone(), val.clone());
+                    }
                     last_result = val.clone();
                     if !return_only_final {
-                        results.push(json!({
+                        let mut entry = json!({
                             "step": idx,
                             "name": step_tool,
                             "ok": true,
                             "result": val,
-                        }));
+                        });
+                        if let Some(ref sid) = step_id_opt
+                            && let Some(obj) = entry.as_object_mut()
+                        {
+                            obj.insert("id".to_string(), json!(sid));
+                        }
+                        results.push(entry);
                     }
                 }
                 Err(e) => {
@@ -2917,18 +3472,33 @@ impl ToolRuntime {
                             format!("batch step {idx} ('{step_tool}') failed: {}", e.message),
                         ));
                     }
-                    last_result = json!({ "error": e.code, "message": e.message });
+                    let err_val = json!({ "error": e.code, "message": e.message });
+                    step_outputs.insert(idx.to_string(), err_val.clone());
+                    if let Some(ref sid) = step_id_opt {
+                        step_outputs.insert(sid.clone(), err_val.clone());
+                    }
+                    last_result = err_val;
                     if !return_only_final {
-                        results.push(json!({
+                        let mut entry = json!({
                             "step": idx,
                             "name": step_tool,
                             "ok": false,
                             "error": e.code,
                             "message": e.message,
-                        }));
+                        });
+                        if let Some(ref sid) = step_id_opt
+                            && let Some(obj) = entry.as_object_mut()
+                        {
+                            obj.insert("id".to_string(), json!(sid));
+                        }
+                        results.push(entry);
                     }
                 }
             }
+        }
+
+        if let Some(ref paths) = top_project {
+            last_result = apply_batch_projection(&last_result, paths);
         }
 
         let executed = steps.len();
@@ -3029,6 +3599,31 @@ impl ToolRuntime {
         {
             let conn = mcp_studio_core::lock(&self.db);
             let _ = repo::release_ticket_locks(conn.conn(), workspace_id, tid);
+            for entry in &committed_entries {
+                match entry {
+                    crate::virtual_editor::CommittedFileEntry::Published { path, .. } => {
+                        let abs = proj_dir.join(path);
+                        if let Ok(content) = std::fs::read_to_string(&abs) {
+                            let mtime = mcp_studio_storage::symbol_index::file_mtime_ms(&abs);
+                            let _ = mcp_studio_storage::symbol_index::reindex_file(
+                                conn.conn(),
+                                workspace_id,
+                                path,
+                                &content,
+                                mtime,
+                                now,
+                            );
+                        }
+                    }
+                    crate::virtual_editor::CommittedFileEntry::Deleted { path } => {
+                        let _ = mcp_studio_storage::symbol_index::remove_file(
+                            conn.conn(),
+                            workspace_id,
+                            path,
+                        );
+                    }
+                }
+            }
         }
 
         let (first_path, first_bytes) = committed_entries
@@ -4639,6 +5234,398 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// Batch output piping & field projection helpers (`T-15.5` / `D37`)
+// ---------------------------------------------------------------------------
+
+enum BatchPathSeg {
+    Key(String),
+    Index(usize),
+    Each,
+}
+
+fn parse_batch_path(raw: &str) -> Result<Vec<BatchPathSeg>, String> {
+    let trimmed = raw.trim().trim_start_matches('.');
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut segs = Vec::new();
+    for part in trimmed.split('.') {
+        if part.is_empty() {
+            return Err(format!("empty segment in path '{raw}'"));
+        }
+        let mut rest = part;
+        if let Some(br_idx) = rest.find('[') {
+            let key = &rest[..br_idx];
+            if !key.is_empty() {
+                segs.push(BatchPathSeg::Key(key.to_string()));
+            }
+            rest = &rest[br_idx..];
+            while !rest.is_empty() {
+                if !rest.starts_with('[') {
+                    return Err(format!("invalid bracket syntax in path '{raw}'"));
+                }
+                let Some(close_idx) = rest.find(']') else {
+                    return Err(format!("unclosed '[' in path '{raw}'"));
+                };
+                let inner = rest[1..close_idx].trim();
+                if inner.is_empty() {
+                    segs.push(BatchPathSeg::Each);
+                } else {
+                    let idx: usize = inner
+                        .parse()
+                        .map_err(|_| format!("invalid array index '[{inner}]' in path '{raw}'"))?;
+                    segs.push(BatchPathSeg::Index(idx));
+                }
+                rest = &rest[close_idx + 1..];
+            }
+        } else {
+            segs.push(BatchPathSeg::Key(part.to_string()));
+        }
+    }
+    Ok(segs)
+}
+
+fn resolve_batch_ref(
+    expr: &str,
+    step_outputs: &std::collections::HashMap<String, Value>,
+    prev_result: &Value,
+    step_idx: usize,
+) -> Result<Value, ToolFailure> {
+    let (root_val, subpath) = if let Some(rest) = expr.strip_prefix("prev") {
+        if step_idx == 0 {
+            return Err(ToolFailure::new(
+                "invalid_params",
+                "step 0 cannot reference '$prev'",
+            ));
+        }
+        let sub = rest.strip_prefix('.').unwrap_or(rest);
+        (prev_result, sub)
+    } else if let Some(rest) = expr.strip_prefix("step.") {
+        let (id_part, sub) = match rest.find(['.', '[']) {
+            Some(pos) => {
+                let id = &rest[..pos];
+                let tail = &rest[pos..];
+                (id, tail.strip_prefix('.').unwrap_or(tail))
+            }
+            None => (rest, ""),
+        };
+        if id_part.is_empty() {
+            return Err(ToolFailure::new(
+                "invalid_params",
+                format!("step {step_idx} has empty step reference '${expr}'"),
+            ));
+        }
+        let target = step_outputs.get(id_part).ok_or_else(|| {
+            ToolFailure::new(
+                "invalid_params",
+                format!("step {step_idx} references unknown or future step '{id_part}'"),
+            )
+        })?;
+        (target, sub)
+    } else {
+        return Err(ToolFailure::new(
+            "invalid_params",
+            format!("invalid batch reference '${expr}'"),
+        ));
+    };
+
+    let segs = parse_batch_path(subpath).map_err(|e| {
+        ToolFailure::new(
+            "invalid_params",
+            format!("step {step_idx} invalid reference '${expr}': {e}"),
+        )
+    })?;
+    let mut cur = root_val;
+    for seg in &segs {
+        match seg {
+            BatchPathSeg::Key(k) => {
+                cur = cur.get(k.as_str()).ok_or_else(|| {
+                    ToolFailure::new(
+                        "invalid_params",
+                        format!("step {step_idx} reference '${expr}': missing field '{k}'"),
+                    )
+                })?;
+            }
+            BatchPathSeg::Index(i) => {
+                cur = cur.as_array().and_then(|a| a.get(*i)).ok_or_else(|| {
+                    ToolFailure::new(
+                        "invalid_params",
+                        format!("step {step_idx} reference '${expr}': index [{i}] out of bounds"),
+                    )
+                })?;
+            }
+            BatchPathSeg::Each => {
+                return Err(ToolFailure::new(
+                    "invalid_params",
+                    format!(
+                        "step {step_idx} reference '${expr}': wildcard '[]' is only valid in 'project', not '$step' argument references"
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(cur.clone())
+}
+
+fn value_to_inline_string(val: &Value) -> String {
+    match val {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Null => "null".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn interpolate_batch_value(
+    val: &Value,
+    step_outputs: &std::collections::HashMap<String, Value>,
+    prev_result: &Value,
+    step_idx: usize,
+) -> Result<Value, ToolFailure> {
+    match val {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                out.insert(
+                    k.clone(),
+                    interpolate_batch_value(v, step_outputs, prev_result, step_idx)?,
+                );
+            }
+            Ok(Value::Object(out))
+        }
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(interpolate_batch_value(
+                    item,
+                    step_outputs,
+                    prev_result,
+                    step_idx,
+                )?);
+            }
+            Ok(Value::Array(out))
+        }
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if let Some(expr) = trimmed.strip_prefix('$')
+                && (expr == "prev" || expr.starts_with("prev.") || expr.starts_with("step."))
+            {
+                return resolve_batch_ref(expr, step_outputs, prev_result, step_idx);
+            }
+            if !s.contains("${step.") && !s.contains("${prev") {
+                return Ok(Value::String(s.clone()));
+            }
+            let mut rendered = String::with_capacity(s.len());
+            let mut rest = s.as_str();
+            while let Some(start) = rest.find("${") {
+                rendered.push_str(&rest[..start]);
+                let after = &rest[start + 2..];
+                let Some(end) = after.find('}') else {
+                    return Err(ToolFailure::new(
+                        "invalid_params",
+                        format!("step {step_idx} has unclosed '${{' template in '{s}'"),
+                    ));
+                };
+                let expr = after[..end].trim();
+                if expr == "prev" || expr.starts_with("prev.") || expr.starts_with("step.") {
+                    let resolved = resolve_batch_ref(expr, step_outputs, prev_result, step_idx)?;
+                    rendered.push_str(&value_to_inline_string(&resolved));
+                } else {
+                    rendered.push_str("${");
+                    rendered.push_str(&after[..end]);
+                    rendered.push('}');
+                }
+                rest = &after[end + 1..];
+            }
+            rendered.push_str(rest);
+            Ok(Value::String(rendered))
+        }
+        other => Ok(other.clone()),
+    }
+}
+
+fn parse_projection_paths(raw: Option<&Value>) -> Result<Option<Vec<String>>, ToolFailure> {
+    let Some(v) = raw else {
+        return Ok(None);
+    };
+    let arr = v.as_array().ok_or_else(|| {
+        ToolFailure::new(
+            "invalid_params",
+            "project must be an array of field path strings",
+        )
+    })?;
+    let mut paths = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ToolFailure::new(
+                    "invalid_params",
+                    "project entries must be non-empty field path strings",
+                )
+            })?;
+        parse_batch_path(s).map_err(|e| ToolFailure::new("invalid_params", e))?;
+        paths.push(s.to_string());
+    }
+    Ok(Some(paths))
+}
+
+fn apply_batch_filter(
+    val: Value,
+    filter_spec: &Value,
+    step_idx: usize,
+) -> Result<Value, ToolFailure> {
+    let Some(fobj) = filter_spec.as_object() else {
+        return Err(ToolFailure::new(
+            "invalid_params",
+            format!("step {step_idx} filter must be an object"),
+        ));
+    };
+    let field_opt = fobj
+        .get("field")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let where_map = fobj.get("where").and_then(|v| v.as_object());
+    let limit_opt = fobj
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize);
+
+    let filter_slice = |items: &[Value]| -> Vec<Value> {
+        let mut matched: Vec<Value> = items
+            .iter()
+            .filter(|item| {
+                let Some(conds) = where_map else {
+                    return true;
+                };
+                conds.iter().all(|(k, expected)| {
+                    let Some(actual) = item.get(k) else {
+                        return false;
+                    };
+                    if let Some(sub) = expected.get("contains").and_then(|v| v.as_str()) {
+                        actual.as_str().is_some_and(|text| text.contains(sub))
+                    } else {
+                        actual == expected
+                    }
+                })
+            })
+            .cloned()
+            .collect();
+        if let Some(lim) = limit_opt {
+            matched.truncate(lim);
+        }
+        matched
+    };
+
+    if let Some(field) = field_opt {
+        let mut out = val;
+        let Some(obj) = out.as_object_mut() else {
+            return Err(ToolFailure::new(
+                "invalid_params",
+                format!("step {step_idx} filter field '{field}' requires an object result"),
+            ));
+        };
+        let Some(arr) = obj.get(field).and_then(|v| v.as_array()) else {
+            return Err(ToolFailure::new(
+                "invalid_params",
+                format!("step {step_idx} filter field '{field}' is not an array"),
+            ));
+        };
+        let filtered = filter_slice(arr);
+        let new_len = filtered.len();
+        obj.insert(field.to_string(), Value::Array(filtered));
+        if obj.contains_key("total") {
+            obj.insert("total".to_string(), json!(new_len));
+        }
+        Ok(out)
+    } else if let Some(arr) = val.as_array() {
+        Ok(Value::Array(filter_slice(arr)))
+    } else {
+        Err(ToolFailure::new(
+            "invalid_params",
+            format!("step {step_idx} filter requires 'field' when result is not an array"),
+        ))
+    }
+}
+
+fn apply_batch_projection(val: &Value, paths: &[String]) -> Value {
+    if let Some(arr) = val.as_array() {
+        let projected_items: Vec<Value> = arr
+            .iter()
+            .map(|item| apply_batch_projection(item, paths))
+            .collect();
+        return Value::Array(projected_items);
+    }
+    let mut dst = Value::Object(serde_json::Map::new());
+    for raw in paths {
+        if let Ok(segs) = parse_batch_path(raw)
+            && !segs.is_empty()
+        {
+            project_into(val, &mut dst, &segs);
+        }
+    }
+    dst
+}
+
+fn project_into(src: &Value, dst: &mut Value, segs: &[BatchPathSeg]) {
+    if segs.is_empty() {
+        *dst = src.clone();
+        return;
+    }
+    match &segs[0] {
+        BatchPathSeg::Key(k) => {
+            let Some(src_child) = src.get(k.as_str()) else {
+                return;
+            };
+            if !dst.is_object() {
+                *dst = Value::Object(serde_json::Map::new());
+            }
+            if let Some(map) = dst.as_object_mut() {
+                let entry = map.entry(k.clone()).or_insert(Value::Null);
+                project_into(src_child, entry, &segs[1..]);
+            }
+        }
+        BatchPathSeg::Index(idx) => {
+            let Some(src_arr) = src.as_array() else {
+                return;
+            };
+            let Some(src_item) = src_arr.get(*idx) else {
+                return;
+            };
+            if !dst.is_array() {
+                *dst = Value::Array(Vec::new());
+            }
+            if let Some(dst_arr) = dst.as_array_mut() {
+                while dst_arr.len() <= *idx {
+                    dst_arr.push(Value::Null);
+                }
+                project_into(src_item, &mut dst_arr[*idx], &segs[1..]);
+            }
+        }
+        BatchPathSeg::Each => {
+            let Some(src_arr) = src.as_array() else {
+                return;
+            };
+            if !dst.is_array() {
+                *dst = Value::Array(vec![Value::Null; src_arr.len()]);
+            }
+            if let Some(dst_arr) = dst.as_array_mut() {
+                while dst_arr.len() < src_arr.len() {
+                    dst_arr.push(Value::Null);
+                }
+                for (i, src_item) in src_arr.iter().enumerate() {
+                    project_into(src_item, &mut dst_arr[i], &segs[1..]);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -7018,5 +8005,568 @@ pub fn caller() -> i32 { compute(5) }
         assert_eq!(w_code["next_recommended_action"]["mode"], "code");
         assert_eq!(w_code["coding_lifecycle"]["coding_allowed_now"], true);
         assert_eq!(w_code["session_role"]["my_active_tickets"][0]["id"], tid);
+    }
+
+    #[tokio::test]
+    async fn f15_t2_incremental_cross_file_index_and_rename_preview() {
+        let rt = runtime();
+        rt.start_queue();
+
+        let proj = std::env::temp_dir().join(format!(
+            "mcp-studio-f15-t2-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(proj.join(".knowledges/docs")).unwrap();
+        std::fs::create_dir_all(proj.join("src")).unwrap();
+        std::fs::create_dir_all(proj.join("scripts")).unwrap();
+        std::fs::write(
+            proj.join(".knowledges/docs/arch.md"),
+            "# Arch
+",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("src/pricing.ts"),
+            "export function computeDiscount(price: number): number {
+    return price * 0.1;
+}
+",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("src/checkout.ts"),
+            "import { computeDiscount } from './pricing';
+export function finalPrice(p: number): number {
+    return p - computeDiscount(p);
+}
+",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("scripts/player.gd"),
+            "class_name Player
+func heal(amount: int) -> int:
+	return amount
+",
+        )
+        .unwrap();
+
+        let ws_id = {
+            let conn = mcp_studio_core::lock(&rt.db);
+            mcp_studio_storage::workspaces::create(
+                conn.conn(),
+                &mcp_studio_storage::workspaces::NewWorkspace {
+                    slug: "f15-t2-ws".into(),
+                    title: "F15 T2 Symbol Index WS".into(),
+                    description: String::new(),
+                    project_dir: proj.to_string_lossy().into_owned(),
+                    host: "127.0.0.1".into(),
+                    preferred_port: None,
+                    mcp_name: "mcp-f15-t2".into(),
+                    mcp_version: "0.1.0".into(),
+                    mcp_instructions: String::new(),
+                    auth_mode: "bearer".into(),
+                    auto_start: false,
+                    symbol_source: "treesitter".into(),
+                    ignored_paths_json: "[]".into(),
+                },
+                now_ms(),
+            )
+            .unwrap()
+            .id
+        };
+
+        // 1. Workspace-wide symbol.find without `path` discovers symbols across TS and GDScript
+        let find_ts = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({ "name": "symbol.find", "arguments": { "name": "computeDiscount" } }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(find_ts["found"], true);
+        assert_eq!(find_ts["scope"], "workspace");
+        assert_eq!(find_ts["definitions"][0]["path"], "src/pricing.ts");
+        assert_eq!(find_ts["definitions"][0]["language"], "typescript");
+
+        let find_gd = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({ "name": "symbol.find", "arguments": { "name": "heal" } }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(find_gd["found"], true);
+        assert_eq!(find_gd["definitions"][0]["path"], "scripts/player.gd");
+        assert_eq!(find_gd["definitions"][0]["language"], "gdscript");
+
+        // 2. Workspace-wide symbol.references traces cross-file references in src/checkout.ts
+        let refs_res = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({ "name": "symbol.references", "arguments": { "name": "computeDiscount" } }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(refs_res["scope"], "workspace");
+        assert_eq!(refs_res["total"], 2);
+        assert_eq!(
+            refs_res["affected_files"],
+            json!(["src/checkout.ts", "src/pricing.ts"])
+        );
+
+        // 3. Ticket covering only `src/pricing.ts` -> `symbol.rename(preview=true)` detects `src/checkout.ts` as out_of_manifest_files
+        let sid = "15151515-1111-4222-8333-444444444444";
+        {
+            let conn = mcp_studio_core::lock(&rt.db);
+            let now = now_ms();
+            mcp_studio_storage::mcp_sessions::upsert_session(
+                conn.conn(),
+                &ws_id,
+                sid,
+                mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID,
+                Some("agent-1"),
+                "2025-06-18",
+                mcp_studio_storage::mcp_sessions::BODY_UUID_SESSION_IDLE_MS,
+                now,
+            )
+            .unwrap();
+            mcp_studio_storage::mcp_sessions::set_ticket_create_delegate(
+                conn.conn(),
+                &ws_id,
+                sid,
+                true,
+                "user",
+                Some("operator"),
+                now,
+            )
+            .unwrap()
+            .unwrap();
+        }
+
+        let created = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "agent-1",
+                Some(sid),
+                &json!({
+                    "name": "ticket.create",
+                    "arguments": {
+                        "title": "Update pricing discount",
+                        "files": [{ "op": "update", "path": "src/pricing.ts" }],
+                        "knowledge_refs": [".knowledges/docs/arch.md"]
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        let tid = created["ticket_id"].as_str().unwrap().to_string();
+
+        let preview = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "agent-1",
+                Some(sid),
+                &json!({
+                    "name": "symbol.rename",
+                    "arguments": {
+                        "ticket_id": tid,
+                        "old_name": "computeDiscount",
+                        "new_name": "calcDiscount",
+                        "preview": true
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preview["preview"], true);
+        assert_eq!(preview["in_manifest_files"], json!(["src/pricing.ts"]));
+        assert_eq!(preview["out_of_manifest_files"], json!(["src/checkout.ts"]));
+        assert_eq!(preview["safe_single_file"], false);
+        assert_eq!(
+            preview["suggested_manifest_targets"],
+            json!([{ "op": "update", "path": "src/checkout.ts" }])
+        );
+
+        // 4. Multi-language AST edit (`symbol.insert` on TypeScript) + `buffer.commit` updates SQLite index incrementally
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "agent-1",
+            Some(sid),
+            &json!({ "name": "ticket.claim", "arguments": { "ticket_id": tid } }),
+        )
+        .await
+        .unwrap();
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "agent-1",
+            Some(sid),
+            &json!({
+                "name": "buffer.open",
+                "arguments": { "ticket_id": tid, "path": "src/pricing.ts", "expires_in_ms": 60_000 }
+            }),
+        )
+        .await
+        .unwrap();
+
+        let live_rename = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "agent-1",
+                Some(sid),
+                &json!({
+                    "name": "symbol.rename",
+                    "arguments": {
+                        "ticket_id": tid,
+                        "path": "src/pricing.ts",
+                        "old_name": "computeDiscount",
+                        "new_name": "calcDiscount"
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            live_rename["cross_file_warnings"]["out_of_manifest_files"],
+            json!(["src/checkout.ts"])
+        );
+
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "agent-1",
+            Some(sid),
+            &json!({ "name": "buffer.commit", "arguments": { "ticket_id": tid } }),
+        )
+        .await
+        .unwrap();
+
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "agent-1",
+            Some(sid),
+            &json!({
+                "name": "buffer.open",
+                "arguments": { "ticket_id": tid, "path": "src/pricing.ts", "expires_in_ms": 60_000 }
+            }),
+        )
+        .await
+        .unwrap();
+
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "agent-1",
+            Some(sid),
+            &json!({
+                "name": "symbol.insert",
+                "arguments": {
+                    "ticket_id": tid,
+                    "path": "src/pricing.ts",
+                    "symbol": "calcDiscount",
+                    "position": "after",
+                    "text": "
+export function computeTax(amount: number): number {
+    return amount * 0.05;
+}
+"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "agent-1",
+            Some(sid),
+            &json!({ "name": "buffer.commit", "arguments": { "ticket_id": tid } }),
+        )
+        .await
+        .unwrap();
+
+        // Newly inserted `computeTax` is immediately queryable via workspace-wide `symbol.find`
+        let find_new = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({ "name": "symbol.find", "arguments": { "name": "computeTax" } }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(find_new["found"], true);
+        assert_eq!(find_new["definitions"][0]["path"], "src/pricing.ts");
+
+        std::fs::remove_dir_all(&proj).ok();
+    }
+
+    #[tokio::test]
+    async fn f15_t3_t4_t5_lsp_fallback_structured_diagnostics_and_batch_piping() {
+        let rt = runtime();
+        rt.start_queue();
+
+        let proj = std::env::temp_dir().join(format!(
+            "mcp-studio-f15-gate-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(proj.join(".knowledges/docs")).unwrap();
+        std::fs::create_dir_all(proj.join("src")).unwrap();
+        std::fs::create_dir_all(proj.join("scripts")).unwrap();
+        std::fs::write(
+            proj.join(".knowledges/docs/arch.md"),
+            "# Arch
+",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("src/pricing.ts"),
+            "export function computeDiscount(price: number): number {
+    return price * 0.1;
+}
+
+export function computeTax(price: number): number {
+    return price * 0.05;
+}
+",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("src/checkout.ts"),
+            "export function finalPrice(p: number): number {
+    return p;
+}
+",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("scripts/player.gd"),
+            "class_name Player
+func move_unit(delta: float) -> void:
+	pass
+",
+        )
+        .unwrap();
+
+        // 1. T-15.3: Workspace configured with `symbol_source = "lsp"` is accepted and falls back cleanly
+        let ws_id = {
+            let conn = mcp_studio_core::lock(&rt.db);
+            mcp_studio_storage::workspaces::create(
+                conn.conn(),
+                &mcp_studio_storage::workspaces::NewWorkspace {
+                    slug: "f15-gate-ws".into(),
+                    title: "F15 Gate G15 WS".into(),
+                    description: String::new(),
+                    project_dir: proj.to_string_lossy().into_owned(),
+                    host: "127.0.0.1".into(),
+                    preferred_port: None,
+                    mcp_name: "mcp-f15-gate".into(),
+                    mcp_version: "0.1.0".into(),
+                    mcp_instructions: String::new(),
+                    auth_mode: "bearer".into(),
+                    auto_start: false,
+                    symbol_source: "lsp".into(),
+                    ignored_paths_json: "[]".into(),
+                },
+                now_ms(),
+            )
+            .unwrap()
+            .id
+        };
+
+        // Strict `symbol_source = "lsp"` returns an explicit error when no GDScript LSP binary is installed
+        let strict_lsp_err = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({ "name": "symbol.list", "arguments": { "path": "scripts/player.gd" } }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(strict_lsp_err.code, "ast_error");
+        assert!(
+            strict_lsp_err
+                .message
+                .contains("no LSP server binary available")
+        );
+
+        // Switching to `symbol_source = "auto"` falls back cleanly to built-in `tree-sitter`
+        {
+            let conn = mcp_studio_core::lock(&rt.db);
+            mcp_studio_storage::workspaces::update(
+                conn.conn(),
+                &ws_id,
+                &mcp_studio_storage::workspaces::WorkspacePatch {
+                    symbol_source: Some("auto".into()),
+                    ..Default::default()
+                },
+                now_ms(),
+            )
+            .unwrap();
+        }
+        let gd_syms = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({ "name": "symbol.list", "arguments": { "path": "scripts/player.gd" } }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gd_syms["symbols"][0]["name"], "Player");
+        assert_eq!(gd_syms["symbols"][1]["name"], "move_unit");
+
+        // 2. T-15.4: `ticket.check` parses structured diagnostics and maps `(file, line, symbol)`
+        let sid = "15151515-2222-4333-8444-555555555555";
+        {
+            let conn = mcp_studio_core::lock(&rt.db);
+            let now = now_ms();
+            mcp_studio_storage::mcp_sessions::upsert_session(
+                conn.conn(),
+                &ws_id,
+                sid,
+                mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID,
+                Some("agent-1"),
+                "2025-06-18",
+                mcp_studio_storage::mcp_sessions::BODY_UUID_SESSION_IDLE_MS,
+                now,
+            )
+            .unwrap();
+            mcp_studio_storage::mcp_sessions::set_ticket_create_delegate(
+                conn.conn(),
+                &ws_id,
+                sid,
+                true,
+                "user",
+                Some("operator"),
+                now,
+            )
+            .unwrap()
+            .unwrap();
+        }
+
+        let created = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "agent-1",
+                Some(sid),
+                &json!({
+                    "name": "ticket.create",
+                    "arguments": {
+                        "title": "Fix pricing return type",
+                        "files": [{ "op": "update", "path": "src/pricing.ts" }],
+                        "knowledge_refs": [".knowledges/docs/arch.md"]
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        let tid = created["ticket_id"].as_str().unwrap().to_string();
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "agent-1",
+            Some(sid),
+            &json!({ "name": "ticket.claim", "arguments": { "ticket_id": tid } }),
+        )
+        .await
+        .unwrap();
+
+        let tsc_sample =
+            "src/pricing.ts(2,5): error TS2322: Type 'string' is not assignable to type 'number'.
+                          src/checkout.ts(2,5): warning TS6133: Unused variable.
+";
+        let check_all = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "agent-1",
+                Some(sid),
+                &json!({
+                    "name": "ticket.check",
+                    "arguments": { "raw_output": tsc_sample }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(check_all["diagnostic_summary"]["checker"], "tsc");
+        assert_eq!(check_all["diagnostic_summary"]["total"], 2);
+        assert_eq!(check_all["diagnostic_summary"]["errors"], 1);
+        assert_eq!(check_all["diagnostic_summary"]["warnings"], 1);
+        assert_eq!(check_all["diagnostics"][0]["symbol"], "computeDiscount");
+        assert_eq!(check_all["diagnostics"][0]["symbol_kind"], "function");
+        assert_eq!(check_all["diagnostics"][1]["symbol"], "finalPrice");
+
+        let check_scoped = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "agent-1",
+                Some(sid),
+                &json!({
+                    "name": "ticket.check",
+                    "arguments": { "raw_output": tsc_sample, "scope_to_ticket": true }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(check_scoped["diagnostic_summary"]["total"], 1);
+        assert_eq!(check_scoped["diagnostics"][0]["file"], "src/pricing.ts");
+
+        // 3. T-15.5: `batch.exec` output piping (`$step.<id>.<field_path>`, `$prev`) + `filter` + `project`
+        let batch = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "agent-1",
+                Some(sid),
+                &json!({
+                    "name": "batch.exec",
+                    "arguments": {
+                        "return_only_final": true,
+                        "project": ["found", "path", "symbol.name", "symbol.start_line"],
+                        "steps": [
+                            {
+                                "id": "list_pricing",
+                                "name": "symbol.list",
+                                "arguments": { "path": "src/pricing.ts" },
+                                "filter": {
+                                    "field": "symbols",
+                                    "where": { "name": "computeTax" }
+                                },
+                                "project": ["symbols[].name", "symbols[].start_line"]
+                            },
+                            {
+                                "id": "find_tax",
+                                "name": "symbol.find",
+                                "arguments": {
+                                    "name": "$step.list_pricing.symbols[0].name"
+                                }
+                            },
+                            {
+                                "name": "symbol.find",
+                                "arguments": {
+                                    "name": "$step.list_pricing.symbols[0].name",
+                                    "path": "$prev.definitions[0].path"
+                                }
+                            }
+                        ]
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(batch["ok"], true);
+        assert_eq!(batch["steps_executed"], 3);
+        assert_eq!(batch["result"]["found"], true);
+        assert_eq!(batch["result"]["path"], "src/pricing.ts");
+        assert_eq!(batch["result"]["symbol"]["name"], "computeTax");
+        assert_eq!(batch["result"]["symbol"]["start_line"], 5);
+        assert!(batch["result"].get("symbol_info_budget").is_none());
+
+        std::fs::remove_dir_all(&proj).ok();
     }
 }

@@ -1,57 +1,89 @@
-//! `SymbolSource` implementation using the official tree-sitter bindings (Rust
-//! grammar) and `public_contract_hash` computation (D24 #3).
+//! `SymbolSource` implementation using the official tree-sitter bindings
+//! (Rust, TypeScript/TSX, JavaScript, Python, Go, GDScript) and
+//! `public_contract_hash` computation (D24 #3, D37).
 //!
 //! The grammar is loaded once per parser invocation; the caller (server)
 //! already serializes tool dispatch through `Mutex<Db>`, so no shared parser
 //! state needs protection.
 
-use tree_sitter::{Node, Parser, Tree};
+use tree_sitter::{Language, Node, Parser, Tree};
 
-use crate::contract::canonical_signature;
+use crate::contract::canonical_signature_in;
 use crate::source::SymbolSource;
 use crate::symbol::{
-    AstError, ContractHash, Position, Range, Reference, Symbol, SymbolKind, SyntaxError,
+    AstError, AstLanguage, ContractHash, Position, Range, Reference, Symbol, SymbolKind,
+    SyntaxError,
 };
 
-/// Tree-sitter-based symbol source. Currently only the Rust grammar (D20);
-/// other languages are loaded on demand when a real need arises (YAGNI).
+/// Tree-sitter-based symbol source supporting Rust, TypeScript/TSX, JavaScript,
+/// Python, Go, and GDScript (`D37`). Defaults to `AstLanguage::Rust`.
 #[derive(Debug, Default, Clone, Copy)]
-pub struct TreeSitterSource;
+pub struct TreeSitterSource {
+    lang: AstLanguage,
+}
 
 impl TreeSitterSource {
     pub fn new() -> Self {
-        Self
+        Self {
+            lang: AstLanguage::Rust,
+        }
+    }
+
+    pub fn for_language(lang: AstLanguage) -> Self {
+        Self { lang }
+    }
+
+    pub fn for_path(path: &str) -> Self {
+        Self {
+            lang: AstLanguage::from_path(path).unwrap_or(AstLanguage::Rust),
+        }
+    }
+
+    pub fn language(self) -> AstLanguage {
+        self.lang
     }
 }
 
 impl SymbolSource for TreeSitterSource {
     fn list_symbols(&self, source: &str) -> Result<Vec<Symbol>, AstError> {
-        list_symbols(source)
+        list_symbols_in(source, self.lang)
     }
 
     fn find_definition(&self, source: &str, name: &str) -> Result<Option<Symbol>, AstError> {
-        find_definition(source, name)
+        find_definition_in(source, name, self.lang)
     }
 
     fn find_references(&self, source: &str, name: &str) -> Result<Vec<Reference>, AstError> {
-        find_references(source, name)
+        find_references_in(source, name, self.lang)
     }
 
     fn enclosing_symbol(&self, source: &str, offset: usize) -> Result<Option<Symbol>, AstError> {
-        enclosing_symbol(source, offset)
+        enclosing_symbol_in(source, offset, self.lang)
     }
 
     fn ast_boundaries(&self, source: &str) -> Result<Vec<Range>, AstError> {
-        ast_boundaries(source)
+        ast_boundaries_in(source, self.lang)
     }
 }
 
 // ------------------------------------------------------------------ parsing
 
-fn parse(source: &str) -> Result<Tree, AstError> {
+fn ts_language(lang: AstLanguage) -> Language {
+    match lang {
+        AstLanguage::Rust => tree_sitter_rust::LANGUAGE.into(),
+        AstLanguage::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+        AstLanguage::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
+        AstLanguage::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
+        AstLanguage::Python => tree_sitter_python::LANGUAGE.into(),
+        AstLanguage::Go => tree_sitter_go::LANGUAGE.into(),
+        AstLanguage::GdScript => tree_sitter_gdscript::LANGUAGE.into(),
+    }
+}
+
+fn parse_in(source: &str, lang: AstLanguage) -> Result<Tree, AstError> {
     let mut parser = Parser::new();
     parser
-        .set_language(&tree_sitter_rust::LANGUAGE.into())
+        .set_language(&ts_language(lang))
         .map_err(|e| AstError::Language(e.to_string()))?;
     parser.parse(source, None).ok_or(AstError::ParseFailed)
 }
@@ -77,14 +109,14 @@ fn range_of(node: Node<'_>) -> Range {
     }
 }
 
-fn has_visibility(node: Node<'_>) -> bool {
+fn rust_has_visibility(node: Node<'_>) -> bool {
     let mut cursor = node.walk();
     node.children(&mut cursor)
         .any(|c| c.kind() == "visibility_modifier")
 }
 
-/// Name + kind for an item that has a contract.
-fn name_and_kind(node: Node<'_>, source: &str) -> Option<(String, SymbolKind)> {
+/// Name + kind for a Rust item that has a contract.
+fn rust_name_and_kind(node: Node<'_>, source: &str) -> Option<(String, SymbolKind)> {
     let kind = match node.kind() {
         "function_item" => SymbolKind::Function,
         "struct_item" | "union_item" => SymbolKind::Struct,
@@ -97,8 +129,8 @@ fn name_and_kind(node: Node<'_>, source: &str) -> Option<(String, SymbolKind)> {
     Some((name.to_string(), kind))
 }
 
-fn push_symbol(out: &mut Vec<Symbol>, node: Node<'_>, source: &str, qualifier: Option<&str>) {
-    let Some((name, kind)) = name_and_kind(node, source) else {
+fn push_rust_symbol(out: &mut Vec<Symbol>, node: Node<'_>, source: &str, qualifier: Option<&str>) {
+    let Some((name, kind)) = rust_name_and_kind(node, source) else {
         return;
     };
     let name = match qualifier {
@@ -108,12 +140,12 @@ fn push_symbol(out: &mut Vec<Symbol>, node: Node<'_>, source: &str, qualifier: O
     out.push(Symbol {
         name,
         kind,
-        is_public: has_visibility(node),
+        is_public: rust_has_visibility(node),
         range: range_of(node),
     });
 }
 
-fn collect_symbols(root: Node<'_>, source: &str) -> Vec<Symbol> {
+fn collect_rust_symbols(root: Node<'_>, source: &str) -> Vec<Symbol> {
     let mut out = Vec::new();
     let mut cursor = root.walk();
     for child in root.named_children(&mut cursor) {
@@ -126,42 +158,549 @@ fn collect_symbols(root: Node<'_>, source: &str) -> Vec<Symbol> {
                     let mut bc = body.walk();
                     for method in body.named_children(&mut bc) {
                         if method.kind() == "function_item" {
-                            push_symbol(&mut out, method, source, qualifier.as_deref());
+                            push_rust_symbol(&mut out, method, source, qualifier.as_deref());
                         }
                     }
                 }
             }
             "function_item" | "struct_item" | "union_item" | "enum_item" | "trait_item"
-            | "mod_item" => push_symbol(&mut out, child, source, None),
+            | "mod_item" => push_rust_symbol(&mut out, child, source, None),
             _ => {}
         }
     }
     out
 }
 
+// ------------------------------------------------ TypeScript / TSX / JavaScript
+
+fn ts_member_is_private(node: Node<'_>, source: &str) -> bool {
+    let name = node_text_opt(node, source, "name").unwrap_or_default();
+    if name.starts_with('#') {
+        return true;
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if child.kind() == "accessibility_modifier" {
+            let mod_txt = node_text(child, source).trim();
+            if matches!(mod_txt, "private" | "protected") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn collect_ts_js_symbols(root: Node<'_>, source: &str) -> Vec<Symbol> {
+    let mut out = Vec::new();
+    let mut cursor = root.walk();
+    for child in root.named_children(&mut cursor) {
+        let (exported, decl) = if child.kind() == "export_statement" {
+            match child.child_by_field_name("declaration") {
+                Some(d) => (true, d),
+                None => continue,
+            }
+        } else {
+            (false, child)
+        };
+        let outer_range = range_of(child);
+        match decl.kind() {
+            "function_declaration" | "generator_function_declaration" => {
+                if let Some(name) = node_text_opt(decl, source, "name") {
+                    out.push(Symbol {
+                        name,
+                        kind: SymbolKind::Function,
+                        is_public: exported,
+                        range: outer_range,
+                    });
+                }
+            }
+            "class_declaration" | "abstract_class_declaration" => {
+                if let Some(cname) = node_text_opt(decl, source, "name") {
+                    out.push(Symbol {
+                        name: cname.clone(),
+                        kind: SymbolKind::Struct,
+                        is_public: exported,
+                        range: outer_range,
+                    });
+                    if let Some(body) = decl.child_by_field_name("body") {
+                        let mut bc = body.walk();
+                        for member in body.named_children(&mut bc) {
+                            if matches!(
+                                member.kind(),
+                                "method_definition"
+                                    | "method_signature"
+                                    | "abstract_method_signature"
+                            ) && let Some(mname) = node_text_opt(member, source, "name")
+                            {
+                                let m_pub = exported && !ts_member_is_private(member, source);
+                                out.push(Symbol {
+                                    name: format!("{cname}::{mname}"),
+                                    kind: SymbolKind::Function,
+                                    is_public: m_pub,
+                                    range: range_of(member),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            "interface_declaration" => {
+                if let Some(name) = node_text_opt(decl, source, "name") {
+                    out.push(Symbol {
+                        name,
+                        kind: SymbolKind::Trait,
+                        is_public: exported,
+                        range: outer_range,
+                    });
+                }
+            }
+            "enum_declaration" => {
+                if let Some(name) = node_text_opt(decl, source, "name") {
+                    out.push(Symbol {
+                        name,
+                        kind: SymbolKind::Enum,
+                        is_public: exported,
+                        range: outer_range,
+                    });
+                }
+            }
+            "type_alias_declaration" => {
+                if let Some(name) = node_text_opt(decl, source, "name") {
+                    out.push(Symbol {
+                        name,
+                        kind: SymbolKind::Struct,
+                        is_public: exported,
+                        range: outer_range,
+                    });
+                }
+            }
+            "internal_module" => {
+                if let Some(name) = node_text_opt(decl, source, "name") {
+                    out.push(Symbol {
+                        name,
+                        kind: SymbolKind::Module,
+                        is_public: exported,
+                        range: outer_range,
+                    });
+                }
+            }
+            "lexical_declaration" => {
+                let mut dc = decl.walk();
+                let declarators: Vec<Node<'_>> = decl
+                    .named_children(&mut dc)
+                    .filter(|c| c.kind() == "variable_declarator")
+                    .collect();
+                let single = declarators.len() == 1;
+                for d in declarators {
+                    let Some(val) = d.child_by_field_name("value") else {
+                        continue;
+                    };
+                    if !matches!(
+                        val.kind(),
+                        "arrow_function" | "function_expression" | "generator_function"
+                    ) {
+                        continue;
+                    }
+                    if let Some(name) = node_text_opt(d, source, "name") {
+                        out.push(Symbol {
+                            name,
+                            kind: SymbolKind::Function,
+                            is_public: exported,
+                            range: if single { outer_range } else { range_of(d) },
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------- Python
+
+fn collect_py_symbols(root: Node<'_>, source: &str) -> Vec<Symbol> {
+    let mut out = Vec::new();
+    let mut cursor = root.walk();
+    for child in root.named_children(&mut cursor) {
+        let decl = if child.kind() == "decorated_definition" {
+            match child.child_by_field_name("definition") {
+                Some(d) => d,
+                None => continue,
+            }
+        } else {
+            child
+        };
+        let outer_range = range_of(child);
+        match decl.kind() {
+            "function_definition" => {
+                if let Some(name) = node_text_opt(decl, source, "name") {
+                    let is_public = !name.starts_with('_');
+                    out.push(Symbol {
+                        name,
+                        kind: SymbolKind::Function,
+                        is_public,
+                        range: outer_range,
+                    });
+                }
+            }
+            "class_definition" => {
+                if let Some(cname) = node_text_opt(decl, source, "name") {
+                    let c_public = !cname.starts_with('_');
+                    out.push(Symbol {
+                        name: cname.clone(),
+                        kind: SymbolKind::Struct,
+                        is_public: c_public,
+                        range: outer_range,
+                    });
+                    if let Some(body) = decl.child_by_field_name("body") {
+                        let mut bc = body.walk();
+                        for m_outer in body.named_children(&mut bc) {
+                            let m_decl = if m_outer.kind() == "decorated_definition" {
+                                match m_outer.child_by_field_name("definition") {
+                                    Some(d) => d,
+                                    None => continue,
+                                }
+                            } else {
+                                m_outer
+                            };
+                            if m_decl.kind() == "function_definition"
+                                && let Some(mname) = node_text_opt(m_decl, source, "name")
+                            {
+                                let m_public = c_public && !mname.starts_with('_');
+                                out.push(Symbol {
+                                    name: format!("{cname}::{mname}"),
+                                    kind: SymbolKind::Function,
+                                    is_public: m_public,
+                                    range: range_of(m_outer),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+// -------------------------------------------------------------------------- Go
+
+fn go_is_exported(name: &str) -> bool {
+    name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+}
+
+fn go_receiver_type(method_node: Node<'_>, source: &str) -> Option<String> {
+    let recv = method_node.child_by_field_name("receiver")?;
+    let mut cursor = recv.walk();
+    for param in recv.named_children(&mut cursor) {
+        if param.kind() != "parameter_declaration" {
+            continue;
+        }
+        let ty = param.child_by_field_name("type")?;
+        let raw = node_text(ty, source).trim().trim_start_matches('*').trim();
+        let base = raw.split('[').next().unwrap_or(raw).trim();
+        if !base.is_empty() {
+            return Some(base.to_string());
+        }
+    }
+    None
+}
+
+fn collect_go_symbols(root: Node<'_>, source: &str) -> Vec<Symbol> {
+    let mut out = Vec::new();
+    let mut cursor = root.walk();
+    for child in root.named_children(&mut cursor) {
+        match child.kind() {
+            "function_declaration" => {
+                if let Some(name) = node_text_opt(child, source, "name") {
+                    let is_public = go_is_exported(&name);
+                    out.push(Symbol {
+                        name,
+                        kind: SymbolKind::Function,
+                        is_public,
+                        range: range_of(child),
+                    });
+                }
+            }
+            "method_declaration" => {
+                if let Some(mname) = node_text_opt(child, source, "name") {
+                    let recv = go_receiver_type(child, source);
+                    let name = match &recv {
+                        Some(r) => format!("{r}::{mname}"),
+                        None => mname.clone(),
+                    };
+                    let recv_pub = recv.as_deref().map(go_is_exported).unwrap_or(true);
+                    let is_public = recv_pub && go_is_exported(&mname);
+                    out.push(Symbol {
+                        name,
+                        kind: SymbolKind::Function,
+                        is_public,
+                        range: range_of(child),
+                    });
+                }
+            }
+            "type_declaration" => {
+                let mut tc = child.walk();
+                let specs: Vec<Node<'_>> = child
+                    .named_children(&mut tc)
+                    .filter(|c| matches!(c.kind(), "type_spec" | "type_alias"))
+                    .collect();
+                let single = specs.len() == 1;
+                for spec in specs {
+                    let Some(name) = node_text_opt(spec, source, "name") else {
+                        continue;
+                    };
+                    let kind = match spec.child_by_field_name("type").map(|t| t.kind()) {
+                        Some("interface_type") => SymbolKind::Trait,
+                        _ => SymbolKind::Struct,
+                    };
+                    let is_public = go_is_exported(&name);
+                    out.push(Symbol {
+                        name,
+                        kind,
+                        is_public,
+                        range: if single {
+                            range_of(child)
+                        } else {
+                            range_of(spec)
+                        },
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+// -------------------------------------------------------------------- GDScript
+
+fn collect_gd_symbols(root: Node<'_>, source: &str) -> Vec<Symbol> {
+    let mut out = Vec::new();
+    let mut cursor = root.walk();
+    for child in root.named_children(&mut cursor) {
+        match child.kind() {
+            "class_name_statement" => {
+                if let Some(name) = node_text_opt(child, source, "name") {
+                    let is_public = !name.starts_with('_');
+                    out.push(Symbol {
+                        name,
+                        kind: SymbolKind::Struct,
+                        is_public,
+                        range: range_of(child),
+                    });
+                }
+            }
+            "function_definition" => {
+                if let Some(name) = node_text_opt(child, source, "name") {
+                    let is_public = !name.starts_with('_');
+                    out.push(Symbol {
+                        name,
+                        kind: SymbolKind::Function,
+                        is_public,
+                        range: range_of(child),
+                    });
+                }
+            }
+            "constructor_definition" => {
+                out.push(Symbol {
+                    name: "_init".to_string(),
+                    kind: SymbolKind::Function,
+                    is_public: false,
+                    range: range_of(child),
+                });
+            }
+            "enum_definition" => {
+                if let Some(name) = node_text_opt(child, source, "name") {
+                    let is_public = !name.starts_with('_');
+                    out.push(Symbol {
+                        name,
+                        kind: SymbolKind::Enum,
+                        is_public,
+                        range: range_of(child),
+                    });
+                }
+            }
+            "class_definition" => {
+                if let Some(cname) = node_text_opt(child, source, "name") {
+                    let c_public = !cname.starts_with('_');
+                    out.push(Symbol {
+                        name: cname.clone(),
+                        kind: SymbolKind::Struct,
+                        is_public: c_public,
+                        range: range_of(child),
+                    });
+                    if let Some(body) = child.child_by_field_name("body") {
+                        let mut bc = body.walk();
+                        for member in body.named_children(&mut bc) {
+                            match member.kind() {
+                                "function_definition" => {
+                                    if let Some(mname) = node_text_opt(member, source, "name") {
+                                        let m_public = c_public && !mname.starts_with('_');
+                                        out.push(Symbol {
+                                            name: format!("{cname}::{mname}"),
+                                            kind: SymbolKind::Function,
+                                            is_public: m_public,
+                                            range: range_of(member),
+                                        });
+                                    }
+                                }
+                                "constructor_definition" => {
+                                    out.push(Symbol {
+                                        name: format!("{cname}::_init"),
+                                        kind: SymbolKind::Function,
+                                        is_public: false,
+                                        range: range_of(member),
+                                    });
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn collect_symbols_in(root: Node<'_>, source: &str, lang: AstLanguage) -> Vec<Symbol> {
+    match lang {
+        AstLanguage::Rust => collect_rust_symbols(root, source),
+        AstLanguage::TypeScript | AstLanguage::Tsx | AstLanguage::JavaScript => {
+            collect_ts_js_symbols(root, source)
+        }
+        AstLanguage::Python => collect_py_symbols(root, source),
+        AstLanguage::Go => collect_go_symbols(root, source),
+        AstLanguage::GdScript => collect_gd_symbols(root, source),
+    }
+}
+
 // ---------------------------------------------------------------- operations
 
-/// All symbol definitions (top-level + impl methods), in source order.
+/// All Rust symbol definitions (top-level + impl methods), in source order.
 pub fn list_symbols(source: &str) -> Result<Vec<Symbol>, AstError> {
-    let tree = parse(source)?;
-    Ok(collect_symbols(tree.root_node(), source))
+    list_symbols_in(source, AstLanguage::Rust)
+}
+
+/// All symbol definitions in `lang` (top-level + class/impl/receiver methods), in source order.
+pub fn list_symbols_in(source: &str, lang: AstLanguage) -> Result<Vec<Symbol>, AstError> {
+    let tree = parse_in(source, lang)?;
+    Ok(collect_symbols_in(tree.root_node(), source, lang))
 }
 
 pub fn find_definition(source: &str, name: &str) -> Result<Option<Symbol>, AstError> {
-    Ok(list_symbols(source)?.into_iter().find(|s| s.name == name))
+    find_definition_in(source, name, AstLanguage::Rust)
 }
 
-/// Range of the name token for the `symbol` item (supports `Type::method`) for
+pub fn find_definition_in(
+    source: &str,
+    name: &str,
+    lang: AstLanguage,
+) -> Result<Option<Symbol>, AstError> {
+    Ok(list_symbols_in(source, lang)?
+        .into_iter()
+        .find(|s| s.name == name))
+}
+
+/// Range of the name token for the Rust `symbol` item (supports `Type::method`) for
 /// symbol-based rename operations (T-2.7). `None` if the item is not found.
 pub fn definition_name_range(source: &str, symbol: &str) -> Result<Option<Range>, AstError> {
-    let tree = parse(source)?;
-    Ok(find_item_node(tree.root_node(), source, symbol)
-        .and_then(|n| n.child_by_field_name("name"))
-        .map(range_of))
+    definition_name_range_in(source, symbol, AstLanguage::Rust)
 }
 
-/// Find the item node for `name` (supports `Type::method`).
-fn find_item_node<'t>(root: Node<'t>, source: &str, name: &str) -> Option<Node<'t>> {
+/// Range of the name token for `symbol` in `lang` (supports `Type::method`).
+pub fn definition_name_range_in(
+    source: &str,
+    symbol: &str,
+    lang: AstLanguage,
+) -> Result<Option<Range>, AstError> {
+    let tree = parse_in(source, lang)?;
+    let Some(item) = find_item_node_in(tree.root_node(), source, symbol, lang) else {
+        return Ok(None);
+    };
+    Ok(extract_name_node(item, source, lang).map(range_of))
+}
+
+fn extract_name_node<'t>(node: Node<'t>, source: &str, lang: AstLanguage) -> Option<Node<'t>> {
+    match lang {
+        AstLanguage::Rust => node.child_by_field_name("name"),
+        AstLanguage::TypeScript | AstLanguage::Tsx | AstLanguage::JavaScript => {
+            let decl = if node.kind() == "export_statement" {
+                node.child_by_field_name("declaration")?
+            } else {
+                node
+            };
+            if decl.kind() == "lexical_declaration" {
+                let mut cursor = decl.walk();
+                for d in decl.named_children(&mut cursor) {
+                    if d.kind() == "variable_declarator" {
+                        return d.child_by_field_name("name");
+                    }
+                }
+                None
+            } else {
+                decl.child_by_field_name("name")
+            }
+        }
+        AstLanguage::Python => {
+            let decl = if node.kind() == "decorated_definition" {
+                node.child_by_field_name("definition")?
+            } else {
+                node
+            };
+            decl.child_by_field_name("name")
+        }
+        AstLanguage::Go => {
+            if node.kind() == "type_declaration" {
+                let mut cursor = node.walk();
+                let spec = node
+                    .named_children(&mut cursor)
+                    .find(|c| matches!(c.kind(), "type_spec" | "type_alias"))?;
+                spec.child_by_field_name("name")
+            } else {
+                node.child_by_field_name("name")
+            }
+        }
+        AstLanguage::GdScript => {
+            if let Some(n) = node.child_by_field_name("name") {
+                return Some(n);
+            }
+            if node.kind() == "constructor_definition" {
+                let mut cursor = node.walk();
+                for c in node.children(&mut cursor) {
+                    if node_text(c, source) == "_init" {
+                        return Some(c);
+                    }
+                }
+            }
+            None
+        }
+    }
+}
+
+/// Find the item node for `name` (supports `Type::method`) in `lang`.
+fn find_item_node_in<'t>(
+    root: Node<'t>,
+    source: &str,
+    name: &str,
+    lang: AstLanguage,
+) -> Option<Node<'t>> {
+    match lang {
+        AstLanguage::Rust => find_rust_item_node(root, source, name),
+        AstLanguage::TypeScript | AstLanguage::Tsx | AstLanguage::JavaScript => {
+            find_ts_js_item_node(root, source, name)
+        }
+        AstLanguage::Python => find_py_item_node(root, source, name),
+        AstLanguage::Go => find_go_item_node(root, source, name),
+        AstLanguage::GdScript => find_gd_item_node(root, source, name),
+    }
+}
+
+fn find_rust_item_node<'t>(root: Node<'t>, source: &str, name: &str) -> Option<Node<'t>> {
     let mut cursor = root.walk();
     for child in root.named_children(&mut cursor) {
         match child.kind() {
@@ -188,7 +727,7 @@ fn find_item_node<'t>(root: Node<'t>, source: &str, name: &str) -> Option<Node<'
                 }
             }
             _ => {
-                if name_and_kind(child, source).map(|(n, _)| n).as_deref() == Some(name) {
+                if rust_name_and_kind(child, source).map(|(n, _)| n).as_deref() == Some(name) {
                     return Some(child);
                 }
             }
@@ -197,45 +736,413 @@ fn find_item_node<'t>(root: Node<'t>, source: &str, name: &str) -> Option<Node<'
     None
 }
 
+fn find_ts_js_item_node<'t>(root: Node<'t>, source: &str, name: &str) -> Option<Node<'t>> {
+    let mut cursor = root.walk();
+    for child in root.named_children(&mut cursor) {
+        let decl = if child.kind() == "export_statement" {
+            match child.child_by_field_name("declaration") {
+                Some(d) => d,
+                None => continue,
+            }
+        } else {
+            child
+        };
+        match decl.kind() {
+            "function_declaration"
+            | "generator_function_declaration"
+            | "interface_declaration"
+            | "enum_declaration"
+            | "type_alias_declaration"
+            | "internal_module" => {
+                if node_text_opt(decl, source, "name").as_deref() == Some(name) {
+                    return Some(child);
+                }
+            }
+            "class_declaration" | "abstract_class_declaration" => {
+                let Some(cname) = node_text_opt(decl, source, "name") else {
+                    continue;
+                };
+                if cname == name {
+                    return Some(child);
+                }
+                if let Some(body) = decl.child_by_field_name("body") {
+                    let mut bc = body.walk();
+                    for member in body.named_children(&mut bc) {
+                        if matches!(
+                            member.kind(),
+                            "method_definition" | "method_signature" | "abstract_method_signature"
+                        ) && let Some(mname) = node_text_opt(member, source, "name")
+                            && format!("{cname}::{mname}") == name
+                        {
+                            return Some(member);
+                        }
+                    }
+                }
+            }
+            "lexical_declaration" => {
+                let mut dc = decl.walk();
+                for d in decl.named_children(&mut dc) {
+                    if d.kind() != "variable_declarator" {
+                        continue;
+                    }
+                    let Some(val) = d.child_by_field_name("value") else {
+                        continue;
+                    };
+                    if matches!(
+                        val.kind(),
+                        "arrow_function" | "function_expression" | "generator_function"
+                    ) && node_text_opt(d, source, "name").as_deref() == Some(name)
+                    {
+                        return Some(child);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn find_py_item_node<'t>(root: Node<'t>, source: &str, name: &str) -> Option<Node<'t>> {
+    let mut cursor = root.walk();
+    for child in root.named_children(&mut cursor) {
+        let decl = if child.kind() == "decorated_definition" {
+            match child.child_by_field_name("definition") {
+                Some(d) => d,
+                None => continue,
+            }
+        } else {
+            child
+        };
+        match decl.kind() {
+            "function_definition" => {
+                if node_text_opt(decl, source, "name").as_deref() == Some(name) {
+                    return Some(child);
+                }
+            }
+            "class_definition" => {
+                let Some(cname) = node_text_opt(decl, source, "name") else {
+                    continue;
+                };
+                if cname == name {
+                    return Some(child);
+                }
+                if let Some(body) = decl.child_by_field_name("body") {
+                    let mut bc = body.walk();
+                    for m_outer in body.named_children(&mut bc) {
+                        let m_decl = if m_outer.kind() == "decorated_definition" {
+                            match m_outer.child_by_field_name("definition") {
+                                Some(d) => d,
+                                None => continue,
+                            }
+                        } else {
+                            m_outer
+                        };
+                        if m_decl.kind() == "function_definition"
+                            && let Some(mname) = node_text_opt(m_decl, source, "name")
+                            && format!("{cname}::{mname}") == name
+                        {
+                            return Some(m_outer);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn find_go_item_node<'t>(root: Node<'t>, source: &str, name: &str) -> Option<Node<'t>> {
+    let mut cursor = root.walk();
+    for child in root.named_children(&mut cursor) {
+        match child.kind() {
+            "function_declaration" => {
+                if node_text_opt(child, source, "name").as_deref() == Some(name) {
+                    return Some(child);
+                }
+            }
+            "method_declaration" => {
+                if let Some(mname) = node_text_opt(child, source, "name") {
+                    let full = match go_receiver_type(child, source) {
+                        Some(r) => format!("{r}::{mname}"),
+                        None => mname,
+                    };
+                    if full == name {
+                        return Some(child);
+                    }
+                }
+            }
+            "type_declaration" => {
+                let mut tc = child.walk();
+                for spec in child
+                    .named_children(&mut tc)
+                    .filter(|c| matches!(c.kind(), "type_spec" | "type_alias"))
+                {
+                    if node_text_opt(spec, source, "name").as_deref() == Some(name) {
+                        return Some(spec);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn find_gd_item_node<'t>(root: Node<'t>, source: &str, name: &str) -> Option<Node<'t>> {
+    let mut cursor = root.walk();
+    for child in root.named_children(&mut cursor) {
+        match child.kind() {
+            "class_name_statement" | "function_definition" | "enum_definition" => {
+                if node_text_opt(child, source, "name").as_deref() == Some(name) {
+                    return Some(child);
+                }
+            }
+            "constructor_definition" if name == "_init" => return Some(child),
+            "class_definition" => {
+                let Some(cname) = node_text_opt(child, source, "name") else {
+                    continue;
+                };
+                if cname == name {
+                    return Some(child);
+                }
+                if let Some(body) = child.child_by_field_name("body") {
+                    let mut bc = body.walk();
+                    for member in body.named_children(&mut bc) {
+                        match member.kind() {
+                            "function_definition" => {
+                                if let Some(mname) = node_text_opt(member, source, "name")
+                                    && format!("{cname}::{mname}") == name
+                                {
+                                    return Some(member);
+                                }
+                            }
+                            "constructor_definition" if format!("{cname}::_init") == name => {
+                                return Some(member);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn item_is_public_in(node: Node<'_>, source: &str, lang: AstLanguage) -> bool {
+    match lang {
+        AstLanguage::Rust => rust_has_visibility(node),
+        AstLanguage::TypeScript | AstLanguage::Tsx | AstLanguage::JavaScript => {
+            if node.kind() == "export_statement" {
+                return true;
+            }
+            if matches!(
+                node.kind(),
+                "method_definition" | "method_signature" | "abstract_method_signature"
+            ) {
+                if ts_member_is_private(node, source) {
+                    return false;
+                }
+                // Check whether the enclosing class is exported
+                let mut cur = node.parent();
+                while let Some(p) = cur {
+                    if matches!(p.kind(), "class_declaration" | "abstract_class_declaration") {
+                        return p.parent().is_some_and(|gp| gp.kind() == "export_statement");
+                    }
+                    cur = p.parent();
+                }
+            }
+            false
+        }
+        AstLanguage::Python => {
+            let decl = if node.kind() == "decorated_definition" {
+                match node.child_by_field_name("definition") {
+                    Some(d) => d,
+                    None => return false,
+                }
+            } else {
+                node
+            };
+            let Some(name) = node_text_opt(decl, source, "name") else {
+                return false;
+            };
+            if name.starts_with('_') {
+                return false;
+            }
+            // If method inside class, parent class must also be public
+            let mut cur = node.parent();
+            while let Some(p) = cur {
+                if p.kind() == "class_definition" {
+                    return node_text_opt(p, source, "name").is_some_and(|cn| !cn.starts_with('_'));
+                }
+                cur = p.parent();
+            }
+            true
+        }
+        AstLanguage::Go => {
+            if node.kind() == "method_declaration" {
+                let m_pub = node_text_opt(node, source, "name").is_some_and(|n| go_is_exported(&n));
+                let r_pub = go_receiver_type(node, source)
+                    .map(|r| go_is_exported(&r))
+                    .unwrap_or(true);
+                return m_pub && r_pub;
+            }
+            node_text_opt(node, source, "name").is_some_and(|n| go_is_exported(&n))
+        }
+        AstLanguage::GdScript => {
+            if node.kind() == "constructor_definition" {
+                return false;
+            }
+            let Some(name) = node_text_opt(node, source, "name") else {
+                return false;
+            };
+            if name.starts_with('_') {
+                return false;
+            }
+            let mut cur = node.parent();
+            while let Some(p) = cur {
+                if p.kind() == "class_definition" {
+                    return node_text_opt(p, source, "name").is_some_and(|cn| !cn.starts_with('_'));
+                }
+                cur = p.parent();
+            }
+            true
+        }
+    }
+}
+
 fn node_text_opt(node: Node<'_>, source: &str, field: &str) -> Option<String> {
     node.child_by_field_name(field)
         .map(|n| node_text(n, source).to_string())
 }
 
-fn is_identifier(kind: &str) -> bool {
-    matches!(kind, "identifier" | "type_identifier" | "field_identifier")
+fn is_identifier_in(kind: &str, lang: AstLanguage) -> bool {
+    match lang {
+        AstLanguage::Rust => matches!(kind, "identifier" | "type_identifier" | "field_identifier"),
+        AstLanguage::TypeScript | AstLanguage::Tsx | AstLanguage::JavaScript => matches!(
+            kind,
+            "identifier"
+                | "type_identifier"
+                | "property_identifier"
+                | "private_property_identifier"
+                | "shorthand_property_identifier"
+                | "shorthand_property_identifier_pattern"
+        ),
+        AstLanguage::Python => kind == "identifier",
+        AstLanguage::Go => matches!(
+            kind,
+            "identifier" | "type_identifier" | "field_identifier" | "package_identifier"
+        ),
+        AstLanguage::GdScript => matches!(kind, "identifier" | "name"),
+    }
 }
 
 /// True if the node is the `name` node of an item declaration — not a reference.
-fn is_definition_name(node: Node<'_>) -> bool {
+fn is_definition_name_in(node: Node<'_>, lang: AstLanguage) -> bool {
     let Some(parent) = node.parent() else {
         return false;
     };
-    let item = matches!(
-        parent.kind(),
-        "function_item"
-            | "struct_item"
-            | "union_item"
-            | "enum_item"
-            | "trait_item"
-            | "mod_item"
-            | "const_item"
-            | "static_item"
-            | "type_item"
-            | "field_declaration"
-            | "enum_variant"
-    );
-    if !item {
-        return false;
+    match lang {
+        AstLanguage::Rust => {
+            let item = matches!(
+                parent.kind(),
+                "function_item"
+                    | "struct_item"
+                    | "union_item"
+                    | "enum_item"
+                    | "trait_item"
+                    | "mod_item"
+                    | "const_item"
+                    | "static_item"
+                    | "type_item"
+                    | "field_declaration"
+                    | "enum_variant"
+            );
+            item && parent
+                .child_by_field_name("name")
+                .is_some_and(|n| n.id() == node.id())
+        }
+        AstLanguage::TypeScript | AstLanguage::Tsx | AstLanguage::JavaScript => {
+            let by_name = matches!(
+                parent.kind(),
+                "function_declaration"
+                    | "generator_function_declaration"
+                    | "class_declaration"
+                    | "abstract_class_declaration"
+                    | "interface_declaration"
+                    | "enum_declaration"
+                    | "type_alias_declaration"
+                    | "internal_module"
+                    | "method_definition"
+                    | "method_signature"
+                    | "abstract_method_signature"
+                    | "public_field_definition"
+                    | "variable_declarator"
+                    | "enum_assignment"
+            ) && parent
+                .child_by_field_name("name")
+                .is_some_and(|n| n.id() == node.id());
+            let by_prop = parent.kind() == "field_definition"
+                && parent
+                    .child_by_field_name("property")
+                    .is_some_and(|n| n.id() == node.id());
+            by_name || by_prop
+        }
+        AstLanguage::Python => {
+            matches!(parent.kind(), "function_definition" | "class_definition")
+                && parent
+                    .child_by_field_name("name")
+                    .is_some_and(|n| n.id() == node.id())
+        }
+        AstLanguage::Go => {
+            matches!(
+                parent.kind(),
+                "function_declaration"
+                    | "method_declaration"
+                    | "type_spec"
+                    | "type_alias"
+                    | "field_declaration"
+                    | "method_elem"
+            ) && parent
+                .child_by_field_name("name")
+                .is_some_and(|n| n.id() == node.id())
+        }
+        AstLanguage::GdScript => {
+            let by_name = matches!(
+                parent.kind(),
+                "function_definition"
+                    | "class_definition"
+                    | "class_name_statement"
+                    | "enum_definition"
+                    | "variable_statement"
+                    | "const_statement"
+                    | "signal_statement"
+            ) && parent
+                .child_by_field_name("name")
+                .is_some_and(|n| n.id() == node.id());
+            let by_enum = parent.kind() == "enumerator"
+                && parent
+                    .child_by_field_name("left")
+                    .is_some_and(|n| n.id() == node.id());
+            by_name || by_enum
+        }
     }
-    parent
-        .child_by_field_name("name")
-        .map(|n| n.id() == node.id())
-        .unwrap_or(false)
 }
 
-fn collect_references(node: Node<'_>, source: &str, name: &str, out: &mut Vec<Reference>) {
-    if is_identifier(node.kind()) && node_text(node, source) == name && !is_definition_name(node) {
+fn collect_references_in(
+    node: Node<'_>,
+    source: &str,
+    name: &str,
+    lang: AstLanguage,
+    out: &mut Vec<Reference>,
+) {
+    if is_identifier_in(node.kind(), lang)
+        && node_text(node, source) == name
+        && !is_definition_name_in(node, lang)
+    {
         out.push(Reference {
             name: name.to_string(),
             range: range_of(node),
@@ -243,20 +1150,83 @@ fn collect_references(node: Node<'_>, source: &str, name: &str, out: &mut Vec<Re
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_references(child, source, name, out);
+        collect_references_in(child, source, name, lang, out);
     }
 }
 
 pub fn find_references(source: &str, name: &str) -> Result<Vec<Reference>, AstError> {
-    let tree = parse(source)?;
+    find_references_in(source, name, AstLanguage::Rust)
+}
+
+pub fn find_references_in(
+    source: &str,
+    name: &str,
+    lang: AstLanguage,
+) -> Result<Vec<Reference>, AstError> {
+    let tree = parse_in(source, lang)?;
     let mut out = Vec::new();
-    collect_references(tree.root_node(), source, name, &mut out);
+    collect_references_in(tree.root_node(), source, name, lang, &mut out);
     Ok(out)
 }
 
+fn collect_all_references_in(
+    node: Node<'_>,
+    source: &str,
+    lang: AstLanguage,
+    out: &mut Vec<Reference>,
+) {
+    if is_identifier_in(node.kind(), lang) && !is_definition_name_in(node, lang) {
+        let ident = node_text(node, source);
+        if !ident.is_empty() && ident != "_" {
+            out.push(Reference {
+                name: ident.to_string(),
+                range: range_of(node),
+            });
+        }
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_all_references_in(child, source, lang, out);
+    }
+}
+
+/// Single-pass extraction of all symbol definitions (with optional public contract
+/// hashes) and all non-definition identifier references in `source` (`T-15.2`).
+#[allow(clippy::type_complexity)]
+pub fn extract_file_index(
+    source: &str,
+    lang: AstLanguage,
+) -> Result<(Vec<(Symbol, Option<String>)>, Vec<Reference>), AstError> {
+    let tree = parse_in(source, lang)?;
+    let root = tree.root_node();
+    let symbols = collect_symbols_in(root, source, lang);
+    let mut indexed_symbols = Vec::with_capacity(symbols.len());
+    for sym in symbols {
+        let contract_hash = if sym.is_public {
+            find_item_node_in(root, source, &sym.name, lang)
+                .and_then(|n| canonical_signature_in(n, source, lang))
+                .map(|sig| crate::contract::hash_signature(&sig))
+        } else {
+            None
+        };
+        indexed_symbols.push((sym, contract_hash));
+    }
+    let mut refs = Vec::new();
+    collect_all_references_in(root, source, lang, &mut refs);
+    Ok((indexed_symbols, refs))
+}
+
 pub fn enclosing_symbol(source: &str, offset: usize) -> Result<Option<Symbol>, AstError> {
+    enclosing_symbol_in(source, offset, AstLanguage::Rust)
+}
+
+pub fn enclosing_symbol_in(
+    source: &str,
+    offset: usize,
+    lang: AstLanguage,
+) -> Result<Option<Symbol>, AstError> {
     let mut best: Option<Symbol> = None;
-    for symbol in list_symbols(source)? {
+    for symbol in list_symbols_in(source, lang)? {
         let contains = symbol.range.start_byte <= offset && offset < symbol.range.end_byte;
         if contains {
             let smaller = best
@@ -275,7 +1245,11 @@ pub fn enclosing_symbol(source: &str, offset: usize) -> Result<Option<Symbol>, A
 }
 
 pub fn ast_boundaries(source: &str) -> Result<Vec<Range>, AstError> {
-    let tree = parse(source)?;
+    ast_boundaries_in(source, AstLanguage::Rust)
+}
+
+pub fn ast_boundaries_in(source: &str, lang: AstLanguage) -> Result<Vec<Range>, AstError> {
+    let tree = parse_in(source, lang)?;
     let root = tree.root_node();
     let mut out = Vec::new();
     let mut cursor = root.walk();
@@ -289,7 +1263,12 @@ pub fn ast_boundaries(source: &str) -> Result<Vec<Range>, AstError> {
 /// node (tree-sitter recovers on its own, so broken syntax appears as a node,
 /// not as a parse `Err`). Used by the commit preflight (T-2.4).
 pub fn check_syntax(source: &str) -> Result<(), SyntaxError> {
-    let tree = parse(source).map_err(|e| SyntaxError {
+    check_syntax_in(source, AstLanguage::Rust)
+}
+
+/// Check syntax for `lang`: `Err(SyntaxError)` when the AST contains an `ERROR`/`MISSING` node.
+pub fn check_syntax_in(source: &str, lang: AstLanguage) -> Result<(), SyntaxError> {
+    let tree = parse_in(source, lang).map_err(|e| SyntaxError {
         message: e.to_string(),
         start_byte: 0,
         end_byte: 0,
@@ -323,22 +1302,27 @@ fn first_syntax_error(node: Node<'_>) -> Option<SyntaxError> {
     None
 }
 
-/// Public contract hash for a single symbol (D24 #3), distinguishing
+/// Public contract hash for a single Rust symbol (D24 #3), distinguishing
 /// public/private/not-found.
-///
-/// - `Public(hash)` when a `pub` symbol is found.
-/// - `NonPublic` when the symbol exists but is not `pub`.
-/// - `NotFound` when the symbol does not exist (or its kind has no contract).
-/// - `Err` when the source cannot be parsed into an AST.
 pub fn public_contract_hash_detail(source: &str, symbol: &str) -> Result<ContractHash, AstError> {
-    let tree = parse(source)?;
-    let Some(node) = find_item_node(tree.root_node(), source, symbol) else {
+    public_contract_hash_detail_in(source, symbol, AstLanguage::Rust)
+}
+
+/// Public contract hash for a single symbol in `lang` (`D24 #3`, `D37`),
+/// distinguishing public/private/not-found.
+pub fn public_contract_hash_detail_in(
+    source: &str,
+    symbol: &str,
+    lang: AstLanguage,
+) -> Result<ContractHash, AstError> {
+    let tree = parse_in(source, lang)?;
+    let Some(node) = find_item_node_in(tree.root_node(), source, symbol, lang) else {
         return Ok(ContractHash::NotFound);
     };
-    if !has_visibility(node) {
+    if !item_is_public_in(node, source, lang) {
         return Ok(ContractHash::NonPublic);
     }
-    match canonical_signature(node, source) {
+    match canonical_signature_in(node, source, lang) {
         Some(canonical) => Ok(ContractHash::Public(crate::contract::hash_signature(
             &canonical,
         ))),
@@ -346,10 +1330,21 @@ pub fn public_contract_hash_detail(source: &str, symbol: &str) -> Result<Contrac
     }
 }
 
-/// Shorthand version: `Some(hash)` only when a public symbol exists.
+/// Shorthand version (Rust): `Some(hash)` only when a public symbol exists.
 pub fn public_contract_hash(source: &str, symbol: &str) -> Result<Option<String>, AstError> {
-    Ok(match public_contract_hash_detail(source, symbol)? {
-        ContractHash::Public(h) => Some(h),
-        ContractHash::NonPublic | ContractHash::NotFound => None,
-    })
+    public_contract_hash_in(source, symbol, AstLanguage::Rust)
+}
+
+/// Shorthand version in `lang`: `Some(hash)` only when a public symbol exists.
+pub fn public_contract_hash_in(
+    source: &str,
+    symbol: &str,
+    lang: AstLanguage,
+) -> Result<Option<String>, AstError> {
+    Ok(
+        match public_contract_hash_detail_in(source, symbol, lang)? {
+            ContractHash::Public(h) => Some(h),
+            ContractHash::NonPublic | ContractHash::NotFound => None,
+        },
+    )
 }

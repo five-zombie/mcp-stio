@@ -95,6 +95,16 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "session_ticket_create_delegate",
         sql: include_str!("migrations/0017_session_ticket_create_delegate.sql"),
     },
+    Migration {
+        version: 18,
+        name: "symbol_index",
+        sql: include_str!("migrations/0018_symbol_index.sql"),
+    },
+    Migration {
+        version: 19,
+        name: "workspace_symbol_source_lsp",
+        sql: include_str!("migrations/0019_workspace_symbol_source_lsp.sql"),
+    },
 ];
 
 pub struct Migration {
@@ -350,18 +360,18 @@ mod tests {
 
         let db = Db::open(&db_path).unwrap();
 
-        // first migration: applied 17, no backup (new DB)
+        let expected_latest = MIGRATIONS.len() as u32;
         let r1 = migrate(&db, &db_path, &backup_dir, 1_796_342_400_000).unwrap();
-        assert_eq!(r1.applied, 17);
+        assert_eq!(r1.applied, expected_latest);
         assert_eq!(r1.from_version, 0);
-        assert_eq!(r1.to_version, 17);
+        assert_eq!(r1.to_version, expected_latest);
         assert_eq!(r1.backup_path, None);
 
         // idempotent: second run does nothing
         let r2 = migrate(&db, &db_path, &backup_dir, 1_796_342_400_001).unwrap();
         assert_eq!(r2.applied, 0);
-        assert_eq!(r2.from_version, 17);
-        assert_eq!(r2.to_version, 17);
+        assert_eq!(r2.from_version, expected_latest);
+        assert_eq!(r2.to_version, expected_latest);
 
         // fresh DB has no default workspace
         let ws_count = db
@@ -467,9 +477,10 @@ mod tests {
         .unwrap();
 
         let rep = migrate(&db, &db_path, &backup_dir, 20).unwrap();
+        let expected_latest = MIGRATIONS.len() as u32;
         assert_eq!(rep.from_version, 10);
-        assert_eq!(rep.to_version, 17);
-        assert_eq!(rep.applied, 7);
+        assert_eq!(rep.to_version, expected_latest);
+        assert_eq!(rep.applied, expected_latest - 10);
 
         let scopes = db
             .query_str("SELECT scopes_json FROM api_tokens WHERE id = 'tok_old';")

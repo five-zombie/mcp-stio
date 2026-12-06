@@ -14,6 +14,7 @@ pub mod mcp_sessions;
 pub mod operations;
 pub mod plans;
 pub mod secrets;
+pub mod symbol_index;
 pub mod tickets;
 pub mod tunnels;
 pub mod upstreams;

@@ -1,0 +1,622 @@
+//! Incremental cross-file workspace symbol & reference index (`T-15.2` / `D37`).
+//!
+//! Stores per-file AST symbol definitions (`workspace_symbols`) and identifier
+//! references (`workspace_symbol_refs`) in SQLite, updated incrementally on
+//! `buffer.commit` and synchronized lazily on cross-file symbol queries.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::Path;
+use std::time::UNIX_EPOCH;
+
+use mcp_studio_ast_engine::{AstLanguage, extract_file_index};
+use rusqlite::{Connection, params};
+
+use crate::db::{DbError, map_sql_err};
+
+fn sql_err(e: rusqlite::Error) -> DbError {
+    map_sql_err(e, "symbol_index")
+}
+
+const MAX_INDEXABLE_FILE_BYTES: u64 = 1024 * 1024; // 1 MiB cap per source file
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexedSymbol {
+    pub path: String,
+    pub language: String,
+    pub name: String,
+    pub kind: String,
+    pub is_public: bool,
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub contract_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexedReference {
+    pub path: String,
+    pub symbol_name: String,
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub line: usize,
+    pub column: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IndexSyncStats {
+    pub files_scanned: usize,
+    pub files_reindexed: usize,
+    pub files_removed: usize,
+    pub indexed_files: usize,
+    pub total_symbols: usize,
+    pub total_references: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IndexStats {
+    pub indexed_files: usize,
+    pub total_symbols: usize,
+    pub total_references: usize,
+}
+
+/// Extract file modification timestamp in milliseconds since Unix epoch (`0` if unavailable).
+pub fn file_mtime_ms(path: &Path) -> i64 {
+    fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Remove all indexed symbols, references, and metadata for a single relative file path.
+pub fn remove_file(conn: &Connection, workspace_id: &str, rel_path: &str) -> Result<(), DbError> {
+    conn.execute(
+        "DELETE FROM workspace_symbols WHERE workspace_id = ?1 AND path = ?2",
+        params![workspace_id, rel_path],
+    )
+    .map_err(sql_err)?;
+    conn.execute(
+        "DELETE FROM workspace_symbol_refs WHERE workspace_id = ?1 AND path = ?2",
+        params![workspace_id, rel_path],
+    )
+    .map_err(sql_err)?;
+    conn.execute(
+        "DELETE FROM workspace_symbol_index_files WHERE workspace_id = ?1 AND path = ?2",
+        params![workspace_id, rel_path],
+    )
+    .map_err(sql_err)?;
+    Ok(())
+}
+
+/// Incrementally re-index a single source file into `workspace_symbols` and
+/// `workspace_symbol_refs`. Unsupported file extensions are removed cleanly.
+pub fn reindex_file(
+    conn: &Connection,
+    workspace_id: &str,
+    rel_path: &str,
+    source: &str,
+    mtime_ms: i64,
+    now_ms: i64,
+) -> Result<(usize, usize), DbError> {
+    let Some(lang) = AstLanguage::from_path(rel_path) else {
+        remove_file(conn, workspace_id, rel_path)?;
+        return Ok((0, 0));
+    };
+
+    let Ok((symbols, refs)) = extract_file_index(source, lang) else {
+        // Keep previous index intact if AST parsing fails unexpectedly.
+        return Ok((0, 0));
+    };
+
+    let sp = conn.unchecked_transaction().map_err(sql_err)?;
+    sp.execute(
+        "DELETE FROM workspace_symbols WHERE workspace_id = ?1 AND path = ?2",
+        params![workspace_id, rel_path],
+    )
+    .map_err(sql_err)?;
+    sp.execute(
+        "DELETE FROM workspace_symbol_refs WHERE workspace_id = ?1 AND path = ?2",
+        params![workspace_id, rel_path],
+    )
+    .map_err(sql_err)?;
+
+    let lang_str = lang.as_str();
+    let mut sym_count = 0usize;
+    {
+        let mut stmt = sp
+            .prepare(
+                "INSERT OR REPLACE INTO workspace_symbols (
+                    workspace_id, path, language, name, kind, is_public,
+                    start_byte, end_byte, start_line, end_line, contract_hash,
+                    file_mtime_ms, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            )
+            .map_err(sql_err)?;
+        for (sym, contract_hash) in &symbols {
+            stmt.execute(params![
+                workspace_id,
+                rel_path,
+                lang_str,
+                sym.name,
+                sym.kind.as_str(),
+                if sym.is_public { 1 } else { 0 },
+                sym.range.start_byte as i64,
+                sym.range.end_byte as i64,
+                (sym.range.start.row + 1) as i64,
+                (sym.range.end.row + 1) as i64,
+                contract_hash,
+                mtime_ms,
+                now_ms,
+            ])
+            .map_err(sql_err)?;
+            sym_count += 1;
+        }
+    }
+
+    let mut ref_count = 0usize;
+    {
+        let mut stmt = sp
+            .prepare(
+                "INSERT OR REPLACE INTO workspace_symbol_refs (
+                    workspace_id, path, symbol_name, start_byte, end_byte, line, column, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )
+            .map_err(sql_err)?;
+        for r in &refs {
+            stmt.execute(params![
+                workspace_id,
+                rel_path,
+                r.name,
+                r.range.start_byte as i64,
+                r.range.end_byte as i64,
+                (r.range.start.row + 1) as i64,
+                (r.range.start.column + 1) as i64,
+                now_ms,
+            ])
+            .map_err(sql_err)?;
+            ref_count += 1;
+        }
+    }
+
+    sp.execute(
+        "INSERT OR REPLACE INTO workspace_symbol_index_files (
+            workspace_id, path, language, file_mtime_ms, indexed_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![workspace_id, rel_path, lang_str, mtime_ms, now_ms],
+    )
+    .map_err(sql_err)?;
+    sp.commit().map_err(sql_err)?;
+
+    Ok((sym_count, ref_count))
+}
+
+fn should_skip_dir(name: &str, ignored_paths: &[String]) -> bool {
+    if matches!(
+        name,
+        ".git"
+            | ".knowledges"
+            | ".knl-data"
+            | "target"
+            | "node_modules"
+            | "__pycache__"
+            | ".venv"
+            | "venv"
+    ) {
+        return true;
+    }
+    if name.starts_with('.') {
+        return true;
+    }
+    ignored_paths.iter().any(|ig| ig.trim_matches('/') == name)
+}
+
+fn walk_supported_files(
+    root: &Path,
+    cur: &Path,
+    ignored_paths: &[String],
+    out: &mut Vec<(String, i64)>,
+) {
+    let Ok(entries) = fs::read_dir(cur) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if ft.is_dir() {
+            if should_skip_dir(&name_str, ignored_paths) {
+                continue;
+            }
+            walk_supported_files(root, &path, ignored_paths, out);
+        } else if ft.is_file() {
+            let Ok(rel) = path.strip_prefix(root) else {
+                continue;
+            };
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if ignored_paths.iter().any(|ig| {
+                let norm = ig.trim_matches('/');
+                !norm.is_empty() && (rel_str == norm || rel_str.starts_with(&format!("{norm}/")))
+            }) {
+                continue;
+            }
+            if !AstLanguage::is_supported_path(&rel_str) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.len() > MAX_INDEXABLE_FILE_BYTES {
+                continue;
+            }
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            out.push((rel_str, mtime));
+        }
+    }
+}
+
+/// Synchronize the workspace symbol index with files on disk under `project_dir`,
+/// re-indexing only new or modified files and removing deleted ones.
+pub fn sync_workspace_index(
+    conn: &Connection,
+    workspace_id: &str,
+    project_dir: &Path,
+    ignored_paths: &[String],
+    now_ms: i64,
+) -> Result<IndexSyncStats, DbError> {
+    let mut disk_files = Vec::new();
+    if project_dir.is_dir() {
+        walk_supported_files(project_dir, project_dir, ignored_paths, &mut disk_files);
+    }
+    disk_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut indexed_map: HashMap<String, i64> = HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT path, file_mtime_ms FROM workspace_symbol_index_files WHERE workspace_id = ?1",
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map(params![workspace_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })
+            .map_err(sql_err)?;
+        for row in rows {
+            let (p, m) = row.map_err(sql_err)?;
+            indexed_map.insert(p, m);
+        }
+    }
+
+    let mut stats = IndexSyncStats {
+        files_scanned: disk_files.len(),
+        ..Default::default()
+    };
+    let mut seen_paths = HashSet::with_capacity(disk_files.len());
+
+    for (rel_path, mtime) in &disk_files {
+        seen_paths.insert(rel_path.clone());
+        let needs_reindex = match indexed_map.get(rel_path) {
+            Some(&prev_mtime) => prev_mtime != *mtime || *mtime == 0,
+            None => true,
+        };
+        if needs_reindex {
+            let abs = project_dir.join(rel_path);
+            if let Ok(content) = fs::read_to_string(&abs) {
+                reindex_file(conn, workspace_id, rel_path, &content, *mtime, now_ms)?;
+                stats.files_reindexed += 1;
+            }
+        }
+    }
+
+    for stale_path in indexed_map.keys() {
+        if !seen_paths.contains(stale_path) {
+            remove_file(conn, workspace_id, stale_path)?;
+            stats.files_removed += 1;
+        }
+    }
+
+    let totals = index_stats(conn, workspace_id)?;
+    stats.indexed_files = totals.indexed_files;
+    stats.total_symbols = totals.total_symbols;
+    stats.total_references = totals.total_references;
+    Ok(stats)
+}
+
+/// Summary counts of indexed files, symbols, and references for a workspace.
+pub fn index_stats(conn: &Connection, workspace_id: &str) -> Result<IndexStats, DbError> {
+    let indexed_files: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM workspace_symbol_index_files WHERE workspace_id = ?1",
+            params![workspace_id],
+            |r| r.get(0),
+        )
+        .map_err(sql_err)?;
+    let total_symbols: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM workspace_symbols WHERE workspace_id = ?1",
+            params![workspace_id],
+            |r| r.get(0),
+        )
+        .map_err(sql_err)?;
+    let total_references: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM workspace_symbol_refs WHERE workspace_id = ?1",
+            params![workspace_id],
+            |r| r.get(0),
+        )
+        .map_err(sql_err)?;
+    Ok(IndexStats {
+        indexed_files: indexed_files.max(0) as usize,
+        total_symbols: total_symbols.max(0) as usize,
+        total_references: total_references.max(0) as usize,
+    })
+}
+
+/// Query indexed symbol definitions across the workspace (or restricted to `path_filter`).
+pub fn find_definitions(
+    conn: &Connection,
+    workspace_id: &str,
+    name: &str,
+    path_filter: Option<&str>,
+) -> Result<Vec<IndexedSymbol>, DbError> {
+    let mut out = Vec::new();
+    let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<IndexedSymbol> {
+        Ok(IndexedSymbol {
+            path: r.get(0)?,
+            language: r.get(1)?,
+            name: r.get(2)?,
+            kind: r.get(3)?,
+            is_public: r.get::<_, i64>(4)? != 0,
+            start_byte: r.get::<_, i64>(5)?.max(0) as usize,
+            end_byte: r.get::<_, i64>(6)?.max(0) as usize,
+            start_line: r.get::<_, i64>(7)?.max(1) as usize,
+            end_line: r.get::<_, i64>(8)?.max(1) as usize,
+            contract_hash: r.get(9)?,
+        })
+    };
+
+    if let Some(p) = path_filter {
+        let mut stmt = conn
+            .prepare(
+                "SELECT path, language, name, kind, is_public, start_byte, end_byte,
+                        start_line, end_line, contract_hash
+                 FROM workspace_symbols
+                 WHERE workspace_id = ?1 AND name = ?2 AND path = ?3
+                 ORDER BY path ASC, start_byte ASC",
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map(params![workspace_id, name, p], map_row)
+            .map_err(sql_err)?;
+        for r in rows {
+            out.push(r.map_err(sql_err)?);
+        }
+    } else {
+        let mut stmt = conn
+            .prepare(
+                "SELECT path, language, name, kind, is_public, start_byte, end_byte,
+                        start_line, end_line, contract_hash
+                 FROM workspace_symbols
+                 WHERE workspace_id = ?1 AND name = ?2
+                 ORDER BY path ASC, start_byte ASC",
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map(params![workspace_id, name], map_row)
+            .map_err(sql_err)?;
+        for r in rows {
+            out.push(r.map_err(sql_err)?);
+        }
+    }
+    Ok(out)
+}
+
+/// Query indexed symbol references across the workspace (or restricted to `path_filter`).
+/// Qualified symbol names like `Type::method` automatically query the leaf identifier `method`.
+pub fn find_references(
+    conn: &Connection,
+    workspace_id: &str,
+    symbol_name: &str,
+    path_filter: Option<&str>,
+) -> Result<Vec<IndexedReference>, DbError> {
+    let leaf = symbol_name.rsplit("::").next().unwrap_or(symbol_name);
+    let mut out = Vec::new();
+    let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<IndexedReference> {
+        Ok(IndexedReference {
+            path: r.get(0)?,
+            symbol_name: r.get(1)?,
+            start_byte: r.get::<_, i64>(2)?.max(0) as usize,
+            end_byte: r.get::<_, i64>(3)?.max(0) as usize,
+            line: r.get::<_, i64>(4)?.max(1) as usize,
+            column: r.get::<_, i64>(5)?.max(1) as usize,
+        })
+    };
+
+    if let Some(p) = path_filter {
+        let mut stmt = conn
+            .prepare(
+                "SELECT path, symbol_name, start_byte, end_byte, line, column
+                 FROM workspace_symbol_refs
+                 WHERE workspace_id = ?1 AND symbol_name = ?2 AND path = ?3
+                 ORDER BY path ASC, start_byte ASC",
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map(params![workspace_id, leaf, p], map_row)
+            .map_err(sql_err)?;
+        for r in rows {
+            out.push(r.map_err(sql_err)?);
+        }
+    } else {
+        let mut stmt = conn
+            .prepare(
+                "SELECT path, symbol_name, start_byte, end_byte, line, column
+                 FROM workspace_symbol_refs
+                 WHERE workspace_id = ?1 AND symbol_name = ?2
+                 ORDER BY path ASC, start_byte ASC",
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map(params![workspace_id, leaf], map_row)
+            .map_err(sql_err)?;
+        for r in rows {
+            out.push(r.map_err(sql_err)?);
+        }
+    }
+    Ok(out)
+}
+
+/// List all indexed symbols in a single relative path.
+pub fn list_file_symbols(
+    conn: &Connection,
+    workspace_id: &str,
+    rel_path: &str,
+) -> Result<Vec<IndexedSymbol>, DbError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT path, language, name, kind, is_public, start_byte, end_byte,
+                    start_line, end_line, contract_hash
+             FROM workspace_symbols
+             WHERE workspace_id = ?1 AND path = ?2
+             ORDER BY start_byte ASC",
+        )
+        .map_err(sql_err)?;
+    let rows = stmt
+        .query_map(params![workspace_id, rel_path], |r| {
+            Ok(IndexedSymbol {
+                path: r.get(0)?,
+                language: r.get(1)?,
+                name: r.get(2)?,
+                kind: r.get(3)?,
+                is_public: r.get::<_, i64>(4)? != 0,
+                start_byte: r.get::<_, i64>(5)?.max(0) as usize,
+                end_byte: r.get::<_, i64>(6)?.max(0) as usize,
+                start_line: r.get::<_, i64>(7)?.max(1) as usize,
+                end_line: r.get::<_, i64>(8)?.max(1) as usize,
+                contract_hash: r.get(9)?,
+            })
+        })
+        .map_err(sql_err)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(sql_err)?);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{Db, migrate, seed_dev_workspace};
+    use crate::tickets::DEFAULT_WORKSPACE;
+
+    fn setup_db() -> (std::path::PathBuf, Db) {
+        let dir = std::env::temp_dir().join(format!(
+            "mcp_studio_symidx_{}_{}",
+            std::process::id(),
+            crate::tickets::new_id("sym")
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("test.db");
+        let db = Db::open(&db_path).unwrap();
+        migrate(&db, &db_path, &dir.join("bak"), 100).unwrap();
+        seed_dev_workspace(db.conn()).unwrap();
+        (dir, db)
+    }
+
+    #[test]
+    fn incremental_cross_file_index_tracks_multilang_symbols_refs_and_deletes() {
+        let (dir, db) = setup_db();
+        let proj = dir.join("proj");
+        std::fs::create_dir_all(proj.join("src")).unwrap();
+        std::fs::create_dir_all(proj.join("scripts")).unwrap();
+
+        std::fs::write(
+            proj.join("src/math.rs"),
+            "pub fn compute_tax(amount: i64) -> i64 { amount / 10 }
+",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("src/checkout.rs"),
+            "use crate::math::compute_tax;
+pub fn total(x: i64) -> i64 { x + compute_tax(x) }
+",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("scripts/player.gd"),
+            "class_name Player
+func heal(hp: int) -> int:
+	return hp + 10
+",
+        )
+        .unwrap();
+
+        let stats1 = sync_workspace_index(db.conn(), DEFAULT_WORKSPACE, &proj, &[], 1_000).unwrap();
+        assert_eq!(stats1.files_scanned, 3);
+        assert_eq!(stats1.files_reindexed, 3);
+        assert_eq!(stats1.indexed_files, 3);
+
+        let defs = find_definitions(db.conn(), DEFAULT_WORKSPACE, "compute_tax", None).unwrap();
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0].path, "src/math.rs");
+        assert!(defs[0].is_public);
+        assert!(defs[0].contract_hash.is_some());
+
+        let gd_defs = find_definitions(db.conn(), DEFAULT_WORKSPACE, "heal", None).unwrap();
+        assert_eq!(gd_defs.len(), 1);
+        assert_eq!(gd_defs[0].language, "gdscript");
+
+        let refs = find_references(db.conn(), DEFAULT_WORKSPACE, "compute_tax", None).unwrap();
+        assert_eq!(refs.len(), 2);
+        assert!(refs.iter().all(|r| r.path == "src/checkout.rs"));
+
+        // Incremental reindex on single file update
+        let updated_src = "pub fn compute_tax(amount: i64) -> i64 { amount / 5 }
+pub fn extra() {}
+";
+        std::fs::write(proj.join("src/math.rs"), updated_src).unwrap();
+        reindex_file(
+            db.conn(),
+            DEFAULT_WORKSPACE,
+            "src/math.rs",
+            updated_src,
+            2_000,
+            2_000,
+        )
+        .unwrap();
+        assert_eq!(
+            find_definitions(db.conn(), DEFAULT_WORKSPACE, "extra", None)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Removing a file removes its symbols & references
+        std::fs::remove_file(proj.join("src/checkout.rs")).unwrap();
+        let stats2 = sync_workspace_index(db.conn(), DEFAULT_WORKSPACE, &proj, &[], 3_000).unwrap();
+        assert_eq!(stats2.files_removed, 1);
+        assert!(
+            find_references(db.conn(), DEFAULT_WORKSPACE, "compute_tax", None)
+                .unwrap()
+                .is_empty()
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

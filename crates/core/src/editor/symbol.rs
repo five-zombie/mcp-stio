@@ -9,7 +9,9 @@
 
 use std::fmt;
 
-use mcp_studio_ast_engine::{Symbol, definition_name_range, find_references, list_symbols};
+use mcp_studio_ast_engine::{
+    AstLanguage, Symbol, definition_name_range_in, find_references_in, list_symbols_in,
+};
 
 use super::stitcher::BlockEdit;
 
@@ -65,9 +67,13 @@ fn search_name(name: &str) -> &str {
     name.rsplit("::").next().unwrap_or(name)
 }
 
-/// An exact-name symbol that is unique in the file.
-fn resolve_unique(trunk: &str, symbol: &str) -> Result<Symbol, SymbolEditError> {
-    let matches: Vec<Symbol> = list_symbols(trunk)
+/// An exact-name symbol that is unique in the file for `lang`.
+fn resolve_unique_in(
+    trunk: &str,
+    symbol: &str,
+    lang: AstLanguage,
+) -> Result<Symbol, SymbolEditError> {
+    let matches: Vec<Symbol> = list_symbols_in(trunk, lang)
         .map_err(ast)?
         .into_iter()
         .filter(|s| s.name == symbol)
@@ -86,66 +92,247 @@ fn resolve_unique(trunk: &str, symbol: &str) -> Result<Symbol, SymbolEditError> 
     }
 }
 
-fn is_identifier(s: &str) -> bool {
+fn is_identifier_in(s: &str, lang: AstLanguage) -> bool {
     let mut chars = s.chars();
-    match chars.next() {
-        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
-        _ => return false,
+    let first_ok = match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => true,
+        Some('$')
+            if matches!(
+                lang,
+                AstLanguage::TypeScript | AstLanguage::Tsx | AstLanguage::JavaScript
+            ) =>
+        {
+            true
+        }
+        _ => false,
+    };
+    if !first_ok {
+        return false;
     }
-    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    chars.all(|c| {
+        c.is_ascii_alphanumeric()
+            || c == '_'
+            || (c == '$'
+                && matches!(
+                    lang,
+                    AstLanguage::TypeScript | AstLanguage::Tsx | AstLanguage::JavaScript
+                ))
+    })
 }
 
-fn is_keyword(s: &str) -> bool {
-    matches!(
-        s,
-        "as" | "async"
-            | "await"
-            | "break"
-            | "const"
-            | "continue"
-            | "crate"
-            | "dyn"
-            | "else"
-            | "enum"
-            | "extern"
-            | "false"
-            | "fn"
-            | "for"
-            | "if"
-            | "impl"
-            | "in"
-            | "let"
-            | "loop"
-            | "match"
-            | "mod"
-            | "move"
-            | "mut"
-            | "pub"
-            | "ref"
-            | "return"
-            | "self"
-            | "Self"
-            | "static"
-            | "struct"
-            | "super"
-            | "trait"
-            | "true"
-            | "type"
-            | "unsafe"
-            | "use"
-            | "where"
-            | "while"
-    )
+fn is_keyword_in(s: &str, lang: AstLanguage) -> bool {
+    match lang {
+        AstLanguage::Rust => matches!(
+            s,
+            "as" | "async"
+                | "await"
+                | "break"
+                | "const"
+                | "continue"
+                | "crate"
+                | "dyn"
+                | "else"
+                | "enum"
+                | "extern"
+                | "false"
+                | "fn"
+                | "for"
+                | "if"
+                | "impl"
+                | "in"
+                | "let"
+                | "loop"
+                | "match"
+                | "mod"
+                | "move"
+                | "mut"
+                | "pub"
+                | "ref"
+                | "return"
+                | "self"
+                | "Self"
+                | "static"
+                | "struct"
+                | "super"
+                | "trait"
+                | "true"
+                | "type"
+                | "unsafe"
+                | "use"
+                | "where"
+                | "while"
+        ),
+        AstLanguage::TypeScript | AstLanguage::Tsx | AstLanguage::JavaScript => matches!(
+            s,
+            "break"
+                | "case"
+                | "catch"
+                | "class"
+                | "const"
+                | "continue"
+                | "debugger"
+                | "default"
+                | "delete"
+                | "do"
+                | "else"
+                | "enum"
+                | "export"
+                | "extends"
+                | "false"
+                | "finally"
+                | "for"
+                | "function"
+                | "if"
+                | "import"
+                | "in"
+                | "instanceof"
+                | "interface"
+                | "let"
+                | "new"
+                | "null"
+                | "return"
+                | "super"
+                | "switch"
+                | "this"
+                | "throw"
+                | "true"
+                | "try"
+                | "type"
+                | "typeof"
+                | "var"
+                | "void"
+                | "while"
+                | "with"
+                | "yield"
+        ),
+        AstLanguage::Python => matches!(
+            s,
+            "False"
+                | "None"
+                | "True"
+                | "and"
+                | "as"
+                | "assert"
+                | "async"
+                | "await"
+                | "break"
+                | "class"
+                | "continue"
+                | "def"
+                | "del"
+                | "elif"
+                | "else"
+                | "except"
+                | "finally"
+                | "for"
+                | "from"
+                | "global"
+                | "if"
+                | "import"
+                | "in"
+                | "is"
+                | "lambda"
+                | "nonlocal"
+                | "not"
+                | "or"
+                | "pass"
+                | "raise"
+                | "return"
+                | "try"
+                | "while"
+                | "with"
+                | "yield"
+        ),
+        AstLanguage::Go => matches!(
+            s,
+            "break"
+                | "case"
+                | "chan"
+                | "const"
+                | "continue"
+                | "default"
+                | "defer"
+                | "else"
+                | "fallthrough"
+                | "for"
+                | "func"
+                | "go"
+                | "goto"
+                | "if"
+                | "import"
+                | "interface"
+                | "map"
+                | "package"
+                | "range"
+                | "return"
+                | "select"
+                | "struct"
+                | "switch"
+                | "type"
+                | "var"
+        ),
+        AstLanguage::GdScript => matches!(
+            s,
+            "and"
+                | "as"
+                | "assert"
+                | "await"
+                | "break"
+                | "breakpoint"
+                | "class"
+                | "class_name"
+                | "const"
+                | "continue"
+                | "elif"
+                | "else"
+                | "enum"
+                | "extends"
+                | "false"
+                | "for"
+                | "func"
+                | "if"
+                | "in"
+                | "is"
+                | "match"
+                | "namespace"
+                | "not"
+                | "null"
+                | "or"
+                | "pass"
+                | "preload"
+                | "return"
+                | "self"
+                | "signal"
+                | "static"
+                | "super"
+                | "true"
+                | "var"
+                | "void"
+                | "while"
+                | "yield"
+        ),
+    }
 }
 
-/// Replace the entire contents of unit `symbol` with `new_content`.
+/// Replace the entire contents of Rust unit `symbol` with `new_content`.
 pub fn plan_replace(
     trunk: &str,
     symbol: &str,
     new_content: &str,
     ticket: &str,
 ) -> Result<BlockEdit, SymbolEditError> {
-    let def = resolve_unique(trunk, symbol)?;
+    plan_replace_in(trunk, symbol, new_content, ticket, AstLanguage::Rust)
+}
+
+/// Replace the entire contents of unit `symbol` in `lang` with `new_content`.
+pub fn plan_replace_in(
+    trunk: &str,
+    symbol: &str,
+    new_content: &str,
+    ticket: &str,
+    lang: AstLanguage,
+) -> Result<BlockEdit, SymbolEditError> {
+    let def = resolve_unique_in(trunk, symbol, lang)?;
     Ok(BlockEdit {
         ticket_id: ticket.to_string(),
         block: unit_key(&def.name),
@@ -155,7 +342,7 @@ pub fn plan_replace(
     })
 }
 
-/// Insert `text` immediately before/after unit `symbol`.
+/// Insert `text` immediately before/after Rust unit `symbol`.
 pub fn plan_insert(
     trunk: &str,
     symbol: &str,
@@ -163,7 +350,19 @@ pub fn plan_insert(
     text: &str,
     ticket: &str,
 ) -> Result<BlockEdit, SymbolEditError> {
-    let def = resolve_unique(trunk, symbol)?;
+    plan_insert_in(trunk, symbol, position, text, ticket, AstLanguage::Rust)
+}
+
+/// Insert `text` immediately before/after unit `symbol` in `lang`.
+pub fn plan_insert_in(
+    trunk: &str,
+    symbol: &str,
+    position: InsertPosition,
+    text: &str,
+    ticket: &str,
+    lang: AstLanguage,
+) -> Result<BlockEdit, SymbolEditError> {
+    let def = resolve_unique_in(trunk, symbol, lang)?;
     let (offset, marker) = match position {
         InsertPosition::Before => (def.range.start_byte, "pre"),
         InsertPosition::After => (def.range.end_byte, "post"),
@@ -177,15 +376,26 @@ pub fn plan_insert(
     })
 }
 
-/// Delete unit `symbol`; rejected if still referenced unless `force` is set.
+/// Delete Rust unit `symbol`; rejected if still referenced unless `force` is set.
 pub fn plan_delete(
     trunk: &str,
     symbol: &str,
     force: bool,
     ticket: &str,
 ) -> Result<BlockEdit, SymbolEditError> {
-    let def = resolve_unique(trunk, symbol)?;
-    let refs = find_references(trunk, search_name(&def.name)).map_err(ast)?;
+    plan_delete_in(trunk, symbol, force, ticket, AstLanguage::Rust)
+}
+
+/// Delete unit `symbol` in `lang`; rejected if still referenced unless `force` is set.
+pub fn plan_delete_in(
+    trunk: &str,
+    symbol: &str,
+    force: bool,
+    ticket: &str,
+    lang: AstLanguage,
+) -> Result<BlockEdit, SymbolEditError> {
+    let def = resolve_unique_in(trunk, symbol, lang)?;
+    let refs = find_references_in(trunk, search_name(&def.name), lang).map_err(ast)?;
     if !refs.is_empty() && !force {
         return Err(SymbolEditError::ReferencesExist {
             symbol: symbol.to_string(),
@@ -201,7 +411,7 @@ pub fn plan_delete(
     })
 }
 
-/// Rename definition `old` → `new` and update all of its references. Rejects
+/// Rename Rust definition `old` → `new` and update all of its references. Rejects
 /// an invalid/keyword name or an ambiguous symbol.
 pub fn plan_rename(
     trunk: &str,
@@ -209,18 +419,29 @@ pub fn plan_rename(
     new: &str,
     ticket: &str,
 ) -> Result<Vec<BlockEdit>, SymbolEditError> {
-    if old == new || !is_identifier(new) || is_keyword(new) {
+    plan_rename_in(trunk, old, new, ticket, AstLanguage::Rust)
+}
+
+/// Rename definition `old` → `new` in `lang` and update all of its references in the file.
+pub fn plan_rename_in(
+    trunk: &str,
+    old: &str,
+    new: &str,
+    ticket: &str,
+    lang: AstLanguage,
+) -> Result<Vec<BlockEdit>, SymbolEditError> {
+    if old == new || !is_identifier_in(new, lang) || is_keyword_in(new, lang) {
         return Err(SymbolEditError::InvalidName {
             name: new.to_string(),
         });
     }
-    let def = resolve_unique(trunk, old)?;
-    let name_range = definition_name_range(trunk, old)
+    let def = resolve_unique_in(trunk, old, lang)?;
+    let name_range = definition_name_range_in(trunk, old, lang)
         .map_err(ast)?
         .ok_or_else(|| SymbolEditError::NotFound {
             symbol: old.to_string(),
         })?;
-    let refs = find_references(trunk, search_name(&def.name)).map_err(ast)?;
+    let refs = find_references_in(trunk, search_name(&def.name), lang).map_err(ast)?;
 
     let mut edits = Vec::with_capacity(1 + refs.len());
     edits.push(BlockEdit {

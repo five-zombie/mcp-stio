@@ -15,8 +15,9 @@ use std::process::{Command, Stdio};
 
 use serde_json::Value;
 
+use crate::lsp::LspSidecarSource;
 use crate::source::SymbolSource;
-use crate::symbol::{AstError, Range, Reference, Symbol};
+use crate::symbol::{AstError, AstLanguage, Range, Reference, Symbol};
 use crate::treesitter::TreeSitterSource;
 
 const MAX_KNL_VIEW_OUTPUT_BYTES: usize = 512 * 1024;
@@ -24,12 +25,15 @@ const MAX_KNL_VIEW_OUTPUT_BYTES: usize = 512 * 1024;
 /// Configured workspace symbol resolution mode (`workspaces.symbol_source`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SymbolSourceMode {
-    /// Prioritize `knl-view` when installed, with automatic fallback to `tree-sitter`.
+    /// Prioritize LSP sidecar (when configured/available), then `knl-view`, with
+    /// automatic fallback to built-in `tree-sitter`.
     #[default]
     Auto,
     /// Require `knl-view` to be installed; fail explicitly if unavailable.
     External,
-    /// Always use built-in `tree-sitter` directly without invoking `knl-view`.
+    /// Require an LSP sidecar server for the file's language; fail explicitly if unavailable.
+    Lsp,
+    /// Always use built-in `tree-sitter` directly without invoking external binaries.
     TreeSitter,
 }
 
@@ -38,6 +42,7 @@ impl SymbolSourceMode {
         match raw.trim().to_ascii_lowercase().as_str() {
             "auto" => Some(Self::Auto),
             "external" | "knl-view" | "knlview" => Some(Self::External),
+            "lsp" => Some(Self::Lsp),
             "treesitter" | "tree-sitter" => Some(Self::TreeSitter),
             _ => None,
         }
@@ -47,6 +52,7 @@ impl SymbolSourceMode {
         match self {
             Self::Auto => "auto",
             Self::External => "external",
+            Self::Lsp => "lsp",
             Self::TreeSitter => "treesitter",
         }
     }
@@ -77,6 +83,7 @@ pub struct KnlViewSource {
     project_dir: PathBuf,
     rel_file: Option<String>,
     bin_override: Option<PathBuf>,
+    lang: AstLanguage,
 }
 
 impl KnlViewSource {
@@ -85,11 +92,21 @@ impl KnlViewSource {
             project_dir: project_dir.into(),
             rel_file: None,
             bin_override: None,
+            lang: AstLanguage::Rust,
         }
     }
 
     pub fn with_file_path(mut self, rel_file: impl Into<String>) -> Self {
-        self.rel_file = Some(rel_file.into());
+        let rel = rel_file.into();
+        if let Some(detected) = AstLanguage::from_path(&rel) {
+            self.lang = detected;
+        }
+        self.rel_file = Some(rel);
+        self
+    }
+
+    pub fn with_language(mut self, lang: AstLanguage) -> Self {
+        self.lang = lang;
         self
     }
 
@@ -178,7 +195,7 @@ impl SymbolSource for KnlViewSource {
             ));
         }
         // Delegate byte-accurate AST range slicing to TreeSitterSource under the same contract.
-        TreeSitterSource::new().list_symbols(source)
+        TreeSitterSource::for_language(self.lang).list_symbols(source)
     }
 
     fn find_definition(&self, source: &str, name: &str) -> Result<Option<Symbol>, AstError> {
@@ -187,7 +204,7 @@ impl SymbolSource for KnlViewSource {
                 "knl-view binary is not installed in PATH".to_string(),
             ));
         }
-        TreeSitterSource::new().find_definition(source, name)
+        TreeSitterSource::for_language(self.lang).find_definition(source, name)
     }
 
     fn find_references(&self, source: &str, name: &str) -> Result<Vec<Reference>, AstError> {
@@ -196,7 +213,7 @@ impl SymbolSource for KnlViewSource {
                 "knl-view binary is not installed in PATH".to_string(),
             ));
         }
-        TreeSitterSource::new().find_references(source, name)
+        TreeSitterSource::for_language(self.lang).find_references(source, name)
     }
 
     fn enclosing_symbol(&self, source: &str, offset: usize) -> Result<Option<Symbol>, AstError> {
@@ -205,7 +222,7 @@ impl SymbolSource for KnlViewSource {
                 "knl-view binary is not installed in PATH".to_string(),
             ));
         }
-        TreeSitterSource::new().enclosing_symbol(source, offset)
+        TreeSitterSource::for_language(self.lang).enclosing_symbol(source, offset)
     }
 
     fn ast_boundaries(&self, source: &str) -> Result<Vec<Range>, AstError> {
@@ -214,32 +231,49 @@ impl SymbolSource for KnlViewSource {
                 "knl-view binary is not installed in PATH".to_string(),
             ));
         }
-        TreeSitterSource::new().ast_boundaries(source)
+        TreeSitterSource::for_language(self.lang).ast_boundaries(source)
     }
 }
 
-/// `knl-view`-first composite symbol resolver (D25 / D30):
-/// - `Auto`: uses `knl-view` first when installed, falling back transparently to `tree-sitter`.
+/// Composite symbol resolver (`D25` / `D30` / `D37`):
+/// - `Auto`: prioritizes LSP sidecar when configured/installed, then `knl-view`, falling back
+///   transparently to built-in `tree-sitter`.
+/// - `Lsp`: requires an LSP sidecar server for the target language; errors if unavailable.
 /// - `External`: requires `knl-view`; errors if unavailable.
-/// - `TreeSitter`: uses `tree-sitter` directly.
+/// - `TreeSitter`: uses built-in `tree-sitter` directly.
 #[derive(Debug, Clone)]
 pub struct CompositeSymbolSource {
     mode: SymbolSourceMode,
     knl_view: KnlViewSource,
+    lsp: LspSidecarSource,
     tree_sitter: TreeSitterSource,
 }
 
 impl CompositeSymbolSource {
     pub fn new(mode: SymbolSourceMode, project_dir: impl Into<PathBuf>) -> Self {
+        let dir = project_dir.into();
         Self {
             mode,
-            knl_view: KnlViewSource::new(project_dir),
+            knl_view: KnlViewSource::new(dir.clone()),
+            lsp: LspSidecarSource::new(dir),
             tree_sitter: TreeSitterSource::new(),
         }
     }
 
     pub fn with_file_path(mut self, rel_file: impl Into<String>) -> Self {
-        self.knl_view = self.knl_view.with_file_path(rel_file);
+        let rel = rel_file.into();
+        if let Some(detected) = AstLanguage::from_path(&rel) {
+            self.tree_sitter = TreeSitterSource::for_language(detected);
+        }
+        self.knl_view = self.knl_view.with_file_path(rel.clone());
+        self.lsp = self.lsp.with_file_path(rel);
+        self
+    }
+
+    pub fn with_language(mut self, lang: AstLanguage) -> Self {
+        self.tree_sitter = TreeSitterSource::for_language(lang);
+        self.knl_view = self.knl_view.with_language(lang);
+        self.lsp = self.lsp.with_language(lang);
         self
     }
 
@@ -248,21 +282,45 @@ impl CompositeSymbolSource {
         self
     }
 
+    pub fn with_lsp_binary(mut self, bin: impl Into<PathBuf>) -> Self {
+        self.lsp = self.lsp.with_binary(bin);
+        self
+    }
+
+    pub fn with_lsp_args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.lsp = self.lsp.with_args(args);
+        self
+    }
+
     pub fn mode(&self) -> SymbolSourceMode {
         self.mode
     }
 
-    /// True when `knl-view` is active for this resolver (installed and mode != `TreeSitter`).
+    /// True when an LSP sidecar binary is available and active for this resolver.
+    pub fn is_lsp_active(&self) -> bool {
+        match self.mode {
+            SymbolSourceMode::TreeSitter | SymbolSourceMode::External => false,
+            SymbolSourceMode::Auto | SymbolSourceMode::Lsp => self.lsp.is_installed(),
+        }
+    }
+
+    /// True when `knl-view` is active for this resolver.
     pub fn is_knl_view_active(&self) -> bool {
         match self.mode {
-            SymbolSourceMode::TreeSitter => false,
+            SymbolSourceMode::TreeSitter | SymbolSourceMode::Lsp => false,
             SymbolSourceMode::Auto | SymbolSourceMode::External => self.knl_view.is_installed(),
         }
     }
 
-    /// Human-readable label of the resolved backend (`knl-view+treesitter` or `treesitter`).
+    /// Human-readable label of the resolved backend (`lsp+treesitter`, `knl-view+treesitter`, or `treesitter`).
     pub fn active_backend_label(&self) -> &'static str {
-        if self.is_knl_view_active() {
+        if self.is_lsp_active() {
+            "lsp+treesitter"
+        } else if self.is_knl_view_active() {
             "knl-view+treesitter"
         } else {
             "treesitter"
@@ -270,13 +328,13 @@ impl CompositeSymbolSource {
     }
 
     /// Best-effort graph trace via `knl-view` when active (`None` when `knl-view` is absent
-    /// in `Auto` mode or when mode is `TreeSitter`).
+    /// in `Auto` mode or when mode is `TreeSitter` / `Lsp`).
     pub fn trace_symbol_graph(
         &self,
         symbol_name: &str,
     ) -> Result<Option<GraphTraceSummary>, AstError> {
         match self.mode {
-            SymbolSourceMode::TreeSitter => Ok(None),
+            SymbolSourceMode::TreeSitter | SymbolSourceMode::Lsp => Ok(None),
             SymbolSourceMode::External => self.knl_view.trace_symbol(symbol_name),
             SymbolSourceMode::Auto => {
                 if !self.knl_view.is_installed() {
@@ -290,6 +348,23 @@ impl CompositeSymbolSource {
             }
         }
     }
+
+    fn auto_fallback<T, F>(&self, op: F) -> Result<T, AstError>
+    where
+        F: Fn(&dyn SymbolSource) -> Result<T, AstError>,
+    {
+        if self.lsp.is_installed()
+            && let Ok(res) = op(&self.lsp)
+        {
+            return Ok(res);
+        }
+        if self.knl_view.is_installed()
+            && let Ok(res) = op(&self.knl_view)
+        {
+            return Ok(res);
+        }
+        op(&self.tree_sitter)
+    }
 }
 
 impl SymbolSource for CompositeSymbolSource {
@@ -297,15 +372,8 @@ impl SymbolSource for CompositeSymbolSource {
         match self.mode {
             SymbolSourceMode::TreeSitter => self.tree_sitter.list_symbols(source),
             SymbolSourceMode::External => self.knl_view.list_symbols(source),
-            SymbolSourceMode::Auto => {
-                if self.knl_view.is_installed() {
-                    self.knl_view
-                        .list_symbols(source)
-                        .or_else(|_| self.tree_sitter.list_symbols(source))
-                } else {
-                    self.tree_sitter.list_symbols(source)
-                }
-            }
+            SymbolSourceMode::Lsp => self.lsp.list_symbols(source),
+            SymbolSourceMode::Auto => self.auto_fallback(|s| s.list_symbols(source)),
         }
     }
 
@@ -313,15 +381,8 @@ impl SymbolSource for CompositeSymbolSource {
         match self.mode {
             SymbolSourceMode::TreeSitter => self.tree_sitter.find_definition(source, name),
             SymbolSourceMode::External => self.knl_view.find_definition(source, name),
-            SymbolSourceMode::Auto => {
-                if self.knl_view.is_installed() {
-                    self.knl_view
-                        .find_definition(source, name)
-                        .or_else(|_| self.tree_sitter.find_definition(source, name))
-                } else {
-                    self.tree_sitter.find_definition(source, name)
-                }
-            }
+            SymbolSourceMode::Lsp => self.lsp.find_definition(source, name),
+            SymbolSourceMode::Auto => self.auto_fallback(|s| s.find_definition(source, name)),
         }
     }
 
@@ -329,15 +390,8 @@ impl SymbolSource for CompositeSymbolSource {
         match self.mode {
             SymbolSourceMode::TreeSitter => self.tree_sitter.find_references(source, name),
             SymbolSourceMode::External => self.knl_view.find_references(source, name),
-            SymbolSourceMode::Auto => {
-                if self.knl_view.is_installed() {
-                    self.knl_view
-                        .find_references(source, name)
-                        .or_else(|_| self.tree_sitter.find_references(source, name))
-                } else {
-                    self.tree_sitter.find_references(source, name)
-                }
-            }
+            SymbolSourceMode::Lsp => self.lsp.find_references(source, name),
+            SymbolSourceMode::Auto => self.auto_fallback(|s| s.find_references(source, name)),
         }
     }
 
@@ -345,15 +399,8 @@ impl SymbolSource for CompositeSymbolSource {
         match self.mode {
             SymbolSourceMode::TreeSitter => self.tree_sitter.enclosing_symbol(source, offset),
             SymbolSourceMode::External => self.knl_view.enclosing_symbol(source, offset),
-            SymbolSourceMode::Auto => {
-                if self.knl_view.is_installed() {
-                    self.knl_view
-                        .enclosing_symbol(source, offset)
-                        .or_else(|_| self.tree_sitter.enclosing_symbol(source, offset))
-                } else {
-                    self.tree_sitter.enclosing_symbol(source, offset)
-                }
-            }
+            SymbolSourceMode::Lsp => self.lsp.enclosing_symbol(source, offset),
+            SymbolSourceMode::Auto => self.auto_fallback(|s| s.enclosing_symbol(source, offset)),
         }
     }
 
@@ -361,15 +408,8 @@ impl SymbolSource for CompositeSymbolSource {
         match self.mode {
             SymbolSourceMode::TreeSitter => self.tree_sitter.ast_boundaries(source),
             SymbolSourceMode::External => self.knl_view.ast_boundaries(source),
-            SymbolSourceMode::Auto => {
-                if self.knl_view.is_installed() {
-                    self.knl_view
-                        .ast_boundaries(source)
-                        .or_else(|_| self.tree_sitter.ast_boundaries(source))
-                } else {
-                    self.tree_sitter.ast_boundaries(source)
-                }
-            }
+            SymbolSourceMode::Lsp => self.lsp.ast_boundaries(source),
+            SymbolSourceMode::Auto => self.auto_fallback(|s| s.ast_boundaries(source)),
         }
     }
 }
@@ -460,10 +500,13 @@ mod tests {
     #[test]
     fn auto_mode_falls_back_cleanly_when_knl_view_missing() {
         let missing_bin = PathBuf::from("/nonexistent-bin-dir/knl-view-missing");
+        let missing_lsp = PathBuf::from("/nonexistent-bin-dir/lsp-missing");
         let src = CompositeSymbolSource::new(SymbolSourceMode::Auto, ".")
             .with_knl_view_binary(&missing_bin)
+            .with_lsp_binary(&missing_lsp)
             .with_file_path("src/lib.rs");
         assert!(!src.is_knl_view_active());
+        assert!(!src.is_lsp_active());
         assert_eq!(src.active_backend_label(), "treesitter");
 
         let syms = src.list_symbols(SAMPLE_RUST).unwrap();

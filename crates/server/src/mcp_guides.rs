@@ -494,7 +494,43 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
             vec![("ticket_id", s("Target ticket ID."))],
             &["ticket_id"],
         ),
-        "ticket.check" | "ticket.notices" => schema_with(session_prop, vec![], &[]),
+        "ticket.notices" => schema_with(session_prop, vec![], &[]),
+        "ticket.check" => schema_with(
+            session_prop,
+            vec![
+                (
+                    "run_check",
+                    b(
+                        "Run workspace compiler/linter check (cargo, tsc, or ruff) and return structured diagnostics mapped to (file, line, symbol).",
+                    ),
+                ),
+                (
+                    "checker",
+                    json!({ "type": "string", "enum": ["auto", "cargo", "tsc", "ruff"], "description": "Optional checker tool override." }),
+                ),
+                (
+                    "raw_output",
+                    s(
+                        "Optional raw compiler/linter output (cargo JSON, tsc text, or ruff JSON) to parse into structured diagnostics without spawning a subprocess.",
+                    ),
+                ),
+                (
+                    "paths",
+                    json!({ "type": "array", "items": { "type": "string" }, "description": "Optional workspace-relative file paths to filter diagnostics." }),
+                ),
+                (
+                    "scope_to_ticket",
+                    b(
+                        "Filter structured diagnostics to files listed in the caller's owned tickets.",
+                    ),
+                ),
+                (
+                    "max_diagnostics",
+                    json!({ "type": "integer", "minimum": 1, "maximum": 200, "description": "Maximum structured diagnostics returned (default 50)." }),
+                ),
+            ],
+            &[],
+        ),
         "ticket.delete" => schema_with(
             session_prop,
             vec![
@@ -528,7 +564,7 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
                 ),
                 (
                     "symbol",
-                    s("Public Rust symbol name (fn, struct, enum, trait, mod)."),
+                    s("Public symbol name (e.g. 'add' or 'Service::greet')."),
                 ),
                 ("kind", s("Symbol kind (default 'function').")),
                 (
@@ -536,9 +572,15 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
                     json!({ "type": "object", "description": "Structured signature/behavior contract JSON." }),
                 ),
                 (
+                    "path",
+                    s(
+                        "Optional relative file path used to detect language grammar (Rust, TS/TSX, JS, Python, Go, GDScript; defaults to Rust).",
+                    ),
+                ),
+                (
                     "source",
                     s(
-                        "Optional Rust source snippet containing the symbol so AST public_contract_hash is computed automatically.",
+                        "Optional source snippet containing the symbol so AST public_contract_hash is computed automatically.",
                     ),
                 ),
             ],
@@ -658,28 +700,55 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
             session_prop,
             vec![(
                 "path",
-                s("Relative file path in the workspace project_dir."),
+                s(
+                    "Relative file path in the workspace project_dir (Rust, TS/TSX, JS, Python, Go, GDScript).",
+                ),
             )],
             &["path"],
         ),
-        "symbol.find" | "symbol.references" => schema_with(
+        "symbol.find" => schema_with(
             session_prop,
             vec![
                 (
-                    "path",
-                    s("Relative file path in the workspace project_dir."),
+                    "name",
+                    s("Symbol name to find (e.g. 'add' or 'Service::greet')."),
                 ),
-                ("name", s("Symbol name to find or trace references for.")),
+                (
+                    "path",
+                    s(
+                        "Optional relative file path; when omitted, searches across the entire workspace symbol index.",
+                    ),
+                ),
             ],
-            &["path", "name"],
+            &["name"],
+        ),
+        "symbol.references" => schema_with(
+            session_prop,
+            vec![
+                ("name", s("Symbol name to trace references for.")),
+                (
+                    "path",
+                    s(
+                        "Optional relative file path; when omitted (or scope='workspace'), queries cross-file references across the entire workspace.",
+                    ),
+                ),
+                (
+                    "scope",
+                    json!({ "type": "string", "enum": ["file", "workspace"], "description": "Optional lookup scope ('workspace' searches all indexed files)." }),
+                ),
+            ],
+            &["name"],
         ),
         "symbol.replace" => schema_with(
             session_prop,
             vec![
                 ("ticket_id", s("Claimed ticket ID.")),
-                ("path", s("Open virtual buffer Rust file path.")),
-                ("symbol", s("Target Rust symbol name to replace.")),
-                ("content", s("Complete replacement Rust item code.")),
+                (
+                    "path",
+                    s("Open virtual buffer file path (Rust, TS/TSX, JS, Python, Go, GDScript)."),
+                ),
+                ("symbol", s("Target AST symbol name to replace.")),
+                ("content", s("Complete replacement item code.")),
                 ("branch", s("Optional CoW branch name.")),
             ],
             &["ticket_id", "path", "symbol", "content"],
@@ -688,15 +757,18 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
             session_prop,
             vec![
                 ("ticket_id", s("Claimed ticket ID.")),
-                ("path", s("Open virtual buffer Rust file path.")),
-                ("symbol", s("Anchor Rust symbol name.")),
+                (
+                    "path",
+                    s("Open virtual buffer file path (Rust, TS/TSX, JS, Python, Go, GDScript)."),
+                ),
+                ("symbol", s("Anchor AST symbol name.")),
                 (
                     "position",
                     json!({ "type": "string", "enum": ["before", "after"], "default": "after" }),
                 ),
                 (
                     "text",
-                    s("Rust code to insert before or after the anchor symbol."),
+                    s("Code to insert before or after the anchor symbol."),
                 ),
                 ("branch", s("Optional CoW branch name.")),
             ],
@@ -705,20 +777,37 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
         "symbol.rename" => schema_with(
             session_prop,
             vec![
-                ("ticket_id", s("Claimed ticket ID.")),
-                ("path", s("Open virtual buffer Rust file path.")),
-                ("old_name", s("Current Rust symbol name.")),
-                ("new_name", s("New valid Rust identifier.")),
+                ("old_name", s("Current AST symbol name.")),
+                ("new_name", s("New valid identifier.")),
+                (
+                    "ticket_id",
+                    s(
+                        "Claimed ticket ID (required when preview is false; optional in preview=true to check manifest coverage).",
+                    ),
+                ),
+                (
+                    "path",
+                    s("Open virtual buffer file path (required when preview is false)."),
+                ),
+                (
+                    "preview",
+                    b(
+                        "When true, inspects cross-file impact across the workspace index and reports out_of_manifest_files without mutating buffers.",
+                    ),
+                ),
                 ("branch", s("Optional CoW branch name.")),
             ],
-            &["ticket_id", "path", "old_name", "new_name"],
+            &["old_name", "new_name"],
         ),
         "symbol.delete" => schema_with(
             session_prop,
             vec![
                 ("ticket_id", s("Claimed ticket ID.")),
-                ("path", s("Open virtual buffer Rust file path.")),
-                ("symbol", s("Target Rust symbol name to delete.")),
+                (
+                    "path",
+                    s("Open virtual buffer file path (Rust, TS/TSX, JS, Python, Go, GDScript)."),
+                ),
+                ("symbol", s("Target AST symbol name to delete.")),
                 (
                     "force",
                     b("Force deletion even if references exist (default false)."),
@@ -745,6 +834,10 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
                     b("Stop immediately on the first failing step (default true)."),
                 ),
                 (
+                    "project",
+                    json!({ "type": "array", "items": { "type": "string" }, "description": "Optional field paths (e.g. ['definitions[].path', 'total']) to project from the final result." }),
+                ),
+                (
                     "steps",
                     json!({
                         "type": "array",
@@ -753,8 +846,19 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
                         "items": {
                             "type": "object",
                             "properties": {
+                                "id": s("Optional step identifier referenced by later steps as $step.<id>.<field_path>."),
                                 "name": s("MCP tool name to invoke."),
-                                "arguments": json!({ "type": "object", "description": "Tool arguments object." })
+                                "arguments": json!({ "type": "object", "description": "Tool arguments object; supports $step.<id>.<field_path>, $prev.<field_path>, and ${step.<id>.<field_path>} interpolation." }),
+                                "filter": json!({
+                                    "type": "object",
+                                    "description": "Optional array filter ({ field, where, limit }) applied to the step output.",
+                                    "properties": {
+                                        "field": s("Array field name in step output."),
+                                        "where": json!({ "type": "object", "description": "Equality or { contains } match map." }),
+                                        "limit": json!({ "type": "integer", "minimum": 1 })
+                                    }
+                                }),
+                                "project": json!({ "type": "array", "items": { "type": "string" }, "description": "Optional field paths to project from this step's output before piping/returning." })
                             },
                             "required": ["name"]
                         }
