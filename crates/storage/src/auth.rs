@@ -1,4 +1,4 @@
-//! Auth workspace (F3c): bearer token (T-3.4) + konfigurasi OAuth resource
+//! Workspace auth (F3c): bearer tokens (T-3.4) + OAuth resource
 //! server (T-3.5/T-3.11).
 //!
 //! Tokens are stored as `SHA-256(token + pepper)` + `prefix`; the raw token
@@ -1064,7 +1064,7 @@ mod tests {
         assert_ne!(rotated.plaintext, created.plaintext);
         assert!(verify_token(&c, &created.plaintext, 200, PEPPER).is_err());
         assert!(verify_token(&c, &rotated.plaintext, 200, PEPPER).is_ok());
-        // scope ikut terbawa
+        // scopes are preserved
         assert_eq!(rotated.token.scopes, vec!["tools:read".to_string()]);
         std::fs::remove_dir_all(&dir).ok();
     }

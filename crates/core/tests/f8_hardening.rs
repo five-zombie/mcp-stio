@@ -176,7 +176,7 @@ async fn t8_2_benchmark_queue_dispatch_commit_and_ram_budget() {
         "queue benchmark too slow: {q_elapsed:?}"
     );
 
-    // 2. Commit pipeline benchmark: 30 commit atomik beruntun + preflight AST
+    // 2. Commit pipeline benchmark: 30 sequential atomic commits + AST preflight
     let root = temp_dir("bench-commit");
     std::fs::create_dir_all(root.join("src")).unwrap();
     let file = "src/lib.rs";

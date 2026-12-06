@@ -412,7 +412,7 @@ pub fn router(state: SharedState) -> Router {
             "/api/v1/connections/{id}/test",
             post(crate::proxy_api::connections_test),
         )
-        // F4c — editor config, auth UI, diagnostik, snippet (T-4.6–T-4.9)
+        // F4c — editor config, auth UI, diagnostics, snippet (T-4.6–T-4.9)
         .route(
             "/api/v1/workspaces/{id}/headers",
             get(ws_headers_get).put(ws_headers_put),
@@ -974,7 +974,7 @@ async fn me(
     .into_response())
 }
 
-// ---------------------------------------------------------------- akun & sesi
+// ---------------------------------------------------------------- accounts & sessions
 
 async fn account_get(
     State(state): State<SharedState>,
@@ -1971,7 +1971,7 @@ async fn ws_diagnostics(
 
     let mut checks: Vec<Value> = Vec::new();
 
-    // Direktori proyek
+    // Project directory
     if ws.project_dir.is_empty() {
         checks.push(json!({"name": "project_dir", "status": "warn", "detail": "not set yet"}));
     } else {
@@ -2662,7 +2662,7 @@ mod tests {
         let cookie = cookie.unwrap();
         assert_eq!(j["data"]["user"]["username"], "operator");
 
-        // me → rotasi CSRF
+        // me → rotate CSRF
         let res = app
             .clone()
             .oneshot(req(
@@ -2825,7 +2825,7 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert!(list[0]["current"].as_bool().unwrap());
 
-        // logout-all mencabut sesi
+        // logout-all revokes sessions
         let res_me = app
             .clone()
             .oneshot(req(
@@ -3236,7 +3236,7 @@ mod tests {
         let (cookie, csrf) = setup_operator(&app, "tok-f4c-h").await;
         let url = format!("/api/v1/workspaces/{}/headers", ws_id());
 
-        // header terlarang → 422
+        // forbidden header → 422
         let res = app
             .clone()
             .oneshot(req(
@@ -3502,7 +3502,7 @@ mod tests {
         assert_eq!(j["data"]["issuer"], "https://idp.example");
         assert_eq!(j["data"]["pkce_required"], true);
 
-        // auth GET menggabungkan mode + oauth
+        // auth GET merges mode + oauth
         let res = app
             .clone()
             .oneshot(req(Method::GET, &auth_url, Some(&cookie), None, None))

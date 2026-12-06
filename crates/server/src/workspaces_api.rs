@@ -923,7 +923,7 @@ pub async fn action_reload(
     }
 }
 
-/// `GET /api/v1/workspaces/{id}/status` — status runtime ringkas.
+/// `GET /api/v1/workspaces/{id}/status` — concise runtime status.
 pub async fn workspace_status(
     State(state): State<SharedState>,
     Path(id): Path<String>,
@@ -1914,7 +1914,7 @@ mod tests {
         assert_eq!(cross_status, 401);
         assert_eq!(b_ticket_count, 0);
 
-        // 6. T-7.5: Domain & CORS independen per workspace
+        // 6. T-7.5: Independent domain & CORS per workspace
         for (ws_id, host, url) in [
             (
                 id_a.as_str(),

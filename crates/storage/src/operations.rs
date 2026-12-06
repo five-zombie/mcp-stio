@@ -1,6 +1,6 @@
 //! Short-lived asynchronous operations (F4b: T-4.4; docs/data-model.md §5.3).
 //!
-//! Aturan:
+//! Rules:
 //! - At most one active operation (`queued` or `running`) per workspace;
 //!   a second operation returns `OperationError::Busy(active_op_id)`.
 //! - All operations end in `succeeded`, `failed`, or `cancelled`.

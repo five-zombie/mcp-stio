@@ -358,7 +358,7 @@ impl BufferStore {
     }
 
     fn ensure_ticket(&mut self, ticket: &str) -> Result<(), BufferError> {
-        self.journal_path(ticket)?; // validasi id
+        self.journal_path(ticket)?; // validate id
         if !self.buffers.contains_key(ticket) {
             self.buffers.insert(
                 ticket.to_string(),
@@ -757,7 +757,7 @@ impl BufferStore {
     /// RAM contents are shared (`Arc`) until the first patch on the branch; the
     /// journal is copied so a branch reload is equivalent. `dst` must not exist.
     pub fn branch(&mut self, src: &str, dst: &str) -> Result<(), BufferError> {
-        self.journal_path(dst)?; // validasi id
+        self.journal_path(dst)?; // validate id
         if self.buffers.contains_key(dst) {
             return Err(BufferError::BranchExists(dst.to_string()));
         }
@@ -884,7 +884,7 @@ mod tests {
             Err(BufferError::Evicted { .. })
         ));
 
-        // Reload: isi identik.
+        // Reload: identical contents.
         s.open("t1", &trunk).unwrap();
         assert_eq!(s.preview("t1", "src/a.rs").unwrap(), b"HELLO world");
         let _ = std::fs::remove_dir_all(&root);

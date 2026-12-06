@@ -490,19 +490,19 @@ pub fn scaffold_knowledge(
             templates.push((
                 ".knowledges/README.md".into(),
                 format!(
-                    "# {proj} Knowledge Base\n\nPusat dokumentasi produk, arsitektur, fitur, dan roadmap proyek `{proj}`.\n\n## Peta Baca\n\n- `docs/prd.md` — Product Requirements Document (`FR-*`, `NFR-*`).\n- `docs/architecture.md` — Arsitektur sistem, modul, dan batasan keamanan.\n"
+                    "# {proj} Knowledge Base\n\nCentral product, architecture, feature, and roadmap documentation for `{proj}`.\n\n## Reading Map\n\n- `docs/prd.md` — Product Requirements Document (`FR-*`, `NFR-*`).\n- `docs/architecture.md` — System architecture, modules, and security boundaries.\n"
                 ),
             ));
             templates.push((
                 ".knowledges/docs/prd.md".into(),
                 format!(
-                    "# Product Requirements Document — {proj}\n\n- **Status:** Draft\n\n## 1. Masalah & Tujuan\n\nJelaskan masalah utama yang diselesaikan proyek ini dan target hasilnya.\n\n## 2. Kebutuhan Fungsional (`FR-*`)\n\n- **FR-1:** (isi kebutuhan fungsional pertama)\n\n## 3. Kebutuhan Non-Fungsional (`NFR-*`)\n\n- **NFR-1:** (isi batas performa/keamanan/reliabilitas)\n"
+                    "# Product Requirements Document — {proj}\n\n- **Status:** Draft\n\n## 1. Problem & Goals\n\nDescribe the core problem this project solves and its target outcomes.\n\n## 2. Functional Requirements (`FR-*`)\n\n- **FR-1:** (describe the first functional requirement)\n\n## 3. Non-Functional Requirements (`NFR-*`)\n\n- **NFR-1:** (specify performance, security, or reliability bounds)\n"
                 ),
             ));
             templates.push((
                 ".knowledges/docs/architecture.md".into(),
                 format!(
-                    "# Architecture — {proj}\n\n- **Status:** Draft\n\n## 1. Struktur Modul\n\nDaftar modul/komponen utama dan tanggung jawab masing-masing.\n\n## 2. Alur Data & Batasan Keamanan\n\nRingkas alur request utama, penyimpanan data, serta trust boundary.\n"
+                    "# Architecture — {proj}\n\n- **Status:** Draft\n\n## 1. Module Structure\n\nList the primary modules/components and their responsibilities.\n\n## 2. Data Flow & Security Boundaries\n\nSummarize primary request flows, data storage, and trust boundaries.\n"
                 ),
             ));
         }
@@ -510,43 +510,43 @@ pub fn scaffold_knowledge(
             templates.push((
                 ".knowledges/README.md".into(),
                 format!(
-                    "# {proj} Knowledge Base\n\nPusat dokumentasi produk, arsitektur, fitur, dan roadmap proyek `{proj}`.\n\n## Peta Baca\n\n- `docs/prd.md` — Product Requirements Document (`FR-*`, `NFR-*`).\n- `docs/architecture.md` — Arsitektur sistem dan batas modul.\n- `docs/data-model.md` — Skema penyimpanan data dan invarian.\n- `docs/decisions.md` — Catatan keputusan arsitektur (ADR).\n- `roadmap/roadmap.md` — Fase, deliverable, dan exit criteria.\n- `roadmap/execution-plan.md` — Rincian task dan decision gate.\n- `features/` — Spesifikasi detail per fitur.\n"
+                    "# {proj} Knowledge Base\n\nCentral product, architecture, feature, and roadmap documentation for `{proj}`.\n\n## Reading Map\n\n- `docs/prd.md` — Product Requirements Document (`FR-*`, `NFR-*`).\n- `docs/architecture.md` — System architecture and module boundaries.\n- `docs/data-model.md` — Data storage schema and invariants.\n- `docs/decisions.md` — Architecture Decision Records (ADR).\n- `roadmap/roadmap.md` — Phases, deliverables, and exit criteria.\n- `roadmap/execution-plan.md` — Task breakdown and decision gates.\n- `features/` — Detailed per-feature specifications.\n"
                 ),
             ));
             templates.push((
                 ".knowledges/docs/prd.md".into(),
                 format!(
-                    "# Product Requirements Document — {proj}\n\n- **Status:** Draft\n\n## 1. Masalah & Tujuan\n\nJelaskan masalah utama yang diselesaikan proyek ini.\n\n## 2. Kebutuhan Fungsional (`FR-*`)\n\n- **FR-1:** (isi kebutuhan fungsional)\n\n## 3. Kebutuhan Non-Fungsional (`NFR-*`)\n\n- **NFR-1:** (isi kebutuhan non-fungsional)\n"
+                    "# Product Requirements Document — {proj}\n\n- **Status:** Draft\n\n## 1. Problem & Goals\n\nDescribe the core problem this project solves.\n\n## 2. Functional Requirements (`FR-*`)\n\n- **FR-1:** (describe functional requirement)\n\n## 3. Non-Functional Requirements (`NFR-*`)\n\n- **NFR-1:** (describe non-functional requirement)\n"
                 ),
             ));
             templates.push((
                 ".knowledges/docs/architecture.md".into(),
                 format!(
-                    "# Architecture — {proj}\n\n- **Status:** Draft\n\n## 1. Struktur Modul\n\nDaftar modul utama dan batas tanggung jawabnya.\n\n## 2. Alur Data & Keamanan\n\nAlur request, concurrency, dan batasan keamanan.\n"
+                    "# Architecture — {proj}\n\n- **Status:** Draft\n\n## 1. Module Structure\n\nList primary modules and their responsibility boundaries.\n\n## 2. Data Flow & Security\n\nRequest flow, concurrency model, and security boundaries.\n"
                 ),
             ));
             templates.push((
                 ".knowledges/docs/data-model.md".into(),
                 format!(
-                    "# Data Model — {proj}\n\n- **Status:** Draft\n\n## 1. Entitas & Skema\n\nDaftar tabel/entitas inti dan relasinya.\n\n## 2. Invarian\n\n- (daftar invarian data wajib)\n"
+                    "# Data Model — {proj}\n\n- **Status:** Draft\n\n## 1. Entities & Schema\n\nList core tables/entities and their relationships.\n\n## 2. Invariants\n\n- (list mandatory data invariants)\n"
                 ),
             ));
             templates.push((
                 ".knowledges/docs/decisions.md".into(),
                 format!(
-                    "# Architecture Decision Records — {proj}\n\n- **Status:** Draft\n\n## D1 — Keputusan Awal\n\n**Konteks:** ...\n\n**Keputusan:** ...\n\n**Konsekuensi:** ...\n"
+                    "# Architecture Decision Records — {proj}\n\n- **Status:** Draft\n\n## D1 — Initial Decision\n\n**Context:** ...\n\n**Decision:** ...\n\n**Consequences:** ...\n"
                 ),
             ));
             templates.push((
                 ".knowledges/roadmap/roadmap.md".into(),
                 format!(
-                    "# Roadmap — {proj}\n\n- **Status:** Draft\n\n## Fase 1 — Fondasi\n\n**Tujuan:** ...\n\n**Exit criteria:**\n- ...\n"
+                    "# Roadmap — {proj}\n\n- **Status:** Draft\n\n## Phase 1 — Foundation\n\n**Goal:** ...\n\n**Exit criteria:**\n- ...\n"
                 ),
             ));
             templates.push((
                 ".knowledges/roadmap/execution-plan.md".into(),
                 format!(
-                    "# Execution Plan — {proj}\n\n- **Status:** Draft\n\n## Fase 1\n\n| ID | Task | Output |\n| --- | --- | --- |\n| T-1.1 | Inisialisasi | Kerangka dasar |\n"
+                    "# Execution Plan — {proj}\n\n- **Status:** Draft\n\n## Phase 1\n\n| ID | Task | Output |\n| --- | --- | --- |\n| T-1.1 | Initialization | Core skeleton |\n"
                 ),
             ));
             templates.push((
@@ -555,13 +555,13 @@ pub fn scaffold_knowledge(
                     "title": proj,
                     "sections": {
                         "docs": {
-                            "title": "Dokumen",
+                            "title": "Docs",
                             "order": 1,
                             "docs": {
                                 "prd.md": { "title": "PRD", "order": 1 },
-                                "architecture.md": { "title": "Arsitektur", "order": 2 },
+                                "architecture.md": { "title": "Architecture", "order": 2 },
                                 "data-model.md": { "title": "Data Model", "order": 3 },
-                                "decisions.md": { "title": "Keputusan", "order": 4 }
+                                "decisions.md": { "title": "Decisions", "order": 4 }
                             }
                         },
                         "roadmap": {
@@ -573,7 +573,7 @@ pub fn scaffold_knowledge(
                             }
                         },
                         "features": {
-                            "title": "Fitur",
+                            "title": "Features",
                             "order": 3,
                             "docs": {}
                         }
@@ -592,7 +592,7 @@ pub fn scaffold_knowledge(
             templates.push((
                 format!(".knowledges/features/{slug}.md"),
                 format!(
-                    "# {title}\n\n- **Status:** Draft\n- **PRD:** FR-1\n\nRingkasan tujuan dan ruang lingkup fitur `{title}`.\n\n## Perilaku & Kontrak\n\n- (jelaskan input, output, dan kontrak utama)\n\n## Edge Case\n\n- (daftar edge case penting)\n\n## Acceptance Criteria\n\n- [ ] (kriteria penerimaan pertama)\n"
+                    "# {title}\n\n- **Status:** Draft\n- **PRD:** FR-1\n\nSummary of goals and scope for the `{title}` feature.\n\n## Behavior & Contracts\n\n- (describe inputs, outputs, and primary contracts)\n\n## Edge Cases\n\n- (list important edge cases)\n\n## Acceptance Criteria\n\n- [ ] (first acceptance criterion)\n"
                 ),
             ));
         }

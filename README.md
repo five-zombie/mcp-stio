@@ -14,13 +14,13 @@ Transport: **HTTP/streamable and HTTP+SSE** (`stdio` is not supported).
 
 ---
 
-## Cara Menjalankan (How to Run)
+## How to Run
 
-### Opsi A — Menjalankan dari Versi Rilis (Prebuilt Release Binary)
+### Option A — Run Prebuilt Release Binary
 
-Unduh arsip rilis sesuai platform dari halaman **GitHub Releases** (`five-zombie/mcp-stio`), verifikasi checksum SHA-256, ekstrak, lalu jalankan binary `mcp-studio`:
+Download the release archive for your platform from **GitHub Releases** (`five-zombie/mcp-stio`), verify the SHA-256 checksum, extract it, and run the `mcp-studio` binary:
 
-| Platform / Target | Arsip Rilis | Binary |
+| Platform / Target | Release Archive | Binary |
 | --- | --- | --- |
 | Linux (`x86_64`) | `mcp-studio-x86_64-unknown-linux-gnu.tar.gz` | `mcp-studio` |
 | macOS Apple Silicon (`arm64`) | `mcp-studio-aarch64-apple-darwin.tar.gz` | `mcp-studio` |
@@ -28,23 +28,23 @@ Unduh arsip rilis sesuai platform dari halaman **GitHub Releases** (`five-zombie
 | Windows (`x86_64`) | `mcp-studio-x86_64-pc-windows-msvc.zip` | `mcp-studio.exe` |
 
 ```sh
-# 1. Verifikasi checksum & ekstrak (Linux / macOS)
+# 1. Verify checksum & extract (Linux / macOS)
 sha256sum -c SHA256SUMS.txt
 tar -xzf mcp-studio-x86_64-unknown-linux-gnu.tar.gz
 
-# 2. Jalankan binary rilis
+# 2. Run release binary
 ./mcp-studio --trusted-dir /path/to/your/projects
 ```
 
-### Opsi B — Build & Jalankan Release dari Source
+### Option B — Build & Run Release from Source
 
-Membutuhkan toolchain **Rust stable** (terkunci di `rust-toolchain.toml`):
+Requires the **Rust stable** toolchain (pinned in `rust-toolchain.toml`):
 
 ```sh
-# Build release teroptimasi (LTO + strip)
+# Build optimized release binary (LTO + strip)
 cargo build --release --locked
 
-# Jalankan binary hasil build release
+# Run release binary
 ./target/release/mcp-studio \
   --data-dir ./data \
   --host 127.0.0.1 --port 8787 \
@@ -52,32 +52,32 @@ cargo build --release --locked
   --log-level info
 ```
 
-### Opsi C — Mode Debug / Development dari Source
+### Option C — Debug / Development Mode from Source
 
-Cocok saat mengembangkan fitur atau melakukan debugging dengan log level `debug`:
+Suitable when developing features or debugging with `debug` log level:
 
 ```sh
-# Jalankan langsung via Cargo (debug build)
+# Run directly via Cargo (debug build)
 cargo run --bin mcp-studio -- \
   --data-dir ./.dev-data \
   --host 127.0.0.1 --port 8787 \
   --trusted-dir /path/to/your/projects \
   --log-level debug
 
-# Atau build binary debug terlebih dahulu lalu jalankan
+# Or build the debug binary first and run it
 cargo build --bin mcp-studio
 ./target/debug/mcp-studio --data-dir ./.dev-data --trusted-dir /path/to/your/projects --log-level debug
 ```
 
-> Catatan: Direktori `.dev-data/` sudah diabaikan di `.gitignore` agar state lokal pengujian tidak ikut ter-commit ke repositori.
+> Note: `.dev-data/` is ignored in `.gitignore` so local test state is never committed to the repository.
 
 ---
 
-## Setup Awal & Konfigurasi Klien MCP
+## Initial Setup & MCP Client Configuration
 
-1. **First-Run Setup:** Saat pertama kali dijalankan (belum ada akun), server mencetak **setup token** sekali pakai (berlaku 15 menit) ke log console. Buka Dashboard di `127.0.0.1:8787` (HTTP lokal), masukkan setup token, dan buat akun operator (password minimal 12 karakter). Setelah akun dibuat, endpoint `/api/v1/setup` ditutup permanen.
-2. **Buat Workspace:** Dari Dashboard, buat workspace baru yang menunjuk ke folder proyek (di dalam `--trusted-dir`), pilih `auth_mode` (`bearer` / `oauth` / `none` untuk loopback), lalu jalankan listener workspace.
-3. **Hubungkan Klien MCP:** Salin snippet dari tab **Client snippet** di Dashboard (ganti `<mcp-port>` dan `<workspace-token>` sesuai konfigurasi workspace):
+1. **First-Run Setup:** On first startup (when no account exists yet), the server prints a one-time **setup token** (valid for 15 minutes) to the console log. Open the Dashboard at `127.0.0.1:8787` (local HTTP), enter the setup token, and create an operator account (minimum 12-character password). Once the account is created, `/api/v1/setup` is permanently closed.
+2. **Create a Workspace:** From the Dashboard, create a new workspace pointing to a project directory (inside `--trusted-dir`), select `auth_mode` (`bearer` / `oauth` / `none` for loopback), and start the workspace listener.
+3. **Connect an MCP Client:** Copy the snippet from the **Client snippet** tab in the Dashboard (replace `<mcp-port>` and `<workspace-token>` with your workspace settings):
 
 ```json
 {
@@ -93,45 +93,45 @@ cargo build --bin mcp-studio
 }
 ```
 
-> **Integrasi `knl-view` (Opsional / First Option):** MCP Studio bekerja mandiri dengan parser `tree-sitter` Rust bawaan. Jika CLI `knl-view` terpasang di `PATH`, workspace dengan `symbol_source = "auto"` otomatis memprioritaskan `knl-view` terlebih dahulu untuk penelusuran graf simbol dan sinkronisasi `.knowledges/`.
+> **`knl-view` Integration (Optional / First Option):** MCP Studio works standalone with its built-in Rust `tree-sitter` parser. When the `knl-view` CLI is installed in `PATH`, workspaces with `symbol_source = "auto"` automatically prioritize `knl-view` first for symbol graph tracing and `.knowledges/` synchronization.
 
 ---
 
 ## CLI Options & Environment Variables
 
-Urutan prioritas konfigurasi (kanan menimpa kiri):
+Configuration precedence order (right overrides left):
 `default → JSON file (--config) → environment variable → CLI flag`
 
 | CLI Option | Environment Variable | Default | Description |
 | --- | --- | --- | --- |
-| `--config <path>` | — | — | File konfigurasi JSON |
-| `--host <ip>` | `MCP_STUDIO_CONTROL_PLANE_HOST` | `127.0.0.1` | Host Control Plane Dashboard |
-| `--port <n>` | `MCP_STUDIO_CONTROL_PLANE_PORT` | `8787` | Port Control Plane Dashboard |
-| `--data-dir <path>` | `MCP_STUDIO_DATA_DIR` | `~/.local/share/mcp-studio` | Direktori SQLite DB, pre-migration backups, buffer journal, `master.key`, dan `logs/<workspace_id>.jsonl` |
-| `--trusted-dir <path>` | — | `[]` | Direktori proyek tepercaya untuk mutasi (dapat diulang; *deny by default*) |
+| `--config <path>` | — | — | JSON configuration file path |
+| `--host <ip>` | `MCP_STUDIO_CONTROL_PLANE_HOST` | `127.0.0.1` | Control Plane Dashboard bind host |
+| `--port <n>` | `MCP_STUDIO_CONTROL_PLANE_PORT` | `8787` | Control Plane Dashboard bind port |
+| `--data-dir <path>` | `MCP_STUDIO_DATA_DIR` | `~/.local/share/mcp-studio` | Directory for SQLite DB, pre-migration backups, buffer journal, `master.key`, and `logs/<workspace_id>.jsonl` |
+| `--trusted-dir <path>` | — | `[]` | Trusted project directory allowed for mutations (repeatable; *deny by default*) |
 | `--log-level <level>` | `MCP_STUDIO_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `err` |
-| `--symbol-info-budget <n>` | — | `8192` | Batas maksimum ukuran payload query simbol (byte) |
-| `--max-tool-answer-chars <n>` | — | `32768` | Batas maksimum karakter respons per pemanggilan tool |
-| `--line-ending <mode>` | — | `native` | Konvensi akhir baris saat menulis file ke disk (`native`, `lf`, `crlf`) |
-| — | `MCP_STUDIO_MCP_TIMEOUT_MS` | `60000` | Timeout eksekusi tool MCP (ms) |
-| — | `MCP_STUDIO_MAX_BODY_BYTES` | `1048576` | Batas maksimum ukuran body HTTP masuk (byte) |
-| — | `MCP_STUDIO_MASTER_KEY` | `<data-dir>/master.key` | AEAD master key (64 karakter hex / 32 byte) |
+| `--symbol-info-budget <n>` | — | `8192` | Maximum symbol query payload size (bytes) |
+| `--max-tool-answer-chars <n>` | — | `32768` | Maximum response characters per tool invocation |
+| `--line-ending <mode>` | — | `native` | Line-ending convention when writing files to disk (`native`, `lf`, `crlf`) |
+| — | `MCP_STUDIO_MCP_TIMEOUT_MS` | `60000` | MCP tool execution timeout (ms) |
+| — | `MCP_STUDIO_MAX_BODY_BYTES` | `1048576` | Maximum inbound HTTP body size (bytes) |
+| — | `MCP_STUDIO_MASTER_KEY` | `<data-dir>/master.key` | AEAD master key (64 hex chars / 32 bytes) |
 
 ---
 
 ## CLI Maintenance & Monitoring Commands
 
 ```sh
-# Ringkasan status seluruh workspace (headless / SSH TUI)
+# Summary status across all workspaces (headless / SSH TUI)
 mcp-studio --data-dir ./data --status
 
-# Reset password akun operator (mencabut seluruh sesi aktif + mencatat audit)
+# Reset operator account password (revokes all active sessions + records audit log)
 mcp-studio --data-dir ./data --reset-password <username>
 
-# Rotasi AEAD master key (mengenkripsi ulang seluruh tabel secrets secara atomik)
+# Rotate AEAD master key (atomically re-encrypts the entire secrets table)
 mcp-studio --data-dir ./data --rotate-master-key
 
-# Hapus seluruh secret yang tidak terbaca dan buat master key baru
+# Purge unreadable secrets and generate a new master key
 mcp-studio --data-dir ./data --reset-secrets
 ```
 
@@ -145,7 +145,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-Seluruh **247 test** (`ast-engine`, `core`, `storage`, `server`: unit, integration, concurrency, security, fuzz/property, benchmark, dan load test) berjalan deterministik tanpa akses jaringan eksternal.
+All workspace tests (`ast-engine`, `core`, `storage`, `server`: unit, integration, concurrency, security, fuzz/property, benchmark, and load tests) run deterministically without external network access.
 
 ---
 
@@ -153,13 +153,13 @@ Seluruh **247 test** (`ast-engine`, `core`, `storage`, `server`: unit, integrati
 
 ```text
 crates/
-  ast-engine/    parser & semantic contract hash berbasis tree-sitter (Rust) + adapter knl-view-first opsional
+  ast-engine/    tree-sitter (Rust) parser & semantic contract hashing + optional knl-view-first adapter
   core/          queue, sessions, tickets, plans, virtual editor, policy, CORS, proxy, background jobs
-  storage/       bundled SQLite, migrasi 0001–0016, AEAD secrets, accounts, workspaces, plans, tickets, mcp_sessions, tunnels, upstreams
-  server/        binary `mcp-studio`: CLI, HTTP/MCP listener, OAuth 2.1 + DCR, control plane API, git/gh ops, embedded dashboard assets
+  storage/       bundled SQLite, migrations 0001–0017, AEAD secrets, accounts, workspaces, plans, tickets, mcp_sessions, tunnels, upstreams
+  server/        `mcp-studio` binary: CLI, HTTP/MCP listener, OAuth 2.1 + DCR, control plane API, git/gh ops, embedded dashboard assets
 docs/
-  operator-guide.md   panduan instalasi, backup/restore, upgrade, dan troubleshooting
-.knowledges/          basis pengetahuan lengkap (PRD, arsitektur, data model, threat model, decisions D1–D33, features, roadmap)
+  operator-guide.md   installation, backup/restore, upgrade, and troubleshooting guide
+.knowledges/          complete project knowledge base (PRD, architecture, data model, threat model, decisions D1–D36, features, roadmap)
 ```
 
 ---

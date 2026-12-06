@@ -1,6 +1,6 @@
 //! Tunnel and domain storage per workspace (F5: T-5.1; docs/data-model.md §5.6).
 //!
-//! Aturan:
+//! Rules:
 //! - Valid providers: `none`, `cloudflare`, `generic`, `external`.
 //! - `provider = 'none'` clears `hostname` and `public_url`.
 //! - One active domain per workspace; `hostname` and `public_url` are globally unique.
@@ -333,7 +333,7 @@ mod tests {
             TunnelError::DuplicateDomain
         );
 
-        // provider='none' mengosongkan hostname & public_url
+        // provider='none' clears hostname & public_url
         let mut off = cfg1.clone();
         off.provider = "none".into();
         upsert_config(c, &off, 102).unwrap();

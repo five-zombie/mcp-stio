@@ -161,7 +161,7 @@ fn db_err(e: rusqlite::Error) -> DbError {
     }
 }
 
-// ---------------------------------------------------------------- tiket dasar
+// ---------------------------------------------------------------- basic tickets
 
 pub fn create_ticket(
     conn: &Connection,
@@ -1106,7 +1106,7 @@ pub fn add_lock(
     Ok(())
 }
 
-// ---------------------------------------------------------------- kontrak & referensi (D23)
+// ---------------------------------------------------------------- contracts & references (D23)
 
 /// Set/change the symbol contract. Bumps `plan_version` + `contract_mutations`
 /// ticket. Caller must check budget/frozen first (see `check_contract_budget`).
@@ -1562,7 +1562,7 @@ pub fn apply_propagation(
     Ok(())
 }
 
-// ---------------------------------------------------------------- commit kontrak (F2c)
+// ---------------------------------------------------------------- commit contract (F2c)
 
 /// Commit a ticket contract change in **one transaction**: upsert contract +
 /// audit + propagation (notice/`unfinished`) to users. Closes the audit
@@ -2000,7 +2000,7 @@ pub fn freeze_ping_pong(
     Ok(())
 }
 
-/// Stale check commit (D24): bandingkan base_versions agen vs kontrak aktual.
+/// Commit stale check (D24): compare agent `base_versions` against actual contracts.
 pub fn commit_stale_check(
     conn: &Connection,
     ws: &str,
@@ -3044,7 +3044,7 @@ mod tests {
             create_ticket_with_refs(
                 c,
                 DEFAULT_WORKSPACE,
-                "Fitur Auth",
+                "Auth Feature",
                 "desc",
                 r#"["crates/server/src/auth.rs"]"#,
                 r#"[".knowledges/features/accounts-auth.md"]"#,

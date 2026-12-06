@@ -10,7 +10,7 @@
 //!   or returns a heartbeat snapshot while still running.
 //! - When a job finishes, a completion notice is enqueued per
 //!   `(workspace_id, agent_id)` to be piggybacked on the next `tools/call` response
-//!   berikutnya (D23 + A9).
+//!   response (D23 + A9).
 
 use std::collections::{HashMap, VecDeque};
 use std::io::Read;

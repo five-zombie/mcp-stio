@@ -109,7 +109,7 @@ pub fn system_can_set_unfinished(from: TicketState) -> bool {
     matches!(from, TicketState::Review | TicketState::Done)
 }
 
-// ---------------------------------------------------------------- kontrak
+// ---------------------------------------------------------------- contracts
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Contract {
@@ -767,7 +767,7 @@ mod tests {
 
     #[test]
     fn valid_and_invalid_transition() {
-        // alur normal
+        // normal flow
         assert!(can_transition(
             TicketState::Open,
             TicketState::Claimed,

@@ -891,7 +891,7 @@ mod tests {
 
     #[test]
     fn session_lookup_expiry_and_csrf() {
-        let db = temp_db("sesi");
+        let db = temp_db("session");
         let conn = db.conn();
         let hash = hash_password("strong-password-1").unwrap();
         let u = create_user(conn, "operator", "Op", &hash, NOW).unwrap();
@@ -948,7 +948,7 @@ mod tests {
 
     #[test]
     fn session_absolute_expiry_rejected() {
-        let db = temp_db("sesi-abs");
+        let db = temp_db("session-abs");
         let conn = db.conn();
         let hash = hash_password("strong-password-1").unwrap();
         let u = create_user(conn, "operator", "Op", &hash, NOW).unwrap();
@@ -1064,9 +1064,9 @@ mod tests {
     #[test]
     fn valid_password_rejects_weak_and_common() {
         assert!(!valid_password("short123456")); // 11 char
-        assert!(!valid_password("aaaaaaaaaaaa")); // karakter identik
-        assert!(!valid_password("Password1234")); // umum (case-insensitive)
-        assert!(!valid_password("123456789012")); // umum
+        assert!(!valid_password("aaaaaaaaaaaa")); // identical characters
+        assert!(!valid_password("Password1234")); // common (case-insensitive)
+        assert!(!valid_password("123456789012")); // common
         assert!(valid_password("kobar-aspal-merah-2026"));
     }
 
@@ -1076,7 +1076,7 @@ mod tests {
         let conn = db.conn();
         let h1 = hash_password("old-strong-password").unwrap();
         let u = create_user(conn, "admin", "Admin", &h1, NOW).unwrap();
-        let th = token_hash("sesi-1");
+        let th = token_hash("session-1");
         let ch = token_hash("csrf-1");
         insert_session(
             conn,
@@ -1130,7 +1130,7 @@ mod tests {
             AccountError::NotFound
         );
 
-        // Konfigurasi OAuth dashboard
+        // Dashboard OAuth configuration
         let cfg = DashboardOauthConfig {
             enabled: true,
             issuer: Some("https://idp.example".into()),

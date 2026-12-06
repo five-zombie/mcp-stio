@@ -1,7 +1,7 @@
 //! Full workspace model, configuration & runtime (F3b: T-3.6, T-3.7;
 //! docs/data-model.md §5.3, features/workspaces.md).
 //!
-//! Aturan:
+//! Rules:
 //! - Config ≠ runtime: operator intent lives in `workspaces`, actual state lives in
 //!   `workspace_runtime`.
 //! - `slug` follows `^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$` and is unique.
@@ -877,7 +877,7 @@ mod tests {
             preferred_port: Some(9850),
             mcp_name: format!("mcp-{slug}"),
             mcp_version: "0.1.0".into(),
-            mcp_instructions: "ikuti kontrak".into(),
+            mcp_instructions: "follow contracts".into(),
             auth_mode: "bearer".into(),
             auto_start: false,
             symbol_source: "treesitter".into(),
@@ -913,7 +913,7 @@ mod tests {
     fn create_validate_update_runtime_and_delete() {
         let (dir, c) = conn();
 
-        // validasi slug/port/auth_none
+        // validate slug/port/auth_none
         assert!(valid_slug("a"));
         assert!(valid_slug("kobar-app-1"));
         assert!(!valid_slug("-bad"));
