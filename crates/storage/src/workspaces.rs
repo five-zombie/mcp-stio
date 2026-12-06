@@ -786,6 +786,316 @@ pub fn set_policy_dsl(
     Ok(true)
 }
 
+// ---------------------------------------------------------------------------
+// Workspace Quotas & Agent Token/Cost Analytics (F18: T-18.2, T-18.3)
+// ---------------------------------------------------------------------------
+
+pub fn get_quotas(
+    conn: &Connection,
+    workspace_id: &str,
+) -> Result<mcp_studio_core::policy::WorkspaceQuotaConfig, DbError> {
+    let row = conn
+        .query_row(
+            "SELECT max_tool_calls_per_minute, max_execution_ms_per_hour, max_buffer_bytes,
+                    max_index_symbols, max_daily_tokens, cost_per_1k_input_micros,
+                    cost_per_1k_output_micros
+               FROM workspace_quotas WHERE workspace_id = ?1",
+            params![workspace_id],
+            |r| {
+                Ok(mcp_studio_core::policy::WorkspaceQuotaConfig {
+                    max_tool_calls_per_minute: r.get::<_, i64>(0)?.max(0) as u64,
+                    max_execution_ms_per_hour: r.get::<_, i64>(1)?.max(0) as u64,
+                    max_buffer_bytes: r.get::<_, i64>(2)?.max(0) as u64,
+                    max_index_symbols: r.get::<_, i64>(3)?.max(0) as u64,
+                    max_daily_tokens: r.get::<_, i64>(4)?.max(0) as u64,
+                    cost_per_1k_input_micros: r.get::<_, i64>(5)?.max(0) as u64,
+                    cost_per_1k_output_micros: r.get::<_, i64>(6)?.max(0) as u64,
+                })
+            },
+        )
+        .optional()
+        .map_err(map)?;
+    Ok(row.unwrap_or_default())
+}
+
+pub fn set_quotas(
+    conn: &Connection,
+    workspace_id: &str,
+    cfg: &mcp_studio_core::policy::WorkspaceQuotaConfig,
+    now: i64,
+) -> Result<bool, DbError> {
+    let touched = conn
+        .execute(
+            "UPDATE workspaces SET updated_at = ?2 WHERE id = ?1",
+            params![workspace_id, now],
+        )
+        .map_err(map)?;
+    if touched == 0 {
+        return Ok(false);
+    }
+    let clamp = |v: u64| v.min(i64::MAX as u64) as i64;
+    conn.execute(
+        "INSERT INTO workspace_quotas (
+            workspace_id, max_tool_calls_per_minute, max_execution_ms_per_hour,
+            max_buffer_bytes, max_index_symbols, max_daily_tokens,
+            cost_per_1k_input_micros, cost_per_1k_output_micros, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(workspace_id) DO UPDATE SET
+            max_tool_calls_per_minute = excluded.max_tool_calls_per_minute,
+            max_execution_ms_per_hour = excluded.max_execution_ms_per_hour,
+            max_buffer_bytes          = excluded.max_buffer_bytes,
+            max_index_symbols         = excluded.max_index_symbols,
+            max_daily_tokens          = excluded.max_daily_tokens,
+            cost_per_1k_input_micros  = excluded.cost_per_1k_input_micros,
+            cost_per_1k_output_micros = excluded.cost_per_1k_output_micros,
+            updated_at                = excluded.updated_at",
+        params![
+            workspace_id,
+            clamp(cfg.max_tool_calls_per_minute),
+            clamp(cfg.max_execution_ms_per_hour),
+            clamp(cfg.max_buffer_bytes),
+            clamp(cfg.max_index_symbols),
+            clamp(cfg.max_daily_tokens),
+            clamp(cfg.cost_per_1k_input_micros),
+            clamp(cfg.cost_per_1k_output_micros),
+            now,
+        ],
+    )
+    .map_err(map)?;
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn record_token_usage(
+    conn: &Connection,
+    workspace_id: &str,
+    agent_id: &str,
+    session_key: &str,
+    bucket_day: &str,
+    input_tokens: u64,
+    output_tokens: u64,
+    delta_saved_tokens: u64,
+    estimated_cost_micros: u64,
+    now: i64,
+) -> Result<(), DbError> {
+    let clamp = |v: u64| v.min(i64::MAX as u64) as i64;
+    conn.execute(
+        "INSERT INTO agent_token_usage (
+            workspace_id, agent_id, session_key, bucket_day,
+            tool_calls, input_tokens, output_tokens, delta_saved_tokens,
+            estimated_cost_micros, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(workspace_id, agent_id, session_key, bucket_day) DO UPDATE SET
+            tool_calls            = agent_token_usage.tool_calls + 1,
+            input_tokens          = agent_token_usage.input_tokens + excluded.input_tokens,
+            output_tokens         = agent_token_usage.output_tokens + excluded.output_tokens,
+            delta_saved_tokens    = agent_token_usage.delta_saved_tokens + excluded.delta_saved_tokens,
+            estimated_cost_micros = agent_token_usage.estimated_cost_micros + excluded.estimated_cost_micros,
+            updated_at            = excluded.updated_at",
+        params![
+            workspace_id,
+            agent_id,
+            session_key,
+            bucket_day,
+            clamp(input_tokens),
+            clamp(output_tokens),
+            clamp(delta_saved_tokens),
+            clamp(estimated_cost_micros),
+            now,
+        ],
+    )
+    .map_err(map)?;
+    Ok(())
+}
+
+pub fn daily_tokens_used(
+    conn: &Connection,
+    workspace_id: &str,
+    bucket_day: &str,
+) -> Result<u64, DbError> {
+    let total: i64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(input_tokens + output_tokens), 0)
+               FROM agent_token_usage
+              WHERE workspace_id = ?1 AND bucket_day = ?2",
+            params![workspace_id, bucket_day],
+            |r| r.get(0),
+        )
+        .map_err(map)?;
+    Ok(total.max(0) as u64)
+}
+
+pub fn workspace_symbol_count(conn: &Connection, workspace_id: &str) -> Result<u64, DbError> {
+    let total: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM workspace_symbols WHERE workspace_id = ?1",
+            params![workspace_id],
+            |r| r.get(0),
+        )
+        .map_err(map)?;
+    Ok(total.max(0) as u64)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct TokenUsageTotals {
+    pub tool_calls: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub delta_saved_tokens: u64,
+    pub estimated_cost_micros: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct AgentTokenSummary {
+    pub agent_id: String,
+    pub tool_calls: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub delta_saved_tokens: u64,
+    pub estimated_cost_micros: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SessionTokenSummary {
+    pub session_key: String,
+    pub agent_id: String,
+    pub tool_calls: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub delta_saved_tokens: u64,
+    pub estimated_cost_micros: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct WorkspaceTokenAnalytics {
+    pub totals: TokenUsageTotals,
+    pub today_tokens: u64,
+    pub by_agent: Vec<AgentTokenSummary>,
+    pub by_session: Vec<SessionTokenSummary>,
+}
+
+pub fn get_token_analytics(
+    conn: &Connection,
+    workspace_id: &str,
+    today_bucket: &str,
+) -> Result<WorkspaceTokenAnalytics, DbError> {
+    let totals = conn
+        .query_row(
+            "SELECT COALESCE(SUM(tool_calls), 0),
+                    COALESCE(SUM(input_tokens), 0),
+                    COALESCE(SUM(output_tokens), 0),
+                    COALESCE(SUM(delta_saved_tokens), 0),
+                    COALESCE(SUM(estimated_cost_micros), 0)
+               FROM agent_token_usage
+              WHERE workspace_id = ?1",
+            params![workspace_id],
+            |r| {
+                let calls = r.get::<_, i64>(0)?.max(0) as u64;
+                let inp = r.get::<_, i64>(1)?.max(0) as u64;
+                let out = r.get::<_, i64>(2)?.max(0) as u64;
+                let saved = r.get::<_, i64>(3)?.max(0) as u64;
+                let cost = r.get::<_, i64>(4)?.max(0) as u64;
+                Ok(TokenUsageTotals {
+                    tool_calls: calls,
+                    input_tokens: inp,
+                    output_tokens: out,
+                    total_tokens: inp.saturating_add(out),
+                    delta_saved_tokens: saved,
+                    estimated_cost_micros: cost,
+                })
+            },
+        )
+        .map_err(map)?;
+
+    let today_tokens = daily_tokens_used(conn, workspace_id, today_bucket)?;
+
+    let mut by_agent = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT agent_id,
+                        COALESCE(SUM(tool_calls), 0),
+                        COALESCE(SUM(input_tokens), 0),
+                        COALESCE(SUM(output_tokens), 0),
+                        COALESCE(SUM(delta_saved_tokens), 0),
+                        COALESCE(SUM(estimated_cost_micros), 0)
+                   FROM agent_token_usage
+                  WHERE workspace_id = ?1
+                  GROUP BY agent_id
+                  ORDER BY SUM(input_tokens + output_tokens) DESC, agent_id ASC
+                  LIMIT 50",
+            )
+            .map_err(map)?;
+        let rows = stmt
+            .query_map(params![workspace_id], |r| {
+                let inp = r.get::<_, i64>(2)?.max(0) as u64;
+                let out = r.get::<_, i64>(3)?.max(0) as u64;
+                Ok(AgentTokenSummary {
+                    agent_id: r.get(0)?,
+                    tool_calls: r.get::<_, i64>(1)?.max(0) as u64,
+                    input_tokens: inp,
+                    output_tokens: out,
+                    total_tokens: inp.saturating_add(out),
+                    delta_saved_tokens: r.get::<_, i64>(4)?.max(0) as u64,
+                    estimated_cost_micros: r.get::<_, i64>(5)?.max(0) as u64,
+                })
+            })
+            .map_err(map)?;
+        for row in rows {
+            by_agent.push(row.map_err(map)?);
+        }
+    }
+
+    let mut by_session = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT session_key,
+                        MAX(agent_id),
+                        COALESCE(SUM(tool_calls), 0),
+                        COALESCE(SUM(input_tokens), 0),
+                        COALESCE(SUM(output_tokens), 0),
+                        COALESCE(SUM(delta_saved_tokens), 0),
+                        COALESCE(SUM(estimated_cost_micros), 0)
+                   FROM agent_token_usage
+                  WHERE workspace_id = ?1 AND session_key <> ''
+                  GROUP BY session_key
+                  ORDER BY SUM(input_tokens + output_tokens) DESC, session_key ASC
+                  LIMIT 50",
+            )
+            .map_err(map)?;
+        let rows = stmt
+            .query_map(params![workspace_id], |r| {
+                let inp = r.get::<_, i64>(3)?.max(0) as u64;
+                let out = r.get::<_, i64>(4)?.max(0) as u64;
+                Ok(SessionTokenSummary {
+                    session_key: r.get(0)?,
+                    agent_id: r.get(1)?,
+                    tool_calls: r.get::<_, i64>(2)?.max(0) as u64,
+                    input_tokens: inp,
+                    output_tokens: out,
+                    total_tokens: inp.saturating_add(out),
+                    delta_saved_tokens: r.get::<_, i64>(5)?.max(0) as u64,
+                    estimated_cost_micros: r.get::<_, i64>(6)?.max(0) as u64,
+                })
+            })
+            .map_err(map)?;
+        for row in rows {
+            by_session.push(row.map_err(map)?);
+        }
+    }
+
+    Ok(WorkspaceTokenAnalytics {
+        totals,
+        today_tokens,
+        by_agent,
+        by_session,
+    })
+}
+
 pub fn get_runtime(
     conn: &Connection,
     workspace_id: &str,

@@ -255,6 +255,13 @@ impl VirtualEditorManager {
         self.line_ending
     }
 
+    pub fn workspace_buffer_bytes(&self, workspace_id: &str) -> u64 {
+        self.workspaces
+            .get(workspace_id)
+            .map(|ws| ws.store.ram_used())
+            .unwrap_or(0)
+    }
+
     fn ensure_workspace(
         &mut self,
         workspace_id: &str,

@@ -1231,6 +1231,24 @@ async fn mcp_post_for(
                         );
                     }
                 }
+                // Phase 18 (T-18.2): enforce per-workspace resource & rate-budget quotas before queue admission.
+                if let Err(v) = state
+                    .runtime
+                    .check_workspace_quota(&principal.workspace_id, now)
+                {
+                    state.control.publish_event(
+                        "quota.exceeded",
+                        serde_json::json!({
+                            "workspace_id": principal.workspace_id,
+                            "resource": v.resource,
+                            "limit": v.limit,
+                            "current": v.current,
+                            "retry_after_secs": v.retry_after_secs,
+                        })
+                        .to_string(),
+                    );
+                    return apply_response_headers(quota_exceeded_response(v), &response_headers);
+                }
                 // Per-session delegation gate for `knowledge.write` (token scope alone is not enough).
                 if name == "knowledge.write" {
                     let delegated = {
@@ -1318,6 +1336,12 @@ async fn mcp_post_for(
                 }
             }
             let agent_id = effective_agent_id.clone();
+            let call_started = std::time::Instant::now();
+            let before_saved = {
+                let m = state.runtime.metrics_for(&principal.workspace_id);
+                m.total_target_file_bytes
+                    .saturating_sub(m.total_patch_bytes)
+            };
             match crate::mcp::extract_params(&body) {
                 Ok(params) => {
                     if is_upstream && let Some(name) = called_name {
@@ -1351,6 +1375,7 @@ async fn mcp_post_for(
                             )
                         })
                         .await;
+                        let dur_ms = call_started.elapsed().as_millis() as u64;
                         match res {
                             Ok(Ok(mut val)) => {
                                 if let Some(obj) = val.as_object_mut() {
@@ -1359,14 +1384,38 @@ async fn mcp_post_for(
                                         serde_json::Value::String(effective_session_id.clone()),
                                     );
                                 }
+                                let out_bytes = val.to_string().len();
+                                state.runtime.record_tool_usage_analytics(
+                                    &principal.workspace_id,
+                                    &agent_id,
+                                    &effective_session_id,
+                                    body.len(),
+                                    out_bytes,
+                                    0,
+                                    dur_ms,
+                                    now_ms(),
+                                );
                                 to_response(mcp::HandleResult::ok(parsed.req_id.as_ref(), val))
                             }
-                            Ok(Err(e)) => to_response(mcp::HandleResult::error(
-                                200,
-                                parsed.req_id.as_ref(),
-                                -32000,
-                                &format!("{}: {}", e.code, e.message),
-                            )),
+                            Ok(Err(e)) => {
+                                let msg = format!("{}: {}", e.code, e.message);
+                                state.runtime.record_tool_usage_analytics(
+                                    &principal.workspace_id,
+                                    &agent_id,
+                                    &effective_session_id,
+                                    body.len(),
+                                    msg.len(),
+                                    0,
+                                    dur_ms,
+                                    now_ms(),
+                                );
+                                to_response(mcp::HandleResult::error(
+                                    200,
+                                    parsed.req_id.as_ref(),
+                                    -32000,
+                                    &msg,
+                                ))
+                            }
                             Err(_) => to_response(mcp::HandleResult::error(
                                 200,
                                 parsed.req_id.as_ref(),
@@ -1383,6 +1432,27 @@ async fn mcp_post_for(
                             &params,
                         )
                         .await;
+                        let dur_ms = call_started.elapsed().as_millis() as u64;
+                        let out_bytes = match &res {
+                            Ok(v) => v.to_string().len(),
+                            Err(e) => e.message.len(),
+                        };
+                        let after_saved = {
+                            let m = state.runtime.metrics_for(&principal.workspace_id);
+                            m.total_target_file_bytes
+                                .saturating_sub(m.total_patch_bytes)
+                        };
+                        let delta_saved = after_saved.saturating_sub(before_saved);
+                        state.runtime.record_tool_usage_analytics(
+                            &principal.workspace_id,
+                            &agent_id,
+                            &effective_session_id,
+                            body.len(),
+                            out_bytes,
+                            delta_saved,
+                            dur_ms,
+                            now_ms(),
+                        );
                         to_response_with_notices(
                             parsed.req_id,
                             res,
@@ -1550,6 +1620,37 @@ pub(crate) fn resource_base(state: &AppState, workspace_id: &str) -> String {
         }
     }
     format!("http://{}", std::net::Ipv4Addr::LOCALHOST)
+}
+
+/// 429 Too Many Requests response with `Retry-After` + JSON-RPC error envelope (F18: T-18.2).
+fn quota_exceeded_response(v: mcp_studio_core::policy::QuotaViolation) -> Response {
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": serde_json::Value::Null,
+        "error": {
+            "code": -32029,
+            "message": v.message,
+            "data": {
+                "code": "quota_exceeded",
+                "resource": v.resource,
+                "limit": v.limit,
+                "current": v.current,
+                "retry_after_secs": v.retry_after_secs,
+            }
+        }
+    });
+    Response::builder()
+        .status(StatusCode::TOO_MANY_REQUESTS)
+        .header("content-type", "application/json")
+        .header("retry-after", v.retry_after_secs.to_string())
+        .body(Body::from(body.to_string()))
+        .unwrap_or_else(|_| {
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32029,"message":"quota exceeded"}}"#,
+            )
+                .into_response()
+        })
 }
 
 /// 401/403 response with `WWW-Authenticate` (when present) + JSON-RPC envelope.

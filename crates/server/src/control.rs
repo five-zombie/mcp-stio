@@ -452,6 +452,11 @@ pub fn router(state: SharedState) -> Router {
             get(ws_policy_get).put(ws_policy_put),
         )
         .route("/api/v1/workspaces/{id}/policy/test", post(ws_policy_test))
+        // F18 (T-18.2) — per-workspace resource & rate-budget quotas
+        .route(
+            "/api/v1/workspaces/{id}/quotas",
+            get(ws_quotas_get).put(ws_quotas_put),
+        )
         .route(
             "/api/v1/workspaces/{id}/auth",
             get(ws_auth_get).put(ws_auth_put),
@@ -1871,6 +1876,49 @@ fn policy_dsl_err_msg(e: &mcp_studio_core::policy::PolicyDslError) -> &'static s
         }
         PolicyDslError::InvalidUtcWindow { .. } => "policy rule has an invalid utc_window (HH:MM)",
     }
+}
+
+async fn ws_quotas_get(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    session_from(&state, &headers, now)?;
+    workspace_or_404(&state, &id)?;
+    let quotas = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        ws_repo::get_quotas(conn.conn(), &id).map_err(|e| map_ws_err(&state, &e))?
+    };
+    Ok(Json(json!({ "data": { "quotas": quotas } })).into_response())
+}
+
+async fn ws_quotas_put(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<mcp_studio_core::policy::WorkspaceQuotaConfig>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+    workspace_or_404(&state, &id)?;
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        ws_repo::set_quotas(conn.conn(), &id, &body, now).map_err(|e| map_ws_err(&state, &e))?;
+        let uid_s = auth.user_id.to_string();
+        audit_conn_target(
+            &state.control.logger,
+            conn.conn(),
+            "user",
+            Some(&uid_s),
+            "workspace.quotas.update",
+            Some("workspace"),
+            Some(&id),
+            now,
+        );
+    }
+    Ok(Json(json!({ "data": { "quotas": body } })).into_response())
 }
 
 async fn ws_policy_get(

@@ -101,7 +101,17 @@ pub async fn workspace_metrics(
         })
         .collect();
 
-    let (rt, total_calls_db, failed_calls_db, frozen_tickets, unfinished_tickets, active_sessions) = {
+    let today_bucket = mcp_studio_core::policy::utc_bucket_day(now);
+    let (
+        rt,
+        total_calls_db,
+        failed_calls_db,
+        frozen_tickets,
+        unfinished_tickets,
+        active_sessions,
+        quotas,
+        token_analytics,
+    ) = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
         let c = conn.conn();
         let rt = workspaces::get_runtime(c, &ws.id).ok().flatten();
@@ -140,7 +150,19 @@ pub async fn workspace_metrics(
                 |r| r.get(0),
             )
             .unwrap_or(0);
-        (rt, total_db, failed_db, frozen, unfinished, sessions_n)
+        let quotas = workspaces::get_quotas(c, &ws.id).unwrap_or_default();
+        let token_analytics =
+            workspaces::get_token_analytics(c, &ws.id, &today_bucket).unwrap_or_default();
+        (
+            rt,
+            total_db,
+            failed_db,
+            frozen,
+            unfinished,
+            sessions_n,
+            quotas,
+            token_analytics,
+        )
     };
 
     Ok(Json(json!({
@@ -165,6 +187,7 @@ pub async fn workspace_metrics(
                 "expired": m.expired,
                 "cancelled": m.cancelled,
                 "policy_denied": m.policy_denied,
+                "quota_exceeded": m.quota_exceeded,
                 "persist_errors": state.runtime.metrics.persist_errors.load(std::sync::atomic::Ordering::Relaxed),
             },
             "conflicts": {
@@ -189,6 +212,8 @@ pub async fn workspace_metrics(
                 "actual_port": rt.as_ref().and_then(|r| r.actual_port),
                 "active_dashboard_sessions": active_sessions,
             },
+            "quotas": quotas,
+            "token_analytics": token_analytics,
             "proxy": state.control.proxy.workspace_metrics_json(&state, &ws.id),
         }
     }))
@@ -1023,6 +1048,141 @@ mod tests {
         };
         assert!(tui.contains("MCP Studio Status"));
         assert!(tui.contains("dev"));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn f18_quotas_rate_limit_429_and_agent_token_analytics() {
+        let (dir, state, cookie, csrf) = setup_state();
+        let ws_id = mcp_studio_storage::tickets::DEFAULT_WORKSPACE;
+        let app = control::router(state.clone());
+
+        // 1. Default quotas GET returns all zeros (unlimited)
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/v1/workspaces/{ws_id}/quotas"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let q0 = read_json(res).await;
+        assert_eq!(q0["data"]["quotas"]["max_tool_calls_per_minute"], 0);
+
+        // 2. Configure strict workspace quota: max 2 tool calls/min + token cost rates
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(format!("/api/v1/workspaces/{ws_id}/quotas"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::from(
+                        json!({
+                            "max_tool_calls_per_minute": 2,
+                            "max_execution_ms_per_hour": 0,
+                            "max_buffer_bytes": 0,
+                            "max_index_symbols": 0,
+                            "max_daily_tokens": 100000,
+                            "cost_per_1k_input_micros": 3000,
+                            "cost_per_1k_output_micros": 15000
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // 3. Execute 2 MCP tools/call requests (allowed), 3rd hits 429 quota_exceeded + Retry-After
+        let mcp_app = http::mcp_router(state.max_body).with_state(state.clone());
+        let sess_id = "11111111-1111-4111-8111-111111111111";
+        let make_call = |id: u64| {
+            Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-agent-id", "agent-alpha")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "ticket.list",
+                            "arguments": { "session_id": sess_id }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap()
+        };
+
+        let r1 = mcp_app.clone().oneshot(make_call(1)).await.unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        let r2 = mcp_app.clone().oneshot(make_call(2)).await.unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+
+        let r3 = mcp_app.clone().oneshot(make_call(3)).await.unwrap();
+        assert_eq!(r3.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(r3.headers().contains_key("retry-after"));
+        let err3 = read_json(r3).await;
+        assert_eq!(err3["error"]["data"]["code"], "quota_exceeded");
+        assert_eq!(err3["error"]["data"]["resource"], "tool_calls_per_minute");
+
+        // 4. GET /api/v1/workspaces/{id}/metrics reports quota_exceeded=1 and agent/session token analytics
+        let mres = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/v1/workspaces/{ws_id}/metrics"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mres.status(), StatusCode::OK);
+        let mj = read_json(mres).await;
+        assert_eq!(mj["data"]["failures"]["quota_exceeded"], 1);
+        assert_eq!(mj["data"]["quotas"]["max_tool_calls_per_minute"], 2);
+        assert_eq!(mj["data"]["token_analytics"]["totals"]["tool_calls"], 2);
+        assert!(
+            mj["data"]["token_analytics"]["totals"]["total_tokens"]
+                .as_u64()
+                .unwrap_or(0)
+                > 0
+        );
+        assert!(
+            mj["data"]["token_analytics"]["totals"]["estimated_cost_micros"]
+                .as_u64()
+                .unwrap_or(0)
+                > 0
+        );
+        let by_agent = mj["data"]["token_analytics"]["by_agent"]
+            .as_array()
+            .unwrap();
+        assert_eq!(by_agent.len(), 1);
+        assert_eq!(by_agent[0]["agent_id"], "agent-alpha");
+        assert_eq!(by_agent[0]["tool_calls"], 2);
+
+        let by_session = mj["data"]["token_analytics"]["by_session"]
+            .as_array()
+            .unwrap();
+        assert_eq!(by_session.len(), 1);
+        assert_eq!(by_session[0]["session_key"], sess_id);
 
         std::fs::remove_dir_all(&dir).ok();
     }

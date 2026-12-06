@@ -402,6 +402,7 @@ pub struct WorkspaceMetrics {
     pub expired: u64,
     pub cancelled: u64,
     pub policy_denied: u64,
+    pub quota_exceeded: u64,
     pub total_latency_ms: u64,
     pub max_latency_ms: u64,
     pub patch_ops: u64,
@@ -420,6 +421,8 @@ pub struct ToolRuntime {
     pub tool_policies: Mutex<HashMap<String, ToolPolicy>>,
     /// Per-workspace command allowlist for `job.start` (default-deny).
     pub job_command_policies: Mutex<HashMap<String, mcp_studio_core::policy::JobCommandPolicy>>,
+    /// Per-workspace sliding-window quota tracker (F18: T-18.2).
+    pub quotas: Mutex<mcp_studio_core::policy::QuotaTracker>,
     /// Project directories allowed for mutation (T-3.8; deny by default).
     pub trusted_dir_projects: Vec<PathBuf>,
     pub max_contract_mutations: u32,
@@ -482,6 +485,7 @@ impl ToolRuntime {
             ws_metrics: Mutex::new(HashMap::new()),
             tool_policies: Mutex::new(HashMap::new()),
             job_command_policies: Mutex::new(HashMap::new()),
+            quotas: Mutex::new(mcp_studio_core::policy::QuotaTracker::default()),
             trusted_dir_projects,
             max_contract_mutations: 2,
             lease_ms: 30 * 60 * 1000,
@@ -612,6 +616,100 @@ impl ToolRuntime {
                 matched_rule_id: None,
                 reason: format!("stored workspace policy DSL is invalid (fail-closed): {e}"),
             },
+        }
+    }
+
+    /// Enforce per-workspace resource and rate-budget quotas before queue admission (F18: T-18.2).
+    pub fn check_workspace_quota(
+        &self,
+        workspace_id: &str,
+        now_ms: i64,
+    ) -> Result<(), mcp_studio_core::policy::QuotaViolation> {
+        let bucket = mcp_studio_core::policy::utc_bucket_day(now_ms);
+        let (cfg, daily_tokens, index_symbols) = {
+            let db = mcp_studio_core::lock(&self.db);
+            let cfg = mcp_studio_storage::workspaces::get_quotas(db.conn(), workspace_id)
+                .unwrap_or_default();
+            let daily = if cfg.max_daily_tokens > 0 {
+                mcp_studio_storage::workspaces::daily_tokens_used(db.conn(), workspace_id, &bucket)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let syms = if cfg.max_index_symbols > 0 {
+                mcp_studio_storage::workspaces::workspace_symbol_count(db.conn(), workspace_id)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            (cfg, daily, syms)
+        };
+        let buffer_bytes = if cfg.max_buffer_bytes > 0 {
+            let ve = mcp_studio_core::lock(&self.virtual_editor);
+            ve.workspace_buffer_bytes(workspace_id)
+        } else {
+            0
+        };
+        let snapshot = mcp_studio_core::policy::QuotaUsageSnapshot {
+            daily_tokens,
+            buffer_bytes,
+            index_symbols,
+        };
+        let res = {
+            let mut tracker = mcp_studio_core::lock(&self.quotas);
+            tracker.check_and_record_call(workspace_id, &cfg, snapshot, now_ms)
+        };
+        if res.is_err() {
+            let mut m = mcp_studio_core::lock(&self.ws_metrics);
+            m.entry(workspace_id.to_string())
+                .or_default()
+                .quota_exceeded += 1;
+        }
+        res
+    }
+
+    /// Record completed tool execution duration and estimated token/cost analytics (F18: T-18.2, T-18.3).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_tool_usage_analytics(
+        &self,
+        workspace_id: &str,
+        agent_id: &str,
+        session_key: &str,
+        input_bytes: usize,
+        output_bytes: usize,
+        delta_saved_bytes: u64,
+        duration_ms: u64,
+        now_ms: i64,
+    ) {
+        {
+            let mut tracker = mcp_studio_core::lock(&self.quotas);
+            tracker.record_execution_ms(workspace_id, duration_ms, now_ms);
+        }
+        let input_tokens = mcp_studio_core::policy::estimate_tokens(input_bytes);
+        let output_tokens = mcp_studio_core::policy::estimate_tokens(output_bytes);
+        let delta_saved_tokens = delta_saved_bytes / 4;
+        let bucket = mcp_studio_core::policy::utc_bucket_day(now_ms);
+
+        let db = mcp_studio_core::lock(&self.db);
+        let cfg =
+            mcp_studio_storage::workspaces::get_quotas(db.conn(), workspace_id).unwrap_or_default();
+        let cost_micros =
+            mcp_studio_core::policy::estimate_cost_micros(input_tokens, output_tokens, &cfg);
+        if mcp_studio_storage::workspaces::record_token_usage(
+            db.conn(),
+            workspace_id,
+            agent_id,
+            session_key,
+            &bucket,
+            input_tokens,
+            output_tokens,
+            delta_saved_tokens,
+            cost_micros,
+            now_ms,
+        )
+        .is_err()
+        {
+            self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
         }
     }
 
