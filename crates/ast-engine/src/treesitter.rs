@@ -1348,3 +1348,304 @@ pub fn public_contract_hash_in(
         },
     )
 }
+
+// ------------------------------------------------------------------ imports & re-exports (F20: T-20.3)
+
+/// Classification of a top-level import or re-export declaration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ImportDeclKind {
+    Import,
+    ReExport,
+}
+
+/// Top-level import / re-export declaration extracted by tree-sitter (`T-20.3`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportDecl {
+    pub kind: ImportDeclKind,
+    pub range: Range,
+    pub raw: String,
+    /// Normalized semantic item entries (e.g. `std::collections::HashMap`,
+    /// `./mod::Foo`, `os.path`, `"fmt"`, `res://scenes/player.gd`).
+    pub items: Vec<String>,
+}
+
+/// List top-level import and re-export declarations in `source` for `lang` (`F20: T-20.3`).
+pub fn list_imports_in(source: &str, lang: AstLanguage) -> Result<Vec<ImportDecl>, AstError> {
+    let tree = parse_in(source, lang)?;
+    let root = tree.root_node();
+    let mut out = Vec::new();
+    let mut cursor = root.walk();
+
+    for child in root.named_children(&mut cursor) {
+        let raw = node_text(child, source).trim();
+        if raw.is_empty() {
+            continue;
+        }
+        match lang {
+            AstLanguage::Rust => {
+                if child.kind() == "use_declaration" {
+                    let kind = if rust_has_visibility(child) {
+                        ImportDeclKind::ReExport
+                    } else {
+                        ImportDeclKind::Import
+                    };
+                    let items = extract_rust_use_items(raw);
+                    out.push(ImportDecl {
+                        kind,
+                        range: range_of(child),
+                        raw: raw.to_string(),
+                        items,
+                    });
+                }
+            }
+            AstLanguage::TypeScript | AstLanguage::Tsx | AstLanguage::JavaScript => {
+                if child.kind() == "import_statement" {
+                    let items = extract_js_ts_import_items(raw);
+                    out.push(ImportDecl {
+                        kind: ImportDeclKind::Import,
+                        range: range_of(child),
+                        raw: raw.to_string(),
+                        items,
+                    });
+                } else if child.kind() == "export_statement" && is_js_ts_reexport(child, raw) {
+                    let items = extract_js_ts_reexport_items(raw);
+                    out.push(ImportDecl {
+                        kind: ImportDeclKind::ReExport,
+                        range: range_of(child),
+                        raw: raw.to_string(),
+                        items,
+                    });
+                }
+            }
+            AstLanguage::Python => {
+                if child.kind() == "import_statement" || child.kind() == "import_from_statement" {
+                    let items = extract_python_import_items(raw);
+                    out.push(ImportDecl {
+                        kind: ImportDeclKind::Import,
+                        range: range_of(child),
+                        raw: raw.to_string(),
+                        items,
+                    });
+                } else if child.kind() == "expression_statement"
+                    && raw.starts_with("__all__")
+                    && raw.contains('=')
+                {
+                    let items = extract_python_dunder_all_items(raw);
+                    out.push(ImportDecl {
+                        kind: ImportDeclKind::ReExport,
+                        range: range_of(child),
+                        raw: raw.to_string(),
+                        items,
+                    });
+                }
+            }
+            AstLanguage::Go => {
+                if child.kind() == "import_declaration" {
+                    let items = extract_go_import_items(child, source);
+                    out.push(ImportDecl {
+                        kind: ImportDeclKind::Import,
+                        range: range_of(child),
+                        raw: raw.to_string(),
+                        items,
+                    });
+                }
+            }
+            AstLanguage::GdScript => {
+                if child.kind() == "extends_statement"
+                    || (child.kind() == "const_statement"
+                        && (raw.contains("preload(") || raw.contains("load(")))
+                {
+                    let items = extract_gdscript_import_items(raw);
+                    out.push(ImportDecl {
+                        kind: ImportDeclKind::Import,
+                        range: range_of(child),
+                        raw: raw.to_string(),
+                        items,
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+fn is_js_ts_reexport(node: Node<'_>, raw: &str) -> bool {
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if child.kind() == "export_clause" || child.kind() == "namespace_export" {
+            return true;
+        }
+    }
+    raw.starts_with("export *") || raw.starts_with("export {") || raw.starts_with("export type {")
+}
+
+fn extract_rust_use_items(raw: &str) -> Vec<String> {
+    let body = raw.trim_end_matches(';').trim();
+    let body = if let Some(idx) = body.find("use ") {
+        body[idx + 4..].trim()
+    } else {
+        body
+    };
+    if let (Some(open), Some(close)) = (body.find('{'), body.rfind('}'))
+        && open < close
+    {
+        let prefix = body[..open].trim().trim_end_matches("::");
+        let inner = &body[open + 1..close];
+        let mut items = Vec::new();
+        for part in inner.split(',') {
+            let p = part.trim();
+            if p.is_empty() {
+                continue;
+            }
+            if prefix.is_empty() {
+                items.push(p.to_string());
+            } else {
+                items.push(format!("{prefix}::{p}"));
+            }
+        }
+        if !items.is_empty() {
+            return items;
+        }
+    }
+    vec![body.to_string()]
+}
+
+fn extract_js_ts_import_items(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim().trim_end_matches(';').trim();
+    let module = trimmed
+        .rsplit_once("from")
+        .map(|(_, m)| m.trim().trim_matches(|c| c == '\'' || c == '"'))
+        .unwrap_or("");
+    if let (Some(open), Some(close)) = (trimmed.find('{'), trimmed.find('}'))
+        && open < close
+    {
+        let inner = &trimmed[open + 1..close];
+        let mut items = Vec::new();
+        for part in inner.split(',') {
+            let p = part.trim();
+            if p.is_empty() {
+                continue;
+            }
+            if module.is_empty() {
+                items.push(p.to_string());
+            } else {
+                items.push(format!("{module}::{p}"));
+            }
+        }
+        if !items.is_empty() {
+            return items;
+        }
+    }
+    vec![trimmed.to_string()]
+}
+
+fn extract_js_ts_reexport_items(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim().trim_end_matches(';').trim();
+    let module = trimmed
+        .rsplit_once("from")
+        .map(|(_, m)| m.trim().trim_matches(|c| c == '\'' || c == '"'))
+        .unwrap_or("");
+    if let (Some(open), Some(close)) = (trimmed.find('{'), trimmed.find('}'))
+        && open < close
+    {
+        let inner = &trimmed[open + 1..close];
+        let mut items = Vec::new();
+        for part in inner.split(',') {
+            let p = part.trim();
+            if p.is_empty() {
+                continue;
+            }
+            if module.is_empty() {
+                items.push(p.to_string());
+            } else {
+                items.push(format!("{module}::{p}"));
+            }
+        }
+        if !items.is_empty() {
+            return items;
+        }
+    }
+    vec![trimmed.to_string()]
+}
+
+fn extract_python_import_items(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("from ")
+        && let Some((module_part, names_part)) = rest.split_once(" import ")
+    {
+        let module = module_part.trim();
+        let cleaned = names_part
+            .trim()
+            .trim_start_matches('(')
+            .trim_end_matches(')');
+        let mut items = Vec::new();
+        for part in cleaned.split(',') {
+            let p = part.trim();
+            if p.is_empty() {
+                continue;
+            }
+            items.push(format!("{module}::{p}"));
+        }
+        if !items.is_empty() {
+            return items;
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("import ") {
+        let mut items = Vec::new();
+        for part in rest.split(',') {
+            let p = part.trim();
+            if !p.is_empty() {
+                items.push(p.to_string());
+            }
+        }
+        if !items.is_empty() {
+            return items;
+        }
+    }
+    vec![trimmed.to_string()]
+}
+
+fn extract_python_dunder_all_items(raw: &str) -> Vec<String> {
+    if let (Some(open), Some(close)) = (raw.find('['), raw.rfind(']'))
+        && open < close
+    {
+        let inner = &raw[open + 1..close];
+        let items: Vec<String> = inner
+            .split(',')
+            .map(|s| s.trim().trim_matches(|c| c == '\'' || c == '"').to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !items.is_empty() {
+            return items;
+        }
+    }
+    vec![raw.trim().to_string()]
+}
+
+fn extract_go_import_items(node: Node<'_>, source: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut stack = vec![node];
+    while let Some(cur) = stack.pop() {
+        if cur.kind() == "import_spec" {
+            let text = node_text(cur, source).trim();
+            if !text.is_empty() {
+                items.push(text.to_string());
+            }
+            continue;
+        }
+        let mut cursor = cur.walk();
+        let children: Vec<Node<'_>> = cur.named_children(&mut cursor).collect();
+        for ch in children.into_iter().rev() {
+            stack.push(ch);
+        }
+    }
+    if items.is_empty() {
+        items.push(node_text(node, source).trim().to_string());
+    }
+    items
+}
+
+fn extract_gdscript_import_items(raw: &str) -> Vec<String> {
+    vec![raw.trim().to_string()]
+}

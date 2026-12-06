@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::buffer::{BufferStore, safe_relative};
 use super::gate::{Begin, BlockedOp, QuiesceGate};
-use super::stitcher::{BlockEdit, StitchError, stitch};
+use super::stitcher::{BlockEdit, StitchError, stitch, stitch_semantic};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -200,7 +200,12 @@ impl CommitPipeline {
 
         let line_ending = self.line_ending;
         let stitched = (|| -> Result<Vec<u8>, CommitError> {
-            let stitched = stitch(req.base_trunk, &req.committed_since_base, &req.edits)?;
+            let stitched = match mcp_studio_ast_engine::AstLanguage::from_path(req.path) {
+                Some(lang) => {
+                    stitch_semantic(req.base_trunk, &req.committed_since_base, &req.edits, lang)?
+                }
+                None => stitch(req.base_trunk, &req.committed_since_base, &req.edits)?,
+            };
             preflight(&stitched).map_err(CommitError::Preflight)?;
             let final_bytes = normalize_line_endings(&stitched, req.base_trunk, line_ending);
             publish_atomic(&self.root, req.path, &final_bytes)?;

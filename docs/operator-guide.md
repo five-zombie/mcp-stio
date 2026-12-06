@@ -165,7 +165,13 @@ server {
   - Apply repo file back to DB: `POST /api/v1/workspaces/{id}/config-sync/apply` or `mcp-studio --workspace-sync-apply <slug>`.
   - Both API and CLI enforce `trusted_dir_projects`, reject symlink escapes (`422 symlink_escape`), and hard-reject any sensitive keys (`token`, `secret`, `password`, `master_key`, `client_secret`, `api_key`, `private_key`, etc. → `422 secret_field_forbidden`).
 
-## 8. Upgrade & Troubleshooting
+## 8. Durable Queue Replay, Project Memories (`FR-10`) & Semantic Merge (`F20`)
+
+- **Durable Queue & Boot Replay (`T-20.1`):** configure boot recovery via `--replay-policy <none|idempotent_only>`, `MCP_STUDIO_REPLAY_POLICY`, or `replay_policy` in `config.json` (default `none`). In `idempotent_only` mode, only read-only/idempotent jobs within `max_attempts` are re-queued on restart; mutating jobs are always marked `abandoned_on_restart` and audited. Inspect status at `GET /api/v1/workspaces/{id}/queue`.
+- **Project & Global Markdown Memories (`FR-10` / `T-20.2`):** manage persistent Markdown notes via MCP tools (`memory.list`, `memory.read`, `memory.write`, `memory.rename`, `memory.delete`, `memory.onboarding`) or Control Plane API (`GET/POST /api/v1/workspaces/{id}/memories`, `GET/PUT/DELETE .../memories/{name}`, `POST .../memories/{name}/rename`). Renaming a memory atomically rewrites `` `mem:<name>` `` references across mutable memories while skipping `read_only` entries.
+- **Cross-Language Semantic Merge (`T-20.3`):** the commit pipeline automatically selects `stitch_semantic` for Rust, TypeScript/TSX/JavaScript, Python, Go, and GDScript files so disjoint additions to shared import/re-export blocks and distinct nested symbols merge deterministically without false conflicts, while conflicting edits to the same item still fail with a rebase delta.
+
+## 9. Upgrade & Troubleshooting
 
 ### Upgrade Procedure
 1. Stop the old `mcp-studio` process gracefully (`SIGINT` / `SIGTERM`).

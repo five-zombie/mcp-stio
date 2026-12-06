@@ -10,8 +10,10 @@
 //!
 //! All functions are pure (no I/O) so they are deterministic and easy to test.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+
+use mcp_studio_ast_engine::{AstLanguage, list_imports_in};
 
 /// A block replacement `[start, end)` (relative to the base trunk) with
 /// `replacement`. `block` is the AST unit identity (e.g. `fn::add`); two
@@ -210,6 +212,384 @@ fn render_delta(committed: &BlockEdit, pending: &BlockEdit) -> String {
         pending.ticket_id,
         pending.replacement
     )
+}
+
+/// True when `block` identifies a semantic import or re-export unit that may be
+/// merged across parallel agents when individual items do not conflict (F20: T-20.3).
+pub fn is_semantic_import_block(block: &str) -> bool {
+    block.starts_with("import::") || block.starts_with("reexport::")
+}
+
+/// Language-aware semantic stitcher (F20: T-20.3).
+///
+/// Extends [`stitch`] with deterministic cross-language merging for shared import and
+/// re-export blocks (`import::*`, `reexport::*`) across Rust, TypeScript/TSX/JavaScript,
+/// Python, Go, and GDScript:
+/// - Disjoint additions to the same import/re-export block are merged and sorted
+///   deterministically (order-independent between commit orders `A->B` and `B->A`).
+/// - Identical additions by both agents are deduplicated cleanly.
+/// - Conflicting modifications to the exact same import/re-export item (e.g. different
+///   alias or target for the same symbol/const) fail deterministically with
+///   [`StitchError::Conflict`] + rebase delta.
+/// - Nested symbols (`Service::greet` vs `Service::audit`, `impl Foo` methods, etc.)
+///   with distinct unit keys merge cleanly; identical nested symbols conflict as usual.
+pub fn stitch_semantic(
+    base: &[u8],
+    committed: &[BlockEdit],
+    pending: &[BlockEdit],
+    lang: AstLanguage,
+) -> Result<Vec<u8>, StitchError> {
+    let base_str = match std::str::from_utf8(base) {
+        Ok(s) => s,
+        Err(_) => return stitch(base, committed, pending),
+    };
+
+    let mut merged_committed: Vec<BlockEdit> = committed.to_vec();
+    let mut remaining_pending: Vec<BlockEdit> = Vec::with_capacity(pending.len());
+
+    for p in pending {
+        if is_semantic_import_block(&p.block)
+            && let Some(pos) = merged_committed
+                .iter()
+                .position(|c| c.block == p.block && c.start == p.start && c.end == p.end)
+        {
+            if p.start > p.end || p.end > base_str.len() {
+                return Err(StitchError::OutOfRange {
+                    block: p.block.clone(),
+                    start: p.start,
+                    end: p.end,
+                    len: base.len(),
+                });
+            }
+            let base_slice = &base_str[p.start..p.end];
+            let c = &merged_committed[pos];
+            match try_merge_import_block(base_slice, &c.replacement, &p.replacement, lang) {
+                Some(merged_text) => {
+                    merged_committed[pos] = BlockEdit {
+                        ticket_id: format!("{}+{}", c.ticket_id, p.ticket_id),
+                        block: c.block.clone(),
+                        start: c.start,
+                        end: c.end,
+                        replacement: merged_text,
+                    };
+                    continue;
+                }
+                None => {
+                    return Err(StitchError::Conflict {
+                        block: p.block.clone(),
+                        committed_by: c.ticket_id.clone(),
+                        delta: render_delta(c, p),
+                    });
+                }
+            }
+        }
+        remaining_pending.push(p.clone());
+    }
+
+    stitch(base, &merged_committed, &remaining_pending)
+}
+
+/// Attempt a deterministic 3-way semantic merge of an import or re-export block.
+/// Returns `None` if a semantic conflict is detected.
+fn try_merge_import_block(
+    base: &str,
+    committed: &str,
+    pending: &str,
+    lang: AstLanguage,
+) -> Option<String> {
+    if committed == pending {
+        return Some(committed.to_string());
+    }
+    if committed == base {
+        return Some(pending.to_string());
+    }
+    if pending == base {
+        return Some(committed.to_string());
+    }
+
+    // 1. Single-statement grouped import/re-export (e.g. `use a::{X};`,
+    //    `import { a } from "./m";`, `export { a } from "./m";`, `from pkg import a`,
+    //    or Go grouped `import (...)`).
+    if let Some(merged) = try_merge_grouped_decl(base, committed, pending, lang) {
+        return Some(merged);
+    }
+
+    // 2. Multi-statement import/re-export block (one declaration per line/statement).
+    try_merge_statement_list(base, committed, pending, lang)
+}
+
+/// Merge a single grouped declaration (brace list, Python `from ... import ...`, or Go `import (...)`).
+fn try_merge_grouped_decl(
+    base: &str,
+    committed: &str,
+    pending: &str,
+    lang: AstLanguage,
+) -> Option<String> {
+    match lang {
+        AstLanguage::Rust => {
+            let (b_pre, b_items, b_suf) = split_delimited_group(base, '{', '}')?;
+            let (c_pre, c_items, c_suf) = split_delimited_group(committed, '{', '}')?;
+            let (p_pre, p_items, p_suf) = split_delimited_group(pending, '{', '}')?;
+            if b_pre != c_pre || b_pre != p_pre || b_suf != c_suf || b_suf != p_suf {
+                return None;
+            }
+            let merged = merge_semantic_items(&b_items, &c_items, &p_items)?;
+            Some(format!("{b_pre}{{{}}}{b_suf}", merged.join(", ")))
+        }
+        AstLanguage::TypeScript | AstLanguage::Tsx | AstLanguage::JavaScript => {
+            let (b_pre, b_items, b_suf) = split_delimited_group(base, '{', '}')?;
+            let (c_pre, c_items, c_suf) = split_delimited_group(committed, '{', '}')?;
+            let (p_pre, p_items, p_suf) = split_delimited_group(pending, '{', '}')?;
+            if b_pre != c_pre || b_pre != p_pre || b_suf != c_suf || b_suf != p_suf {
+                return None;
+            }
+            let merged = merge_semantic_items(&b_items, &c_items, &p_items)?;
+            Some(format!("{b_pre}{{ {} }}{b_suf}", merged.join(", ")))
+        }
+        AstLanguage::Python => {
+            let (b_pre, b_items, b_suf) = split_python_from_import(base)?;
+            let (c_pre, c_items, c_suf) = split_python_from_import(committed)?;
+            let (p_pre, p_items, p_suf) = split_python_from_import(pending)?;
+            if b_pre != c_pre || b_pre != p_pre || b_suf != c_suf || b_suf != p_suf {
+                return None;
+            }
+            let merged = merge_semantic_items(&b_items, &c_items, &p_items)?;
+            Some(format!("{b_pre}{}{b_suf}", merged.join(", ")))
+        }
+        AstLanguage::Go => {
+            let (b_pre, b_items, b_suf) = split_go_import_group(base)?;
+            let (c_pre, c_items, c_suf) = split_go_import_group(committed)?;
+            let (p_pre, p_items, p_suf) = split_go_import_group(pending)?;
+            if b_pre != c_pre || b_pre != p_pre || b_suf != c_suf || b_suf != p_suf {
+                return None;
+            }
+            let merged = merge_semantic_items(&b_items, &c_items, &p_items)?;
+            let body: String = merged.iter().map(|i| format!("\t{i}\n")).collect();
+            Some(format!("{b_pre}\n{body}{b_suf}"))
+        }
+        AstLanguage::GdScript => None,
+    }
+}
+
+fn split_delimited_group(
+    src: &str,
+    open: char,
+    close: char,
+) -> Option<(String, Vec<String>, String)> {
+    let trimmed = src.trim();
+    if trimmed.contains('\n') {
+        return None;
+    }
+    let o = trimmed.find(open)?;
+    let c = trimmed.rfind(close)?;
+    if o >= c {
+        return None;
+    }
+    let prefix = trimmed[..o].to_string();
+    let suffix = trimmed[c + 1..].to_string();
+    let items: Vec<String> = trimmed[o + 1..c]
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if items.is_empty() {
+        return None;
+    }
+    Some((prefix, items, suffix))
+}
+
+fn split_python_from_import(src: &str) -> Option<(String, Vec<String>, String)> {
+    let trimmed = src.trim();
+    if trimmed.contains('\n') {
+        return None;
+    }
+    if let Some(idx) = trimmed.find(" import ") {
+        let prefix = trimmed[..idx + " import ".len()].to_string();
+        let rest = trimmed[idx + " import ".len()..].trim();
+        let (wrapped, inner) = if rest.starts_with('(') && rest.ends_with(')') {
+            (true, &rest[1..rest.len() - 1])
+        } else {
+            (false, rest)
+        };
+        let items: Vec<String> = inner
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if items.is_empty() {
+            return None;
+        }
+        return if wrapped {
+            Some((format!("{prefix}("), items, ")".to_string()))
+        } else {
+            Some((prefix, items, String::new()))
+        };
+    }
+    None
+}
+
+fn split_go_import_group(src: &str) -> Option<(String, Vec<String>, String)> {
+    let trimmed = src.trim();
+    let o = trimmed.find("import (")?;
+    let c = trimmed.rfind(')')?;
+    if o + "import (".len() >= c {
+        return None;
+    }
+    let prefix = trimmed[..o + "import (".len()].to_string();
+    let suffix = trimmed[c..].to_string();
+    let items: Vec<String> = trimmed[o + "import (".len()..c]
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if items.is_empty() {
+        return None;
+    }
+    Some((prefix, items, suffix))
+}
+
+/// Merge multi-statement import / re-export blocks (e.g. multiple `use`, `import`, `const ... = preload(...)`).
+fn try_merge_statement_list(
+    base: &str,
+    committed: &str,
+    pending: &str,
+    lang: AstLanguage,
+) -> Option<String> {
+    let parse_stmts = |s: &str| -> Option<Vec<String>> {
+        if let Ok(decls) = list_imports_in(s, lang)
+            && !decls.is_empty()
+        {
+            return Some(decls.into_iter().map(|d| d.raw).collect());
+        }
+        let lines: Vec<String> = s
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        if lines.is_empty() { None } else { Some(lines) }
+    };
+
+    let b_stmts = parse_stmts(base)?;
+    let c_stmts = parse_stmts(committed)?;
+    let p_stmts = parse_stmts(pending)?;
+
+    let merged = merge_semantic_items(&b_stmts, &c_stmts, &p_stmts)?;
+    let trailing_newline =
+        base.ends_with('\n') || committed.ends_with('\n') || pending.ends_with('\n');
+    let mut out = merged.join("\n");
+    if trailing_newline {
+        out.push('\n');
+    }
+    Some(out)
+}
+
+/// Canonical conflict key for an import/re-export item so conflicting aliases or
+/// conflicting targets for the same binding are caught deterministically.
+fn semantic_item_key(item: &str) -> String {
+    let trimmed = item.trim().trim_end_matches(';').trim();
+    // GDScript `const Foo = preload("res://...")` -> conflict key is `const::Foo`
+    if let Some(rest) = trimmed.strip_prefix("const ")
+        && let Some((lhs, _)) = rest.split_once('=')
+    {
+        return format!("const::{}", lhs.trim());
+    }
+    // `X as Y` (Rust, TS/JS, Python) -> conflict key is the source symbol `X`
+    if let Some((lhs, _rhs)) = trimmed.split_once(" as ") {
+        return lhs.trim().to_string();
+    }
+    // Go aliased import: `alias "pkg/path"` -> conflict key is `"pkg/path"`
+    if let Some(quote_idx) = trimmed.find('"')
+        && quote_idx > 0
+    {
+        return trimmed[quote_idx..].trim().to_string();
+    }
+    trimmed.to_string()
+}
+
+/// 3-way set merge of ordered semantic items with deterministic conflict detection.
+fn merge_semantic_items(
+    base: &[String],
+    committed: &[String],
+    pending: &[String],
+) -> Option<Vec<String>> {
+    let base_map: BTreeMap<String, String> = base
+        .iter()
+        .map(|s| (semantic_item_key(s), s.clone()))
+        .collect();
+    let comm_map: BTreeMap<String, String> = committed
+        .iter()
+        .map(|s| (semantic_item_key(s), s.clone()))
+        .collect();
+    let pend_map: BTreeMap<String, String> = pending
+        .iter()
+        .map(|s| (semantic_item_key(s), s.clone()))
+        .collect();
+
+    let all_keys: BTreeSet<String> = base_map
+        .keys()
+        .chain(comm_map.keys())
+        .chain(pend_map.keys())
+        .cloned()
+        .collect();
+
+    let mut resolved: BTreeMap<String, String> = BTreeMap::new();
+    for key in all_keys {
+        let b = base_map.get(&key);
+        let c = comm_map.get(&key);
+        let p = pend_map.get(&key);
+
+        match (b, c, p) {
+            // Unchanged or identically changed by both agents
+            (_, Some(cv), Some(pv)) if cv == pv => {
+                resolved.insert(key, cv.clone());
+            }
+            // Both deleted
+            (_, None, None) => {}
+            // Committed unchanged, pending changed or deleted
+            (Some(bv), Some(cv), pv) if bv == cv => {
+                if let Some(v) = pv {
+                    resolved.insert(key, v.clone());
+                }
+            }
+            // Pending unchanged, committed changed or deleted
+            (Some(bv), cv, Some(pv)) if bv == pv => {
+                if let Some(v) = cv {
+                    resolved.insert(key, v.clone());
+                }
+            }
+            // Only committed added a brand new key
+            (None, Some(cv), None) => {
+                resolved.insert(key, cv.clone());
+            }
+            // Only pending added a brand new key
+            (None, None, Some(pv)) => {
+                resolved.insert(key, pv.clone());
+            }
+            // Any divergent edit/delete or divergent additions for the same key -> conflict!
+            _ => return None,
+        }
+    }
+
+    // Preserve base order for surviving keys, then append newly added keys sorted lexicographically
+    // so merge output is 100% order-independent (A->B == B->A).
+    let mut out = Vec::with_capacity(resolved.len());
+    let mut emitted: BTreeSet<String> = BTreeSet::new();
+    for item in base {
+        let k = semantic_item_key(item);
+        if let Some(val) = resolved.get(&k)
+            && emitted.insert(k)
+        {
+            out.push(val.clone());
+        }
+    }
+    let mut added: Vec<String> = resolved
+        .into_iter()
+        .filter(|(k, _)| !emitted.contains(k))
+        .map(|(_, v)| v)
+        .collect();
+    added.sort();
+    out.extend(added);
+    Some(out)
 }
 
 #[cfg(test)]
