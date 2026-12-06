@@ -445,7 +445,19 @@ pub struct ToolRuntime {
     pub default_max_tool_answer_chars: AtomicUsize,
     /// Outbound SSRF policy for JWKS/OAuth fetches (default blocks loopback/private/metadata).
     ssrf_policy: Mutex<mcp_studio_core::proxy::SsrfPolicy>,
+    /// Boot-time durable queue recovery policy & summary (F20: T-20.1).
+    replay_policy: Mutex<mcp_studio_core::queue::ReplayPolicy>,
+    boot_replay: Mutex<Option<BootReplaySummary>>,
     pub queue: OnceLock<Arc<Queue>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootReplaySummary {
+    pub policy: mcp_studio_core::queue::ReplayPolicy,
+    pub requeued: usize,
+    pub abandoned: usize,
+    pub exhausted: usize,
+    pub recovered_at: i64,
 }
 
 #[cfg(test)]
@@ -501,6 +513,8 @@ impl ToolRuntime {
             symbol_info_budget: AtomicUsize::new(8_192),
             default_max_tool_answer_chars: AtomicUsize::new(32_768),
             ssrf_policy: Mutex::new(mcp_studio_core::proxy::SsrfPolicy::default()),
+            replay_policy: Mutex::new(mcp_studio_core::queue::ReplayPolicy::None),
+            boot_replay: Mutex::new(None),
             queue: OnceLock::new(),
         })
     }
@@ -784,14 +798,115 @@ impl ToolRuntime {
         self.queue.get().map(|q| q.depth()).unwrap_or(0)
     }
 
+    /// Active durable queue replay policy (`none` | `idempotent_only`, F20: T-20.1).
+    pub fn replay_policy(&self) -> mcp_studio_core::queue::ReplayPolicy {
+        *mcp_studio_core::lock(&self.replay_policy)
+    }
+
+    /// Boot-time durable queue recovery summary, if recovery has run.
+    pub fn boot_replay_summary(&self) -> Option<BootReplaySummary> {
+        mcp_studio_core::lock(&self.boot_replay).clone()
+    }
+
+    /// Recover unfinished durable queue checkpoints at startup according to `policy` (F20: T-20.1).
+    /// Must be called after `start_queue()`.
+    pub fn recover_durable_queue_on_boot(
+        self: &Arc<Self>,
+        policy: mcp_studio_core::queue::ReplayPolicy,
+    ) -> Result<BootReplaySummary, String> {
+        *mcp_studio_core::lock(&self.replay_policy) = policy;
+        let now = now_ms();
+        let report = {
+            let conn = mcp_studio_core::lock(&self.db);
+            let rep = mcp_studio_storage::queue::recover_on_boot(conn.conn(), policy, now)
+                .map_err(|e| e.to_string())?;
+            if (rep.abandoned_count > 0 || rep.exhausted_count > 0 || !rep.requeued_jobs.is_empty())
+                && mcp_studio_storage::accounts::insert_audit(
+                    conn.conn(),
+                    "system",
+                    None,
+                    "queue.boot_replay",
+                    Some("system"),
+                    None,
+                    None,
+                    &format!(
+                        r#"{{"policy":"{}","requeued":{},"abandoned":{},"exhausted":{}}}"#,
+                        policy.as_str(),
+                        rep.requeued_jobs.len(),
+                        rep.abandoned_count,
+                        rep.exhausted_count
+                    ),
+                    now,
+                )
+                .is_err()
+            {
+                self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+            }
+            rep
+        };
+
+        let mut submitted = 0usize;
+        if let Some(queue) = self.queue.get() {
+            for dq in &report.requeued_jobs {
+                let parsed_args: Value =
+                    serde_json::from_str(&dq.payload_json).unwrap_or_else(|_| json!({}));
+                let job = Job {
+                    call_id: dq.id.clone(),
+                    workspace_id: dq.workspace_id.clone(),
+                    tool: dq.tool_name.clone(),
+                    agent_id: dq.agent_id.clone(),
+                    session_id: dq.session_id.clone(),
+                    ticket_id: dq.ticket_id.clone(),
+                    args: parsed_args,
+                    deadline_at: now + self.timeout_ms,
+                };
+                match queue.submit(job) {
+                    Ok(rx) => {
+                        submitted += 1;
+                        tokio::spawn(async move {
+                            // Background replay execution; final state is persisted in execute_sync.
+                            drop(rx.await);
+                        });
+                    }
+                    Err(_) => {
+                        let conn = mcp_studio_core::lock(&self.db);
+                        if mcp_studio_storage::queue::mark_failed(
+                            conn.conn(),
+                            &dq.id,
+                            "boot_replay_queue_full",
+                            now_ms(),
+                        )
+                        .is_err()
+                        {
+                            self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+        }
+
+        let summary = BootReplaySummary {
+            policy,
+            requeued: submitted,
+            abandoned: report.abandoned_count,
+            exhausted: report.exhausted_count,
+            recovered_at: now,
+        };
+        *mcp_studio_core::lock(&self.boot_replay) = Some(summary.clone());
+        Ok(summary)
+    }
+
     /// Execute the job on a worker: persist status (queued→running→final) in
-    /// `tool_calls`, run the handler, return the result.
+    /// `tool_calls` and `durable_queue_jobs`, run the handler, return the result.
     async fn execute_sync(self: &Arc<Self>, job: Job) -> Result<Value, ToolFailure> {
         let now = now_ms();
         {
             let conn = mcp_studio_core::lock(&self.db);
             repo::mark_tool_call(conn.conn(), &job.call_id, "running", None, now)
                 .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
+            if mcp_studio_storage::queue::mark_running(conn.conn(), &job.call_id, now).is_err() {
+                self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+            }
         }
 
         let result = if job.tool == "job.wait" {
@@ -849,6 +964,11 @@ impl ToolRuntime {
                 {
                     self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
                 }
+                if mcp_studio_storage::queue::mark_completed(conn.conn(), &job.call_id, now2)
+                    .is_err()
+                {
+                    self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                }
             }
             Err(f) => {
                 self.metrics.tools_failed.fetch_add(1, Ordering::Relaxed);
@@ -875,6 +995,11 @@ impl ToolRuntime {
                 };
                 let conn = mcp_studio_core::lock(&self.db);
                 if repo::mark_tool_call(conn.conn(), &job.call_id, state, Some(&f.code), now2)
+                    .is_err()
+                {
+                    self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                }
+                if mcp_studio_storage::queue::mark_failed(conn.conn(), &job.call_id, &f.code, now2)
                     .is_err()
                 {
                     self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
@@ -978,6 +1103,8 @@ impl ToolRuntime {
             finished_at: None,
             error_code: None,
         };
+        let payload_json = serde_json::to_string(&tool_args).unwrap_or_else(|_| "{}".into());
+        let is_idempotent = mcp_studio_core::queue::is_tool_idempotent(&tool);
         {
             let conn = mcp_studio_core::lock(&self.db);
             repo::insert_tool_call(conn.conn(), &call_row).map_err(|e| match e {
@@ -987,6 +1114,22 @@ impl ToolRuntime {
                 ),
                 other => ToolFailure::new("db_error", other.to_string()),
             })?;
+            let dq = mcp_studio_storage::queue::NewDurableJob {
+                id: &call_row.id,
+                workspace_id,
+                idempotency_key: call_row.idempotency_key.as_deref(),
+                tool_name: &tool,
+                agent_id,
+                session_id,
+                ticket_id: ticket_id.as_deref(),
+                is_idempotent,
+                payload_json: &payload_json,
+                max_attempts: mcp_studio_storage::queue::DEFAULT_MAX_REPLAY_ATTEMPTS,
+                now,
+            };
+            if mcp_studio_storage::queue::enqueue_checkpoint(conn.conn(), &dq).is_err() {
+                self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+            }
         }
 
         let job = Job {
@@ -8702,5 +8845,206 @@ func move_unit(delta: float) -> void:
         assert!(batch["result"].get("symbol_info_budget").is_none());
 
         std::fs::remove_dir_all(&proj).ok();
+    }
+
+    #[tokio::test]
+    async fn f20_t1_durable_queue_checkpoint_and_controlled_boot_replay() {
+        let rt = runtime();
+        let ws = "ws-dev-0001";
+
+        // 1. Live tool call writes a durable checkpoint and finishes as `completed`
+        let live_res = rt
+            .call_in_workspace(
+                ws,
+                "agent-live",
+                &json!({
+                    "name": "workflow.status",
+                    "arguments": {}
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(live_res.is_object());
+        {
+            let conn = mcp_studio_core::lock(&rt.db);
+            let recent = mcp_studio_storage::queue::list_recent(conn.conn(), ws, 10).unwrap();
+            assert_eq!(recent.len(), 1);
+            assert_eq!(recent[0].tool_name, "workflow.status");
+            assert!(recent[0].is_idempotent);
+            assert_eq!(recent[0].state, "completed");
+            assert_eq!(recent[0].attempt_count, 1);
+        }
+
+        // 2. Simulate crash leaving 3 unfinished jobs in SQLite:
+        //    - idempotent `workflow.status` (attempt 1 of 3) -> should replay & complete
+        //    - non-idempotent `ticket.create` -> MUST be abandoned_on_restart (never replayed)
+        //    - exhausted idempotent `ticket.list` (attempt 2 of 2) -> marked failed
+        {
+            let conn = mcp_studio_core::lock(&rt.db);
+            let now = now_ms();
+            for (id, tool) in [
+                ("c_crash_idem", "workflow.status"),
+                ("c_crash_mut", "ticket.create"),
+                ("c_crash_exh", "ticket.list"),
+            ] {
+                let row = repo::ToolCall {
+                    id: id.into(),
+                    workspace_id: ws.into(),
+                    ticket_id: None,
+                    agent_id: Some("agent-crash".into()),
+                    tool_name: tool.into(),
+                    state: "running".into(),
+                    idempotency_key: None,
+                    deadline_at: Some(now + 60_000),
+                    created_at: now,
+                    started_at: Some(now),
+                    finished_at: None,
+                    error_code: None,
+                };
+                repo::insert_tool_call(conn.conn(), &row).unwrap();
+            }
+
+            mcp_studio_storage::queue::enqueue_checkpoint(
+                conn.conn(),
+                &mcp_studio_storage::queue::NewDurableJob {
+                    id: "c_crash_idem",
+                    workspace_id: ws,
+                    idempotency_key: Some("idem-replay-1"),
+                    tool_name: "workflow.status",
+                    agent_id: "agent-crash",
+                    session_id: None,
+                    ticket_id: None,
+                    is_idempotent: true,
+                    payload_json: "{}",
+                    max_attempts: 3,
+                    now,
+                },
+            )
+            .unwrap();
+            mcp_studio_storage::queue::mark_running(conn.conn(), "c_crash_idem", now + 1).unwrap();
+
+            mcp_studio_storage::queue::enqueue_checkpoint(
+                conn.conn(),
+                &mcp_studio_storage::queue::NewDurableJob {
+                    id: "c_crash_mut",
+                    workspace_id: ws,
+                    idempotency_key: Some("mut-no-replay-1"),
+                    tool_name: "ticket.create",
+                    agent_id: "agent-crash",
+                    session_id: None,
+                    ticket_id: None,
+                    is_idempotent: false,
+                    payload_json: r#"{"title":"Must Not Replay"}"#,
+                    max_attempts: 3,
+                    now: now + 2,
+                },
+            )
+            .unwrap();
+            mcp_studio_storage::queue::mark_running(conn.conn(), "c_crash_mut", now + 3).unwrap();
+
+            mcp_studio_storage::queue::enqueue_checkpoint(
+                conn.conn(),
+                &mcp_studio_storage::queue::NewDurableJob {
+                    id: "c_crash_exh",
+                    workspace_id: ws,
+                    idempotency_key: None,
+                    tool_name: "ticket.list",
+                    agent_id: "agent-crash",
+                    session_id: None,
+                    ticket_id: None,
+                    is_idempotent: true,
+                    payload_json: "{}",
+                    max_attempts: 2,
+                    now: now + 4,
+                },
+            )
+            .unwrap();
+            mcp_studio_storage::queue::mark_running(conn.conn(), "c_crash_exh", now + 5).unwrap();
+            mcp_studio_storage::queue::mark_running(conn.conn(), "c_crash_exh", now + 6).unwrap();
+        }
+
+        // 3. Run boot recovery with IdempotentOnly
+        let summary = rt
+            .recover_durable_queue_on_boot(mcp_studio_core::queue::ReplayPolicy::IdempotentOnly)
+            .unwrap();
+        assert_eq!(summary.requeued, 1);
+        assert_eq!(summary.abandoned, 1);
+        assert_eq!(summary.exhausted, 1);
+
+        // Wait briefly for the replayed idempotent job to finish on the worker pool
+        for _ in 0..50 {
+            let done = {
+                let conn = mcp_studio_core::lock(&rt.db);
+                mcp_studio_storage::queue::get_job(conn.conn(), "c_crash_idem")
+                    .unwrap()
+                    .map(|j| j.state == "completed")
+                    .unwrap_or(false)
+            };
+            if done {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        {
+            let conn = mcp_studio_core::lock(&rt.db);
+            let idem = mcp_studio_storage::queue::get_job(conn.conn(), "c_crash_idem")
+                .unwrap()
+                .unwrap();
+            assert_eq!(idem.state, "completed");
+            assert_eq!(idem.attempt_count, 2);
+
+            let mut_job = mcp_studio_storage::queue::get_job(conn.conn(), "c_crash_mut")
+                .unwrap()
+                .unwrap();
+            assert_eq!(mut_job.state, "abandoned_on_restart");
+            assert_eq!(mut_job.attempt_count, 1);
+
+            let exh = mcp_studio_storage::queue::get_job(conn.conn(), "c_crash_exh")
+                .unwrap()
+                .unwrap();
+            assert_eq!(exh.state, "failed");
+
+            // Zero duplicate tickets created from the abandoned mutation
+            assert!(
+                repo::list_tickets(conn.conn(), ws, None)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+
+        // 4. Verify ReplayPolicy::None abandons even an idempotent queued job
+        {
+            let conn = mcp_studio_core::lock(&rt.db);
+            mcp_studio_storage::queue::enqueue_checkpoint(
+                conn.conn(),
+                &mcp_studio_storage::queue::NewDurableJob {
+                    id: "c_crash_none_policy",
+                    workspace_id: ws,
+                    idempotency_key: None,
+                    tool_name: "workflow.status",
+                    agent_id: "agent-crash",
+                    session_id: None,
+                    ticket_id: None,
+                    is_idempotent: true,
+                    payload_json: "{}",
+                    max_attempts: 3,
+                    now: now_ms(),
+                },
+            )
+            .unwrap();
+        }
+        let summary_none = rt
+            .recover_durable_queue_on_boot(mcp_studio_core::queue::ReplayPolicy::None)
+            .unwrap();
+        assert_eq!(summary_none.requeued, 0);
+        assert_eq!(summary_none.abandoned, 1);
+        {
+            let conn = mcp_studio_core::lock(&rt.db);
+            let j = mcp_studio_storage::queue::get_job(conn.conn(), "c_crash_none_policy")
+                .unwrap()
+                .unwrap();
+            assert_eq!(j.state, "abandoned_on_restart");
+        }
     }
 }

@@ -107,6 +107,8 @@ pub struct Config {
     pub default_max_tool_answer_chars: usize,
     /// Line-ending convention when publishing files to disk (`native` | `lf` | `crlf`, `T-10.4`).
     pub line_ending: mcp_studio_core::editor::commit::LineEnding,
+    /// Boot-time durable queue recovery policy (`none` | `idempotent_only`, F20: T-20.1).
+    pub replay_policy: mcp_studio_core::queue::ReplayPolicy,
     pub command: CliCommand,
 }
 
@@ -128,6 +130,7 @@ impl Default for Config {
             symbol_info_budget: 8_192,
             default_max_tool_answer_chars: 32_768,
             line_ending: mcp_studio_core::editor::commit::LineEnding::Native,
+            replay_policy: mcp_studio_core::queue::ReplayPolicy::None,
             command: CliCommand::Serve,
         }
     }
@@ -220,6 +223,7 @@ Options:
   --symbol-info-budget <n>   max symbol payload budget in bytes (default 8192)
   --max-tool-answer-chars <n> max characters per tool answer (default 32768)
   --line-ending <mode>       native|lf|crlf when writing files (default native)
+  --replay-policy <mode>     none|idempotent_only durable queue boot replay (default none)
   --status                   show a headless/SSH TUI status summary
   --reset-password <user>    reset the dashboard account password via the local CLI
   --reset-mfa <user>         disable TOTP MFA and revoke dashboard sessions via the local CLI
@@ -368,6 +372,10 @@ fn apply_file(cfg: &mut Config, path: &Path) -> Result<(), LoadError> {
         cfg.line_ending =
             mcp_studio_core::editor::commit::LineEnding::parse(s).ok_or_else(invalid)?;
     }
+    if let Some(v) = obj.get("replay_policy") {
+        let s = v.as_str().ok_or_else(invalid)?;
+        cfg.replay_policy = mcp_studio_core::queue::ReplayPolicy::parse(s).ok_or_else(invalid)?;
+    }
     if let Some(v) = obj.get("trusted_dir_projects") {
         let arr = v.as_array().ok_or_else(invalid)?;
         let mut dirs = Vec::with_capacity(arr.len());
@@ -402,6 +410,7 @@ fn apply_env(cfg: &mut Config, env: &EnvLookup, diag: &mut Diag) -> Result<(), L
         ("MCP_STUDIO_TLS_MODE", Kind::TlsMode),
         ("MCP_STUDIO_TLS_CERT_FILE", Kind::TlsCert),
         ("MCP_STUDIO_TLS_KEY_FILE", Kind::TlsKey),
+        ("MCP_STUDIO_REPLAY_POLICY", Kind::ReplayPolicy),
     ];
     #[derive(Clone, Copy)]
     enum Kind {
@@ -420,6 +429,7 @@ fn apply_env(cfg: &mut Config, env: &EnvLookup, diag: &mut Diag) -> Result<(), L
         TlsMode,
         TlsCert,
         TlsKey,
+        ReplayPolicy,
     }
 
     for (key, kind) in kind_env {
@@ -493,6 +503,15 @@ fn apply_env(cfg: &mut Config, env: &EnvLookup, diag: &mut Diag) -> Result<(), L
                 Some(le) => cfg.line_ending = le,
                 None => {
                     diag.set(format!("env {key}: expected native, lf, or crlf ('{raw}')"));
+                    return Err(LoadError::Invalid);
+                }
+            },
+            Kind::ReplayPolicy => match mcp_studio_core::queue::ReplayPolicy::parse(&raw) {
+                Some(rp) => cfg.replay_policy = rp,
+                None => {
+                    diag.set(format!(
+                        "env {key}: expected none or idempotent_only ('{raw}')"
+                    ));
                     return Err(LoadError::Invalid);
                 }
             },
@@ -611,6 +630,16 @@ fn apply_cli(cfg: &mut Config, args: &[String], diag: &mut Diag) -> Result<(), L
                     .ok_or_else(|| {
                         diag.set(format!(
                             "CLI --line-ending: expected native, lf, or crlf ('{v}')"
+                        ));
+                        LoadError::Invalid
+                    })?;
+            }
+            "--replay-policy" => {
+                let v = value(&mut i, "--replay-policy")?;
+                cfg.replay_policy =
+                    mcp_studio_core::queue::ReplayPolicy::parse(&v).ok_or_else(|| {
+                        diag.set(format!(
+                            "CLI --replay-policy: expected none or idempotent_only ('{v}')"
                         ));
                         LoadError::Invalid
                     })?;
@@ -1097,5 +1126,32 @@ mod tests {
         )]);
         let mut bad_diag = Diag::default();
         assert!(load(&[], &bad_env, &mut bad_diag).is_err());
+    }
+
+    #[test]
+    fn replay_policy_env_cli_and_invalid_rejected() {
+        let env = EnvLookup::from_pairs(&[("MCP_STUDIO_REPLAY_POLICY", "idempotent_only")]);
+        let mut diag = Diag::default();
+        let cfg = load_ok(&[], &env, &mut diag);
+        assert_eq!(
+            cfg.replay_policy,
+            mcp_studio_core::queue::ReplayPolicy::IdempotentOnly
+        );
+
+        let cfg2 = load_ok(&["--replay-policy", "none"], &env, &mut diag);
+        assert_eq!(
+            cfg2.replay_policy,
+            mcp_studio_core::queue::ReplayPolicy::None
+        );
+
+        let mut bad_diag = Diag::default();
+        assert!(
+            load(
+                &["--replay-policy".into(), "all_mutations".into()],
+                &env,
+                &mut bad_diag
+            )
+            .is_err()
+        );
     }
 }

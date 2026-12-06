@@ -290,6 +290,28 @@ async fn run(cfg: config::Config, env: EnvLookup) {
         cfg.trusted_dir_projects.clone(),
     );
     runtime.start_queue();
+    match runtime.recover_durable_queue_on_boot(cfg.replay_policy) {
+        Ok(rep) => {
+            logger.info(
+                "durable queue boot recovery completed",
+                &[
+                    field("replay_policy", rep.policy.as_str()),
+                    int_field("requeued", rep.requeued as i64),
+                    int_field("abandoned", rep.abandoned as i64),
+                    int_field("exhausted", rep.exhausted as i64),
+                ],
+            );
+        }
+        Err(e) => {
+            logger.warn(
+                "durable queue boot recovery failed",
+                &[
+                    field("replay_policy", cfg.replay_policy.as_str()),
+                    field("error", &e),
+                ],
+            );
+        }
+    }
 
     // setup token (F4a): only while there is no account yet.
     let setup_token = if control::setup_required(&runtime) {

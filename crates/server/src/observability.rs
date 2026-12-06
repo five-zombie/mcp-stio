@@ -892,11 +892,46 @@ pub async fn workspace_queue(
         rows.filter_map(Result::ok).collect()
     };
 
+    let durable_jobs: Vec<Value> = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        mcp_studio_storage::queue::list_recent(conn.conn(), &ws.id, 50)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|j| {
+                json!({
+                    "id": j.id,
+                    "tool": j.tool_name,
+                    "agent_id": j.agent_id,
+                    "is_idempotent": j.is_idempotent,
+                    "state": j.state,
+                    "attempt_count": j.attempt_count,
+                    "max_attempts": j.max_attempts,
+                    "last_error": j.last_error,
+                    "created_at": j.created_at,
+                    "updated_at": j.updated_at,
+                    "completed_at": j.completed_at,
+                })
+            })
+            .collect()
+    };
+    let boot_replay = state.runtime.boot_replay_summary().map(|r| {
+        json!({
+            "policy": r.policy.as_str(),
+            "requeued": r.requeued,
+            "abandoned": r.abandoned,
+            "exhausted": r.exhausted,
+            "recovered_at": r.recovered_at,
+        })
+    });
+
     Ok(Json(json!({
         "data": {
             "workspace_id": ws.id,
             "depth": state.runtime.queue_depth(),
+            "replay_policy": state.runtime.replay_policy().as_str(),
+            "boot_replay": boot_replay,
             "recent": recent,
+            "durable_jobs": durable_jobs,
         }
     }))
     .into_response())

@@ -57,6 +57,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "workspace_domains",
         sql: include_str!("migrations/0009_workspace_domains.sql"),
     },
+    Migration {
+        version: 10,
+        name: "durable_queue_and_memory",
+        sql: include_str!("migrations/0010_durable_queue_and_memory.sql"),
+    },
 ];
 
 pub struct Migration {

@@ -14,6 +14,70 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
+/// Boot-time recovery policy for unfinished durable queue checkpoints (F20: T-20.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReplayPolicy {
+    /// Never replay unfinished jobs after a restart; mark them `abandoned_on_restart`.
+    #[default]
+    None,
+    /// Replay only jobs explicitly marked `is_idempotent = true` within their attempt budget;
+    /// mutating / non-idempotent jobs are always marked `abandoned_on_restart`.
+    IdempotentOnly,
+}
+
+impl ReplayPolicy {
+    pub fn parse(raw: &str) -> Option<ReplayPolicy> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" => Some(ReplayPolicy::None),
+            "idempotent_only" | "idempotent" => Some(ReplayPolicy::IdempotentOnly),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReplayPolicy::None => "none",
+            ReplayPolicy::IdempotentOnly => "idempotent_only",
+        }
+    }
+}
+
+/// Conservative allowlist of read-only / idempotent MCP tools safe for controlled replay.
+/// Any mutating or unknown tool defaults to `false` so it is never replayed silently.
+pub fn is_tool_idempotent(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "workflow.status"
+            | "session.whoami"
+            | "ticket.list"
+            | "ticket.get"
+            | "ticket.check"
+            | "plan.list"
+            | "plan.get"
+            | "plan.validate"
+            | "buffer.preview"
+            | "buffer.status"
+            | "symbol.list"
+            | "symbol.find"
+            | "symbol.references"
+            | "symbol.overview"
+            | "symbol.rename_preview"
+            | "knowledge.list"
+            | "knowledge.read"
+            | "memory.list"
+            | "memory.read"
+            | "job.status"
+            | "job.wait"
+            | "git.status"
+            | "git.diff"
+            | "git.log"
+            | "gh.pr.list"
+            | "gh.pr.view"
+            | "gh.issue.list"
+            | "gh.issue.view"
+    )
+}
+
 #[derive(Debug, Clone)]
 pub struct QueueConfig {
     /// Total job limit in the queue (admission; explicit backpressure).
