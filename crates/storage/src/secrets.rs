@@ -308,6 +308,7 @@ pub enum SecretOwnerType {
     WorkspaceOauth,
     UpstreamConnection,
     Tunnel,
+    AccountMfa,
 }
 
 impl SecretOwnerType {
@@ -317,6 +318,7 @@ impl SecretOwnerType {
             SecretOwnerType::WorkspaceOauth => "workspace_oauth",
             SecretOwnerType::UpstreamConnection => "upstream_connection",
             SecretOwnerType::Tunnel => "tunnel",
+            SecretOwnerType::AccountMfa => "account_mfa",
         }
     }
 }

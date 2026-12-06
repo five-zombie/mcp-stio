@@ -14,15 +14,27 @@ use argon2::password_hash::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroize;
+
+use crate::secrets::{self, SecretOwnerType};
 
 /// Random token length (bytes) before hex encoding; 32 bytes = 256 bits.
 pub const TOKEN_BYTES: usize = 32;
+
+/// Owner ID and secret names for single-account TOTP MFA (`0005_totp_mfa.sql`).
+pub const MFA_OWNER_ID: &str = "1";
+pub const MFA_SECRET_NAME: &str = "totp_secret";
+pub const MFA_PENDING_SECRET_NAME: &str = "totp_pending";
+pub const MFA_RECOVERY_CODE_COUNT: usize = 8;
+pub const TOTP_PERIOD_SECS: i64 = 30;
+pub const TOTP_SECRET_BYTES: usize = 20;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct User {
     pub id: i64,
     pub username: String,
     pub display_name: String,
+    pub mfa_enabled: bool,
 }
 
 /// Valid session context returned by `lookup_session`.
@@ -50,8 +62,13 @@ pub enum AccountError {
     InvalidUsername,
     WeakPassword,
     InvalidCredentials,
+    MfaAlreadyEnabled,
+    MfaNotEnabled,
+    MfaNotPending,
+    InvalidMfaCode,
     NotFound,
     Hash,
+    SecretStore(String),
     Db(String),
 }
 
@@ -63,8 +80,13 @@ impl std::fmt::Display for AccountError {
             AccountError::InvalidUsername => write!(f, "username is not valid"),
             AccountError::WeakPassword => write!(f, "password is too weak"),
             AccountError::InvalidCredentials => write!(f, "invalid credentials"),
+            AccountError::MfaAlreadyEnabled => write!(f, "MFA is already enabled"),
+            AccountError::MfaNotEnabled => write!(f, "MFA is not enabled"),
+            AccountError::MfaNotPending => write!(f, "no pending MFA enrollment"),
+            AccountError::InvalidMfaCode => write!(f, "invalid MFA code"),
             AccountError::NotFound => write!(f, "not found"),
             AccountError::Hash => write!(f, "password hashing failed"),
+            AccountError::SecretStore(m) => write!(f, "secret store failed: {m}"),
             AccountError::Db(m) => write!(f, "database failed: {m}"),
         }
     }
@@ -205,18 +227,21 @@ pub fn create_user(
         id: 1,
         username: username.to_string(),
         display_name: display.to_string(),
+        mfa_enabled: false,
     })
 }
 
 pub fn get_user(conn: &Connection) -> Result<Option<User>, AccountError> {
     conn.query_row(
-        "SELECT id, username, display_name FROM users WHERE id = 1",
+        "SELECT id, username, display_name, mfa_enabled FROM users WHERE id = 1",
         [],
         |r| {
+            let mfa: i64 = r.get(3)?;
             Ok(User {
                 id: r.get(0)?,
                 username: r.get(1)?,
                 display_name: r.get(2)?,
+                mfa_enabled: mfa != 0,
             })
         },
     )
@@ -799,6 +824,692 @@ pub fn unlink_oauth_identities(conn: &Connection, user_id: i64) -> Result<usize,
     .map_err(sql)
 }
 
+// ---------------------------------------------------------------- TOTP MFA (F17: T-17.1)
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MfaStatus {
+    pub enabled: bool,
+    pub enrolled_at: Option<i64>,
+    pub pending: bool,
+    pub recovery_codes_remaining: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MfaEnrollStart {
+    pub secret_base32: String,
+    pub otpauth_uri: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MfaVerifyOutcome {
+    Totp,
+    RecoveryCode,
+}
+
+/// Pure-Rust SHA-1 (FIPS 180-4) strictly for RFC 6238 / RFC 4226 TOTP HMAC-SHA1.
+fn sha1_digest(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity(data.len() + 72);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC_u32),
+                _ => (b ^ c ^ d, 0xCA62_C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+
+    let mut out = [0u8; 20];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// HMAC-SHA1 (RFC 2104) for RFC 6238 TOTP.
+fn hmac_sha1(key: &[u8], msg: &[u8]) -> [u8; 20] {
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let hashed = sha1_digest(key);
+        k_block[..20].copy_from_slice(&hashed);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut i_pad = [0x36u8; 64];
+    let mut o_pad = [0x5Cu8; 64];
+    for i in 0..64 {
+        i_pad[i] ^= k_block[i];
+        o_pad[i] ^= k_block[i];
+    }
+    let mut inner = Vec::with_capacity(64 + msg.len());
+    inner.extend_from_slice(&i_pad);
+    inner.extend_from_slice(msg);
+    let inner_hash = sha1_digest(&inner);
+
+    let mut outer = [0u8; 84];
+    outer[..64].copy_from_slice(&o_pad);
+    outer[64..].copy_from_slice(&inner_hash);
+    let res = sha1_digest(&outer);
+    k_block.zeroize();
+    i_pad.zeroize();
+    o_pad.zeroize();
+    inner.zeroize();
+    res
+}
+
+const BASE32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+/// RFC 4648 Base32 encode (uppercase, no padding).
+pub fn base32_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity((data.len() * 8).div_ceil(5));
+    let mut buffer: u32 = 0;
+    let mut bits: u32 = 0;
+    for &byte in data {
+        buffer = (buffer << 8) | u32::from(byte);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            let idx = ((buffer >> bits) & 0x1F) as usize;
+            out.push(BASE32_ALPHABET[idx] as char);
+        }
+    }
+    if bits > 0 {
+        let idx = ((buffer << (5 - bits)) & 0x1F) as usize;
+        out.push(BASE32_ALPHABET[idx] as char);
+    }
+    out
+}
+
+/// RFC 4648 Base32 decode (case-insensitive, ignores spaces/hyphens/padding).
+pub fn base32_decode(encoded: &str) -> Result<Vec<u8>, AccountError> {
+    let mut out = Vec::with_capacity(encoded.len() * 5 / 8);
+    let mut buffer: u32 = 0;
+    let mut bits: u32 = 0;
+    for ch in encoded.chars() {
+        if ch == '=' || ch == ' ' || ch == '-' {
+            continue;
+        }
+        let val = match ch.to_ascii_uppercase() {
+            'A'..='Z' => (ch.to_ascii_uppercase() as u8) - b'A',
+            '2'..='7' => (ch as u8) - b'2' + 26,
+            _ => return Err(AccountError::InvalidMfaCode),
+        };
+        buffer = (buffer << 5) | u32::from(val);
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buffer >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
+/// Generate a fresh 160-bit random TOTP secret.
+pub fn generate_totp_secret() -> Vec<u8> {
+    let mut bytes = vec![0u8; TOTP_SECRET_BYTES];
+    rand::RngCore::fill_bytes(&mut rand::rng(), &mut bytes);
+    bytes
+}
+
+fn percent_encode_uri_component(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Build an `otpauth://totp/...` URI compatible with standard authenticator apps.
+pub fn build_otpauth_uri(issuer: &str, account_name: &str, secret_base32: &str) -> String {
+    let iss = percent_encode_uri_component(issuer);
+    let acct = percent_encode_uri_component(account_name);
+    format!(
+        "otpauth://totp/{iss}:{acct}?secret={secret_base32}&issuer={iss}&algorithm=SHA1&digits=6&period={TOTP_PERIOD_SECS}"
+    )
+}
+
+/// Compute the 6-digit RFC 6238 TOTP code for a given time step (`unix_secs / 30`).
+pub fn totp_code_for_step(secret: &[u8], step: u64) -> String {
+    let hash = hmac_sha1(secret, &step.to_be_bytes());
+    let offset = (hash[19] & 0x0F) as usize;
+    let bin_code = ((u32::from(hash[offset]) & 0x7F) << 24)
+        | (u32::from(hash[offset + 1]) << 16)
+        | (u32::from(hash[offset + 2]) << 8)
+        | u32::from(hash[offset + 3]);
+    format!("{:06}", bin_code % 1_000_000)
+}
+
+/// Compute the 6-digit RFC 6238 TOTP code for a timestamp in milliseconds.
+pub fn totp_code_at_ms(secret: &[u8], now_ms: i64) -> String {
+    let step = (now_ms.div_euclid(1000)).div_euclid(TOTP_PERIOD_SECS);
+    totp_code_for_step(secret, step.max(0) as u64)
+}
+
+fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Verify a 6-digit TOTP code with ±1 step window and anti-replay (`step > last_step`).
+/// Returns the matched step on success.
+pub fn verify_totp_code(
+    secret: &[u8],
+    raw_code: &str,
+    now_ms: i64,
+    last_step: Option<i64>,
+) -> Option<i64> {
+    let normalized: String = raw_code
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .collect();
+    if normalized.len() != 6 || !normalized.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let current_step = (now_ms.div_euclid(1000)).div_euclid(TOTP_PERIOD_SECS);
+    for delta in [-1i64, 0, 1] {
+        let step = current_step + delta;
+        if step < 0 {
+            continue;
+        }
+        if last_step.is_some_and(|last| step <= last) {
+            continue;
+        }
+        let expected = totp_code_for_step(secret, step as u64);
+        if ct_eq_bytes(expected.as_bytes(), normalized.as_bytes()) {
+            return Some(step);
+        }
+    }
+    None
+}
+
+const RECOVERY_ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+/// Generate `MFA_RECOVERY_CODE_COUNT` human-readable one-time recovery codes (`XXXX-XXXX`).
+pub fn generate_recovery_codes() -> Vec<String> {
+    let mut rng = rand::rng();
+    let mut out = Vec::with_capacity(MFA_RECOVERY_CODE_COUNT);
+    for _ in 0..MFA_RECOVERY_CODE_COUNT {
+        let mut raw = [0u8; 8];
+        rand::RngCore::fill_bytes(&mut rng, &mut raw);
+        let mut code = String::with_capacity(9);
+        for (i, b) in raw.iter().enumerate() {
+            if i == 4 {
+                code.push('-');
+            }
+            code.push(RECOVERY_ALPHABET[(b & 0x1F) as usize] as char);
+        }
+        out.push(code);
+    }
+    out
+}
+
+fn recovery_code_hash(raw_code: &str) -> Option<Vec<u8>> {
+    let normalized: String = raw_code
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if normalized.len() != 8 || !normalized.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"mfa-recovery-v1:");
+    hasher.update(normalized.as_bytes());
+    Some(hasher.finalize().to_vec())
+}
+
+fn replace_recovery_codes_tx(
+    conn: &Connection,
+    user_id: i64,
+    codes: &[String],
+    now: i64,
+) -> Result<(), AccountError> {
+    conn.execute(
+        "DELETE FROM mfa_recovery_codes WHERE user_id = ?1",
+        params![user_id],
+    )
+    .map_err(sql)?;
+    for code in codes {
+        let Some(hash) = recovery_code_hash(code) else {
+            return Err(AccountError::InvalidMfaCode);
+        };
+        conn.execute(
+            "INSERT INTO mfa_recovery_codes (id, user_id, code_hash, used_at, created_at)
+             VALUES (?1, ?2, ?3, NULL, ?4)",
+            params![new_id(), user_id, hash, now],
+        )
+        .map_err(sql)?;
+    }
+    Ok(())
+}
+
+/// Atomically consume a single-use recovery code. Returns `Ok(true)` if matched & consumed.
+pub fn consume_recovery_code(
+    conn: &Connection,
+    user_id: i64,
+    raw_code: &str,
+    now: i64,
+) -> Result<bool, AccountError> {
+    let Some(hash) = recovery_code_hash(raw_code) else {
+        return Ok(false);
+    };
+    let n = conn
+        .execute(
+            "UPDATE mfa_recovery_codes SET used_at = ?1
+             WHERE user_id = ?2 AND code_hash = ?3 AND used_at IS NULL",
+            params![now, user_id, hash],
+        )
+        .map_err(sql)?;
+    Ok(n == 1)
+}
+
+/// Read current MFA status for the single dashboard account.
+pub fn get_mfa_status(conn: &Connection) -> Result<MfaStatus, AccountError> {
+    let row = conn
+        .query_row(
+            "SELECT mfa_enabled, mfa_enrolled_at FROM users WHERE id = 1",
+            [],
+            |r| Ok((r.get::<_, i64>(0)? != 0, r.get::<_, Option<i64>>(1)?)),
+        )
+        .optional()
+        .map_err(sql)?;
+    let Some((enabled, enrolled_at)) = row else {
+        return Err(AccountError::NotFound);
+    };
+    let pending = secrets::has_secret(
+        conn,
+        SecretOwnerType::AccountMfa,
+        MFA_OWNER_ID,
+        MFA_PENDING_SECRET_NAME,
+    )
+    .map_err(|e| AccountError::SecretStore(e.to_string()))?;
+    let remaining: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM mfa_recovery_codes WHERE user_id = 1 AND used_at IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(sql)?;
+    Ok(MfaStatus {
+        enabled,
+        enrolled_at,
+        pending,
+        recovery_codes_remaining: remaining.max(0) as usize,
+    })
+}
+
+/// Start TOTP enrollment: generate secret, store encrypted under `totp_pending`,
+/// and return base32 secret + `otpauth://` URI (shown once to the operator).
+pub fn start_mfa_enrollment(
+    conn: &Connection,
+    master_key: &[u8; secrets::KEY_LEN],
+    issuer: &str,
+    now: i64,
+) -> Result<MfaEnrollStart, AccountError> {
+    let user = get_user(conn)?.ok_or(AccountError::NotFound)?;
+    if user.mfa_enabled {
+        return Err(AccountError::MfaAlreadyEnabled);
+    }
+    let mut secret = generate_totp_secret();
+    let secret_base32 = base32_encode(&secret);
+    let otpauth_uri = build_otpauth_uri(issuer, &user.username, &secret_base32);
+    let kv = secrets::current_key_version(conn).unwrap_or(1);
+    let put_res = secrets::put_secret(
+        conn,
+        master_key,
+        kv,
+        SecretOwnerType::AccountMfa,
+        MFA_OWNER_ID,
+        MFA_PENDING_SECRET_NAME,
+        &secret,
+        now,
+    );
+    secret.zeroize();
+    put_res.map_err(|e| AccountError::SecretStore(e.to_string()))?;
+    Ok(MfaEnrollStart {
+        secret_base32,
+        otpauth_uri,
+    })
+}
+
+/// Confirm pending TOTP enrollment with a valid 6-digit code.
+/// Promotes secret from `totp_pending` to `totp_secret`, enables MFA, generates
+/// single-use recovery codes (only hashes stored), and writes an audit entry.
+pub fn confirm_mfa_enrollment(
+    conn: &Connection,
+    master_key: &[u8; secrets::KEY_LEN],
+    code: &str,
+    now: i64,
+) -> Result<Vec<String>, AccountError> {
+    let user = get_user(conn)?.ok_or(AccountError::NotFound)?;
+    if user.mfa_enabled {
+        return Err(AccountError::MfaAlreadyEnabled);
+    }
+    let mut secret = secrets::get_secret(
+        conn,
+        master_key,
+        SecretOwnerType::AccountMfa,
+        MFA_OWNER_ID,
+        MFA_PENDING_SECRET_NAME,
+    )
+    .map_err(|e| AccountError::SecretStore(e.to_string()))?
+    .ok_or(AccountError::MfaNotPending)?;
+
+    let matched_step = verify_totp_code(&secret, code, now, None);
+    let Some(step) = matched_step else {
+        secret.zeroize();
+        return Err(AccountError::InvalidMfaCode);
+    };
+
+    let kv = secrets::current_key_version(conn).unwrap_or(1);
+    let recovery_codes = generate_recovery_codes();
+    conn.execute_batch("BEGIN IMMEDIATE;").map_err(sql)?;
+    let res = (|| -> Result<(), AccountError> {
+        secrets::put_secret(
+            conn,
+            master_key,
+            kv,
+            SecretOwnerType::AccountMfa,
+            MFA_OWNER_ID,
+            MFA_SECRET_NAME,
+            &secret,
+            now,
+        )
+        .map_err(|e| AccountError::SecretStore(e.to_string()))?;
+        secrets::delete_secret(
+            conn,
+            SecretOwnerType::AccountMfa,
+            MFA_OWNER_ID,
+            MFA_PENDING_SECRET_NAME,
+        )
+        .map_err(|e| AccountError::SecretStore(e.to_string()))?;
+        conn.execute(
+            "UPDATE users
+             SET mfa_enabled = 1, mfa_enrolled_at = ?1, mfa_last_step = ?2, updated_at = ?1
+             WHERE id = 1",
+            params![now, step],
+        )
+        .map_err(sql)?;
+        replace_recovery_codes_tx(conn, 1, &recovery_codes, now)?;
+        insert_audit(
+            conn,
+            "user",
+            Some("1"),
+            "account.mfa_enabled",
+            Some("user"),
+            Some("1"),
+            None,
+            "{}",
+            now,
+        )?;
+        Ok(())
+    })();
+    secret.zeroize();
+    match res {
+        Ok(()) => {
+            conn.execute_batch("COMMIT;").map_err(sql)?;
+            Ok(recovery_codes)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
+}
+
+/// Verify TOTP code or one-time recovery code for an MFA-enabled account.
+/// Updates `mfa_last_step` atomically to prevent TOTP replay within the same step.
+pub fn verify_login_mfa(
+    conn: &Connection,
+    master_key: &[u8; secrets::KEY_LEN],
+    user_id: i64,
+    otp: Option<&str>,
+    recovery_code: Option<&str>,
+    now: i64,
+) -> Result<MfaVerifyOutcome, AccountError> {
+    let row = conn
+        .query_row(
+            "SELECT mfa_enabled, mfa_last_step FROM users WHERE id = ?1",
+            params![user_id],
+            |r| Ok((r.get::<_, i64>(0)? != 0, r.get::<_, Option<i64>>(1)?)),
+        )
+        .optional()
+        .map_err(sql)?;
+    let Some((enabled, last_step)) = row else {
+        return Err(AccountError::NotFound);
+    };
+    if !enabled {
+        return Err(AccountError::MfaNotEnabled);
+    }
+
+    if let Some(code) = otp.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut secret = secrets::get_secret(
+            conn,
+            master_key,
+            SecretOwnerType::AccountMfa,
+            MFA_OWNER_ID,
+            MFA_SECRET_NAME,
+        )
+        .map_err(|e| AccountError::SecretStore(e.to_string()))?
+        .ok_or(AccountError::MfaNotEnabled)?;
+        let matched = verify_totp_code(&secret, code, now, last_step);
+        secret.zeroize();
+        if let Some(step) = matched {
+            let updated = conn
+                .execute(
+                    "UPDATE users SET mfa_last_step = ?1
+                     WHERE id = ?2 AND (mfa_last_step IS NULL OR mfa_last_step < ?1)",
+                    params![step, user_id],
+                )
+                .map_err(sql)?;
+            if updated == 1 {
+                return Ok(MfaVerifyOutcome::Totp);
+            }
+        }
+        return Err(AccountError::InvalidMfaCode);
+    }
+
+    if let Some(rc) = recovery_code.map(str::trim).filter(|s| !s.is_empty()) {
+        if consume_recovery_code(conn, user_id, rc, now)? {
+            return Ok(MfaVerifyOutcome::RecoveryCode);
+        }
+        return Err(AccountError::InvalidMfaCode);
+    }
+
+    Err(AccountError::InvalidMfaCode)
+}
+
+/// Regenerate single-use recovery codes (requires a valid TOTP code).
+pub fn regenerate_recovery_codes(
+    conn: &Connection,
+    master_key: &[u8; secrets::KEY_LEN],
+    otp: &str,
+    now: i64,
+) -> Result<Vec<String>, AccountError> {
+    verify_login_mfa(conn, master_key, 1, Some(otp), None, now)?;
+    let codes = generate_recovery_codes();
+    conn.execute_batch("BEGIN IMMEDIATE;").map_err(sql)?;
+    let res = (|| -> Result<(), AccountError> {
+        replace_recovery_codes_tx(conn, 1, &codes, now)?;
+        insert_audit(
+            conn,
+            "user",
+            Some("1"),
+            "account.mfa_recovery_regenerated",
+            Some("user"),
+            Some("1"),
+            None,
+            "{}",
+            now,
+        )?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => {
+            conn.execute_batch("COMMIT;").map_err(sql)?;
+            Ok(codes)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
+}
+
+/// Disable TOTP MFA for the account (requires valid OTP or recovery code).
+pub fn disable_mfa(
+    conn: &Connection,
+    master_key: &[u8; secrets::KEY_LEN],
+    otp: Option<&str>,
+    recovery_code: Option<&str>,
+    now: i64,
+) -> Result<(), AccountError> {
+    verify_login_mfa(conn, master_key, 1, otp, recovery_code, now)?;
+    conn.execute_batch("BEGIN IMMEDIATE;").map_err(sql)?;
+    let res = (|| -> Result<(), AccountError> {
+        secrets::delete_owner_secrets(conn, SecretOwnerType::AccountMfa, MFA_OWNER_ID)
+            .map_err(|e| AccountError::SecretStore(e.to_string()))?;
+        conn.execute("DELETE FROM mfa_recovery_codes WHERE user_id = 1", [])
+            .map_err(sql)?;
+        conn.execute(
+            "UPDATE users
+             SET mfa_enabled = 0, mfa_enrolled_at = NULL, mfa_last_step = NULL, updated_at = ?1
+             WHERE id = 1",
+            params![now],
+        )
+        .map_err(sql)?;
+        insert_audit(
+            conn,
+            "user",
+            Some("1"),
+            "account.mfa_disabled",
+            Some("user"),
+            Some("1"),
+            None,
+            "{}",
+            now,
+        )?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => {
+            conn.execute_batch("COMMIT;").map_err(sql)?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
+}
+
+/// Reset TOTP MFA via local CLI (`--reset-mfa <user>`): disable MFA, delete
+/// encrypted TOTP secrets & recovery codes, revoke all active sessions, and
+/// record an audit entry atomically.
+pub fn reset_mfa_cli(conn: &Connection, username: &str, now: i64) -> Result<usize, AccountError> {
+    conn.execute_batch("BEGIN IMMEDIATE;").map_err(sql)?;
+    let res = (|| -> Result<usize, AccountError> {
+        let n = conn
+            .execute(
+                "UPDATE users
+                 SET mfa_enabled = 0, mfa_enrolled_at = NULL, mfa_last_step = NULL, updated_at = ?1
+                 WHERE id = 1 AND username = ?2",
+                params![now, username.trim()],
+            )
+            .map_err(sql)?;
+        if n == 0 {
+            return Err(AccountError::NotFound);
+        }
+        secrets::delete_owner_secrets(conn, SecretOwnerType::AccountMfa, MFA_OWNER_ID)
+            .map_err(|e| AccountError::SecretStore(e.to_string()))?;
+        conn.execute("DELETE FROM mfa_recovery_codes WHERE user_id = 1", [])
+            .map_err(sql)?;
+        let revoked = conn
+            .execute("DELETE FROM sessions WHERE user_id = 1", [])
+            .map_err(sql)?;
+        insert_audit(
+            conn,
+            "cli",
+            Some(username.trim()),
+            "account.mfa_reset_cli",
+            Some("user"),
+            Some("1"),
+            None,
+            "{}",
+            now,
+        )?;
+        Ok(revoked)
+    })();
+    match res {
+        Ok(revoked) => {
+            conn.execute_batch("COMMIT;").map_err(sql)?;
+            Ok(revoked)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
+}
+
 // ---------------------------------------------------------------- tests
 
 #[cfg(test)]
@@ -1175,5 +1886,122 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn totp_rfc6238_vectors_and_base32_roundtrip() {
+        // RFC 6238 Appendix B SHA-1 test vectors (6 least-significant digits)
+        let secret = b"12345678901234567890";
+        assert_eq!(totp_code_at_ms(secret, 59_000), "287082");
+        assert_eq!(totp_code_at_ms(secret, 1_111_111_109_000), "081804");
+        assert_eq!(totp_code_at_ms(secret, 1_111_111_111_000), "050471");
+        assert_eq!(totp_code_at_ms(secret, 1_234_567_890_000), "005924");
+        assert_eq!(totp_code_at_ms(secret, 2_000_000_000_000), "279037");
+
+        let encoded = base32_encode(secret);
+        assert_eq!(encoded, "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
+        assert_eq!(base32_decode(&encoded).unwrap(), secret);
+
+        let uri = build_otpauth_uri("MCP Studio", "admin", &encoded);
+        assert!(uri.starts_with("otpauth://totp/MCP%20Studio:admin?secret="));
+        assert!(uri.contains("&issuer=MCP%20Studio&algorithm=SHA1&digits=6&period=30"));
+    }
+
+    #[test]
+    fn mfa_enrollment_verify_anti_replay_recovery_and_reset_cli() {
+        let db = temp_db("totp-mfa");
+        let conn = db.conn();
+        let master_key = secrets::generate_key();
+        let h = hash_password("kobar-secret-2026").unwrap();
+        let u = create_user(conn, "admin", "Admin", &h, NOW).unwrap();
+        assert!(!u.mfa_enabled);
+
+        // Start enrollment
+        let start = start_mfa_enrollment(conn, &master_key, "MCP Studio", NOW).unwrap();
+        let st = get_mfa_status(conn).unwrap();
+        assert!(!st.enabled);
+        assert!(st.pending);
+        assert_eq!(st.recovery_codes_remaining, 0);
+
+        // Invalid code fails enrollment
+        assert_eq!(
+            confirm_mfa_enrollment(conn, &master_key, "000000", NOW).unwrap_err(),
+            AccountError::InvalidMfaCode
+        );
+
+        // Valid code confirms enrollment & issues 8 recovery codes
+        let raw_secret = base32_decode(&start.secret_base32).unwrap();
+        let step0_code = totp_code_at_ms(&raw_secret, NOW);
+        let codes = confirm_mfa_enrollment(conn, &master_key, &step0_code, NOW).unwrap();
+        assert_eq!(codes.len(), MFA_RECOVERY_CODE_COUNT);
+        assert!(get_user(conn).unwrap().unwrap().mfa_enabled);
+
+        // Secret is stored encrypted (no plaintext base32 or raw secret in DB)
+        let raw_ct: Vec<u8> = conn
+            .query_row(
+                "SELECT ciphertext FROM secrets WHERE owner_type = 'account_mfa' AND name = 'totp_secret'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_ne!(raw_ct, raw_secret);
+
+        // Replay of the same step code is rejected
+        assert_eq!(
+            verify_login_mfa(conn, &master_key, 1, Some(&step0_code), None, NOW).unwrap_err(),
+            AccountError::InvalidMfaCode
+        );
+
+        // Next step (+30s) succeeds
+        let next_ms = NOW + 30_000;
+        let step1_code = totp_code_at_ms(&raw_secret, next_ms);
+        assert_eq!(
+            verify_login_mfa(conn, &master_key, 1, Some(&step1_code), None, next_ms).unwrap(),
+            MfaVerifyOutcome::Totp
+        );
+
+        // Recovery code works once, second attempt fails
+        assert_eq!(
+            verify_login_mfa(conn, &master_key, 1, None, Some(&codes[0]), next_ms).unwrap(),
+            MfaVerifyOutcome::RecoveryCode
+        );
+        assert_eq!(
+            verify_login_mfa(conn, &master_key, 1, None, Some(&codes[0]), next_ms).unwrap_err(),
+            AccountError::InvalidMfaCode
+        );
+        assert_eq!(
+            get_mfa_status(conn).unwrap().recovery_codes_remaining,
+            MFA_RECOVERY_CODE_COUNT - 1
+        );
+
+        // Create active session, then reset MFA via CLI -> disables MFA, clears secrets & sessions
+        ins(
+            conn,
+            &token_hash("s1"),
+            &token_hash("c1"),
+            1,
+            next_ms,
+            next_ms + 60_000,
+            None,
+            None,
+        );
+        assert_eq!(
+            reset_mfa_cli(conn, "wrong-user", next_ms).unwrap_err(),
+            AccountError::NotFound
+        );
+        let revoked = reset_mfa_cli(conn, "admin", next_ms + 10).unwrap();
+        assert_eq!(revoked, 1);
+        assert!(!get_user(conn).unwrap().unwrap().mfa_enabled);
+        assert_eq!(get_mfa_status(conn).unwrap().recovery_codes_remaining, 0);
+        assert!(
+            !secrets::has_secret(
+                conn,
+                SecretOwnerType::AccountMfa,
+                MFA_OWNER_ID,
+                MFA_SECRET_NAME
+            )
+            .unwrap()
+        );
+        assert!(list_sessions(conn, 1).unwrap().is_empty());
     }
 }

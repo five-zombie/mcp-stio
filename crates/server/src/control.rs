@@ -267,7 +267,22 @@ pub fn router(state: SharedState) -> Router {
             get(crate::oauth_provider::consent_details).post(crate::oauth_provider::decide_consent),
         )
         .route("/api/v1/account", get(account_get).patch(account_patch))
-        .route("/api/v1/account/password", post(account_password))
+        .route(
+            "/api/v1/account/password",
+            post(account_password).patch(account_password),
+        )
+        // F17 (T-17.1) — single-account TOTP MFA
+        .route("/api/v1/account/mfa", get(account_mfa_get))
+        .route("/api/v1/account/mfa/enroll", post(account_mfa_enroll_start))
+        .route(
+            "/api/v1/account/mfa/confirm",
+            post(account_mfa_enroll_confirm),
+        )
+        .route(
+            "/api/v1/account/mfa/recovery/regenerate",
+            post(account_mfa_recovery_regenerate),
+        )
+        .route("/api/v1/account/mfa/disable", post(account_mfa_disable))
         // F3d — OAuth dashboard (single-account linking, no auto-provision)
         .route(
             "/api/v1/account/oauth",
@@ -799,6 +814,10 @@ async fn setup(
 struct LoginBody {
     username: String,
     password: String,
+    #[serde(default)]
+    otp: Option<String>,
+    #[serde(default)]
+    recovery_code: Option<String>,
 }
 
 async fn login(
@@ -857,24 +876,76 @@ async fn login(
         return Err(invalid_credentials());
     }
 
-    mcp_studio_core::lock(&state.control.login).clear(&key);
-    let user = {
+    let (user, mfa_outcome) = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
         let u = accounts::get_user(conn.conn())
             .map_err(|e| map_err(&state, &e))?
             .ok_or_else(|| {
                 ApiError::new(StatusCode::NOT_FOUND, "not_found", "account not found")
             })?;
-        let uid_s = u.id.to_string();
+        if u.mfa_enabled {
+            let has_otp = body.otp.as_deref().is_some_and(|s| !s.trim().is_empty());
+            let has_rc = body
+                .recovery_code
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_otp && !has_rc {
+                return Err(ApiError::new(
+                    StatusCode::UNAUTHORIZED,
+                    "mfa_required",
+                    "MFA verification code or recovery code required",
+                ));
+            }
+            match accounts::verify_login_mfa(
+                conn.conn(),
+                &state.runtime.master_key.key,
+                u.id,
+                body.otp.as_deref(),
+                body.recovery_code.as_deref(),
+                now,
+            ) {
+                Ok(outcome) => (u, Some(outcome)),
+                Err(accounts::AccountError::InvalidMfaCode) => {
+                    let uid_s = u.id.to_string();
+                    audit_conn(
+                        &state.control.logger,
+                        conn.conn(),
+                        "user",
+                        Some(&uid_s),
+                        "login.mfa_failed",
+                        now,
+                    );
+                    drop(conn);
+                    record_login_fail(&state, &key, now);
+                    return Err(ApiError::new(
+                        StatusCode::UNAUTHORIZED,
+                        "invalid_mfa_code",
+                        "invalid MFA code or recovery code",
+                    ));
+                }
+                Err(e) => return Err(map_err(&state, &e)),
+            }
+        } else {
+            (u, None)
+        }
+    };
+
+    mcp_studio_core::lock(&state.control.login).clear(&key);
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let uid_s = user.id.to_string();
+        let action = match mfa_outcome {
+            Some(accounts::MfaVerifyOutcome::RecoveryCode) => "login.success_recovery_code",
+            _ => "login.success",
+        };
         audit_conn(
             &state.control.logger,
             conn.conn(),
             "user",
             Some(&uid_s),
-            "login.success",
+            action,
             now,
         );
-        u
     };
 
     let (token, csrf) = create_session(&state, user.id, &headers, now)?;
@@ -1099,6 +1170,184 @@ async fn account_password(
         );
     }
     Ok(Json(json!({ "data": { "ok": true } })).into_response())
+}
+
+// ---------------------------------------------------------------- TOTP MFA (F17: T-17.1)
+
+fn mfa_status_json(st: &accounts::MfaStatus) -> Value {
+    json!({
+        "enabled": st.enabled,
+        "enrolled_at": st.enrolled_at,
+        "pending": st.pending,
+        "recovery_codes_remaining": st.recovery_codes_remaining,
+    })
+}
+
+async fn account_mfa_get(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let _ = session_from(&state, &headers, now)?;
+    let st = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        accounts::get_mfa_status(conn.conn()).map_err(|e| map_err(&state, &e))?
+    };
+    Ok(Json(json!({ "data": mfa_status_json(&st) })).into_response())
+}
+
+async fn account_mfa_enroll_start(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+    let started = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        accounts::start_mfa_enrollment(
+            conn.conn(),
+            &state.runtime.master_key.key,
+            "MCP Studio",
+            now,
+        )
+        .map_err(|e| map_err(&state, &e))?
+    };
+    Ok(Json(json!({
+        "data": {
+            "secret_base32": started.secret_base32,
+            "otpauth_uri": started.otpauth_uri,
+            "digits": 6,
+            "period": accounts::TOTP_PERIOD_SECS,
+            "algorithm": "SHA1",
+        }
+    }))
+    .into_response())
+}
+
+#[derive(Deserialize)]
+struct MfaConfirmBody {
+    code: String,
+}
+
+async fn account_mfa_enroll_confirm(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<MfaConfirmBody>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+    let (recovery_codes, status) = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let codes = accounts::confirm_mfa_enrollment(
+            conn.conn(),
+            &state.runtime.master_key.key,
+            &body.code,
+            now,
+        )
+        .map_err(|e| map_err(&state, &e))?;
+        let st = accounts::get_mfa_status(conn.conn()).map_err(|e| map_err(&state, &e))?;
+        (codes, st)
+    };
+    Ok(Json(json!({
+        "data": {
+            "status": mfa_status_json(&status),
+            "recovery_codes": recovery_codes,
+        }
+    }))
+    .into_response())
+}
+
+#[derive(Deserialize)]
+struct MfaRegenerateBody {
+    otp: String,
+}
+
+async fn account_mfa_recovery_regenerate(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<MfaRegenerateBody>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+    let (recovery_codes, status) = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let codes = accounts::regenerate_recovery_codes(
+            conn.conn(),
+            &state.runtime.master_key.key,
+            &body.otp,
+            now,
+        )
+        .map_err(|e| map_err(&state, &e))?;
+        let st = accounts::get_mfa_status(conn.conn()).map_err(|e| map_err(&state, &e))?;
+        (codes, st)
+    };
+    Ok(Json(json!({
+        "data": {
+            "status": mfa_status_json(&status),
+            "recovery_codes": recovery_codes,
+        }
+    }))
+    .into_response())
+}
+
+#[derive(Deserialize)]
+struct MfaDisableBody {
+    current_password: String,
+    #[serde(default)]
+    otp: Option<String>,
+    #[serde(default)]
+    recovery_code: Option<String>,
+}
+
+async fn account_mfa_disable(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<MfaDisableBody>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+
+    let phash = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        accounts::password_hash_for_username(
+            conn.conn(),
+            &load_user(&state, auth.user_id)?.username,
+        )
+        .map_err(|e| map_err(&state, &e))?
+        .map(|(_, h)| h)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "account not found"))?
+    };
+    let current = body.current_password.clone();
+    let ok = tokio::task::spawn_blocking(move || accounts::verify_password(&phash, &current))
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "failed to process",
+            )
+        })?;
+    if !ok {
+        return Err(invalid_credentials());
+    }
+
+    let status = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        accounts::disable_mfa(
+            conn.conn(),
+            &state.runtime.master_key.key,
+            body.otp.as_deref(),
+            body.recovery_code.as_deref(),
+            now,
+        )
+        .map_err(|e| map_err(&state, &e))?;
+        accounts::get_mfa_status(conn.conn()).map_err(|e| map_err(&state, &e))?
+    };
+    Ok(Json(json!({ "data": mfa_status_json(&status) })).into_response())
 }
 
 async fn sessions_list(
@@ -2315,7 +2564,12 @@ fn rate_limited(retry_after_secs: i64) -> ApiError {
 }
 
 pub(crate) fn user_json(u: &accounts::User) -> Value {
-    json!({ "id": u.id, "username": u.username, "display_name": u.display_name })
+    json!({
+        "id": u.id,
+        "username": u.username,
+        "display_name": u.display_name,
+        "mfa_enabled": u.mfa_enabled
+    })
 }
 
 fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -2391,10 +2645,32 @@ pub(crate) fn map_err(state: &AppState, e: &accounts::AccountError) -> ApiError 
             "account already exists",
         ),
         accounts::AccountError::InvalidCredentials => invalid_credentials(),
+        accounts::AccountError::MfaAlreadyEnabled => ApiError::new(
+            StatusCode::CONFLICT,
+            "mfa_already_enabled",
+            "MFA is already enabled",
+        ),
+        accounts::AccountError::MfaNotEnabled => ApiError::new(
+            StatusCode::CONFLICT,
+            "mfa_not_enabled",
+            "MFA is not enabled",
+        ),
+        accounts::AccountError::MfaNotPending => ApiError::new(
+            StatusCode::CONFLICT,
+            "mfa_not_pending",
+            "no pending MFA enrollment",
+        ),
+        accounts::AccountError::InvalidMfaCode => ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "invalid_mfa_code",
+            "invalid MFA code or recovery code",
+        ),
         accounts::AccountError::NotFound => {
             ApiError::new(StatusCode::NOT_FOUND, "not_found", "not found")
         }
-        accounts::AccountError::Hash | accounts::AccountError::Db(_) => {
+        accounts::AccountError::Hash
+        | accounts::AccountError::SecretStore(_)
+        | accounts::AccountError::Db(_) => {
             state
                 .control
                 .logger
@@ -3791,5 +4067,217 @@ mod tests {
         assert!(raw_clear.contains("; Secure"));
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn f17_totp_mfa_enrollment_login_recovery_and_cli_reset() {
+        let state = test_state(Some("tok-f17-mfa"));
+        let app = router(state.clone());
+        let (cookie, csrf) = setup_operator(&app, "tok-f17-mfa").await;
+
+        // 1. Initial MFA status is disabled
+        let res = app
+            .clone()
+            .oneshot(req(
+                Method::GET,
+                "/api/v1/account/mfa",
+                Some(&cookie),
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let (_, j) = cookie_and_json(res).await;
+        assert_eq!(j["data"]["enabled"], false);
+        assert_eq!(j["data"]["pending"], false);
+
+        // 2. Enroll requires CSRF
+        let res = app
+            .clone()
+            .oneshot(req(
+                Method::POST,
+                "/api/v1/account/mfa/enroll",
+                Some(&cookie),
+                None,
+                Some(json!({})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        // 3. Start enrollment -> returns secret_base32 & otpauth_uri
+        let res = app
+            .clone()
+            .oneshot(req(
+                Method::POST,
+                "/api/v1/account/mfa/enroll",
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let (_, j) = cookie_and_json(res).await;
+        let secret_b32 = j["data"]["secret_base32"].as_str().unwrap().to_string();
+        let uri = j["data"]["otpauth_uri"].as_str().unwrap().to_string();
+        assert!(uri.starts_with("otpauth://totp/"));
+        let raw_secret = accounts::base32_decode(&secret_b32).unwrap();
+
+        // 4. Confirm with wrong OTP fails 401
+        let res = app
+            .clone()
+            .oneshot(req(
+                Method::POST,
+                "/api/v1/account/mfa/confirm",
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({ "code": "000000" })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        // 5. Confirm with valid OTP enables MFA and returns 8 recovery codes
+        let valid_code = accounts::totp_code_at_ms(&raw_secret, now_ms());
+        let res = app
+            .clone()
+            .oneshot(req(
+                Method::POST,
+                "/api/v1/account/mfa/confirm",
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({ "code": valid_code })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let (_, j) = cookie_and_json(res).await;
+        assert_eq!(j["data"]["status"]["enabled"], true);
+        let recovery_codes: Vec<String> = j["data"]["recovery_codes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(recovery_codes.len(), accounts::MFA_RECOVERY_CODE_COUNT);
+
+        // 6. Login without OTP/recovery code is rejected with 401 mfa_required
+        let res = app
+            .clone()
+            .oneshot(req(
+                Method::POST,
+                "/api/v1/auth/login",
+                None,
+                None,
+                Some(json!({
+                    "username": "operator",
+                    "password": "strong-password"
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        let (_, j) = cookie_and_json(res).await;
+        assert_eq!(j["error"]["code"], "mfa_required");
+
+        // 7. Login with invalid OTP is rejected with 401 invalid_mfa_code
+        let res = app
+            .clone()
+            .oneshot(req(
+                Method::POST,
+                "/api/v1/auth/login",
+                None,
+                None,
+                Some(json!({
+                    "username": "operator",
+                    "password": "strong-password",
+                    "otp": "999999"
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        let (_, j) = cookie_and_json(res).await;
+        assert_eq!(j["error"]["code"], "invalid_mfa_code");
+
+        // 8. Login with valid one-time recovery code succeeds, reuse fails
+        let res = app
+            .clone()
+            .oneshot(req(
+                Method::POST,
+                "/api/v1/auth/login",
+                None,
+                None,
+                Some(json!({
+                    "username": "operator",
+                    "password": "strong-password",
+                    "recovery_code": recovery_codes[0]
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let (login_cookie, j) = cookie_and_json(res).await;
+        assert!(login_cookie.is_some());
+        assert_eq!(j["data"]["user"]["mfa_enabled"], true);
+
+        let res = app
+            .clone()
+            .oneshot(req(
+                Method::POST,
+                "/api/v1/auth/login",
+                None,
+                None,
+                Some(json!({
+                    "username": "operator",
+                    "password": "strong-password",
+                    "recovery_code": recovery_codes[0]
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        // 9. CLI --reset-mfa disables MFA and revokes active sessions
+        let revoked = {
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            accounts::reset_mfa_cli(conn.conn(), "operator", now_ms()).unwrap()
+        };
+        assert!(revoked >= 2);
+
+        // Old session cookie is now unauthorized
+        let res = app
+            .clone()
+            .oneshot(req(
+                Method::GET,
+                "/api/v1/auth/me",
+                Some(&cookie),
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        // Login without OTP now succeeds again
+        let res = app
+            .clone()
+            .oneshot(req(
+                Method::POST,
+                "/api/v1/auth/login",
+                None,
+                None,
+                Some(json!({
+                    "username": "operator",
+                    "password": "strong-password"
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let (_, j) = cookie_and_json(res).await;
+        assert_eq!(j["data"]["user"]["mfa_enabled"], false);
     }
 }

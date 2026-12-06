@@ -65,6 +65,16 @@
           <span>Password</span>
           <input name="password" type="password" required autocomplete="current-password" placeholder="••••••••••••">
         </label>
+        <div id="login-mfa-fields" class="form-stack" hidden>
+          <label class="field">
+            <span>Authenticator code (6 digits)</span>
+            <input name="otp" inputmode="numeric" autocomplete="one-time-code" placeholder="123456">
+          </label>
+          <label class="field">
+            <span>Or one-time recovery code</span>
+            <input name="recovery_code" autocomplete="off" placeholder="XXXX-XXXX">
+          </label>
+        </div>
         <button type="submit" class="btn btn-primary btn-full">
           <span class="ico" data-icon="lock"></span>
           <span>Sign In</span>
@@ -1108,6 +1118,60 @@
               </label>
               <div class="form-actions">
                 <button type="submit" class="btn btn-secondary">Update Password</button>
+              </div>
+            </form>
+
+            <hr class="divider">
+
+            <div class="card-head-row">
+              <div>
+                <h3>Two-Factor Authentication (TOTP MFA)</h3>
+                <p id="mfa-status-desc" class="muted xs">Protect dashboard sign-in with an RFC 6238 authenticator app.</p>
+              </div>
+              <span id="mfa-status-badge" class="badge">Disabled</span>
+            </div>
+
+            <div id="mfa-disabled-actions" class="form-actions">
+              <button id="mfa-enroll-btn" type="button" class="btn btn-primary">Enable TOTP MFA</button>
+            </div>
+
+            <div id="mfa-enroll-box" class="form-stack" hidden>
+              <p class="muted xs">Add this secret or URI to your authenticator app, then verify with a 6-digit code.</p>
+              <label class="field">
+                <span>Secret (Base32)</span>
+                <input id="mfa-secret-out" readonly>
+              </label>
+              <label class="field">
+                <span>otpauth URI</span>
+                <input id="mfa-uri-out" readonly>
+              </label>
+              <form id="mfa-confirm-form" class="form-stack" autocomplete="off">
+                <label class="field">
+                  <span>Verification code (6 digits)</span>
+                  <input name="code" required inputmode="numeric" autocomplete="one-time-code" placeholder="123456">
+                </label>
+                <div class="form-actions">
+                  <button type="submit" class="btn btn-primary">Verify &amp; Activate MFA</button>
+                </div>
+              </form>
+            </div>
+
+            <div id="mfa-recovery-box" class="form-stack" hidden>
+              <p class="muted xs">Save these one-time recovery codes now. They will not be shown again.</p>
+              <pre id="mfa-recovery-list" class="code-box"></pre>
+            </div>
+
+            <form id="mfa-disable-form" class="form-stack" autocomplete="off" hidden>
+              <label class="field">
+                <span>Current password</span>
+                <input name="current_password" type="password" required>
+              </label>
+              <label class="field">
+                <span>Authenticator code (or recovery code)</span>
+                <input name="otp" required autocomplete="one-time-code" placeholder="123456 or XXXX-XXXX">
+              </label>
+              <div class="form-actions">
+                <button type="submit" class="btn btn-danger-soft">Disable MFA</button>
               </div>
             </form>
           </article>

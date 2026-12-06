@@ -169,6 +169,10 @@ async fn run(cfg: config::Config, env: EnvLookup) {
             run_reset_password(&database, username, &env, started_at, &logger);
             return;
         }
+        config::CliCommand::ResetMfa { username } => {
+            run_reset_mfa(&database, username, started_at, &logger);
+            return;
+        }
         config::CliCommand::RotateMasterKey => {
             run_rotate_master_key(&database, &data_dir, &env, started_at, &logger);
             return;
@@ -395,6 +399,24 @@ fn run_reset_password(
         }
         Err(e) => {
             logger.error("password reset failed", &[field("error", &e.to_string())]);
+            std::process::exit(2);
+        }
+    }
+}
+
+fn run_reset_mfa(database: &db::Db, username: &str, now: i64, logger: &Logger) {
+    match mcp_studio_storage::accounts::reset_mfa_cli(database.conn(), username, now) {
+        Ok(revoked) => {
+            logger.info(
+                "account MFA reset via CLI",
+                &[
+                    field("username", username),
+                    int_field("sessions_revoked", revoked as i64),
+                ],
+            );
+        }
+        Err(e) => {
+            logger.error("MFA reset failed", &[field("error", &e.to_string())]);
             std::process::exit(2);
         }
     }

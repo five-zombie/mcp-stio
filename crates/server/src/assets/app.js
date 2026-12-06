@@ -312,7 +312,7 @@ async function applyHashRoute() {
   }
   if (h === "#settings") {
     navigate("settings", false);
-    await Promise.all([refreshSessions(), refreshSettings()]);
+    await Promise.all([refreshSessions(), refreshSettings(), refreshMfaStatus()]);
     return;
   }
   navigate("workspaces", false);
@@ -372,6 +372,7 @@ async function loadDashboard() {
   await Promise.all([
     refreshWorkspaces(),
     refreshSessions(),
+    refreshMfaStatus(),
     refreshSettings(),
     refreshAudit(),
   ]);
@@ -2787,6 +2788,27 @@ async function refreshSessions() {
   }
 }
 
+async function refreshMfaStatus() {
+  const badge = $("mfa-status-badge");
+  if (!badge) return;
+  const res = await api.get("/api/v1/account/mfa");
+  if (!res.ok) return;
+  const st = res.data.data;
+  badge.textContent = st.enabled ? "Enabled" : "Disabled";
+  badge.className = st.enabled ? "badge badge-emerald" : "badge";
+  const desc = $("mfa-status-desc");
+  if (desc) {
+    desc.textContent = st.enabled
+      ? `TOTP MFA active. Recovery codes remaining: ${st.recovery_codes_remaining}.`
+      : "Protect dashboard sign-in with an RFC 6238 authenticator app.";
+  }
+  $("mfa-disabled-actions").hidden = st.enabled;
+  $("mfa-disable-form").hidden = !st.enabled;
+  if (st.enabled) {
+    $("mfa-enroll-box").hidden = true;
+  }
+}
+
 async function refreshSettings() {
   const res = await api.get("/api/v1/system/settings");
   const dl = $("settings");
@@ -2872,7 +2894,7 @@ function bind() {
       if (target === "workspaces") await refreshWorkspaces();
       if (target === "proxy-hub") await loadProxyHub();
       if (target === "observability") await refreshAudit();
-      if (target === "settings") await Promise.all([refreshSessions(), refreshSettings()]);
+      if (target === "settings") await Promise.all([refreshSessions(), refreshSettings(), refreshMfaStatus()]);
     });
   }
 
@@ -2914,12 +2936,75 @@ function bind() {
   $("login-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const f = e.target;
-    const res = await api.post("/api/v1/auth/login", {
+    const payload = {
       username: f.username.value,
       password: f.password.value,
-    });
-    if (res.ok) { f.reset(); $("login-msg").textContent = ""; await loadDashboard(); }
-    else $("login-msg").textContent = errMsg(res.data, "Login failed");
+    };
+    const otpVal = f.otp ? f.otp.value.trim() : "";
+    const rcVal = f.recovery_code ? f.recovery_code.value.trim() : "";
+    if (otpVal) payload.otp = otpVal;
+    if (rcVal) payload.recovery_code = rcVal;
+    const res = await api.post("/api/v1/auth/login", payload);
+    if (res.ok) {
+      f.reset();
+      if ($("login-mfa-fields")) $("login-mfa-fields").hidden = true;
+      $("login-msg").textContent = "";
+      await loadDashboard();
+    } else if (res.data?.error?.code === "mfa_required") {
+      if ($("login-mfa-fields")) {
+        $("login-mfa-fields").hidden = false;
+        f.otp?.focus();
+      }
+      $("login-msg").textContent = "Enter your 6-digit authenticator code or a recovery code.";
+    } else {
+      $("login-msg").textContent = errMsg(res.data, "Login failed");
+    }
+  });
+
+  $("mfa-enroll-btn")?.addEventListener("click", async () => {
+    const res = await api.post("/api/v1/account/mfa/enroll", {}, api.csrf);
+    if (!res.ok) {
+      toast(errMsg(res.data, "Failed to start MFA enrollment"), false);
+      return;
+    }
+    $("mfa-secret-out").value = res.data.data.secret_base32;
+    $("mfa-uri-out").value = res.data.data.otpauth_uri;
+    $("mfa-enroll-box").hidden = false;
+    $("mfa-recovery-box").hidden = true;
+  });
+
+  $("mfa-confirm-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const f = e.target;
+    const res = await api.post("/api/v1/account/mfa/confirm", { code: f.code.value.trim() }, api.csrf);
+    if (!res.ok) {
+      toast(errMsg(res.data, "Invalid verification code"), false);
+      return;
+    }
+    f.reset();
+    $("mfa-enroll-box").hidden = true;
+    $("mfa-recovery-list").textContent = (res.data.data.recovery_codes || []).join("\n");
+    $("mfa-recovery-box").hidden = false;
+    toast("TOTP MFA enabled. Save your recovery codes now.", true);
+    await refreshMfaStatus();
+  });
+
+  $("mfa-disable-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const f = e.target;
+    const raw = f.otp.value.trim();
+    const body = { current_password: f.current_password.value };
+    if (/^\d{6}$/.test(raw.replace(/[\s-]/g, ""))) body.otp = raw;
+    else body.recovery_code = raw;
+    const res = await api.post("/api/v1/account/mfa/disable", body, api.csrf);
+    if (!res.ok) {
+      toast(errMsg(res.data, "Failed to disable MFA"), false);
+      return;
+    }
+    f.reset();
+    $("mfa-recovery-box").hidden = true;
+    toast("TOTP MFA disabled", true);
+    await refreshMfaStatus();
   });
 
   // Account & Password

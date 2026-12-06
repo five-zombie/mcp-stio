@@ -44,6 +44,7 @@ pub enum CliCommand {
     Serve,
     StatusTui,
     ResetPassword { username: String },
+    ResetMfa { username: String },
     RotateMasterKey,
     ResetSecrets,
     ResetDevDb,
@@ -178,6 +179,7 @@ Options:
   --line-ending <mode>       native|lf|crlf when writing files (default native)
   --status                   show a headless/SSH TUI status summary
   --reset-password <user>    reset the dashboard account password via the local CLI
+  --reset-mfa <user>         disable TOTP MFA and revoke dashboard sessions via the local CLI
   --rotate-master-key        rotate the master key + re-encrypt all secrets
   --reset-secrets            drop unreadable secrets & create a new master key
   --reset-dev-db             drop local SQLite dev DB and re-initialize clean v1 schema
@@ -502,6 +504,10 @@ fn apply_cli(cfg: &mut Config, args: &[String], diag: &mut Diag) -> Result<(), L
                 let u = value(&mut i, "--reset-password")?;
                 cfg.command = CliCommand::ResetPassword { username: u };
             }
+            "--reset-mfa" => {
+                let u = value(&mut i, "--reset-mfa")?;
+                cfg.command = CliCommand::ResetMfa { username: u };
+            }
             "--rotate-master-key" => {
                 cfg.command = CliCommand::RotateMasterKey;
             }
@@ -808,6 +814,12 @@ mod tests {
         assert_eq!(
             load_ok(&["--reset-password", "admin"], &env, &mut diag).command,
             CliCommand::ResetPassword {
+                username: "admin".into()
+            }
+        );
+        assert_eq!(
+            load_ok(&["--reset-mfa", "admin"], &env, &mut diag).command,
+            CliCommand::ResetMfa {
                 username: "admin".into()
             }
         );

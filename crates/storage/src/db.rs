@@ -32,6 +32,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "symbol_index",
         sql: include_str!("migrations/0004_symbol_index.sql"),
     },
+    Migration {
+        version: 5,
+        name: "totp_mfa",
+        sql: include_str!("migrations/0005_totp_mfa.sql"),
+    },
 ];
 
 pub struct Migration {

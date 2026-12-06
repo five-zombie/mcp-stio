@@ -33,6 +33,10 @@ pub fn is_sensitive_key(k: &str) -> bool {
         || lower.contains("cookie")
         || lower.contains("api_key")
         || lower.contains("apikey")
+        || lower.contains("totp")
+        || lower.contains("otpauth")
+        || lower.contains("recovery_code")
+        || lower == "otp"
         || lower == "key"
 }
 
