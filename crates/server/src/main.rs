@@ -23,6 +23,7 @@ mod lifecycle;
 mod logging;
 mod mcp;
 mod mcp_guides;
+mod memories_api;
 mod oauth_provider;
 mod observability;
 mod outbound;

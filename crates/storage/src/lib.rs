@@ -11,6 +11,7 @@ pub mod accounts;
 pub mod auth;
 pub mod db;
 pub mod mcp_sessions;
+pub mod memories;
 pub mod operations;
 pub mod plans;
 pub mod queue;

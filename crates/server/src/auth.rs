@@ -89,8 +89,9 @@ pub fn required_scope(tool: &str) -> &'static str {
         | "buffer.branch_promote"
         | "virtual.merge" => "virtual:write",
         t if t.starts_with("symbol.") => "virtual:write",
-        "knowledge.list" | "knowledge.read" => "knowledges:read",
-        "knowledge.write" | "knowledge.scaffold" => "knowledges:write",
+        "knowledge.list" | "knowledge.read" | "memory.list" | "memory.read" => "knowledges:read",
+        "knowledge.write" | "knowledge.scaffold" | "memory.write" | "memory.rename"
+        | "memory.delete" | "memory.onboarding" => "knowledges:write",
         "git.status" | "git.diff" | "git.log" | "git.branch_list" => "git:read",
         "git.add" | "git.commit" | "git.branch_create" | "git.checkout" | "git.push" => "git:write",
         "gh.actions_list" | "gh.actions_view" | "gh.actions_logs" | "gh.pr_list" | "gh.pr_view" => {

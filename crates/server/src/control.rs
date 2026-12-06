@@ -591,6 +591,21 @@ pub fn router(state: SharedState) -> Router {
             "/api/v1/workspaces/{id}/sessions/{session_id}/ticket-create",
             axum::routing::patch(crate::tickets_api::workspace_session_set_ticket_create_delegate),
         )
+        // F20 (T-20.2 / FR-10) — Project & Global Markdown Memories
+        .route(
+            "/api/v1/workspaces/{id}/memories",
+            get(crate::memories_api::memories_list).post(crate::memories_api::memories_create),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/memories/{name}",
+            get(crate::memories_api::memories_get)
+                .put(crate::memories_api::memories_put)
+                .delete(crate::memories_api::memories_delete),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/memories/{name}/rename",
+            post(crate::memories_api::memories_rename),
+        )
         .fallback(not_found)
         .layer(axum::extract::DefaultBodyLimit::max(max_body))
         .layer(axum::middleware::from_fn_with_state(state.clone(), guard))

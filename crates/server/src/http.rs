@@ -1255,8 +1255,15 @@ async fn mcp_post_for(
                     );
                     return apply_response_headers(quota_exceeded_response(v), &response_headers);
                 }
-                // Per-session delegation gate for `knowledge.write` (token scope alone is not enough).
-                if name == "knowledge.write" {
+                // Per-session delegation gate for `knowledge.write` & mutating `memory.*` tools (token scope alone is not enough).
+                if matches!(
+                    name,
+                    "knowledge.write"
+                        | "memory.write"
+                        | "memory.rename"
+                        | "memory.delete"
+                        | "memory.onboarding"
+                ) {
                     let delegated = {
                         let conn = mcp_studio_core::lock(&state.runtime.db);
                         mcp_studio_storage::mcp_sessions::has_knowledge_write_delegate(
@@ -1807,7 +1814,14 @@ fn check_batch_steps_auth(
                 });
             }
         }
-        if step_name == "knowledge.write" {
+        if matches!(
+            step_name,
+            "knowledge.write"
+                | "memory.write"
+                | "memory.rename"
+                | "memory.delete"
+                | "memory.onboarding"
+        ) {
             let delegated = {
                 let conn = mcp_studio_core::lock(&state.runtime.db);
                 mcp_studio_storage::mcp_sessions::has_knowledge_write_delegate(

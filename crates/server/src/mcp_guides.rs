@@ -867,6 +867,95 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
             ],
             &["steps"],
         ),
+        "memory.list" => schema_with(
+            session_prop,
+            vec![
+                (
+                    "scope",
+                    json!({ "type": "string", "enum": ["project", "global"] }),
+                ),
+                (
+                    "topic",
+                    s("Optional topic prefix filter (e.g. 'frontend')."),
+                ),
+                (
+                    "include_ignored",
+                    b("Include memories marked ignored (default false)."),
+                ),
+            ],
+            &[],
+        ),
+        "memory.read" => schema_with(
+            session_prop,
+            vec![
+                (
+                    "name",
+                    s(
+                        "Memory name (prefix with 'global/' or set scope='global' for global memory).",
+                    ),
+                ),
+                (
+                    "scope",
+                    json!({ "type": "string", "enum": ["project", "global"] }),
+                ),
+            ],
+            &["name"],
+        ),
+        "memory.write" => schema_with(
+            session_prop,
+            vec![
+                (
+                    "name",
+                    s("Memory name (no '..', no control chars; optional 'topic/name' hierarchy)."),
+                ),
+                ("content", s("UTF-8 Markdown content.")),
+                (
+                    "scope",
+                    json!({ "type": "string", "enum": ["project", "global"] }),
+                ),
+            ],
+            &["name", "content"],
+        ),
+        "memory.rename" => schema_with(
+            session_prop,
+            vec![
+                ("old_name", s("Current memory name.")),
+                (
+                    "new_name",
+                    s("New memory name (atomically updates `mem:...` links in mutable memories)."),
+                ),
+                (
+                    "old_scope",
+                    json!({ "type": "string", "enum": ["project", "global"] }),
+                ),
+                (
+                    "new_scope",
+                    json!({ "type": "string", "enum": ["project", "global"] }),
+                ),
+            ],
+            &["old_name", "new_name"],
+        ),
+        "memory.delete" => schema_with(
+            session_prop,
+            vec![
+                ("name", s("Memory name to delete.")),
+                (
+                    "scope",
+                    json!({ "type": "string", "enum": ["project", "global"] }),
+                ),
+            ],
+            &["name"],
+        ),
+        "memory.onboarding" => schema_with(
+            session_prop,
+            vec![(
+                "summary",
+                s(
+                    "Optional build/test onboarding Markdown notes (recorded idempotently once per workspace).",
+                ),
+            )],
+            &[],
+        ),
         "knowledge.list" => schema_with(session_prop, vec![], &[]),
         "knowledge.read" => schema_with(
             session_prop,
