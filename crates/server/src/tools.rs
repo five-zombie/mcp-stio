@@ -639,7 +639,7 @@ impl ToolRuntime {
 
     /// Execute the job on a worker: persist status (queued→running→final) in
     /// `tool_calls`, run the handler, return the result.
-    async fn execute_sync(&self, job: Job) -> Result<Value, ToolFailure> {
+    async fn execute_sync(self: &Arc<Self>, job: Job) -> Result<Value, ToolFailure> {
         let now = now_ms();
         {
             let conn = mcp_studio_core::lock(&self.db);
@@ -649,6 +649,25 @@ impl ToolRuntime {
 
         let result = if job.tool == "job.wait" {
             self.handle_job_wait(&job.workspace_id, &job.args).await
+        } else if job.tool.starts_with("git.") || job.tool.starts_with("gh.") {
+            let rt = self.clone();
+            let ws_id = job.workspace_id.clone();
+            let tool = job.tool.clone();
+            let agent_id = job.agent_id.clone();
+            let sid = job.session_id.clone();
+            let args = job.args.clone();
+            let call_id = job.call_id.clone();
+            match tokio::task::spawn_blocking(move || {
+                rt.dispatch_args(&ws_id, &tool, &agent_id, sid.as_deref(), &args, &call_id)
+            })
+            .await
+            {
+                Ok(r) => r,
+                Err(e) => Err(ToolFailure::new(
+                    "internal_error",
+                    format!("blocking git/gh worker failed: {e}"),
+                )),
+            }
         } else {
             self.dispatch_args(
                 &job.workspace_id,
@@ -3995,15 +4014,28 @@ impl ToolRuntime {
         now: i64,
         is_write: bool,
     ) -> Result<Value, ToolFailure> {
-        let proj_dir = {
+        let (proj_dir, ignored_paths) = {
             let conn = mcp_studio_core::lock(&self.db);
-            workspace_project_dir(conn.conn(), workspace_id).ok_or_else(|| {
-                ToolFailure::new("invalid_params", "workspace project_dir is not configured")
-            })?
+            let ws = mcp_studio_storage::workspaces::get(conn.conn(), workspace_id)
+                .ok()
+                .flatten()
+                .ok_or_else(|| ToolFailure::new("not_found", "workspace not found"))?;
+            let dir = if ws.project_dir.trim().is_empty() {
+                return Err(ToolFailure::new(
+                    "invalid_params",
+                    "workspace project_dir is not configured",
+                ));
+            } else {
+                PathBuf::from(&ws.project_dir)
+            };
+            let ignored: Vec<String> =
+                serde_json::from_str(&ws.ignored_paths_json).unwrap_or_default();
+            (dir, ignored)
         };
         let ctx = crate::git_ops::GitCtx {
             project_dir: &proj_dir,
             trusted_dir_projects: &self.trusted_dir_projects,
+            ignored_paths: &ignored_paths,
             max_answer_chars: self.max_tool_answer_chars(),
         };
 
@@ -6439,7 +6471,7 @@ pub fn caller() -> i32 { compute(5) }
                     auth_mode: "bearer".into(),
                     auto_start: false,
                     symbol_source: "auto".into(),
-                    ignored_paths_json: "[]".into(),
+                    ignored_paths_json: r#"[".env","secrets/"]"#.into(),
                 },
                 100,
             )
@@ -6490,19 +6522,24 @@ pub fn caller() -> i32 { compute(5) }
             .unwrap_err();
         assert_eq!(empty_commit_err.code, "nothing_staged");
 
-        // Path traversal rejected on git.add.
-        let trav_err = rt
-            .call_in_workspace(
-                &ws_id,
-                "agent-1",
-                &json!({
-                    "name": "git.add",
-                    "arguments": { "paths": ["../outside.txt"] }
-                }),
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(trav_err.code, "scope_denied");
+        // Path traversal, `.git` internals, and workspace `ignored_paths` rejected on git.add.
+        for bad_path in ["../outside.txt", ".git/config", ".env", "secrets/key.pem"] {
+            let deny_err = rt
+                .call_in_workspace(
+                    &ws_id,
+                    "agent-1",
+                    &json!({
+                        "name": "git.add",
+                        "arguments": { "paths": [bad_path] }
+                    }),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                deny_err.code, "scope_denied",
+                "expected scope_denied for {bad_path}"
+            );
+        }
 
         // Modify file -> git.status -> git.add -> git.commit -> git.log.
         std::fs::write(repo_dir.join("src/lib.rs"), "pub fn v() -> u32 { 2 }\n").unwrap();

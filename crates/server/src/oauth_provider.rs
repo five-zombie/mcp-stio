@@ -690,13 +690,6 @@ pub async fn authorize_get(
         None => expected_resource,
     };
     let inst = &state.control.instance;
-    if !inst.control_plane_enabled {
-        return html_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Dashboard Unavailable",
-            "Enable the control plane to authorize a client.",
-        );
-    }
     let now = now_ms();
     let id = accounts::new_token();
     {
@@ -1438,7 +1431,7 @@ fn grant_targets_workspace(saved: Option<&str>, issuer: &str, resource: &str) ->
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // maps directly to RFC 6749 token issuance claims & DB columns
 fn issue_token_pair(
     state: &Arc<AppState>,
     workspace_id: &str,

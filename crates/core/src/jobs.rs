@@ -358,6 +358,7 @@ impl BackgroundJobs {
 
         // Wait for completion notification or heartbeat timeout without holding the lock.
         let notified = notify.notified();
+        // Elapsed timeout simply wakes the poll loop to re-check terminal job state.
         let _ = tokio::time::timeout(Duration::from_millis(wait_ms), notified).await;
 
         let snap = self.status(workspace_id, job_id)?;
@@ -516,6 +517,7 @@ fn run_command_worker(
         let now = now_ms();
         if cancel_flag.load(Ordering::SeqCst) {
             // Explicit cleanup so the child process does not become a zombie (A3/A9).
+            // Best-effort kill + reap of timed-out or cancelled child process.
             let _ = child.kill();
             let _ = child.wait();
             final_status = JobStatus::Cancelled;
@@ -524,6 +526,7 @@ fn run_command_worker(
         }
         if now.saturating_sub(started) >= timeout_ms {
             // Timeout: force-stop & reap the child process (A3/A9).
+            // Best-effort kill + reap of timed-out or cancelled child process.
             let _ = child.kill();
             let _ = child.wait();
             final_status = JobStatus::TimedOut;
@@ -553,6 +556,7 @@ fn run_command_worker(
             }
             Err(e) => {
                 // Best-effort kill & reap after try_wait error; error status is recorded below.
+                // Best-effort kill + reap when job exceeds output/runtime limits.
                 let _ = child.kill();
                 let _ = child.wait();
                 final_status = JobStatus::Failed;

@@ -175,7 +175,12 @@ impl Logger {
 
     /// Enable persistent per-workspace JSONL log files inside `dir` (e.g. `<data_dir>/logs`).
     pub fn set_logs_dir(&self, dir: PathBuf) {
-        let _ = fs::create_dir_all(&dir);
+        if let Err(e) = fs::create_dir_all(&dir) {
+            eprintln!(
+                "warning: failed to create workspace logs directory {}: {e}",
+                dir.display()
+            );
+        }
         let mut guard = mcp_studio_core::lock(&self.logs_dir);
         *guard = Some(dir);
     }

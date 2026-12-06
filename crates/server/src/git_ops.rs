@@ -5,7 +5,7 @@
 //! destructive force-push / discard flags by default.
 
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use mcp_studio_core::queue::ToolFailure;
 use serde_json::{Value, json};
@@ -17,6 +17,7 @@ const MAX_GIT_STDOUT_BYTES: usize = 512 * 1024;
 pub struct GitCtx<'a> {
     pub project_dir: &'a Path,
     pub trusted_dir_projects: &'a [PathBuf],
+    pub ignored_paths: &'a [String],
     pub max_answer_chars: usize,
 }
 
@@ -37,6 +38,8 @@ fn resolve_git_repo_dir(ctx: &GitCtx<'_>) -> Result<PathBuf, ToolFailure> {
 
     let out = Command::new("git")
         .args(["rev-parse", "--is-inside-work-tree"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
         .current_dir(&canon_dir)
         .output()
         .map_err(|e| ToolFailure::new("git_error", format!("failed to run git: {e}")))?;
@@ -75,6 +78,12 @@ pub fn normalize_rel_path(raw: &str) -> Result<String, ToolFailure> {
                         format!("path traversal is rejected in '{raw}'"),
                     ));
                 }
+                if s == ".git" {
+                    return Err(ToolFailure::new(
+                        "scope_denied",
+                        "access to .git internals is rejected",
+                    ));
+                }
                 parts.push(s.into_owned());
             }
             Component::CurDir => {}
@@ -90,6 +99,17 @@ pub fn normalize_rel_path(raw: &str) -> Result<String, ToolFailure> {
         return Err(ToolFailure::new("invalid_params", "path must not be empty"));
     }
     Ok(parts.join("/"))
+}
+
+fn validate_git_path(ctx: &GitCtx<'_>, raw: &str) -> Result<String, ToolFailure> {
+    let norm = normalize_rel_path(raw)?;
+    if mcp_studio_core::policy::is_ignored(&norm, ctx.ignored_paths) {
+        return Err(ToolFailure::new(
+            "scope_denied",
+            format!("path '{norm}' is in workspace ignored_paths"),
+        ));
+    }
+    Ok(norm)
 }
 
 fn validate_git_ref_name(raw: &str) -> Result<String, ToolFailure> {
@@ -117,6 +137,8 @@ fn validate_git_ref_name(raw: &str) -> Result<String, ToolFailure> {
 fn run_git(repo_dir: &Path, args: &[&str]) -> Result<(i32, String, String), ToolFailure> {
     let out = Command::new("git")
         .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
         .current_dir(repo_dir)
         .output()
         .map_err(|e| ToolFailure::new("git_error", format!("failed to execute git: {e}")))?;
@@ -197,7 +219,7 @@ pub fn handle_git_read(ctx: &GitCtx<'_>, tool: &str, args: &Value) -> Result<Val
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                Some(p) => Some(normalize_rel_path(p)?),
+                Some(p) => Some(validate_git_path(ctx, p)?),
                 None => None,
             };
             let max_chars = args
@@ -249,7 +271,7 @@ pub fn handle_git_read(ctx: &GitCtx<'_>, tool: &str, args: &Value) -> Result<Val
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                Some(p) => Some(normalize_rel_path(p)?),
+                Some(p) => Some(validate_git_path(ctx, p)?),
                 None => None,
             };
 
@@ -374,7 +396,7 @@ pub fn handle_git_write(
 
             let mut norm_paths = Vec::with_capacity(raw_paths.len());
             for rp in &raw_paths {
-                norm_paths.push(normalize_rel_path(rp)?);
+                norm_paths.push(validate_git_path(ctx, rp)?);
             }
             let mut cmd_args: Vec<&str> = vec!["add", "--"];
             for p in &norm_paths {

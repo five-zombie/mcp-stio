@@ -71,14 +71,6 @@ cargo build --bin mcp-studio
 
 > Catatan: Direktori `.dev-data/` sudah diabaikan di `.gitignore` agar state lokal pengujian tidak ikut ter-commit ke repositori.
 
-### Mode Headless (Tanpa Control Plane Dashboard)
-
-Cocok untuk server/VPS/SSH di mana workspace dengan `auto_start` tetap melayani MCP tanpa menjalankan UI dashboard:
-
-```sh
-./target/release/mcp-studio --no-control-plane --data-dir ./data --trusted-dir /path/to/your/projects
-```
-
 ---
 
 ## Setup Awal & Konfigurasi Klien MCP
@@ -115,7 +107,6 @@ Urutan prioritas konfigurasi (kanan menimpa kiri):
 | `--config <path>` | — | — | File konfigurasi JSON |
 | `--host <ip>` | `MCP_STUDIO_CONTROL_PLANE_HOST` | `127.0.0.1` | Host Control Plane Dashboard |
 | `--port <n>` | `MCP_STUDIO_CONTROL_PLANE_PORT` | `8787` | Port Control Plane Dashboard |
-| `--no-control-plane` | `MCP_STUDIO_CONTROL_PLANE_ENABLED=false` | `true` | Nonaktifkan Control Plane (mode headless) |
 | `--data-dir <path>` | `MCP_STUDIO_DATA_DIR` | `~/.local/share/mcp-studio` | Direktori SQLite DB, pre-migration backups, buffer journal, `master.key`, dan `logs/<workspace_id>.jsonl` |
 | `--trusted-dir <path>` | — | `[]` | Direktori proyek tepercaya untuk mutasi (dapat diulang; *deny by default*) |
 | `--log-level <level>` | `MCP_STUDIO_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `err` |

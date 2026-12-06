@@ -52,8 +52,6 @@ pub enum CliCommand {
 pub struct Config {
     pub control_plane_host: String,
     pub control_plane_port: u16,
-    /// Control plane can be disabled (headless mode); the MCP listener stays up.
-    pub control_plane_enabled: bool,
     pub data_dir: Option<PathBuf>, // None → defaultDataDir()
     pub log_level: Level,
     pub mcp_timeout_ms: u32,
@@ -78,7 +76,6 @@ impl Default for Config {
         Config {
             control_plane_host: "127.0.0.1".into(),
             control_plane_port: 8787,
-            control_plane_enabled: true,
             data_dir: None,
             log_level: Level::Info,
             mcp_timeout_ms: 60_000,
@@ -172,7 +169,6 @@ Options:
   --config <path>      JSON configuration file (layer between defaults and env)
   --host <ip>          control plane host   (default 127.0.0.1)
   --port <n>           control plane port   (default 8787)
-  --no-control-plane   disable the control plane (headless mode; auto-start workspace listeners stay up)
   --data-dir <path>          data directory (default ~/.local/share/mcp-studio)
   --trusted-dir <path>       add a trusted project directory (repeatable)
   --log-level <level>        debug|info|warn|err  (default info)
@@ -185,8 +181,7 @@ Options:
   --reset-secrets            drop unreadable secrets & create a new master key
   -h, --help                 show help
 
-Env: MCP_STUDIO_CONTROL_PLANE_HOST/PORT,
-     MCP_STUDIO_CONTROL_PLANE_ENABLED, MCP_STUDIO_DATA_DIR,
+Env: MCP_STUDIO_CONTROL_PLANE_HOST/PORT, MCP_STUDIO_DATA_DIR,
      MCP_STUDIO_LOG_LEVEL, MCP_STUDIO_MCP_TIMEOUT_MS,
      MCP_STUDIO_MAX_BODY_BYTES, MCP_STUDIO_MASTER_KEY
 ";
@@ -247,9 +242,6 @@ fn apply_file(cfg: &mut Config, path: &Path) -> Result<(), LoadError> {
         }
         if let Some(v) = cp.get("port") {
             cfg.control_plane_port = v.as_u64().filter(|p| *p <= 65535).ok_or_else(invalid)? as u16;
-        }
-        if let Some(v) = cp.get("enabled") {
-            cfg.control_plane_enabled = v.as_bool().ok_or_else(invalid)?;
         }
         if let Some(v) = cp.get("trusted_proxy_cidrs") {
             let arr = v.as_array().ok_or_else(invalid)?;
@@ -323,7 +315,6 @@ fn apply_env(cfg: &mut Config, env: &EnvLookup, diag: &mut Diag) -> Result<(), L
     let kind_env = [
         ("MCP_STUDIO_CONTROL_PLANE_HOST", Kind::HostCp),
         ("MCP_STUDIO_CONTROL_PLANE_PORT", Kind::PortCp),
-        ("MCP_STUDIO_CONTROL_PLANE_ENABLED", Kind::CpEnabled),
         ("MCP_STUDIO_DATA_DIR", Kind::DataDir),
         ("MCP_STUDIO_LOG_LEVEL", Kind::LogLevel),
         ("MCP_STUDIO_MCP_TIMEOUT_MS", Kind::Timeout),
@@ -342,7 +333,6 @@ fn apply_env(cfg: &mut Config, env: &EnvLookup, diag: &mut Diag) -> Result<(), L
     enum Kind {
         HostCp,
         PortCp,
-        CpEnabled,
         DataDir,
         LogLevel,
         Timeout,
@@ -360,13 +350,6 @@ fn apply_env(cfg: &mut Config, env: &EnvLookup, diag: &mut Diag) -> Result<(), L
         let raw = raw.to_string();
         match kind {
             Kind::HostCp => cfg.control_plane_host = raw,
-            Kind::CpEnabled => match parse_bool(&raw) {
-                Some(b) => cfg.control_plane_enabled = b,
-                None => {
-                    diag.set(format!("env {key}: not a boolean '{raw}'"));
-                    return Err(LoadError::Invalid);
-                }
-            },
             Kind::DataDir => cfg.data_dir = Some(PathBuf::from(raw)),
             Kind::PortCp => match raw.parse::<u16>() {
                 Ok(p) => cfg.control_plane_port = p,
@@ -457,7 +440,6 @@ fn apply_cli(cfg: &mut Config, args: &[String], diag: &mut Diag) -> Result<(), L
                 value(&mut i, "--config")?; // already handled at the file layer
             }
             "--host" => cfg.control_plane_host = value(&mut i, "--host")?,
-            "--no-control-plane" => cfg.control_plane_enabled = false,
             "--data-dir" => cfg.data_dir = Some(PathBuf::from(value(&mut i, "--data-dir")?)),
             "--trusted-dir" => {
                 let d = value(&mut i, "--trusted-dir")?;
@@ -589,6 +571,7 @@ pub fn bind_address(host: &str, port: u16) -> Result<std::net::SocketAddr, Strin
     Ok(std::net::SocketAddr::new(ip, port))
 }
 
+#[cfg(test)]
 pub fn parse_bool(text: &str) -> Option<bool> {
     match text.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Some(true),
@@ -794,33 +777,14 @@ mod tests {
     }
 
     #[test]
-    fn control_plane_enabled_via_cli_and_env() {
+    fn unknown_no_control_plane_flag_is_rejected() {
         let mut diag = Diag::default();
-        let cfg = load_ok(
-            &["--no-control-plane"],
+        let err = load(
+            &["--no-control-plane".to_string()],
             &EnvLookup::from_pairs(&[]),
             &mut diag,
-        );
-        assert!(!cfg.control_plane_enabled);
-
-        // env disables it
-        let env_off = EnvLookup::from_pairs(&[("MCP_STUDIO_CONTROL_PLANE_ENABLED", "false")]);
-        let mut diag = Diag::default();
-        assert!(!load_ok(&[], &env_off, &mut diag).control_plane_enabled);
-
-        // env enables it
-        let env_on = EnvLookup::from_pairs(&[("MCP_STUDIO_CONTROL_PLANE_ENABLED", "on")]);
-        let mut diag = Diag::default();
-        assert!(load_ok(&[], &env_on, &mut diag).control_plane_enabled);
-
-        // CLI wins over env
-        let mut diag = Diag::default();
-        assert!(!load_ok(&["--no-control-plane"], &env_on, &mut diag).control_plane_enabled);
-
-        // non-boolean env is rejected
-        let env_bad = EnvLookup::from_pairs(&[("MCP_STUDIO_CONTROL_PLANE_ENABLED", "maybe")]);
-        let mut diag = Diag::default();
-        let err = load(&[], &env_bad, &mut diag).unwrap_err();
+        )
+        .unwrap_err();
         assert!(matches!(err, LoadError::Invalid));
     }
 

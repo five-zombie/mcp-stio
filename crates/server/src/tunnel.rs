@@ -67,6 +67,7 @@ impl Drop for TunnelSupervisor {
         for (_, mut act) in g.drain() {
             if let Some(mut ch) = act.child.take() {
                 // Best-effort cleanup on shutdown so no zombie process is left behind.
+                // Best-effort kill + reap of supervised tunnel child process on stop/drop.
                 let _ = ch.kill();
                 let _ = ch.wait();
             }
@@ -361,6 +362,7 @@ impl TunnelSupervisor {
                 && let Some(mut ch) = old.child.take()
             {
                 // Best-effort cleanup of replaced tunnel child process to avoid zombies.
+                // Best-effort kill + reap of supervised tunnel child process on stop/drop.
                 let _ = ch.kill();
                 let _ = ch.wait();
             }
@@ -416,6 +418,7 @@ impl TunnelSupervisor {
             && let Some(mut ch) = act.child.take()
         {
             // Best-effort cleanup on tunnel stop to avoid leaving a zombie process.
+            // Best-effort kill + reap of supervised tunnel child process on restart/shutdown.
             let _ = ch.kill();
             let _ = ch.wait();
         }

@@ -4,7 +4,7 @@
 //! `owner/repo` identifiers, bounds output sizes, and produces audit metadata for mutations.
 
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use serde_json::{Value, json};
 
@@ -84,6 +84,8 @@ fn resolve_repo(ctx: &GhCtx<'_>, args: &Value) -> Result<Option<String>, ToolFai
 fn ensure_gh_ready() -> Result<(), ToolFailure> {
     let auth = Command::new("gh")
         .args(["auth", "status"])
+        .env("GH_PROMPT_DISABLED", "1")
+        .stdin(Stdio::null())
         .output()
         .map_err(|e| {
             ToolFailure::new(
@@ -109,6 +111,8 @@ fn run_gh(args: &[String]) -> Result<String, ToolFailure> {
     ensure_gh_ready()?;
     let out = Command::new("gh")
         .args(args)
+        .env("GH_PROMPT_DISABLED", "1")
+        .stdin(Stdio::null())
         .output()
         .map_err(|e| ToolFailure::new("gh_error", format!("failed to execute gh: {e}")))?;
     if !out.status.success() {
@@ -311,6 +315,7 @@ pub fn handle_gh_write(
                 gh_args.push("-R".to_string());
                 gh_args.push(r.clone());
             }
+            // Exit status & stderr already checked by `run_gh`; stdout is unused.
             let _ = run_gh(&gh_args)?;
             let meta = json!({ "repo": repo_slug, "run_id": run_id, "failed_only": failed_only });
             Ok((
@@ -397,6 +402,7 @@ pub fn handle_gh_write(
                 gh_args.push("-R".to_string());
                 gh_args.push(r.clone());
             }
+            // Exit status & stderr already checked by `run_gh`; stdout is unused.
             let _ = run_gh(&gh_args)?;
             let meta = json!({ "repo": repo_slug, "pr_number": pr_num });
             Ok((

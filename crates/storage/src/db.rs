@@ -280,6 +280,7 @@ pub fn migrate(
         if let Err(err) = step {
             // Best-effort rollback: the connection may already be in an error state.
             let _ = db.exec("ROLLBACK;");
+            // Best-effort restore of foreign_keys pragma after failed migration rollback.
             let _ = db.exec("PRAGMA foreign_keys=ON;");
             return Err(err);
         }

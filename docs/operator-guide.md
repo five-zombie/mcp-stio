@@ -39,7 +39,6 @@ default → JSON file (--config) → environment variable → CLI flag
 | Option | Env | Default | Description |
 | --- | --- | --- | --- |
 | `--host` / `--port` | `MCP_STUDIO_CONTROL_PLANE_HOST` / `MCP_STUDIO_CONTROL_PLANE_PORT` | `127.0.0.1:8787` | Dashboard & Control Plane |
-| `--no-control-plane` | `MCP_STUDIO_CONTROL_PLANE_ENABLED=false` | `true` | Headless mode (control plane off; auto-start workspace MCP listeners stay running) |
 | `--data-dir` | `MCP_STUDIO_DATA_DIR` | `~/.local/share/mcp-studio` | Location of SQLite, backups, buffer journal, master key, and per-workspace JSONL logs (`logs/<workspace_id>.jsonl`) |
 | `--trusted-dir` | — | `[]` | Trusted project root directory for mutations (can be repeated; deny by default) |
 | `--log-level` | `MCP_STUDIO_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `err` |

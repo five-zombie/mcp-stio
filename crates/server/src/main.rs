@@ -211,8 +211,8 @@ async fn run(cfg: config::Config, env: EnvLookup) {
     );
     runtime.start_queue();
 
-    // setup token (F4a): only while there is no account yet and the control plane is enabled.
-    let setup_token = if cfg.control_plane_enabled && control::setup_required(&runtime) {
+    // setup token (F4a): only while there is no account yet.
+    let setup_token = if control::setup_required(&runtime) {
         let t = control::new_setup_token();
         logger.info(
             "initial setup open — enter the setup token in the dashboard",
@@ -262,26 +262,6 @@ async fn run(cfg: config::Config, env: EnvLookup) {
         .supervisor
         .start_auto_workspaces(&state, started_at)
         .await;
-
-    // Headless mode: control plane disabled, workspace listeners keep serving until Ctrl+C.
-    if !cfg.control_plane_enabled {
-        let active = state.control.supervisor.list_active().len() as i64;
-        logger.info(
-            "mcp-studio running (headless; control plane off)",
-            &[
-                field("version", VERSION),
-                int_field("active_workspaces", active),
-                field("data_dir", &data_dir.to_string_lossy()),
-            ],
-        );
-        if let Err(e) = tokio::signal::ctrl_c().await {
-            logger.error(
-                "failed waiting for shutdown signal",
-                &[field("error", &e.to_string())],
-            );
-        }
-        return;
-    }
 
     let control_addr = match config::bind_address(&cfg.control_plane_host, cfg.control_plane_port) {
         Ok(a) => a,

@@ -229,6 +229,7 @@ impl CommitPipeline {
                 // their failure must not replace the original commit error.
                 let _ = self.gate.finish(req.path, req.ticket_id, now_ms);
                 if has_buffer {
+                    // Best-effort unpin during commit cleanup; buffer may already be discarded.
                     let _ = store.set_pinned(req.ticket_id, false);
                 }
                 Err(e)
@@ -290,6 +291,7 @@ impl CommitPipeline {
                 // Best-effort gate release & unpin on error cleanup; original error propagates.
                 let _ = self.gate.finish(rel_path, ticket_id, now_ms);
                 if has_buffer {
+                    // Best-effort unpin during delete cleanup; buffer may already be discarded.
                     let _ = store.set_pinned(ticket_id, false);
                 }
                 Err(e)

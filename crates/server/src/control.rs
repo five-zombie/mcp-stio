@@ -55,7 +55,6 @@ const APP_JS: &str = include_str!("assets/app.js");
 pub struct InstanceView {
     pub control_plane_host: String,
     pub control_plane_port: u16,
-    pub control_plane_enabled: bool,
     pub data_dir: String,
     pub log_level: String,
     pub mcp_timeout_ms: u32,
@@ -72,7 +71,6 @@ impl InstanceView {
         InstanceView {
             control_plane_host: cfg.control_plane_host.clone(),
             control_plane_port: cfg.control_plane_port,
-            control_plane_enabled: cfg.control_plane_enabled,
             data_dir: data_dir.to_string(),
             log_level: cfg.log_level.label().to_string(),
             mcp_timeout_ms: cfg.mcp_timeout_ms,
@@ -93,7 +91,6 @@ impl InstanceView {
         json!({
             "control_plane_host": self.control_plane_host,
             "control_plane_port": self.control_plane_port,
-            "control_plane_enabled": self.control_plane_enabled,
             "data_dir": self.data_dir,
             "log_level": self.log_level,
             "mcp_timeout_ms": self.mcp_timeout_ms,
