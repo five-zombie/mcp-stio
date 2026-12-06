@@ -77,7 +77,7 @@ pub fn http_get_text(
     for _hop in 0..=MAX_REDIRECTS {
         verify_resolved_ips(&current_parsed.host, current_parsed.port, policy)?;
 
-        let resp = match agent.get(&current_url).call() {
+        let resp = match agent.get(&current_url).set("connection", "close").call() {
             Ok(r) => r,
             Err(ureq::Error::Status(code, _)) => return Err(OutboundError::HttpStatus(code)),
             Err(ureq::Error::Transport(t)) => {
@@ -128,6 +128,7 @@ pub fn http_post_form_text(
 
     let resp = match agent
         .post(url)
+        .set("connection", "close")
         .set("content-type", "application/x-www-form-urlencoded")
         .send_string(form_body)
     {

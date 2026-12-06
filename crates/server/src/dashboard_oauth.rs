@@ -1212,7 +1212,7 @@ LW+sxsD83UbTkMOaquwR5Ec=
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn oauth_dashboard_end_to_end_without_auto_provision() {
         let state = test_state();
         state.runtime.set_allow_private_dev(true);
@@ -1389,11 +1389,10 @@ LW+sxsD83UbTkMOaquwR5Ec=
             )
             .await
             .unwrap();
-        assert_eq!(res.status(), StatusCode::FORBIDDEN);
-        assert_eq!(
-            read_json(res).await["error"]["code"],
-            "oauth_account_not_linked"
-        );
+        let status = res.status();
+        let body = read_json(res).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "unexpected status: {body}");
+        assert_eq!(body["error"]["code"], "oauth_account_not_linked");
         {
             let conn = mcp_studio_core::lock(&state.runtime.db);
             assert_eq!(accounts::count_users(conn.conn()).unwrap(), 1);
@@ -1435,8 +1434,13 @@ LW+sxsD83UbTkMOaquwR5Ec=
             )
             .await
             .unwrap();
-        assert_eq!(res.status(), StatusCode::OK);
+        let status = res.status();
         let linked_json = read_json(res).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "link callback failed: {linked_json}"
+        );
         assert_eq!(linked_json["data"]["linked"], true);
         assert_eq!(linked_json["data"]["identity"]["subject"], "oidc-user-42");
 
@@ -1473,9 +1477,15 @@ LW+sxsD83UbTkMOaquwR5Ec=
             )
             .await
             .unwrap();
-        assert_eq!(res.status(), StatusCode::OK);
-        let oauth_cookie = extract_cookie(&res).unwrap();
+        let status = res.status();
+        let oauth_cookie = extract_cookie(&res);
         let login_res_json = read_json(res).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "login callback failed: {login_res_json}"
+        );
+        let oauth_cookie = oauth_cookie.unwrap();
         assert_eq!(login_res_json["data"]["user"]["username"], "operator");
 
         // Verify the dashboard session from OAuth works on /api/v1/auth/me
