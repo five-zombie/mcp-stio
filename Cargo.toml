@@ -5,6 +5,7 @@ members = [
     "crates/core",
     "crates/storage",
     "crates/ast-engine",
+    "crates/desktop",
 ]
 
 [workspace.package]
