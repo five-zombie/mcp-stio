@@ -149,7 +149,7 @@ impl std::fmt::Display for WorkspaceError {
             WorkspaceError::InvalidSymbolSource => {
                 write!(
                     f,
-                    "symbol_source must be auto, knl-view, lsp, treesitter, or external"
+                    "symbol_source must be auto, knl-view, lsp, or treesitter"
                 )
             }
             WorkspaceError::InvalidJson => write!(f, "config JSON format is not valid"),
@@ -248,7 +248,7 @@ pub fn valid_auth_mode(mode: &str) -> bool {
 }
 
 pub fn valid_symbol_source(s: &str) -> bool {
-    matches!(s, "auto" | "knl-view" | "lsp" | "treesitter" | "external")
+    matches!(s, "auto" | "knl-view" | "lsp" | "treesitter")
 }
 
 /// Resolve the effective MCP server display name for a workspace.
@@ -273,10 +273,17 @@ pub fn is_loopback_host(host: &str) -> bool {
         .is_ok_and(|ip| ip.is_loopback())
 }
 
-const SELECT_COLS: &str = "id, slug, title, description, project_dir, host, preferred_port,
-    mcp_name, mcp_version, mcp_instructions, auth_mode, enabled, auto_start,
-    maintenance, symbol_source, ignored_paths_json, response_headers_json,
-    require_headers_json, cors_json, require_plan_approval, created_at, updated_at";
+const SELECT_JOIN: &str =
+    "w.id, w.slug, w.title, w.description, w.project_dir, w.host, w.preferred_port,
+    w.mcp_name, w.mcp_version, w.mcp_instructions, w.auth_mode, w.enabled, w.auto_start,
+    w.maintenance, w.symbol_source,
+    COALESCE(p.ignored_paths_json, '[]'),
+    COALESCE(p.response_headers_json, '{}'),
+    COALESCE(p.require_headers_json, '[]'),
+    COALESCE(p.cors_json, '{\"mode\":\"auto\"}'),
+    w.require_plan_approval, w.created_at, w.updated_at
+  FROM workspaces w
+  LEFT JOIN workspace_http_policy p ON p.workspace_id = w.id";
 
 fn row_to_workspace(r: &rusqlite::Row<'_>) -> rusqlite::Result<Workspace> {
     Ok(Workspace {
@@ -365,13 +372,13 @@ pub fn create(
             "INSERT INTO workspaces (
                 id, slug, title, description, project_dir, host, preferred_port,
                 mcp_name, mcp_version, mcp_instructions, auth_mode, enabled,
-                auto_start, maintenance, symbol_source, ignored_paths_json,
+                auto_start, maintenance, symbol_source,
                 created_at, updated_at
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                 ?8, ?9, ?10, ?11, 1,
-                ?12, 0, ?13, ?14,
-                ?15, ?15
+                ?12, 0, ?13,
+                ?14, ?14
              )",
             params![
                 id,
@@ -387,9 +394,15 @@ pub fn create(
                 spec.auth_mode,
                 i64::from(spec.auto_start),
                 sym_src,
-                ignored_json,
                 now,
             ],
+        )
+        .map_err(map_ws_err)?;
+
+        conn.execute(
+            "INSERT INTO workspace_http_policy (workspace_id, ignored_paths_json, updated_at)
+             VALUES (?1, ?2, ?3)",
+            params![id, ignored_json, now],
         )
         .map_err(map_ws_err)?;
 
@@ -417,21 +430,21 @@ pub fn create(
 }
 
 pub fn get(conn: &Connection, id: &str) -> Result<Option<Workspace>, DbError> {
-    let sql = format!("SELECT {SELECT_COLS} FROM workspaces WHERE id = ?1");
+    let sql = format!("SELECT {SELECT_JOIN} WHERE w.id = ?1");
     conn.query_row(&sql, params![id], row_to_workspace)
         .optional()
         .map_err(map)
 }
 
 pub fn get_by_slug(conn: &Connection, slug: &str) -> Result<Option<Workspace>, DbError> {
-    let sql = format!("SELECT {SELECT_COLS} FROM workspaces WHERE slug = ?1");
+    let sql = format!("SELECT {SELECT_JOIN} WHERE w.slug = ?1");
     conn.query_row(&sql, params![slug], row_to_workspace)
         .optional()
         .map_err(map)
 }
 
 pub fn list(conn: &Connection) -> Result<Vec<Workspace>, DbError> {
-    let sql = format!("SELECT {SELECT_COLS} FROM workspaces ORDER BY created_at ASC");
+    let sql = format!("SELECT {SELECT_JOIN} ORDER BY w.created_at ASC");
     let mut stmt = conn.prepare(&sql).map_err(map)?;
     let rows = stmt.query_map([], row_to_workspace).map_err(map)?;
     let mut out = Vec::new();
@@ -446,9 +459,7 @@ pub fn find_by_project_dir(
     conn: &Connection,
     project_dir: &str,
 ) -> Result<Vec<Workspace>, DbError> {
-    let sql = format!(
-        "SELECT {SELECT_COLS} FROM workspaces WHERE project_dir = ?1 ORDER BY created_at ASC"
-    );
+    let sql = format!("SELECT {SELECT_JOIN} WHERE w.project_dir = ?1 ORDER BY w.created_at ASC");
     let mut stmt = conn.prepare(&sql).map_err(map)?;
     let rows = stmt
         .query_map(params![project_dir], row_to_workspace)
@@ -558,34 +569,54 @@ pub fn update(
         .require_plan_approval
         .unwrap_or(existing.require_plan_approval);
 
-    conn.execute(
-        "UPDATE workspaces
-            SET title = ?2, description = ?3, project_dir = ?4, host = ?5, preferred_port = ?6,
-                mcp_name = ?7, mcp_version = ?8, mcp_instructions = ?9,
-                enabled = ?10, auto_start = ?11, maintenance = ?12,
-                symbol_source = ?13, ignored_paths_json = ?14, require_plan_approval = ?15,
-                updated_at = ?16
-          WHERE id = ?1",
-        params![
-            id,
-            title,
-            description,
-            project_dir,
-            host,
-            preferred_port,
-            mcp_name,
-            mcp_version,
-            mcp_instructions,
-            i64::from(enabled),
-            i64::from(auto_start),
-            i64::from(maintenance),
-            symbol_source,
-            ignored_paths_json,
-            i64::from(require_plan_approval),
-            now,
-        ],
-    )
-    .map_err(map_ws_err)?;
+    conn.execute_batch("BEGIN IMMEDIATE;").map_err(map_ws_err)?;
+    let res = (|| -> Result<(), WorkspaceError> {
+        conn.execute(
+            "UPDATE workspaces
+                SET title = ?2, description = ?3, project_dir = ?4, host = ?5, preferred_port = ?6,
+                    mcp_name = ?7, mcp_version = ?8, mcp_instructions = ?9,
+                    enabled = ?10, auto_start = ?11, maintenance = ?12,
+                    symbol_source = ?13, require_plan_approval = ?14,
+                    updated_at = ?15
+              WHERE id = ?1",
+            params![
+                id,
+                title,
+                description,
+                project_dir,
+                host,
+                preferred_port,
+                mcp_name,
+                mcp_version,
+                mcp_instructions,
+                i64::from(enabled),
+                i64::from(auto_start),
+                i64::from(maintenance),
+                symbol_source,
+                i64::from(require_plan_approval),
+                now,
+            ],
+        )
+        .map_err(map_ws_err)?;
+        conn.execute(
+            "INSERT INTO workspace_http_policy (workspace_id, ignored_paths_json, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(workspace_id) DO UPDATE SET
+               ignored_paths_json = excluded.ignored_paths_json,
+               updated_at = excluded.updated_at",
+            params![id, ignored_paths_json, now],
+        )
+        .map_err(map_ws_err)?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => conn.execute_batch("COMMIT;").map_err(map_ws_err)?,
+        Err(e) => {
+            // Best-effort rollback on a transaction that already failed.
+            let _ = conn.execute_batch("ROLLBACK;");
+            return Err(e);
+        }
+    }
 
     get(conn, id)
         .map_err(|e| WorkspaceError::Db(e.to_string()))?
@@ -632,27 +663,48 @@ pub fn set_headers(
     require_json: Option<&str>,
     now: i64,
 ) -> Result<bool, DbError> {
-    let n = conn
+    let touched = conn
         .execute(
-            "UPDATE workspaces
-                SET response_headers_json = COALESCE(?2, response_headers_json),
-                    require_headers_json  = COALESCE(?3, require_headers_json),
-                    updated_at = ?4
-              WHERE id = ?1",
-            params![id, response_json, require_json, now],
+            "UPDATE workspaces SET updated_at = ?2 WHERE id = ?1",
+            params![id, now],
         )
         .map_err(map)?;
-    Ok(n > 0)
+    if touched == 0 {
+        return Ok(false);
+    }
+    conn.execute(
+        "INSERT INTO workspace_http_policy (workspace_id, response_headers_json, require_headers_json, updated_at)
+         VALUES (?1, COALESCE(?2, '{}'), COALESCE(?3, '[]'), ?4)
+         ON CONFLICT(workspace_id) DO UPDATE SET
+           response_headers_json = COALESCE(?2, workspace_http_policy.response_headers_json),
+           require_headers_json  = COALESCE(?3, workspace_http_policy.require_headers_json),
+           updated_at = excluded.updated_at",
+        params![id, response_json, require_json, now],
+    )
+    .map_err(map)?;
+    Ok(true)
 }
 
 pub fn set_cors(conn: &Connection, id: &str, cors_json: &str, now: i64) -> Result<bool, DbError> {
-    let n = conn
+    let touched = conn
         .execute(
-            "UPDATE workspaces SET cors_json = ?2, updated_at = ?3 WHERE id = ?1",
-            params![id, cors_json, now],
+            "UPDATE workspaces SET updated_at = ?2 WHERE id = ?1",
+            params![id, now],
         )
         .map_err(map)?;
-    Ok(n > 0)
+    if touched == 0 {
+        return Ok(false);
+    }
+    conn.execute(
+        "INSERT INTO workspace_http_policy (workspace_id, cors_json, updated_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(workspace_id) DO UPDATE SET
+           cors_json = excluded.cors_json,
+           updated_at = excluded.updated_at",
+        params![id, cors_json, now],
+    )
+    .map_err(map)?;
+    Ok(true)
 }
 
 pub fn set_auth_mode(conn: &Connection, id: &str, mode: &str, now: i64) -> Result<bool, DbError> {
@@ -671,13 +723,25 @@ pub fn set_ignored_paths(
     ignored_json: &str,
     now: i64,
 ) -> Result<bool, DbError> {
-    let n = conn
+    let touched = conn
         .execute(
-            "UPDATE workspaces SET ignored_paths_json = ?2, updated_at = ?3 WHERE id = ?1",
-            params![id, ignored_json, now],
+            "UPDATE workspaces SET updated_at = ?2 WHERE id = ?1",
+            params![id, now],
         )
         .map_err(map)?;
-    Ok(n > 0)
+    if touched == 0 {
+        return Ok(false);
+    }
+    conn.execute(
+        "INSERT INTO workspace_http_policy (workspace_id, ignored_paths_json, updated_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(workspace_id) DO UPDATE SET
+           ignored_paths_json = excluded.ignored_paths_json,
+           updated_at = excluded.updated_at",
+        params![id, ignored_json, now],
+    )
+    .map_err(map)?;
+    Ok(true)
 }
 
 pub fn get_runtime(

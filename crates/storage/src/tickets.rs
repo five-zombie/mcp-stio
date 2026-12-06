@@ -38,7 +38,6 @@ pub struct Ticket {
     pub pending_reason: String,
     pub owner_agent: Option<String>,
     pub mcp_session_id: Option<String>,
-    pub scope_json: String,
     pub files_json: String,
     pub knowledge_refs_json: String,
     pub claim_expires_at: Option<i64>,
@@ -202,7 +201,6 @@ pub fn create_ticket_with_refs(
         title,
         description,
         None,
-        scope_json,
         &files_json,
         knowledge_refs_json,
         expires_at,
@@ -217,7 +215,6 @@ pub fn create_ticket_with_manifest(
     title: &str,
     description: &str,
     ticket_type: Option<TicketCategory>,
-    scope_json: &str,
     files_json: &str,
     knowledge_refs_json: &str,
     expires_at: Option<i64>,
@@ -231,7 +228,6 @@ pub fn create_ticket_with_manifest(
         title,
         description,
         ticket_type,
-        scope_json,
         files_json,
         knowledge_refs_json,
         expires_at,
@@ -248,7 +244,6 @@ pub fn create_ticket_for_plan(
     title: &str,
     description: &str,
     ticket_type: Option<TicketCategory>,
-    scope_json: &str,
     files_json: &str,
     knowledge_refs_json: &str,
     expires_at: Option<i64>,
@@ -258,8 +253,8 @@ pub fn create_ticket_for_plan(
     let type_str = ticket_type.map(|t| t.as_str());
     conn.execute(
         "INSERT INTO tickets (id, workspace_id, plan_id, milestone, title, description, ticket_type, state, pending_reason,
-             scope_json, files_json, knowledge_refs_json, expires_at, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'open', '', ?8, ?9, ?10, ?11, ?12, ?12)",
+             files_json, knowledge_refs_json, expires_at, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'open', '', ?8, ?9, ?10, ?11, ?11)",
         params![
             id,
             ws,
@@ -268,7 +263,6 @@ pub fn create_ticket_for_plan(
             title,
             description,
             type_str,
-            scope_json,
             files_json,
             knowledge_refs_json,
             expires_at,
@@ -320,7 +314,7 @@ fn serde_json_string(s: &str) -> String {
 pub fn get_ticket(conn: &Connection, ws: &str, id: &str) -> Result<Option<Ticket>, TicketError> {
     conn.query_row(
         "SELECT id, workspace_id, plan_id, milestone, title, description, ticket_type, state, pending_reason, owner_agent,
-                mcp_session_id, scope_json, files_json, knowledge_refs_json, claim_expires_at, expires_at,
+                mcp_session_id, files_json, knowledge_refs_json, claim_expires_at, expires_at,
                 plan_version, contract_mutations, plan_frozen, plan_frozen_reason, created_at, updated_at
          FROM tickets WHERE workspace_id = ?1 AND id = ?2",
         params![ws, id],
@@ -343,17 +337,16 @@ fn row_to_ticket(row: &rusqlite::Row) -> rusqlite::Result<Ticket> {
         pending_reason: row.get(8)?,
         owner_agent: row.get(9)?,
         mcp_session_id: row.get(10)?,
-        scope_json: row.get(11)?,
-        files_json: row.get(12)?,
-        knowledge_refs_json: row.get(13)?,
-        claim_expires_at: row.get(14)?,
-        expires_at: row.get(15)?,
-        plan_version: row.get(16)?,
-        contract_mutations: row.get(17)?,
-        plan_frozen: row.get::<_, i64>(18)? != 0,
-        plan_frozen_reason: row.get(19)?,
-        created_at: row.get(20)?,
-        updated_at: row.get(21)?,
+        files_json: row.get(11)?,
+        knowledge_refs_json: row.get(12)?,
+        claim_expires_at: row.get(13)?,
+        expires_at: row.get(14)?,
+        plan_version: row.get(15)?,
+        contract_mutations: row.get(16)?,
+        plan_frozen: row.get::<_, i64>(17)? != 0,
+        plan_frozen_reason: row.get(18)?,
+        created_at: row.get(19)?,
+        updated_at: row.get(20)?,
     })
 }
 
@@ -365,7 +358,7 @@ pub fn list_tickets(
     let mut stmt = conn
         .prepare(
             "SELECT id, workspace_id, plan_id, milestone, title, description, ticket_type, state, pending_reason, owner_agent,
-                    mcp_session_id, scope_json, files_json, knowledge_refs_json, claim_expires_at, expires_at,
+                    mcp_session_id, files_json, knowledge_refs_json, claim_expires_at, expires_at,
                     plan_version, contract_mutations, plan_frozen, plan_frozen_reason, created_at, updated_at
              FROM tickets WHERE workspace_id = ?1 AND (?2 IS NULL OR state = ?2)
              ORDER BY created_at DESC LIMIT 500",
@@ -3266,7 +3259,6 @@ mod tests {
                 "Update alpha",
                 "",
                 Some(TicketCategory::Feature),
-                r#"["src/lib.rs"]"#,
                 r#"[{"op":"update","path":"src/lib.rs","symbol":"alpha"}]"#,
                 r#"[".knowledges/plan.md"]"#,
                 None,
@@ -3281,7 +3273,6 @@ mod tests {
                 "Also update alpha",
                 "",
                 Some(TicketCategory::Bugfix),
-                r#"["src/lib.rs"]"#,
                 r#"[{"op":"update","path":"src/lib.rs","symbol":"alpha"}]"#,
                 r#"[".knowledges/plan.md"]"#,
                 None,
@@ -3296,7 +3287,6 @@ mod tests {
                 "Update beta in parallel",
                 "",
                 Some(TicketCategory::Refactor),
-                r#"["src/lib.rs"]"#,
                 r#"[{"op":"update","path":"src/lib.rs","symbol":"beta"}]"#,
                 r#"[".knowledges/plan.md"]"#,
                 None,
@@ -3311,7 +3301,6 @@ mod tests {
                 "Whole file rewrite",
                 "",
                 Some(TicketCategory::Cleanup),
-                r#"["src/lib.rs"]"#,
                 r#"[{"op":"update","path":"src/lib.rs"}]"#,
                 r#"[".knowledges/plan.md"]"#,
                 None,

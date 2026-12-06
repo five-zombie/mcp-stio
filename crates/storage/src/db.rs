@@ -9,101 +9,28 @@ use std::path::Path;
 
 use rusqlite::Connection;
 
+pub const SCHEMA_EPOCH: &str = "v1-clean";
+
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
-        name: "baseline",
-        sql: include_str!("migrations/0001_baseline.sql"),
+        name: "accounts_and_secrets",
+        sql: include_str!("migrations/0001_accounts_and_secrets.sql"),
     },
     Migration {
         version: 2,
-        name: "phase1",
-        sql: include_str!("migrations/0002_phase1.sql"),
+        name: "workspaces_and_ingress",
+        sql: include_str!("migrations/0002_workspaces_and_ingress.sql"),
     },
     Migration {
         version: 3,
-        name: "phase2a",
-        sql: include_str!("migrations/0003_phase2a.sql"),
+        name: "tasks_plans_and_editor",
+        sql: include_str!("migrations/0003_tasks_plans_and_editor.sql"),
     },
     Migration {
         version: 4,
-        name: "phase4a",
-        sql: include_str!("migrations/0004_phase4a.sql"),
-    },
-    Migration {
-        version: 5,
-        name: "phase3c",
-        sql: include_str!("migrations/0005_phase3c.sql"),
-    },
-    Migration {
-        version: 6,
-        name: "phase3a",
-        sql: include_str!("migrations/0006_phase3a.sql"),
-    },
-    Migration {
-        version: 7,
-        name: "phase4b",
-        sql: include_str!("migrations/0007_phase4b.sql"),
-    },
-    Migration {
-        version: 8,
-        name: "phase5",
-        sql: include_str!("migrations/0008_phase5.sql"),
-    },
-    Migration {
-        version: 9,
-        name: "phase6",
-        sql: include_str!("migrations/0009_phase6.sql"),
-    },
-    Migration {
-        version: 10,
-        name: "no_default_workspace",
-        sql: include_str!("migrations/0010_no_default_workspace.sql"),
-    },
-    Migration {
-        version: 11,
-        name: "ticket_knowledges_notes",
-        sql: include_str!("migrations/0011_ticket_knowledges_notes.sql"),
-    },
-    Migration {
-        version: 12,
-        name: "ticket_mcp_session_id",
-        sql: include_str!("migrations/0012_ticket_mcp_session_id.sql"),
-    },
-    Migration {
-        version: 13,
-        name: "oauth_dcr_provider",
-        sql: include_str!("migrations/0013_oauth_dcr_provider.sql"),
-    },
-    Migration {
-        version: 14,
-        name: "session_knowledge_write_delegate",
-        sql: include_str!("migrations/0014_session_knowledge_write_delegate.sql"),
-    },
-    Migration {
-        version: 15,
-        name: "intent_driven_ticket_manifest",
-        sql: include_str!("migrations/0015_intent_driven_ticket_manifest.sql"),
-    },
-    Migration {
-        version: 16,
-        name: "workflow_plans",
-        sql: include_str!("migrations/0016_workflow_plans.sql"),
-    },
-    Migration {
-        version: 17,
-        name: "session_ticket_create_delegate",
-        sql: include_str!("migrations/0017_session_ticket_create_delegate.sql"),
-    },
-    Migration {
-        version: 18,
         name: "symbol_index",
-        sql: include_str!("migrations/0018_symbol_index.sql"),
-    },
-    Migration {
-        version: 19,
-        name: "workspace_symbol_source_lsp",
-        sql: include_str!("migrations/0019_workspace_symbol_source_lsp.sql"),
+        sql: include_str!("migrations/0004_symbol_index.sql"),
     },
 ];
 
@@ -186,6 +113,7 @@ pub enum DbError {
     Busy,
     MigrationFailed,
     BackupFailed,
+    LegacySchemaEpoch(String),
 }
 
 impl std::fmt::Display for DbError {
@@ -197,6 +125,7 @@ impl std::fmt::Display for DbError {
             DbError::Busy => write!(f, "database busy (busy timeout expired)"),
             DbError::MigrationFailed => write!(f, "schema migration failed"),
             DbError::BackupFailed => write!(f, "pre-migration backup failed"),
+            DbError::LegacySchemaEpoch(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -210,6 +139,12 @@ pub fn seed_dev_workspace(conn: &Connection) -> Result<(), DbError> {
         [],
     )
     .map_err(|e| map_sql_err(e, "seed_dev_workspace"))?;
+    conn.execute(
+        "INSERT OR IGNORE INTO workspace_http_policy (workspace_id, updated_at)
+         VALUES ('ws-dev-0001', 1)",
+        [],
+    )
+    .map_err(|e| map_sql_err(e, "seed_dev_workspace_policy"))?;
     Ok(())
 }
 
@@ -247,6 +182,23 @@ pub fn migrate(
         .query_int("SELECT COALESCE(MAX(version), 0) FROM schema_migrations;")?
         .unwrap_or(0) as u32;
 
+    if report.from_version > 0 {
+        let epoch = db
+            .query_str("SELECT value FROM app_meta WHERE key = 'schema_epoch';")
+            .ok()
+            .flatten();
+        if epoch.as_deref() != Some(SCHEMA_EPOCH) {
+            return Err(DbError::LegacySchemaEpoch(format!(
+                "database uses legacy pre-squash schema (version {}, epoch {:?}; expected '{SCHEMA_EPOCH}'): run `mcp-studio --reset-dev-db` or remove the old SQLite file to initialize a clean v1 schema",
+                report.from_version, epoch
+            )));
+        }
+        let max_supported = MIGRATIONS.last().map(|m| m.version).unwrap_or(0);
+        if report.from_version > max_supported {
+            return Err(DbError::MigrationFailed);
+        }
+    }
+
     let pending: Vec<&Migration> = MIGRATIONS
         .iter()
         .filter(|m| m.version > report.from_version)
@@ -265,11 +217,6 @@ pub fn migrate(
         let path = backup_database(db, db_path, backup_dir, now_ms)?;
         report.backup_path = Some(path);
     }
-
-    // Temporarily disable foreign_keys outside the transaction to support
-    // SQLite table rebuilds (e.g. migration 0011), then verify PRAGMA foreign_key_check
-    // before COMMIT and re-enable PRAGMA foreign_keys=ON.
-    db.exec("PRAGMA foreign_keys=OFF;")?;
 
     for m in pending {
         let step = (|| -> Result<(), DbError> {
@@ -295,16 +242,12 @@ pub fn migrate(
         if let Err(err) = step {
             // Best-effort rollback: the connection may already be in an error state.
             let _ = db.exec("ROLLBACK;");
-            // Best-effort restore of foreign_keys pragma after failed migration rollback.
-            let _ = db.exec("PRAGMA foreign_keys=ON;");
             return Err(err);
         }
 
         report.applied += 1;
         report.to_version = m.version;
     }
-
-    db.exec("PRAGMA foreign_keys=ON;")?;
 
     Ok(report)
 }
@@ -380,12 +323,17 @@ mod tests {
             .unwrap();
         assert_eq!(ws_count, 0);
 
-        // app_meta is populated by baseline + phase3a (key_version)
+        // app_meta is populated by 0001_accounts_and_secrets
         let v = db
             .query_int("SELECT COUNT(*) FROM app_meta;")
             .unwrap()
             .unwrap();
-        assert_eq!(v, 3);
+        assert_eq!(v, 4);
+        let epoch = db
+            .query_str("SELECT value FROM app_meta WHERE key = 'schema_epoch';")
+            .unwrap()
+            .unwrap();
+        assert_eq!(epoch, SCHEMA_EPOCH);
 
         // foreign_keys is actually on
         let fk = db.query_int("PRAGMA foreign_keys;").unwrap().unwrap();
@@ -417,7 +365,7 @@ mod tests {
             .query_int("SELECT COUNT(*) FROM app_meta;")
             .unwrap()
             .unwrap();
-        assert_eq!(n, 4);
+        assert_eq!(n, 5);
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -437,9 +385,9 @@ mod tests {
     }
 
     #[test]
-    fn migration_0010_to_0011_preserves_data_and_migrates_scope() {
-        let dir = temp_dir("mig11");
-        let db_path = dir.join("test11.db");
+    fn rejects_legacy_pre_squash_schema_epoch() {
+        let dir = temp_dir("legacy_epoch");
+        let db_path = dir.join("legacy.db");
         let backup_dir = dir.join("backups");
 
         let db = Db::open(&db_path).unwrap();
@@ -448,64 +396,16 @@ mod tests {
                  version     INTEGER PRIMARY KEY,
                  name        TEXT NOT NULL,
                  applied_at  INTEGER NOT NULL
-             );",
-        )
-        .unwrap();
-        for m in MIGRATIONS.iter().filter(|m| m.version <= 10) {
-            db.exec(&format!(
-                "BEGIN IMMEDIATE;
-                 {};
-                 INSERT INTO schema_migrations (version, name, applied_at) VALUES ({}, '{}', 1);
-                 COMMIT;",
-                m.sql.trim_end_matches(';'),
-                m.version,
-                m.name
-            ))
-            .unwrap();
-        }
-
-        seed_dev_workspace(db.conn()).unwrap();
-        db.exec(
-            "INSERT INTO tickets (id, workspace_id, title, state, created_at, updated_at)
-             VALUES ('t_old_1', 'ws-dev-0001', 'Old Ticket', 'in_progress', 10, 10);",
-        )
-        .unwrap();
-        db.exec(
-            "INSERT INTO api_tokens (id, workspace_id, token_hash, prefix, scopes_json, created_at)
-             VALUES ('tok_old', 'ws-dev-0001', X'010203', 'mcs_old1', '[\"tools:write\",\"tickets:read\"]', 10);",
+             );
+             CREATE TABLE app_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO app_meta (key, value) VALUES ('schema_baseline', '0001');
+             INSERT INTO schema_migrations (version, name, applied_at) VALUES (14, 'session_knowledge_write_delegate', 1);",
         )
         .unwrap();
 
-        let rep = migrate(&db, &db_path, &backup_dir, 20).unwrap();
-        let expected_latest = MIGRATIONS.len() as u32;
-        assert_eq!(rep.from_version, 10);
-        assert_eq!(rep.to_version, expected_latest);
-        assert_eq!(rep.applied, expected_latest - 10);
-
-        let scopes = db
-            .query_str("SELECT scopes_json FROM api_tokens WHERE id = 'tok_old';")
-            .unwrap()
-            .unwrap();
-        assert!(scopes.contains("virtual:write"));
-        assert!(!scopes.contains("tools:write"));
-        assert!(scopes.contains("tickets:read"));
-
-        let krefs = db
-            .query_str("SELECT knowledge_refs_json FROM tickets WHERE id = 't_old_1';")
-            .unwrap()
-            .unwrap();
-        assert_eq!(krefs, "[]");
-
-        // Pending state and operator notes are accepted after migration 0011.
-        db.exec(
-            "UPDATE tickets SET state = 'pending', pending_reason = 'expired' WHERE id = 't_old_1';",
-        )
-        .unwrap();
-        db.exec(
-            "INSERT INTO ticket_notes (id, workspace_id, ticket_id, category, note, created_at)
-             VALUES ('note_1', 'ws-dev-0001', 't_old_1', 'early_action', 'Check module', 25);",
-        )
-        .unwrap();
+        let err = migrate(&db, &db_path, &backup_dir, 20).unwrap_err();
+        assert!(matches!(err, DbError::LegacySchemaEpoch(_)));
+        assert!(err.to_string().contains("--reset-dev-db"));
 
         std::fs::remove_dir_all(&dir).ok();
     }

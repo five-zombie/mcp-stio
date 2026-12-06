@@ -1192,8 +1192,6 @@ impl ToolRuntime {
                 let knl_json =
                     serde_json::to_string(&normalized_refs).unwrap_or_else(|_| "[]".to_string());
                 let scope_paths = domain::scope_paths_from_manifest(&targets);
-                let scope_json =
-                    serde_json::to_string(&scope_paths).unwrap_or_else(|_| "[]".to_string());
                 let files_json =
                     serde_json::to_string(&targets).unwrap_or_else(|_| "[]".to_string());
 
@@ -1203,7 +1201,6 @@ impl ToolRuntime {
                     &title,
                     &desc,
                     ticket_type,
-                    &scope_json,
                     &files_json,
                     &knl_json,
                     expires,
@@ -4990,13 +4987,11 @@ fn resolve_effective_file_targets(ticket: &repo::Ticket, args: &Value) -> Vec<do
     if !parsed.is_empty() {
         return parsed;
     }
-    let scope_entries = if let Some(sc_val) = args.get("scope_json").or_else(|| args.get("scope")) {
-        parse_scope_entries(sc_val)
-    } else {
-        serde_json::from_str::<Value>(&ticket.scope_json)
-            .map(|v| parse_scope_entries(&v))
-            .unwrap_or_default()
-    };
+    let scope_entries = args
+        .get("scope_json")
+        .or_else(|| args.get("scope"))
+        .map(parse_scope_entries)
+        .unwrap_or_default();
     scope_entries
         .into_iter()
         .map(|path| domain::FileTarget {

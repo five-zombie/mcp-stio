@@ -12,7 +12,6 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::db::{DbError, map_sql_err};
 use crate::tickets::{Ticket, TicketError, add_dependency, audit, create_ticket_for_plan, new_id};
 use mcp_studio_core::plans::{DraftTicketSpec, MilestoneSpec, PlanKind, PlanStatus};
-use mcp_studio_core::tickets::scope_paths_from_manifest;
 
 #[derive(Debug, Clone)]
 pub struct Plan {
@@ -415,9 +414,6 @@ pub fn promote_plan_atomic(
         let mut promoted = Vec::with_capacity(ordered_drafts.len());
 
         for draft in ordered_drafts {
-            let scope_paths = scope_paths_from_manifest(&draft.files);
-            let scope_json =
-                serde_json::to_string(&scope_paths).unwrap_or_else(|_| "[]".to_string());
             let files_json =
                 serde_json::to_string(&draft.files).unwrap_or_else(|_| "[]".to_string());
             let eff_krefs = if draft.knowledge_refs.is_empty() {
@@ -436,7 +432,6 @@ pub fn promote_plan_atomic(
                 &draft.title,
                 &draft.description,
                 draft.ticket_type,
-                &scope_json,
                 &files_json,
                 &krefs_json,
                 None,

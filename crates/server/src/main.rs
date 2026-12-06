@@ -107,6 +107,23 @@ async fn run(cfg: config::Config, env: EnvLookup) {
 
     // sqlite + migrations
     let db_path: PathBuf = data_dir.join("mcp-studio.db");
+    if matches!(cfg.command, config::CliCommand::ResetDevDb) {
+        for suffix in ["", "-wal", "-shm"] {
+            let p = PathBuf::from(format!("{}{}", db_path.to_string_lossy(), suffix));
+            if p.exists()
+                && let Err(e) = std::fs::remove_file(&p)
+            {
+                logger.error(
+                    "failed to remove dev database file",
+                    &[
+                        field("path", &p.to_string_lossy()),
+                        field("error", &e.to_string()),
+                    ],
+                );
+                std::process::exit(2);
+            }
+        }
+    }
     let database = match db::Db::open(&db_path) {
         Ok(d) => d,
         Err(e) => {
@@ -158,6 +175,17 @@ async fn run(cfg: config::Config, env: EnvLookup) {
         }
         config::CliCommand::ResetSecrets => {
             run_reset_secrets(&database, &data_dir, &env, started_at, &logger);
+            return;
+        }
+        config::CliCommand::ResetDevDb => {
+            logger.info(
+                "dev database reset complete",
+                &[
+                    field("path", &db_path.to_string_lossy()),
+                    field("schema_epoch", db::SCHEMA_EPOCH),
+                    int_field("to_version", i64::from(report.to_version)),
+                ],
+            );
             return;
         }
     }

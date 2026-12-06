@@ -215,8 +215,18 @@ pub fn get_session(
         "SELECT s.workspace_id, s.session_key, s.session_source, s.alias,
                 s.agent_id, s.protocol_version, s.idle_ttl_ms,
                 s.created_at, s.last_seen, s.expires_at,
-                s.knowledge_write_delegated,
-                s.ticket_create_delegated,
+                EXISTS (
+                    SELECT 1 FROM mcp_session_delegations d
+                    WHERE d.workspace_id = s.workspace_id
+                      AND d.session_id_hash = s.id_hash
+                      AND d.capability = 'knowledge_write'
+                ) AS knowledge_write_delegated,
+                EXISTS (
+                    SELECT 1 FROM mcp_session_delegations d
+                    WHERE d.workspace_id = s.workspace_id
+                      AND d.session_id_hash = s.id_hash
+                      AND d.capability = 'ticket_create'
+                ) AS ticket_create_delegated,
                 (SELECT COUNT(*) FROM tickets t
                  WHERE t.workspace_id = s.workspace_id
                    AND t.mcp_session_id = s.session_key
@@ -283,8 +293,18 @@ pub fn list_active_sessions(
             "SELECT s.workspace_id, s.session_key, s.session_source, s.alias,
                     s.agent_id, s.protocol_version, s.idle_ttl_ms,
                     s.created_at, s.last_seen, s.expires_at,
-                    s.knowledge_write_delegated,
-                    s.ticket_create_delegated,
+                    EXISTS (
+                        SELECT 1 FROM mcp_session_delegations d
+                        WHERE d.workspace_id = s.workspace_id
+                          AND d.session_id_hash = s.id_hash
+                          AND d.capability = 'knowledge_write'
+                    ) AS knowledge_write_delegated,
+                    EXISTS (
+                        SELECT 1 FROM mcp_session_delegations d
+                        WHERE d.workspace_id = s.workspace_id
+                          AND d.session_id_hash = s.id_hash
+                          AND d.capability = 'ticket_create'
+                    ) AS ticket_create_delegated,
                     (SELECT COUNT(*) FROM tickets t
                      WHERE t.workspace_id = s.workspace_id
                        AND t.mcp_session_id = s.session_key
@@ -300,32 +320,52 @@ pub fn list_active_sessions(
     rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
 }
 
-/// Grant or revoke per-session `knowledge.write` delegation for an active session and write an audit entry.
-pub fn set_knowledge_write_delegate(
+#[allow(clippy::too_many_arguments)] // internal delegation helper mapping 1:1 to SQL & audit parameters
+fn set_capability_delegation(
     conn: &Connection,
     workspace_id: &str,
     session_key: &str,
+    capability: &str,
+    audit_action: &str,
     delegated: bool,
     actor_type: &str,
     actor_id: Option<&str>,
     now: i64,
 ) -> Result<Option<McpSessionRecord>, DbError> {
     let id_hash = hash_session_id(workspace_id, session_key);
-    let updated = conn
-        .execute(
-            "UPDATE mcp_sessions SET knowledge_write_delegated = ?1
-             WHERE id_hash = ?2 AND workspace_id = ?3 AND expires_at > ?4",
-            params![i64::from(delegated), id_hash, workspace_id, now],
+    let active: Option<i64> = conn
+        .query_row(
+            "SELECT expires_at FROM mcp_sessions
+             WHERE id_hash = ?1 AND workspace_id = ?2 AND expires_at > ?3",
+            params![id_hash, workspace_id, now],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db_err)?;
+    if active.is_none() {
+        return Ok(None);
+    }
+    if delegated {
+        conn.execute(
+            "INSERT OR REPLACE INTO mcp_session_delegations (
+                workspace_id, session_id_hash, capability, granted_by, granted_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![workspace_id, id_hash, capability, actor_id, now],
         )
         .map_err(db_err)?;
-    if updated == 0 {
-        return Ok(None);
+    } else {
+        conn.execute(
+            "DELETE FROM mcp_session_delegations
+             WHERE workspace_id = ?1 AND session_id_hash = ?2 AND capability = ?3",
+            params![workspace_id, id_hash, capability],
+        )
+        .map_err(db_err)?;
     }
     audit(
         conn,
         actor_type,
         actor_id,
-        "session.knowledge_write_delegate",
+        audit_action,
         Some(workspace_id),
         Some("mcp_session"),
         Some(session_key),
@@ -341,6 +381,56 @@ pub fn set_knowledge_write_delegate(
     get_session(conn, workspace_id, session_key)
 }
 
+fn has_capability_delegation(
+    conn: &Connection,
+    workspace_id: &str,
+    session_key: &str,
+    capability: &str,
+    now: i64,
+) -> Result<bool, DbError> {
+    let id_hash = hash_session_id(workspace_id, session_key);
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1
+               FROM mcp_sessions s
+               JOIN mcp_session_delegations d
+                 ON d.workspace_id = s.workspace_id
+                AND d.session_id_hash = s.id_hash
+              WHERE s.id_hash = ?1
+                AND s.workspace_id = ?2
+                AND s.expires_at > ?3
+                AND d.capability = ?4",
+            params![id_hash, workspace_id, now, capability],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db_err)?;
+    Ok(exists.is_some())
+}
+
+/// Grant or revoke per-session `knowledge.write` delegation for an active session and write an audit entry.
+pub fn set_knowledge_write_delegate(
+    conn: &Connection,
+    workspace_id: &str,
+    session_key: &str,
+    delegated: bool,
+    actor_type: &str,
+    actor_id: Option<&str>,
+    now: i64,
+) -> Result<Option<McpSessionRecord>, DbError> {
+    set_capability_delegation(
+        conn,
+        workspace_id,
+        session_key,
+        "knowledge_write",
+        "session.knowledge_write_delegate",
+        delegated,
+        actor_type,
+        actor_id,
+        now,
+    )
+}
+
 /// Check whether `(workspace_id, session_key)` is an active session with `knowledge.write` delegation.
 pub fn has_knowledge_write_delegate(
     conn: &Connection,
@@ -348,17 +438,7 @@ pub fn has_knowledge_write_delegate(
     session_key: &str,
     now: i64,
 ) -> Result<bool, DbError> {
-    let id_hash = hash_session_id(workspace_id, session_key);
-    let row: Option<(i64, i64)> = conn
-        .query_row(
-            "SELECT knowledge_write_delegated, expires_at FROM mcp_sessions
-             WHERE id_hash = ?1 AND workspace_id = ?2",
-            params![id_hash, workspace_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
-        .map_err(db_err)?;
-    Ok(matches!(row, Some((1, exp)) if exp > now))
+    has_capability_delegation(conn, workspace_id, session_key, "knowledge_write", now)
 }
 
 /// Grant or revoke per-session ticket lifecycle delegation (`ticket.create`, `ticket.delete`,
@@ -372,35 +452,17 @@ pub fn set_ticket_create_delegate(
     actor_id: Option<&str>,
     now: i64,
 ) -> Result<Option<McpSessionRecord>, DbError> {
-    let id_hash = hash_session_id(workspace_id, session_key);
-    let updated = conn
-        .execute(
-            "UPDATE mcp_sessions SET ticket_create_delegated = ?1
-             WHERE id_hash = ?2 AND workspace_id = ?3 AND expires_at > ?4",
-            params![i64::from(delegated), id_hash, workspace_id, now],
-        )
-        .map_err(db_err)?;
-    if updated == 0 {
-        return Ok(None);
-    }
-    audit(
+    set_capability_delegation(
         conn,
+        workspace_id,
+        session_key,
+        "ticket_create",
+        "session.ticket_create_delegate",
+        delegated,
         actor_type,
         actor_id,
-        "session.ticket_create_delegate",
-        Some(workspace_id),
-        Some("mcp_session"),
-        Some(session_key),
-        &serde_json::json!({
-            "session_key": session_key,
-            "delegated": delegated,
-        })
-        .to_string(),
         now,
     )
-    .map_err(|e| DbError::Sql(e.to_string()))?;
-
-    get_session(conn, workspace_id, session_key)
 }
 
 /// Check whether `(workspace_id, session_key)` is an active session with ticket lifecycle delegation.
@@ -410,17 +472,7 @@ pub fn has_ticket_create_delegate(
     session_key: &str,
     now: i64,
 ) -> Result<bool, DbError> {
-    let id_hash = hash_session_id(workspace_id, session_key);
-    let row: Option<(i64, i64)> = conn
-        .query_row(
-            "SELECT ticket_create_delegated, expires_at FROM mcp_sessions
-             WHERE id_hash = ?1 AND workspace_id = ?2",
-            params![id_hash, workspace_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
-        .map_err(db_err)?;
-    Ok(matches!(row, Some((1, exp)) if exp > now))
+    has_capability_delegation(conn, workspace_id, session_key, "ticket_create", now)
 }
 
 /// Count non-expired sessions grouped by `workspace_id` (used in workspace list & detail views).

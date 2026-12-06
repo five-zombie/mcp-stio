@@ -51,7 +51,7 @@ fn map_ws_err(e: WorkspaceError) -> ApiError {
         WorkspaceError::InvalidSymbolSource => ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_config",
-            "symbol_source must be auto, knl-view, lsp, treesitter, or external",
+            "symbol_source must be auto, knl-view, lsp, or treesitter",
         ),
         WorkspaceError::InvalidJson => ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,

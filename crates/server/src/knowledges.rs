@@ -737,7 +737,6 @@ mod tests {
             pending_reason: String::new(),
             owner_agent: Some("agent-a".into()),
             mcp_session_id: Some("sess-a".into()),
-            scope_json: "[]".into(),
             files_json: "[]".into(),
             knowledge_refs_json: r#"[".knowledges/docs/plan.md"]"#.into(),
             claim_expires_at: None,

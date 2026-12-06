@@ -46,6 +46,7 @@ pub enum CliCommand {
     ResetPassword { username: String },
     RotateMasterKey,
     ResetSecrets,
+    ResetDevDb,
 }
 
 #[derive(Debug, Clone)]
@@ -179,6 +180,7 @@ Options:
   --reset-password <user>    reset the dashboard account password via the local CLI
   --rotate-master-key        rotate the master key + re-encrypt all secrets
   --reset-secrets            drop unreadable secrets & create a new master key
+  --reset-dev-db             drop local SQLite dev DB and re-initialize clean v1 schema
   -h, --help                 show help
 
 Env: MCP_STUDIO_CONTROL_PLANE_HOST/PORT, MCP_STUDIO_DATA_DIR,
@@ -509,6 +511,9 @@ fn apply_cli(cfg: &mut Config, args: &[String], diag: &mut Diag) -> Result<(), L
             "--reset-secrets" => {
                 cfg.command = CliCommand::ResetSecrets;
             }
+            "--reset-dev-db" => {
+                cfg.command = CliCommand::ResetDevDb;
+            }
             other => {
                 diag.set(format!("CLI: unknown option '{other}'"));
                 return Err(LoadError::Invalid);
@@ -813,6 +818,10 @@ mod tests {
         assert_eq!(
             load_ok(&["--reset-secrets"], &env, &mut diag).command,
             CliCommand::ResetSecrets
+        );
+        assert_eq!(
+            load_ok(&["--reset-dev-db"], &env, &mut diag).command,
+            CliCommand::ResetDevDb
         );
     }
 
