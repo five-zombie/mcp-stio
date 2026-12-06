@@ -38,6 +38,7 @@ pub struct McpSessionRecord {
     pub last_seen: i64,
     pub expires_at: i64,
     pub knowledge_write_delegated: bool,
+    pub ticket_create_delegated: bool,
     pub active_tickets: u32,
 }
 
@@ -215,6 +216,7 @@ pub fn get_session(
                 s.agent_id, s.protocol_version, s.idle_ttl_ms,
                 s.created_at, s.last_seen, s.expires_at,
                 s.knowledge_write_delegated,
+                s.ticket_create_delegated,
                 (SELECT COUNT(*) FROM tickets t
                  WHERE t.workspace_id = s.workspace_id
                    AND t.mcp_session_id = s.session_key
@@ -282,6 +284,7 @@ pub fn list_active_sessions(
                     s.agent_id, s.protocol_version, s.idle_ttl_ms,
                     s.created_at, s.last_seen, s.expires_at,
                     s.knowledge_write_delegated,
+                    s.ticket_create_delegated,
                     (SELECT COUNT(*) FROM tickets t
                      WHERE t.workspace_id = s.workspace_id
                        AND t.mcp_session_id = s.session_key
@@ -349,6 +352,68 @@ pub fn has_knowledge_write_delegate(
     let row: Option<(i64, i64)> = conn
         .query_row(
             "SELECT knowledge_write_delegated, expires_at FROM mcp_sessions
+             WHERE id_hash = ?1 AND workspace_id = ?2",
+            params![id_hash, workspace_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(db_err)?;
+    Ok(matches!(row, Some((1, exp)) if exp > now))
+}
+
+/// Grant or revoke per-session ticket lifecycle delegation (`ticket.create`, `ticket.delete`,
+/// `ticket.freeze`, `plan.create`, `plan.update`, `plan.promote`) for an active session and write an audit entry.
+pub fn set_ticket_create_delegate(
+    conn: &Connection,
+    workspace_id: &str,
+    session_key: &str,
+    delegated: bool,
+    actor_type: &str,
+    actor_id: Option<&str>,
+    now: i64,
+) -> Result<Option<McpSessionRecord>, DbError> {
+    let id_hash = hash_session_id(workspace_id, session_key);
+    let updated = conn
+        .execute(
+            "UPDATE mcp_sessions SET ticket_create_delegated = ?1
+             WHERE id_hash = ?2 AND workspace_id = ?3 AND expires_at > ?4",
+            params![i64::from(delegated), id_hash, workspace_id, now],
+        )
+        .map_err(db_err)?;
+    if updated == 0 {
+        return Ok(None);
+    }
+    audit(
+        conn,
+        actor_type,
+        actor_id,
+        "session.ticket_create_delegate",
+        Some(workspace_id),
+        Some("mcp_session"),
+        Some(session_key),
+        &serde_json::json!({
+            "session_key": session_key,
+            "delegated": delegated,
+        })
+        .to_string(),
+        now,
+    )
+    .map_err(|e| DbError::Sql(e.to_string()))?;
+
+    get_session(conn, workspace_id, session_key)
+}
+
+/// Check whether `(workspace_id, session_key)` is an active session with ticket lifecycle delegation.
+pub fn has_ticket_create_delegate(
+    conn: &Connection,
+    workspace_id: &str,
+    session_key: &str,
+    now: i64,
+) -> Result<bool, DbError> {
+    let id_hash = hash_session_id(workspace_id, session_key);
+    let row: Option<(i64, i64)> = conn
+        .query_row(
+            "SELECT ticket_create_delegated, expires_at FROM mcp_sessions
              WHERE id_hash = ?1 AND workspace_id = ?2",
             params![id_hash, workspace_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
@@ -496,7 +561,8 @@ fn row_to_session(row: &rusqlite::Row) -> rusqlite::Result<McpSessionRecord> {
         last_seen: row.get(8)?,
         expires_at: row.get(9)?,
         knowledge_write_delegated: row.get::<_, i64>(10)? != 0,
-        active_tickets: row.get::<_, i64>(11)? as u32,
+        ticket_create_delegated: row.get::<_, i64>(11)? != 0,
+        active_tickets: row.get::<_, i64>(12)? as u32,
     })
 }
 
@@ -612,6 +678,69 @@ mod tests {
         assert_eq!(after.state, "open");
         assert!(after.owner_agent.is_none());
         assert!(after.mcp_session_id.is_none());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn session_ticket_create_delegation_grant_and_revoke() {
+        let (dir, db) = test_db();
+        let c = db.conn();
+        let now = 50_000;
+        let sid = "770e8400-e29b-41d4-a716-446655440000";
+
+        let s = upsert_session(
+            c,
+            DEFAULT_WORKSPACE,
+            sid,
+            SOURCE_BODY_UUID,
+            Some("lead-agent"),
+            "2025-06-18",
+            BODY_UUID_SESSION_IDLE_MS,
+            now,
+        )
+        .unwrap();
+        assert!(!s.ticket_create_delegated);
+        assert!(!has_ticket_create_delegate(c, DEFAULT_WORKSPACE, sid, now + 1).unwrap());
+
+        let granted = set_ticket_create_delegate(
+            c,
+            DEFAULT_WORKSPACE,
+            sid,
+            true,
+            "user",
+            Some("operator"),
+            now + 10,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(granted.ticket_create_delegated);
+        assert!(has_ticket_create_delegate(c, DEFAULT_WORKSPACE, sid, now + 11).unwrap());
+
+        // Expired session returns false even if flag was 1
+        assert!(
+            !has_ticket_create_delegate(
+                c,
+                DEFAULT_WORKSPACE,
+                sid,
+                now + BODY_UUID_SESSION_IDLE_MS + 1
+            )
+            .unwrap()
+        );
+
+        let revoked = set_ticket_create_delegate(
+            c,
+            DEFAULT_WORKSPACE,
+            sid,
+            false,
+            "user",
+            Some("operator"),
+            now + 20,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!revoked.ticket_create_delegated);
+        assert!(!has_ticket_create_delegate(c, DEFAULT_WORKSPACE, sid, now + 21).unwrap());
 
         std::fs::remove_dir_all(&dir).ok();
     }

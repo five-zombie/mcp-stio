@@ -1131,6 +1131,30 @@ async fn mcp_post_for(
                         );
                     }
                 }
+                // Per-session delegation gate for ticket creation/deletion/freeze & plan promotion.
+                if crate::tools::requires_ticket_create_delegation(name) {
+                    let delegated = {
+                        let conn = mcp_studio_core::lock(&state.runtime.db);
+                        mcp_studio_storage::mcp_sessions::has_ticket_create_delegate(
+                            conn.conn(),
+                            &principal.workspace_id,
+                            &effective_session_id,
+                            now,
+                        )
+                        .unwrap_or(false)
+                    };
+                    if !delegated {
+                        return apply_response_headers(
+                            auth_denied(AuthDenied {
+                                status: 403,
+                                code: "ticket_create_not_delegated",
+                                message: "session does not have ticket.create delegation (required for ticket.create/delete/freeze and plan.create/update/promote); grant it from the workspace Connected Sessions panel in the dashboard".into(),
+                                challenge: None,
+                            }),
+                            &response_headers,
+                        );
+                    }
+                }
                 // Phase 10 (T-10.3): enforce per-step scope, knowledge.write delegation & job binary policy on `batch.exec`.
                 if name == "batch.exec"
                     && let Err(d) = check_batch_steps_auth(
@@ -1508,6 +1532,26 @@ fn check_batch_steps_auth(
                     status: 403,
                     code: "knowledge_write_not_delegated",
                     message: "session does not have knowledge.write delegation; grant it from the workspace Connected Sessions panel in the dashboard".into(),
+                    challenge: None,
+                });
+            }
+        }
+        if crate::tools::requires_ticket_create_delegation(step_name) {
+            let delegated = {
+                let conn = mcp_studio_core::lock(&state.runtime.db);
+                mcp_studio_storage::mcp_sessions::has_ticket_create_delegate(
+                    conn.conn(),
+                    &principal.workspace_id,
+                    effective_session_id,
+                    now,
+                )
+                .unwrap_or(false)
+            };
+            if !delegated {
+                return Err(AuthDenied {
+                    status: 403,
+                    code: "ticket_create_not_delegated",
+                    message: "session does not have ticket.create delegation (required for ticket.create/delete/freeze and plan.create/update/promote); grant it from the workspace Connected Sessions panel in the dashboard".into(),
                     challenge: None,
                 });
             }
@@ -2284,19 +2328,45 @@ mod tests {
         assert_eq!(jmiss["error"]["code"], -32602);
 
         // Passing `session_id: null` claims a fresh UUID v4 session and returns it in the response
+        let (_, _, jlist) = post_mcp(
+            &app,
+            &tok,
+            Some(&h1),
+            serde_json::json!({
+                "jsonrpc":"2.0","id":31,"method":"tools/call",
+                "params":{"name":"ticket.list","arguments":{"session_id":null}}
+            }),
+        )
+        .await;
+        let claimed_uuid = jlist["result"]["session_id"].as_str().unwrap().to_string();
+        assert!(mcp_studio_storage::mcp_sessions::is_valid_uuid(
+            &claimed_uuid
+        ));
+
+        // Delegate ticket.create to `claimed_uuid` from dashboard before creating a ticket
+        {
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            mcp_studio_storage::mcp_sessions::set_ticket_create_delegate(
+                conn.conn(),
+                auth::default_workspace(),
+                &claimed_uuid,
+                true,
+                "user",
+                Some("operator"),
+                now_ms(),
+            )
+            .unwrap()
+            .unwrap();
+        }
         let (_, _, jc) = post_mcp(&app, &tok, Some(&h1), serde_json::json!({
             "jsonrpc":"2.0","id":3,"method":"tools/call",
-            "params":{"name":"ticket.create","arguments":{"session_id":null,"title":"Scoped","scope":["src/lib.rs"],"knowledge_refs":[".knowledges/plan.md"]}}
+            "params":{"name":"ticket.create","arguments":{"session_id":claimed_uuid,"title":"Scoped","scope":["src/lib.rs"],"knowledge_refs":[".knowledges/plan.md"]}}
         })).await;
         let created_payload = serde_json::from_str::<serde_json::Value>(
             jc["result"]["content"][0]["text"].as_str().unwrap(),
         )
         .unwrap();
         let tid = created_payload["ticket_id"].as_str().unwrap().to_string();
-        let claimed_uuid = created_payload["session_id"].as_str().unwrap().to_string();
-        assert!(mcp_studio_storage::mcp_sessions::is_valid_uuid(
-            &claimed_uuid
-        ));
         assert_eq!(jc["result"]["session_id"], claimed_uuid);
 
         // Reuse explicit UUID (even across a brand new `initialize` header `h2`) -> stays same session!
@@ -2848,5 +2918,219 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&proj);
+    }
+
+    #[tokio::test]
+    async fn mcp_ticket_lifecycle_requires_both_scope_and_session_delegation() {
+        let (state, token) = bearer_state(&["tools:read", "tickets:read", "tickets:write"]);
+        state.runtime.start_queue();
+        let ws_id = auth::default_workspace().to_string();
+        let app = mcp_router(state.max_body).with_state(state.clone());
+
+        let init_res = app
+            .clone()
+            .oneshot(request(Method::POST, "/mcp", Some(&token), None))
+            .await
+            .unwrap();
+        assert_eq!(init_res.status(), StatusCode::OK);
+        let sid = init_res
+            .headers()
+            .get(mcp::SESSION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_string();
+
+        let lead_sid = "88888888-2222-4333-8444-555555555555";
+        let worker_sid = "77777777-2222-4333-8444-555555555555";
+
+        let call_tool = |id: i64, payload: serde_json::Value| {
+            let app = app.clone();
+            let token = token.clone();
+            let sid = sid.clone();
+            async move {
+                app.oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/mcp")
+                        .header("host", HOST)
+                        .header("content-type", "application/json")
+                        .header("authorization", format!("Bearer {token}"))
+                        .header(mcp::SESSION_HEADER, &sid)
+                        .body(Body::from(
+                            serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "method": "tools/call",
+                                "params": payload
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+            }
+        };
+
+        // 1. Token has tickets:write, but undelegated session is rejected 403 `ticket_create_not_delegated`
+        //    across ticket.create, ticket.delete, ticket.freeze, plan.create, plan.update, plan.promote, and batch.exec.
+        for (idx, payload) in [
+            serde_json::json!({
+                "name": "ticket.create",
+                "arguments": { "session_id": lead_sid, "title": "Blocked", "knowledge_refs": [".knowledges/plan.md"] }
+            }),
+            serde_json::json!({
+                "name": "ticket.delete",
+                "arguments": { "session_id": lead_sid, "ticket_id": "t_any", "reason": "cleanup" }
+            }),
+            serde_json::json!({
+                "name": "ticket.freeze",
+                "arguments": { "session_id": lead_sid, "ticket_id": "t_any", "reason": "hold" }
+            }),
+            serde_json::json!({
+                "name": "plan.create",
+                "arguments": { "session_id": lead_sid, "title": "Blocked Plan" }
+            }),
+            serde_json::json!({
+                "name": "plan.update",
+                "arguments": { "session_id": lead_sid, "plan_id": "pl_any", "title": "Updated" }
+            }),
+            serde_json::json!({
+                "name": "plan.promote",
+                "arguments": { "session_id": lead_sid, "plan_id": "pl_any" }
+            }),
+            serde_json::json!({
+                "name": "batch.exec",
+                "arguments": {
+                    "session_id": lead_sid,
+                    "steps": [
+                        { "name": "ticket.create", "arguments": { "title": "Batch blocked", "knowledge_refs": [".knowledges/plan.md"] } }
+                    ]
+                }
+            }),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let res = call_tool((idx + 2) as i64, payload).await;
+            assert_eq!(res.status(), StatusCode::FORBIDDEN);
+            assert_eq!(
+                json_body(res).await["error"]["data"]["code"],
+                "ticket_create_not_delegated"
+            );
+        }
+
+        // 2. Grant ticket.create delegation to lead_sid -> ticket.create, ticket.freeze, and ticket.delete succeed
+        {
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            mcp_studio_storage::mcp_sessions::set_ticket_create_delegate(
+                conn.conn(),
+                &ws_id,
+                lead_sid,
+                true,
+                "user",
+                Some("operator"),
+                now_ms(),
+            )
+            .unwrap()
+            .unwrap();
+        }
+        let r_create = call_tool(
+            20,
+            serde_json::json!({
+                "name": "ticket.create",
+                "arguments": {
+                    "session_id": lead_sid,
+                    "title": "Delegated ticket",
+                    "scope": ["src/lib.rs"],
+                    "knowledge_refs": [".knowledges/plan.md"]
+                }
+            }),
+        )
+        .await;
+        assert_eq!(r_create.status(), StatusCode::OK);
+        let created_txt = json_body(r_create).await["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let tid = serde_json::from_str::<serde_json::Value>(&created_txt).unwrap()["ticket_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 3. An undelegated worker session CAN still claim and update the ticket
+        let r_claim = call_tool(
+            21,
+            serde_json::json!({
+                "name": "ticket.claim",
+                "arguments": { "session_id": worker_sid, "ticket_id": tid }
+            }),
+        )
+        .await;
+        assert_eq!(r_claim.status(), StatusCode::OK);
+
+        let r_release = call_tool(
+            22,
+            serde_json::json!({
+                "name": "ticket.release",
+                "arguments": { "session_id": worker_sid, "ticket_id": tid, "reason": "handoff" }
+            }),
+        )
+        .await;
+        assert_eq!(r_release.status(), StatusCode::OK);
+
+        // 4. Delegated lead_sid can freeze and delete the ticket
+        let r_freeze = call_tool(
+            23,
+            serde_json::json!({
+                "name": "ticket.freeze",
+                "arguments": { "session_id": lead_sid, "ticket_id": tid, "reason": "review" }
+            }),
+        )
+        .await;
+        assert_eq!(r_freeze.status(), StatusCode::OK);
+
+        let r_delete = call_tool(
+            24,
+            serde_json::json!({
+                "name": "ticket.delete",
+                "arguments": { "session_id": lead_sid, "ticket_id": tid, "reason": "done" }
+            }),
+        )
+        .await;
+        assert_eq!(r_delete.status(), StatusCode::OK);
+
+        // 5. Revoke delegation -> ticket.create rejected again (403)
+        {
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            mcp_studio_storage::mcp_sessions::set_ticket_create_delegate(
+                conn.conn(),
+                &ws_id,
+                lead_sid,
+                false,
+                "user",
+                Some("operator"),
+                now_ms(),
+            )
+            .unwrap()
+            .unwrap();
+        }
+        let r_revoked = call_tool(
+            25,
+            serde_json::json!({
+                "name": "ticket.create",
+                "arguments": {
+                    "session_id": lead_sid,
+                    "title": "Blocked after revoke",
+                    "knowledge_refs": [".knowledges/plan.md"]
+                }
+            }),
+        )
+        .await;
+        assert_eq!(r_revoked.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            json_body(r_revoked).await["error"]["data"]["code"],
+            "ticket_create_not_delegated"
+        );
     }
 }

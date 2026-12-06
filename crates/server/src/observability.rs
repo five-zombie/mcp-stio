@@ -753,10 +753,42 @@ mod tests {
         let ws_id = mcp_studio_storage::tickets::DEFAULT_WORKSPACE;
 
         // Run one tool call so metrics + queue get populated
+        let obs_sid = "66666666-1111-4222-8333-444444444444";
+        {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            mcp_studio_storage::mcp_sessions::upsert_session(
+                db.conn(),
+                ws_id,
+                obs_sid,
+                mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID,
+                Some("agent-obs"),
+                "2025-06-18",
+                mcp_studio_storage::mcp_sessions::BODY_UUID_SESSION_IDLE_MS,
+                now,
+            )
+            .unwrap();
+            mcp_studio_storage::mcp_sessions::set_ticket_create_delegate(
+                db.conn(),
+                ws_id,
+                obs_sid,
+                true,
+                "user",
+                Some("operator"),
+                now,
+            )
+            .unwrap()
+            .unwrap();
+        }
         let _ = state
             .runtime
-            .call(
+            .call_in_workspace_with_session(
+                ws_id,
                 "agent-obs",
+                Some(obs_sid),
                 &json!({
                     "name": "ticket.create",
                     "arguments": {

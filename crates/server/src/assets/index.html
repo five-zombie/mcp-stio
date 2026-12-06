@@ -379,13 +379,13 @@
           </article>
         </div>
 
-        <!-- TAB SESSIONS: CONNECTED AI SESSIONS & KNOWLEDGE.WRITE DELEGATION (D29) -->
+        <!-- TAB SESSIONS: CONNECTED AI SESSIONS & PER-SESSION DELEGATIONS (D29) -->
         <div id="tab-sessions" class="tab-panel" hidden>
           <article class="card">
             <div class="card-head-row">
               <div>
-                <h2>Connected Sessions &amp; Knowledge Write Delegation</h2>
-                <p class="muted xs">Active MCP sessions connected to this workspace (claimed via tool parameter <code>session_id: string | null</code>, idle TTL 1h). Scope <code>knowledges:write</code> in Security &amp; Tokens only enables write capability — each session <strong>must also be explicitly delegated</strong> here before it can run <code>knowledge.write</code>.</p>
+                <h2>Connected Sessions &amp; Capability Delegation</h2>
+                <p class="muted xs">Active MCP sessions connected to this workspace (claimed via tool parameter <code>session_id: string | null</code>, idle TTL 1h). Scopes <code>knowledges:write</code> and <code>tickets:write</code> in Security &amp; Tokens only grant baseline capability — each session <strong>must also be explicitly delegated</strong> here before it can run <code>knowledge.write</code> or manage ticket lifecycle (<code>ticket.create</code>, <code>ticket.delete</code>, <code>ticket.freeze</code>, <code>plan.create</code>, <code>plan.update</code>, <code>plan.promote</code>).</p>
               </div>
               <button id="btn-refresh-ws-sessions" type="button" class="btn btn-ghost btn-sm">
                 <span class="ico" data-icon="refresh"></span>

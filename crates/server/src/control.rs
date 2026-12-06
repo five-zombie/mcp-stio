@@ -482,6 +482,10 @@ pub fn router(state: SharedState) -> Router {
                 crate::tickets_api::workspace_session_set_knowledge_write_delegate,
             ),
         )
+        .route(
+            "/api/v1/workspaces/{id}/sessions/{session_id}/ticket-create",
+            axum::routing::patch(crate::tickets_api::workspace_session_set_ticket_create_delegate),
+        )
         .fallback(not_found)
         .layer(axum::extract::DefaultBodyLimit::max(max_body))
         .layer(axum::middleware::from_fn_with_state(state.clone(), guard))

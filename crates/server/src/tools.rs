@@ -17,6 +17,21 @@ use mcp_studio_storage::tickets as repo;
 use mcp_studio_storage::tickets::DEFAULT_WORKSPACE;
 use mcp_studio_storage::tickets::TicketError;
 
+/// Returns true when the tool mutates ticket lifecycle (`ticket.create`, `ticket.delete`,
+/// `ticket.freeze`) or plan lifecycle (`plan.create`, `plan.update`, `plan.promote`) and therefore
+/// requires explicit per-session delegation from the workspace Connected Sessions panel.
+pub fn requires_ticket_create_delegation(tool: &str) -> bool {
+    matches!(
+        tool,
+        "ticket.create"
+            | "ticket.delete"
+            | "ticket.freeze"
+            | "plan.create"
+            | "plan.update"
+            | "plan.promote"
+    )
+}
+
 /// Registry: tools exposed through `tools/list` (Phase 1 = ticket domain).
 pub const TOOLS: &[ToolDef] = &[
     ToolDef {
@@ -875,6 +890,10 @@ impl ToolRuntime {
     ) -> Result<Value, ToolFailure> {
         let now = now_ms();
         let arg = |k: &str| args.get(k).and_then(|v| v.as_str()).map(String::from);
+
+        if requires_ticket_create_delegation(tool) {
+            self.require_ticket_create_delegation(workspace_id, session_id, now)?;
+        }
 
         // Tools that touch VirtualEditorManager or filesystem outside DB lock are handled
         // via dedicated helpers so `self.db` and `self.virtual_editor` locks never nest.
@@ -1820,6 +1839,34 @@ fn job_snapshot_json(s: &mcp_studio_core::jobs::JobSnapshot, heartbeat: bool) ->
 }
 
 impl ToolRuntime {
+    fn require_ticket_create_delegation(
+        &self,
+        workspace_id: &str,
+        session_id: Option<&str>,
+        now: i64,
+    ) -> Result<(), ToolFailure> {
+        let delegated = match session_id {
+            Some(sid) => {
+                let conn = mcp_studio_core::lock(&self.db);
+                mcp_studio_storage::mcp_sessions::has_ticket_create_delegate(
+                    conn.conn(),
+                    workspace_id,
+                    sid,
+                    now,
+                )
+                .unwrap_or(false)
+            }
+            None => false,
+        };
+        if !delegated {
+            return Err(ToolFailure::new(
+                "ticket_create_not_delegated",
+                "session does not have ticket.create delegation (required for ticket.create/delete/freeze and plan.create/update/promote); grant it from the workspace Connected Sessions panel in the dashboard",
+            ));
+        }
+        Ok(())
+    }
+
     fn handle_ticket_delete(
         &self,
         workspace_id: &str,
@@ -4526,17 +4573,53 @@ mod tests {
         .expect_err("tool call must fail")
     }
 
-    async fn new_ticket(rt: &Arc<ToolRuntime>) -> String {
-        let created = call(
-            rt,
-            "ticket.create",
-            json!({
-                "title": "T",
-                "scope": ["src/lib.rs"],
-                "knowledge_refs": [".knowledges/docs/plan.md"]
-            }),
+    fn delegate_test_ticket_session(rt: &Arc<ToolRuntime>, workspace_id: &str) -> String {
+        let sid = mcp_studio_storage::mcp_sessions::new_uuid();
+        let conn = mcp_studio_core::lock(&rt.db);
+        let now = now_ms();
+        mcp_studio_storage::mcp_sessions::upsert_session(
+            conn.conn(),
+            workspace_id,
+            &sid,
+            mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID,
+            Some("agent-1"),
+            "2025-06-18",
+            mcp_studio_storage::mcp_sessions::BODY_UUID_SESSION_IDLE_MS,
+            now,
         )
-        .await;
+        .unwrap();
+        mcp_studio_storage::mcp_sessions::set_ticket_create_delegate(
+            conn.conn(),
+            workspace_id,
+            &sid,
+            true,
+            "user",
+            Some("operator"),
+            now,
+        )
+        .unwrap()
+        .unwrap();
+        sid
+    }
+
+    async fn new_ticket(rt: &Arc<ToolRuntime>) -> String {
+        let sid = delegate_test_ticket_session(rt, DEFAULT_WORKSPACE);
+        let created = rt
+            .call_in_workspace_with_session(
+                DEFAULT_WORKSPACE,
+                "agent-1",
+                Some(&sid),
+                &json!({
+                    "name": "ticket.create",
+                    "arguments": {
+                        "title": "T",
+                        "scope": ["src/lib.rs"],
+                        "knowledge_refs": [".knowledges/docs/plan.md"]
+                    }
+                }),
+            )
+            .await
+            .expect("ticket.create");
         created["ticket_id"].as_str().unwrap().to_string()
     }
 
@@ -4654,11 +4737,15 @@ mod tests {
             (a.id, b.id)
         };
 
+        let sid_a = delegate_test_ticket_session(&rt, &ws_a);
+        let sid_b = delegate_test_ticket_session(&rt, &ws_b);
+
         // Create a ticket in ws_a with idempotency_key "k1"
         let created_a = rt
-            .call_in_workspace(
+            .call_in_workspace_with_session(
                 &ws_a,
                 "agent-1",
+                Some(&sid_a),
                 &json!({
                     "name": "ticket.create",
                     "arguments": {
@@ -4674,9 +4761,10 @@ mod tests {
 
         // The same idempotency key ("k1") in ws_b does NOT collide / does not replay ws_a
         let created_b = rt
-            .call_in_workspace(
+            .call_in_workspace_with_session(
                 &ws_b,
                 "agent-1",
+                Some(&sid_b),
                 &json!({
                     "name": "ticket.create",
                     "arguments": {
@@ -5062,11 +5150,41 @@ mod tests {
                 .any(|v| v == ".knowledges/docs/spec.md")
         );
 
-        // 2. ticket.create rejects missing knowledge_refs and path traversal
-        let bad_no_refs = rt
-            .call_in_workspace(
+        // 2. ticket.create requires explicit session delegation, then validates knowledge_refs
+        let unauth_ticket = rt
+            .call_in_workspace_with_session(
                 &ws_id,
                 "agent-1",
+                Some(kw_sid),
+                &json!({
+                    "name": "ticket.create",
+                    "arguments": { "title": "Not delegated yet", "knowledge_refs": [".knowledges/docs/spec.md"] }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(unauth_ticket.code, "ticket_create_not_delegated");
+
+        {
+            let conn = mcp_studio_core::lock(&rt.db);
+            mcp_studio_storage::mcp_sessions::set_ticket_create_delegate(
+                conn.conn(),
+                &ws_id,
+                kw_sid,
+                true,
+                "user",
+                Some("operator"),
+                now_ms(),
+            )
+            .unwrap()
+            .unwrap();
+        }
+
+        let bad_no_refs = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "agent-1",
+                Some(kw_sid),
                 &json!({ "name": "ticket.create", "arguments": { "title": "No refs" } }),
             )
             .await
@@ -5074,9 +5192,10 @@ mod tests {
         assert_eq!(bad_no_refs.code, "invalid_params");
 
         let bad_trav = rt
-            .call_in_workspace(
+            .call_in_workspace_with_session(
                 &ws_id,
                 "agent-1",
+                Some(kw_sid),
                 &json!({
                     "name": "ticket.create",
                     "arguments": {
@@ -5091,9 +5210,10 @@ mod tests {
 
         // 3. Create two tickets (T1 ready, T2 will expire to pending) + T3 depending on T2
         let t1 = rt
-            .call_in_workspace(
+            .call_in_workspace_with_session(
                 &ws_id,
                 "agent-1",
+                Some(kw_sid),
                 &json!({
                     "name": "ticket.create",
                     "arguments": {
@@ -5109,9 +5229,10 @@ mod tests {
             .unwrap()
             .to_string();
         let t2 = rt
-            .call_in_workspace(
+            .call_in_workspace_with_session(
                 &ws_id,
                 "agent-2",
+                Some(kw_sid),
                 &json!({
                     "name": "ticket.create",
                     "arguments": {
@@ -5127,9 +5248,10 @@ mod tests {
             .unwrap()
             .to_string();
         let t3 = rt
-            .call_in_workspace(
+            .call_in_workspace_with_session(
                 &ws_id,
                 "agent-3",
+                Some(kw_sid),
                 &json!({
                     "name": "ticket.create",
                     "arguments": {
@@ -5325,9 +5447,10 @@ mod tests {
 
         // 9. ticket.delete requires reason, writes `## Ticket Log` + `ticket-history.md`, and audits
         let no_reason = rt
-            .call_in_workspace(
+            .call_in_workspace_with_session(
                 &ws_id,
                 "agent-1",
+                Some(kw_sid),
                 &json!({ "name": "ticket.delete", "arguments": { "ticket_id": t1, "reason": "   " } }),
             )
             .await
@@ -5335,9 +5458,10 @@ mod tests {
         assert_eq!(no_reason.code, "delete_reason_required");
 
         let del = rt
-            .call_in_workspace(
+            .call_in_workspace_with_session(
                 &ws_id,
                 "agent-1",
+                Some(kw_sid),
                 &json!({
                     "name": "ticket.delete",
                     "arguments": { "ticket_id": t1, "reason": "merged alpha to trunk" }
@@ -5356,9 +5480,10 @@ mod tests {
 
         // 10. Create a brand-new nested file via buffer.open -> buffer.patch -> buffer.commit
         let t_new = rt
-            .call_in_workspace(
+            .call_in_workspace_with_session(
                 &ws_id,
                 "agent-1",
+                Some(kw_sid),
                 &json!({
                     "name": "ticket.create",
                     "arguments": {
@@ -5546,10 +5671,12 @@ pub fn caller() -> i32 { compute(5) }
         rt.set_output_budgets(8_192, 32_768);
 
         // 2. T-10.2 & T-10.3: Create + claim ticket, open buffer, CoW branch experiment (drop + promote) via batch.exec
+        let f10_sid = delegate_test_ticket_session(&rt, &ws_id);
         let created = rt
-            .call_in_workspace(
+            .call_in_workspace_with_session(
                 &ws_id,
                 "agent-1",
+                Some(&f10_sid),
                 &json!({
                     "name": "ticket.create",
                     "arguments": {
@@ -5680,12 +5807,15 @@ pub fn caller() -> i32 { compute(5) }
             .id
         };
 
+        let f11_sid = delegate_test_ticket_session(&rt, &ws_id);
+
         // 1. Validation rejections on ticket.create:
         // (a) op: "create" on existing file rejected
         let err_exists = rt
-            .call_in_workspace(
+            .call_in_workspace_with_session(
                 &ws_id,
                 "agent-1",
+                Some(&f11_sid),
                 &json!({
                     "name": "ticket.create",
                     "arguments": {
@@ -5702,9 +5832,10 @@ pub fn caller() -> i32 { compute(5) }
 
         // (b) op: "update" with non-existent AST symbol rejected
         let err_sym = rt
-            .call_in_workspace(
+            .call_in_workspace_with_session(
                 &ws_id,
                 "agent-1",
+                Some(&f11_sid),
                 &json!({
                     "name": "ticket.create",
                     "arguments": {
@@ -5720,9 +5851,10 @@ pub fn caller() -> i32 { compute(5) }
 
         // (c) op: "delete" on Rust module still referenced in src/lib.rs without updating src/lib.rs rejected
         let err_ref = rt
-            .call_in_workspace(
+            .call_in_workspace_with_session(
                 &ws_id,
                 "agent-1",
+                Some(&f11_sid),
                 &json!({
                     "name": "ticket.create",
                     "arguments": {
@@ -5740,9 +5872,10 @@ pub fn caller() -> i32 { compute(5) }
 
         // 2. Valid multi-op manifest ticket: create + symbol-scoped update + whole-file delete + update lib.rs
         let created = rt
-            .call_in_workspace(
+            .call_in_workspace_with_session(
                 &ws_id,
                 "agent-1",
+                Some(&f11_sid),
                 &json!({
                     "name": "ticket.create",
                     "arguments": {
@@ -5765,9 +5898,10 @@ pub fn caller() -> i32 { compute(5) }
 
         // Conflicting ticket on same symbol `register_routes` vs parallel ticket on `health`
         let tid_conflict = rt
-            .call_in_workspace(
+            .call_in_workspace_with_session(
                 &ws_id,
                 "agent-2",
+                Some(&f11_sid),
                 &json!({
                     "name": "ticket.create",
                     "arguments": {
@@ -5784,9 +5918,10 @@ pub fn caller() -> i32 { compute(5) }
             .to_string();
 
         let tid_parallel = rt
-            .call_in_workspace(
+            .call_in_workspace_with_session(
                 &ws_id,
                 "agent-2",
+                Some(&f11_sid),
                 &json!({
                     "name": "ticket.create",
                     "arguments": {
@@ -6235,11 +6370,42 @@ pub fn caller() -> i32 { compute(5) }
         assert_eq!(st1["knowledge"]["tier1_ready"], true);
         assert_eq!(st1["next_recommended_action"]["tool"], "plan.create");
 
-        // 4. Create a multi-ticket sprint Plan where T2 depends on file created by T1.
-        let created_plan = rt
-            .call_in_workspace(
+        // 4. plan.create requires explicit ticket lifecycle delegation on the session.
+        let err_plan_unauth = rt
+            .call_in_workspace_with_session(
                 &ws_id,
                 "agent-1",
+                Some(sess_id),
+                &json!({
+                    "name": "plan.create",
+                    "arguments": { "title": "Unauthorized Plan" }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_plan_unauth.code, "ticket_create_not_delegated");
+
+        {
+            let conn = mcp_studio_core::lock(&rt.db);
+            mcp_studio_storage::mcp_sessions::set_ticket_create_delegate(
+                conn.conn(),
+                &ws_id,
+                sess_id,
+                true,
+                "user",
+                Some("operator"),
+                now_ms(),
+            )
+            .unwrap()
+            .unwrap();
+        }
+
+        // Create a multi-ticket sprint Plan where T2 depends on file created by T1.
+        let created_plan = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "agent-1",
+                Some(sess_id),
                 &json!({
                     "name": "plan.create",
                     "arguments": {
@@ -6308,9 +6474,10 @@ pub fn caller() -> i32 { compute(5) }
             .unwrap();
         }
         let err_unapproved = rt
-            .call_in_workspace(
+            .call_in_workspace_with_session(
                 &ws_id,
                 "agent-1",
+                Some(sess_id),
                 &json!({ "name": "plan.promote", "arguments": { "plan_id": plan_id } }),
             )
             .await
@@ -6330,9 +6497,10 @@ pub fn caller() -> i32 { compute(5) }
             .unwrap();
         }
         let promoted = rt
-            .call_in_workspace(
+            .call_in_workspace_with_session(
                 &ws_id,
                 "agent-1",
+                Some(sess_id),
                 &json!({ "name": "plan.promote", "arguments": { "plan_id": plan_id } }),
             )
             .await

@@ -2119,6 +2119,12 @@ function renderWsSessions(sessions) {
     delBadge.textContent = delegated ? "knowledge.write: Delegated" : "knowledge.write: Blocked";
     top.appendChild(delBadge);
 
+    const ticketDelegated = Boolean(s.ticket_create_delegated);
+    const ticketBadge = document.createElement("span");
+    ticketBadge.className = ticketDelegated ? "badge badge-emerald" : "badge badge-amber";
+    ticketBadge.textContent = ticketDelegated ? "ticket.create: Delegated" : "ticket.create: Blocked";
+    top.appendChild(ticketBadge);
+
     const sub = document.createElement("span");
     sub.className = "muted xs";
     const agent = s.agent_id || "-";
@@ -2155,6 +2161,31 @@ function renderWsSessions(sessions) {
       }
     });
 
+    const ticketDelegateBtn = document.createElement("button");
+    ticketDelegateBtn.type = "button";
+    ticketDelegateBtn.className = ticketDelegated ? "btn btn-danger-soft btn-sm" : "btn btn-emerald btn-sm";
+    ticketDelegateBtn.textContent = ticketDelegated ? "Revoke ticket.create" : "Delegate ticket.create";
+    ticketDelegateBtn.addEventListener("click", async () => {
+      if (!currentWs) return;
+      const nextState = !ticketDelegated;
+      const res = await api.patch(
+        `/api/v1/workspaces/${currentWs.id}/sessions/${encodeURIComponent(s.session_id)}/ticket-create`,
+        { delegated: nextState },
+        api.csrf
+      );
+      if (res.ok) {
+        toast(
+          nextState
+            ? `Delegated ticket.create to session ${s.alias || s.session_id}`
+            : `Revoked ticket.create from session ${s.alias || s.session_id}`,
+          true
+        );
+        await loadWsSessions();
+      } else {
+        toast(errMsg(res.data, "Failed to update ticket.create delegation"), false);
+      }
+    });
+
     const renameForm = document.createElement("form");
     renameForm.className = "scope-cmd-row";
     const input = document.createElement("input");
@@ -2184,7 +2215,7 @@ function renderWsSessions(sessions) {
       }
     });
 
-    actions.append(delegateBtn, renameForm);
+    actions.append(delegateBtn, ticketDelegateBtn, renameForm);
     li.append(main, actions);
     list.appendChild(li);
   }

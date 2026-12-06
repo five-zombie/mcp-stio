@@ -1818,6 +1818,33 @@ mod tests {
             (ta, tb)
         };
 
+        let planner_sid_a = "aaaaaaaa-1111-4222-8333-444444444444".to_string();
+        {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            let now = now_ms();
+            mcp_studio_storage::mcp_sessions::upsert_session(
+                db.conn(),
+                id_a,
+                &planner_sid_a,
+                mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID,
+                Some("planner-a"),
+                "2025-06-18",
+                mcp_studio_storage::mcp_sessions::BODY_UUID_SESSION_IDLE_MS,
+                now,
+            )
+            .unwrap();
+            mcp_studio_storage::mcp_sessions::set_ticket_create_delegate(
+                db.conn(),
+                id_a,
+                &planner_sid_a,
+                true,
+                "user",
+                Some("operator"),
+                now,
+            )
+            .unwrap()
+            .unwrap();
+        }
         let ta_clone = tok_a.clone();
         let tb_clone = tok_b.clone();
         let (cross_status, b_ticket_count) = tokio::task::spawn_blocking(move || {
@@ -1837,7 +1864,7 @@ mod tests {
                 .send_string(
                     &json!({
                         "jsonrpc":"2.0","id":2,"method":"tools/call",
-                        "params":{"name":"ticket.create","arguments":{"session_id":null,"title":"Special Alpha"}}
+                        "params":{"name":"ticket.create","arguments":{"session_id":planner_sid_a,"title":"Special Alpha"}}
                     })
                     .to_string(),
                 )

@@ -477,6 +477,7 @@ fn session_record_json(s: &mcp_studio_storage::mcp_sessions::McpSessionRecord) -
         "last_seen": s.last_seen,
         "expires_at": s.expires_at,
         "knowledge_write_delegated": s.knowledge_write_delegated,
+        "ticket_create_delegated": s.ticket_create_delegated,
         "active_tickets": s.active_tickets,
     })
 }
@@ -635,6 +636,84 @@ pub async fn workspace_session_set_knowledge_write_delegate(
             crate::logging::field(
                 "delegated",
                 if updated.knowledge_write_delegated {
+                    "true"
+                } else {
+                    "false"
+                },
+            ),
+        ],
+    );
+    state.control.publish_event(
+        "workspace.session_updated",
+        json!({ "workspace_id": ws.id }).to_string(),
+    );
+
+    Ok((
+        StatusCode::OK,
+        Json(json!({ "data": { "session": session_record_json(&updated) } })),
+    )
+        .into_response())
+}
+
+#[derive(Deserialize)]
+pub struct DelegateTicketCreateBody {
+    pub delegated: bool,
+}
+
+/// `PATCH /api/v1/workspaces/{id}/sessions/{session_id}/ticket-create` — grant or revoke
+/// per-session ticket lifecycle delegation (`ticket.create`, `ticket.delete`, `ticket.freeze`,
+/// `plan.create`, `plan.update`, `plan.promote`) from Dashboard (CSRF-protected + audited).
+pub async fn workspace_session_set_ticket_create_delegate(
+    State(state): State<SharedState>,
+    Path((id, session_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<DelegateTicketCreateBody>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+    let ws = ensure_workspace(&state, &id)?;
+
+    let updated = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let username = mcp_studio_storage::accounts::get_user(conn.conn())
+            .ok()
+            .flatten()
+            .map(|u| u.username)
+            .unwrap_or_else(|| format!("user:{}", auth.user_id));
+        mcp_studio_storage::mcp_sessions::set_ticket_create_delegate(
+            conn.conn(),
+            &ws.id,
+            &session_id,
+            body.delegated,
+            "user",
+            Some(&username),
+            now,
+        )
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "db_error",
+                "database error",
+            )
+        })?
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "session_not_found",
+                "active agent session not found or expired",
+            )
+        })?
+    };
+
+    state.control.logger.info(
+        "session ticket.create delegation updated",
+        &[
+            crate::logging::field("workspace_id", &ws.id),
+            crate::logging::field("session_id", &updated.session_key),
+            crate::logging::field(
+                "delegated",
+                if updated.ticket_create_delegated {
                     "true"
                 } else {
                     "false"
@@ -1446,6 +1525,7 @@ mod tests {
 
         // 4. POST /plans/{plan_id}/reject -> returns to draft & clears approval
         let reject_res = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method(Method::POST)
@@ -1468,6 +1548,71 @@ mod tests {
         let reject_body = read_json(reject_res).await;
         assert_eq!(reject_body["data"]["plan"]["approved"], false);
         assert_eq!(reject_body["data"]["plan"]["status"], "draft");
+
+        // 4. PATCH /sessions/{session_id}/ticket-create -> grants & revokes delegation + SSE
+        let sess_key = "33333333-1111-4222-8333-444444444444";
+        {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            mcp_studio_storage::mcp_sessions::upsert_session(
+                db.conn(),
+                &ws.id,
+                sess_key,
+                mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID,
+                Some("agent-1"),
+                "2025-06-18",
+                mcp_studio_storage::mcp_sessions::BODY_UUID_SESSION_IDLE_MS,
+                now_ms(),
+            )
+            .unwrap();
+        }
+        let grant_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri(format!(
+                        "/api/v1/workspaces/{}/sessions/{}/ticket-create",
+                        ws.id, sess_key
+                    ))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("{SESSION_COOKIE}={cookie}"))
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::from(json!({ "delegated": true }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(grant_res.status(), StatusCode::OK);
+        let grant_body = read_json(grant_res).await;
+        assert_eq!(
+            grant_body["data"]["session"]["ticket_create_delegated"],
+            true
+        );
+
+        let revoke_res = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri(format!(
+                        "/api/v1/workspaces/{}/sessions/{}/ticket-create",
+                        ws.id, sess_key
+                    ))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("{SESSION_COOKIE}={cookie}"))
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::from(json!({ "delegated": false }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(revoke_res.status(), StatusCode::OK);
+        let revoke_body = read_json(revoke_res).await;
+        assert_eq!(
+            revoke_body["data"]["session"]["ticket_create_delegated"],
+            false
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }
