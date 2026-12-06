@@ -44,6 +44,11 @@ fn map_tunnel_err(e: TunnelError) -> ApiError {
             "invalid_config",
             "hostname or public_url is already used by another workspace",
         ),
+        TunnelError::NotFound => ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "workspace domain not found",
+        ),
         TunnelError::Db(_) => ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_error",
@@ -621,6 +626,216 @@ pub async fn tunnel_verify(
         }
     }))
     .into_response())
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Domain & Domain History API (F19: T-19.1)
+// ---------------------------------------------------------------------------
+
+/// `GET /api/v1/workspaces/{id}/domains`
+pub async fn domains_list(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    session_from(&state, &headers, now)?;
+    let ws = ensure_ws(&state, &id)?;
+    let domains = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        tunnels::list_domains(db.conn(), &ws.id).map_err(map_tunnel_err)?
+    };
+    Ok(Json(json!({ "data": domains })).into_response())
+}
+
+#[derive(Deserialize)]
+pub struct DomainAddBody {
+    pub hostname: String,
+    #[serde(default)]
+    pub public_url: Option<String>,
+    #[serde(default)]
+    pub is_primary: bool,
+}
+
+/// `POST /api/v1/workspaces/{id}/domains`
+pub async fn domains_add(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<DomainAddBody>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+    let ws = ensure_ws(&state, &id)?;
+
+    let dom = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        let dom = tunnels::add_domain(
+            db.conn(),
+            &ws.id,
+            &body.hostname,
+            body.public_url.as_deref(),
+            body.is_primary,
+            now,
+        )
+        .map_err(map_tunnel_err)?;
+        let uid = auth.user_id.to_string();
+        audit_conn_target(
+            &state.control.logger,
+            db.conn(),
+            "user",
+            Some(&uid),
+            "workspace.domain.add",
+            Some("workspace"),
+            Some(&ws.id),
+            now,
+        );
+        dom
+    };
+    Ok((StatusCode::CREATED, Json(json!({ "data": dom }))).into_response())
+}
+
+/// `POST /api/v1/workspaces/{id}/domains/{domain_id}/primary`
+pub async fn domains_promote_primary(
+    State(state): State<SharedState>,
+    Path((id, domain_id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+    let ws = ensure_ws(&state, &id)?;
+
+    let dom = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        let dom = tunnels::promote_primary_domain(db.conn(), &ws.id, &domain_id, now)
+            .map_err(map_tunnel_err)?;
+        let uid = auth.user_id.to_string();
+        audit_conn_target(
+            &state.control.logger,
+            db.conn(),
+            "user",
+            Some(&uid),
+            "workspace.domain.promote_primary",
+            Some("workspace"),
+            Some(&ws.id),
+            now,
+        );
+        dom
+    };
+    Ok(Json(json!({ "data": dom })).into_response())
+}
+
+/// `POST /api/v1/workspaces/{id}/domains/{domain_id}/verify`
+pub async fn domains_verify(
+    State(state): State<SharedState>,
+    Path((id, domain_id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+    let ws = ensure_ws(&state, &id)?;
+
+    let st_bg = state.clone();
+    let ws_id = ws.id.clone();
+    let dom_id = domain_id.clone();
+    let (dom, out) = tokio::task::spawn_blocking(move || {
+        st_bg
+            .control
+            .tunnels
+            .verify_domain(&st_bg, &ws_id, &dom_id, now)
+    })
+    .await
+    .map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "worker domain verify failed",
+        )
+    })?
+    .map_err(|e| match e.code {
+        "not_found" => ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "workspace domain not found",
+        ),
+        _ => ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "domain verify failed",
+        ),
+    })?;
+
+    Ok(Json(json!({
+        "data": {
+            "domain": dom,
+            "dns_status": out.dns_status,
+            "resolved_ips": out.resolved_ips,
+            "public_reachable": out.public_reachable,
+            "health_status": out.health_status,
+            "health_detail": out.health_detail,
+            "dns_instructions": out.instructions,
+        }
+    }))
+    .into_response())
+}
+
+/// `DELETE /api/v1/workspaces/{id}/domains/{domain_id}`
+pub async fn domains_delete(
+    State(state): State<SharedState>,
+    Path((id, domain_id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+    let ws = ensure_ws(&state, &id)?;
+
+    let deleted = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        let ok =
+            tunnels::remove_domain(db.conn(), &ws.id, &domain_id, now).map_err(map_tunnel_err)?;
+        if ok {
+            let uid = auth.user_id.to_string();
+            audit_conn_target(
+                &state.control.logger,
+                db.conn(),
+                "user",
+                Some(&uid),
+                "workspace.domain.remove",
+                Some("workspace"),
+                Some(&ws.id),
+                now,
+            );
+        }
+        ok
+    };
+    if !deleted {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "workspace domain not found",
+        ));
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// `GET /api/v1/workspaces/{id}/domains/history`
+pub async fn domains_history(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    session_from(&state, &headers, now)?;
+    let ws = ensure_ws(&state, &id)?;
+    let entries = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        tunnels::list_domain_history(db.conn(), &ws.id, 100).map_err(map_tunnel_err)?
+    };
+    Ok(Json(json!({ "data": entries })).into_response())
 }
 
 fn enqueue_tunnel_op(
@@ -1314,6 +1529,204 @@ LW+sxsD83UbTkMOaquwR5Ec=
             .await
             .unwrap();
         assert_eq!(ok_res.status(), StatusCode::OK);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn f19_multi_domain_api_promote_verify_history_and_auto_cors() {
+        let (dir, state, cookie, csrf) = setup_state();
+        let ws_id = mcp_studio_storage::tickets::DEFAULT_WORKSPACE;
+        let app = control::router(state.clone());
+
+        // 1. Add primary domain + alias domain
+        let add1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/v1/workspaces/{ws_id}/domains"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::from(
+                        json!({ "hostname": "one.test.invalid" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(add1.status(), StatusCode::CREATED);
+        let d1 = read_json(add1).await;
+        assert_eq!(d1["data"]["is_primary"], true);
+        let d1_id = d1["data"]["id"].as_str().unwrap().to_string();
+
+        let add2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/v1/workspaces/{ws_id}/domains"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::from(
+                        json!({ "hostname": "two.test.invalid" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(add2.status(), StatusCode::CREATED);
+        let d2 = read_json(add2).await;
+        assert_eq!(d2["data"]["is_primary"], false);
+        let d2_id = d2["data"]["id"].as_str().unwrap().to_string();
+
+        // 2. Auto CORS preflight allows BOTH primary and alias origins, rejects foreign
+        let mcp_app = http::mcp_router(state.max_body).with_state(state.clone());
+        for origin in ["https://one.test.invalid", "https://two.test.invalid"] {
+            let pre = mcp_app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::OPTIONS)
+                        .uri("/mcp")
+                        .header("origin", origin)
+                        .header("access-control-request-method", "POST")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(pre.status(), StatusCode::NO_CONTENT);
+            assert_eq!(
+                pre.headers()
+                    .get("access-control-allow-origin")
+                    .and_then(|v| v.to_str().ok()),
+                Some(origin)
+            );
+        }
+        let foreign = mcp_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::OPTIONS)
+                    .uri("/mcp")
+                    .header("origin", "https://other.test.invalid")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(foreign.status(), StatusCode::FORBIDDEN);
+
+        // 3. Promote alias to primary
+        let prom = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!(
+                        "/api/v1/workspaces/{ws_id}/domains/{d2_id}/primary"
+                    ))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(prom.status(), StatusCode::OK);
+        assert_eq!(read_json(prom).await["data"]["is_primary"], true);
+
+        // 4. Verify alias domain -> updates dns_status & records history
+        let ver = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/v1/workspaces/{ws_id}/domains/{d1_id}/verify"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ver.status(), StatusCode::OK);
+        let ver_j = read_json(ver).await;
+        assert_eq!(ver_j["data"]["dns_status"], "pending");
+        assert!(ver_j["data"]["domain"]["last_verified_at"].is_i64());
+
+        // 5. Remove primary domain -> remaining domain auto-promoted and removed origin rejected by CORS
+        let del = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/api/v1/workspaces/{ws_id}/domains/{d2_id}"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del.status(), StatusCode::NO_CONTENT);
+
+        let removed_pre = mcp_app
+            .oneshot(
+                Request::builder()
+                    .method(Method::OPTIONS)
+                    .uri("/mcp")
+                    .header("origin", "https://two.test.invalid")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(removed_pre.status(), StatusCode::FORBIDDEN);
+
+        // 6. GET domains & history reflect final state
+        let list = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/v1/workspaces/{ws_id}/domains"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list.status(), StatusCode::OK);
+        let list_j = read_json(list).await;
+        assert_eq!(list_j["data"].as_array().unwrap().len(), 1);
+        assert_eq!(list_j["data"][0]["id"], d1_id);
+        assert_eq!(list_j["data"][0]["is_primary"], true);
+
+        let hist = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/v1/workspaces/{ws_id}/domains/history"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hist.status(), StatusCode::OK);
+        let hist_j = read_json(hist).await;
+        assert!(hist_j["data"].as_array().unwrap().len() >= 5);
 
         std::fs::remove_dir_all(&dir).ok();
     }

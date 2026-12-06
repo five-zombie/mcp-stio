@@ -548,6 +548,84 @@ impl TunnelSupervisor {
         })
     }
 
+    /// Verify DNS & public health for a specific domain entry in `workspace_domains` (F19: T-19.1).
+    pub fn verify_domain(
+        &self,
+        state: &SharedState,
+        workspace_id: &str,
+        domain_id: &str,
+        now: i64,
+    ) -> Result<(tunnels::WorkspaceDomain, VerifyOutcome), TunnelActionError> {
+        let (dom, cfg_opt) = {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            let dom = tunnels::get_domain(db.conn(), workspace_id, domain_id)
+                .map_err(|e| TunnelActionError::new("db_error", e.to_string()))?
+                .ok_or_else(|| TunnelActionError::new("not_found", "workspace domain not found"))?;
+            let cfg = tunnels::get_config(db.conn(), workspace_id).ok().flatten();
+            (dom, cfg)
+        };
+
+        let mut synth_cfg = cfg_opt.unwrap_or(TunnelConfig {
+            workspace_id: workspace_id.to_string(),
+            provider: "external".to_string(),
+            hostname: Some(dom.hostname.clone()),
+            public_url: Some(dom.public_url.clone()),
+            command: None,
+            auto_start: false,
+            health_path: "/health".to_string(),
+            trusted_proxy_cidrs_json: "[]".to_string(),
+            verify_public_url: false,
+            cf_access_team_domain: None,
+            cf_access_aud: None,
+            cf_access_jwks_url: None,
+            updated_at: now,
+        });
+        synth_cfg.hostname = Some(dom.hostname.clone());
+        synth_cfg.public_url = Some(dom.public_url.clone());
+
+        let instructions = dns_instructions(&synth_cfg);
+        let (dns_status, resolved_ips) = check_dns_status(&dom.hostname);
+        let (public_reachable, health_status, health_detail) = if dns_status == "active" {
+            let check_url = format!(
+                "{}{}",
+                dom.public_url.trim_end_matches('/'),
+                synth_cfg.health_path
+            );
+            probe_public_health(&check_url)
+        } else {
+            (
+                None,
+                "skipped".to_string(),
+                "waiting for DNS to resolve before healthcheck".to_string(),
+            )
+        };
+
+        let updated = {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            tunnels::update_domain_verification(
+                db.conn(),
+                workspace_id,
+                domain_id,
+                &dns_status,
+                &health_detail,
+                now,
+            )
+            .map_err(|e| TunnelActionError::new("db_error", e.to_string()))?
+        };
+
+        Ok((
+            updated,
+            VerifyOutcome {
+                dns_status,
+                resolved_ips,
+                public_reachable,
+                health_status,
+                health_detail,
+                instructions,
+            },
+        ))
+    }
+
     fn write_runtime(&self, state: &SharedState, rt: TunnelRuntime) {
         let db = mcp_studio_core::lock(&state.runtime.db);
         if let Err(e) = tunnels::upsert_runtime(db.conn(), &rt) {

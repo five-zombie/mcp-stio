@@ -95,6 +95,18 @@ pub fn evaluate_cors(
     extra_allowed_headers: &[String],
     is_preflight: bool,
 ) -> CorsDecision {
+    let urls: Vec<String> = public_url.into_iter().map(str::to_string).collect();
+    evaluate_cors_with_public_urls(cfg, origin, &urls, extra_allowed_headers, is_preflight)
+}
+
+/// Evaluate the `Origin` header against multiple active workspace public URLs (F19: T-19.1).
+pub fn evaluate_cors_with_public_urls(
+    cfg: &CorsConfig,
+    origin: Option<&str>,
+    public_urls: &[String],
+    extra_allowed_headers: &[String],
+    is_preflight: bool,
+) -> CorsDecision {
     // No Origin header (e.g. non-browser client / curl) → not a browser CORS request.
     let Some(raw_origin) = origin.map(str::trim).filter(|s| !s.is_empty()) else {
         return CorsDecision {
@@ -119,15 +131,16 @@ pub fn evaluate_cors(
         "auto" => {
             if !cfg.allow_public_url {
                 (false, None)
-            } else if let Some(pub_origin) = public_url.and_then(extract_origin) {
-                if origin_norm.eq_ignore_ascii_case(&pub_origin) {
+            } else {
+                let matched = public_urls
+                    .iter()
+                    .filter_map(|u| extract_origin(u))
+                    .any(|pub_origin| origin_norm.eq_ignore_ascii_case(&pub_origin));
+                if matched {
                     (true, Some(origin_norm.to_string()))
                 } else {
                     (false, None)
                 }
-            } else {
-                // Auto mode is effectively off when public_url is empty.
-                (false, None)
             }
         }
         "custom" => {
@@ -470,5 +483,50 @@ mod tests {
         );
         assert_eq!(untrusted.proto, None);
         assert_eq!(untrusted.host, None);
+    }
+
+    #[test]
+    fn cors_auto_allows_multiple_active_domains() {
+        let cfg = CorsConfig::default();
+        let urls = vec![
+            "https://primary.test.invalid".to_string(),
+            "https://alias.test.invalid".to_string(),
+        ];
+
+        let d1 = evaluate_cors_with_public_urls(
+            &cfg,
+            Some("https://primary.test.invalid"),
+            &urls,
+            &[],
+            true,
+        );
+        assert!(d1.allowed);
+        assert!(d1.headers.iter().any(
+            |(k, v)| k == "Access-Control-Allow-Origin" && v == "https://primary.test.invalid"
+        ));
+
+        let d2 = evaluate_cors_with_public_urls(
+            &cfg,
+            Some("https://alias.test.invalid"),
+            &urls,
+            &[],
+            true,
+        );
+        assert!(d2.allowed);
+        assert!(
+            d2.headers
+                .iter()
+                .any(|(k, v)| k == "Access-Control-Allow-Origin"
+                    && v == "https://alias.test.invalid")
+        );
+
+        let d3 = evaluate_cors_with_public_urls(
+            &cfg,
+            Some("https://foreign.test.invalid"),
+            &urls,
+            &[],
+            true,
+        );
+        assert!(!d3.allowed);
     }
 }

@@ -698,12 +698,9 @@ fn evaluate_workspace_cors(
     is_preflight: bool,
 ) -> mcp_studio_core::cors::CorsDecision {
     let origin = headers.get("origin").and_then(|v| v.to_str().ok());
-    let (cors_cfg, req_headers, public_url) = {
+    let (cors_cfg, req_headers, public_urls) = {
         let db = mcp_studio_core::lock(&runtime.db);
         let ws = mcp_studio_storage::workspaces::get(db.conn(), workspace_id)
-            .ok()
-            .flatten();
-        let tunnel = mcp_studio_storage::tunnels::get_config(db.conn(), workspace_id)
             .ok()
             .flatten();
         let cfg = ws
@@ -714,13 +711,15 @@ fn evaluate_workspace_cors(
             .as_ref()
             .and_then(|w| serde_json::from_str(&w.require_headers_json).ok())
             .unwrap_or_default();
-        let pub_u = tunnel.and_then(|t| t.public_url);
-        (cfg, req_h, pub_u)
+        let pub_urls =
+            mcp_studio_storage::tunnels::list_active_public_urls(db.conn(), workspace_id)
+                .unwrap_or_default();
+        (cfg, req_h, pub_urls)
     };
-    mcp_studio_core::cors::evaluate_cors(
+    mcp_studio_core::cors::evaluate_cors_with_public_urls(
         &cors_cfg,
         origin,
-        public_url.as_deref(),
+        &public_urls,
         &req_headers,
         is_preflight,
     )

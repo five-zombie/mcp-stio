@@ -52,6 +52,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "webhooks",
         sql: include_str!("migrations/0008_webhooks.sql"),
     },
+    Migration {
+        version: 9,
+        name: "workspace_domains",
+        sql: include_str!("migrations/0009_workspace_domains.sql"),
+    },
 ];
 
 pub struct Migration {

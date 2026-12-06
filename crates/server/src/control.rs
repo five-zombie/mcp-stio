@@ -440,6 +440,27 @@ pub fn router(state: SharedState) -> Router {
             "/api/v1/workspaces/{id}/tunnel/verify",
             post(crate::tunnel_api::tunnel_verify),
         )
+        // F19 (T-19.1) — multi-domain per workspace & domain history
+        .route(
+            "/api/v1/workspaces/{id}/domains",
+            get(crate::tunnel_api::domains_list).post(crate::tunnel_api::domains_add),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/domains/history",
+            get(crate::tunnel_api::domains_history),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/domains/{domain_id}",
+            delete(crate::tunnel_api::domains_delete),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/domains/{domain_id}/primary",
+            post(crate::tunnel_api::domains_promote_primary),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/domains/{domain_id}/verify",
+            post(crate::tunnel_api::domains_verify),
+        )
         // F6 — upstream connections / proxy gateway (T-6.1–T-6.9)
         .route(
             "/api/v1/workspaces/{id}/connections",
