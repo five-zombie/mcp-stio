@@ -1623,6 +1623,7 @@ dependencies = [
  "mcp-studio-core",
  "mcp-studio-storage",
  "rand 0.9.5",
+ "regex",
  "ring",
  "rusqlite",
  "rustls",

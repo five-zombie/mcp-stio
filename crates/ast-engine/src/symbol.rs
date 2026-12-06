@@ -159,6 +159,8 @@ pub enum AstError {
     ParseFailed,
     /// Mandatory external symbol source (`knl-view`) is not installed or unreachable.
     ExternalUnavailable(String),
+    /// Invalid tree-sitter S-expression query or target capture specification.
+    Query(String),
 }
 
 impl std::fmt::Display for AstError {
@@ -169,6 +171,7 @@ impl std::fmt::Display for AstError {
             AstError::ExternalUnavailable(m) => {
                 write!(f, "external symbol source unavailable: {m}")
             }
+            AstError::Query(m) => write!(f, "invalid AST query: {m}"),
         }
     }
 }

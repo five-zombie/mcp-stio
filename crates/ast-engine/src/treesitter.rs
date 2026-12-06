@@ -6,7 +6,8 @@
 //! already serializes tool dispatch through `Mutex<Db>`, so no shared parser
 //! state needs protection.
 
-use tree_sitter::{Language, Node, Parser, Tree};
+use std::collections::BTreeMap;
+use tree_sitter::{Language, Node, Parser, Query, QueryCursor, StreamingIterator, Tree};
 
 use crate::contract::canonical_signature_in;
 use crate::source::SymbolSource;
@@ -1300,6 +1301,204 @@ fn first_syntax_error(node: Node<'_>) -> Option<SyntaxError> {
         }
     }
     None
+}
+
+// ------------------------------------------------ Declarative AST transform (`AUD-16`)
+
+/// Single planned replacement produced by [`ast_transform_in`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AstTransformMatch {
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub original: String,
+    pub replacement: String,
+    pub captures: BTreeMap<String, String>,
+}
+
+/// Render a replacement template substituting `@capture` and `@{capture}` from `captures`.
+/// Use `@@` for a literal `@`. Unknown `@tokens` (e.g. decorators) are preserved verbatim.
+pub fn render_capture_template(template: &str, captures: &BTreeMap<String, String>) -> String {
+    let bytes = template.as_bytes();
+    let mut out = String::with_capacity(template.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'@' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'@' {
+                out.push('@');
+                i += 2;
+                continue;
+            }
+            if i + 1 < bytes.len()
+                && bytes[i + 1] == b'{'
+                && let Some(rel_end) = template[i + 2..].find('}')
+            {
+                let name = &template[i + 2..i + 2 + rel_end];
+                if let Some(val) = captures.get(name) {
+                    out.push_str(val);
+                } else {
+                    out.push_str(&template[i..i + 3 + rel_end]);
+                }
+                i += 3 + rel_end;
+                continue;
+            }
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] == b'.')
+            {
+                end += 1;
+            }
+            if end > start {
+                let name = &template[start..end];
+                if let Some(val) = captures.get(name) {
+                    out.push_str(val);
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        if let Some(ch) = template[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Run a tree-sitter S-expression `query_src` against `source` in `lang` and plan
+/// non-overlapping replacements rendered from `replacement_template`.
+///
+/// - `target_capture`: capture name (with or without leading `@`) whose span is replaced.
+///   When `None`, prefers `@target`, then a single capture, otherwise the outermost span of
+///   all captures in each match.
+/// - `predicate`: filter callback receiving the captured name->text map for each match.
+/// - `max_matches`: upper bound on returned matches (`0` means unbounded).
+pub fn ast_transform_in<F>(
+    source: &str,
+    query_src: &str,
+    replacement_template: &str,
+    target_capture: Option<&str>,
+    mut predicate: F,
+    max_matches: usize,
+    lang: AstLanguage,
+) -> Result<Vec<AstTransformMatch>, AstError>
+where
+    F: FnMut(&BTreeMap<String, String>) -> bool,
+{
+    let ts_lang = ts_language(lang);
+    let query = Query::new(&ts_lang, query_src).map_err(|e| AstError::Query(e.to_string()))?;
+    let capture_names = query.capture_names();
+
+    let explicit_target_idx: Option<u32> = if let Some(raw_name) = target_capture {
+        let clean = raw_name.trim().trim_start_matches('@');
+        if clean.is_empty() {
+            None
+        } else {
+            let idx = query.capture_index_for_name(clean).ok_or_else(|| {
+                AstError::Query(format!("target_capture '@{clean}' is not present in query"))
+            })?;
+            Some(idx)
+        }
+    } else if let Some(idx) = query.capture_index_for_name("target") {
+        Some(idx)
+    } else if capture_names.len() == 1 {
+        Some(0)
+    } else {
+        None
+    };
+
+    let tree = parse_in(source, lang)?;
+    let mut cursor = QueryCursor::new();
+    let mut matches = cursor.matches(&query, tree.root_node(), source.as_bytes());
+    let mut candidates: Vec<AstTransformMatch> = Vec::new();
+
+    while let Some(m) = matches.next() {
+        if m.captures().is_empty() {
+            continue;
+        }
+        let mut cap_map: BTreeMap<String, String> = BTreeMap::new();
+        let mut target_node: Option<Node<'_>> = None;
+        let mut span_start = usize::MAX;
+        let mut span_end = 0usize;
+        let mut span_start_row = usize::MAX;
+        let mut span_end_row = 0usize;
+
+        for cap in m.captures() {
+            let Some(cname) = capture_names.get(cap.index as usize) else {
+                continue;
+            };
+            let node = cap.node;
+            let text = node_text(node, source).to_string();
+            cap_map.entry((*cname).to_string()).or_insert(text);
+
+            if explicit_target_idx == Some(cap.index) && target_node.is_none() {
+                target_node = Some(node);
+            }
+            if node.start_byte() < span_start {
+                span_start = node.start_byte();
+                span_start_row = node.start_position().row;
+            }
+            if node.end_byte() > span_end {
+                span_end = node.end_byte();
+                span_end_row = node.end_position().row;
+            }
+        }
+
+        let (start_byte, end_byte, start_line, end_line) = if let Some(node) = target_node {
+            (
+                node.start_byte(),
+                node.end_byte(),
+                node.start_position().row + 1,
+                node.end_position().row + 1,
+            )
+        } else if explicit_target_idx.is_some() {
+            continue;
+        } else if span_start <= span_end && span_start < usize::MAX {
+            (span_start, span_end, span_start_row + 1, span_end_row + 1)
+        } else {
+            continue;
+        };
+
+        if !predicate(&cap_map) {
+            continue;
+        }
+
+        let original = source.get(start_byte..end_byte).unwrap_or("").to_string();
+        let replacement = render_capture_template(replacement_template, &cap_map);
+        candidates.push(AstTransformMatch {
+            start_byte,
+            end_byte,
+            start_line,
+            end_line,
+            original,
+            replacement,
+            captures: cap_map,
+        });
+    }
+
+    // Deterministic non-overlapping selection: prefer earlier start, then wider outer span.
+    candidates.sort_by(|a, b| {
+        a.start_byte
+            .cmp(&b.start_byte)
+            .then_with(|| b.end_byte.cmp(&a.end_byte))
+    });
+    let mut selected: Vec<AstTransformMatch> = Vec::with_capacity(candidates.len());
+    let mut last_end = 0usize;
+    for cand in candidates {
+        if !selected.is_empty() && cand.start_byte < last_end {
+            continue;
+        }
+        last_end = cand.end_byte;
+        selected.push(cand);
+        if max_matches > 0 && selected.len() >= max_matches {
+            break;
+        }
+    }
+    Ok(selected)
 }
 
 /// Public contract hash for a single Rust symbol (D24 #3), distinguishing

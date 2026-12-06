@@ -14,7 +14,9 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-use mcp_studio_ast_engine::AstLanguage;
+use mcp_studio_ast_engine::{
+    AstLanguage, AstTransformMatch, ast_transform_in, enclosing_symbol_in,
+};
 use mcp_studio_core::editor::buffer::{BufferConfig, BufferStore, DirTrunk};
 use mcp_studio_core::editor::commit::{CommitOutcome, CommitPipeline, CommitRequest, LineEnding};
 use mcp_studio_core::editor::preflight::syntax_preflight_in;
@@ -793,6 +795,138 @@ impl VirtualEditorManager {
         let target_bytes = sess.base_trunk.len();
         sess.edits.extend(planned);
         Ok((sess.edits.len(), patch_bytes, target_bytes))
+    }
+
+    /// Apply a declarative tree-sitter AST query transform (`symbol.transform`, `AUD-16`)
+    /// directly onto an open virtual buffer or CoW branch, enforcing `D31` manifest bounds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_ast_transform<F>(
+        &mut self,
+        workspace_id: &str,
+        ticket_id: &str,
+        branch: Option<&str>,
+        rel_path: &str,
+        query_src: &str,
+        replacement_template: &str,
+        target_capture: Option<&str>,
+        predicate: F,
+        max_matches: usize,
+        now_ms: i64,
+    ) -> Result<(Vec<AstTransformMatch>, usize, usize, usize), String>
+    where
+        F: FnMut(&std::collections::BTreeMap<String, String>) -> bool,
+    {
+        let branch_name = match branch {
+            Some(b) if !b.trim().is_empty() => Some(validate_branch_name(b)?),
+            _ => None,
+        };
+        let ws = self
+            .workspaces
+            .get_mut(workspace_id)
+            .ok_or_else(|| "no open buffer for this workspace".to_string())?;
+        let (store_id, sess) = match &branch_name {
+            Some(b) => (
+                branch_store_id(ticket_id, rel_path, b),
+                ws.branches
+                    .get_mut(&(ticket_id.to_string(), rel_path.to_string(), b.clone()))
+                    .ok_or_else(|| {
+                        format!("branch '{b}' not found for ticket '{ticket_id}' on '{rel_path}'")
+                    })?,
+            ),
+            None => (
+                session_store_id(ticket_id, rel_path),
+                ws.sessions
+                    .get_mut(&(ticket_id.to_string(), rel_path.to_string()))
+                    .ok_or_else(|| {
+                        format!("no open buffer for ticket '{ticket_id}' on '{rel_path}'")
+                    })?,
+            ),
+        };
+        if sess.frozen {
+            return Err("buffer is frozen because ticket is pending".to_string());
+        }
+        if sess.staged_delete {
+            return Err(format!(
+                "file '{rel_path}' is marked for whole-file deletion and cannot accept AST transforms"
+            ));
+        }
+
+        let current_bytes = ws
+            .store
+            .preview(&store_id, rel_path)
+            .map_err(|e| format!("buffer read failed: {e}"))?;
+        let current_str = String::from_utf8(current_bytes)
+            .map_err(|_| "file is not valid UTF-8 for AST transform".to_string())?;
+        let lang = AstLanguage::from_path(rel_path)
+            .ok_or_else(|| format!("unsupported AST language for '{rel_path}'"))?;
+
+        let matches = ast_transform_in(
+            &current_str,
+            query_src,
+            replacement_template,
+            target_capture,
+            predicate,
+            max_matches,
+            lang,
+        )
+        .map_err(|e| e.to_string())?;
+
+        if matches.is_empty() {
+            return Ok((Vec::new(), sess.edits.len(), 0, sess.base_trunk.len()));
+        }
+
+        let whole_file = sess.has_whole_file_write();
+        let allowed_syms: Vec<String> = sess
+            .allowed_update_symbols()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+
+        let mut planned: Vec<BlockEdit> = Vec::with_capacity(matches.len());
+        for m in &matches {
+            let enclosing = enclosing_symbol_in(&current_str, m.start_byte, lang)
+                .ok()
+                .flatten()
+                .map(|s| s.name);
+            if !whole_file {
+                let Some(ref sym_name) = enclosing else {
+                    return Err(format!(
+                        "AST transform match at byte [{}..{}] on '{rel_path}' is outside ticket manifest update symbols ({allowed_syms:?})",
+                        m.start_byte, m.end_byte
+                    ));
+                };
+                if !allowed_syms.iter().any(|a| a == sym_name) {
+                    return Err(format!(
+                        "AST transform match inside symbol '{sym_name}' on '{rel_path}' is outside ticket manifest update symbols ({allowed_syms:?})"
+                    ));
+                }
+            }
+            let block = match enclosing {
+                Some(sym) => format!("sym::{sym}"),
+                None => format!("transform:{}:{}", m.start_byte, m.end_byte),
+            };
+            planned.push(BlockEdit {
+                ticket_id: ticket_id.to_string(),
+                block,
+                start: m.start_byte,
+                end: m.end_byte,
+                replacement: m.replacement.clone(),
+            });
+        }
+
+        ws.store.tick(now_ms);
+        let mut sorted = planned.clone();
+        sorted.sort_by_key(|a| std::cmp::Reverse(a.start));
+        let mut patch_bytes = 0usize;
+        for e in &sorted {
+            patch_bytes = patch_bytes.saturating_add(e.replacement.len());
+            ws.store
+                .patch(&store_id, rel_path, e.start, e.end, &e.replacement)
+                .map_err(|err| format!("buffer patch failed: {err}"))?;
+        }
+        let target_bytes = sess.base_trunk.len();
+        sess.edits.extend(planned);
+        Ok((matches, sess.edits.len(), patch_bytes, target_bytes))
     }
 
     /// Materialize current buffer (or CoW branch) contents without touching disk.

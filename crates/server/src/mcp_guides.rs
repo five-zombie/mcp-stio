@@ -816,6 +816,70 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
             ],
             &["ticket_id", "path", "symbol"],
         ),
+        "symbol.transform" => schema_with(
+            session_prop,
+            vec![
+                (
+                    "query",
+                    s(
+                        "Tree-sitter S-expression query with named captures (e.g. '(function_item (visibility_modifier) name: (identifier) @name) @target').",
+                    ),
+                ),
+                (
+                    "replacement",
+                    s("Replacement template supporting @capture, @{capture}, and @@ (literal @)."),
+                ),
+                (
+                    "target_capture",
+                    s(
+                        "Optional capture name whose span is replaced (default 'target', single capture, or outermost match span).",
+                    ),
+                ),
+                (
+                    "where",
+                    json!({
+                        "type": "object",
+                        "description": "Optional capture predicate map ({ capture_name: literal | { eq, ne, contains, regex, in, gt, gte, lt, lte, exists } })."
+                    }),
+                ),
+                (
+                    "preview",
+                    b(
+                        "When true, performs a dry-run across `path` or all matching workspace files (reporting preflight_ok & out_of_manifest_files) without mutating buffers.",
+                    ),
+                ),
+                (
+                    "ticket_id",
+                    s(
+                        "Claimed ticket ID (required when preview is false; optional in preview=true to check manifest coverage).",
+                    ),
+                ),
+                (
+                    "path",
+                    s(
+                        "File path (required when preview is false; optional in preview=true to scope preview to one file).",
+                    ),
+                ),
+                (
+                    "language",
+                    s(
+                        "Optional language filter for workspace-wide preview (rust, typescript, tsx, javascript, python, go, gdscript).",
+                    ),
+                ),
+                (
+                    "path_prefix",
+                    s(
+                        "Optional relative path prefix filter for workspace-wide preview (e.g. 'src/').",
+                    ),
+                ),
+                (
+                    "max_matches",
+                    json!({ "type": "integer", "minimum": 1, "maximum": 256, "description": "Optional cap on applied/previewed matches per file (default 128)." }),
+                ),
+                ("branch", s("Optional CoW branch name.")),
+            ],
+            &["query", "replacement"],
+        ),
         "batch.exec" => schema_with(
             session_prop,
             vec![
@@ -838,6 +902,21 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
                     json!({ "type": "array", "items": { "type": "string" }, "description": "Optional field paths (e.g. ['definitions[].path', 'total']) to project from the final result." }),
                 ),
                 (
+                    "aggregate",
+                    json!({
+                        "type": "object",
+                        "description": "Optional server-side aggregation ({ field, op: 'count'|'group_by'|'distinct'|'sort_by'|'pluck', by, order, mode, limit }) applied to the final result.",
+                        "properties": {
+                            "field": s("Array field path when the input result is an object."),
+                            "op": json!({ "type": "string", "enum": ["count", "group_by", "distinct", "sort_by", "pluck"] }),
+                            "by": s("Field path (supports nested dot-paths) used by group_by, distinct, sort_by, or pluck."),
+                            "order": json!({ "type": "string", "enum": ["asc", "desc"] }),
+                            "mode": json!({ "type": "string", "enum": ["count", "items"] }),
+                            "limit": json!({ "type": "integer", "minimum": 1 })
+                        }
+                    }),
+                ),
+                (
                     "steps",
                     json!({
                         "type": "array",
@@ -848,17 +927,29 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
                             "properties": {
                                 "id": s("Optional step identifier referenced by later steps as $step.<id>.<field_path>."),
                                 "name": s("MCP tool name to invoke."),
-                                "arguments": json!({ "type": "object", "description": "Tool arguments object; supports $step.<id>.<field_path>, $prev.<field_path>, and ${step.<id>.<field_path>} interpolation." }),
+                                "when": json!({
+                                    "type": "object",
+                                    "description": "Optional conditional predicate ({ ref, eq, ne, gt, gte, lt, lte, contains, regex, in, exists, truthy, all, any, not }). Skips step when false."
+                                }),
+                                "for_each": json!({
+                                    "description": "Optional array or $step.<id>.<path> / $prev reference (max 64 items) to fan out this step across each item via $item / $index."
+                                }),
+                                "as": s("Optional loop item variable name for for_each (default 'item', referenced as $item.<path>)."),
+                                "arguments": json!({ "type": "object", "description": "Tool arguments object; supports $step.<id>.<field_path>, $prev.<field_path>, $item.<field_path>, and ${...} interpolation." }),
                                 "filter": json!({
                                     "type": "object",
-                                    "description": "Optional array filter ({ field, where, limit }) applied to the step output.",
+                                    "description": "Optional array filter ({ field, where, limit }) supporting nested dot-paths and operators eq, ne, contains, regex, in, gt, gte, lt, lte, exists.",
                                     "properties": {
                                         "field": s("Array field name in step output."),
-                                        "where": json!({ "type": "object", "description": "Equality or { contains } match map." }),
+                                        "where": json!({ "type": "object", "description": "Map of field path to literal value or operator object ({ eq, ne, contains, regex, in, gt, gte, lt, lte, exists })." }),
                                         "limit": json!({ "type": "integer", "minimum": 1 })
                                     }
                                 }),
-                                "project": json!({ "type": "array", "items": { "type": "string" }, "description": "Optional field paths to project from this step's output before piping/returning." })
+                                "project": json!({ "type": "array", "items": { "type": "string" }, "description": "Optional field paths to project from this step's output before piping/returning." }),
+                                "aggregate": json!({
+                                    "type": "object",
+                                    "description": "Optional server-side aggregation ({ field, op: 'count'|'group_by'|'distinct'|'sort_by'|'pluck', by, order, mode, limit }) to compact step output."
+                                })
                             },
                             "required": ["name"]
                         }
