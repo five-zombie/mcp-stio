@@ -77,6 +77,8 @@ pub enum CliCommand {
     ResetDevDb,
     Backup { path: PathBuf },
     Restore { path: PathBuf },
+    WorkspaceSyncExport { slug: String },
+    WorkspaceSyncApply { slug: String },
 }
 
 #[derive(Debug, Clone)]
@@ -226,6 +228,10 @@ Options:
   --reset-dev-db             drop local SQLite dev DB and re-initialize clean v1 schema
   --backup <dir>             create a consistent SQLite + non-secret config backup bundle
   --restore <dir>            validate and restore a backup bundle into data_dir
+  --workspace-sync-export <slug>
+                             export workspace config to <project_dir>/mcp-studio.workspace.json
+  --workspace-sync-apply <slug>
+                             apply <project_dir>/mcp-studio.workspace.json into workspace DB
   -h, --help                 show help
 
 Env: MCP_STUDIO_CONTROL_PLANE_HOST/PORT, MCP_STUDIO_DATA_DIR,
@@ -641,6 +647,14 @@ fn apply_cli(cfg: &mut Config, args: &[String], diag: &mut Diag) -> Result<(), L
                     path: PathBuf::from(p),
                 };
             }
+            "--workspace-sync-export" => {
+                let slug = value(&mut i, "--workspace-sync-export")?;
+                cfg.command = CliCommand::WorkspaceSyncExport { slug };
+            }
+            "--workspace-sync-apply" => {
+                let slug = value(&mut i, "--workspace-sync-apply")?;
+                cfg.command = CliCommand::WorkspaceSyncApply { slug };
+            }
             other => {
                 diag.set(format!("CLI: unknown option '{other}'"));
                 return Err(LoadError::Invalid);
@@ -1041,6 +1055,18 @@ mod tests {
             load_ok(&["--restore", "/tmp/b1"], &env, &mut diag).command,
             CliCommand::Restore {
                 path: PathBuf::from("/tmp/b1")
+            }
+        );
+        assert_eq!(
+            load_ok(&["--workspace-sync-export", "alpha"], &env, &mut diag).command,
+            CliCommand::WorkspaceSyncExport {
+                slug: "alpha".into()
+            }
+        );
+        assert_eq!(
+            load_ok(&["--workspace-sync-apply", "alpha"], &env, &mut diag).command,
+            CliCommand::WorkspaceSyncApply {
+                slug: "alpha".into()
             }
         );
     }

@@ -337,6 +337,19 @@ pub fn router(state: SharedState) -> Router {
             "/api/v1/workspaces/{id}/portable-bundle",
             get(crate::workspaces_api::workspaces_portable_bundle),
         )
+        // F19 (T-19.4) — Config-as-Code sync (mcp-studio.workspace.json)
+        .route(
+            "/api/v1/workspaces/{id}/config-sync/diff",
+            get(crate::workspaces_api::workspaces_config_sync_diff),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/config-sync/export",
+            post(crate::workspaces_api::workspaces_config_sync_export),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/config-sync/apply",
+            post(crate::workspaces_api::workspaces_config_sync_apply),
+        )
         // F4b — workspace CRUD, lifecycle, port check, clone, export, operations (T-4.3–T-4.5, T-4.14)
         .route(
             "/api/v1/workspaces",
@@ -3178,6 +3191,10 @@ impl ApiError {
             message,
             retry_after: None,
         }
+    }
+
+    pub fn message(&self) -> &'static str {
+        self.message
     }
 
     fn with_retry_after(mut self, secs: i64) -> ApiError {

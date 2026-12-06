@@ -218,6 +218,26 @@ async fn run(cfg: config::Config, env: EnvLookup) {
             );
             return;
         }
+        config::CliCommand::WorkspaceSyncExport { slug } => {
+            run_workspace_sync_export_cli(
+                &database,
+                slug,
+                &cfg.trusted_dir_projects,
+                started_at,
+                &logger,
+            );
+            return;
+        }
+        config::CliCommand::WorkspaceSyncApply { slug } => {
+            run_workspace_sync_apply_cli(
+                &database,
+                slug,
+                &cfg.trusted_dir_projects,
+                started_at,
+                &logger,
+            );
+            return;
+        }
     }
 
     // master key (the value is NEVER logged)
@@ -737,6 +757,130 @@ fn run_restore_cli(
         }
         Err(e) => {
             logger.error("restore failed", &[field("error", &e.to_string())]);
+            std::process::exit(2);
+        }
+    }
+}
+
+fn run_workspace_sync_export_cli(
+    database: &db::Db,
+    slug: &str,
+    trusted_dirs: &[std::path::PathBuf],
+    now: i64,
+    logger: &Logger,
+) {
+    let ws = match mcp_studio_storage::workspaces::get_by_slug(database.conn(), slug) {
+        Ok(Some(ws)) => ws,
+        Ok(None) => {
+            logger.error("workspace not found", &[field("slug", slug)]);
+            std::process::exit(2);
+        }
+        Err(e) => {
+            logger.error(
+                "failed to query workspace",
+                &[field("slug", slug), field("error", &e.to_string())],
+            );
+            std::process::exit(2);
+        }
+    };
+    match workspaces_api::export_workspace_config_to_disk(database.conn(), &ws.id, trusted_dirs) {
+        Ok((path, _)) => {
+            if let Err(e) = mcp_studio_storage::accounts::insert_audit(
+                database.conn(),
+                "cli",
+                None,
+                "workspace.config_sync.export",
+                Some("workspace"),
+                Some(&ws.id),
+                None,
+                &format!(r#"{{"slug":"{}"}}"#, ws.slug),
+                now,
+            ) {
+                logger.warn(
+                    "failed to write config-sync export audit entry",
+                    &[field("error", &e.to_string())],
+                );
+            }
+            logger.info(
+                "workspace config exported",
+                &[
+                    field("slug", &ws.slug),
+                    field("file_path", &path.to_string_lossy()),
+                ],
+            );
+        }
+        Err(e) => {
+            logger.error(
+                "workspace config export failed",
+                &[field("slug", &ws.slug), field("error", e.message())],
+            );
+            std::process::exit(2);
+        }
+    }
+}
+
+fn run_workspace_sync_apply_cli(
+    database: &db::Db,
+    slug: &str,
+    trusted_dirs: &[std::path::PathBuf],
+    now: i64,
+    logger: &Logger,
+) {
+    let ws = match mcp_studio_storage::workspaces::get_by_slug(database.conn(), slug) {
+        Ok(Some(ws)) => ws,
+        Ok(None) => {
+            logger.error("workspace not found", &[field("slug", slug)]);
+            std::process::exit(2);
+        }
+        Err(e) => {
+            logger.error(
+                "failed to query workspace",
+                &[field("slug", slug), field("error", &e.to_string())],
+            );
+            std::process::exit(2);
+        }
+    };
+    match workspaces_api::apply_workspace_config_from_disk(
+        database.conn(),
+        &ws.id,
+        trusted_dirs,
+        now,
+    ) {
+        Ok((path, changes, _)) => {
+            if let Err(e) = mcp_studio_storage::accounts::insert_audit(
+                database.conn(),
+                "cli",
+                None,
+                "workspace.config_sync.apply",
+                Some("workspace"),
+                Some(&ws.id),
+                None,
+                &format!(
+                    r#"{{"slug":"{}","changed_fields":{}}}"#,
+                    ws.slug,
+                    changes.len()
+                ),
+                now,
+            ) {
+                logger.warn(
+                    "failed to write config-sync apply audit entry",
+                    &[field("error", &e.to_string())],
+                );
+            }
+            logger.info(
+                "workspace config applied",
+                &[
+                    field("slug", &ws.slug),
+                    field("file_path", &path.to_string_lossy()),
+                    int_field("changed_fields", changes.len() as i64),
+                ],
+            );
+        }
+        Err(e) => {
+            logger.error(
+                "workspace config apply failed",
+                &[field("slug", &ws.slug), field("error", e.message())],
+            );
             std::process::exit(2);
         }
     }

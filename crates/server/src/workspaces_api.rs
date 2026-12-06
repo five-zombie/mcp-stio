@@ -5,7 +5,7 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::control::{ApiError, ApiJson, audit_conn_target, now_ms, require_csrf, session_from};
@@ -943,6 +943,550 @@ pub async fn workspaces_export(
             "response_headers": resp_headers,
             "require_headers": req_headers,
             "cors": cors,
+        }
+    }))
+    .into_response())
+}
+
+// ---------------------------------------------------------------------------
+// Config-as-Code Sync (`mcp-studio.workspace.json`, F19: T-19.4)
+// ---------------------------------------------------------------------------
+
+pub const WORKSPACE_CONFIG_FILENAME: &str = "mcp-studio.workspace.json";
+pub const WORKSPACE_CONFIG_FORMAT_VERSION: u32 = 1;
+
+fn default_ws_config_version() -> u32 {
+    WORKSPACE_CONFIG_FORMAT_VERSION
+}
+fn default_ws_config_cors() -> Value {
+    json!({ "mode": "auto" })
+}
+fn default_ws_config_obj() -> Value {
+    json!({})
+}
+
+/// Declarative, non-secret workspace configuration stored in `<project_dir>/mcp-studio.workspace.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WorkspaceConfigFile {
+    #[serde(default = "default_ws_config_version")]
+    pub format_version: u32,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub mcp_name: String,
+    #[serde(default = "default_mcp_version")]
+    pub mcp_version: String,
+    #[serde(default)]
+    pub mcp_instructions: String,
+    #[serde(default = "default_symbol_source")]
+    pub symbol_source: String,
+    #[serde(default)]
+    pub require_plan_approval: bool,
+    #[serde(default)]
+    pub ignored_paths: Vec<String>,
+    #[serde(default = "default_ws_config_cors")]
+    pub cors: Value,
+    #[serde(default = "default_ws_config_obj")]
+    pub response_headers: Value,
+    #[serde(default)]
+    pub require_headers: Vec<String>,
+    #[serde(default)]
+    pub policy_dsl: mcp_studio_core::policy::PolicyRuleSet,
+    #[serde(default)]
+    pub quotas: mcp_studio_core::policy::WorkspaceQuotaConfig,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct ConfigSyncDiffEntry {
+    pub field: String,
+    pub current: Value,
+    pub incoming: Value,
+}
+
+pub fn build_workspace_config_file(
+    conn: &rusqlite::Connection,
+    workspace_id: &str,
+) -> Result<WorkspaceConfigFile, WorkspaceError> {
+    let bundle = workspaces::export_portable_bundle(conn, workspace_id)?;
+    Ok(WorkspaceConfigFile {
+        format_version: WORKSPACE_CONFIG_FORMAT_VERSION,
+        title: bundle.title,
+        description: bundle.description,
+        mcp_name: bundle.mcp_name,
+        mcp_version: bundle.mcp_version,
+        mcp_instructions: bundle.mcp_instructions,
+        symbol_source: bundle.symbol_source,
+        require_plan_approval: bundle.require_plan_approval,
+        ignored_paths: bundle.ignored_paths,
+        cors: bundle.cors,
+        response_headers: bundle.response_headers,
+        require_headers: bundle.require_headers,
+        policy_dsl: bundle.policy_dsl,
+        quotas: bundle.quotas,
+    })
+}
+
+pub fn compute_config_sync_diff(
+    current: &WorkspaceConfigFile,
+    incoming: &WorkspaceConfigFile,
+) -> Vec<ConfigSyncDiffEntry> {
+    let cur = serde_json::to_value(current).unwrap_or_else(|_| json!({}));
+    let inc = serde_json::to_value(incoming).unwrap_or_else(|_| json!({}));
+    let fields = [
+        "format_version",
+        "title",
+        "description",
+        "mcp_name",
+        "mcp_version",
+        "mcp_instructions",
+        "symbol_source",
+        "require_plan_approval",
+        "ignored_paths",
+        "cors",
+        "response_headers",
+        "require_headers",
+        "policy_dsl",
+        "quotas",
+    ];
+    let mut changes = Vec::new();
+    for field in fields {
+        let c = cur.get(field).cloned().unwrap_or(Value::Null);
+        let i = inc.get(field).cloned().unwrap_or(Value::Null);
+        if c != i {
+            changes.push(ConfigSyncDiffEntry {
+                field: field.to_string(),
+                current: c,
+                incoming: i,
+            });
+        }
+    }
+    changes
+}
+
+pub fn resolve_workspace_config_file_path(
+    project_dir: &str,
+    trusted_dirs: &[std::path::PathBuf],
+) -> Result<std::path::PathBuf, ApiError> {
+    let trimmed = project_dir.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_project_dir",
+            "workspace has no project_dir configured",
+        ));
+    }
+    let p = std::path::Path::new(trimmed);
+    let canon_dir = if !trusted_dirs.is_empty() {
+        mcp_studio_core::policy::validate_project_dir(p, trusted_dirs).map_err(|_| {
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "untrusted_project_dir",
+                "project_dir invalid or outside trusted_dir_projects",
+            )
+        })?
+    } else {
+        let c = std::fs::canonicalize(p).map_err(|_| {
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_project_dir",
+                "project_dir does not exist or is not accessible",
+            )
+        })?;
+        if !c.is_dir() {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_project_dir",
+                "project_dir is not a directory",
+            ));
+        }
+        c
+    };
+
+    let target = canon_dir.join(WORKSPACE_CONFIG_FILENAME);
+    if let Ok(meta) = std::fs::symlink_metadata(&target) {
+        if meta.file_type().is_symlink() {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "symlink_escape",
+                "mcp-studio.workspace.json must not be a symlink",
+            ));
+        }
+        if !meta.is_file() {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_config_file",
+                "mcp-studio.workspace.json must be a regular file",
+            ));
+        }
+        let canon_target = std::fs::canonicalize(&target).map_err(|_| {
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_config_file",
+                "failed to canonicalize mcp-studio.workspace.json",
+            )
+        })?;
+        if !canon_target.starts_with(&canon_dir) {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "symlink_escape",
+                "mcp-studio.workspace.json resolves outside project_dir",
+            ));
+        }
+    }
+    Ok(target)
+}
+
+pub fn read_workspace_config_from_disk(
+    target: &std::path::Path,
+) -> Result<WorkspaceConfigFile, ApiError> {
+    if !target.exists() {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "config_file_not_found",
+            "mcp-studio.workspace.json not found in project_dir",
+        ));
+    }
+    let raw_text = std::fs::read_to_string(target).map_err(|_| {
+        ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_config_file",
+            "failed to read mcp-studio.workspace.json",
+        )
+    })?;
+    let raw_val: Value = serde_json::from_str(&raw_text).map_err(|_| {
+        ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_config_file",
+            "mcp-studio.workspace.json is not valid JSON",
+        )
+    })?;
+    if !raw_val.is_object() {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_config_file",
+            "mcp-studio.workspace.json must be a JSON object",
+        ));
+    }
+    if contains_forbidden_secret_key(&raw_val) {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "secret_field_forbidden",
+            "mcp-studio.workspace.json must not contain secret, token, password, or key fields",
+        ));
+    }
+    let cfg: WorkspaceConfigFile = serde_json::from_value(raw_val).map_err(|_| {
+        ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_config_file",
+            "mcp-studio.workspace.json does not match workspace config schema",
+        )
+    })?;
+    if cfg.format_version != WORKSPACE_CONFIG_FORMAT_VERSION {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_config_file",
+            "unsupported mcp-studio.workspace.json format_version",
+        ));
+    }
+    cfg.policy_dsl.validate().map_err(|_| {
+        ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_policy",
+            "mcp-studio.workspace.json contains an invalid policy_dsl",
+        )
+    })?;
+    if !cfg.cors.is_object() || !cfg.response_headers.is_object() {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_config_file",
+            "cors and response_headers must be JSON objects",
+        ));
+    }
+    Ok(cfg)
+}
+
+pub fn export_workspace_config_to_disk(
+    conn: &rusqlite::Connection,
+    workspace_id: &str,
+    trusted_dirs: &[std::path::PathBuf],
+) -> Result<(std::path::PathBuf, WorkspaceConfigFile), ApiError> {
+    let ws = workspaces::get(conn, workspace_id)
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "database error",
+            )
+        })?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "workspace not found"))?;
+    let target = resolve_workspace_config_file_path(&ws.project_dir, trusted_dirs)?;
+    let cfg = build_workspace_config_file(conn, &ws.id).map_err(map_ws_err)?;
+    let val = serde_json::to_value(&cfg).map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "failed to serialize workspace config",
+        )
+    })?;
+    if contains_forbidden_secret_key(&val) {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "secret_field_forbidden",
+            "workspace config contains forbidden secret keys and cannot be exported",
+        ));
+    }
+    let mut rendered = serde_json::to_string_pretty(&cfg).map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "failed to format workspace config JSON",
+        )
+    })?;
+    rendered.push('\n');
+
+    let tmp_name = format!(".{WORKSPACE_CONFIG_FILENAME}.tmp.{}", std::process::id());
+    let tmp_path = target
+        .parent()
+        .map(|p| p.join(&tmp_name))
+        .unwrap_or_else(|| std::path::PathBuf::from(&tmp_name));
+    std::fs::write(&tmp_path, rendered.as_bytes()).map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "io_error",
+            "failed to write temporary workspace config file",
+        )
+    })?;
+    if let Err(_e) = std::fs::rename(&tmp_path, &target) {
+        // Best-effort cleanup of temp file before returning the I/O error.
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "io_error",
+            "failed to replace mcp-studio.workspace.json",
+        ));
+    }
+    Ok((target, cfg))
+}
+
+pub fn apply_workspace_config_from_disk(
+    conn: &rusqlite::Connection,
+    workspace_id: &str,
+    trusted_dirs: &[std::path::PathBuf],
+    now: i64,
+) -> Result<(std::path::PathBuf, Vec<ConfigSyncDiffEntry>, Workspace), ApiError> {
+    let ws = workspaces::get(conn, workspace_id)
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "database error",
+            )
+        })?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "workspace not found"))?;
+    let target = resolve_workspace_config_file_path(&ws.project_dir, trusted_dirs)?;
+    let incoming = read_workspace_config_from_disk(&target)?;
+    let current = build_workspace_config_file(conn, &ws.id).map_err(map_ws_err)?;
+    let changes = compute_config_sync_diff(&current, &incoming);
+
+    let ignored_json =
+        serde_json::to_string(&incoming.ignored_paths).unwrap_or_else(|_| "[]".into());
+    let patch = WorkspacePatch {
+        title: Some(incoming.title.clone()),
+        description: Some(incoming.description.clone()),
+        mcp_name: Some(incoming.mcp_name.clone()),
+        mcp_version: Some(incoming.mcp_version.clone()),
+        mcp_instructions: Some(incoming.mcp_instructions.clone()),
+        symbol_source: Some(incoming.symbol_source.clone()),
+        ignored_paths_json: Some(ignored_json),
+        require_plan_approval: Some(incoming.require_plan_approval),
+        ..Default::default()
+    };
+    workspaces::update(conn, &ws.id, &patch, now).map_err(map_ws_err)?;
+
+    let resp_json =
+        serde_json::to_string(&incoming.response_headers).unwrap_or_else(|_| "{}".into());
+    let req_json = serde_json::to_string(&incoming.require_headers).unwrap_or_else(|_| "[]".into());
+    let cors_json =
+        serde_json::to_string(&incoming.cors).unwrap_or_else(|_| r#"{"mode":"auto"}"#.into());
+    let policy_json = serde_json::to_string(&incoming.policy_dsl)
+        .unwrap_or_else(|_| workspaces::DEFAULT_POLICY_DSL_JSON.into());
+
+    workspaces::set_headers(conn, &ws.id, Some(&resp_json), Some(&req_json), now).map_err(
+        |_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "database error",
+            )
+        },
+    )?;
+    workspaces::set_cors(conn, &ws.id, &cors_json, now).map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "database error",
+        )
+    })?;
+    workspaces::set_policy_dsl(conn, &ws.id, &policy_json, now).map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "database error",
+        )
+    })?;
+    workspaces::set_quotas(conn, &ws.id, &incoming.quotas, now).map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "database error",
+        )
+    })?;
+
+    let updated = workspaces::get(conn, &ws.id)
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "database error",
+            )
+        })?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "workspace not found"))?;
+    Ok((target, changes, updated))
+}
+
+/// `GET /api/v1/workspaces/{id}/config-sync/diff` — deterministic diff preview between DB and `mcp-studio.workspace.json`.
+pub async fn workspaces_config_sync_diff(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    session_from(&state, &headers, now)?;
+
+    let (ws, current) = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let ws = workspaces::get(conn.conn(), &id)
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "database error",
+                )
+            })?
+            .ok_or_else(|| {
+                ApiError::new(StatusCode::NOT_FOUND, "not_found", "workspace not found")
+            })?;
+        let current = build_workspace_config_file(conn.conn(), &ws.id).map_err(map_ws_err)?;
+        (ws, current)
+    };
+
+    let target =
+        resolve_workspace_config_file_path(&ws.project_dir, &state.runtime.trusted_dir_projects)?;
+    if !target.exists() {
+        return Ok(Json(json!({
+            "data": {
+                "file_path": target.to_string_lossy(),
+                "file_exists": false,
+                "in_sync": false,
+                "current": current,
+                "incoming": Value::Null,
+                "changes": [],
+            }
+        }))
+        .into_response());
+    }
+
+    let incoming = read_workspace_config_from_disk(&target)?;
+    let changes = compute_config_sync_diff(&current, &incoming);
+    Ok(Json(json!({
+        "data": {
+            "file_path": target.to_string_lossy(),
+            "file_exists": true,
+            "in_sync": changes.is_empty(),
+            "current": current,
+            "incoming": incoming,
+            "changes": changes,
+        }
+    }))
+    .into_response())
+}
+
+/// `POST /api/v1/workspaces/{id}/config-sync/export` — write `<project_dir>/mcp-studio.workspace.json` without secrets.
+pub async fn workspaces_config_sync_export(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+
+    let (target, cfg) = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let res =
+            export_workspace_config_to_disk(conn.conn(), &id, &state.runtime.trusted_dir_projects)?;
+        let uid = auth.user_id.to_string();
+        audit_conn_target(
+            &state.control.logger,
+            conn.conn(),
+            "user",
+            Some(&uid),
+            "workspace.config_sync.export",
+            Some("workspace"),
+            Some(&id),
+            now,
+        );
+        res
+    };
+
+    Ok(Json(json!({
+        "data": {
+            "file_path": target.to_string_lossy(),
+            "config": cfg,
+        }
+    }))
+    .into_response())
+}
+
+/// `POST /api/v1/workspaces/{id}/config-sync/apply` — apply `<project_dir>/mcp-studio.workspace.json` into DB.
+pub async fn workspaces_config_sync_apply(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+
+    let (target, changes, ws, rt) = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let (target, changes, ws) = apply_workspace_config_from_disk(
+            conn.conn(),
+            &id,
+            &state.runtime.trusted_dir_projects,
+            now,
+        )?;
+        let rt = workspaces::get_runtime(conn.conn(), &ws.id).ok().flatten();
+        let uid = auth.user_id.to_string();
+        audit_conn_target(
+            &state.control.logger,
+            conn.conn(),
+            "user",
+            Some(&uid),
+            "workspace.config_sync.apply",
+            Some("workspace"),
+            Some(&ws.id),
+            now,
+        );
+        (target, changes, ws, rt)
+    };
+
+    Ok(Json(json!({
+        "data": {
+            "file_path": target.to_string_lossy(),
+            "applied_changes": changes,
+            "workspace": workspace_detail_json(&ws, rt.as_ref()),
         }
     }))
     .into_response())
@@ -2771,6 +3315,357 @@ mod tests {
             workspaces::get_quotas(conn.conn(), &imported_id).unwrap()
         };
         assert_eq!(imported_q.max_tool_calls_per_minute, 120);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn f19_config_as_code_diff_export_apply_and_security_guards() {
+        let dir = std::env::temp_dir().join(format!(
+            "mcp-studio-f19-sync-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let trusted_root = dir.join("trusted");
+        let proj = trusted_root.join("svc-config-sync");
+        let untrusted_proj = dir.join("outside-untrusted");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&untrusted_proj).unwrap();
+
+        let db_path = dir.join("t.db");
+        let db = mcp_studio_storage::db::Db::open(&db_path).unwrap();
+        mcp_studio_storage::db::migrate(&db, &db_path, &dir.join("b"), 1).unwrap();
+        let rt = ToolRuntime::new_with_options(
+            db,
+            60_000,
+            b"test-pepper-f19".to_vec(),
+            mcp_studio_storage::secrets::MasterKey::ephemeral([0x5Au8; 32], 1),
+            vec![trusted_root.clone()],
+        );
+        let cfg = Config {
+            trusted_dir_projects: vec![trusted_root.clone()],
+            ..Default::default()
+        };
+        let logger = Arc::new(Logger::new(crate::config::Level::Error));
+        let restricted_state =
+            http::build_state(&cfg, &dir.to_string_lossy(), rt, Some("tok-1"), logger);
+        let h = mcp_studio_storage::accounts::hash_password("kobar-strong-2026").unwrap();
+        let (tok, csrf) = {
+            let db = mcp_studio_core::lock(&restricted_state.runtime.db);
+            mcp_studio_storage::accounts::create_user(db.conn(), "admin", "Admin", &h, 10).unwrap();
+            let t = mcp_studio_storage::accounts::new_token();
+            let c = mcp_studio_storage::accounts::new_token();
+            let th = mcp_studio_storage::accounts::token_hash(&t);
+            let ch = mcp_studio_storage::accounts::token_hash(&c);
+            mcp_studio_storage::accounts::insert_session(
+                db.conn(),
+                &mcp_studio_storage::accounts::NewSession {
+                    token_hash: &th,
+                    csrf_hash: &ch,
+                    user_id: 1,
+                    now: now_ms(),
+                    expires_at: now_ms() + 3_600_000,
+                    ip: Some("127.0.0.1"),
+                    user_agent: None,
+                },
+            )
+            .unwrap();
+            (t, c)
+        };
+        let cookie = format!("mcp_studio_session={tok}");
+        let app = control::router(restricted_state.clone());
+
+        // 1. Create workspace inside trusted_root
+        let create = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/workspaces")
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "slug": "cfg-sync-ws",
+                            "title": "Config Sync Alpha",
+                            "description": "Initial description",
+                            "project_dir": proj.to_string_lossy(),
+                            "mcp_name": "cfg-sync-mcp",
+                            "mcp_version": "1.0.0",
+                            "symbol_source": "auto"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create.status(), StatusCode::CREATED);
+        let ws_id = read_json(create).await["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 2. Diff before file exists -> file_exists = false, in_sync = false
+        let diff0 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/v1/workspaces/{ws_id}/config-sync/diff"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(diff0.status(), StatusCode::OK);
+        let diff0_j = read_json(diff0).await;
+        assert_eq!(diff0_j["data"]["file_exists"], false);
+        assert_eq!(diff0_j["data"]["in_sync"], false);
+
+        // 3. Export -> writes <project_dir>/mcp-studio.workspace.json
+        let exp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/v1/workspaces/{ws_id}/config-sync/export"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exp.status(), StatusCode::OK);
+        let cfg_path = proj.join(WORKSPACE_CONFIG_FILENAME);
+        assert!(cfg_path.is_file());
+
+        // 4. Diff immediately after export -> file_exists = true, in_sync = true, 0 changes
+        let diff1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/v1/workspaces/{ws_id}/config-sync/diff"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(diff1.status(), StatusCode::OK);
+        let diff1_j = read_json(diff1).await;
+        assert_eq!(diff1_j["data"]["file_exists"], true);
+        assert_eq!(diff1_j["data"]["in_sync"], true);
+        assert!(diff1_j["data"]["changes"].as_array().unwrap().is_empty());
+
+        // 5. Mutate mcp-studio.workspace.json on disk -> diff detects exact fields
+        let mut disk_val: Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        disk_val["title"] = json!("Config Sync Beta");
+        disk_val["description"] = json!("Updated via Git");
+        disk_val["require_plan_approval"] = json!(true);
+        disk_val["ignored_paths"] = json!(["target", "dist"]);
+        disk_val["quotas"]["max_daily_tokens"] = json!(250_000);
+        std::fs::write(&cfg_path, serde_json::to_string_pretty(&disk_val).unwrap()).unwrap();
+
+        let diff2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/v1/workspaces/{ws_id}/config-sync/diff"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(diff2.status(), StatusCode::OK);
+        let diff2_j = read_json(diff2).await;
+        assert_eq!(diff2_j["data"]["in_sync"], false);
+        let changed_fields: Vec<&str> = diff2_j["data"]["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["field"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            changed_fields,
+            vec![
+                "title",
+                "description",
+                "require_plan_approval",
+                "ignored_paths",
+                "quotas"
+            ]
+        );
+
+        // 6. Apply from disk -> updates DB and subsequent diff is in_sync = true
+        let apply = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/v1/workspaces/{ws_id}/config-sync/apply"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(apply.status(), StatusCode::OK);
+        let apply_j = read_json(apply).await;
+        assert_eq!(apply_j["data"]["workspace"]["title"], "Config Sync Beta");
+        assert_eq!(apply_j["data"]["workspace"]["require_plan_approval"], true);
+        {
+            let conn = mcp_studio_core::lock(&restricted_state.runtime.db);
+            let q = workspaces::get_quotas(conn.conn(), &ws_id).unwrap();
+            assert_eq!(q.max_daily_tokens, 250_000);
+        }
+
+        let diff3 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/v1/workspaces/{ws_id}/config-sync/diff"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(diff3.status(), StatusCode::OK);
+        assert_eq!(read_json(diff3).await["data"]["in_sync"], true);
+
+        // 7. Hard-reject forbidden secret keys in mcp-studio.workspace.json on both diff and apply
+        let mut bad_secret = disk_val.clone();
+        bad_secret["api_key"] = json!("sk-live-secret-123");
+        std::fs::write(
+            &cfg_path,
+            serde_json::to_string_pretty(&bad_secret).unwrap(),
+        )
+        .unwrap();
+
+        let bad_diff = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/v1/workspaces/{ws_id}/config-sync/diff"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_diff.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            read_json(bad_diff).await["error"]["code"],
+            "secret_field_forbidden"
+        );
+
+        let bad_apply = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/v1/workspaces/{ws_id}/config-sync/apply"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_apply.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            read_json(bad_apply).await["error"]["code"],
+            "secret_field_forbidden"
+        );
+
+        // 8. Symlink escape guard: replacing mcp-studio.workspace.json with a symlink is rejected
+        #[cfg(unix)]
+        {
+            let outside_file = dir.join("outside-secret.json");
+            std::fs::write(&outside_file, "{}").unwrap();
+            std::fs::remove_file(&cfg_path).unwrap();
+            std::os::unix::fs::symlink(&outside_file, &cfg_path).unwrap();
+            let sym_res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("/api/v1/workspaces/{ws_id}/config-sync/export"))
+                        .header(header::HOST, CP_HOST)
+                        .header(header::COOKIE, &cookie)
+                        .header("x-csrf-token", &csrf)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(sym_res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(read_json(sym_res).await["error"]["code"], "symlink_escape");
+        }
+
+        // 9. Path outside trusted_dir_projects is rejected with 422 untrusted_project_dir
+        let untrusted_ws_id = {
+            let conn = mcp_studio_core::lock(&restricted_state.runtime.db);
+            let spec = NewWorkspace {
+                slug: "untrusted-ws".into(),
+                title: "Untrusted Path WS".into(),
+                description: String::new(),
+                project_dir: untrusted_proj.to_string_lossy().into_owned(),
+                host: "127.0.0.1".into(),
+                preferred_port: None,
+                mcp_name: "untrusted-mcp".into(),
+                mcp_version: "1.0.0".into(),
+                mcp_instructions: String::new(),
+                auth_mode: "bearer".into(),
+                auto_start: false,
+                symbol_source: "auto".into(),
+                ignored_paths_json: "[]".into(),
+            };
+            workspaces::create(conn.conn(), &spec, now_ms()).unwrap().id
+        };
+        let untrusted_res = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!(
+                        "/api/v1/workspaces/{untrusted_ws_id}/config-sync/export"
+                    ))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(untrusted_res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            read_json(untrusted_res).await["error"]["code"],
+            "untrusted_project_dir"
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }

@@ -155,7 +155,17 @@ server {
 - **Prometheus Metrics:** scrape `GET /api/v1/metrics/prometheus` (authenticated dashboard session, `text/plain; version=0.0.4`) for bounded-cardinality counters and gauges (`mcp_studio_workspaces_total`, `mcp_studio_workspaces_active`, `mcp_studio_queue_depth`, `mcp_studio_workspace_tool_calls_total`, `mcp_studio_workspace_quota_exceeded_total`, `mcp_studio_workspace_tokens_total`, `mcp_studio_workspace_delta_saved_tokens_total`).
 - **HMAC-SHA256 Webhooks:** register webhooks via `POST /api/v1/webhooks` (`workspace.error`, `ticket.frozen`, `plan.promoted`, `quota.exceeded`, or `*`) and test with `POST /api/v1/webhooks/{id}/test`. Signing secrets are stored AEAD-encrypted (`owner_type = 'webhook'`). Every delivery includes `X-Mcp-Studio-Event`, `X-Mcp-Studio-Delivery`, and `X-Mcp-Studio-Signature-256: sha256=<hex>` computed as `HMAC-SHA256(secret, raw_json_body)` with SSRF protection and exponential backoff on 5xx errors.
 
-## 7. Upgrade & Troubleshooting
+## 7. Multi-Domain, Templates & Config-as-Code Sync (`F19`)
+
+- **Multi-Domain per Workspace:** manage primary + alias domains via `GET/POST /api/v1/workspaces/{id}/domains`, `DELETE /api/v1/workspaces/{id}/domains/{domain_id}`, `POST .../primary`, `POST .../verify`, and `GET .../domains/history`. Active workspace domains are automatically included in `cors.mode = "auto"`.
+- **Stack Auto-Detect & Workspace Templates:** call `POST /api/v1/fs/detect-stack` on a `project_dir` to inspect stack/package manager recommendations, list built-in templates at `GET /api/v1/workspace-templates` (`rust-service`, `web-ts`, `python-uv`, `godot-game`, `proxy-gateway`), and export/import cross-machine non-secret bundles via `GET /api/v1/workspaces/{id}/portable-bundle` and `POST /api/v1/workspaces/import-bundle`.
+- **Config-as-Code (`mcp-studio.workspace.json`):**
+  - Preview deterministic diff between DB and `<project_dir>/mcp-studio.workspace.json`: `GET /api/v1/workspaces/{id}/config-sync/diff`.
+  - Export DB config to repo file: `POST /api/v1/workspaces/{id}/config-sync/export` or `mcp-studio --workspace-sync-export <slug>`.
+  - Apply repo file back to DB: `POST /api/v1/workspaces/{id}/config-sync/apply` or `mcp-studio --workspace-sync-apply <slug>`.
+  - Both API and CLI enforce `trusted_dir_projects`, reject symlink escapes (`422 symlink_escape`), and hard-reject any sensitive keys (`token`, `secret`, `password`, `master_key`, `client_secret`, `api_key`, `private_key`, etc. → `422 secret_field_forbidden`).
+
+## 8. Upgrade & Troubleshooting
 
 ### Upgrade Procedure
 1. Stop the old `mcp-studio` process gracefully (`SIGINT` / `SIGTERM`).
