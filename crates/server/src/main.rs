@@ -29,6 +29,7 @@ mod outbound;
 mod proxy;
 mod proxy_api;
 mod tickets_api;
+mod tls;
 mod tools;
 mod tunnel;
 mod tunnel_api;
@@ -318,6 +319,31 @@ async fn run(cfg: config::Config, env: EnvLookup) {
         }
     };
 
+    let tls_acceptor = if cfg.control_plane_tls_mode == config::TlsMode::File {
+        let (Some(cert_file), Some(key_file)) = (
+            cfg.control_plane_tls_cert_file.as_deref(),
+            cfg.control_plane_tls_key_file.as_deref(),
+        ) else {
+            logger.error(
+                "control_plane.tls.mode is 'file' but cert_file or key_file is missing",
+                &[],
+            );
+            std::process::exit(2);
+        };
+        match tls::load_tls_acceptor(cert_file, key_file) {
+            Ok(acc) => Some(acc),
+            Err(e) => {
+                logger.error(
+                    "failed to load control plane TLS config",
+                    &[field("error", &e)],
+                );
+                std::process::exit(2);
+            }
+        }
+    } else {
+        None
+    };
+
     let active = state.control.supervisor.list_active().len() as i64;
     let control_app: Router = control::router(state);
 
@@ -332,17 +358,22 @@ async fn run(cfg: config::Config, env: EnvLookup) {
                     .map(|a| a.to_string())
                     .unwrap_or_default(),
             ),
+            field("tls_mode", cfg.control_plane_tls_mode.label()),
             int_field("active_workspaces", active),
             field("data_dir", &data_dir.to_string_lossy()),
         ],
     );
 
-    if let Err(e) = axum::serve(
-        control_listener,
-        control_app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .await
-    {
+    let serve_result = if let Some(acceptor) = tls_acceptor {
+        tls::serve_tls(control_listener, acceptor, control_app, logger.clone()).await
+    } else {
+        axum::serve(
+            control_listener,
+            control_app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+    };
+    if let Err(e) = serve_result {
         logger.error("control plane stopped", &[field("error", &e.to_string())]);
         std::process::exit(2);
     }

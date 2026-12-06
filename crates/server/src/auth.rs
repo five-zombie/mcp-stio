@@ -485,6 +485,188 @@ fn http_get_json(url: &str, policy: mcp_studio_core::proxy::SsrfPolicy) -> Resul
     serde_json::from_str(&text).map_err(|e| format!("response {url} is not JSON: {e}"))
 }
 
+// ---------------------------------------------------------------------------
+// Cloudflare Access JWT edge validation (F17: T-17.3)
+// ---------------------------------------------------------------------------
+
+pub const CF_ACCESS_JWT_HEADER: &str = "cf-access-jwt-assertion";
+
+#[derive(Debug, Clone)]
+pub struct CfAccessConfig {
+    /// Normalized team domain, e.g. `myteam.cloudflareaccess.com`.
+    pub team_domain: String,
+    /// Cloudflare Access Application Audience (AUD) tag.
+    pub aud: String,
+    /// Optional explicit JWKS URL override (defaults to `https://{team_domain}/cdn-cgi/access/certs`).
+    pub jwks_url: Option<String>,
+}
+
+impl CfAccessConfig {
+    pub fn issuer(&self) -> String {
+        let dom = self
+            .team_domain
+            .trim()
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .trim_end_matches('/');
+        format!("https://{dom}")
+    }
+
+    pub fn effective_jwks_url(&self) -> String {
+        if let Some(ref custom) = self.jwks_url {
+            let c = custom.trim();
+            if !c.is_empty() {
+                return c.to_string();
+            }
+        }
+        format!("{}/cdn-cgi/access/certs", self.issuer())
+    }
+}
+
+/// Verify a `Cf-Access-Jwt-Assertion` JWT against a Cloudflare Access JWKS and `aud`.
+/// Split from network fetch so unit tests can verify with a local mock JWKS.
+pub fn verify_cf_access_jwt(
+    token: &str,
+    cfg: &CfAccessConfig,
+    jwks: &jsonwebtoken::jwk::JwkSet,
+    now: i64,
+) -> Result<String, String> {
+    use jsonwebtoken::{DecodingKey, Validation, decode, decode_header};
+
+    let header = decode_header(token).map_err(|e| format!("invalid CF Access JWT header: {e}"))?;
+    let jwk = jwks
+        .keys
+        .iter()
+        .find(|k| match (&header.kid, &k.common.key_id) {
+            (Some(kid), Some(id)) => kid == id,
+            _ => true,
+        })
+        .ok_or_else(|| "Cloudflare Access JWKS does not contain the token kid".to_string())?;
+    let dec = DecodingKey::from_jwk(jwk)
+        .map_err(|e| format!("invalid Cloudflare Access JWKS key: {e}"))?;
+
+    let issuer = cfg.issuer();
+    let mut validation = Validation::new(header.alg);
+    validation.leeway = 60;
+    validation.set_issuer(std::slice::from_ref(&issuer));
+    validation.set_audience(std::slice::from_ref(&cfg.aud));
+
+    let data = decode::<Value>(token, &dec, &validation)
+        .map_err(|e| format!("Cloudflare Access JWT rejected: {e}"))?;
+    let claims = &data.claims;
+
+    match claims.get("exp").and_then(|v| v.as_i64()) {
+        Some(exp) if exp * 1000 >= now - 60_000 => {}
+        Some(_) => return Err("Cloudflare Access JWT expired".to_string()),
+        None => return Err("Cloudflare Access JWT missing exp claim".to_string()),
+    }
+
+    let identity = claims
+        .get("email")
+        .and_then(|v| v.as_str())
+        .or_else(|| claims.get("sub").and_then(|v| v.as_str()))
+        .unwrap_or("cf-access-user")
+        .to_string();
+    Ok(identity)
+}
+
+async fn cf_access_jwks_for(
+    jwks_url: &str,
+    now: i64,
+    policy: mcp_studio_core::proxy::SsrfPolicy,
+) -> Result<jsonwebtoken::jwk::JwkSet, String> {
+    let cache_key = format!("cf-access:{jwks_url}");
+    if let Ok(cache) = jwks_cache().lock()
+        && let Some(entry) = cache.get(&cache_key)
+        && now < entry.expires_at
+    {
+        return Ok(entry.jwks.clone());
+    }
+
+    let url = jwks_url.to_string();
+    let jwks = tokio::task::spawn_blocking(move || {
+        let value = http_get_json(&url, policy)?;
+        serde_json::from_value::<jsonwebtoken::jwk::JwkSet>(value)
+            .map_err(|e| format!("invalid Cloudflare Access JWKS: {e}"))
+    })
+    .await
+    .map_err(|_| "failed to run Cloudflare Access JWKS fetch".to_string())??;
+
+    if let Ok(mut cache) = jwks_cache().lock() {
+        cache.insert(
+            cache_key,
+            CacheEntry {
+                jwks: jwks.clone(),
+                expires_at: now.saturating_add(600_000),
+            },
+        );
+    }
+    Ok(jwks)
+}
+
+/// Enforce optional Cloudflare Access JWT edge validation when configured on the workspace tunnel.
+/// Never replaces workspace bearer/oauth auth — runs as an additional ingress layer.
+pub async fn verify_cf_access_header_with_state(
+    state: &crate::http::AppState,
+    workspace_id: &str,
+    headers: &HeaderMap,
+    now: i64,
+) -> Result<(), AuthDenied> {
+    let cf_cfg = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        let Ok(Some(tcfg)) = mcp_studio_storage::tunnels::get_config(db.conn(), workspace_id)
+        else {
+            return Ok(());
+        };
+        match (tcfg.cf_access_team_domain, tcfg.cf_access_aud) {
+            (Some(team_domain), Some(aud))
+                if !team_domain.trim().is_empty() && !aud.trim().is_empty() =>
+            {
+                CfAccessConfig {
+                    team_domain,
+                    aud,
+                    jwks_url: tcfg.cf_access_jwks_url,
+                }
+            }
+            _ => return Ok(()),
+        }
+    };
+
+    let Some(token) = headers
+        .get(CF_ACCESS_JWT_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(AuthDenied {
+            status: 401,
+            code: "cf_access_required",
+            message: "missing Cf-Access-Jwt-Assertion header required by workspace ingress policy"
+                .to_string(),
+            challenge: None,
+        });
+    };
+
+    let jwks_url = cf_cfg.effective_jwks_url();
+    let jwks = cf_access_jwks_for(&jwks_url, now, state.runtime.ssrf_policy())
+        .await
+        .map_err(|e| AuthDenied {
+            status: 401,
+            code: "cf_access_invalid",
+            message: e,
+            challenge: None,
+        })?;
+
+    verify_cf_access_jwt(token, &cf_cfg, &jwks, now)
+        .map(|_| ())
+        .map_err(|e| AuthDenied {
+            status: 401,
+            code: "cf_access_invalid",
+            message: e,
+            challenge: None,
+        })
+}
+
 // ---------------------------------------------------------------- tests
 
 #[cfg(test)]
@@ -599,6 +781,62 @@ LW+sxsD83UbTkMOaquwR5Ec=
         c["iss"] = json!("https://evil.example");
         let token = sign(c);
         assert!(verify_oauth_jwt(&token, &cfg(), &jwks(), now_ms()).is_err());
+    }
+
+    #[test]
+    fn cf_access_jwt_valid_and_rejections() {
+        let cf_cfg = CfAccessConfig {
+            team_domain: "myteam.cloudflareaccess.com".to_string(),
+            aud: "cf-app-aud-123".to_string(),
+            jwks_url: None,
+        };
+        assert_eq!(cf_cfg.issuer(), "https://myteam.cloudflareaccess.com");
+        assert_eq!(
+            cf_cfg.effective_jwks_url(),
+            "https://myteam.cloudflareaccess.com/cdn-cgi/access/certs"
+        );
+
+        let exp = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64)
+            + 3600;
+        let valid_tok = sign(json!({
+            "iss": "https://myteam.cloudflareaccess.com",
+            "aud": ["cf-app-aud-123"],
+            "email": "dev@example.com",
+            "sub": "user-42",
+            "exp": exp,
+        }));
+        let id = verify_cf_access_jwt(&valid_tok, &cf_cfg, &jwks(), now_ms()).unwrap();
+        assert_eq!(id, "dev@example.com");
+
+        // Wrong aud rejected
+        let bad_aud = sign(json!({
+            "iss": "https://myteam.cloudflareaccess.com",
+            "aud": ["wrong-aud"],
+            "email": "dev@example.com",
+            "exp": exp,
+        }));
+        assert!(verify_cf_access_jwt(&bad_aud, &cf_cfg, &jwks(), now_ms()).is_err());
+
+        // Wrong issuer rejected
+        let bad_iss = sign(json!({
+            "iss": "https://evil.cloudflareaccess.com",
+            "aud": ["cf-app-aud-123"],
+            "email": "dev@example.com",
+            "exp": exp,
+        }));
+        assert!(verify_cf_access_jwt(&bad_iss, &cf_cfg, &jwks(), now_ms()).is_err());
+
+        // Expired token rejected
+        let expired = sign(json!({
+            "iss": "https://myteam.cloudflareaccess.com",
+            "aud": ["cf-app-aud-123"],
+            "email": "dev@example.com",
+            "exp": exp - 7200,
+        }));
+        assert!(verify_cf_access_jwt(&expired, &cf_cfg, &jwks(), now_ms()).is_err());
     }
 
     #[test]

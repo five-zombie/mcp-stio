@@ -744,6 +744,48 @@ pub fn set_ignored_paths(
     Ok(true)
 }
 
+pub const DEFAULT_POLICY_DSL_JSON: &str =
+    r#"{"mode":"deny_overrides","default_effect":"allow","rules":[]}"#;
+
+pub fn get_policy_dsl(conn: &Connection, workspace_id: &str) -> Result<String, DbError> {
+    let found: Option<String> = conn
+        .query_row(
+            "SELECT policy_dsl_json FROM workspace_http_policy WHERE workspace_id = ?1",
+            params![workspace_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(map)?;
+    Ok(found.unwrap_or_else(|| DEFAULT_POLICY_DSL_JSON.to_string()))
+}
+
+pub fn set_policy_dsl(
+    conn: &Connection,
+    id: &str,
+    policy_dsl_json: &str,
+    now: i64,
+) -> Result<bool, DbError> {
+    let touched = conn
+        .execute(
+            "UPDATE workspaces SET updated_at = ?2 WHERE id = ?1",
+            params![id, now],
+        )
+        .map_err(map)?;
+    if touched == 0 {
+        return Ok(false);
+    }
+    conn.execute(
+        "INSERT INTO workspace_http_policy (workspace_id, policy_dsl_json, updated_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(workspace_id) DO UPDATE SET
+           policy_dsl_json = excluded.policy_dsl_json,
+           updated_at = excluded.updated_at",
+        params![id, policy_dsl_json, now],
+    )
+    .map_err(map)?;
+    Ok(true)
+}
+
 pub fn get_runtime(
     conn: &Connection,
     workspace_id: &str,

@@ -61,6 +61,7 @@ pub struct InstanceView {
     pub max_body_bytes: usize,
     pub trusted_dir_projects: Vec<String>,
     pub trusted_proxy_cidrs: Vec<String>,
+    pub tls_mode: String,
     pub symbol_info_budget: usize,
     pub default_max_tool_answer_chars: usize,
     pub line_ending: String,
@@ -81,6 +82,7 @@ impl InstanceView {
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect(),
             trusted_proxy_cidrs: cfg.control_plane_trusted_proxy_cidrs.clone(),
+            tls_mode: cfg.control_plane_tls_mode.label().to_string(),
             symbol_info_budget: cfg.symbol_info_budget,
             default_max_tool_answer_chars: cfg.default_max_tool_answer_chars,
             line_ending: cfg.line_ending.as_str().to_string(),
@@ -97,6 +99,7 @@ impl InstanceView {
             "max_body_bytes": self.max_body_bytes,
             "trusted_dir_projects": self.trusted_dir_projects,
             "trusted_proxy_cidrs": self.trusted_proxy_cidrs,
+            "tls_mode": self.tls_mode,
             "symbol_info_budget": self.symbol_info_budget,
             "default_max_tool_answer_chars": self.default_max_tool_answer_chars,
             "line_ending": self.line_ending,
@@ -112,6 +115,7 @@ pub(crate) struct RequestHttps(pub bool);
 /// Control plane state (inside AppState).
 pub struct ControlState {
     pub instance: InstanceView,
+    pub tls_mode: crate::config::TlsMode,
     pub trusted_proxy_cidrs: Vec<mcp_studio_core::cors::Cidr>,
     pub started_at_ms: i64,
     pub setup: Mutex<SetupState>,
@@ -175,8 +179,10 @@ impl LoginLimiter {
 }
 
 impl ControlState {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         instance: InstanceView,
+        tls_mode: crate::config::TlsMode,
         started_at_ms: i64,
         now: i64,
         setup_token: Option<&str>,
@@ -196,6 +202,7 @@ impl ControlState {
         };
         ControlState {
             instance,
+            tls_mode,
             trusted_proxy_cidrs,
             started_at_ms,
             setup: Mutex::new(setup),
@@ -436,6 +443,12 @@ pub fn router(state: SharedState) -> Router {
             "/api/v1/workspaces/{id}/cors",
             get(ws_cors_get).put(ws_cors_put),
         )
+        // F17 (T-17.2) — per-workspace Policy DSL CRUD & dry-run test
+        .route(
+            "/api/v1/workspaces/{id}/policy",
+            get(ws_policy_get).put(ws_policy_put),
+        )
+        .route("/api/v1/workspaces/{id}/policy/test", post(ws_policy_test))
         .route(
             "/api/v1/workspaces/{id}/auth",
             get(ws_auth_get).put(ws_auth_put),
@@ -510,6 +523,7 @@ pub fn router(state: SharedState) -> Router {
 // ---------------------------------------------------------------- middleware
 
 async fn guard(State(state): State<SharedState>, mut req: Request, next: Next) -> Response {
+    let direct_tls = state.control.tls_mode == crate::config::TlsMode::File;
     let host_ok = req
         .headers()
         .get(header::HOST)
@@ -518,6 +532,7 @@ async fn guard(State(state): State<SharedState>, mut req: Request, next: Next) -
     if !host_ok {
         return with_security_headers(
             ApiError::new(StatusCode::FORBIDDEN, "invalid_host", "Unknown host").into_response(),
+            direct_tls,
         );
     }
 
@@ -525,7 +540,8 @@ async fn guard(State(state): State<SharedState>, mut req: Request, next: Next) -
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|c| c.0.ip());
-    let is_https = request_is_https(peer_ip, &state.control.trusted_proxy_cidrs, req.headers());
+    let is_https =
+        direct_tls || request_is_https(peer_ip, &state.control.trusted_proxy_cidrs, req.headers());
 
     if let Some(origin) = req
         .headers()
@@ -536,11 +552,12 @@ async fn guard(State(state): State<SharedState>, mut req: Request, next: Next) -
         return with_security_headers(
             ApiError::new(StatusCode::FORBIDDEN, "invalid_origin", "Origin rejected")
                 .into_response(),
+            is_https,
         );
     }
 
     req.extensions_mut().insert(RequestHttps(is_https));
-    with_security_headers(next.run(req).await)
+    with_security_headers(next.run(req).await, is_https)
 }
 
 /// True only when `peer_ip` matches a configured trusted proxy CIDR and
@@ -611,7 +628,7 @@ fn effective_host(inst: &InstanceView) -> &str {
     }
 }
 
-fn with_security_headers(mut res: Response) -> Response {
+fn with_security_headers(mut res: Response, is_https: bool) -> Response {
     let h = res.headers_mut();
     h.insert("content-security-policy", HeaderValue::from_static(CSP));
     h.insert(
@@ -625,6 +642,12 @@ fn with_security_headers(mut res: Response) -> Response {
         HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
     );
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if is_https {
+        h.insert(
+            header::STRICT_TRANSPORT_SECURITY,
+            HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+        );
+    }
     res
 }
 
@@ -1637,6 +1660,154 @@ async fn ws_cors_put(
         );
     }
     Ok(Json(json!({ "data": { "cors": body } })).into_response())
+}
+
+fn policy_dsl_err_msg(e: &mcp_studio_core::policy::PolicyDslError) -> &'static str {
+    use mcp_studio_core::policy::PolicyDslError;
+    match e {
+        PolicyDslError::InvalidJson(_) => "invalid policy DSL JSON",
+        PolicyDslError::TooManyRules(_) => "policy DSL exceeds maximum allowed rule count",
+        PolicyDslError::EmptyRuleId => "policy rule id must not be empty",
+        PolicyDslError::InvalidRuleId(_) => "policy rule id contains disallowed characters",
+        PolicyDslError::DuplicateRuleId(_) => "duplicate policy rule id",
+        PolicyDslError::InvalidPattern { .. } => "policy rule contains an invalid match pattern",
+        PolicyDslError::InvalidSessionSource { .. } => {
+            "policy rule has an invalid session_source (expected mcp_header, body_uuid, or wildcard)"
+        }
+        PolicyDslError::InvalidUtcWindow { .. } => "policy rule has an invalid utc_window (HH:MM)",
+    }
+}
+
+async fn ws_policy_get(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    session_from(&state, &headers, now)?;
+    workspace_or_404(&state, &id)?;
+    let raw = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        ws_repo::get_policy_dsl(conn.conn(), &id).map_err(|e| map_ws_err(&state, &e))?
+    };
+    let policy = mcp_studio_core::policy::parse_policy_dsl(&raw).unwrap_or_default();
+    Ok(Json(json!({ "data": { "policy": policy } })).into_response())
+}
+
+async fn ws_policy_put(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<mcp_studio_core::policy::PolicyRuleSet>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+    workspace_or_404(&state, &id)?;
+
+    body.validate().map_err(|e| {
+        ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_policy",
+            policy_dsl_err_msg(&e),
+        )
+    })?;
+    let serialized = serde_json::to_string(&body).map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "failed to serialize policy DSL",
+        )
+    })?;
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        ws_repo::set_policy_dsl(conn.conn(), &id, &serialized, now)
+            .map_err(|e| map_ws_err(&state, &e))?;
+        let uid_s = auth.user_id.to_string();
+        audit_conn_target(
+            &state.control.logger,
+            conn.conn(),
+            "user",
+            Some(&uid_s),
+            "workspace.policy.update",
+            Some("workspace"),
+            Some(&id),
+            now,
+        );
+    }
+    Ok(Json(json!({ "data": { "policy": body } })).into_response())
+}
+
+#[derive(Deserialize)]
+struct PolicyTestBody {
+    tool: String,
+    #[serde(default)]
+    agent_id: Option<String>,
+    #[serde(default)]
+    session_source: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    branch: Option<String>,
+    #[serde(default)]
+    now_ms: Option<i64>,
+    /// Optional unsaved ruleset override for dry-run testing before saving.
+    #[serde(default)]
+    policy: Option<mcp_studio_core::policy::PolicyRuleSet>,
+}
+
+async fn ws_policy_test(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<PolicyTestBody>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+    workspace_or_404(&state, &id)?;
+
+    if body.tool.trim().is_empty() {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_input",
+            "tool must not be empty",
+        ));
+    }
+
+    let ruleset = if let Some(candidate) = body.policy {
+        candidate.validate().map_err(|e| {
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_policy",
+                policy_dsl_err_msg(&e),
+            )
+        })?;
+        candidate
+    } else {
+        let raw = {
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            ws_repo::get_policy_dsl(conn.conn(), &id).map_err(|e| map_ws_err(&state, &e))?
+        };
+        mcp_studio_core::policy::parse_policy_dsl(&raw).map_err(|e| {
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_policy",
+                policy_dsl_err_msg(&e),
+            )
+        })?
+    };
+
+    let ctx = mcp_studio_core::policy::PolicyContext {
+        agent_id: body.agent_id.as_deref(),
+        session_source: body.session_source.as_deref(),
+        tool: body.tool.trim(),
+        path: body.path.as_deref(),
+        branch: body.branch.as_deref(),
+        now_ms: body.now_ms.unwrap_or(now),
+    };
+    let decision = ruleset.evaluate(&ctx);
+    Ok(Json(json!({ "data": { "decision": decision } })).into_response())
 }
 
 /// CORS validation: known modes; wildcard origin + credentials forbidden

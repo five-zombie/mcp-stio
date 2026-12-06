@@ -4,6 +4,9 @@
 //! Providers:
 //! - `cloudflare`: supervises `cloudflared tunnel run` with the token from the
 //!   `TUNNEL_TOKEN` env (never passed through CLI arguments / logs).
+//! - `ngrok`: supervises `ngrok http <host>:<port>` with optional `--domain` and `NGROK_AUTHTOKEN` env.
+//! - `tailscale`: supervises `tailscale funnel --bg=false <port>` for Tailscale Funnel ingress.
+//! - `bore`: supervises `bore local <port> --to <server>` with optional `BORE_SECRET` env.
 //! - `generic`: runs a command template (`{host}`, `{port}`, `{hostname}`).
 //! - `external`: ingress is managed externally; the supervisor tracks
 //!   `running`/`degraded` status following the local listener condition without a child process.
@@ -326,6 +329,26 @@ impl TunnelSupervisor {
                     .stderr(Stdio::null());
                 let ch = cmd.spawn().map_err(|e| {
                     let msg = format!("failed to run the tunnel command: {e}");
+                    self.write_error(state, workspace_id, &msg, now);
+                    TunnelActionError::new("tunnel_unavailable", msg)
+                })?;
+                Some(ch)
+            }
+            "ngrok" | "tailscale" | "bore" => {
+                let spec = build_provider_command(&cfg, &ws.host, target_port, token.as_deref())
+                    .inspect_err(|e| {
+                        self.write_error(state, workspace_id, &e.message, now);
+                    })?;
+                let mut cmd = Command::new(&spec.program);
+                cmd.args(&spec.args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                for (k, v) in &spec.env {
+                    cmd.env(k, v);
+                }
+                let ch = cmd.spawn().map_err(|e| {
+                    let msg = format!("failed to run {} tunnel: {e}", cfg.provider);
                     self.write_error(state, workspace_id, &msg, now);
                     TunnelActionError::new("tunnel_unavailable", msg)
                 })?;
@@ -664,11 +687,111 @@ pub fn parse_generic_command(
     Ok((prog.clone(), args.to_vec()))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderCommandSpec {
+    pub program: String,
+    pub args: Vec<String>,
+    /// Sensitive credentials (e.g. `NGROK_AUTHTOKEN`, `BORE_SECRET`) are passed via env, never CLI args.
+    pub env: Vec<(String, String)>,
+}
+
+/// Build the executable command and environment for `ngrok`, `tailscale`, or `bore` adapters (T-17.3).
+pub fn build_provider_command(
+    cfg: &TunnelConfig,
+    host: &str,
+    port: u16,
+    token: Option<&str>,
+) -> Result<ProviderCommandSpec, TunnelActionError> {
+    if !is_valid_host_subst(host) {
+        return Err(TunnelActionError::new(
+            "invalid_config",
+            "workspace host contains disallowed characters",
+        ));
+    }
+    if port == 0 {
+        return Err(TunnelActionError::new(
+            "invalid_config",
+            "workspace listener port must be bound or preferred_port configured before starting tunnel",
+        ));
+    }
+    let clean_token = token.map(str::trim).filter(|s| !s.is_empty());
+    let clean_hostname = cfg
+        .hostname
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(h) = clean_hostname
+        && !is_valid_hostname_subst(h)
+    {
+        return Err(TunnelActionError::new(
+            "invalid_config",
+            "tunnel hostname contains disallowed characters",
+        ));
+    }
+
+    match cfg.provider.as_str() {
+        "ngrok" => {
+            let mut args = vec!["http".to_string(), format!("{host}:{port}")];
+            if let Some(h) = clean_hostname {
+                args.push(format!("--domain={h}"));
+            }
+            let mut env = Vec::new();
+            if let Some(tok) = clean_token {
+                env.push(("NGROK_AUTHTOKEN".to_string(), tok.to_string()));
+            }
+            Ok(ProviderCommandSpec {
+                program: "ngrok".to_string(),
+                args,
+                env,
+            })
+        }
+        "tailscale" => Ok(ProviderCommandSpec {
+            program: "tailscale".to_string(),
+            args: vec![
+                "funnel".to_string(),
+                "--bg=false".to_string(),
+                format!("http://{host}:{port}"),
+            ],
+            env: Vec::new(),
+        }),
+        "bore" => {
+            let server = clean_hostname.unwrap_or("bore.pub");
+            let mut env = Vec::new();
+            if let Some(tok) = clean_token {
+                env.push(("BORE_SECRET".to_string(), tok.to_string()));
+            }
+            Ok(ProviderCommandSpec {
+                program: "bore".to_string(),
+                args: vec![
+                    "local".to_string(),
+                    port.to_string(),
+                    "--to".to_string(),
+                    server.to_string(),
+                ],
+                env,
+            })
+        }
+        _ => Err(TunnelActionError::new(
+            "invalid_config",
+            "unsupported adapter provider",
+        )),
+    }
+}
+
 pub fn dns_instructions(cfg: &TunnelConfig) -> String {
     let host = cfg.hostname.as_deref().unwrap_or("<hostname>");
     match cfg.provider.as_str() {
         "cloudflare" => format!(
             "Add a CNAME record for {host} pointing to <tunnel-id>.cfargotunnel.com (proxied) in Cloudflare DNS."
+        ),
+        "ngrok" => format!(
+            "Configure the reserved domain {host} in your ngrok dashboard and point its CNAME to the ngrok edge target."
+        ),
+        "tailscale" => format!(
+            "Enable Tailscale Funnel for your tailnet node so {host} routes HTTPS traffic to the workspace port."
+        ),
+        "bore" => format!(
+            "Ensure bore server {host} is reachable and note the assigned public port from the bore server."
         ),
         "generic" => format!(
             "Point the DNS for {host} to the generic provider endpoint and make sure the local target matches the workspace port."
@@ -1154,5 +1277,74 @@ mod tests {
             "/nonexistent/path/to/cloudflared",
         )));
         assert_eq!(sup.resolve_cloudflared_binary(), None);
+    }
+
+    #[test]
+    fn provider_adapters_ngrok_tailscale_bore_commands_and_validation() {
+        let host = std::net::Ipv4Addr::LOCALHOST.to_string();
+        let base_cfg = TunnelConfig {
+            workspace_id: "ws-1".into(),
+            provider: "ngrok".into(),
+            hostname: Some("mcp.example.com".into()),
+            public_url: Some("https://mcp.example.com".into()),
+            command: None,
+            auto_start: false,
+            health_path: "/health".into(),
+            trusted_proxy_cidrs_json: "[]".into(),
+            verify_public_url: false,
+            cf_access_team_domain: None,
+            cf_access_aud: None,
+            cf_access_jwks_url: None,
+            updated_at: 0,
+        };
+
+        // ngrok passes token via NGROK_AUTHTOKEN env, never in CLI args
+        let ngrok = build_provider_command(&base_cfg, &host, 9845, Some("ng-secret-1")).unwrap();
+        assert_eq!(ngrok.program, "ngrok");
+        assert_eq!(
+            ngrok.args,
+            vec![
+                "http".to_string(),
+                format!("{host}:9845"),
+                "--domain=mcp.example.com".to_string()
+            ]
+        );
+        assert_eq!(
+            ngrok.env,
+            vec![("NGROK_AUTHTOKEN".into(), "ng-secret-1".into())]
+        );
+        assert!(dns_instructions(&base_cfg).contains("ngrok"));
+
+        // tailscale funnel
+        let mut ts_cfg = base_cfg.clone();
+        ts_cfg.provider = "tailscale".into();
+        let ts = build_provider_command(&ts_cfg, &host, 9845, None).unwrap();
+        assert_eq!(ts.program, "tailscale");
+        assert_eq!(
+            ts.args,
+            vec![
+                "funnel".to_string(),
+                "--bg=false".to_string(),
+                format!("http://{host}:9845")
+            ]
+        );
+        assert!(ts.env.is_empty());
+        assert!(dns_instructions(&ts_cfg).contains("Tailscale"));
+
+        // bore passes secret via BORE_SECRET env
+        let mut bore_cfg = base_cfg.clone();
+        bore_cfg.provider = "bore".into();
+        bore_cfg.hostname = Some("bore.example.com".into());
+        let bore = build_provider_command(&bore_cfg, &host, 9845, Some("bore-sec")).unwrap();
+        assert_eq!(bore.program, "bore");
+        assert_eq!(bore.args, vec!["local", "9845", "--to", "bore.example.com"]);
+        assert_eq!(bore.env, vec![("BORE_SECRET".into(), "bore-sec".into())]);
+        assert!(dns_instructions(&bore_cfg).contains("bore"));
+
+        // port 0 rejected
+        assert!(build_provider_command(&base_cfg, &host, 0, None).is_err());
+        // invalid host rejected
+        let bad_host = format!("{host}; id");
+        assert!(build_provider_command(&base_cfg, &bad_host, 9845, None).is_err());
     }
 }

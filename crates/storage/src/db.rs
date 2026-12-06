@@ -37,6 +37,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "totp_mfa",
         sql: include_str!("migrations/0005_totp_mfa.sql"),
     },
+    Migration {
+        version: 6,
+        name: "policy_dsl_and_ingress",
+        sql: include_str!("migrations/0006_policy_dsl_and_ingress.sql"),
+    },
 ];
 
 pub struct Migration {

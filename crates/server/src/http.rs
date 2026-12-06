@@ -48,6 +48,7 @@ pub fn build_state(
         runtime,
         control: crate::control::ControlState::new(
             instance,
+            cfg.control_plane_tls_mode,
             started_at_ms,
             started_at_ms,
             setup_token,
@@ -786,6 +787,21 @@ async fn mcp_post_for(
 
     let now = now_ms();
     let base = resource_base(&state, &workspace_id);
+    // Optional Cloudflare Access JWT edge validation (F17: T-17.3) — additional layer, never replaces workspace auth.
+    if let Err(d) =
+        auth::verify_cf_access_header_with_state(&state, &workspace_id, &headers, now).await
+    {
+        let st = StatusCode::from_u16(d.status).unwrap_or(StatusCode::UNAUTHORIZED);
+        log_mcp_route(
+            &state,
+            &workspace_id,
+            "POST",
+            "/mcp",
+            st,
+            &format!("cf_access_denied code={} msg={}", d.code, d.message),
+        );
+        return apply_response_headers(auth_denied(d), &cors_decision.headers);
+    }
     // Auth before touching the core (F3c): all requests, including initialize.
     let principal =
         match auth::authenticate_with_state(&state, &workspace_id, &headers, now, &base).await {
@@ -1187,6 +1203,34 @@ async fn mcp_post_for(
                         &response_headers,
                     );
                 }
+                // Phase 17 (T-17.2): evaluate deterministic workspace Policy DSL before admission to queue.
+                {
+                    let (arg_path, arg_branch) = extract_body_path_and_branch(&body);
+                    let effective_branch = arg_branch
+                        .or_else(|| state.runtime.workspace_git_branch(&principal.workspace_id));
+                    let pctx = mcp_studio_core::policy::PolicyContext {
+                        agent_id: Some(&effective_agent_id),
+                        session_source: Some(mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID),
+                        tool: name,
+                        path: arg_path.as_deref(),
+                        branch: effective_branch.as_deref(),
+                        now_ms: now,
+                    };
+                    let decision = state
+                        .runtime
+                        .evaluate_policy_dsl(&principal.workspace_id, &pctx);
+                    if !decision.allowed {
+                        return apply_response_headers(
+                            auth_denied(AuthDenied {
+                                status: 403,
+                                code: "policy_denied",
+                                message: decision.reason,
+                                challenge: None,
+                            }),
+                            &response_headers,
+                        );
+                    }
+                }
                 // Per-session delegation gate for `knowledge.write` (token scope alone is not enough).
                 if name == "knowledge.write" {
                     let delegated = {
@@ -1235,11 +1279,12 @@ async fn mcp_post_for(
                         );
                     }
                 }
-                // Phase 10 (T-10.3): enforce per-step scope, knowledge.write delegation & job binary policy on `batch.exec`.
+                // Phase 10 (T-10.3): enforce per-step scope, Policy DSL, knowledge.write delegation & job binary policy on `batch.exec`.
                 if name == "batch.exec"
                     && let Err(d) = check_batch_steps_auth(
                         &state,
                         &principal,
+                        &effective_agent_id,
                         &effective_session_id,
                         now,
                         &body,
@@ -1386,6 +1431,40 @@ fn tool_arg_str(body: &[u8], key: &str) -> Option<String> {
         .as_str()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+fn extract_args_path_and_branch(
+    args: Option<&serde_json::Value>,
+) -> (Option<String>, Option<String>) {
+    let Some(obj) = args.and_then(|v| v.as_object()) else {
+        return (None, None);
+    };
+    let path = ["path", "file_path", "file", "target_path"]
+        .iter()
+        .find_map(|k| {
+            obj.get(*k)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+    let branch = ["branch", "base_branch", "head_branch"]
+        .iter()
+        .find_map(|k| {
+            obj.get(*k)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+    (path, branch)
+}
+
+fn extract_body_path_and_branch(body: &[u8]) -> (Option<String>, Option<String>) {
+    let Ok(root) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return (None, None);
+    };
+    extract_args_path_and_branch(root.get("params").and_then(|p| p.get("arguments")))
 }
 
 enum BodySessionId {
@@ -1559,6 +1638,7 @@ fn to_response(res: mcp::HandleResult) -> Response {
 fn check_batch_steps_auth(
     state: &AppState,
     principal: &auth::Principal,
+    effective_agent_id: &str,
     effective_session_id: &str,
     now: i64,
     body: &[u8],
@@ -1595,6 +1675,30 @@ fn check_batch_steps_auth(
                 ),
                 challenge: None,
             });
+        }
+        {
+            let (arg_path, arg_branch) = extract_args_path_and_branch(step.get("arguments"));
+            let effective_branch =
+                arg_branch.or_else(|| state.runtime.workspace_git_branch(&principal.workspace_id));
+            let pctx = mcp_studio_core::policy::PolicyContext {
+                agent_id: Some(effective_agent_id),
+                session_source: Some(mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID),
+                tool: step_name,
+                path: arg_path.as_deref(),
+                branch: effective_branch.as_deref(),
+                now_ms: now,
+            };
+            let decision = state
+                .runtime
+                .evaluate_policy_dsl(&principal.workspace_id, &pctx);
+            if !decision.allowed {
+                return Err(AuthDenied {
+                    status: 403,
+                    code: "policy_denied",
+                    message: decision.reason,
+                    challenge: None,
+                });
+            }
         }
         if step_name == "knowledge.write" {
             let delegated = {

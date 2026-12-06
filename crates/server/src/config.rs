@@ -39,6 +39,33 @@ impl Level {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TlsMode {
+    #[default]
+    Off,
+    File,
+    BehindProxy,
+}
+
+impl TlsMode {
+    pub fn parse(s: &str) -> Option<TlsMode> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" => Some(TlsMode::Off),
+            "file" => Some(TlsMode::File),
+            "behind_proxy" | "proxy" => Some(TlsMode::BehindProxy),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TlsMode::Off => "off",
+            TlsMode::File => "file",
+            TlsMode::BehindProxy => "behind_proxy",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
     Serve,
@@ -62,6 +89,12 @@ pub struct Config {
     pub trusted_dir_projects: Vec<PathBuf>,
     /// Trusted reverse-proxy CIDRs for the control plane (X-Forwarded-Proto HTTPS / Secure cookie).
     pub control_plane_trusted_proxy_cidrs: Vec<String>,
+    /// Control plane TLS mode (`off` | `file` | `behind_proxy`, F17: T-17.4).
+    pub control_plane_tls_mode: TlsMode,
+    /// PEM certificate chain path when `control_plane_tls_mode == TlsMode::File`.
+    pub control_plane_tls_cert_file: Option<PathBuf>,
+    /// PEM private key path when `control_plane_tls_mode == TlsMode::File`.
+    pub control_plane_tls_key_file: Option<PathBuf>,
     /// Optional explicit path to the `cloudflared` binary.
     pub cloudflared_bin: Option<PathBuf>,
     /// Maximum byte/character budget for symbol query responses (`T-10.4`).
@@ -84,6 +117,9 @@ impl Default for Config {
             max_body_bytes: 1_048_576, // 1 MiB, per the mcp-protocol.md limit
             trusted_dir_projects: Vec::new(),
             control_plane_trusted_proxy_cidrs: Vec::new(),
+            control_plane_tls_mode: TlsMode::Off,
+            control_plane_tls_cert_file: None,
+            control_plane_tls_key_file: None,
             cloudflared_bin: None,
             symbol_info_budget: 8_192,
             default_max_tool_answer_chars: 32_768,
@@ -171,6 +207,9 @@ Options:
   --config <path>      JSON configuration file (layer between defaults and env)
   --host <ip>          control plane host   (default 127.0.0.1)
   --port <n>           control plane port   (default 8787)
+  --tls-mode <mode>    off|file|behind_proxy (default off)
+  --tls-cert <path>    PEM certificate chain path (for --tls-mode file)
+  --tls-key <path>     PEM private key path (for --tls-mode file)
   --data-dir <path>          data directory (default ~/.local/share/mcp-studio)
   --trusted-dir <path>       add a trusted project directory (repeatable)
   --log-level <level>        debug|info|warn|err  (default info)
@@ -258,6 +297,24 @@ fn apply_file(cfg: &mut Config, path: &Path) -> Result<(), LoadError> {
             }
             cfg.control_plane_trusted_proxy_cidrs = cidrs;
         }
+        if let Some(tls) = cp.get("tls").and_then(|v| v.as_object()) {
+            if let Some(v) = tls.get("mode") {
+                let s = v.as_str().ok_or_else(invalid)?;
+                cfg.control_plane_tls_mode = TlsMode::parse(s).ok_or_else(invalid)?;
+            }
+            if let Some(v) = tls.get("cert_file") {
+                let s = v.as_str().ok_or_else(invalid)?.trim();
+                if !s.is_empty() {
+                    cfg.control_plane_tls_cert_file = Some(PathBuf::from(s));
+                }
+            }
+            if let Some(v) = tls.get("key_file") {
+                let s = v.as_str().ok_or_else(invalid)?.trim();
+                if !s.is_empty() {
+                    cfg.control_plane_tls_key_file = Some(PathBuf::from(s));
+                }
+            }
+        }
     }
     if let Some(t) = obj.get("tunnel").and_then(|v| v.as_object())
         && let Some(v) = t.get("cloudflared_bin")
@@ -332,6 +389,9 @@ fn apply_env(cfg: &mut Config, env: &EnvLookup, diag: &mut Diag) -> Result<(), L
         ("MCP_STUDIO_SYMBOL_INFO_BUDGET", Kind::SymbolBudget),
         ("MCP_STUDIO_MAX_TOOL_ANSWER_CHARS", Kind::AnswerChars),
         ("MCP_STUDIO_LINE_ENDING", Kind::LineEnding),
+        ("MCP_STUDIO_TLS_MODE", Kind::TlsMode),
+        ("MCP_STUDIO_TLS_CERT_FILE", Kind::TlsCert),
+        ("MCP_STUDIO_TLS_KEY_FILE", Kind::TlsKey),
     ];
     #[derive(Clone, Copy)]
     enum Kind {
@@ -347,6 +407,9 @@ fn apply_env(cfg: &mut Config, env: &EnvLookup, diag: &mut Diag) -> Result<(), L
         SymbolBudget,
         AnswerChars,
         LineEnding,
+        TlsMode,
+        TlsCert,
+        TlsKey,
     }
 
     for (key, kind) in kind_env {
@@ -423,6 +486,27 @@ fn apply_env(cfg: &mut Config, env: &EnvLookup, diag: &mut Diag) -> Result<(), L
                     return Err(LoadError::Invalid);
                 }
             },
+            Kind::TlsMode => match TlsMode::parse(&raw) {
+                Some(m) => cfg.control_plane_tls_mode = m,
+                None => {
+                    diag.set(format!(
+                        "env {key}: expected off, file, or behind_proxy ('{raw}')"
+                    ));
+                    return Err(LoadError::Invalid);
+                }
+            },
+            Kind::TlsCert => {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    cfg.control_plane_tls_cert_file = Some(PathBuf::from(trimmed));
+                }
+            }
+            Kind::TlsKey => {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    cfg.control_plane_tls_key_file = Some(PathBuf::from(trimmed));
+                }
+            }
         }
     }
     Ok(())
@@ -468,6 +552,27 @@ fn apply_cli(cfg: &mut Config, args: &[String], diag: &mut Diag) -> Result<(), L
                     diag.set(format!("CLI --port: not a port '{v}'"));
                     LoadError::Invalid
                 })?;
+            }
+            "--tls-mode" => {
+                let v = value(&mut i, "--tls-mode")?;
+                cfg.control_plane_tls_mode = TlsMode::parse(&v).ok_or_else(|| {
+                    diag.set(format!(
+                        "CLI --tls-mode: expected off, file, or behind_proxy ('{v}')"
+                    ));
+                    LoadError::Invalid
+                })?;
+            }
+            "--tls-cert" => {
+                let v = value(&mut i, "--tls-cert")?;
+                if !v.trim().is_empty() {
+                    cfg.control_plane_tls_cert_file = Some(PathBuf::from(v.trim()));
+                }
+            }
+            "--tls-key" => {
+                let v = value(&mut i, "--tls-key")?;
+                if !v.trim().is_empty() {
+                    cfg.control_plane_tls_key_file = Some(PathBuf::from(v.trim()));
+                }
             }
             "--log-level" => {
                 let v = value(&mut i, "--log-level")?;
@@ -557,6 +662,24 @@ fn validate(cfg: &Config, diag: &mut Diag) -> Result<(), LoadError> {
     if let Err(e) = mcp_studio_core::cors::parse_cidrs(&cfg.control_plane_trusted_proxy_cidrs) {
         diag.set(format!("config: control_plane.trusted_proxy_cidrs: {e}"));
         return Err(LoadError::Invalid);
+    }
+    if cfg.control_plane_tls_mode == TlsMode::File {
+        if cfg
+            .control_plane_tls_cert_file
+            .as_ref()
+            .is_none_or(|p| p.as_os_str().is_empty())
+        {
+            diag.set("config: control_plane.tls.cert_file is required when tls.mode = 'file'");
+            return Err(LoadError::Invalid);
+        }
+        if cfg
+            .control_plane_tls_key_file
+            .as_ref()
+            .is_none_or(|p| p.as_os_str().is_empty())
+        {
+            diag.set("config: control_plane.tls.key_file is required when tls.mode = 'file'");
+            return Err(LoadError::Invalid);
+        }
     }
     Ok(())
 }
@@ -735,6 +858,63 @@ mod tests {
             &mut diag,
         );
         assert_eq!(cfg2.control_plane_port, 8111);
+    }
+
+    #[test]
+    fn tls_mode_config_file_env_cli_and_validation() {
+        let dir = std::env::temp_dir().join(format!("mcp-studio-tls-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tls.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "control_plane": {
+                    "tls": {
+                        "mode": "file",
+                        "cert_file": "/etc/mcp-studio/cert.pem",
+                        "key_file": "/etc/mcp-studio/key.pem"
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let mut diag = Diag::default();
+        let cfg = load_ok(
+            &["--config", path.to_str().unwrap()],
+            &EnvLookup::from_pairs(&[]),
+            &mut diag,
+        );
+        assert_eq!(cfg.control_plane_tls_mode, TlsMode::File);
+        assert_eq!(
+            cfg.control_plane_tls_cert_file.as_deref(),
+            Some(Path::new("/etc/mcp-studio/cert.pem"))
+        );
+        assert_eq!(
+            cfg.control_plane_tls_key_file.as_deref(),
+            Some(Path::new("/etc/mcp-studio/key.pem"))
+        );
+
+        // Missing cert_file / key_file in file mode is rejected.
+        let mut diag2 = Diag::default();
+        let err = load(
+            &["--tls-mode".into(), "file".into()],
+            &EnvLookup::from_pairs(&[]),
+            &mut diag2,
+        )
+        .unwrap_err();
+        assert!(matches!(err, LoadError::Invalid));
+        assert!(diag2.msg().contains("cert_file"));
+
+        // behind_proxy mode does not require cert_file/key_file.
+        let cfg3 = load_ok(
+            &["--tls-mode", "behind_proxy"],
+            &EnvLookup::from_pairs(&[]),
+            &mut diag2,
+        );
+        assert_eq!(cfg3.control_plane_tls_mode, TlsMode::BehindProxy);
+
+        std::fs::remove_dir_all(&dir).ok();
 
         std::fs::remove_dir_all(&dir).ok();
     }

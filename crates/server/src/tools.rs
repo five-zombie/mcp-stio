@@ -592,6 +592,47 @@ impl ToolRuntime {
         guard.get(workspace_id).is_none_or(|p| p.is_allowed(tool))
     }
 
+    /// Evaluate the workspace Policy DSL ruleset deterministically before admission to the queue (F17: T-17.2).
+    pub fn evaluate_policy_dsl(
+        &self,
+        workspace_id: &str,
+        ctx: &mcp_studio_core::policy::PolicyContext<'_>,
+    ) -> mcp_studio_core::policy::PolicyDecision {
+        let raw = {
+            let db = mcp_studio_core::lock(&self.db);
+            mcp_studio_storage::workspaces::get_policy_dsl(db.conn(), workspace_id).unwrap_or_else(
+                |_| mcp_studio_storage::workspaces::DEFAULT_POLICY_DSL_JSON.to_string(),
+            )
+        };
+        match mcp_studio_core::policy::parse_policy_dsl(&raw) {
+            Ok(ruleset) => ruleset.evaluate(ctx),
+            Err(e) => mcp_studio_core::policy::PolicyDecision {
+                allowed: false,
+                effect: mcp_studio_core::policy::PolicyEffect::Deny,
+                matched_rule_id: None,
+                reason: format!("stored workspace policy DSL is invalid (fail-closed): {e}"),
+            },
+        }
+    }
+
+    /// Read the active Git branch name from `<project_dir>/.git/HEAD` if available.
+    pub fn workspace_git_branch(&self, workspace_id: &str) -> Option<String> {
+        let project_dir = {
+            let db = mcp_studio_core::lock(&self.db);
+            workspace_project_dir(db.conn(), workspace_id)?
+        };
+        let head = std::fs::read_to_string(project_dir.join(".git/HEAD")).ok()?;
+        let trimmed = head.trim();
+        if let Some(ref_path) = trimmed.strip_prefix("ref:") {
+            let r = ref_path.trim();
+            return Some(r.strip_prefix("refs/heads/").unwrap_or(r).to_string());
+        }
+        if !trimmed.is_empty() {
+            return Some(trimmed.chars().take(12).collect());
+        }
+        None
+    }
+
     #[cfg(test)]
     pub fn set_job_command_policy(
         &self,

@@ -22,7 +22,7 @@ fn map_tunnel_err(e: TunnelError) -> ApiError {
         TunnelError::InvalidProvider => ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_config",
-            "provider must be none, cloudflare, generic, or external",
+            "provider must be none, cloudflare, generic, external, ngrok, tailscale, or bore",
         ),
         TunnelError::InvalidHostname => ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -33,6 +33,11 @@ fn map_tunnel_err(e: TunnelError) -> ApiError {
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_config",
             "public_url must be a valid http/https URL",
+        ),
+        TunnelError::InvalidCfAccessConfig => ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_config",
+            "Cloudflare Access team_domain, aud, or jwks_url is invalid",
         ),
         TunnelError::DuplicateDomain => ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -114,6 +119,9 @@ pub async fn tunnel_get(
         health_path: "/health".into(),
         trusted_proxy_cidrs_json: "[]".into(),
         verify_public_url: false,
+        cf_access_team_domain: None,
+        cf_access_aud: None,
+        cf_access_jwks_url: None,
         updated_at: 0,
     });
     let cidrs: Vec<String> =
@@ -194,6 +202,9 @@ pub async fn tunnel_get(
                 "health_path": cfg.health_path,
                 "trusted_proxy_cidrs": cidrs,
                 "verify_public_url": cfg.verify_public_url,
+                "cf_access_team_domain": cfg.cf_access_team_domain,
+                "cf_access_aud": cfg.cf_access_aud,
+                "cf_access_jwks_url": cfg.cf_access_jwks_url,
                 "has_token": has_token,
             },
             "runtime": {
@@ -223,6 +234,12 @@ pub struct TunnelPutBody {
     pub trusted_proxy_cidrs: Vec<String>,
     #[serde(default)]
     pub verify_public_url: bool,
+    #[serde(default)]
+    pub cf_access_team_domain: Option<String>,
+    #[serde(default)]
+    pub cf_access_aud: Option<String>,
+    #[serde(default)]
+    pub cf_access_jwks_url: Option<String>,
     /// Write-only: never returned in GET. An empty string removes the token.
     pub token: Option<String>,
 }
@@ -263,6 +280,9 @@ pub async fn tunnel_put(
         trusted_proxy_cidrs_json: serde_json::to_string(&body.trusted_proxy_cidrs)
             .unwrap_or_else(|_| "[]".into()),
         verify_public_url: body.verify_public_url,
+        cf_access_team_domain: body.cf_access_team_domain,
+        cf_access_aud: body.cf_access_aud,
+        cf_access_jwks_url: body.cf_access_jwks_url,
         updated_at: now,
     };
 
@@ -971,6 +991,329 @@ mod tests {
         assert!(probe["data"]["installed"].is_boolean());
         assert!(probe["data"]["any_running"].is_boolean());
         assert!(probe["data"]["startup_service"]["configured"].is_boolean());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn f17_policy_dsl_crud_test_and_mcp_boundary_policy_denied() {
+        let (dir, state, cookie, csrf) = setup_state();
+        let ws_id = mcp_studio_storage::tickets::DEFAULT_WORKSPACE;
+        let app = control::router(state.clone());
+
+        // 1. Default policy GET returns empty ruleset
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/v1/workspaces/{ws_id}/policy"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = read_json(res).await;
+        assert_eq!(body["data"]["policy"]["mode"], "deny_overrides");
+        assert_eq!(body["data"]["policy"]["rules"].as_array().unwrap().len(), 0);
+
+        // 2. Invalid rule (duplicate id) rejected with 422 invalid_policy
+        let bad_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(format!("/api/v1/workspaces/{ws_id}/policy"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::from(
+                        json!({
+                            "mode": "deny_overrides",
+                            "default_effect": "allow",
+                            "rules": [
+                                { "id": "dup", "effect": "deny", "when": { "tool": "ticket.*" } },
+                                { "id": "dup", "effect": "allow", "when": { "tool": "ticket.list" } }
+                            ]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(read_json(bad_res).await["error"]["code"], "invalid_policy");
+
+        // 3. Save valid Policy DSL: deny ticket.list for any agent and deny path *.env*
+        let put_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(format!("/api/v1/workspaces/{ws_id}/policy"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::from(
+                        json!({
+                            "mode": "deny_overrides",
+                            "default_effect": "allow",
+                            "rules": [
+                                {
+                                    "id": "deny-ticket-list",
+                                    "effect": "deny",
+                                    "when": { "tool": "ticket.list" }
+                                },
+                                {
+                                    "id": "deny-env-path",
+                                    "effect": "deny",
+                                    "when": { "tool": "file.*", "path": "*.env*" }
+                                }
+                            ]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_res.status(), StatusCode::OK);
+
+        // 4. Dry-run test endpoint evaluates stored policy deterministically
+        let test_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/v1/workspaces/{ws_id}/policy/test"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::from(
+                        json!({
+                            "tool": "file.read",
+                            "path": "secrets/.env.local",
+                            "session_source": "body_uuid"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(test_res.status(), StatusCode::OK);
+        let dec = read_json(test_res).await;
+        assert_eq!(dec["data"]["decision"]["allowed"], false);
+        assert_eq!(dec["data"]["decision"]["matched_rule_id"], "deny-env-path");
+
+        // 5. Actual MCP tools/call hits Policy DSL BEFORE queue and returns 403 policy_denied
+        let mcp_app = http::mcp_router(state.max_body).with_state(state.clone());
+        let call_res = mcp_app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/mcp")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 42,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "ticket.list",
+                                "arguments": { "session_id": null }
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(call_res.status(), StatusCode::FORBIDDEN);
+        let err_body = read_json(call_res).await;
+        assert_eq!(err_body["error"]["data"]["code"], "policy_denied");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn f17_cf_access_jwt_edge_validation_and_new_tunnel_providers() {
+        use std::io::{Read, Write};
+
+        let (dir, state, cookie, csrf) = setup_state();
+        state.runtime.set_allow_private_dev(true);
+        let ws_id = mcp_studio_storage::tickets::DEFAULT_WORKSPACE;
+        let app = control::router(state.clone());
+
+        // Test RSA keypair (test-only) matching JWKS served by local mock server.
+        const PRIVATE_PEM: &str = "-----BEGIN PRIVATE KEY-----
+MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCoz4JQZjMvKoUZ
+K7cDwgZKn8cKs5qnFrnnTLYHyipqq822YF7IzeJSMJoN9DSPrUKwKYPznq0EJCIs
+Nu7hua0LNoFVtk7WI1G6hdpp+5xogyp1TXWxvsKAzW5vo6SKXaLKcmfG2n/uAu+V
+p/kRNnMyhBixYizLU0YfjtpnuugcGUxdhEQd/R5H/JMhsgvgm6sNRmdZhkyBLxKA
+6wVCrl6+Nm52vfrCN1+aWmePUrEJXh7Xy9SfZNT0j27H4TOiWIS5S3kZeV30RhQ/
+vJPInuGOEiDkJZKBa1uL4xG4LdBrlXeYrwjw/ofAG39upE9lD27ISOqj1yZXfYDL
+46+vncjFAgMBAAECggEAApRRvZQjbGJ1ei0i0ksb5TGMG/WZDVnF2qYkV2/5rGfl
+K2WcCDtKp7D/WGFkQISIJCzx6TRuZ20GiAf1nigcmxWQHx6xi4i0eBD9rOiV7E6V
+//UnzsNRHdIZcvc+103IgZ0+NU/K7FEsZdiLXFZG9d+3w/MFdlovO6b6/JOxdhZF
+5oOJQjciYK1oAcGaDpshfyKTGL2TzQhEwwb++AzFhENqgE2MXoM6cFYWsNpRznDU
+sbwPnQJ0bAVL/7TRbLZXUWTsDh4P2FlmOq6zPf/0tLgwQ+RgN5SBsTB3sLCx0JlX
+5f7s0m+mYHSsAUtK9VOw5s/nGeo7qiG92cB4SYtGGQKBgQDV7JBiUir1DgiB0UYF
+n5MrNXqh5VqXIoq4SnldE4dK/zGZbLe82rRht2wvp1/VxyLp4JXql1wwO/CIVg2/
+BDJVJdriTLSNonGTRwnPrKPmiGV6/QvED5RPMd3bfm7nOkk9sJaNLgyMtbtUglnK
+6XXU8ffKkz5sMVK/dF8wzQs8ewKBgQDKA2emRkX0ajAlggnncdpWwO1Mzn9Dvw/Q
+0NZh6L1FlpXD2FZ1+TwIa5YDeWiZilFfzxjv7rog4gdRFmkXzPj83k1pTfA+autT
+IYV6G45d7BPpziivRGLRKKjWHw9omzFu5V40EZBF+g+Uko/U1U2stHvmN6oPrXUN
+7d+dFkkrvwKBgHwx+yEZ0xayLv4vIRfirO5I/gk/vng/9YlIs2z2CXXg8krAc2uR
+DWgttQF1io3yLrLZUDAB7+OQ6PQ+AX0EUrRcZdc78RbJWGbIt0l6US1lwoTEpDAP
+W2se6E6l+H0Fub+25bDRKzgFydwmUTscjuwyDkntcjAd8ox0Y09Ru1RBAoGAQPcf
+WiW3UYbkvOs47Cl9IfEhX1X5L3w+RdUjXJFQbRSkTTtBcucYG00eDTf6H4aP7NPZ
+HTAUw4Zs+/LNEU5ltEx5cKgT3r7btvxMxJwgCKxnKwWVp+fCL6l3woRynB1spFE3
+Hl+Xmil04T7Q6o0+UZApWDwGgMwznKsnAomsNlkCgYEAswoHIa62xiE897YxUktt
+z9kt/ycWWK/1C7iyHoSifK067sccHFuEF5Tum7nl52c0z6e4Pfcu24eddFs1mkbq
+IOhNSXXIvYX7P+nDV5baOcEA5rXNFdRsQKCMGKMw8J4h0N8kYVF8OtxpGNhFQrpn
+LW+sxsD83UbTkMOaquwR5Ec=
+-----END PRIVATE KEY-----";
+
+        const JWKS_BODY: &str = r#"{"keys":[{"kty":"RSA","use":"sig","alg":"RS256","kid":"cf-key-1","n":"qM-CUGYzLyqFGSu3A8IGSp_HCrOapxa550y2B8oqaqvNtmBeyM3iUjCaDfQ0j61CsCmD856tBCQiLDbu4bmtCzaBVbZO1iNRuoXaafucaIMqdU11sb7CgM1ub6Okil2iynJnxtp_7gLvlaf5ETZzMoQYsWIsy1NGH47aZ7roHBlMXYREHf0eR_yTIbIL4JurDUZnWYZMgS8SgOsFQq5evjZudr36wjdfmlpnj1KxCV4e18vUn2TU9I9ux-EzoliEuUt5GXld9EYUP7yTyJ7hjhIg5CWSgWtbi-MRuC3Qa5V3mK8I8P6HwBt_bqRPZQ9uyEjqo9cmV32Ay-Ovr53IxQ","e":"AQAB"}]}"#;
+
+        let bind_addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+        let listener = std::net::TcpListener::bind(bind_addr).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _jwks_thread = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    JWKS_BODY.len(),
+                    JWKS_BODY
+                );
+                let _ = sock.write_all(resp.as_bytes());
+            }
+        });
+
+        let jwks_url = format!("http://{addr}/cdn-cgi/access/certs");
+
+        // 1. Save tunnel config with new providers (`ngrok`, `tailscale`, `bore`) + Cloudflare Access settings
+        for prov in ["ngrok", "tailscale", "bore"] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::PUT)
+                        .uri(format!("/api/v1/workspaces/{ws_id}/tunnel"))
+                        .header(header::HOST, CP_HOST)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::COOKIE, &cookie)
+                        .header("x-csrf-token", &csrf)
+                        .body(Body::from(
+                            json!({
+                                "provider": prov,
+                                "hostname": format!("{prov}.example.com"),
+                                "cf_access_team_domain": "team.cloudflareaccess.com",
+                                "cf_access_aud": "aud-edge-99",
+                                "cf_access_jwks_url": jwks_url,
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+
+            // Workspace auth_mode is still 'none' -> start must be rejected with 422 public_requires_auth
+            let start_res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("/api/v1/workspaces/{ws_id}/tunnel/actions/start"))
+                        .header(header::HOST, CP_HOST)
+                        .header(header::COOKIE, &cookie)
+                        .header("x-csrf-token", &csrf)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(start_res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(
+                read_json(start_res).await["error"]["code"],
+                "public_requires_auth"
+            );
+        }
+
+        // 2. MCP POST without Cf-Access-Jwt-Assertion -> 401 cf_access_required
+        let mcp_app = http::mcp_router(state.max_body).with_state(state.clone());
+        let no_hdr = mcp_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/mcp")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_hdr.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            read_json(no_hdr).await["error"]["data"]["code"],
+            "cf_access_required"
+        );
+
+        // 3. Valid Cf-Access-Jwt-Assertion signed by our test key passes edge validation -> 200 initialize
+        let exp = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64)
+            + 3600;
+        let mut hdr = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+        hdr.kid = Some("cf-key-1".to_string());
+        let enc_key = jsonwebtoken::EncodingKey::from_rsa_pem(PRIVATE_PEM.as_bytes()).unwrap();
+        let valid_jwt = jsonwebtoken::encode(
+            &hdr,
+            &json!({
+                "iss": "https://team.cloudflareaccess.com",
+                "aud": ["aud-edge-99"],
+                "email": "ops@example.com",
+                "exp": exp,
+            }),
+            &enc_key,
+        )
+        .unwrap();
+
+        let ok_res = mcp_app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/mcp")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(crate::auth::CF_ACCESS_JWT_HEADER, &valid_jwt)
+                    .body(Body::from(
+                        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_res.status(), StatusCode::OK);
 
         std::fs::remove_dir_all(&dir).ok();
     }

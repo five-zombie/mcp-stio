@@ -39,6 +39,8 @@ default → JSON file (--config) → environment variable → CLI flag
 | Option | Env | Default | Description |
 | --- | --- | --- | --- |
 | `--host` / `--port` | `MCP_STUDIO_CONTROL_PLANE_HOST` / `MCP_STUDIO_CONTROL_PLANE_PORT` | `127.0.0.1:8787` | Dashboard & Control Plane |
+| `--tls-mode` | `MCP_STUDIO_TLS_MODE` | `off` | Control Plane TLS mode: `off`, `file` (`rustls`), or `behind_proxy` |
+| `--tls-cert` / `--tls-key` | `MCP_STUDIO_TLS_CERT_FILE` / `MCP_STUDIO_TLS_KEY_FILE` | — | PEM certificate chain and private key paths (required when `--tls-mode file`) |
 | `--data-dir` | `MCP_STUDIO_DATA_DIR` | `~/.local/share/mcp-studio` | Location of SQLite, backups, buffer journal, master key, and per-workspace JSONL logs (`logs/<workspace_id>.jsonl`) |
 | `--trusted-dir` | — | `[]` | Trusted project root directory for mutations (can be repeated; deny by default) |
 | `--log-level` | `MCP_STUDIO_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `err` |
@@ -58,6 +60,9 @@ default → JSON file (--config) → environment variable → CLI flag
 # Reset an operator account password (revokes all active sessions & writes an audit entry)
 mcp-studio --reset-password <username>
 
+# Disable TOTP MFA and revoke all active dashboard sessions (for lost authenticator recovery)
+mcp-studio --reset-mfa <username>
+
 # Rotate the AEAD master key (atomically re-encrypts the entire secrets table + bumps key_version)
 mcp-studio --rotate-master-key
 
@@ -74,12 +79,69 @@ mcp-studio --status
 - **Pre-Migration Backup:** whenever a new binary version introduces a new schema migration, the SQLite backup API automatically creates a consistent copy in `<data_dir>/backups/` before the migration is applied.
 - **Restore:** stop the `mcp-studio` process, replace the `.db` file with the desired backup file, make sure `master.key` matches, then start it again.
 
-## 5. Multi-Workspace, Tunnel & Reverse Proxy
+## 5. Multi-Workspace, Tunnel, TLS & Reverse Proxy
 
-- **Multi-Port:** add a workspace through the dashboard (`Multi-Listener & Workspaces`) or `POST /api/v1/workspaces`. Each listener has an independent port, identity (`/` and `/health`), token, tickets, and CORS policy.
-- **Public Access & Tunnel:** a workspace with `auth_mode = none` is **always rejected** for tunnel start (`422 public_requires_auth`). Enable `bearer` or `oauth` first.
+- **Multi-Port:** add a workspace through the dashboard (`Multi-Listener & Workspaces`) or `POST /api/v1/workspaces`. Each listener has an independent port, identity (`/` and `/health`), token, tickets, Policy DSL ruleset, and CORS policy.
+- **Public Access & Tunnel:** supports `cloudflare`, `ngrok`, `tailscale`, `bore`, `generic`, and `external` providers. A workspace with `auth_mode = none` is **always rejected** for tunnel start (`422 public_requires_auth`). Enable `bearer` or `oauth` first.
+- **Cloudflare Access Edge JWT (optional):** configure `cf_access_team_domain` and `cf_access_aud` on a workspace tunnel to require a valid `Cf-Access-Jwt-Assertion` JWT (verified against Cloudflare Access JWKS) as an extra edge layer before workspace bearer/OAuth auth.
 - **Trusted Proxy CIDR:** populate `trusted_proxy_cidrs` only with internal reverse proxy/tunnel CIDRs. `X-Forwarded-*` headers from IPs outside the CIDR range are always ignored.
 - **Upstream Proxy & SSRF Guard:** upstream URLs only accept public `http`/`https`; loopback, private, link-local, and cloud metadata addresses (`169.254.169.254`, `metadata.google.internal`, `fe80::/10`, `fd00:ec2::254`) are blocked (`422 unsafe_upstream`).
+
+### Direct TLS (`rustls`, `control_plane.tls.mode = "file"`)
+
+MCP Studio serves HTTPS directly using `rustls` (no OpenSSL dependency). When `tls.mode = "file"` is active, the Control Plane automatically sends `Strict-Transport-Security: max-age=31536000; includeSubDomains` and marks session cookies `Secure`.
+
+```json
+{
+  "control_plane": {
+    "host": "127.0.0.1",
+    "port": 8787,
+    "tls": {
+      "mode": "file",
+      "cert_file": "/etc/mcp-studio/fullchain.pem",
+      "key_file": "/etc/mcp-studio/privkey.pem"
+    }
+  }
+}
+```
+
+### Production Reverse Proxy with Automatic ACME
+
+When terminating TLS at a reverse proxy, set `"tls": { "mode": "behind_proxy" }` and add the proxy IP to `control_plane.trusted_proxy_cidrs` (for example `["127.0.0.1/32"]`) so `X-Forwarded-Proto: https` enables HSTS and `Secure` cookies without allowing header spoofing.
+
+#### Caddy (Automatic ACME / Let's Encrypt)
+
+```caddyfile
+studio.example.com {
+    reverse_proxy 127.0.0.1:8787 {
+        header_up Host {host}
+        header_up X-Forwarded-Proto {scheme}
+        header_up X-Forwarded-For {remote_host}
+    }
+}
+```
+
+#### Nginx (with Certbot / ACME)
+
+```nginx
+server {
+    listen 443 ssl http2;
+    server_name studio.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/studio.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/studio.example.com/privkey.pem;
+
+    location / {
+        proxy_pass http://127.0.0.1:8787;
+        proxy_http_version 1.1;
+        proxy_set_header Host              $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header Connection        "";
+        proxy_buffering off; # required for SSE (/api/v1/events)
+    }
+}
+```
 
 ## 6. Upgrade & Troubleshooting
 

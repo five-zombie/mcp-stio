@@ -1,7 +1,7 @@
 //! Tunnel and domain storage per workspace (F5: T-5.1; docs/data-model.md §5.6).
 //!
 //! Rules:
-//! - Valid providers: `none`, `cloudflare`, `generic`, `external`.
+//! - Valid providers: `none`, `cloudflare`, `generic`, `external`, `ngrok`, `tailscale`, `bore`.
 //! - `provider = 'none'` clears `hostname` and `public_url`.
 //! - One active domain per workspace; `hostname` and `public_url` are globally unique.
 //! - Tunnel tokens are stored in the `secrets` table (`owner_type = 'tunnel'`, `name = 'token'`).
@@ -21,6 +21,9 @@ pub struct TunnelConfig {
     pub health_path: String,
     pub trusted_proxy_cidrs_json: String,
     pub verify_public_url: bool,
+    pub cf_access_team_domain: Option<String>,
+    pub cf_access_aud: Option<String>,
+    pub cf_access_jwks_url: Option<String>,
     pub updated_at: i64,
 }
 
@@ -39,6 +42,7 @@ pub enum TunnelError {
     InvalidProvider,
     InvalidHostname,
     InvalidPublicUrl,
+    InvalidCfAccessConfig,
     DuplicateDomain,
     Db(String),
 }
@@ -47,10 +51,17 @@ impl std::fmt::Display for TunnelError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             TunnelError::InvalidProvider => {
-                write!(f, "provider must be none, cloudflare, generic, or external")
+                write!(
+                    f,
+                    "provider must be none, cloudflare, generic, external, ngrok, tailscale, or bore"
+                )
             }
             TunnelError::InvalidHostname => write!(f, "public hostname is not valid"),
             TunnelError::InvalidPublicUrl => write!(f, "public_url must be a valid http/https URL"),
+            TunnelError::InvalidCfAccessConfig => write!(
+                f,
+                "Cloudflare Access configuration (team_domain, aud, or jwks_url) is not valid"
+            ),
             TunnelError::DuplicateDomain => {
                 write!(
                     f,
@@ -70,7 +81,10 @@ fn map_err(e: rusqlite::Error) -> TunnelError {
 }
 
 pub fn valid_provider(p: &str) -> bool {
-    matches!(p, "none" | "cloudflare" | "generic" | "external")
+    matches!(
+        p,
+        "none" | "cloudflare" | "generic" | "external" | "ngrok" | "tailscale" | "bore"
+    )
 }
 
 pub fn valid_hostname(h: &str) -> bool {
@@ -102,7 +116,8 @@ pub fn get_config(
 ) -> Result<Option<TunnelConfig>, TunnelError> {
     conn.query_row(
         "SELECT workspace_id, provider, hostname, public_url, command, auto_start,
-                health_path, trusted_proxy_cidrs_json, verify_public_url, updated_at
+                health_path, trusted_proxy_cidrs_json, verify_public_url,
+                cf_access_team_domain, cf_access_aud, cf_access_jwks_url, updated_at
            FROM tunnel_config WHERE workspace_id = ?1",
         params![workspace_id],
         |r| {
@@ -116,12 +131,29 @@ pub fn get_config(
                 health_path: r.get(6)?,
                 trusted_proxy_cidrs_json: r.get(7)?,
                 verify_public_url: r.get::<_, i64>(8)? != 0,
-                updated_at: r.get(9)?,
+                cf_access_team_domain: r.get(9)?,
+                cf_access_aud: r.get(10)?,
+                cf_access_jwks_url: r.get(11)?,
+                updated_at: r.get(12)?,
             })
         },
     )
     .optional()
     .map_err(map_err)
+}
+
+fn normalize_cf_team_domain(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stripped = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed)
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    Some(stripped)
 }
 
 pub fn upsert_config(conn: &Connection, cfg: &TunnelConfig, now: i64) -> Result<(), TunnelError> {
@@ -158,6 +190,38 @@ pub fn upsert_config(conn: &Connection, cfg: &TunnelConfig, now: i64) -> Result<
         (host, pub_url)
     };
 
+    let cf_team = cfg
+        .cf_access_team_domain
+        .as_deref()
+        .and_then(normalize_cf_team_domain);
+    if let Some(ref domain) = cf_team
+        && !valid_hostname(domain)
+    {
+        return Err(TunnelError::InvalidCfAccessConfig);
+    }
+    let cf_aud = cfg
+        .cf_access_aud
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref aud) = cf_aud
+        && (aud.len() > 256 || aud.chars().any(|c| c.is_whitespace() || c.is_control()))
+    {
+        return Err(TunnelError::InvalidCfAccessConfig);
+    }
+    let cf_jwks = cfg
+        .cf_access_jwks_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref jwks) = cf_jwks
+        && !valid_public_url(jwks)
+    {
+        return Err(TunnelError::InvalidCfAccessConfig);
+    }
+
     let health_path = if cfg.health_path.trim().is_empty() {
         "/health"
     } else {
@@ -167,8 +231,9 @@ pub fn upsert_config(conn: &Connection, cfg: &TunnelConfig, now: i64) -> Result<
     conn.execute(
         "INSERT INTO tunnel_config (
             workspace_id, provider, hostname, public_url, command, auto_start,
-            health_path, trusted_proxy_cidrs_json, verify_public_url, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            health_path, trusted_proxy_cidrs_json, verify_public_url,
+            cf_access_team_domain, cf_access_aud, cf_access_jwks_url, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
          ON CONFLICT(workspace_id) DO UPDATE SET
             provider                 = excluded.provider,
             hostname                 = excluded.hostname,
@@ -178,6 +243,9 @@ pub fn upsert_config(conn: &Connection, cfg: &TunnelConfig, now: i64) -> Result<
             health_path              = excluded.health_path,
             trusted_proxy_cidrs_json = excluded.trusted_proxy_cidrs_json,
             verify_public_url        = excluded.verify_public_url,
+            cf_access_team_domain    = excluded.cf_access_team_domain,
+            cf_access_aud            = excluded.cf_access_aud,
+            cf_access_jwks_url       = excluded.cf_access_jwks_url,
             updated_at               = excluded.updated_at",
         params![
             cfg.workspace_id,
@@ -192,6 +260,9 @@ pub fn upsert_config(conn: &Connection, cfg: &TunnelConfig, now: i64) -> Result<
             health_path,
             cfg.trusted_proxy_cidrs_json,
             i64::from(cfg.verify_public_url),
+            cf_team,
+            cf_aud,
+            cf_jwks,
             now,
         ],
     )
@@ -316,6 +387,9 @@ mod tests {
             health_path: "/health".into(),
             trusted_proxy_cidrs_json: r#"["127.0.0.1/32"]"#.into(),
             verify_public_url: false,
+            cf_access_team_domain: None,
+            cf_access_aud: None,
+            cf_access_jwks_url: None,
             updated_at: 100,
         };
         upsert_config(c, &cfg1, 100).unwrap();

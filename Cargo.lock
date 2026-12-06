@@ -708,6 +708,8 @@ dependencies = [
  "futures-core",
  "hex",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "jsonwebtoken",
  "mcp-studio-ast-engine",
  "mcp-studio-core",
@@ -715,10 +717,13 @@ dependencies = [
  "rand",
  "ring",
  "rusqlite",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2",
  "tokio",
+ "tokio-rustls",
  "tower",
  "ureq",
 ]
@@ -1354,6 +1359,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "tokio-rustls"
+version = "0.26.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c9cc2678c2cdd569ef8215e2afd7954ada2ae20b4fdd2c5fe6139a3b02d105db"
+dependencies = [
+ "rustls",
+ "tokio",
 ]
 
 [[package]]
