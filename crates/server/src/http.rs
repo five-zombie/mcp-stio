@@ -1004,6 +1004,86 @@ async fn mcp_post_for(
             }
             to_response(mcp::HandleResult::ok(parsed.req_id.as_ref(), list_val))
         }
+        "prompts/list" => {
+            if let Err(d) = auth::check_scope(&principal, "tools:read") {
+                return apply_response_headers(auth_denied(d), &response_headers);
+            }
+            to_response(mcp::HandleResult::ok(
+                parsed.req_id.as_ref(),
+                crate::mcp_guides::prompts_list_json(),
+            ))
+        }
+        "prompts/get" => {
+            if let Err(d) = auth::check_scope(&principal, "tools:read") {
+                return apply_response_headers(auth_denied(d), &response_headers);
+            }
+            let params = crate::mcp::extract_params(&body).unwrap_or(serde_json::Value::Null);
+            let Some(prompt_name) = params
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return apply_response_headers(
+                    to_response(mcp::HandleResult::error(
+                        400,
+                        parsed.req_id.as_ref(),
+                        -32602,
+                        "prompts/get requires 'name'",
+                    )),
+                    &response_headers,
+                );
+            };
+            match crate::mcp_guides::prompt_get_json(prompt_name, params.get("arguments")) {
+                Ok(res) => to_response(mcp::HandleResult::ok(parsed.req_id.as_ref(), res)),
+                Err(msg) => to_response(mcp::HandleResult::error(
+                    400,
+                    parsed.req_id.as_ref(),
+                    -32602,
+                    &msg,
+                )),
+            }
+        }
+        "resources/list" => {
+            if let Err(d) = auth::check_scope(&principal, "tools:read") {
+                return apply_response_headers(auth_denied(d), &response_headers);
+            }
+            to_response(mcp::HandleResult::ok(
+                parsed.req_id.as_ref(),
+                crate::mcp_guides::resources_list_json(),
+            ))
+        }
+        "resources/read" => {
+            if let Err(d) = auth::check_scope(&principal, "tools:read") {
+                return apply_response_headers(auth_denied(d), &response_headers);
+            }
+            let params = crate::mcp::extract_params(&body).unwrap_or(serde_json::Value::Null);
+            let Some(uri) = params
+                .get("uri")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return apply_response_headers(
+                    to_response(mcp::HandleResult::error(
+                        400,
+                        parsed.req_id.as_ref(),
+                        -32602,
+                        "resources/read requires 'uri'",
+                    )),
+                    &response_headers,
+                );
+            };
+            match crate::mcp_guides::resource_read_json(uri) {
+                Ok(res) => to_response(mcp::HandleResult::ok(parsed.req_id.as_ref(), res)),
+                Err(msg) => to_response(mcp::HandleResult::error(
+                    400,
+                    parsed.req_id.as_ref(),
+                    -32602,
+                    &msg,
+                )),
+            }
+        }
         "tools/call" => {
             // Enforce `session_id: string | null` on every tools/call so 1 agent conversation
             // maps 1:1 to 1 persistent session in `mcp-studio` (even across stateless HTTP reconnects
@@ -1588,7 +1668,12 @@ fn workspace_identity(
 ) -> (String, String, String, String) {
     let db = mcp_studio_core::lock(&runtime.db);
     let knl_installed = crate::knowledges::is_knl_view_installed();
-    let workflow_hint = "Guided workflow (D32): call `workflow.status` first to inspect the active stage (`bootstrap_knowledge` -> `planning` -> `execution` -> `review_and_sync`). Never create tickets before relevant `.knowledges/` docs exist (`knowledge.scaffold` / `knowledge.write`). For multi-ticket sprints or milestones (>= 2 tickets), create a Plan (`plan.create` -> `plan.validate` -> `plan.promote`); use direct `ticket.create` only for a single isolated task; if `ready_to_claim` is non-empty, call `ticket.claim`.";
+    let workflow_hint = "Guided workflow & coding rules (D32/D35):\n\
+1. START HERE: Call `workflow.status` first (with `session_id: null` on your first call, then reuse the returned `session_id` UUID on every subsequent call). It returns your `session_role` (`lead_planner` vs `worker`), `current_stage`, `next_recommended_action` (whether to START or WAIT), `ticket_creation_rules`, and `coding_lifecycle`.\n\
+2. ROLES & WHEN TO WAIT: Only sessions with `ticket.create` delegation enabled in Dashboard -> Connected Sessions (`session_role.role == \"lead_planner\"`) may call `ticket.create`, `ticket.delete`, `ticket.freeze`, `plan.create`, `plan.update`, or `plan.promote`. If your session is a `worker` (`can_manage_tickets == false`) and `tickets.ready_to_claim` is empty, WAIT and poll `workflow.status` / `ticket.list` (do NOT attempt `ticket.create` or `plan.create`).\n\
+3. HOW TO CREATE TICKETS (Lead Planner only): Never create tickets before relevant `.knowledges/` docs exist (`knowledge.scaffold` / `knowledge.write`). Every `ticket.create` requires `title`, `ticket_type` (`feature|refactor|bugfix|cleanup`), `knowledge_refs` (>= 1 existing `.knowledges/...` file), and `files` (`[{\"op\": \"create|update|delete\", \"path\": \"src/...\", \"symbol\": \"optional_rust_symbol\"}]`, never `.knowledges/`). Use `plan.create` -> `plan.validate` -> `plan.promote` for >= 2 tickets.\n\
+4. WHEN CODING STARTS & EXACT CODING LOOP: NEVER edit or create source files before claiming a ticket (`ticket.claim`). Once a ticket is claimed by your session: `ticket.claim(ticket_id)` -> `ticket.update(ticket_id, state=\"in_progress\")` -> `buffer.open(ticket_id, path, expires_in_ms=120000)` (max `180000` ms) -> `symbol.replace`/`symbol.insert`/`symbol.rename`/`symbol.delete` or `buffer.patch` -> `ticket.check()` -> `buffer.commit(ticket_id)` -> `ticket.update(ticket_id, state=\"review\")` -> `ticket.update(ticket_id, state=\"done\")`.\n\
+5. BUILT-IN SKILLS: Read MCP prompts (`mcp-studio-workflow`, `mcp-studio-ticket-rules`, `mcp-studio-coding-loop`, `mcp-studio-worker-sync`) or resources (`mcp-studio://skills/*`) for full examples.";
     let session_hint = "Session contract: every tool call requires `session_id` (string UUID or null). Pass `session_id: null` ONLY on your first tool call to claim a new session UUID; thereafter ALWAYS pass that exact returned `session_id` UUID on every subsequent tool call.";
     match mcp_studio_storage::workspaces::get(db.conn(), workspace_id) {
         Ok(Some(ws)) => {
@@ -3132,5 +3217,133 @@ mod tests {
             json_body(r_revoked).await["error"]["data"]["code"],
             "ticket_create_not_delegated"
         );
+    }
+
+    #[tokio::test]
+    async fn mcp_prompts_resources_and_tool_schemas_guide_agents() {
+        let (state, token) = bearer_state(&["tools:read", "tickets:read", "tickets:write"]);
+        state.runtime.start_queue();
+        let app = mcp_router(state.max_body).with_state(state);
+
+        let init_res = app
+            .clone()
+            .oneshot(request(Method::POST, "/mcp", Some(&token), None))
+            .await
+            .unwrap();
+        assert_eq!(init_res.status(), StatusCode::OK);
+        let sid = init_res
+            .headers()
+            .get(mcp::SESSION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_string();
+        let init_json = json_body(init_res).await;
+        assert!(init_json["result"]["capabilities"]["prompts"].is_object());
+        assert!(init_json["result"]["capabilities"]["resources"].is_object());
+        let instr = init_json["result"]["instructions"].as_str().unwrap();
+        assert!(instr.contains("workflow.status"));
+        assert!(instr.contains("ticket.claim"));
+
+        let post_rpc = |id: i64, method: &str, params: serde_json::Value| {
+            let app = app.clone();
+            let token = token.clone();
+            let sid = sid.clone();
+            let method = method.to_string();
+            async move {
+                app.oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/mcp")
+                        .header("host", HOST)
+                        .header("content-type", "application/json")
+                        .header("authorization", format!("Bearer {token}"))
+                        .header(mcp::SESSION_HEADER, &sid)
+                        .body(Body::from(
+                            serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "method": method,
+                                "params": params
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+            }
+        };
+
+        // 1. tools/list includes full parameter schemas for ticket.create and buffer.open
+        let tools_res = post_rpc(2, "tools/list", serde_json::json!({})).await;
+        assert_eq!(tools_res.status(), StatusCode::OK);
+        let tools_json = json_body(tools_res).await;
+        let tools_arr = tools_json["result"]["tools"].as_array().unwrap();
+        let tc_schema = tools_arr
+            .iter()
+            .find(|t| t["name"] == "ticket.create")
+            .unwrap();
+        assert_eq!(
+            tc_schema["inputSchema"]["required"],
+            serde_json::json!(["session_id", "title", "files", "knowledge_refs"])
+        );
+        assert!(
+            tc_schema["inputSchema"]["properties"]["files"]["items"]["properties"]["op"]
+                .is_object()
+        );
+
+        // 2. prompts/list and prompts/get expose built-in workflow & coding skills
+        let plist_res = post_rpc(3, "prompts/list", serde_json::json!({})).await;
+        assert_eq!(plist_res.status(), StatusCode::OK);
+        let plist = json_body(plist_res).await;
+        let prompts = plist["result"]["prompts"].as_array().unwrap();
+        assert!(prompts.iter().any(|p| p["name"] == "mcp-studio-workflow"));
+        assert!(
+            prompts
+                .iter()
+                .any(|p| p["name"] == "mcp-studio-ticket-rules")
+        );
+        assert!(
+            prompts
+                .iter()
+                .any(|p| p["name"] == "mcp-studio-coding-loop")
+        );
+
+        let pget_res = post_rpc(
+            4,
+            "prompts/get",
+            serde_json::json!({ "name": "mcp-studio-ticket-rules", "arguments": { "context": "auth feature" } }),
+        )
+        .await;
+        assert_eq!(pget_res.status(), StatusCode::OK);
+        let pget = json_body(pget_res).await;
+        let msg_txt = pget["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(msg_txt.contains("knowledge_refs"));
+        assert!(msg_txt.contains("Current context: auth feature"));
+
+        // 3. resources/list and resources/read expose readable runbooks
+        let rlist_res = post_rpc(5, "resources/list", serde_json::json!({})).await;
+        assert_eq!(rlist_res.status(), StatusCode::OK);
+        let rlist = json_body(rlist_res).await;
+        assert!(
+            rlist["result"]["resources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["uri"] == "mcp-studio://skills/coding-lifecycle")
+        );
+
+        let rread_res = post_rpc(
+            6,
+            "resources/read",
+            serde_json::json!({ "uri": "mcp-studio://skills/coding-lifecycle" }),
+        )
+        .await;
+        assert_eq!(rread_res.status(), StatusCode::OK);
+        let rread = json_body(rread_res).await;
+        let rtext = rread["result"]["contents"][0]["text"].as_str().unwrap();
+        assert!(rtext.contains("buffer.open"));
     }
 }

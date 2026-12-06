@@ -135,7 +135,9 @@ pub fn initialize_with_identity(
     let mut result = serde_json::json!({
         "protocolVersion": negotiated,
         "capabilities": {
-            "tools": {}
+            "tools": {},
+            "prompts": {},
+            "resources": {}
         },
         "serverInfo": server_info
     });

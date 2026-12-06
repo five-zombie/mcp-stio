@@ -1,0 +1,969 @@
+//! Built-in MCP tool JSON Schemas, Prompts (callable workflow skills), and Resources
+//! (readable runbooks) so any connected AI coding agent immediately knows:
+//! 1. Exact parameter schemas for every tool (`tools/list` `inputSchema`).
+//! 2. How to create valid tickets (`ticket.create`) and sprint/milestone plans (`plan.create`).
+//! 3. Session roles (`lead_planner` vs `worker`), when to start immediately, and when to wait.
+//! 4. The complete end-to-end coding lifecycle (when coding is forbidden vs allowed, and the
+//!    exact virtual editor loop from `ticket.claim` to `buffer.commit` and `ticket.update(done)`).
+
+use serde_json::{Value, json};
+
+pub struct PromptSpec {
+    pub name: &'static str,
+    pub title: &'static str,
+    pub description: &'static str,
+    pub body: &'static str,
+}
+
+pub struct ResourceSpec {
+    pub uri: &'static str,
+    pub name: &'static str,
+    pub title: &'static str,
+    pub description: &'static str,
+    pub mime_type: &'static str,
+    pub text: &'static str,
+}
+
+pub const PROMPTS: &[PromptSpec] = &[
+    PromptSpec {
+        name: "mcp-studio-workflow",
+        title: "MCP Studio: End-to-End Workflow & Coding Lifecycle",
+        description: "Complete step-by-step skill covering session handshake, role detection (Lead Planner vs Worker), when to wait vs start, .knowledges/ docs, Plan/Ticket creation, and safe AST coding.",
+        body: "# MCP Studio End-to-End Agent Workflow & Coding Skill\n\n\
+Follow this exact sequence every time you connect to an MCP Studio workspace:\n\n\
+## Phase 1 — Handshake & Role Orientation (Mandatory First Step)\n\
+1. **Claim/reuse your session:** Pass `\"session_id\": null` ONLY on your very first `tools/call`. Save the returned `session_id` UUID and pass that exact UUID on every subsequent tool call. Optionally call `session.alias` (e.g. `{\"alias\": \"Planner\"}` or `{\"alias\": \"Coder-1\"}`) so the operator sees your name in the Dashboard.\n\
+2. **Call `workflow.status` immediately:** Inspect `session_role`, `current_stage`, `tickets.ready_to_claim`, and `next_recommended_action`.\n\
+   - **`session_role.role == \"lead_planner\"` (`can_manage_tickets: true`):** You are delegated in the Dashboard to create/validate/promote Plans (`plan.*`) and create/freeze/delete Tickets (`ticket.create`, `ticket.freeze`, `ticket.delete`).\n\
+   - **`session_role.role == \"worker\"` (`can_manage_tickets: false`):** You are a coding/execution worker. You CANNOT create, delete, or freeze tickets/plans.\n\n\
+## Phase 2 — Decide: Start Immediately vs Wait\n\
+- **If `session_role.my_active_tickets` is non-empty:** You already own an active ticket. Jump directly to **Phase 4 (Coding Loop)** on that ticket.\n\
+- **Else if `tickets.ready_to_claim` is non-empty:** Call `ticket.claim` on an unblocked open ticket immediately, then proceed to **Phase 4 (Coding Loop)**.\n\
+- **Else if `session_role.role == \"worker\"` (`can_manage_tickets == false`):**\n\
+  - **WAIT — DO NOT GUESS OR CALL `ticket.create` / `plan.create` (it will return 403 `ticket_create_not_delegated`).**\n\
+  - Poll `workflow.status` or `ticket.list` every ~15 seconds until the Lead Planner or Operator creates/promotes tickets into `ready_to_claim` (or ask the operator to click **Delegate ticket.create** for your session in Dashboard -> Connected Sessions).\n\
+- **Else (`session_role.role == \"lead_planner\"`):**\n\
+  - If `knowledge.tier1_ready == false` (`bootstrap_knowledge` stage): write Tier 1 docs first via `knowledge.scaffold` / `knowledge.write` (requires `can_write_knowledge: true` in Dashboard).\n\
+  - Once `.knowledges/` docs exist (`planning` stage): create a Plan (`plan.create` -> `plan.validate` -> `plan.promote`) for >= 2 tickets, or `ticket.create` for 1 isolated task.\n\n\
+## Phase 3 — How to Create Valid Tickets & Plans (Lead Planner Only)\n\
+- **Never create tickets before relevant `.knowledges/` documentation exists.**\n\
+- Every `ticket.create` MUST include:\n\
+  1. `title`: clear, concise task summary.\n\
+  2. `ticket_type`: `\"feature\"` | `\"refactor\"` | `\"bugfix\"` | `\"cleanup\"`.\n\
+  3. `knowledge_refs`: non-empty array of existing `.knowledges/...` relative paths (e.g. `[\".knowledges/docs/prd.md\"]`).\n\
+  4. `files`: non-empty array of target objects `{\"op\": \"create\" | \"update\" | \"delete\", \"path\": \"src/...\", \"symbol\": \"optional_rust_symbol\"}`. Never put `.knowledges/` paths in `files`.\n\
+- For multi-ticket work (>= 2 tickets or dependent tasks): use `plan.create` -> `plan.validate` -> `plan.promote` so all tickets and `depends_on` edges are created atomically.\n\n\
+## Phase 4 — When Coding Starts & The Exact Coding Loop (Strictly Enforced)\n\
+**CRITICAL RULE: NEVER edit or create source files before claiming a ticket (`ticket.claim`).**\n\
+Coding starts ONLY after `ticket.claim` succeeds for your `session_id`:\n\
+1. **Claim:** `ticket.claim({\"session_id\": \"<uuid>\", \"ticket_id\": \"<id>\"})` (atomically locks your manifest `files` / `symbol`s).\n\
+2. **Mark In-Progress:** `ticket.update({\"session_id\": \"<uuid>\", \"ticket_id\": \"<id>\", \"state\": \"in_progress\"})`.\n\
+3. **Open Virtual Buffer:** `buffer.open({\"session_id\": \"<uuid>\", \"ticket_id\": \"<id>\", \"path\": \"<file-from-manifest>\", \"expires_in_ms\": 120000})` (`expires_in_ms` MUST be `<= 180000`, max 3 minutes).\n\
+4. **Edit via AST or Patch:**\n\
+   - Prefer AST tools on Rust symbols: `symbol.replace`, `symbol.insert`, `symbol.rename`, `symbol.delete` (or byte-range `buffer.patch`).\n\
+   - Use `buffer.preview` to verify materialized code before committing.\n\
+5. **Check Contracts & Notices:** Call `ticket.check({\"session_id\": \"<uuid>\"})` to ensure no upstream contract references are stale and no operator notes are pending.\n\
+6. **Commit Atomically to Disk:** Call `buffer.commit({\"session_id\": \"<uuid>\", \"ticket_id\": \"<id>\"})` (runs syntax preflight, normalizes line endings, writes atomically to disk, and releases file/symbol locks).\n\
+7. **Complete Ticket:** Transition `ticket.update(..., \"state\": \"review\")` and then `ticket.update(..., \"state\": \"done\")` (or run verification tests first via `job.start` / `job.wait`).\n",
+    },
+    PromptSpec {
+        name: "mcp-studio-ticket-rules",
+        title: "MCP Studio: Ticket & Plan Creation Rules",
+        description: "Exact JSON format, required fields, validation rules, and delegation requirements for ticket.create and plan.create.",
+        body: "# MCP Studio Ticket & Plan Creation Rules\n\n\
+## 1. Prerequisites\n\
+1. Your session MUST have `ticket.create` delegation enabled in Dashboard -> Workspace -> **Connected Sessions** (`session_role.can_manage_tickets == true`).\n\
+2. Relevant specification documents MUST already exist under `.knowledges/` (check with `workflow.status` or `knowledge.list`).\n\n\
+## 2. When to Use `plan.create` vs `ticket.create`\n\
+- **2 or more tickets / sprint / milestone / dependent tasks:** Use `plan.create` -> `plan.validate` -> `plan.promote`.\n\
+- **1 isolated bugfix or cleanup on an already-documented feature:** Use `ticket.create` directly.\n\
+- **If `tickets.ready_to_claim` already has matching open tickets:** Do NOT create duplicates — call `ticket.claim` instead.\n\n\
+## 3. Exact `ticket.create` Payload Rules\n\
+```json\n\
+{\n\
+  \"session_id\": \"<your-session-uuid>\",\n\
+  \"title\": \"Implement JWT token validation middleware\",\n\
+  \"description\": \"Validate Bearer JWT signature and exp claim before routing.\",\n\
+  \"ticket_type\": \"feature\",\n\
+  \"knowledge_refs\": [\".knowledges/features/auth.md\"],\n\
+  \"files\": [\n\
+    { \"op\": \"create\", \"path\": \"src/auth/jwt.rs\" },\n\
+    { \"op\": \"update\", \"path\": \"src/router.rs\", \"symbol\": \"build_router\" }\n\
+  ],\n\
+  \"depends_on\": []\n\
+}\n\
+```\n\
+- `knowledge_refs` (REQUIRED, >= 1 item): Must start with `.knowledges/`, contain no `..`, and point to an existing file on disk.\n\
+- `files` (REQUIRED, >= 1 item):\n\
+  - `op`: `\"create\"` (file must NOT exist on disk yet; omit `symbol`), `\"update\"` (file must exist on disk or be created by a `depends_on` ticket; optional Rust `symbol`), or `\"delete\"` (file must exist on disk; no dangling Rust `mod`/`use` references outside this ticket).\n\
+  - `path`: Relative to workspace project root. **Forbidden:** paths inside `.knowledges/` (use `knowledge.write` instead).\n\
+  - `symbol` (optional): Rust item name (`fn`, `struct`, `enum`, `trait`, `mod`). Locking at symbol granularity allows another agent to edit a different symbol in the same file concurrently!\n",
+    },
+    PromptSpec {
+        name: "mcp-studio-coding-loop",
+        title: "MCP Studio: Safe Virtual Editor Coding Playbook",
+        description: "Step-by-step rules for when coding is permitted and how to edit, verify, and commit code safely without conflicts.",
+        body: "# MCP Studio Coding Lifecycle & Virtual Editor Playbook\n\n\
+## 1. Hard Gate: When Coding Begins\n\
+- **FORBIDDEN before `ticket.claim`:** You may read files/symbols (`symbol.list`, `symbol.find`, `symbol.references`, `knowledge.read`) at any time, but you CANNOT open buffers or mutate code until you have claimed a ticket (`ticket.claim`).\n\
+- **ALLOWED immediately after `ticket.claim`:** Once a ticket is claimed by your `session_id` (state `claimed`, `in_progress`, or `unfinished`), coding is unlocked for the exact `files` / `symbol` entries declared in that ticket's manifest.\n\n\
+## 2. Step-by-Step Coding Loop\n\
+1. `ticket.claim` -> claims the ticket and eagerly locks its manifest `files`/`symbol`s.\n\
+2. `ticket.update` (`state: \"in_progress\"`) -> signals to the Dashboard and other agents that active coding has started.\n\
+3. `buffer.open` (`ticket_id`, `path`, `expires_in_ms: 120000`) -> opens an isolated RAM+journal virtual buffer. Note: `expires_in_ms` has a hard ceiling of `180000` (3 minutes); active tool calls automatically renew your lease.\n\
+4. Edit code in virtual memory (nothing touches disk yet):\n\
+   - `symbol.replace` / `symbol.insert` / `symbol.rename` / `symbol.delete` for AST-safe Rust edits.\n\
+   - `buffer.patch` for exact byte-range edits on any text/code file.\n\
+   - Optional: `buffer.branch` -> experiment -> `buffer.branch_promote` or `buffer.branch_drop`.\n\
+   - `buffer.preview` to inspect the full materialized file.\n\
+5. `ticket.check` -> verifies that no referenced symbol contracts (`ticket_refs`) became stale and checks pending notices.\n\
+6. `buffer.commit` -> runs syntax preflight, atomically writes all changes (and any `op: \"delete\"` files) to disk, and releases `ticket_locks`.\n\
+7. `ticket.update` (`state: \"review\"`) -> `ticket.update` (`state: \"done\"`).\n\n\
+## 3. Handling Interruptions\n\
+- **`_operator_notes` in tool responses:** An operator sent an early-action note from the Dashboard. Call `ticket.read` immediately to acknowledge and read the guidance before your next edit or commit.\n\
+- **`stale_reference` on commit:** Another ticket updated a symbol contract you depend on. Call `ticket.read` on the upstream ticket, update your buffer to match the new contract, and pass updated `base_versions` to `buffer.commit`.\n",
+    },
+    PromptSpec {
+        name: "mcp-studio-worker-sync",
+        title: "MCP Studio: Worker Session Coordination & Waiting Rules",
+        description: "How a non-delegated worker session coordinates with a Lead Planner, when to wait, and when to start coding.",
+        body: "# MCP Studio Worker Coordination & Waiting Rules\n\n\
+1. **Check your role via `workflow.status`:**\n\
+   - Look at `session_role.role` and `session_role.can_manage_tickets`.\n\
+   - If `can_manage_tickets == false`, you are a **Worker** session.\n\
+2. **When to WAIT:**\n\
+   - If `session_role.my_active_tickets` is empty AND `tickets.ready_to_claim` is empty:\n\
+     - **Wait** (do NOT call `ticket.create`, `ticket.delete`, `ticket.freeze`, or `plan.*` — those require Dashboard delegation and will return `403 ticket_create_not_delegated`).\n\
+     - Poll `workflow.status` (or `ticket.list`) every ~15 seconds until tickets appear in `tickets.ready_to_claim`.\n\
+     - If no planner session is active, inform the user/operator that your `session_id` needs **Delegate ticket.create** enabled in Dashboard -> Workspace -> **Connected Sessions**.\n\
+3. **When to START:**\n\
+   - As soon as `tickets.ready_to_claim` contains an unblocked ticket, call `ticket.claim`, transition to `in_progress`, and execute the Virtual Editor coding loop (`buffer.open` -> `symbol.*`/`buffer.patch` -> `ticket.check` -> `buffer.commit` -> `ticket.update(review)` -> `ticket.update(done)`).\n",
+    },
+];
+
+pub const RESOURCES: &[ResourceSpec] = &[
+    ResourceSpec {
+        uri: "mcp-studio://skills/workflow-and-coding",
+        name: "workflow-and-coding",
+        title: "End-to-End Multi-Agent Workflow & Coding Lifecycle",
+        description: "Complete guide from session handshake and role check to ticket creation, virtual editing, and commit.",
+        mime_type: "text/markdown",
+        text: PROMPTS[0].body,
+    },
+    ResourceSpec {
+        uri: "mcp-studio://skills/ticket-creation-rules",
+        name: "ticket-creation-rules",
+        title: "Ticket & Plan Creation Contract",
+        description: "Required fields, files manifest syntax, knowledge_refs validation, and delegation rules.",
+        mime_type: "text/markdown",
+        text: PROMPTS[1].body,
+    },
+    ResourceSpec {
+        uri: "mcp-studio://skills/coding-lifecycle",
+        name: "coding-lifecycle",
+        title: "Safe Virtual Editor Coding Playbook",
+        description: "When coding is allowed to start, buffer TTL rules, AST symbol editing, and atomic commit.",
+        mime_type: "text/markdown",
+        text: PROMPTS[2].body,
+    },
+    ResourceSpec {
+        uri: "mcp-studio://skills/session-roles-and-waiting",
+        name: "session-roles-and-waiting",
+        title: "Session Roles (Lead Planner vs Worker) & Waiting Rules",
+        description: "How to tell whether your session should plan/create tickets, claim work, or wait for tickets.",
+        mime_type: "text/markdown",
+        text: PROMPTS[3].body,
+    },
+];
+
+pub fn prompts_list_json() -> Value {
+    json!({
+        "prompts": PROMPTS.iter().map(|p| json!({
+            "name": p.name,
+            "title": p.title,
+            "description": p.description,
+            "arguments": [
+                {
+                    "name": "context",
+                    "description": "Optional current task or question to tailor the workflow guidance.",
+                    "required": false
+                }
+            ]
+        })).collect::<Vec<_>>()
+    })
+}
+
+pub fn prompt_get_json(name: &str, arguments: Option<&Value>) -> Result<Value, String> {
+    let Some(spec) = PROMPTS.iter().find(|p| p.name == name) else {
+        return Err(format!("unknown prompt '{name}'"));
+    };
+    let extra = arguments
+        .and_then(|a| a.get("context"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let text = match extra {
+        Some(ctx) => format!("{}\n\n---\nCurrent context: {ctx}", spec.body),
+        None => spec.body.to_string(),
+    };
+    Ok(json!({
+        "description": spec.description,
+        "messages": [
+            {
+                "role": "user",
+                "content": {
+                    "type": "text",
+                    "text": text
+                }
+            }
+        ]
+    }))
+}
+
+pub fn resources_list_json() -> Value {
+    json!({
+        "resources": RESOURCES.iter().map(|r| json!({
+            "uri": r.uri,
+            "name": r.name,
+            "title": r.title,
+            "description": r.description,
+            "mimeType": r.mime_type,
+        })).collect::<Vec<_>>()
+    })
+}
+
+pub fn resource_read_json(uri: &str) -> Result<Value, String> {
+    let Some(spec) = RESOURCES.iter().find(|r| r.uri == uri) else {
+        return Err(format!("unknown resource '{uri}'"));
+    };
+    Ok(json!({
+        "contents": [
+            {
+                "uri": spec.uri,
+                "mimeType": spec.mime_type,
+                "text": spec.text,
+            }
+        ]
+    }))
+}
+
+fn schema_with(
+    session_prop: Value,
+    extra_props: Vec<(&str, Value)>,
+    extra_required: &[&str],
+) -> Value {
+    let mut props = serde_json::Map::new();
+    props.insert("session_id".to_string(), session_prop);
+    for (k, v) in extra_props {
+        props.insert(k.to_string(), v);
+    }
+    let mut req: Vec<Value> = vec![json!("session_id")];
+    for r in extra_required {
+        req.push(json!(r));
+    }
+    json!({
+        "type": "object",
+        "properties": Value::Object(props),
+        "required": req,
+        "additionalProperties": true
+    })
+}
+
+fn file_target_item_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Target file/symbol mutation entry. Paths under .knowledges/ are forbidden (use knowledge.* tools).",
+        "properties": {
+            "op": {
+                "type": "string",
+                "enum": ["create", "update", "delete"],
+                "description": "'create' (new file, must not exist on disk), 'update' (existing file or created by upstream depends_on ticket), or 'delete' (remove file on commit)."
+            },
+            "path": {
+                "type": "string",
+                "description": "Relative path from workspace project_dir (e.g. 'src/auth/jwt.rs')."
+            },
+            "symbol": {
+                "type": "string",
+                "description": "Optional Rust symbol name (fn, struct, enum, trait, mod) for granular symbol-level locking and parallel editing."
+            }
+        },
+        "required": ["op", "path"]
+    })
+}
+
+/// Complete JSON Schema for every built-in MCP tool so AI agents never have to guess parameters.
+pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
+    let s = |desc: &str| json!({ "type": "string", "description": desc });
+    let i = |desc: &str| json!({ "type": "integer", "description": desc });
+    let b = |desc: &str| json!({ "type": "boolean", "description": desc });
+    let str_arr =
+        |desc: &str| json!({ "type": "array", "items": { "type": "string" }, "description": desc });
+
+    match tool {
+        "workflow.status" => schema_with(session_prop, vec![], &[]),
+        "plan.create" => schema_with(
+            session_prop,
+            vec![
+                (
+                    "title",
+                    s("Short title for the sprint, milestone, epic, or hotfix plan."),
+                ),
+                (
+                    "goal",
+                    s(
+                        "Clear objective and acceptance goal for the plan (required before plan.validate/plan.promote).",
+                    ),
+                ),
+                (
+                    "kind",
+                    json!({ "type": "string", "enum": ["sprint", "milestone", "epic", "hotfix"], "default": "sprint", "description": "Plan category." }),
+                ),
+                (
+                    "knowledge_refs",
+                    str_arr(
+                        "Existing .knowledges/ document paths backing this plan (e.g. ['.knowledges/docs/prd.md']).",
+                    ),
+                ),
+                (
+                    "milestones",
+                    json!({
+                        "type": "array",
+                        "description": "Optional milestones with exit_criteria.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": s("Milestone ID, e.g. 'M1'."),
+                                "title": s("Milestone title."),
+                                "exit_criteria": str_arr("Verification criteria required to finish this milestone.")
+                            },
+                            "required": ["id", "title", "exit_criteria"]
+                        }
+                    }),
+                ),
+                (
+                    "draft_tickets",
+                    json!({
+                        "type": "array",
+                        "description": "1..=50 draft tickets to be validated and promoted atomically into real Task Board tickets.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "ref_key": s("Unique local key within this plan (e.g. 'T1', 'T2') used in depends_on_keys."),
+                                "milestone": s("Optional milestone ID matching milestones[].id."),
+                                "title": s("Ticket title."),
+                                "description": s("Detailed implementation notes."),
+                                "ticket_type": json!({ "type": "string", "enum": ["feature", "refactor", "bugfix", "cleanup"] }),
+                                "files": { "type": "array", "items": file_target_item_schema(), "description": "Declarative files manifest for this ticket." },
+                                "depends_on_keys": str_arr("Local ref_key dependencies within this plan (must form a DAG)."),
+                                "depends_on_tickets": str_arr("Optional existing workspace ticket_id dependencies."),
+                                "knowledge_refs": str_arr("Optional .knowledges/ paths (falls back to plan.knowledge_refs if empty).")
+                            },
+                            "required": ["ref_key", "title", "files"]
+                        }
+                    }),
+                ),
+            ],
+            &["title"],
+        ),
+        "plan.update" => schema_with(
+            session_prop,
+            vec![
+                ("plan_id", s("ID of a draft or ready Plan to update.")),
+                ("title", s("Updated plan title.")),
+                ("goal", s("Updated plan goal.")),
+                (
+                    "kind",
+                    json!({ "type": "string", "enum": ["sprint", "milestone", "epic", "hotfix"] }),
+                ),
+                ("knowledge_refs", str_arr("Updated .knowledges/ paths.")),
+                (
+                    "milestones",
+                    json!({ "type": "array", "description": "Updated milestones list." }),
+                ),
+                (
+                    "draft_tickets",
+                    json!({ "type": "array", "description": "Updated draft_tickets list." }),
+                ),
+            ],
+            &["plan_id"],
+        ),
+        "plan.list" => schema_with(
+            session_prop,
+            vec![
+                (
+                    "status",
+                    json!({ "type": "string", "enum": ["all", "draft", "ready", "promoted", "completed", "cancelled"], "description": "Optional status filter." }),
+                ),
+                (
+                    "kind",
+                    json!({ "type": "string", "enum": ["all", "sprint", "milestone", "epic", "hotfix"], "description": "Optional kind filter." }),
+                ),
+            ],
+            &[],
+        ),
+        "plan.read" | "plan.validate" | "plan.promote" => schema_with(
+            session_prop,
+            vec![("plan_id", s("Target Plan ID."))],
+            &["plan_id"],
+        ),
+        "ticket.create" => schema_with(
+            session_prop,
+            vec![
+                ("title", s("Concise, action-oriented ticket title.")),
+                (
+                    "description",
+                    s("Detailed technical requirements and acceptance criteria."),
+                ),
+                (
+                    "ticket_type",
+                    json!({ "type": "string", "enum": ["feature", "refactor", "bugfix", "cleanup"], "default": "feature", "description": "Ticket category badge in the Task Board." }),
+                ),
+                (
+                    "files",
+                    json!({ "type": "array", "minItems": 1, "items": file_target_item_schema(), "description": "REQUIRED declarative manifest of file/symbol operations [{op, path, symbol}]. Must not include .knowledges/." }),
+                ),
+                (
+                    "knowledge_refs",
+                    str_arr(
+                        "REQUIRED (>= 1) existing relative paths under .knowledges/ (e.g. ['.knowledges/docs/prd.md']).",
+                    ),
+                ),
+                (
+                    "depends_on",
+                    str_arr(
+                        "Optional list of existing ticket_id values that must reach 'done' before this ticket can be claimed.",
+                    ),
+                ),
+                (
+                    "idempotency_key",
+                    s("Optional idempotency key to prevent duplicate ticket creation on retry."),
+                ),
+                (
+                    "expires_at_ms",
+                    i("Optional Unix timestamp (ms) when an unclaimed open ticket expires."),
+                ),
+            ],
+            &["title", "files", "knowledge_refs"],
+        ),
+        "ticket.claim" => schema_with(
+            session_prop,
+            vec![(
+                "ticket_id",
+                s("ID of an open, unblocked ticket to claim for this session."),
+            )],
+            &["ticket_id"],
+        ),
+        "ticket.release" => schema_with(
+            session_prop,
+            vec![
+                (
+                    "ticket_id",
+                    s("ID of your claimed ticket to release back to 'open'."),
+                ),
+                ("reason", s("Reason for releasing the claim.")),
+            ],
+            &["ticket_id"],
+        ),
+        "ticket.update" => schema_with(
+            session_prop,
+            vec![
+                ("ticket_id", s("ID of the ticket to transition.")),
+                (
+                    "state",
+                    json!({ "type": "string", "enum": ["in_progress", "review", "done", "blocked", "cancelled", "open"], "description": "Target lifecycle state (claimed -> in_progress -> review -> done)." }),
+                ),
+                ("reason", s("Optional transition reason or summary.")),
+                (
+                    "base_versions",
+                    json!({ "type": "object", "additionalProperties": { "type": "integer" }, "description": "Map of {ticket_id: contract_version} verified before moving to 'review'." }),
+                ),
+            ],
+            &["ticket_id", "state"],
+        ),
+        "ticket.list" => schema_with(
+            session_prop,
+            vec![(
+                "state",
+                json!({ "type": "string", "enum": ["open", "claimed", "in_progress", "review", "done", "blocked", "pending", "unfinished", "cancelled"], "description": "Optional state filter." }),
+            )],
+            &[],
+        ),
+        "ticket.history" | "ticket.read" => schema_with(
+            session_prop,
+            vec![("ticket_id", s("Target ticket ID."))],
+            &["ticket_id"],
+        ),
+        "ticket.check" | "ticket.notices" => schema_with(session_prop, vec![], &[]),
+        "ticket.delete" => schema_with(
+            session_prop,
+            vec![
+                ("ticket_id", s("ID of the ticket to delete/archive.")),
+                (
+                    "reason",
+                    s(
+                        "REQUIRED non-empty completion or deletion reason (automatically appended to referenced .knowledges/ docs and ticket-history.md).",
+                    ),
+                ),
+            ],
+            &["ticket_id", "reason"],
+        ),
+        "ticket.freeze" => schema_with(
+            session_prop,
+            vec![
+                (
+                    "ticket_id",
+                    s("ID of the ticket whose plan/contract should be frozen."),
+                ),
+                ("reason", s("Reason for freezing.")),
+            ],
+            &["ticket_id"],
+        ),
+        "ticket.contract" | "ticket.propose_contract_change" => schema_with(
+            session_prop,
+            vec![
+                (
+                    "ticket_id",
+                    s("ID of the ticket owning the symbol contract."),
+                ),
+                (
+                    "symbol",
+                    s("Public Rust symbol name (fn, struct, enum, trait, mod)."),
+                ),
+                ("kind", s("Symbol kind (default 'function').")),
+                (
+                    "signature",
+                    json!({ "type": "object", "description": "Structured signature/behavior contract JSON." }),
+                ),
+                (
+                    "source",
+                    s(
+                        "Optional Rust source snippet containing the symbol so AST public_contract_hash is computed automatically.",
+                    ),
+                ),
+            ],
+            &["ticket_id", "symbol"],
+        ),
+        "ticket.ref" => schema_with(
+            session_prop,
+            vec![
+                ("ticket_id", s("Consumer ticket ID (your ticket).")),
+                (
+                    "ref_ticket_id",
+                    s("Producer ticket ID that owns the referenced symbol."),
+                ),
+                ("symbol", s("Referenced symbol name.")),
+                ("note", s("Optional usage note.")),
+            ],
+            &["ticket_id", "ref_ticket_id", "symbol"],
+        ),
+        "escalate_to_architect" => schema_with(
+            session_prop,
+            vec![
+                (
+                    "ticket_id",
+                    s("Ticket ID encountering a contract conflict."),
+                ),
+                ("summary", s("Conflict summary for the architect/planner.")),
+            ],
+            &["ticket_id", "summary"],
+        ),
+        "buffer.open" => schema_with(
+            session_prop,
+            vec![
+                ("ticket_id", s("Claimed ticket ID authorizing this edit.")),
+                (
+                    "path",
+                    s(
+                        "Relative file path declared in the ticket's files manifest (never .knowledges/).",
+                    ),
+                ),
+                (
+                    "expires_in_ms",
+                    json!({ "type": "integer", "minimum": 1000, "maximum": 180000, "default": 120000, "description": "Virtual session TTL in milliseconds (HARD MAX: 180000 = 3 minutes)." }),
+                ),
+                (
+                    "symbol",
+                    s("Optional Rust symbol name when the ticket locks a specific symbol."),
+                ),
+            ],
+            &["ticket_id", "path", "expires_in_ms"],
+        ),
+        "buffer.patch" => schema_with(
+            session_prop,
+            vec![
+                ("ticket_id", s("Claimed ticket ID.")),
+                ("path", s("Open virtual buffer file path.")),
+                (
+                    "start",
+                    i("0-based UTF-8 byte start offset in the current buffer."),
+                ),
+                (
+                    "end",
+                    i("0-based UTF-8 byte end offset in the current buffer."),
+                ),
+                ("replacement", s("Replacement text.")),
+                ("branch", s("Optional CoW branch name.")),
+            ],
+            &["ticket_id", "path", "start", "end", "replacement"],
+        ),
+        "buffer.preview" | "buffer.discard" => schema_with(
+            session_prop,
+            vec![
+                ("ticket_id", s("Claimed ticket ID.")),
+                ("path", s("Open virtual buffer file path.")),
+                ("branch", s("Optional CoW branch name.")),
+            ],
+            &["ticket_id", "path"],
+        ),
+        "buffer.commit" => schema_with(
+            session_prop,
+            vec![
+                (
+                    "ticket_id",
+                    s(
+                        "Claimed ticket ID whose open buffers/deletes will be atomically committed to disk.",
+                    ),
+                ),
+                (
+                    "base_versions",
+                    json!({ "type": "object", "additionalProperties": { "type": "integer" }, "description": "Optional {ticket_id: version} map for optimistic contract locking." }),
+                ),
+            ],
+            &["ticket_id"],
+        ),
+        "buffer.branch" | "buffer.branch_drop" | "buffer.branch_promote" => schema_with(
+            session_prop,
+            vec![
+                ("ticket_id", s("Claimed ticket ID.")),
+                ("path", s("Open virtual buffer file path.")),
+                (
+                    "branch",
+                    s("Copy-on-Write branch identifier (e.g. 'attempt-1')."),
+                ),
+            ],
+            &["ticket_id", "path", "branch"],
+        ),
+        "virtual.merge" => schema_with(
+            session_prop,
+            vec![(
+                "ticket_ids",
+                str_arr(
+                    "Optional list of specific ticket IDs to merge (defaults to all ready active ticket buffers).",
+                ),
+            )],
+            &[],
+        ),
+        "symbol.list" => schema_with(
+            session_prop,
+            vec![(
+                "path",
+                s("Relative file path in the workspace project_dir."),
+            )],
+            &["path"],
+        ),
+        "symbol.find" | "symbol.references" => schema_with(
+            session_prop,
+            vec![
+                (
+                    "path",
+                    s("Relative file path in the workspace project_dir."),
+                ),
+                ("name", s("Symbol name to find or trace references for.")),
+            ],
+            &["path", "name"],
+        ),
+        "symbol.replace" => schema_with(
+            session_prop,
+            vec![
+                ("ticket_id", s("Claimed ticket ID.")),
+                ("path", s("Open virtual buffer Rust file path.")),
+                ("symbol", s("Target Rust symbol name to replace.")),
+                ("content", s("Complete replacement Rust item code.")),
+                ("branch", s("Optional CoW branch name.")),
+            ],
+            &["ticket_id", "path", "symbol", "content"],
+        ),
+        "symbol.insert" => schema_with(
+            session_prop,
+            vec![
+                ("ticket_id", s("Claimed ticket ID.")),
+                ("path", s("Open virtual buffer Rust file path.")),
+                ("symbol", s("Anchor Rust symbol name.")),
+                (
+                    "position",
+                    json!({ "type": "string", "enum": ["before", "after"], "default": "after" }),
+                ),
+                (
+                    "text",
+                    s("Rust code to insert before or after the anchor symbol."),
+                ),
+                ("branch", s("Optional CoW branch name.")),
+            ],
+            &["ticket_id", "path", "symbol", "text"],
+        ),
+        "symbol.rename" => schema_with(
+            session_prop,
+            vec![
+                ("ticket_id", s("Claimed ticket ID.")),
+                ("path", s("Open virtual buffer Rust file path.")),
+                ("old_name", s("Current Rust symbol name.")),
+                ("new_name", s("New valid Rust identifier.")),
+                ("branch", s("Optional CoW branch name.")),
+            ],
+            &["ticket_id", "path", "old_name", "new_name"],
+        ),
+        "symbol.delete" => schema_with(
+            session_prop,
+            vec![
+                ("ticket_id", s("Claimed ticket ID.")),
+                ("path", s("Open virtual buffer Rust file path.")),
+                ("symbol", s("Target Rust symbol name to delete.")),
+                (
+                    "force",
+                    b("Force deletion even if references exist (default false)."),
+                ),
+                ("branch", s("Optional CoW branch name.")),
+            ],
+            &["ticket_id", "path", "symbol"],
+        ),
+        "batch.exec" => schema_with(
+            session_prop,
+            vec![
+                (
+                    "ticket_id",
+                    s("Optional default ticket_id inherited by steps that omit ticket_id."),
+                ),
+                (
+                    "return_only_final",
+                    b(
+                        "If true (default), return only the final step's result to save context tokens.",
+                    ),
+                ),
+                (
+                    "stop_on_error",
+                    b("Stop immediately on the first failing step (default true)."),
+                ),
+                (
+                    "steps",
+                    json!({
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 16,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": s("MCP tool name to invoke."),
+                                "arguments": json!({ "type": "object", "description": "Tool arguments object." })
+                            },
+                            "required": ["name"]
+                        }
+                    }),
+                ),
+            ],
+            &["steps"],
+        ),
+        "knowledge.list" => schema_with(session_prop, vec![], &[]),
+        "knowledge.read" => schema_with(
+            session_prop,
+            vec![(
+                "path",
+                s("Relative path under .knowledges/ (e.g. '.knowledges/docs/prd.md')."),
+            )],
+            &["path"],
+        ),
+        "knowledge.write" => schema_with(
+            session_prop,
+            vec![
+                (
+                    "path",
+                    s(
+                        "Relative path under .knowledges/ (requires Dashboard knowledge.write delegation).",
+                    ),
+                ),
+                ("content", s("Markdown or JSON content to write.")),
+                (
+                    "append",
+                    b("Append to existing file instead of overwriting (default false)."),
+                ),
+            ],
+            &["path", "content"],
+        ),
+        "knowledge.scaffold" => schema_with(
+            session_prop,
+            vec![
+                (
+                    "preset",
+                    json!({ "type": "string", "enum": ["minimal", "full", "feature"], "default": "minimal" }),
+                ),
+                (
+                    "feature_slug",
+                    s("Required kebab-case slug when preset is 'feature' (e.g. 'jwt-auth')."),
+                ),
+                (
+                    "project_name",
+                    s("Optional project display name for template headers."),
+                ),
+                (
+                    "overwrite",
+                    b("Overwrite existing files if true (default false)."),
+                ),
+            ],
+            &["preset"],
+        ),
+        "job.start" => schema_with(
+            session_prop,
+            vec![
+                (
+                    "program",
+                    s(
+                        "Allowed executable name (e.g. 'cargo', 'npm', 'pytest'; shells and disk-mutating binaries like sh/rm/git are blocked).",
+                    ),
+                ),
+                ("args", str_arr("Command arguments array.")),
+                ("label", s("Optional human-readable label.")),
+                ("timeout_ms", i("Optional timeout in milliseconds.")),
+            ],
+            &["program"],
+        ),
+        "job.status" | "job.cancel" => schema_with(
+            session_prop,
+            vec![("job_id", s("Background job ID returned by job.start."))],
+            &["job_id"],
+        ),
+        "job.wait" => schema_with(
+            session_prop,
+            vec![
+                ("job_id", s("Background job ID.")),
+                (
+                    "max_wait_ms",
+                    i("Maximum milliseconds to wait before returning a heartbeat."),
+                ),
+            ],
+            &["job_id"],
+        ),
+        "job.list" => schema_with(
+            session_prop,
+            vec![(
+                "status",
+                json!({ "type": "string", "enum": ["running", "succeeded", "failed", "cancelled", "timed_out"] }),
+            )],
+            &[],
+        ),
+        "session.alias" => schema_with(
+            session_prop,
+            vec![(
+                "alias",
+                s("Human-friendly session name (1..=48 safe chars, e.g. 'Planner' or 'Sinta')."),
+            )],
+            &["alias"],
+        ),
+        "git.status" | "git.branch_list" => schema_with(session_prop, vec![], &[]),
+        "git.diff" => schema_with(
+            session_prop,
+            vec![
+                (
+                    "staged",
+                    b("Show staged diff (--cached) instead of unstaged working tree diff."),
+                ),
+                ("path", s("Optional relative path filter.")),
+            ],
+            &[],
+        ),
+        "git.log" => schema_with(
+            session_prop,
+            vec![
+                ("limit", i("Max commits to return (default 10).")),
+                ("ref_name", s("Optional branch/tag/commit ref.")),
+                ("path", s("Optional relative path filter.")),
+            ],
+            &[],
+        ),
+        "git.add" => schema_with(
+            session_prop,
+            vec![
+                ("paths", str_arr("Relative file paths to stage.")),
+                (
+                    "all_tracked",
+                    b("Stage all tracked modified files (git add -u)."),
+                ),
+            ],
+            &[],
+        ),
+        "git.commit" => schema_with(
+            session_prop,
+            vec![("message", s("Non-empty Git commit message."))],
+            &["message"],
+        ),
+        "git.branch_create" => schema_with(
+            session_prop,
+            vec![
+                ("branch", s("New branch name.")),
+                (
+                    "checkout",
+                    b("Checkout the new branch immediately (default true)."),
+                ),
+            ],
+            &["branch"],
+        ),
+        "git.checkout" => schema_with(
+            session_prop,
+            vec![("branch", s("Existing branch or ref to checkout."))],
+            &["branch"],
+        ),
+        "git.push" => schema_with(
+            session_prop,
+            vec![
+                ("remote", s("Remote name (default 'origin').")),
+                ("branch", s("Branch name to push.")),
+                ("set_upstream", b("Set upstream tracking (-u).")),
+            ],
+            &[],
+        ),
+        "gh.actions_list" | "gh.pr_list" => schema_with(
+            session_prop,
+            vec![
+                ("limit", i("Max items to return.")),
+                ("branch", s("Optional branch filter.")),
+                ("state", s("Optional state filter.")),
+            ],
+            &[],
+        ),
+        "gh.actions_view" | "gh.actions_logs" | "gh.actions_rerun" => schema_with(
+            session_prop,
+            vec![
+                ("run_id", i("GitHub Actions workflow run ID.")),
+                (
+                    "failed_only",
+                    b("For gh.actions_logs/rerun: focus on failed jobs only."),
+                ),
+            ],
+            &["run_id"],
+        ),
+        "gh.pr_view" => schema_with(
+            session_prop,
+            vec![("number", i("Pull request number."))],
+            &["number"],
+        ),
+        "gh.pr_create" => schema_with(
+            session_prop,
+            vec![
+                ("title", s("Pull request title.")),
+                ("body", s("Pull request description.")),
+                ("base", s("Base branch (e.g. 'main').")),
+                ("head", s("Head branch.")),
+                ("draft", b("Create as draft PR.")),
+            ],
+            &["title"],
+        ),
+        "gh.pr_comment" => schema_with(
+            session_prop,
+            vec![
+                ("number", i("Pull request number.")),
+                ("body", s("Comment text.")),
+            ],
+            &["number", "body"],
+        ),
+        _ => schema_with(session_prop, vec![], &[]),
+    }
+}

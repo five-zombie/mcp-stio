@@ -355,14 +355,7 @@ fn tool_json(t: &ToolDef) -> Value {
     json!({
         "name": t.name,
         "description": t.description,
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "session_id": session_id_property_schema()
-            },
-            "required": ["session_id"],
-            "additionalProperties": true
-        }
+        "inputSchema": crate::mcp_guides::tool_input_schema(t.name, session_id_property_schema())
     })
 }
 
@@ -935,7 +928,7 @@ impl ToolRuntime {
                 return self.handle_batch_exec(workspace_id, agent_id, session_id, args, _call_id);
             }
             "workflow.status" => {
-                return self.handle_workflow_status(workspace_id);
+                return self.handle_workflow_status(workspace_id, session_id);
             }
             "plan.create" | "plan.update" | "plan.list" | "plan.read" | "plan.validate"
             | "plan.promote" => {
@@ -3210,11 +3203,16 @@ impl ToolRuntime {
             .collect()
     }
 
-    /// Read-only guided workflow orientation (`workflow.status`, D32 / T-12.2):
-    /// inspects `.knowledges/` Tier 1-3 completeness, active Plans, and Tickets to
-    /// determine `current_stage` and `next_recommended_action`.
-    fn handle_workflow_status(&self, workspace_id: &str) -> Result<Value, ToolFailure> {
-        let (proj_dir, require_approval, plans, tickets, deps_not_done) = {
+    /// Read-only guided workflow orientation (`workflow.status`, D32 / D35):
+    /// inspects `.knowledges/` Tier 1-3 completeness, active Plans, Tickets, and the calling
+    /// session's Dashboard delegations (`lead_planner` vs `worker`) so agents know whether
+    /// to plan, claim, code, or wait.
+    fn handle_workflow_status(
+        &self,
+        workspace_id: &str,
+        session_id: Option<&str>,
+    ) -> Result<Value, ToolFailure> {
+        let (proj_dir, require_approval, plans, tickets, deps_not_done, sess_rec) = {
             let conn = mcp_studio_core::lock(&self.db);
             let ws = mcp_studio_storage::workspaces::get(conn.conn(), workspace_id)
                 .map_err(|e| ToolFailure::new("db_error", e.to_string()))?
@@ -3228,7 +3226,6 @@ impl ToolRuntime {
                 mcp_studio_storage::plans::list_plans(conn.conn(), workspace_id, None, None)
                     .unwrap_or_default();
             let tickets = repo::list_tickets(conn.conn(), workspace_id, None).unwrap_or_default();
-            // Collect ticket IDs that have at least one non-done dependency.
             let mut blocked_by_dep = std::collections::HashSet::new();
             if let Ok(mut stmt) = conn.conn().prepare(
                 "SELECT d.ticket_id
@@ -3241,13 +3238,37 @@ impl ToolRuntime {
                     blocked_by_dep.insert(tid);
                 }
             }
+            let sess_rec = session_id.and_then(|sid| {
+                mcp_studio_storage::mcp_sessions::get_session(conn.conn(), workspace_id, sid)
+                    .ok()
+                    .flatten()
+            });
             (
                 dir,
                 ws.require_plan_approval,
                 plans,
                 tickets,
                 blocked_by_dep,
+                sess_rec,
             )
+        };
+
+        let can_write_knowledge = if session_id.is_some() {
+            sess_rec
+                .as_ref()
+                .is_some_and(|s| s.knowledge_write_delegated)
+        } else {
+            true
+        };
+        let can_manage_tickets = if session_id.is_some() {
+            sess_rec.as_ref().is_some_and(|s| s.ticket_create_delegated)
+        } else {
+            true
+        };
+        let role_name = if can_manage_tickets {
+            "lead_planner"
+        } else {
+            "worker"
         };
 
         let tier_report = proj_dir
@@ -3259,6 +3280,7 @@ impl ToolRuntime {
         let mut in_progress = Vec::new();
         let mut blocked = Vec::new();
         let mut pending = Vec::new();
+        let mut my_active_tickets = Vec::new();
         let mut review_or_done_count = 0usize;
 
         for t in &tickets {
@@ -3269,7 +3291,14 @@ impl ToolRuntime {
                 "title": t.title,
                 "ticket_type": t.ticket_type,
                 "state": t.state,
+                "files": repo::parse_ticket_files(&t.files_json),
             });
+            if let Some(sid) = session_id
+                && t.mcp_session_id.as_deref() == Some(sid)
+                && matches!(t.state.as_str(), "claimed" | "in_progress" | "unfinished")
+            {
+                my_active_tickets.push(summary.clone());
+            }
             match t.state.as_str() {
                 "open" => {
                     if deps_not_done.contains(&t.id) {
@@ -3305,69 +3334,114 @@ impl ToolRuntime {
             })
             .collect();
 
-        let (current_stage, next_tool, next_reason) = if !tier1_ready {
-            (
-                "bootstrap_knowledge",
-                "knowledge.scaffold",
-                "Tier 1 .knowledges/ foundation docs (docs/prd.md, docs/architecture.md) are missing. Run knowledge.scaffold (or knowledge.write) before creating plans or tickets.".to_string(),
+        let (current_stage, action_mode, next_tool, next_reason, poll_after_ms) =
+            if !my_active_tickets.is_empty() {
+                let first_id = my_active_tickets[0]["id"].as_str().unwrap_or("");
+                let first_state = my_active_tickets[0]["state"].as_str().unwrap_or("");
+                if first_state == "claimed" {
+                    (
+                        "execution",
+                        "code",
+                        "ticket.update",
+                        format!(
+                            "You already hold claimed ticket '{first_id}'. Coding is unlocked: call ticket.update(ticket_id='{first_id}', state='in_progress'), then open its manifest files with buffer.open(expires_in_ms<=180000), edit via symbol.*/buffer.patch, check with ticket.check, commit with buffer.commit, and finish review -> done."
+                        ),
+                        Value::Null,
+                    )
+                } else {
+                    (
+                        "execution",
+                        "code",
+                        "buffer.open",
+                        format!(
+                            "You already hold active ticket '{first_id}' (state='{first_state}'). Continue editing its manifest files via buffer.open -> symbol.*/buffer.patch -> ticket.check -> buffer.commit -> ticket.update(review -> done)."
+                        ),
+                        Value::Null,
+                    )
+                }
+            } else if !ready_to_claim.is_empty() {
+                let first_id = ready_to_claim[0]["id"].as_str().unwrap_or("");
+                (
+                    "execution",
+                    "claim",
+                    "ticket.claim",
+                    format!(
+                        "Ticket '{first_id}' is open and unblocked; call ticket.claim immediately instead of creating duplicate tickets, then start coding."
+                    ),
+                    Value::Null,
+                )
+            } else if !can_manage_tickets {
+                (
+                if !tier1_ready { "bootstrap_knowledge" } else if !in_progress.is_empty() || !pending.is_empty() { "execution" } else { "planning" },
+                "wait",
+                "workflow.status",
+                "Your session is a 'worker' (ticket.create delegation is OFF in Dashboard -> Connected Sessions) and no open tickets are ready to claim yet. WAIT and poll workflow.status (or ticket.list) every ~15s until the Lead Planner or Operator creates/promotes tickets — do NOT call ticket.create or plan.create (will return 403 ticket_create_not_delegated).".to_string(),
+                json!(15_000),
             )
-        } else if !ready_to_claim.is_empty() {
-            let first_id = ready_to_claim[0]["id"].as_str().unwrap_or("");
-            (
-                "execution",
-                "ticket.claim",
-                format!(
-                    "Ticket '{first_id}' is open and unblocked; call ticket.claim instead of creating duplicate tickets."
-                ),
-            )
-        } else if !in_progress.is_empty() || !pending.is_empty() {
-            (
-                "execution",
-                "buffer.open",
-                "Active or pending tickets exist in this workspace; continue working on your claimed/in_progress ticket or resume pending tickets.".to_string(),
-            )
-        } else if let Some(p) = plans.iter().find(|p| p.status == "ready") {
-            if require_approval && p.approved_at.is_none() {
+            } else if !tier1_ready {
+                (
+                    "bootstrap_knowledge",
+                    "bootstrap",
+                    "knowledge.scaffold",
+                    if can_write_knowledge {
+                        "Tier 1 .knowledges/ foundation docs (docs/prd.md, docs/architecture.md) are missing. Run knowledge.scaffold (or knowledge.write) before creating plans or tickets.".to_string()
+                    } else {
+                        "Tier 1 .knowledges/ foundation docs are missing, and your session lacks knowledge.write delegation. Ask the operator to enable Delegate knowledge.write in Dashboard -> Connected Sessions, then run knowledge.scaffold.".to_string()
+                    },
+                    Value::Null,
+                )
+            } else if let Some(p) = plans.iter().find(|p| p.status == "ready") {
+                if require_approval && p.approved_at.is_none() {
+                    (
+                        "planning",
+                        "wait",
+                        "plan.read",
+                        format!(
+                            "Plan '{}' is ready but awaiting operator approval in the Dashboard before plan.promote.",
+                            p.id
+                        ),
+                        json!(15_000),
+                    )
+                } else {
+                    (
+                        "planning",
+                        "promote",
+                        "plan.promote",
+                        format!(
+                            "Plan '{}' is ready; call plan.promote to materialize all draft_tickets atomically.",
+                            p.id
+                        ),
+                        Value::Null,
+                    )
+                }
+            } else if let Some(p) = plans.iter().find(|p| p.status == "draft") {
                 (
                     "planning",
-                    "plan.read",
+                    "validate",
+                    "plan.validate",
                     format!(
-                        "Plan '{}' is ready but awaiting operator approval in the Dashboard before plan.promote.",
+                        "Plan '{}' is in draft; run plan.validate to verify manifest & dependencies before promoting.",
                         p.id
                     ),
+                    Value::Null,
                 )
-            } else {
+            } else if review_or_done_count > 0 && blocked.is_empty() {
                 (
-                    "planning",
-                    "plan.promote",
-                    format!(
-                        "Plan '{}' is ready; call plan.promote to materialize all draft_tickets atomically.",
-                        p.id
-                    ),
-                )
-            }
-        } else if let Some(p) = plans.iter().find(|p| p.status == "draft") {
-            (
-                "planning",
-                "plan.validate",
-                format!(
-                    "Plan '{}' is in draft; run plan.validate to verify manifest & dependencies before promoting.",
-                    p.id
-                ),
-            )
-        } else if review_or_done_count > 0 && blocked.is_empty() {
-            (
                 "review_and_sync",
+                "plan",
                 "plan.create",
                 "All active tickets are in review/done. Verify with job.start, archive completed tickets via ticket.delete (auto-syncs .knowledges/), or start the next Plan.".to_string(),
+                Value::Null,
             )
-        } else {
-            (
+            } else {
+                (
                 "planning",
+                "plan",
                 "plan.create",
                 "Foundation .knowledges/ docs exist and no active tickets/plans are queued. Create a Plan (plan.create) for multi-ticket sprints/milestones, or ticket.create for a single isolated task.".to_string(),
+                Value::Null,
             )
-        };
+            };
 
         let knowledge_json = match tier_report {
             Some(r) => json!({
@@ -3393,6 +3467,14 @@ impl ToolRuntime {
             "current_stage": current_stage,
             "knl_view_detected": crate::knowledges::is_knl_view_installed(),
             "require_plan_approval": require_approval,
+            "session_role": {
+                "session_id": session_id,
+                "alias": sess_rec.as_ref().map(|s| s.alias.as_str()).filter(|a| !a.is_empty()),
+                "role": role_name,
+                "can_manage_tickets": can_manage_tickets,
+                "can_write_knowledge": can_write_knowledge,
+                "my_active_tickets": my_active_tickets,
+            },
             "knowledge": knowledge_json,
             "plans": {
                 "draft": draft_plans,
@@ -3407,14 +3489,47 @@ impl ToolRuntime {
                 "pending": pending,
             },
             "next_recommended_action": {
+                "mode": action_mode,
                 "tool": next_tool,
                 "reason": next_reason,
+                "poll_after_ms": poll_after_ms,
                 "rules": [
-                    "Call workflow.status first to identify the active stage.",
+                    "Call workflow.status first to inspect session_role and active stage.",
+                    "Worker sessions (can_manage_tickets=false) MUST wait and poll workflow.status when ready_to_claim is empty; never call ticket.create or plan.create without Dashboard delegation.",
                     "Do not create tickets before relevant .knowledges/ docs exist (Tier 1 -> Tier 2 -> Tier 3).",
-                    "Use plan.create -> plan.validate -> plan.promote for multi-ticket sprints or milestones (>= 2 tickets).",
-                    "Use direct ticket.create only for a single isolated bugfix/cleanup on documented features.",
+                    "Use plan.create -> plan.validate -> plan.promote for multi-ticket sprints or milestones (>= 2 tickets); use ticket.create only for 1 isolated task.",
                     "If ready_to_claim is non-empty, call ticket.claim instead of creating duplicate tickets."
+                ]
+            },
+            "ticket_creation_rules": {
+                "requires_session_delegation": true,
+                "requires_knowledges_first": true,
+                "required_fields": ["session_id", "title", "ticket_type", "knowledge_refs", "files"],
+                "files_item_schema": {
+                    "op": "create | update | delete",
+                    "path": "relative/path (never .knowledges/)",
+                    "symbol": "optional_rust_symbol"
+                },
+                "batch_vs_single": "Use plan.create -> plan.validate -> plan.promote for >= 2 tickets; use ticket.create only for 1 isolated task."
+            },
+            "coding_lifecycle": {
+                "coding_allowed_now": !my_active_tickets.is_empty(),
+                "hard_gate": "NEVER edit or create source files before ticket.claim succeeds for your session_id.",
+                "virtual_buffer_max_ttl_ms": 180_000,
+                "steps": [
+                    "1. ticket.claim(ticket_id)",
+                    "2. ticket.update(ticket_id, state='in_progress')",
+                    "3. buffer.open(ticket_id, path, expires_in_ms<=180000)",
+                    "4. symbol.replace/insert/rename/delete or buffer.patch",
+                    "5. ticket.check()",
+                    "6. buffer.commit(ticket_id)",
+                    "7. ticket.update(ticket_id, state='review') -> ticket.update(ticket_id, state='done')"
+                ],
+                "builtin_skills": [
+                    "mcp-studio-workflow",
+                    "mcp-studio-ticket-rules",
+                    "mcp-studio-coding-loop",
+                    "mcp-studio-worker-sync"
                 ]
             }
         }))
@@ -6786,5 +6901,122 @@ pub fn caller() -> i32 { compute(5) }
         assert_eq!(bad_repo_err.code, "invalid_params");
 
         std::fs::remove_dir_all(&repo_dir).ok();
+    }
+
+    #[tokio::test]
+    async fn workflow_status_reports_session_role_wait_vs_code_and_rules() {
+        let rt = runtime();
+        let worker_sid = "99999999-1111-4222-8333-444444444444";
+        let planner_sid = "88888888-1111-4222-8333-444444444444";
+        {
+            let conn = mcp_studio_core::lock(&rt.db);
+            let now = now_ms();
+            for (sid, agent) in [(worker_sid, "worker-1"), (planner_sid, "planner-1")] {
+                mcp_studio_storage::mcp_sessions::upsert_session(
+                    conn.conn(),
+                    DEFAULT_WORKSPACE,
+                    sid,
+                    mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID,
+                    Some(agent),
+                    "2025-06-18",
+                    mcp_studio_storage::mcp_sessions::BODY_UUID_SESSION_IDLE_MS,
+                    now,
+                )
+                .unwrap();
+            }
+            mcp_studio_storage::mcp_sessions::set_ticket_create_delegate(
+                conn.conn(),
+                DEFAULT_WORKSPACE,
+                planner_sid,
+                true,
+                "user",
+                Some("operator"),
+                now,
+            )
+            .unwrap()
+            .unwrap();
+        }
+
+        // 1. Worker session with no open tickets -> instructed to WAIT
+        let w_wait = rt
+            .call_in_workspace_with_session(
+                DEFAULT_WORKSPACE,
+                "worker-1",
+                Some(worker_sid),
+                &json!({ "name": "workflow.status", "arguments": {} }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(w_wait["session_role"]["role"], "worker");
+        assert_eq!(w_wait["session_role"]["can_manage_tickets"], false);
+        assert_eq!(w_wait["next_recommended_action"]["mode"], "wait");
+        assert_eq!(w_wait["coding_lifecycle"]["coding_allowed_now"], false);
+        assert!(w_wait["ticket_creation_rules"]["required_fields"].is_array());
+
+        // 2. Planner session -> role lead_planner, creates a ticket
+        let p_plan = rt
+            .call_in_workspace_with_session(
+                DEFAULT_WORKSPACE,
+                "planner-1",
+                Some(planner_sid),
+                &json!({ "name": "workflow.status", "arguments": {} }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(p_plan["session_role"]["role"], "lead_planner");
+        assert_eq!(p_plan["session_role"]["can_manage_tickets"], true);
+
+        let created = rt
+            .call_in_workspace_with_session(
+                DEFAULT_WORKSPACE,
+                "planner-1",
+                Some(planner_sid),
+                &json!({
+                    "name": "ticket.create",
+                    "arguments": {
+                        "title": "Worker task",
+                        "scope": ["src/lib.rs"],
+                        "knowledge_refs": [".knowledges/docs/plan.md"]
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        let tid = created["ticket_id"].as_str().unwrap().to_string();
+
+        // 3. Worker sees ready_to_claim -> instructed to CLAIM, then after claim instructed to CODE
+        let w_claim = rt
+            .call_in_workspace_with_session(
+                DEFAULT_WORKSPACE,
+                "worker-1",
+                Some(worker_sid),
+                &json!({ "name": "workflow.status", "arguments": {} }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(w_claim["next_recommended_action"]["mode"], "claim");
+        assert_eq!(w_claim["next_recommended_action"]["tool"], "ticket.claim");
+
+        rt.call_in_workspace_with_session(
+            DEFAULT_WORKSPACE,
+            "worker-1",
+            Some(worker_sid),
+            &json!({ "name": "ticket.claim", "arguments": { "ticket_id": tid } }),
+        )
+        .await
+        .unwrap();
+
+        let w_code = rt
+            .call_in_workspace_with_session(
+                DEFAULT_WORKSPACE,
+                "worker-1",
+                Some(worker_sid),
+                &json!({ "name": "workflow.status", "arguments": {} }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(w_code["next_recommended_action"]["mode"], "code");
+        assert_eq!(w_code["coding_lifecycle"]["coding_allowed_now"], true);
+        assert_eq!(w_code["session_role"]["my_active_tickets"][0]["id"], tid);
     }
 }
