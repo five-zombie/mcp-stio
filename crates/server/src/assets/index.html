@@ -771,8 +771,6 @@
                 <span class="ico" data-icon="copy"></span>
               </button>
               <span class="meta-item"><span class="ico" data-icon="terminal"></span><code id="ws-detail-endpoint">-</code></span>
-              <span class="meta-item"><span class="ico" data-icon="folder"></span><code id="ws-detail-dir">(not set)</code></span>
-              <span class="meta-item"><span class="ico" data-icon="user"></span><span id="ws-detail-sessions">0 sessions</span></span>
               <span id="ws-detail-pub-wrap" class="meta-item" hidden><span class="ico" data-icon="globe"></span><code id="ws-detail-pub"></code></span>
             </div>
           </div>
@@ -800,7 +798,6 @@
           <button type="button" class="tab" data-tab="security"><span class="ico" data-icon="key"></span><span>Security &amp; Tokens</span></button>
           <button type="button" class="tab" data-tab="network"><span class="ico" data-icon="globe"></span><span>Hostname, Tunnel &amp; CORS</span></button>
           <button type="button" class="tab" data-tab="logs"><span class="ico" data-icon="terminal"></span><span>Logs &amp; Inspector</span></button>
-          <button type="button" class="tab tab-danger" data-tab="danger"><span class="ico" data-icon="trash"></span><span>Danger</span></button>
         </div>
 
         <!-- TAB 1: LISTENER & PATH -->
@@ -864,6 +861,25 @@
                 <button type="submit" class="btn btn-primary">
                   <span class="ico" data-icon="check"></span>
                   <span>Save Settings</span>
+                </button>
+              </div>
+            </form>
+          </article>
+
+          <article class="card card-danger">
+            <div class="card-head">
+              <h2>Danger Zone — Delete Workspace</h2>
+              <p class="muted xs">The listener will be stopped and all workspace tokens/config deleted. The project folder on disk is not touched.</p>
+            </div>
+            <form id="ws-delete-form" class="form-row">
+              <label class="field">
+                <span>Retype the workspace slug to confirm</span>
+                <input name="confirm_slug" required placeholder="slug-workspace">
+              </label>
+              <div class="form-actions">
+                <button type="submit" class="btn btn-danger">
+                  <span class="ico" data-icon="trash"></span>
+                  <span>Delete Workspace Permanently</span>
                 </button>
               </div>
             </form>
@@ -1649,28 +1665,6 @@
               </div>
             </div>
             <ul id="ws-log-list" class="log-stream"></ul>
-          </article>
-        </div>
-
-        <!-- TAB 5: DANGER ZONE -->
-        <div id="tab-danger" class="tab-panel" hidden>
-          <article class="card card-danger">
-            <div class="card-head">
-              <h2>Delete Workspace</h2>
-              <p class="muted xs">The listener will be stopped and all workspace tokens/config deleted. The project folder on disk is not touched.</p>
-            </div>
-            <form id="ws-delete-form" class="form-stack">
-              <label class="field">
-                <span>Retype the workspace slug to confirm</span>
-                <input name="confirm_slug" required placeholder="slug-workspace">
-              </label>
-              <div class="form-actions">
-                <button type="submit" class="btn btn-danger">
-                  <span class="ico" data-icon="trash"></span>
-                  <span>Delete Workspace Permanently</span>
-                </button>
-              </div>
-            </form>
           </article>
         </div>
       </section>

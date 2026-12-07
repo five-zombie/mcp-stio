@@ -328,13 +328,16 @@ svg {
 .listening-section {
   border-top: 1px solid var(--border);
   padding-top: 14px;
+  min-height: 0;
 }
 .listening-list {
   list-style: none;
   margin: 0;
-  padding: 0;
+  padding: 0 2px 0 0;
   display: grid;
   gap: 4px;
+  max-height: 196px;
+  overflow-y: auto;
 }
 .listening-btn {
   display: flex;
@@ -733,16 +736,16 @@ svg {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  padding: 18px 20px;
+  padding: 14px 18px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  gap: 14px;
   flex-wrap: wrap;
 }
-.ws-hero-info { display: grid; gap: 8px; }
+.ws-hero-info { display: grid; gap: 6px; min-width: 0; }
 .ws-hero-title-row { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
-.ws-hero-meta { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; font-size: 0.82rem; color: var(--muted); }
+.ws-hero-meta { display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; font-size: 0.82rem; color: var(--muted); }
 .meta-item { display: inline-flex; align-items: center; gap: 5px; }
 .meta-chip {
   display: inline-flex;

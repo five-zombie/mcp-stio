@@ -283,12 +283,12 @@ function navigate(page, updateHash = true) {
 }
 
 function switchTab(tab) {
-  const normalized = tab === "connect" ? "logs" : tab;
+  const normalized = tab === "danger" ? "listener" : (tab === "connect" ? "logs" : tab);
   activeWorkspaceTab = normalized;
   for (const btn of document.querySelectorAll("[data-tab]")) {
     btn.classList.toggle("is-active", btn.getAttribute("data-tab") === normalized);
   }
-  for (const t of ["listener", "profile", "sessions", "tickets", "security", "network", "logs", "danger"]) {
+  for (const t of ["listener", "profile", "sessions", "tickets", "security", "network", "logs"]) {
     $(`tab-${t}`).hidden = t !== normalized;
   }
   if (normalized === "profile" && currentWs) {
@@ -855,8 +855,9 @@ function renderProxyDetail(px) {
     pubWrap.hidden = true;
   }
 
-  $("px-btn-start").disabled = isRunning;
-  $("px-btn-stop").disabled = !isRunning;
+  $("px-btn-start").hidden = isRunning;
+  $("px-btn-restart").hidden = !isRunning;
+  $("px-btn-stop").hidden = !isRunning;
 
   // Tab 1: Listener
   const lf = $("px-listener-form");
@@ -1580,7 +1581,9 @@ function renderWorkspaceHero(item) {
     ? `${item.host}:${rt.actual_port}`
     : (item.preferred_port ? `${item.host}:${item.preferred_port} (not listening)` : `${item.host}:auto`);
   $("ws-detail-endpoint").textContent = ep;
-  $("ws-detail-dir").textContent = item.project_dir || "(not set)";
+  if ($("ws-detail-dir")) {
+    $("ws-detail-dir").textContent = item.project_dir || "(not set)";
+  }
   const sessCount = Number(item.connected_sessions) || 0;
   if ($("ws-detail-sessions")) {
     $("ws-detail-sessions").textContent = `${sessCount} session${sessCount === 1 ? "" : "s"}`;
