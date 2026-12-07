@@ -15,6 +15,7 @@ pub mod memories;
 pub mod operations;
 pub mod plans;
 pub mod profile;
+pub mod proxy_hub;
 pub mod queue;
 pub mod replication;
 pub mod secrets;

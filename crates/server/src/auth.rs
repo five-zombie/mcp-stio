@@ -56,7 +56,7 @@ pub struct AuthDenied {
 }
 
 impl AuthDenied {
-    fn new(status: u16, code: &'static str, message: impl Into<String>) -> AuthDenied {
+    pub(crate) fn new(status: u16, code: &'static str, message: impl Into<String>) -> AuthDenied {
         AuthDenied {
             status,
             code,
@@ -528,7 +528,7 @@ fn jwks_cache() -> &'static Mutex<HashMap<String, CacheEntry>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-async fn jwks_for(
+pub(crate) async fn jwks_for(
     cfg: &OAuthConfig,
     now: i64,
     policy: mcp_studio_core::proxy::SsrfPolicy,

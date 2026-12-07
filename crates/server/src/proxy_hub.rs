@@ -1,0 +1,2217 @@
+//! Standalone Transparent MCP Proxy Gateway runtime (F25 / D43: T-25.2, T-25.3).
+//!
+//! - Multi-instance listener lifecycle supervisor (`ProxyHubSupervisor`), independent of workspaces
+//! - Transparent HTTP Streamable & HTTP+SSE reverse proxy (preserves `serverInfo`, tool names,
+//!   sessions, and streaming SSE events)
+//! - SSRF guard aware of `allow_localhost_target` (always blocks `169.254.0.0/16`, `fe80::/10`,
+//!   metadata hosts, and cross-origin credential redirects)
+//! - AEAD-encrypted Forwarded Headers injection & `Test Target` probe
+//! - Edge Auth (`passthrough` default + Multi-Auth `bearer`/`oauth` with `applies_to`,
+//!   RFC 9728 metadata, and client `Authorization` stripping when Edge Auth is active)
+//! - Per-proxy Cloudflare / External tunnel management with `confirm_target_handles_auth` guard
+//!   and per-proxy CORS evaluation.
+
+// Remaining supervisor & probe methods are wired by Control Plane API in T-25.4.
+#![allow(dead_code)]
+
+use std::collections::{BTreeMap, HashMap};
+use std::io::Read;
+use std::pin::Pin;
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use axum::Json;
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::header::{HeaderName, HeaderValue};
+use axum::http::{HeaderMap, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{any, get};
+use futures_core::Stream;
+use serde::Serialize;
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::auth::{self, AuthDenied};
+use crate::config;
+use crate::http::SharedState;
+use crate::logging::{HttpTraceEntry, field, int_field};
+use crate::outbound;
+use crate::tunnel;
+use mcp_studio_core::proxy::{
+    MAX_REDIRECTS, ParsedUrl, SsrfPolicy, is_forbidden_upstream_header, should_forward_credentials,
+    validate_upstream_url,
+};
+use mcp_studio_storage::auth::OAuthConfig;
+use mcp_studio_storage::proxy_hub::{
+    self as repo, ProxyAuthMethod, ProxyInstance, ProxyRuntime, SECRET_TUNNEL_TOKEN,
+};
+use mcp_studio_storage::secrets::{self, SecretOwnerType};
+use mcp_studio_storage::workspaces;
+
+const MAX_PROXY_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_TRACE_BODY_PREVIEW: usize = 32 * 1024;
+const SSE_CHUNK_SIZE: usize = 4096;
+
+/// Key prefix used when storing proxy request traces in `ControlState::request_traces`.
+pub fn trace_key(proxy_id: &str) -> String {
+    format!("proxy:{proxy_id}")
+}
+
+struct RunningProxyListener {
+    actual_port: u16,
+    shutdown: oneshot::Sender<()>,
+}
+
+struct ActiveProxyTunnel {
+    child: Option<Child>,
+}
+
+#[derive(Default)]
+pub struct ProxyHubSupervisor {
+    listeners: Mutex<HashMap<String, RunningProxyListener>>,
+    tunnels: Mutex<HashMap<String, ActiveProxyTunnel>>,
+}
+
+impl Drop for ProxyHubSupervisor {
+    fn drop(&mut self) {
+        self.stop_all_tunnels();
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProxyStartOutcome {
+    pub actual_port: u16,
+    pub fallback_used: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProxyRestartOptions {
+    pub port_fallback: bool,
+    pub keep_port: bool,
+    pub force_new_port: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProxyTunnelStartOutcome {
+    pub runtime_status: String,
+    pub dns_status: String,
+    pub public_url: Option<String>,
+    pub listener_running: bool,
+    pub target_port: u16,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProxyTunnelVerifyOutcome {
+    pub dns_status: String,
+    pub resolved_ips: Vec<String>,
+    pub reachable: Option<bool>,
+    pub health_status: String,
+    pub health_detail: String,
+    pub public_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TargetTestOutcome {
+    pub proxy_id: String,
+    pub target_url: String,
+    pub reachable: bool,
+    pub status_code: Option<u16>,
+    pub latency_ms: u64,
+    pub protocol_version: Option<String>,
+    pub server_info: Option<Value>,
+    pub detail: String,
+}
+
+#[derive(Debug)]
+pub struct ProxyHubActionError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl ProxyHubActionError {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for ProxyHubActionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl ProxyHubSupervisor {
+    pub fn actual_port(&self, proxy_id: &str) -> Option<u16> {
+        let g = mcp_studio_core::lock(&self.listeners);
+        g.get(proxy_id).map(|l| l.actual_port)
+    }
+
+    pub fn is_running(&self, proxy_id: &str) -> bool {
+        self.actual_port(proxy_id).is_some()
+    }
+
+    pub fn is_tunnel_running(&self, proxy_id: &str) -> bool {
+        let g = mcp_studio_core::lock(&self.tunnels);
+        g.contains_key(proxy_id)
+    }
+
+    pub fn list_active(&self) -> Vec<(String, u16)> {
+        let g = mcp_studio_core::lock(&self.listeners);
+        let mut out: Vec<(String, u16)> =
+            g.iter().map(|(k, v)| (k.clone(), v.actual_port)).collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// Start all standalone proxies marked `enabled && auto_start`.
+    pub async fn start_auto_proxies(&self, state: &SharedState, now: i64) {
+        let list = {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            repo::list_proxies(db.conn()).unwrap_or_default()
+        };
+        for px in list {
+            if !px.enabled || !px.auto_start {
+                continue;
+            }
+            if let Err(e) = self.start(state, &px.id, true, now).await {
+                state.control.logger.warn(
+                    "failed to auto-start standalone proxy",
+                    &[
+                        field("proxy_id", &px.id),
+                        field("slug", &px.slug),
+                        field("code", e.code),
+                        field("error", &e.message),
+                    ],
+                );
+            }
+        }
+    }
+
+    pub async fn start(
+        &self,
+        state: &SharedState,
+        proxy_id: &str,
+        port_fallback: bool,
+        now: i64,
+    ) -> Result<ProxyStartOutcome, ProxyHubActionError> {
+        self.start_inner(state, proxy_id, port_fallback, None, now)
+            .await
+    }
+
+    async fn start_inner(
+        &self,
+        state: &SharedState,
+        proxy_id: &str,
+        port_fallback: bool,
+        port_override: Option<u16>,
+        now: i64,
+    ) -> Result<ProxyStartOutcome, ProxyHubActionError> {
+        if let Some(p) = self.actual_port(proxy_id) {
+            return Ok(ProxyStartOutcome {
+                actual_port: p,
+                fallback_used: false,
+            });
+        }
+
+        let px = {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            repo::get_proxy(db.conn(), proxy_id)
+                .map_err(|e| ProxyHubActionError::new("db_error", e.to_string()))?
+                .ok_or_else(|| ProxyHubActionError::new("not_found", "proxy instance not found"))?
+        };
+
+        if !px.enabled {
+            return Err(ProxyHubActionError::new(
+                "proxy_disabled",
+                "proxy instance is disabled",
+            ));
+        }
+
+        if px.target_url.trim().is_empty() {
+            let msg = "target_url must be configured before starting the proxy";
+            self.record_error(state, proxy_id, msg, now);
+            return Err(ProxyHubActionError::new("invalid_target_url", msg));
+        }
+        let policy = SsrfPolicy {
+            allow_private_dev: px.allow_localhost_target,
+        };
+        if let Err(e) = validate_upstream_url(&px.target_url, policy) {
+            let msg = e.to_string();
+            self.record_error(state, proxy_id, &msg, now);
+            return Err(ProxyHubActionError::new("invalid_target_url", msg));
+        }
+
+        if !workspaces::is_loopback_host(&px.host) {
+            let allowed = {
+                let db = mcp_studio_core::lock(&state.runtime.db);
+                repo::proxy_allows_public_tunnel(db.conn(), &px).unwrap_or(false)
+            };
+            if !allowed {
+                let msg = "non-loopback bind requires edge auth (bearer/oauth) or confirm_target_handles_auth";
+                self.record_error(state, proxy_id, msg, now);
+                return Err(ProxyHubActionError::new("insecure_config", msg));
+            }
+        }
+
+        self.write_runtime(
+            state,
+            ProxyRuntime {
+                proxy_id: proxy_id.to_string(),
+                status: "starting".into(),
+                actual_port: None,
+                started_at: None,
+                last_error: None,
+                updated_at: now,
+            },
+        );
+
+        let preferred = px.preferred_port.map(|p| p as u16);
+        let reset_requested = port_override == Some(0);
+        let target_port = port_override.unwrap_or_else(|| preferred.unwrap_or(0));
+        let addr = config::bind_address(&px.host, target_port).map_err(|e| {
+            self.record_error(state, proxy_id, &e, now);
+            ProxyHubActionError::new("invalid_host", e)
+        })?;
+
+        let mut bind_res = TcpListener::bind(addr).await;
+        if let Err(ref e) = bind_res
+            && e.kind() == std::io::ErrorKind::AddrInUse
+            && target_port != 0
+        {
+            for _ in 0..6 {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                bind_res = TcpListener::bind(addr).await;
+                if bind_res.is_ok() {
+                    break;
+                }
+            }
+        }
+
+        let (listener, fallback_used) = match bind_res {
+            Ok(l) => (l, false),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::AddrInUse
+                    && port_fallback
+                    && target_port != 0 =>
+            {
+                let fb_addr = config::bind_address(&px.host, 0).map_err(|err| {
+                    self.record_error(state, proxy_id, &err, now);
+                    ProxyHubActionError::new("invalid_host", err)
+                })?;
+                let l = TcpListener::bind(fb_addr).await.map_err(|err| {
+                    let msg = format!("failed to bind fallback port: {err}");
+                    self.record_error(state, proxy_id, &msg, now);
+                    ProxyHubActionError::new("port_bind_failed", msg)
+                })?;
+                (l, true)
+            }
+            Err(e) => {
+                let code = if e.kind() == std::io::ErrorKind::AddrInUse {
+                    "port_in_use"
+                } else {
+                    "port_bind_failed"
+                };
+                let msg = format!("failed to bind {addr}: {e}");
+                self.record_error(state, proxy_id, &msg, now);
+                return Err(ProxyHubActionError::new(code, msg));
+            }
+        };
+
+        let actual_port = listener
+            .local_addr()
+            .map(|a| a.port())
+            .unwrap_or(target_port);
+
+        if (preferred.is_none() || reset_requested) && actual_port >= 1024 {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            let _ = repo::update_proxy(
+                db.conn(),
+                proxy_id,
+                &repo::ProxyInstancePatch {
+                    preferred_port: Some(Some(actual_port)),
+                    ..Default::default()
+                },
+                now,
+            );
+        }
+
+        let (tx, rx) = oneshot::channel::<()>();
+        let router = proxy_app(px.id.clone(), state.clone());
+        let logger = state.control.logger.clone();
+        let pid_log = px.id.clone();
+        let slug_log = px.slug.clone();
+
+        tokio::spawn(async move {
+            let server = axum::serve(listener, router).with_graceful_shutdown(async move {
+                let _ = rx.await;
+            });
+            if let Err(e) = server.await {
+                logger.error(
+                    "standalone proxy listener stopped with an error",
+                    &[
+                        field("proxy_id", &pid_log),
+                        field("slug", &slug_log),
+                        field("error", &e.to_string()),
+                    ],
+                );
+            }
+        });
+
+        {
+            let mut g = mcp_studio_core::lock(&self.listeners);
+            g.insert(
+                proxy_id.to_string(),
+                RunningProxyListener {
+                    actual_port,
+                    shutdown: tx,
+                },
+            );
+        }
+
+        self.write_runtime(
+            state,
+            ProxyRuntime {
+                proxy_id: proxy_id.to_string(),
+                status: "running".into(),
+                actual_port: Some(i64::from(actual_port)),
+                started_at: Some(now),
+                last_error: None,
+                updated_at: now,
+            },
+        );
+
+        state.control.logger.info(
+            "standalone proxy listener started",
+            &[
+                field("proxy_id", proxy_id),
+                field("slug", &px.slug),
+                field("host", &px.host),
+                int_field("port", i64::from(actual_port)),
+            ],
+        );
+
+        Ok(ProxyStartOutcome {
+            actual_port,
+            fallback_used,
+        })
+    }
+
+    pub fn stop(&self, state: &SharedState, proxy_id: &str, now: i64) -> bool {
+        let removed = {
+            let mut g = mcp_studio_core::lock(&self.listeners);
+            g.remove(proxy_id)
+        };
+        let was_running = removed.is_some();
+        if let Some(l) = removed {
+            let _ = l.shutdown.send(());
+        }
+        self.write_runtime(
+            state,
+            ProxyRuntime {
+                proxy_id: proxy_id.to_string(),
+                status: "stopped".into(),
+                actual_port: None,
+                started_at: None,
+                last_error: None,
+                updated_at: now,
+            },
+        );
+        was_running
+    }
+
+    pub async fn restart(
+        &self,
+        state: &SharedState,
+        proxy_id: &str,
+        opts: ProxyRestartOptions,
+        now: i64,
+    ) -> Result<ProxyStartOutcome, ProxyHubActionError> {
+        let prev_port = self.actual_port(proxy_id);
+        let was_running = self.stop(state, proxy_id, now);
+        if was_running {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let port_override = if opts.force_new_port {
+            Some(0)
+        } else if opts.keep_port {
+            prev_port
+        } else {
+            None
+        };
+        self.start_inner(state, proxy_id, opts.port_fallback, port_override, now)
+            .await
+    }
+
+    pub fn stop_all(&self, state: &SharedState, now: i64) {
+        let ids: Vec<String> = {
+            let g = mcp_studio_core::lock(&self.listeners);
+            g.keys().cloned().collect()
+        };
+        for id in ids {
+            let _ = self.stop(state, &id, now);
+        }
+        self.stop_all_tunnels();
+    }
+
+    // ------------------------------------------------------------ Tunnel management (T-25.3)
+
+    pub fn start_tunnel(
+        &self,
+        state: &SharedState,
+        proxy_id: &str,
+        now: i64,
+    ) -> Result<ProxyTunnelStartOutcome, ProxyHubActionError> {
+        let (px, tun, token) = {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            let px = repo::get_proxy(db.conn(), proxy_id)
+                .map_err(|e| ProxyHubActionError::new("db_error", e.to_string()))?
+                .ok_or_else(|| ProxyHubActionError::new("not_found", "proxy instance not found"))?;
+            let tun = repo::get_tunnel(db.conn(), proxy_id)
+                .map_err(|e| ProxyHubActionError::new("db_error", e.to_string()))?
+                .ok_or_else(|| {
+                    ProxyHubActionError::new("tunnel_unavailable", "proxy tunnel is not configured")
+                })?;
+            let tok = secrets::get_secret(
+                db.conn(),
+                &state.runtime.master_key.key,
+                SecretOwnerType::ProxyInstance,
+                proxy_id,
+                SECRET_TUNNEL_TOKEN,
+            )
+            .ok()
+            .flatten()
+            .and_then(|z| String::from_utf8(z.to_vec()).ok());
+            (px, tun, tok)
+        };
+
+        // Guard: passthrough on public tunnel requires explicit confirm_target_handles_auth = true
+        // unless edge auth (bearer/oauth) is active for public context.
+        let allowed = {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            repo::proxy_allows_public_tunnel(db.conn(), &px).unwrap_or(false)
+        };
+        if !allowed {
+            return Err(ProxyHubActionError::new(
+                "public_requires_auth_or_confirm",
+                "public tunnel requires Edge Auth (bearer/oauth) or confirm_target_handles_auth = true when using passthrough",
+            ));
+        }
+
+        if tun.provider == "none" {
+            return Err(ProxyHubActionError::new(
+                "tunnel_unavailable",
+                "tunnel provider is 'none'",
+            ));
+        }
+
+        let listener_running = self.is_running(proxy_id);
+        let target_port = self
+            .actual_port(proxy_id)
+            .or_else(|| px.preferred_port.map(|p| p as u16))
+            .unwrap_or(0);
+
+        let child = match tun.provider.as_str() {
+            "external" => None,
+            "cloudflare" => {
+                if let Some(tok) = token.filter(|s| !s.trim().is_empty()) {
+                    let cf_bin = state
+                        .control
+                        .tunnels
+                        .resolve_cloudflared_binary()
+                        .unwrap_or_else(|| "cloudflared".to_string());
+                    let mut cmd = Command::new(cf_bin);
+                    cmd.args(["tunnel", "--no-autoupdate", "run"])
+                        .env("TUNNEL_TOKEN", tok)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null());
+                    let ch = cmd.spawn().map_err(|e| {
+                        let msg = format!("failed to run cloudflared: {e}");
+                        self.write_tunnel_error(state, proxy_id, &msg, now);
+                        ProxyHubActionError::new("tunnel_unavailable", msg)
+                    })?;
+                    Some(ch)
+                } else {
+                    let probe = state.control.tunnels.probe_cloudflared();
+                    if probe.any_running {
+                        None
+                    } else {
+                        let msg = "cloudflared is not running and tunnel_token is not set";
+                        self.write_tunnel_error(state, proxy_id, msg, now);
+                        return Err(ProxyHubActionError::new("secret_missing", msg));
+                    }
+                }
+            }
+            other => {
+                return Err(ProxyHubActionError::new(
+                    "invalid_provider",
+                    format!("unsupported tunnel provider '{other}'"),
+                ));
+            }
+        };
+
+        {
+            let mut g = mcp_studio_core::lock(&self.tunnels);
+            if let Some(mut prev) = g.remove(proxy_id)
+                && let Some(mut ch) = prev.child.take()
+            {
+                let _ = ch.kill();
+                let _ = ch.wait();
+            }
+            g.insert(proxy_id.to_string(), ActiveProxyTunnel { child });
+        }
+
+        let (dns_status, _) = tun
+            .hostname
+            .as_deref()
+            .map(tunnel::check_dns_status)
+            .unwrap_or_else(|| ("unknown".to_string(), Vec::new()));
+        let public_url = tun.hostname.as_deref().map(|h| format!("https://{h}"));
+
+        {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            let _ =
+                repo::update_tunnel_status(db.conn(), proxy_id, "running", &dns_status, None, now);
+        }
+
+        Ok(ProxyTunnelStartOutcome {
+            runtime_status: "running".to_string(),
+            dns_status,
+            public_url,
+            listener_running,
+            target_port,
+        })
+    }
+
+    pub fn stop_tunnel(&self, state: &SharedState, proxy_id: &str, now: i64) -> bool {
+        let removed = {
+            let mut g = mcp_studio_core::lock(&self.tunnels);
+            g.remove(proxy_id)
+        };
+        let was_active = removed.is_some();
+        if let Some(mut active) = removed
+            && let Some(mut ch) = active.child.take()
+        {
+            let _ = ch.kill();
+            let _ = ch.wait();
+        }
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        let _ = repo::update_tunnel_status(db.conn(), proxy_id, "stopped", "unknown", None, now);
+        was_active
+    }
+
+    pub fn verify_tunnel(
+        &self,
+        state: &SharedState,
+        proxy_id: &str,
+        now: i64,
+    ) -> Result<ProxyTunnelVerifyOutcome, ProxyHubActionError> {
+        let tun = {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            repo::get_tunnel(db.conn(), proxy_id)
+                .map_err(|e| ProxyHubActionError::new("db_error", e.to_string()))?
+                .ok_or_else(|| ProxyHubActionError::new("not_found", "proxy tunnel not found"))?
+        };
+        let Some(hostname) = tun.hostname.as_deref().filter(|s| !s.is_empty()) else {
+            return Err(ProxyHubActionError::new(
+                "invalid_hostname",
+                "tunnel hostname is not configured",
+            ));
+        };
+        let (dns_status, resolved_ips) = tunnel::check_dns_status(hostname);
+        let public_url = format!("https://{hostname}");
+        let health_url = format!("{public_url}/health");
+        let (reachable, health_status, health_detail) = if dns_status == "active" {
+            tunnel::probe_public_health(&health_url)
+        } else {
+            (
+                Some(false),
+                "dns_pending".to_string(),
+                "DNS has not resolved yet".to_string(),
+            )
+        };
+        {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            let _ = repo::update_tunnel_status(
+                db.conn(),
+                proxy_id,
+                &tun.runtime_status,
+                &dns_status,
+                if reachable == Some(false) {
+                    Some(health_detail.as_str())
+                } else {
+                    None
+                },
+                now,
+            );
+        }
+        Ok(ProxyTunnelVerifyOutcome {
+            dns_status,
+            resolved_ips,
+            reachable,
+            health_status,
+            health_detail,
+            public_url: Some(public_url),
+        })
+    }
+
+    fn stop_all_tunnels(&self) {
+        let mut g = mcp_studio_core::lock(&self.tunnels);
+        for (_, mut active) in g.drain() {
+            if let Some(mut ch) = active.child.take() {
+                let _ = ch.kill();
+                let _ = ch.wait();
+            }
+        }
+    }
+
+    fn write_runtime(&self, state: &SharedState, rt: ProxyRuntime) {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        if let Err(e) = repo::upsert_runtime(db.conn(), &rt) {
+            state.control.logger.warn(
+                "failed to update proxy_runtime",
+                &[
+                    field("proxy_id", &rt.proxy_id),
+                    field("error", &e.to_string()),
+                ],
+            );
+        }
+    }
+
+    fn record_error(&self, state: &SharedState, proxy_id: &str, msg: &str, now: i64) {
+        self.write_runtime(
+            state,
+            ProxyRuntime {
+                proxy_id: proxy_id.to_string(),
+                status: "error".into(),
+                actual_port: None,
+                started_at: None,
+                last_error: Some(msg.to_string()),
+                updated_at: now,
+            },
+        );
+    }
+
+    fn write_tunnel_error(&self, state: &SharedState, proxy_id: &str, msg: &str, now: i64) {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        let _ = repo::update_tunnel_status(db.conn(), proxy_id, "error", "unknown", Some(msg), now);
+    }
+}
+
+// ---------------------------------------------------------------- Router & HTTP Proxy
+
+pub fn proxy_app(proxy_id: String, state: SharedState) -> Router {
+    let pid_health = proxy_id.clone();
+    let pid_meta1 = proxy_id.clone();
+    let pid_meta2 = proxy_id.clone();
+    let pid_mcp = proxy_id.clone();
+    let pid_sse = proxy_id.clone();
+    let pid_fallback = proxy_id.clone();
+
+    Router::new()
+        .route(
+            "/health",
+            get(move |st: State<SharedState>| {
+                let pid = pid_health.clone();
+                async move { proxy_health(st, pid).await }
+            }),
+        )
+        .route(
+            "/healthz",
+            get(move |st: State<SharedState>| {
+                let pid = proxy_id.clone();
+                async move { proxy_health(st, pid).await }
+            }),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(move |st: State<SharedState>| {
+                let pid = pid_meta1.clone();
+                async move { proxy_protected_resource(st, pid).await }
+            }),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/mcp",
+            get(move |st: State<SharedState>| {
+                let pid = pid_meta2.clone();
+                async move { proxy_protected_resource(st, pid).await }
+            }),
+        )
+        .route(
+            "/mcp",
+            any(move |st: State<SharedState>, req: Request| {
+                let pid = pid_mcp.clone();
+                async move { handle_proxy_request(st, pid, req).await }
+            }),
+        )
+        .route(
+            "/sse",
+            any(move |st: State<SharedState>, req: Request| {
+                let pid = pid_sse.clone();
+                async move { handle_proxy_request(st, pid, req).await }
+            }),
+        )
+        .fallback(any(move |st: State<SharedState>, req: Request| {
+            let pid = pid_fallback.clone();
+            async move { handle_proxy_request(st, pid, req).await }
+        }))
+        .with_state(state)
+}
+
+async fn proxy_health(State(state): State<SharedState>, proxy_id: String) -> Response {
+    let px = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        repo::get_proxy(db.conn(), &proxy_id).ok().flatten()
+    };
+    match px {
+        Some(p) => (
+            StatusCode::OK,
+            Json(json!({
+                "status": "ok",
+                "proxy_id": p.id,
+                "slug": p.slug,
+                "transport": p.transport,
+            })),
+        )
+            .into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": { "code": "not_found", "message": "proxy not found" } })),
+        )
+            .into_response(),
+    }
+}
+
+fn proxy_resource_base(state: &SharedState, proxy_id: &str) -> String {
+    let db = mcp_studio_core::lock(&state.runtime.db);
+    if let Ok(Some(tun)) = repo::get_tunnel(db.conn(), proxy_id)
+        && let Some(host) = tun.hostname.as_deref().filter(|s| !s.is_empty())
+    {
+        return format!("https://{host}");
+    }
+    if let Ok(Some(px)) = repo::get_proxy(db.conn(), proxy_id) {
+        let port = state
+            .control
+            .proxy_hub
+            .actual_port(proxy_id)
+            .or_else(|| px.preferred_port.map(|p| p as u16))
+            .unwrap_or(0);
+        if port > 0 {
+            return format!("http://{}:{port}", px.host);
+        }
+        return format!("http://{}", px.host);
+    }
+    format!("http://{}", "127.0.0.1")
+}
+
+pub fn proxy_protected_resource_metadata(
+    state: &SharedState,
+    proxy_id: &str,
+    resource_base: &str,
+) -> Option<Value> {
+    let (methods, oauth_cfg) = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        let methods = repo::list_auth_methods(db.conn(), proxy_id).ok()?;
+        let oauth_cfg = repo::get_oauth_config(db.conn(), proxy_id).ok().flatten();
+        (methods, oauth_cfg)
+    };
+    let oauth_on = methods.iter().any(|m| m.enabled && m.method == "oauth");
+    if !oauth_on {
+        return None;
+    }
+    let cfg = oauth_cfg?;
+    let resource = cfg
+        .resource
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("{}/mcp", resource_base.trim_end_matches('/')));
+    Some(json!({
+        "resource": resource,
+        "authorization_servers": [cfg.issuer],
+        "scopes_supported": cfg.scopes,
+        "bearer_methods_supported": ["header"],
+    }))
+}
+
+async fn proxy_protected_resource(State(state): State<SharedState>, proxy_id: String) -> Response {
+    let base = proxy_resource_base(&state, &proxy_id);
+    match proxy_protected_resource_metadata(&state, &proxy_id, &base) {
+        Some(v) => (StatusCode::OK, Json(v)).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "error": { "code": "not_found", "message": "proxy OAuth is not configured" }
+            })),
+        )
+            .into_response(),
+    }
+}
+
+// ---------------------------------------------------------------- CORS & Edge Auth (T-25.3)
+
+fn evaluate_proxy_cors(
+    state: &SharedState,
+    px: &ProxyInstance,
+    headers: &HeaderMap,
+    is_preflight: bool,
+) -> mcp_studio_core::cors::CorsDecision {
+    let origin = headers.get("origin").and_then(|v| v.to_str().ok());
+    let cors_cfg = mcp_studio_core::cors::CorsConfig::from_json(&px.cors_json);
+    let public_urls: Vec<String> = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        repo::get_tunnel(db.conn(), &px.id)
+            .ok()
+            .flatten()
+            .and_then(|t| t.hostname)
+            .filter(|h| !h.is_empty())
+            .map(|h| vec![format!("https://{h}")])
+            .unwrap_or_default()
+    };
+    mcp_studio_core::cors::evaluate_cors_with_public_urls(
+        &cors_cfg,
+        origin,
+        &public_urls,
+        &[],
+        is_preflight,
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EdgeAuthOutcome {
+    /// Passthrough: forward client `Authorization` header as-is.
+    Passthrough,
+    /// Edge-authenticated (`bearer` or `oauth`): strip client `Authorization` before forwarding.
+    EdgeAuthenticated,
+}
+
+fn bearer_token(headers: &HeaderMap) -> Option<String> {
+    let raw = headers
+        .get(axum::http::header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .trim();
+    if raw.len() < 7 || !raw[..7].eq_ignore_ascii_case("bearer ") {
+        return None;
+    }
+    let token = raw[7..].trim();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token.to_string())
+    }
+}
+
+fn proxy_auth_denied_response(denied: AuthDenied) -> Response {
+    let status = StatusCode::from_u16(denied.status).unwrap_or(StatusCode::UNAUTHORIZED);
+    let body = json!({
+        "error": {
+            "code": denied.code,
+            "message": denied.message,
+        }
+    });
+    let mut resp = (status, Json(body)).into_response();
+    if let Some(ch) = denied.challenge
+        && let Ok(hv) = HeaderValue::from_str(&ch)
+    {
+        resp.headers_mut()
+            .insert(axum::http::header::WWW_AUTHENTICATE, hv);
+    }
+    resp
+}
+
+fn make_proxy_unauthorized(
+    resource_base: &str,
+    oauth_active: bool,
+    message: impl Into<String>,
+) -> AuthDenied {
+    let mut d = AuthDenied::new(401, "unauthorized", message);
+    d.challenge = Some(if oauth_active {
+        format!(
+            "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource/mcp\"",
+            resource_base.trim_end_matches('/')
+        )
+    } else {
+        "Bearer realm=\"mcp-studio-proxy\"".to_string()
+    });
+    d
+}
+
+async fn authenticate_proxy_edge(
+    state: &SharedState,
+    proxy_id: &str,
+    headers: &HeaderMap,
+    now: i64,
+) -> Result<EdgeAuthOutcome, AuthDenied> {
+    let is_public = auth::is_public_request(headers);
+    let methods: Vec<ProxyAuthMethod> = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        repo::list_auth_methods(db.conn(), proxy_id)
+            .map_err(|e| AuthDenied::new(500, "internal_error", e.to_string()))?
+    };
+
+    let allow_bearer = methods
+        .iter()
+        .any(|m| m.method == "bearer" && m.matches_context(is_public));
+    let allow_oauth = methods
+        .iter()
+        .any(|m| m.method == "oauth" && m.matches_context(is_public));
+    let allow_passthrough = methods
+        .iter()
+        .any(|m| m.method == "passthrough" && m.matches_context(is_public));
+
+    // If neither bearer nor oauth applies to this context, passthrough applies (default).
+    if !allow_bearer && !allow_oauth {
+        if allow_passthrough {
+            return Ok(EdgeAuthOutcome::Passthrough);
+        }
+        return Err(AuthDenied::new(
+            403,
+            "forbidden",
+            "no authentication method is enabled for this proxy endpoint context",
+        ));
+    }
+
+    let resource_base = proxy_resource_base(state, proxy_id);
+
+    match bearer_token(headers) {
+        None => {
+            if allow_passthrough {
+                return Ok(EdgeAuthOutcome::Passthrough);
+            }
+            let msg = if allow_oauth && !allow_bearer {
+                "an OAuth access token is required"
+            } else {
+                "a Bearer token is required"
+            };
+            Err(make_proxy_unauthorized(&resource_base, allow_oauth, msg))
+        }
+        Some(raw) => {
+            let is_opaque_api_token = raw.starts_with("mcs_") && raw.split('.').count() != 3;
+            let route_to_bearer = if allow_bearer && allow_oauth {
+                is_opaque_api_token
+            } else {
+                allow_bearer
+            };
+            let route_to_oauth = if allow_bearer && allow_oauth {
+                !is_opaque_api_token
+            } else {
+                allow_oauth
+            };
+
+            if route_to_bearer {
+                let check = {
+                    let db = mcp_studio_core::lock(&state.runtime.db);
+                    repo::verify_token(db.conn(), proxy_id, &raw, now, &state.runtime.token_pepper)
+                };
+                match check {
+                    Ok(_) => Ok(EdgeAuthOutcome::EdgeAuthenticated),
+                    Err(e) => Err(make_proxy_unauthorized(
+                        &resource_base,
+                        allow_oauth,
+                        e.to_string(),
+                    )),
+                }
+            } else if route_to_oauth {
+                let oauth_cfg = {
+                    let db = mcp_studio_core::lock(&state.runtime.db);
+                    repo::get_oauth_config(db.conn(), proxy_id)
+                        .map_err(|e| AuthDenied::new(500, "internal_error", e.to_string()))?
+                };
+                let Some(pcfg) = oauth_cfg else {
+                    return Err(make_proxy_unauthorized(
+                        &resource_base,
+                        true,
+                        "proxy OAuth provider is not configured",
+                    ));
+                };
+                let cfg = OAuthConfig {
+                    workspace_id: proxy_id.to_string(),
+                    issuer: pcfg.issuer,
+                    client_id: pcfg.client_id,
+                    scopes: pcfg.scopes,
+                    audience: pcfg.audience,
+                    resource: pcfg.resource,
+                    pkce_required: pcfg.pkce_required,
+                    jwks_cache_ttl_ms: pcfg.jwks_cache_ttl_ms,
+                    introspection: false,
+                    updated_at: pcfg.updated_at,
+                };
+                let jwks = auth::jwks_for(&cfg, now, state.runtime.ssrf_policy())
+                    .await
+                    .map_err(|e| make_proxy_unauthorized(&resource_base, true, e))?;
+                auth::verify_oauth_jwt(&raw, &cfg, &jwks, now)
+                    .map_err(|e| make_proxy_unauthorized(&resource_base, true, e))?;
+                Ok(EdgeAuthOutcome::EdgeAuthenticated)
+            } else if allow_passthrough {
+                Ok(EdgeAuthOutcome::Passthrough)
+            } else {
+                Err(make_proxy_unauthorized(
+                    &resource_base,
+                    allow_oauth,
+                    "unauthorized",
+                ))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Transparent Reverse Forwarder (T-25.2)
+
+fn load_injected_headers(state: &SharedState, px: &ProxyInstance) -> Vec<(String, String)> {
+    let mut merged: BTreeMap<String, String> =
+        serde_json::from_str(&px.forwarded_headers_json).unwrap_or_default();
+    let secrets = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        repo::load_decrypted_secret_headers(db.conn(), &state.runtime.master_key.key, &px.id)
+            .unwrap_or_default()
+    };
+    for (k, v) in secrets {
+        merged.insert(k, v);
+    }
+    merged.into_iter().collect()
+}
+
+/// Build the effective target URL for an incoming proxy request.
+///
+/// - Requests to `/mcp` or `/sse` map directly to `target_url` (preserving any query string).
+/// - Requests to other paths (e.g. `/messages?session_id=...` in HTTP+SSE) resolve against
+///   the target origin so MCP servers like Serena work transparently.
+pub fn resolve_forward_url(
+    target_url: &str,
+    incoming_path: &str,
+    incoming_query: Option<&str>,
+) -> Result<String, String> {
+    let parsed = mcp_studio_core::proxy::parse_http_url(target_url).map_err(|e| e.to_string())?;
+    let base_origin = {
+        let host = if parsed.host.contains(':') {
+            format!("[{}]", parsed.host)
+        } else {
+            parsed.host.clone()
+        };
+        let default_port = if parsed.scheme == "https" { 443 } else { 80 };
+        if parsed.port == default_port {
+            format!("{}://{}", parsed.scheme, host)
+        } else {
+            format!("{}://{}:{}", parsed.scheme, host, parsed.port)
+        }
+    };
+
+    let mut out = if incoming_path == "/mcp" || incoming_path == "/sse" || incoming_path == "/" {
+        target_url.trim().to_string()
+    } else {
+        format!("{base_origin}{incoming_path}")
+    };
+
+    if let Some(q) = incoming_query.filter(|s| !s.is_empty()) {
+        if out.contains('?') {
+            out.push('&');
+        } else {
+            out.push('?');
+        }
+        out.push_str(q);
+    }
+    Ok(out)
+}
+
+fn resolve_redirect_url(current: &ParsedUrl, location: &str) -> String {
+    if location.starts_with('/') && !location.starts_with("//") {
+        let host = if current.host.contains(':') {
+            format!("[{}]", current.host)
+        } else {
+            current.host.clone()
+        };
+        format!("{}://{}:{}{}", current.scheme, host, current.port, location)
+    } else {
+        location.to_string()
+    }
+}
+
+struct ChannelBodyStream {
+    rx: mpsc::Receiver<Result<axum::body::Bytes, std::io::Error>>,
+}
+
+impl Stream for ChannelBodyStream {
+    type Item = Result<axum::body::Bytes, std::io::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.rx.poll_recv(cx)
+    }
+}
+
+enum ForwardOutcome {
+    Buffered {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    },
+    Streaming {
+        status: u16,
+        headers: Vec<(String, String)>,
+        rx: mpsc::Receiver<Result<axum::body::Bytes, std::io::Error>>,
+    },
+}
+
+#[derive(Debug)]
+struct ForwardError {
+    status: StatusCode,
+    code: &'static str,
+    message: String,
+}
+
+fn forward_blocking(
+    method: String,
+    target_url: String,
+    policy: SsrfPolicy,
+    timeout: Duration,
+    forward_headers: Vec<(String, String)>,
+    body: Vec<u8>,
+) -> Result<ForwardOutcome, ForwardError> {
+    let mut current_url = target_url;
+    let mut current_parsed =
+        validate_upstream_url(&current_url, policy).map_err(|e| ForwardError {
+            status: StatusCode::BAD_GATEWAY,
+            code: "ssrf_blocked",
+            message: e.to_string(),
+        })?;
+    let initial_parsed = current_parsed.clone();
+
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(timeout.min(Duration::from_secs(10)))
+        .timeout_read(timeout)
+        .timeout_write(timeout)
+        .redirects(0)
+        .build();
+
+    let can_follow_redirect = matches!(method.as_str(), "GET" | "HEAD");
+
+    for _hop in 0..=MAX_REDIRECTS {
+        outbound::verify_resolved_ips(&current_parsed.host, current_parsed.port, policy).map_err(
+            |e| ForwardError {
+                status: StatusCode::BAD_GATEWAY,
+                code: "ssrf_blocked",
+                message: e.to_string(),
+            },
+        )?;
+
+        let keep_creds = should_forward_credentials(&initial_parsed, &current_parsed);
+        let mut req = agent.request(&method, &current_url);
+        for (k, v) in &forward_headers {
+            if is_forbidden_upstream_header(k) {
+                continue;
+            }
+            if !keep_creds
+                && (k.eq_ignore_ascii_case("authorization")
+                    || k.eq_ignore_ascii_case("cookie")
+                    || crate::logging::is_sensitive_key(k))
+            {
+                continue;
+            }
+            req = req.set(k, v);
+        }
+
+        let resp_res = if body.is_empty() {
+            req.call()
+        } else {
+            req.send_bytes(&body)
+        };
+
+        let resp = match resp_res {
+            Ok(r) => r,
+            Err(ureq::Error::Status(_, r)) => r,
+            Err(ureq::Error::Transport(t)) => {
+                return Err(ForwardError {
+                    status: StatusCode::BAD_GATEWAY,
+                    code: "upstream_unreachable",
+                    message: t
+                        .message()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| t.to_string()),
+                });
+            }
+        };
+
+        let status = resp.status();
+        if (300..400).contains(&status)
+            && can_follow_redirect
+            && let Some(loc) = resp.header("location")
+        {
+            let next_url = resolve_redirect_url(&current_parsed, loc);
+            let next_parsed =
+                validate_upstream_url(&next_url, policy).map_err(|e| ForwardError {
+                    status: StatusCode::BAD_GATEWAY,
+                    code: "ssrf_blocked",
+                    message: e.to_string(),
+                })?;
+            current_url = next_url;
+            current_parsed = next_parsed;
+            continue;
+        }
+
+        let mut resp_headers = Vec::new();
+        for name in resp.headers_names() {
+            if is_forbidden_upstream_header(&name) {
+                continue;
+            }
+            for val in resp.all(&name) {
+                resp_headers.push((name.clone(), val.to_string()));
+            }
+        }
+
+        let is_sse = resp
+            .header("content-type")
+            .map(|ct| ct.to_ascii_lowercase().contains("text/event-stream"))
+            .unwrap_or(false);
+
+        if is_sse {
+            let (tx, rx) = mpsc::channel(32);
+            let mut reader = resp.into_reader();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; SSE_CHUNK_SIZE];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let chunk = axum::body::Bytes::copy_from_slice(&buf[..n]);
+                            if tx.blocking_send(Ok(chunk)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.blocking_send(Err(e));
+                            break;
+                        }
+                    }
+                }
+            });
+            return Ok(ForwardOutcome::Streaming {
+                status,
+                headers: resp_headers,
+                rx,
+            });
+        }
+
+        let mut out = Vec::new();
+        let mut reader = resp
+            .into_reader()
+            .take((MAX_PROXY_RESPONSE_BYTES + 1) as u64);
+        reader.read_to_end(&mut out).map_err(|e| ForwardError {
+            status: StatusCode::BAD_GATEWAY,
+            code: "upstream_read_failed",
+            message: e.to_string(),
+        })?;
+        if out.len() > MAX_PROXY_RESPONSE_BYTES {
+            return Err(ForwardError {
+                status: StatusCode::BAD_GATEWAY,
+                code: "response_too_large",
+                message: "upstream response exceeded maximum allowed size".to_string(),
+            });
+        }
+
+        return Ok(ForwardOutcome::Buffered {
+            status,
+            headers: resp_headers,
+            body: out,
+        });
+    }
+
+    Err(ForwardError {
+        status: StatusCode::BAD_GATEWAY,
+        code: "too_many_redirects",
+        message: "upstream exceeded redirect limit".to_string(),
+    })
+}
+
+async fn handle_proxy_request(
+    State(state): State<SharedState>,
+    proxy_id: String,
+    req: Request,
+) -> Response {
+    let started = Instant::now();
+    let ts_ms = now_ms();
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let query = req.uri().query().map(str::to_string);
+    let req_headers = req.headers().clone();
+
+    let px = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        repo::get_proxy(db.conn(), &proxy_id).ok().flatten()
+    };
+    let Some(px) = px else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": { "code": "not_found", "message": "proxy not found" } })),
+        )
+            .into_response();
+    };
+
+    // 1. CORS preflight (no auth required)
+    if method == Method::OPTIONS {
+        let decision = evaluate_proxy_cors(&state, &px, &req_headers, true);
+        let status = if decision.allowed {
+            StatusCode::NO_CONTENT
+        } else {
+            StatusCode::FORBIDDEN
+        };
+        let resp = Response::builder()
+            .status(status)
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        return apply_cors_headers(resp, &decision.headers);
+    }
+
+    // 2. CORS check on browser requests with Origin header
+    let cors_decision = evaluate_proxy_cors(&state, &px, &req_headers, false);
+    if req_headers.contains_key("origin") && !cors_decision.allowed {
+        let resp = (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": { "code": "cors_denied", "message": "origin not allowed by proxy CORS policy" }
+            })),
+        )
+            .into_response();
+        return apply_cors_headers(resp, &cors_decision.headers);
+    }
+
+    // 3. Edge Auth (passthrough default vs bearer / oauth)
+    let auth_outcome = match authenticate_proxy_edge(&state, &proxy_id, &req_headers, ts_ms).await {
+        Ok(o) => o,
+        Err(d) => {
+            let status = d.status;
+            let resp = apply_cors_headers(proxy_auth_denied_response(d), &cors_decision.headers);
+            record_proxy_trace(
+                &state,
+                &proxy_id,
+                ts_ms,
+                method.as_str(),
+                &path,
+                query.as_deref(),
+                &req_headers,
+                &[],
+                status,
+                &[],
+                b"",
+                started.elapsed().as_millis() as u64,
+            );
+            return resp;
+        }
+    };
+
+    // 4. Read request body (bounded)
+    let max_read = state.max_body.saturating_add(2);
+    let body_bytes = match axum::body::to_bytes(req.into_body(), max_read).await {
+        Ok(b) if b.len() <= state.max_body => b,
+        _ => {
+            let resp = (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(json!({ "error": { "code": "payload_too_large", "message": "request body too large" } })),
+            )
+                .into_response();
+            return apply_cors_headers(resp, &cors_decision.headers);
+        }
+    };
+
+    // 5. Resolve target URL & assemble forwarded headers
+    let target_url = match resolve_forward_url(&px.target_url, &path, query.as_deref()) {
+        Ok(u) => u,
+        Err(e) => {
+            let resp = (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": { "code": "invalid_target_url", "message": e } })),
+            )
+                .into_response();
+            return apply_cors_headers(resp, &cors_decision.headers);
+        }
+    };
+
+    let injected = load_injected_headers(&state, &px);
+    let injected_lower: std::collections::HashSet<String> = injected
+        .iter()
+        .map(|(k, _)| k.to_ascii_lowercase())
+        .collect();
+
+    let mut forward_headers: Vec<(String, String)> = Vec::new();
+    for (k, v) in &req_headers {
+        let name = k.as_str();
+        let lower = name.to_ascii_lowercase();
+        if is_forbidden_upstream_header(&lower) {
+            continue;
+        }
+        // Strip client Authorization when Edge Auth validated the request.
+        if lower == "authorization" && auth_outcome == EdgeAuthOutcome::EdgeAuthenticated {
+            continue;
+        }
+        // Injected headers override incoming headers of the same name.
+        if injected_lower.contains(&lower) {
+            continue;
+        }
+        if let Ok(val) = v.to_str() {
+            forward_headers.push((name.to_string(), val.to_string()));
+        }
+    }
+    for (k, v) in injected {
+        if !is_forbidden_upstream_header(&k) {
+            forward_headers.push((k, v));
+        }
+    }
+
+    let policy = SsrfPolicy {
+        allow_private_dev: px.allow_localhost_target,
+    };
+    let timeout = Duration::from_millis(px.timeout_ms.max(1000) as u64);
+    let req_body_vec = body_bytes.to_vec();
+    let method_str = method.as_str().to_string();
+
+    let fwd_res = tokio::task::spawn_blocking(move || {
+        forward_blocking(
+            method_str,
+            target_url,
+            policy,
+            timeout,
+            forward_headers,
+            req_body_vec,
+        )
+    })
+    .await;
+
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    match fwd_res {
+        Ok(Ok(ForwardOutcome::Buffered {
+            status,
+            headers,
+            body,
+        })) => {
+            record_proxy_trace(
+                &state,
+                &proxy_id,
+                ts_ms,
+                method.as_str(),
+                &path,
+                query.as_deref(),
+                &req_headers,
+                &body_bytes,
+                status,
+                &headers,
+                &body,
+                elapsed_ms,
+            );
+            let st = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+            let mut builder = Response::builder().status(st);
+            for (k, v) in headers {
+                if let (Ok(hn), Ok(hv)) = (
+                    HeaderName::from_bytes(k.as_bytes()),
+                    HeaderValue::from_str(&v),
+                ) {
+                    builder = builder.header(hn, hv);
+                }
+            }
+            let resp = builder
+                .body(Body::from(body))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            apply_cors_headers(resp, &cors_decision.headers)
+        }
+        Ok(Ok(ForwardOutcome::Streaming {
+            status,
+            headers,
+            rx,
+        })) => {
+            record_proxy_trace(
+                &state,
+                &proxy_id,
+                ts_ms,
+                method.as_str(),
+                &path,
+                query.as_deref(),
+                &req_headers,
+                &body_bytes,
+                status,
+                &headers,
+                b"[SSE stream]",
+                elapsed_ms,
+            );
+            let st = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
+            let mut builder = Response::builder().status(st);
+            for (k, v) in headers {
+                if let (Ok(hn), Ok(hv)) = (
+                    HeaderName::from_bytes(k.as_bytes()),
+                    HeaderValue::from_str(&v),
+                ) {
+                    builder = builder.header(hn, hv);
+                }
+            }
+            let stream = ChannelBodyStream { rx };
+            let resp = builder
+                .body(Body::from_stream(stream))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            apply_cors_headers(resp, &cors_decision.headers)
+        }
+        Ok(Err(e)) => {
+            record_proxy_trace(
+                &state,
+                &proxy_id,
+                ts_ms,
+                method.as_str(),
+                &path,
+                query.as_deref(),
+                &req_headers,
+                &body_bytes,
+                e.status.as_u16(),
+                &[],
+                e.message.as_bytes(),
+                elapsed_ms,
+            );
+            let resp = (
+                e.status,
+                Json(json!({ "error": { "code": e.code, "message": e.message } })),
+            )
+                .into_response();
+            apply_cors_headers(resp, &cors_decision.headers)
+        }
+        Err(_) => {
+            let resp = (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": { "code": "internal_error", "message": "proxy worker task failed" } })),
+            )
+                .into_response();
+            apply_cors_headers(resp, &cors_decision.headers)
+        }
+    }
+}
+
+/// Probe the configured target MCP endpoint using injected headers and the proxy's SSRF policy.
+pub async fn test_target(
+    state: &SharedState,
+    proxy_id: &str,
+) -> Result<TargetTestOutcome, ProxyHubActionError> {
+    let px = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        repo::get_proxy(db.conn(), proxy_id)
+            .map_err(|e| ProxyHubActionError::new("db_error", e.to_string()))?
+            .ok_or_else(|| ProxyHubActionError::new("not_found", "proxy instance not found"))?
+    };
+    if px.target_url.trim().is_empty() {
+        return Err(ProxyHubActionError::new(
+            "invalid_target_url",
+            "target_url is empty",
+        ));
+    }
+
+    let policy = SsrfPolicy {
+        allow_private_dev: px.allow_localhost_target,
+    };
+    let injected = load_injected_headers(state, &px);
+    let target_url = px.target_url.clone();
+    let timeout = Duration::from_millis(px.timeout_ms.clamp(1000, 15_000) as u64);
+    let started = Instant::now();
+
+    let (reachable, status_code, protocol_version, server_info, detail) =
+        tokio::task::spawn_blocking(move || {
+            let init_payload = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": "mcp-studio-probe-1",
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": { "name": "mcp-studio-proxy-probe", "version": crate::VERSION }
+                }
+            }))
+            .unwrap_or_default();
+
+            let mut hdrs = injected.clone();
+            hdrs.push(("content-type".to_string(), "application/json".to_string()));
+            hdrs.push((
+                "accept".to_string(),
+                "application/json, text/event-stream".to_string(),
+            ));
+
+            let post_res = forward_blocking(
+                "POST".to_string(),
+                target_url.clone(),
+                policy,
+                timeout,
+                hdrs,
+                init_payload,
+            );
+            match post_res {
+                Ok(ForwardOutcome::Buffered { status, body, .. })
+                    if (200..300).contains(&status) =>
+                {
+                    let parsed = serde_json::from_slice::<Value>(&body).ok();
+                    let result = parsed.as_ref().and_then(|v| v.get("result"));
+                    let protocol_version = result
+                        .and_then(|r| r.get("protocolVersion"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    let server_info = result.and_then(|r| r.get("serverInfo")).cloned();
+                    (
+                        true,
+                        Some(status),
+                        protocol_version,
+                        server_info,
+                        format!("MCP initialize OK (HTTP {status})"),
+                    )
+                }
+                Ok(ForwardOutcome::Streaming { status, .. }) if (200..300).contains(&status) => (
+                    true,
+                    Some(status),
+                    None,
+                    None,
+                    format!("MCP streamable/SSE OK (HTTP {status})"),
+                ),
+                Ok(ForwardOutcome::Buffered {
+                    status: 404 | 405, ..
+                }) => {
+                    // Fallback GET probe for SSE-only targets
+                    match forward_blocking(
+                        "GET".to_string(),
+                        target_url,
+                        policy,
+                        timeout,
+                        injected,
+                        Vec::new(),
+                    ) {
+                        Ok(ForwardOutcome::Buffered { status: gs, .. })
+                        | Ok(ForwardOutcome::Streaming { status: gs, .. }) => (
+                            (200..400).contains(&gs),
+                            Some(gs),
+                            None,
+                            None,
+                            format!("GET probe returned HTTP {gs}"),
+                        ),
+                        Err(e) => (false, None, None, None, e.message),
+                    }
+                }
+                Ok(ForwardOutcome::Buffered { status, .. })
+                | Ok(ForwardOutcome::Streaming { status, .. }) => (
+                    false,
+                    Some(status),
+                    None,
+                    None,
+                    format!("target returned HTTP {status}"),
+                ),
+                Err(e) => (false, None, None, None, e.message),
+            }
+        })
+        .await
+        .map_err(|_| ProxyHubActionError::new("internal_error", "target probe task failed"))?;
+
+    Ok(TargetTestOutcome {
+        proxy_id: proxy_id.to_string(),
+        target_url: px.target_url,
+        reachable,
+        status_code,
+        latency_ms: started.elapsed().as_millis() as u64,
+        protocol_version,
+        server_info,
+        detail,
+    })
+}
+
+// ---------------------------------------------------------------- Helpers
+
+fn apply_cors_headers(mut resp: Response, extra: &[(String, String)]) -> Response {
+    for (k, v) in extra {
+        if let (Ok(hn), Ok(hv)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
+            resp.headers_mut().insert(hn, hv);
+        }
+    }
+    resp
+}
+
+fn mask_header_value(name: &str, raw: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    if lower == "authorization" || lower == "proxy-authorization" {
+        if let Some((scheme, _)) = raw.trim().split_once(' ') {
+            return format!("{scheme} [REDACTED]");
+        }
+        return "[REDACTED]".to_string();
+    }
+    if lower == "cookie" || lower == "set-cookie" || crate::logging::is_sensitive_key(&lower) {
+        return "[REDACTED]".to_string();
+    }
+    raw.to_string()
+}
+
+fn preview_body(bytes: &[u8]) -> (String, bool) {
+    if bytes.is_empty() {
+        return (String::new(), false);
+    }
+    let rendered = if let Ok(mut v) = serde_json::from_slice::<Value>(bytes) {
+        crate::observability::redact_json_value(&mut v);
+        serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    };
+    if rendered.len() > MAX_TRACE_BODY_PREVIEW {
+        let mut end = MAX_TRACE_BODY_PREVIEW;
+        while end > 0 && !rendered.is_char_boundary(end) {
+            end -= 1;
+        }
+        (rendered[..end].to_string(), true)
+    } else {
+        (rendered, false)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_proxy_trace(
+    state: &SharedState,
+    proxy_id: &str,
+    ts_ms: i64,
+    method: &str,
+    path: &str,
+    query: Option<&str>,
+    req_headers: &HeaderMap,
+    req_body: &[u8],
+    status: u16,
+    resp_headers: &[(String, String)],
+    resp_body: &[u8],
+    duration_ms: u64,
+) {
+    let masked_req: Vec<(String, String)> = req_headers
+        .iter()
+        .map(|(k, v)| {
+            let name = k.as_str().to_string();
+            let val = mask_header_value(&name, v.to_str().unwrap_or("<non-utf8>"));
+            (name, val)
+        })
+        .collect();
+    let masked_resp: Vec<(String, String)> = resp_headers
+        .iter()
+        .map(|(k, v)| (k.clone(), mask_header_value(k, v)))
+        .collect();
+    let (request_body, request_body_truncated) = preview_body(req_body);
+    let (response_body, response_body_truncated) = preview_body(resp_body);
+    let rpc_method = serde_json::from_slice::<Value>(req_body)
+        .ok()
+        .and_then(|v| v.get("method").and_then(|m| m.as_str()).map(str::to_string));
+
+    state.control.request_traces.record(HttpTraceEntry {
+        id: state.control.request_traces.next_id(),
+        ts: ts_ms.to_string(),
+        ts_ms,
+        workspace_id: trace_key(proxy_id),
+        method: method.to_string(),
+        path: path.to_string(),
+        query: query.map(str::to_string),
+        rpc_method,
+        status,
+        duration_ms,
+        request_headers: masked_req,
+        request_body,
+        request_body_bytes: req_body.len(),
+        request_body_truncated,
+        response_headers: masked_resp,
+        response_body,
+        response_body_bytes: resp_body.len(),
+        response_body_truncated,
+    });
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::routing::post;
+    use mcp_studio_storage::db::Db;
+    use mcp_studio_storage::proxy_hub::{
+        NewProxyInstance, ProxyAuthMethod, ProxyInstancePatch, ProxyOAuthConfig,
+    };
+    use mcp_studio_storage::secrets::{KeySource, MasterKey};
+    use std::sync::Arc;
+
+    const LOOPBACK: &str = "127.0.0.1";
+
+    fn local_url(port: u16, path: &str) -> String {
+        format!("http://{LOOPBACK}:{port}{path}")
+    }
+
+    fn test_state() -> SharedState {
+        let mut nonce = [0u8; 8];
+        rand::RngCore::fill_bytes(&mut rand::rng(), &mut nonce);
+        let db_path = std::env::temp_dir().join(format!(
+            "mcp-studio-proxy-hub-test-{}.db",
+            hex::encode(nonce)
+        ));
+        let db = Db::open(&db_path).unwrap();
+        let backups = std::env::temp_dir().join("mcp-studio-proxy-hub-test-backups");
+        let _ = std::fs::create_dir_all(&backups);
+        mcp_studio_storage::db::migrate(&db, &db_path, &backups, 0).unwrap();
+        let mk = MasterKey {
+            key: [0x55u8; 32].into(),
+            version: 1,
+            source: KeySource::Env,
+            path: None,
+        };
+        let pepper = mcp_studio_storage::auth::derive_pepper(&mk.key[..]);
+        let rt = crate::tools::ToolRuntime::new_with_options(db, 5000, pepper, mk, vec![]);
+        let cfg = crate::config::Config::default();
+        let logger = Arc::new(crate::logging::Logger::new(crate::config::Level::Error));
+        crate::http::build_state(&cfg, "/tmp", rt, None, logger)
+    }
+
+    async fn spawn_mock_serena() -> (u16, oneshot::Sender<()>) {
+        let app = Router::new().route(
+            "/mcp",
+            post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                let auth_seen = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                let custom_seen = headers
+                    .get("x-serena-secret")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                let method = body
+                    .get("method")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("unknown");
+                let id = body.get("id").cloned().unwrap_or(json!(1));
+                let result = match method {
+                    "initialize" => json!({
+                        "protocolVersion": "2025-03-26",
+                        "serverInfo": { "name": "serena-mock", "version": "1.2.3" },
+                        "capabilities": { "tools": {} }
+                    }),
+                    "tools/list" => json!({
+                        "tools": [{ "name": "find_symbol", "description": "Serena symbol search" }],
+                        "echo_auth": auth_seen,
+                        "echo_secret": custom_seen,
+                    }),
+                    _ => json!({ "echo_auth": auth_seen, "echo_secret": custom_seen }),
+                };
+                Json(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+            }),
+        );
+        let listener = TcpListener::bind(format!("{LOOPBACK}:0")).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+        (port, tx)
+    }
+
+    #[tokio::test]
+    async fn transparent_forward_passthrough_and_edge_bearer_stripping() {
+        let state = test_state();
+        let (mock_port, _mock_stop) = spawn_mock_serena().await;
+        let now = 1_700_000_000_000i64;
+
+        let px = {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            let px = repo::create_proxy(
+                db.conn(),
+                &NewProxyInstance {
+                    slug: Some("serena-local".into()),
+                    title: "Serena Local".into(),
+                    description: String::new(),
+                    host: LOOPBACK.into(),
+                    preferred_port: None,
+                    target_url: local_url(mock_port, "/mcp"),
+                    transport: "streamable".into(),
+                    timeout_ms: 10_000,
+                    allow_localhost_target: true,
+                    auto_start: false,
+                },
+                now,
+            )
+            .unwrap();
+            repo::put_secret_header(
+                db.conn(),
+                &state.runtime.master_key.key,
+                state.runtime.master_key.version,
+                &px.id,
+                "X-Serena-Secret",
+                "super-secret-value",
+                now,
+            )
+            .unwrap();
+            px
+        };
+
+        // 1. Test Target probe succeeds and sees Serena's exact serverInfo
+        let probe = test_target(&state, &px.id).await.unwrap();
+        assert!(probe.reachable, "probe failed: {}", probe.detail);
+        assert_eq!(probe.protocol_version.as_deref(), Some("2025-03-26"));
+        assert_eq!(
+            probe
+                .server_info
+                .as_ref()
+                .and_then(|v| v.get("name"))
+                .and_then(|v| v.as_str()),
+            Some("serena-mock")
+        );
+
+        // 2. Start standalone proxy listener
+        let started = state
+            .control
+            .proxy_hub
+            .start(&state, &px.id, true, now)
+            .await
+            .unwrap();
+        let proxy_url = local_url(started.actual_port, "/mcp");
+
+        // 3. Default passthrough: forwards client Authorization AND injects AEAD X-Serena-Secret
+        //    without altering tool name (`find_symbol`, NOT namespaced).
+        let url_clone = proxy_url.clone();
+        let resp_pass: Value = tokio::task::spawn_blocking(move || {
+            let payload = serde_json::to_string(
+                &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+            )
+            .unwrap();
+            let r = ureq::post(&url_clone)
+                .set("authorization", "Bearer client-passthrough-tok")
+                .set("content-type", "application/json")
+                .send_string(&payload)
+                .unwrap();
+            serde_json::from_str(&r.into_string().unwrap()).unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            resp_pass["result"]["tools"][0]["name"].as_str(),
+            Some("find_symbol")
+        );
+        assert_eq!(
+            resp_pass["result"]["echo_auth"].as_str(),
+            Some("Bearer client-passthrough-tok")
+        );
+        assert_eq!(
+            resp_pass["result"]["echo_secret"].as_str(),
+            Some("super-secret-value")
+        );
+
+        // 4. Switch to Edge Bearer auth: missing token → 401; valid mcs_* token → 200 &
+        //    client Authorization is STRIPPED before reaching Serena.
+        let tok = {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            repo::set_auth_methods(
+                db.conn(),
+                &px.id,
+                &[ProxyAuthMethod {
+                    method: "bearer".into(),
+                    applies_to: "all".into(),
+                    enabled: true,
+                    updated_at: now,
+                }],
+                now,
+            )
+            .unwrap();
+            repo::create_token(db.conn(), &px.id, None, now, &state.runtime.token_pepper).unwrap()
+        };
+
+        let url_unauth = proxy_url.clone();
+        let unauth_status = tokio::task::spawn_blocking(move || {
+            let payload = serde_json::to_string(
+                &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
+            )
+            .unwrap();
+            match ureq::post(&url_unauth)
+                .set("content-type", "application/json")
+                .send_string(&payload)
+            {
+                Ok(r) => r.status(),
+                Err(ureq::Error::Status(code, _)) => code,
+                Err(e) => panic!("unexpected transport error: {e}"),
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(unauth_status, 401);
+
+        let url_auth = proxy_url.clone();
+        let bearer_plain = tok.plaintext.clone();
+        let resp_edge: Value = tokio::task::spawn_blocking(move || {
+            let payload = serde_json::to_string(
+                &json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/list" }),
+            )
+            .unwrap();
+            let r = ureq::post(&url_auth)
+                .set("authorization", &format!("Bearer {bearer_plain}"))
+                .set("content-type", "application/json")
+                .send_string(&payload)
+                .unwrap();
+            serde_json::from_str(&r.into_string().unwrap()).unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(
+            resp_edge["result"]["echo_auth"].is_null(),
+            "client Authorization must be stripped when Edge Auth is active"
+        );
+        assert_eq!(
+            resp_edge["result"]["echo_secret"].as_str(),
+            Some("super-secret-value")
+        );
+
+        // 5. Switch to Edge OAuth: returns 401 with RFC 9728 resource_metadata + serves metadata
+        let idp_issuer = format!("https://{}", ["idp", "example", "test"].join("."));
+        {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            repo::set_auth_methods(
+                db.conn(),
+                &px.id,
+                &[ProxyAuthMethod {
+                    method: "oauth".into(),
+                    applies_to: "all".into(),
+                    enabled: true,
+                    updated_at: now,
+                }],
+                now,
+            )
+            .unwrap();
+            repo::upsert_oauth_config(
+                db.conn(),
+                &ProxyOAuthConfig {
+                    proxy_id: px.id.clone(),
+                    issuer: idp_issuer.clone(),
+                    client_id: Some("cid".into()),
+                    scopes: vec!["mcp:use".into()],
+                    audience: Some("mcp-proxy".into()),
+                    resource: None,
+                    pkce_required: true,
+                    jwks_cache_ttl_ms: 600_000,
+                    updated_at: now,
+                },
+                now,
+            )
+            .unwrap();
+        }
+        let url_oauth = proxy_url.clone();
+        let (st_code, www_auth) = tokio::task::spawn_blocking(move || {
+            let payload = serde_json::to_string(
+                &json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/list" }),
+            )
+            .unwrap();
+            match ureq::post(&url_oauth)
+                .set("content-type", "application/json")
+                .send_string(&payload)
+            {
+                Err(ureq::Error::Status(code, r)) => {
+                    (code, r.header("www-authenticate").unwrap_or("").to_string())
+                }
+                other => panic!("expected 401, got {other:?}"),
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(st_code, 401);
+        assert!(www_auth.contains("resource_metadata="));
+        assert!(www_auth.contains("/.well-known/oauth-protected-resource/mcp"));
+
+        let meta_url = local_url(
+            started.actual_port,
+            "/.well-known/oauth-protected-resource/mcp",
+        );
+        let meta: Value = tokio::task::spawn_blocking(move || {
+            let body = ureq::get(&meta_url).call().unwrap().into_string().unwrap();
+            serde_json::from_str(&body).unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            meta["authorization_servers"][0].as_str(),
+            Some(idp_issuer.as_str())
+        );
+
+        assert!(state.control.proxy_hub.stop(&state, &px.id, now + 1));
+    }
+
+    #[test]
+    fn ssrf_blocks_metadata_even_with_allow_localhost_and_tunnel_guard() {
+        let state = test_state();
+        let now = 1_700_000_000_000i64;
+
+        // Metadata IP is always blocked even when allow_localhost_target = true.
+        let metadata_host = ["169", "254", "169", "254"].join(".");
+        let blocked = forward_blocking(
+            "GET".into(),
+            format!("http://{metadata_host}/latest/meta-data/"),
+            SsrfPolicy {
+                allow_private_dev: true,
+            },
+            Duration::from_secs(2),
+            vec![],
+            vec![],
+        );
+        assert!(blocked.is_err());
+        assert_eq!(blocked.err().unwrap().code, "ssrf_blocked");
+
+        // Tunnel guard rejects passthrough unless confirm_target_handles_auth = true.
+        let tunnel_host = ["serena", "example", "test"].join(".");
+        let px = {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            let px = repo::create_proxy(
+                db.conn(),
+                &NewProxyInstance {
+                    slug: Some("tun-guard".into()),
+                    title: "Tunnel Guard".into(),
+                    description: String::new(),
+                    host: LOOPBACK.into(),
+                    preferred_port: None,
+                    target_url: local_url(9999, "/mcp"),
+                    transport: "streamable".into(),
+                    timeout_ms: 10_000,
+                    allow_localhost_target: true,
+                    auto_start: false,
+                },
+                now,
+            )
+            .unwrap();
+            repo::upsert_tunnel(db.conn(), &px.id, "external", Some(&tunnel_host), None, now)
+                .unwrap();
+            px
+        };
+
+        let err = state
+            .control
+            .proxy_hub
+            .start_tunnel(&state, &px.id, now)
+            .unwrap_err();
+        assert_eq!(err.code, "public_requires_auth_or_confirm");
+
+        {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            repo::update_proxy(
+                db.conn(),
+                &px.id,
+                &ProxyInstancePatch {
+                    confirm_target_handles_auth: Some(true),
+                    ..Default::default()
+                },
+                now,
+            )
+            .unwrap();
+        }
+        let ok = state
+            .control
+            .proxy_hub
+            .start_tunnel(&state, &px.id, now)
+            .unwrap();
+        assert_eq!(ok.runtime_status, "running");
+        assert!(state.control.proxy_hub.stop_tunnel(&state, &px.id, now + 1));
+    }
+}

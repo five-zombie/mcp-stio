@@ -29,6 +29,7 @@ mod observability;
 mod outbound;
 mod proxy;
 mod proxy_api;
+mod proxy_hub;
 mod tickets_api;
 mod tls;
 mod tools;
@@ -312,6 +313,14 @@ async fn run(cfg: config::Config, env: EnvLookup) {
             &[field("error", &e.to_string())],
         );
     }
+    if let Err(e) =
+        mcp_studio_storage::proxy_hub::reconcile_runtime_on_boot(database.conn(), started_at)
+    {
+        logger.warn(
+            "proxy hub runtime reconciliation failed",
+            &[field("error", &e.to_string())],
+        );
+    }
 
     // tool runtime + queue (T-1.1..T-1.4, F3b isolation, F3d master_key)
     let runtime = tools::ToolRuntime::new_with_options(
@@ -424,6 +433,11 @@ async fn run(cfg: config::Config, env: EnvLookup) {
         .control
         .supervisor
         .start_auto_workspaces(&state, started_at)
+        .await;
+    state
+        .control
+        .proxy_hub
+        .start_auto_proxies(&state, started_at)
         .await;
 
     let active = state.control.supervisor.list_active().len() as i64;

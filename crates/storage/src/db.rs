@@ -72,6 +72,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "workspace_auth_methods",
         sql: include_str!("migrations/0012_workspace_auth_methods.sql"),
     },
+    Migration {
+        version: 13,
+        name: "standalone_proxy_hub",
+        sql: include_str!("migrations/0013_standalone_proxy_hub.sql"),
+    },
 ];
 
 pub struct Migration {

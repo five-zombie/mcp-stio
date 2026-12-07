@@ -50,7 +50,7 @@ impl TunnelSupervisor {
         }
     }
 
-    fn resolve_cloudflared_binary(&self) -> Option<String> {
+    pub(crate) fn resolve_cloudflared_binary(&self) -> Option<String> {
         if let Some(ref custom) = self.cloudflared_bin {
             if let Ok(meta) = std::fs::metadata(custom)
                 && meta.is_file()
@@ -888,7 +888,7 @@ pub fn dns_instructions(cfg: &TunnelConfig) -> String {
 
 const MAX_TUNNEL_HEALTH_PROBE_BYTES: usize = 64 * 1024;
 
-fn probe_public_health(url: &str) -> (Option<bool>, String, String) {
+pub(crate) fn probe_public_health(url: &str) -> (Option<bool>, String, String) {
     match crate::outbound::http_get_text(
         url,
         std::time::Duration::from_secs(3),
@@ -922,7 +922,7 @@ fn probe_public_health(url: &str) -> (Option<bool>, String, String) {
     }
 }
 
-fn check_dns_status(hostname: &str) -> (String, Vec<String>) {
+pub(crate) fn check_dns_status(hostname: &str) -> (String, Vec<String>) {
     match (hostname, 443u16).to_socket_addrs() {
         Ok(addrs) => {
             let mut ips: Vec<String> = addrs.map(|a| a.ip().to_string()).collect();
@@ -938,7 +938,7 @@ fn check_dns_status(hostname: &str) -> (String, Vec<String>) {
     }
 }
 
-fn find_cloudflared_binary() -> Option<String> {
+pub(crate) fn find_cloudflared_binary() -> Option<String> {
     let bin_name = if cfg!(windows) {
         "cloudflared.exe"
     } else {
