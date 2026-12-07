@@ -528,6 +528,81 @@ pub fn router(state: SharedState) -> Router {
             "/api/v1/connections/{id}/test",
             post(crate::proxy_api::connections_test),
         )
+        // F25 (D43 / T-25.4) — Standalone Transparent MCP Proxy Gateway (#proxy-hub)
+        .route(
+            "/api/v1/proxies",
+            get(crate::proxy_hub_api::proxies_list).post(crate::proxy_hub_api::proxies_create),
+        )
+        .route(
+            "/api/v1/proxies/{id}",
+            get(crate::proxy_hub_api::proxies_get)
+                .patch(crate::proxy_hub_api::proxies_patch)
+                .delete(crate::proxy_hub_api::proxies_delete),
+        )
+        .route(
+            "/api/v1/proxies/{id}/actions/start",
+            post(crate::proxy_hub_api::proxies_start),
+        )
+        .route(
+            "/api/v1/proxies/{id}/actions/stop",
+            post(crate::proxy_hub_api::proxies_stop),
+        )
+        .route(
+            "/api/v1/proxies/{id}/actions/restart",
+            post(crate::proxy_hub_api::proxies_restart),
+        )
+        .route(
+            "/api/v1/proxies/{id}/test-target",
+            post(crate::proxy_hub_api::proxies_test_target),
+        )
+        .route(
+            "/api/v1/proxies/{id}/tunnel",
+            get(crate::proxy_hub_api::proxy_tunnel_get).put(crate::proxy_hub_api::proxy_tunnel_put),
+        )
+        .route(
+            "/api/v1/proxies/{id}/tunnel/actions/start",
+            post(crate::proxy_hub_api::proxy_tunnel_start),
+        )
+        .route(
+            "/api/v1/proxies/{id}/tunnel/actions/stop",
+            post(crate::proxy_hub_api::proxy_tunnel_stop),
+        )
+        .route(
+            "/api/v1/proxies/{id}/tunnel/verify",
+            post(crate::proxy_hub_api::proxy_tunnel_verify),
+        )
+        .route(
+            "/api/v1/proxies/{id}/cors",
+            get(crate::proxy_hub_api::proxy_cors_get).put(crate::proxy_hub_api::proxy_cors_put),
+        )
+        .route(
+            "/api/v1/proxies/{id}/auth",
+            get(crate::proxy_hub_api::proxy_auth_get).put(crate::proxy_hub_api::proxy_auth_put),
+        )
+        .route(
+            "/api/v1/proxies/{id}/tokens",
+            get(crate::proxy_hub_api::proxy_tokens_list)
+                .post(crate::proxy_hub_api::proxy_tokens_create),
+        )
+        .route(
+            "/api/v1/proxies/{id}/tokens/{token_id}",
+            delete(crate::proxy_hub_api::proxy_tokens_revoke),
+        )
+        .route(
+            "/api/v1/proxies/{id}/oauth",
+            get(crate::proxy_hub_api::proxy_oauth_get)
+                .put(crate::proxy_hub_api::proxy_oauth_put)
+                .delete(crate::proxy_hub_api::proxy_oauth_delete),
+        )
+        .route(
+            "/api/v1/proxies/{id}/requests",
+            get(crate::proxy_hub_api::proxy_requests_list)
+                .delete(crate::proxy_hub_api::proxy_requests_clear),
+        )
+        .route(
+            "/api/v1/proxies/{id}/logs",
+            get(crate::proxy_hub_api::proxy_logs_list),
+        )
         // F4c — editor config, auth UI, diagnostics, snippet (T-4.6–T-4.9)
         .route(
             "/api/v1/workspaces/{id}/headers",

@@ -20,6 +20,7 @@ pub mod outbound;
 pub mod proxy;
 pub mod proxy_api;
 pub mod proxy_hub;
+pub mod proxy_hub_api;
 pub mod tickets_api;
 pub mod tls;
 pub mod tools;

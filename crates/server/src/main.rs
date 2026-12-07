@@ -30,6 +30,7 @@ mod outbound;
 mod proxy;
 mod proxy_api;
 mod proxy_hub;
+mod proxy_hub_api;
 mod tickets_api;
 mod tls;
 mod tools;

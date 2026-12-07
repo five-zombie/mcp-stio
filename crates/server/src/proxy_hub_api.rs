@@ -1,0 +1,1583 @@
+//! Control Plane REST API for Standalone Transparent MCP Proxy Gateway (`#proxy-hub`, F25 / T-25.4).
+//!
+//! All endpoints require an authenticated dashboard session; all mutating endpoints enforce
+//! `X-CSRF-Token`, redact secrets (never returning AEAD secret header values or tunnel tokens),
+//! and record entries in `audit_log`.
+
+use std::collections::BTreeMap;
+
+use axum::Json;
+use axum::body::Bytes;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+use crate::control::{ApiError, ApiJson, audit_conn_target, now_ms, require_csrf, session_from};
+use crate::http::SharedState;
+use crate::proxy_hub::{self, ProxyHubActionError, ProxyRestartOptions};
+use mcp_studio_core::cors::CorsConfig;
+use mcp_studio_storage::proxy_hub::{
+    self as repo, NewProxyInstance, ProxyAuthMethod, ProxyHubError, ProxyInstance,
+    ProxyInstancePatch, ProxyOAuthConfig,
+};
+
+fn err_resp(status: StatusCode, code: &'static str, message: impl Into<String>) -> Response {
+    (
+        status,
+        Json(json!({
+            "error": {
+                "code": code,
+                "message": message.into(),
+            }
+        })),
+    )
+        .into_response()
+}
+
+fn parse_optional_json<T: DeserializeOwned + Default>(body: &Bytes) -> Result<T, ApiError> {
+    if body.is_empty() {
+        return Ok(T::default());
+    }
+    serde_json::from_slice(body)
+        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid_json", "invalid JSON body"))
+}
+
+fn audit_proxy(
+    state: &SharedState,
+    conn: &rusqlite::Connection,
+    user_id: i64,
+    action: &str,
+    proxy_id: &str,
+    now: i64,
+) {
+    let uid = user_id.to_string();
+    audit_conn_target(
+        &state.control.logger,
+        conn,
+        "user",
+        Some(&uid),
+        action,
+        Some("proxy_instance"),
+        Some(proxy_id),
+        now,
+    );
+}
+
+fn map_repo_err(e: ProxyHubError) -> Response {
+    match e {
+        ProxyHubError::Invalid(msg) => {
+            err_resp(StatusCode::UNPROCESSABLE_ENTITY, "invalid_config", msg)
+        }
+        ProxyHubError::NotFound => err_resp(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "proxy instance not found",
+        ),
+        ProxyHubError::DuplicateSlug => err_resp(
+            StatusCode::CONFLICT,
+            "duplicate_slug",
+            "proxy slug already exists",
+        ),
+        ProxyHubError::TokenNotFound => {
+            err_resp(StatusCode::NOT_FOUND, "not_found", "proxy token not found")
+        }
+        ProxyHubError::TokenExpired => err_resp(
+            StatusCode::UNAUTHORIZED,
+            "token_expired",
+            "proxy token expired",
+        ),
+        ProxyHubError::TokenRevoked => err_resp(
+            StatusCode::UNAUTHORIZED,
+            "token_revoked",
+            "proxy token revoked",
+        ),
+        ProxyHubError::Db(d) => {
+            err_resp(StatusCode::INTERNAL_SERVER_ERROR, "db_error", d.to_string())
+        }
+    }
+}
+
+fn map_action_err(e: ProxyHubActionError) -> Response {
+    let status = match e.code {
+        "not_found" => StatusCode::NOT_FOUND,
+        "port_in_use" => StatusCode::CONFLICT,
+        "proxy_disabled"
+        | "invalid_target_url"
+        | "invalid_host"
+        | "invalid_hostname"
+        | "invalid_provider"
+        | "insecure_config"
+        | "public_requires_auth_or_confirm"
+        | "secret_missing"
+        | "tunnel_unavailable" => StatusCode::UNPROCESSABLE_ENTITY,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    err_resp(status, e.code, e.message)
+}
+
+fn build_proxy_view(state: &SharedState, px: &ProxyInstance) -> Value {
+    let (
+        runtime,
+        tunnel,
+        has_tunnel_token,
+        auth_methods,
+        oauth,
+        secret_headers,
+        allows_public_tunnel,
+    ) = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        let rt = repo::get_runtime(db.conn(), &px.id).ok().flatten();
+        let tun = repo::get_tunnel(db.conn(), &px.id).ok().flatten();
+        let has_tok = repo::has_tunnel_token(db.conn(), &px.id).unwrap_or(false);
+        let methods = repo::list_auth_methods(db.conn(), &px.id).unwrap_or_default();
+        let oauth = repo::get_oauth_config(db.conn(), &px.id).ok().flatten();
+        let sec_hdrs = repo::list_secret_header_names(db.conn(), &px.id).unwrap_or_default();
+        let allows_pub = repo::proxy_allows_public_tunnel(db.conn(), px).unwrap_or(false);
+        (rt, tun, has_tok, methods, oauth, sec_hdrs, allows_pub)
+    };
+
+    let live_port = state.control.proxy_hub.actual_port(&px.id);
+    let running = state.control.proxy_hub.is_running(&px.id);
+    let tunnel_running = state.control.proxy_hub.is_tunnel_running(&px.id);
+    let effective_port = live_port.or_else(|| px.preferred_port.map(|p| p as u16));
+    let local_endpoint = effective_port.map(|p| {
+        let host = crate::control::host_bracket(&px.host);
+        let suffix = if px.transport == "sse" {
+            "/sse"
+        } else {
+            "/mcp"
+        };
+        format!("http://{host}:{p}{suffix}")
+    });
+    let public_url = tunnel
+        .as_ref()
+        .and_then(|t| t.hostname.as_deref())
+        .filter(|h| !h.is_empty())
+        .map(|h| format!("https://{h}"));
+    let forwarded_headers: BTreeMap<String, String> =
+        serde_json::from_str(&px.forwarded_headers_json).unwrap_or_default();
+    let cors: Value =
+        serde_json::from_str(&px.cors_json).unwrap_or_else(|_| json!({ "mode": "auto" }));
+
+    json!({
+        "id": px.id,
+        "slug": px.slug,
+        "title": px.title,
+        "description": px.description,
+        "host": px.host,
+        "preferred_port": px.preferred_port,
+        "target_url": px.target_url,
+        "transport": px.transport,
+        "timeout_ms": px.timeout_ms,
+        "allow_localhost_target": px.allow_localhost_target,
+        "forwarded_headers": forwarded_headers,
+        "secret_headers": secret_headers,
+        "confirm_target_handles_auth": px.confirm_target_handles_auth,
+        "allows_public_tunnel": allows_public_tunnel,
+        "cors": cors,
+        "enabled": px.enabled,
+        "auto_start": px.auto_start,
+        "created_at": px.created_at,
+        "updated_at": px.updated_at,
+        "runtime": {
+            "status": if running { "running" } else { runtime.as_ref().map(|r| r.status.as_str()).unwrap_or("stopped") },
+            "running": running,
+            "actual_port": live_port.or_else(|| runtime.as_ref().and_then(|r| r.actual_port.map(|p| p as u16))),
+            "started_at": runtime.as_ref().and_then(|r| r.started_at),
+            "last_error": runtime.as_ref().and_then(|r| r.last_error.clone()),
+            "updated_at": runtime.as_ref().map(|r| r.updated_at).unwrap_or(px.updated_at),
+        },
+        "tunnel": {
+            "provider": tunnel.as_ref().map(|t| t.provider.as_str()).unwrap_or("none"),
+            "hostname": tunnel.as_ref().and_then(|t| t.hostname.clone()),
+            "tunnel_id": tunnel.as_ref().and_then(|t| t.tunnel_id.clone()),
+            "runtime_status": if tunnel_running { "running" } else { tunnel.as_ref().map(|t| t.runtime_status.as_str()).unwrap_or("stopped") },
+            "dns_status": tunnel.as_ref().map(|t| t.dns_status.as_str()).unwrap_or("unknown"),
+            "last_error": tunnel.as_ref().and_then(|t| t.last_error.clone()),
+            "has_token": has_tunnel_token,
+            "public_url": public_url,
+        },
+        "auth_methods": auth_methods,
+        "oauth": oauth,
+        "endpoints": {
+            "local": local_endpoint,
+            "public": public_url.as_deref().map(|u| {
+                let suffix = if px.transport == "sse" { "/sse" } else { "/mcp" };
+                format!("{u}{suffix}")
+            }),
+        },
+    })
+}
+
+// ---------------------------------------------------------------- CRUD
+
+pub async fn proxies_list(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let _ = session_from(&state, &headers, now_ms())?;
+    let list = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        repo::list_proxies(db.conn())
+    };
+    let proxies = match list {
+        Ok(p) => p,
+        Err(e) => return Ok(map_repo_err(e)),
+    };
+    let items: Vec<Value> = proxies
+        .iter()
+        .map(|p| build_proxy_view(&state, p))
+        .collect();
+    let active_count = state.control.proxy_hub.list_active().len();
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "proxies": items,
+            "active_count": active_count,
+        })),
+    )
+        .into_response())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateProxyReq {
+    pub title: String,
+    #[serde(default)]
+    pub slug: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub preferred_port: Option<u16>,
+    #[serde(default)]
+    pub target_url: Option<String>,
+    #[serde(default)]
+    pub transport: Option<String>,
+    #[serde(default)]
+    pub timeout_ms: Option<i64>,
+    #[serde(default)]
+    pub allow_localhost_target: Option<bool>,
+    #[serde(default)]
+    pub auto_start: Option<bool>,
+}
+
+pub async fn proxies_create(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<CreateProxyReq>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, sess) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &sess)?;
+
+    let created = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        let res = repo::create_proxy(
+            db.conn(),
+            &NewProxyInstance {
+                slug: body.slug,
+                title: body.title,
+                description: body.description.unwrap_or_default(),
+                host: body.host.unwrap_or_else(|| "127.0.0.1".to_string()),
+                preferred_port: body.preferred_port,
+                target_url: body.target_url.unwrap_or_default(),
+                transport: body.transport.unwrap_or_else(|| "streamable".to_string()),
+                timeout_ms: body.timeout_ms.unwrap_or(repo::DEFAULT_TIMEOUT_MS),
+                allow_localhost_target: body.allow_localhost_target.unwrap_or(true),
+                auto_start: body.auto_start.unwrap_or(false),
+            },
+            now,
+        );
+        if let Ok(ref px) = res {
+            audit_proxy(&state, db.conn(), sess.user_id, "proxy.create", &px.id, now);
+        }
+        res
+    };
+
+    match created {
+        Ok(px) => Ok((
+            StatusCode::CREATED,
+            Json(json!({ "proxy": build_proxy_view(&state, &px) })),
+        )
+            .into_response()),
+        Err(e) => Ok(map_repo_err(e)),
+    }
+}
+
+pub async fn proxies_get(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let _ = session_from(&state, &headers, now_ms())?;
+    let px = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        repo::get_proxy(db.conn(), &id)
+    };
+    match px {
+        Ok(Some(p)) => Ok((
+            StatusCode::OK,
+            Json(json!({ "proxy": build_proxy_view(&state, &p) })),
+        )
+            .into_response()),
+        Ok(None) => Ok(err_resp(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "proxy instance not found",
+        )),
+        Err(e) => Ok(map_repo_err(e)),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct PatchProxyReq {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub host: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_opt_u16")]
+    pub preferred_port: Option<Option<u16>>,
+    pub target_url: Option<String>,
+    pub transport: Option<String>,
+    pub timeout_ms: Option<i64>,
+    pub allow_localhost_target: Option<bool>,
+    pub forwarded_headers: Option<BTreeMap<String, String>>,
+    pub set_secret_headers: Option<BTreeMap<String, String>>,
+    pub delete_secret_headers: Option<Vec<String>>,
+    pub confirm_target_handles_auth: Option<bool>,
+    pub cors: Option<Value>,
+    pub enabled: Option<bool>,
+    pub auto_start: Option<bool>,
+}
+
+fn deserialize_opt_opt_u16<'de, D>(de: D) -> Result<Option<Option<u16>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<u16>::deserialize(de)?))
+}
+
+pub async fn proxies_patch(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    ApiJson(body): ApiJson<PatchProxyReq>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, sess) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &sess)?;
+
+    let forwarded_headers_json = match body.forwarded_headers {
+        Some(map) => match serde_json::to_string(&map) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                return Ok(err_resp(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "invalid_config",
+                    e.to_string(),
+                ));
+            }
+        },
+        None => None,
+    };
+    let cors_json = match body.cors {
+        Some(v) => {
+            let s = v.to_string();
+            let _ = CorsConfig::from_json(&s);
+            Some(s)
+        }
+        None => None,
+    };
+
+    let patch = ProxyInstancePatch {
+        title: body.title,
+        description: body.description,
+        host: body.host,
+        preferred_port: body.preferred_port,
+        target_url: body.target_url,
+        transport: body.transport,
+        timeout_ms: body.timeout_ms,
+        allow_localhost_target: body.allow_localhost_target,
+        forwarded_headers_json,
+        confirm_target_handles_auth: body.confirm_target_handles_auth,
+        cors_json,
+        enabled: body.enabled,
+        auto_start: body.auto_start,
+    };
+
+    let updated = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        let res = repo::update_proxy(db.conn(), &id, &patch, now);
+        if let Ok(ref px) = res {
+            if let Some(ref sec_map) = body.set_secret_headers {
+                for (k, v) in sec_map {
+                    if let Err(e) = repo::put_secret_header(
+                        db.conn(),
+                        &state.runtime.master_key.key,
+                        state.runtime.master_key.version,
+                        &px.id,
+                        k,
+                        v,
+                        now,
+                    ) {
+                        return Ok(map_repo_err(e));
+                    }
+                }
+            }
+            if let Some(ref del_list) = body.delete_secret_headers {
+                for name in del_list {
+                    if let Err(e) = repo::delete_secret_header(db.conn(), &px.id, name) {
+                        return Ok(map_repo_err(e));
+                    }
+                }
+            }
+            audit_proxy(&state, db.conn(), sess.user_id, "proxy.update", &px.id, now);
+        }
+        res
+    };
+
+    match updated {
+        Ok(px) => Ok((
+            StatusCode::OK,
+            Json(json!({ "proxy": build_proxy_view(&state, &px) })),
+        )
+            .into_response()),
+        Err(e) => Ok(map_repo_err(e)),
+    }
+}
+
+pub async fn proxies_delete(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, sess) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &sess)?;
+
+    let _ = state.control.proxy_hub.stop(&state, &id, now);
+    let _ = state.control.proxy_hub.stop_tunnel(&state, &id, now);
+    state
+        .control
+        .request_traces
+        .clear(&proxy_hub::trace_key(&id));
+
+    let deleted = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        let res = repo::delete_proxy(db.conn(), &id);
+        if matches!(res, Ok(true)) {
+            audit_proxy(&state, db.conn(), sess.user_id, "proxy.delete", &id, now);
+        }
+        res
+    };
+
+    match deleted {
+        Ok(true) => {
+            Ok((StatusCode::OK, Json(json!({ "deleted": true, "id": id }))).into_response())
+        }
+        Ok(false) => Ok(err_resp(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "proxy instance not found",
+        )),
+        Err(e) => Ok(map_repo_err(e)),
+    }
+}
+
+// ---------------------------------------------------------------- Lifecycle & Target Probe
+
+#[derive(Debug, Deserialize)]
+pub struct StartProxyReq {
+    #[serde(default = "default_true")]
+    pub port_fallback: bool,
+}
+
+impl Default for StartProxyReq {
+    fn default() -> Self {
+        Self {
+            port_fallback: true,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+pub async fn proxies_start(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, sess) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &sess)?;
+    let req: StartProxyReq = parse_optional_json(&body)?;
+
+    match state
+        .control
+        .proxy_hub
+        .start(&state, &id, req.port_fallback, now)
+        .await
+    {
+        Ok(outcome) => {
+            {
+                let db = mcp_studio_core::lock(&state.runtime.db);
+                audit_proxy(&state, db.conn(), sess.user_id, "proxy.start", &id, now);
+            }
+            let px = {
+                let db = mcp_studio_core::lock(&state.runtime.db);
+                repo::get_proxy(db.conn(), &id).ok().flatten()
+            };
+            Ok((
+                StatusCode::OK,
+                Json(json!({
+                    "started": outcome,
+                    "proxy": px.as_ref().map(|p| build_proxy_view(&state, p)),
+                })),
+            )
+                .into_response())
+        }
+        Err(e) => Ok(map_action_err(e)),
+    }
+}
+
+pub async fn proxies_stop(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, sess) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &sess)?;
+
+    let exists = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        repo::get_proxy(db.conn(), &id).ok().flatten().is_some()
+    };
+    if !exists {
+        return Ok(err_resp(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "proxy instance not found",
+        ));
+    }
+    let was_running = state.control.proxy_hub.stop(&state, &id, now);
+    {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        audit_proxy(&state, db.conn(), sess.user_id, "proxy.stop", &id, now);
+    }
+    Ok((
+        StatusCode::OK,
+        Json(json!({ "stopped": true, "was_running": was_running })),
+    )
+        .into_response())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RestartProxyReq {
+    #[serde(default = "default_true")]
+    pub port_fallback: bool,
+    #[serde(default)]
+    pub keep_port: bool,
+    #[serde(default)]
+    pub force_new_port: bool,
+}
+
+impl Default for RestartProxyReq {
+    fn default() -> Self {
+        Self {
+            port_fallback: true,
+            keep_port: false,
+            force_new_port: false,
+        }
+    }
+}
+
+pub async fn proxies_restart(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, sess) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &sess)?;
+    let req: RestartProxyReq = parse_optional_json(&body)?;
+    let opts = ProxyRestartOptions {
+        port_fallback: req.port_fallback,
+        keep_port: req.keep_port,
+        force_new_port: req.force_new_port,
+    };
+
+    match state
+        .control
+        .proxy_hub
+        .restart(&state, &id, opts, now)
+        .await
+    {
+        Ok(outcome) => {
+            {
+                let db = mcp_studio_core::lock(&state.runtime.db);
+                audit_proxy(&state, db.conn(), sess.user_id, "proxy.restart", &id, now);
+            }
+            let px = {
+                let db = mcp_studio_core::lock(&state.runtime.db);
+                repo::get_proxy(db.conn(), &id).ok().flatten()
+            };
+            Ok((
+                StatusCode::OK,
+                Json(json!({
+                    "restarted": outcome,
+                    "proxy": px.as_ref().map(|p| build_proxy_view(&state, p)),
+                })),
+            )
+                .into_response())
+        }
+        Err(e) => Ok(map_action_err(e)),
+    }
+}
+
+pub async fn proxies_test_target(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let (_, sess) = session_from(&state, &headers, now_ms())?;
+    require_csrf(&headers, &sess)?;
+    match proxy_hub::test_target(&state, &id).await {
+        Ok(res) => Ok((StatusCode::OK, Json(json!({ "result": res }))).into_response()),
+        Err(e) => Ok(map_action_err(e)),
+    }
+}
+
+// ---------------------------------------------------------------- Tunnel & CORS
+
+pub async fn proxy_tunnel_get(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let _ = session_from(&state, &headers, now_ms())?;
+    let data = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        let px = repo::get_proxy(db.conn(), &id);
+        match px {
+            Ok(Some(p)) => {
+                let tun = repo::get_tunnel(db.conn(), &id).ok().flatten();
+                let has_tok = repo::has_tunnel_token(db.conn(), &id).unwrap_or(false);
+                let allows_pub = repo::proxy_allows_public_tunnel(db.conn(), &p).unwrap_or(false);
+                Ok((p, tun, has_tok, allows_pub))
+            }
+            Ok(None) => Err(ProxyHubError::NotFound),
+            Err(e) => Err(e),
+        }
+    };
+    match data {
+        Ok((px, tun, has_token, allows_public_tunnel)) => Ok((
+            StatusCode::OK,
+            Json(json!({
+                "tunnel": tun,
+                "has_token": has_token,
+                "confirm_target_handles_auth": px.confirm_target_handles_auth,
+                "allows_public_tunnel": allows_public_tunnel,
+                "running": state.control.proxy_hub.is_tunnel_running(&id),
+            })),
+        )
+            .into_response()),
+        Err(e) => Ok(map_repo_err(e)),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PutProxyTunnelReq {
+    pub provider: String,
+    #[serde(default)]
+    pub hostname: Option<String>,
+    #[serde(default)]
+    pub tunnel_id: Option<String>,
+    #[serde(default)]
+    pub tunnel_token: Option<String>,
+    #[serde(default)]
+    pub clear_tunnel_token: bool,
+    #[serde(default)]
+    pub confirm_target_handles_auth: Option<bool>,
+}
+
+pub async fn proxy_tunnel_put(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    ApiJson(body): ApiJson<PutProxyTunnelReq>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, sess) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &sess)?;
+
+    let res = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        if repo::get_proxy(db.conn(), &id).ok().flatten().is_none() {
+            return Ok(err_resp(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "proxy instance not found",
+            ));
+        }
+        if let Some(confirm) = body.confirm_target_handles_auth
+            && let Err(e) = repo::update_proxy(
+                db.conn(),
+                &id,
+                &ProxyInstancePatch {
+                    confirm_target_handles_auth: Some(confirm),
+                    ..Default::default()
+                },
+                now,
+            )
+        {
+            return Ok(map_repo_err(e));
+        }
+        let tun = repo::upsert_tunnel(
+            db.conn(),
+            &id,
+            &body.provider,
+            body.hostname.as_deref(),
+            body.tunnel_id.as_deref(),
+            now,
+        );
+        if tun.is_ok() {
+            if body.clear_tunnel_token {
+                let _ = repo::delete_tunnel_token(db.conn(), &id);
+            } else if let Some(ref tok) = body.tunnel_token
+                && !tok.trim().is_empty()
+                && let Err(e) = repo::put_tunnel_token(
+                    db.conn(),
+                    &state.runtime.master_key.key,
+                    state.runtime.master_key.version,
+                    &id,
+                    tok.trim(),
+                    now,
+                )
+            {
+                return Ok(map_repo_err(e));
+            }
+            audit_proxy(
+                &state,
+                db.conn(),
+                sess.user_id,
+                "proxy.tunnel.update",
+                &id,
+                now,
+            );
+        }
+        tun
+    };
+
+    match res {
+        Ok(t) => {
+            let has_token = {
+                let db = mcp_studio_core::lock(&state.runtime.db);
+                repo::has_tunnel_token(db.conn(), &id).unwrap_or(false)
+            };
+            Ok((
+                StatusCode::OK,
+                Json(json!({ "tunnel": t, "has_token": has_token })),
+            )
+                .into_response())
+        }
+        Err(e) => Ok(map_repo_err(e)),
+    }
+}
+
+pub async fn proxy_tunnel_start(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, sess) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &sess)?;
+
+    match state.control.proxy_hub.start_tunnel(&state, &id, now) {
+        Ok(outcome) => {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            audit_proxy(
+                &state,
+                db.conn(),
+                sess.user_id,
+                "proxy.tunnel.start",
+                &id,
+                now,
+            );
+            Ok((StatusCode::OK, Json(json!({ "tunnel": outcome }))).into_response())
+        }
+        Err(e) => Ok(map_action_err(e)),
+    }
+}
+
+pub async fn proxy_tunnel_stop(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, sess) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &sess)?;
+
+    let was_running = state.control.proxy_hub.stop_tunnel(&state, &id, now);
+    {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        audit_proxy(
+            &state,
+            db.conn(),
+            sess.user_id,
+            "proxy.tunnel.stop",
+            &id,
+            now,
+        );
+    }
+    Ok((
+        StatusCode::OK,
+        Json(json!({ "stopped": true, "was_running": was_running })),
+    )
+        .into_response())
+}
+
+pub async fn proxy_tunnel_verify(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, sess) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &sess)?;
+
+    let st = state.clone();
+    let pid = id.clone();
+    let res =
+        tokio::task::spawn_blocking(move || st.control.proxy_hub.verify_tunnel(&st, &pid, now))
+            .await
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "verify task failed",
+                )
+            })?;
+
+    match res {
+        Ok(outcome) => Ok((StatusCode::OK, Json(json!({ "verify": outcome }))).into_response()),
+        Err(e) => Ok(map_action_err(e)),
+    }
+}
+
+pub async fn proxy_cors_get(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let _ = session_from(&state, &headers, now_ms())?;
+    let px = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        repo::get_proxy(db.conn(), &id)
+    };
+    match px {
+        Ok(Some(p)) => {
+            let cors: Value =
+                serde_json::from_str(&p.cors_json).unwrap_or_else(|_| json!({ "mode": "auto" }));
+            Ok((StatusCode::OK, Json(json!({ "cors": cors }))).into_response())
+        }
+        Ok(None) => Ok(err_resp(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "proxy instance not found",
+        )),
+        Err(e) => Ok(map_repo_err(e)),
+    }
+}
+
+pub async fn proxy_cors_put(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    ApiJson(body): ApiJson<Value>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, sess) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &sess)?;
+    let cors_str = body.to_string();
+    let _ = CorsConfig::from_json(&cors_str);
+
+    let res = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        let r = repo::update_proxy(
+            db.conn(),
+            &id,
+            &ProxyInstancePatch {
+                cors_json: Some(cors_str),
+                ..Default::default()
+            },
+            now,
+        );
+        if r.is_ok() {
+            audit_proxy(
+                &state,
+                db.conn(),
+                sess.user_id,
+                "proxy.cors.update",
+                &id,
+                now,
+            );
+        }
+        r
+    };
+    match res {
+        Ok(p) => {
+            let cors: Value =
+                serde_json::from_str(&p.cors_json).unwrap_or_else(|_| json!({ "mode": "auto" }));
+            Ok((StatusCode::OK, Json(json!({ "cors": cors }))).into_response())
+        }
+        Err(e) => Ok(map_repo_err(e)),
+    }
+}
+
+// ---------------------------------------------------------------- Auth, Tokens & OAuth
+
+pub async fn proxy_auth_get(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let _ = session_from(&state, &headers, now_ms())?;
+    let data = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        match repo::get_proxy(db.conn(), &id) {
+            Ok(Some(px)) => {
+                let methods = repo::list_auth_methods(db.conn(), &id).unwrap_or_default();
+                let oauth = repo::get_oauth_config(db.conn(), &id).ok().flatten();
+                let tokens = repo::list_tokens(db.conn(), &id).unwrap_or_default();
+                let allows_pub = repo::proxy_allows_public_tunnel(db.conn(), &px).unwrap_or(false);
+                Ok((px, methods, oauth, tokens, allows_pub))
+            }
+            Ok(None) => Err(ProxyHubError::NotFound),
+            Err(e) => Err(e),
+        }
+    };
+    match data {
+        Ok((px, methods, oauth, tokens, allows_public_tunnel)) => Ok((
+            StatusCode::OK,
+            Json(json!({
+                "methods": methods,
+                "oauth": oauth,
+                "tokens": tokens,
+                "confirm_target_handles_auth": px.confirm_target_handles_auth,
+                "allows_public_tunnel": allows_public_tunnel,
+            })),
+        )
+            .into_response()),
+        Err(e) => Ok(map_repo_err(e)),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PutProxyAuthReq {
+    pub methods: Vec<ProxyAuthMethod>,
+    #[serde(default)]
+    pub confirm_target_handles_auth: Option<bool>,
+}
+
+pub async fn proxy_auth_put(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    ApiJson(body): ApiJson<PutProxyAuthReq>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, sess) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &sess)?;
+
+    let res = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        let mres = repo::set_auth_methods(db.conn(), &id, &body.methods, now);
+        if mres.is_ok() {
+            if let Some(confirm) = body.confirm_target_handles_auth
+                && let Err(e) = repo::update_proxy(
+                    db.conn(),
+                    &id,
+                    &ProxyInstancePatch {
+                        confirm_target_handles_auth: Some(confirm),
+                        ..Default::default()
+                    },
+                    now,
+                )
+            {
+                return Ok(map_repo_err(e));
+            }
+            audit_proxy(
+                &state,
+                db.conn(),
+                sess.user_id,
+                "proxy.auth.update",
+                &id,
+                now,
+            );
+        }
+        mres
+    };
+
+    match res {
+        Ok(methods) => {
+            let (confirm, allows_pub) = {
+                let db = mcp_studio_core::lock(&state.runtime.db);
+                let px = repo::get_proxy(db.conn(), &id).ok().flatten();
+                let c = px
+                    .as_ref()
+                    .map(|p| p.confirm_target_handles_auth)
+                    .unwrap_or(false);
+                let a = px
+                    .as_ref()
+                    .and_then(|p| repo::proxy_allows_public_tunnel(db.conn(), p).ok())
+                    .unwrap_or(false);
+                (c, a)
+            };
+            Ok((
+                StatusCode::OK,
+                Json(json!({
+                    "methods": methods,
+                    "confirm_target_handles_auth": confirm,
+                    "allows_public_tunnel": allows_pub,
+                })),
+            )
+                .into_response())
+        }
+        Err(e) => Ok(map_repo_err(e)),
+    }
+}
+
+pub async fn proxy_tokens_list(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let _ = session_from(&state, &headers, now_ms())?;
+    let res = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        if repo::get_proxy(db.conn(), &id).ok().flatten().is_none() {
+            return Ok(err_resp(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "proxy instance not found",
+            ));
+        }
+        repo::list_tokens(db.conn(), &id)
+    };
+    match res {
+        Ok(tokens) => Ok((StatusCode::OK, Json(json!({ "tokens": tokens }))).into_response()),
+        Err(e) => Ok(map_repo_err(e)),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct CreateProxyTokenReq {
+    #[serde(default)]
+    pub expires_in_days: Option<i64>,
+}
+
+pub async fn proxy_tokens_create(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, sess) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &sess)?;
+    let req: CreateProxyTokenReq = parse_optional_json(&body)?;
+    let expires_at = req
+        .expires_in_days
+        .filter(|d| *d > 0)
+        .map(|d| now.saturating_add(d.saturating_mul(86_400_000)));
+
+    let res = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        let r = repo::create_token(db.conn(), &id, expires_at, now, &state.runtime.token_pepper);
+        if r.is_ok() {
+            audit_proxy(
+                &state,
+                db.conn(),
+                sess.user_id,
+                "proxy.token.create",
+                &id,
+                now,
+            );
+        }
+        r
+    };
+    match res {
+        Ok(created) => Ok((
+            StatusCode::CREATED,
+            Json(json!({
+                "token": created.token,
+                "plaintext": created.plaintext,
+            })),
+        )
+            .into_response()),
+        Err(e) => Ok(map_repo_err(e)),
+    }
+}
+
+pub async fn proxy_tokens_revoke(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path((id, token_id)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, sess) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &sess)?;
+
+    let res = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        let r = repo::revoke_token(db.conn(), &id, &token_id, now);
+        if matches!(r, Ok(true)) {
+            audit_proxy(
+                &state,
+                db.conn(),
+                sess.user_id,
+                "proxy.token.revoke",
+                &id,
+                now,
+            );
+        }
+        r
+    };
+    match res {
+        Ok(true) => Ok((
+            StatusCode::OK,
+            Json(json!({ "revoked": true, "token_id": token_id })),
+        )
+            .into_response()),
+        Ok(false) => Ok(err_resp(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "proxy token not found",
+        )),
+        Err(e) => Ok(map_repo_err(e)),
+    }
+}
+
+pub async fn proxy_oauth_get(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let _ = session_from(&state, &headers, now_ms())?;
+    let res = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        if repo::get_proxy(db.conn(), &id).ok().flatten().is_none() {
+            return Ok(err_resp(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "proxy instance not found",
+            ));
+        }
+        repo::get_oauth_config(db.conn(), &id)
+    };
+    match res {
+        Ok(oauth) => Ok((StatusCode::OK, Json(json!({ "oauth": oauth }))).into_response()),
+        Err(e) => Ok(map_repo_err(e)),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PutProxyOAuthReq {
+    pub issuer: String,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    #[serde(default)]
+    pub audience: Option<String>,
+    #[serde(default)]
+    pub resource: Option<String>,
+    #[serde(default = "default_true")]
+    pub pkce_required: bool,
+    #[serde(default = "default_jwks_ttl")]
+    pub jwks_cache_ttl_ms: i64,
+}
+
+fn default_jwks_ttl() -> i64 {
+    600_000
+}
+
+pub async fn proxy_oauth_put(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    ApiJson(body): ApiJson<PutProxyOAuthReq>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, sess) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &sess)?;
+
+    let cfg = ProxyOAuthConfig {
+        proxy_id: id.clone(),
+        issuer: body.issuer,
+        client_id: body.client_id,
+        scopes: body.scopes,
+        audience: body.audience,
+        resource: body.resource,
+        pkce_required: body.pkce_required,
+        jwks_cache_ttl_ms: body.jwks_cache_ttl_ms.max(10_000),
+        updated_at: now,
+    };
+
+    let res = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        if repo::get_proxy(db.conn(), &id).ok().flatten().is_none() {
+            return Ok(err_resp(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "proxy instance not found",
+            ));
+        }
+        let r = repo::upsert_oauth_config(db.conn(), &cfg, now);
+        if r.is_ok() {
+            audit_proxy(
+                &state,
+                db.conn(),
+                sess.user_id,
+                "proxy.oauth.update",
+                &id,
+                now,
+            );
+        }
+        r
+    };
+    match res {
+        Ok(()) => Ok((StatusCode::OK, Json(json!({ "oauth": cfg }))).into_response()),
+        Err(e) => Ok(map_repo_err(e)),
+    }
+}
+
+pub async fn proxy_oauth_delete(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, sess) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &sess)?;
+
+    let res = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        let r = repo::delete_oauth_config(db.conn(), &id);
+        if matches!(r, Ok(true)) {
+            audit_proxy(
+                &state,
+                db.conn(),
+                sess.user_id,
+                "proxy.oauth.delete",
+                &id,
+                now,
+            );
+        }
+        r
+    };
+    match res {
+        Ok(deleted) => Ok((StatusCode::OK, Json(json!({ "deleted": deleted }))).into_response()),
+        Err(e) => Ok(map_repo_err(e)),
+    }
+}
+
+// ---------------------------------------------------------------- Request Traces & Logs
+
+pub async fn proxy_requests_list(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let _ = session_from(&state, &headers, now_ms())?;
+    let exists = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        repo::get_proxy(db.conn(), &id).ok().flatten().is_some()
+    };
+    if !exists {
+        return Ok(err_resp(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "proxy instance not found",
+        ));
+    }
+    let traces = state
+        .control
+        .request_traces
+        .recent(&proxy_hub::trace_key(&id));
+    Ok((StatusCode::OK, Json(json!({ "requests": traces }))).into_response())
+}
+
+pub async fn proxy_requests_clear(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let (_, sess) = session_from(&state, &headers, now_ms())?;
+    require_csrf(&headers, &sess)?;
+    state
+        .control
+        .request_traces
+        .clear(&proxy_hub::trace_key(&id));
+    Ok((StatusCode::OK, Json(json!({ "cleared": true }))).into_response())
+}
+
+pub async fn proxy_logs_list(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let _ = session_from(&state, &headers, now_ms())?;
+    let px = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        repo::get_proxy(db.conn(), &id).ok().flatten()
+    };
+    let Some(px) = px else {
+        return Ok(err_resp(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "proxy instance not found",
+        ));
+    };
+    let traces = state
+        .control
+        .request_traces
+        .recent(&proxy_hub::trace_key(&id));
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "proxy_id": px.id,
+            "slug": px.slug,
+            "requests": traces,
+        })),
+    )
+        .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use axum::http::{HeaderMap, Method, Request};
+    use http_body_util::BodyExt;
+    use mcp_studio_storage::accounts;
+    use mcp_studio_storage::db::Db;
+    use mcp_studio_storage::secrets::{KeySource, MasterKey};
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    const LOOPBACK: &str = "127.0.0.1";
+
+    fn setup_control_router() -> (axum::Router, String, String) {
+        let mut nonce = [0u8; 8];
+        rand::RngCore::fill_bytes(&mut rand::rng(), &mut nonce);
+        let db_path = std::env::temp_dir().join(format!(
+            "mcp-studio-proxy-api-test-{}.db",
+            hex::encode(nonce)
+        ));
+        let db = Db::open(&db_path).unwrap();
+        let backups = std::env::temp_dir().join("mcp-studio-proxy-api-test-backups");
+        let _ = std::fs::create_dir_all(&backups);
+        mcp_studio_storage::db::migrate(&db, &db_path, &backups, 0).unwrap();
+
+        let mk = MasterKey {
+            key: [0x44u8; 32].into(),
+            version: 1,
+            source: KeySource::Env,
+            path: None,
+        };
+        let pepper = mcp_studio_storage::auth::derive_pepper(&mk.key[..]);
+        let rt = crate::tools::ToolRuntime::new_with_options(db, 5000, pepper, mk, vec![]);
+        let cfg = crate::config::Config::default();
+        let logger = Arc::new(crate::logging::Logger::new(crate::config::Level::Error));
+        let state = crate::http::build_state(&cfg, "/tmp", rt, None, logger);
+
+        let now = crate::control::now_ms();
+        let user_id = {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            accounts::create_user(db.conn(), "admin", "Admin", "hash-placeholder", now)
+                .unwrap()
+                .id
+        };
+        let (raw_sess, csrf) =
+            crate::control::create_session(&state, user_id, &HeaderMap::new(), now)
+                .ok()
+                .unwrap();
+        let cookie = format!("{}={raw_sess}", crate::control::SESSION_COOKIE);
+        let app = crate::control::router(state);
+        (app, cookie, csrf)
+    }
+
+    async fn send(
+        app: &axum::Router,
+        method: Method,
+        uri: &str,
+        cookie: &str,
+        csrf: Option<&str>,
+        body: Option<Value>,
+    ) -> (axum::http::StatusCode, Value) {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", format!("{LOOPBACK}:8787"))
+            .header("cookie", cookie);
+        if let Some(c) = csrf {
+            builder = builder.header("x-csrf-token", c);
+        }
+        let req = if let Some(b) = body {
+            builder
+                .header("content-type", "application/json")
+                .body(Body::from(b.to_string()))
+                .unwrap()
+        } else {
+            builder.body(Body::empty()).unwrap()
+        };
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let val: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, val)
+    }
+
+    #[tokio::test]
+    async fn proxy_hub_crud_secrets_redaction_and_auth_api() {
+        let (app, cookie, csrf) = setup_control_router();
+
+        // 1. CSRF required on POST /api/v1/proxies
+        let (st, _) = send(
+            &app,
+            Method::POST,
+            "/api/v1/proxies",
+            &cookie,
+            None,
+            Some(json!({ "title": "Serena Proxy" })),
+        )
+        .await;
+        assert_eq!(st, axum::http::StatusCode::FORBIDDEN);
+
+        // 2. Create proxy (progressive disclosure: title only)
+        let (st, created) = send(
+            &app,
+            Method::POST,
+            "/api/v1/proxies",
+            &cookie,
+            Some(&csrf),
+            Some(json!({ "title": "Serena Local" })),
+        )
+        .await;
+        assert_eq!(st, axum::http::StatusCode::CREATED, "body: {created}");
+        let pid = created["proxy"]["id"].as_str().unwrap().to_string();
+        assert_eq!(created["proxy"]["slug"].as_str(), Some("serena-local"));
+
+        // 3. Patch target_url + AEAD secret header; verify secret value is never returned
+        let target_url = format!("http://{LOOPBACK}:9123/mcp");
+        let (st, patched) = send(
+            &app,
+            Method::PATCH,
+            &format!("/api/v1/proxies/{pid}"),
+            &cookie,
+            Some(&csrf),
+            Some(json!({
+                "target_url": target_url,
+                "forwarded_headers": { "X-Client": "mcp-studio" },
+                "set_secret_headers": { "X-Upstream-Key": "top-secret-999" }
+            })),
+        )
+        .await;
+        assert_eq!(st, axum::http::StatusCode::OK, "body: {patched}");
+        let dumped = patched.to_string();
+        assert!(
+            !dumped.contains("top-secret-999"),
+            "secret leaked in API response"
+        );
+        assert_eq!(
+            patched["proxy"]["secret_headers"][0].as_str(),
+            Some("X-Upstream-Key")
+        );
+
+        // 4. Create & revoke proxy API token
+        let (st, tok_resp) = send(
+            &app,
+            Method::POST,
+            &format!("/api/v1/proxies/{pid}/tokens"),
+            &cookie,
+            Some(&csrf),
+            Some(json!({ "expires_in_days": 30 })),
+        )
+        .await;
+        assert_eq!(st, axum::http::StatusCode::CREATED, "body: {tok_resp}");
+        assert!(tok_resp["plaintext"].as_str().unwrap().starts_with("mcs_"));
+        let tid = tok_resp["token"]["id"].as_str().unwrap().to_string();
+
+        let (st, _) = send(
+            &app,
+            Method::DELETE,
+            &format!("/api/v1/proxies/{pid}/tokens/{tid}"),
+            &cookie,
+            Some(&csrf),
+            None,
+        )
+        .await;
+        assert_eq!(st, axum::http::StatusCode::OK);
+
+        // 5. Update auth methods + OAuth config
+        let (st, auth_resp) = send(
+            &app,
+            Method::PUT,
+            &format!("/api/v1/proxies/{pid}/auth"),
+            &cookie,
+            Some(&csrf),
+            Some(json!({
+                "methods": [
+                    { "method": "bearer", "applies_to": "all", "enabled": true },
+                    { "method": "oauth", "applies_to": "public_only", "enabled": true }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st, axum::http::StatusCode::OK, "body: {auth_resp}");
+        assert_eq!(auth_resp["allows_public_tunnel"].as_bool(), Some(true));
+
+        let issuer = format!("https://{}", "idp.local.test");
+        let (st, _) = send(
+            &app,
+            Method::PUT,
+            &format!("/api/v1/proxies/{pid}/oauth"),
+            &cookie,
+            Some(&csrf),
+            Some(json!({
+                "issuer": issuer,
+                "scopes": ["mcp:use"]
+            })),
+        )
+        .await;
+        assert_eq!(st, axum::http::StatusCode::OK);
+
+        // 6. List proxies & delete proxy
+        let (st, list_resp) = send(&app, Method::GET, "/api/v1/proxies", &cookie, None, None).await;
+        assert_eq!(st, axum::http::StatusCode::OK);
+        assert_eq!(list_resp["proxies"].as_array().unwrap().len(), 1);
+
+        let (st, del_resp) = send(
+            &app,
+            Method::DELETE,
+            &format!("/api/v1/proxies/{pid}"),
+            &cookie,
+            Some(&csrf),
+            None,
+        )
+        .await;
+        assert_eq!(st, axum::http::StatusCode::OK);
+        assert_eq!(del_resp["deleted"].as_bool(), Some(true));
+    }
+}

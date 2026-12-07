@@ -11,9 +11,6 @@
 //! - Per-proxy Cloudflare / External tunnel management with `confirm_target_handles_auth` guard
 //!   and per-proxy CORS evaluation.
 
-// Remaining supervisor & probe methods are wired by Control Plane API in T-25.4.
-#![allow(dead_code)]
-
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::pin::Pin;
@@ -450,6 +447,7 @@ impl ProxyHubSupervisor {
             .await
     }
 
+    #[allow(dead_code)]
     pub fn stop_all(&self, state: &SharedState, now: i64) {
         let ids: Vec<String> = {
             let g = mcp_studio_core::lock(&self.listeners);
