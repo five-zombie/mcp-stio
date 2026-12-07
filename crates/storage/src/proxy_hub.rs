@@ -14,7 +14,10 @@ use mcp_studio_core::proxy::{
     SsrfPolicy, has_crlf, is_forbidden_upstream_header, validate_upstream_url,
 };
 
-use crate::auth::{generate_token, hash_token};
+use crate::auth::{
+    AuthCodeRecord, DynamicOAuthClient, NewAuthCode, NewDynamicOAuthClient, NewRefreshToken,
+    RefreshTokenRecord, generate_dcr_client_id, generate_token, hash_token,
+};
 use crate::db::{DbError, map_sql_err};
 use crate::secrets::{
     SecretOwnerType, delete_owner_secrets, delete_secret, get_secret, list_secret_meta, put_secret,
@@ -31,6 +34,7 @@ pub enum ProxyHubError {
     Invalid(String),
     NotFound,
     DuplicateSlug,
+    DuplicateHostname,
     TokenNotFound,
     TokenExpired,
     TokenRevoked,
@@ -43,6 +47,9 @@ impl std::fmt::Display for ProxyHubError {
             Self::Invalid(msg) => write!(f, "{msg}"),
             Self::NotFound => write!(f, "proxy instance not found"),
             Self::DuplicateSlug => write!(f, "proxy slug already exists"),
+            Self::DuplicateHostname => {
+                write!(f, "hostname is already used by another proxy or workspace")
+            }
             Self::TokenNotFound => write!(f, "proxy token not found"),
             Self::TokenExpired => write!(f, "proxy token expired"),
             Self::TokenRevoked => write!(f, "proxy token revoked"),
@@ -100,15 +107,28 @@ pub fn slugify_title(title: &str) -> String {
     }
 }
 
-pub fn validate_target_url(target_url: &str, allow_localhost: bool) -> Result<(), ProxyHubError> {
+pub fn normalize_target_url(target_url: &str) -> String {
     let trimmed = target_url.trim();
     if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    }
+}
+
+pub fn validate_target_url(target_url: &str, allow_localhost: bool) -> Result<(), ProxyHubError> {
+    let normalized = normalize_target_url(target_url);
+    if normalized.is_empty() {
         return Ok(());
     }
     let policy = SsrfPolicy {
         allow_private_dev: allow_localhost,
     };
-    validate_upstream_url(trimmed, policy).map_err(|e| ProxyHubError::Invalid(e.to_string()))?;
+    validate_upstream_url(&normalized, policy)
+        .map_err(|e| ProxyHubError::Invalid(e.to_string()))?;
     Ok(())
 }
 
@@ -329,7 +349,8 @@ pub fn create_proxy(
     } else {
         spec.host.trim().to_string()
     };
-    validate_target_url(&spec.target_url, spec.allow_localhost_target)?;
+    let normalized_target = normalize_target_url(&spec.target_url);
+    validate_target_url(&normalized_target, spec.allow_localhost_target)?;
 
     let id = new_id("px");
     conn.execute_batch("BEGIN IMMEDIATE;").map_err(map_db)?;
@@ -347,7 +368,7 @@ pub fn create_proxy(
                 spec.description.trim(),
                 host,
                 spec.preferred_port.map(i64::from),
-                spec.target_url.trim(),
+                normalized_target,
                 transport,
                 spec.timeout_ms,
                 i64::from(spec.allow_localhost_target),
@@ -462,7 +483,7 @@ pub fn update_proxy(
         cur.allow_localhost_target = al;
     }
     if let Some(ref u) = patch.target_url {
-        cur.target_url = u.trim().to_string();
+        cur.target_url = normalize_target_url(u);
     }
     validate_target_url(&cur.target_url, cur.allow_localhost_target)?;
 
@@ -652,6 +673,75 @@ pub fn get_tunnel(conn: &Connection, proxy_id: &str) -> Result<Option<ProxyTunne
     .map_err(map_db)
 }
 
+pub fn is_hostname_available_for_proxy(
+    conn: &Connection,
+    proxy_id: &str,
+    hostname: &str,
+) -> Result<bool, ProxyHubError> {
+    let norm = hostname.trim().to_ascii_lowercase();
+    if norm.is_empty() {
+        return Ok(false);
+    }
+    let used_by_other_proxy: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM proxy_tunnels
+             WHERE proxy_id != ?1 AND provider != 'none' AND LOWER(hostname) = ?2
+             LIMIT 1",
+            params![proxy_id, norm],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(map_db)?;
+    if used_by_other_proxy.is_some() {
+        return Ok(false);
+    }
+    let used_by_ws_tunnel: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM tunnel_config
+             WHERE provider != 'none' AND LOWER(hostname) = ?1
+             LIMIT 1",
+            params![norm],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(map_db)?;
+    if used_by_ws_tunnel.is_some() {
+        return Ok(false);
+    }
+    let used_by_ws_domain: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM workspace_domains
+             WHERE LOWER(hostname) = ?1
+             LIMIT 1",
+            params![norm],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(map_db)?;
+    Ok(used_by_ws_domain.is_none())
+}
+
+pub fn proxy_has_dedicated_hostname(
+    conn: &Connection,
+    proxy_id: &str,
+) -> Result<bool, ProxyHubError> {
+    let Some(tun) = get_tunnel(conn, proxy_id)? else {
+        return Ok(false);
+    };
+    if tun.provider == "none" {
+        return Ok(false);
+    }
+    let Some(host) = tun
+        .hostname
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(false);
+    };
+    is_hostname_available_for_proxy(conn, proxy_id, host)
+}
+
 pub fn upsert_tunnel(
     conn: &Connection,
     proxy_id: &str,
@@ -666,10 +756,25 @@ pub fn upsert_tunnel(
             "tunnel provider must be none, cloudflare, or external".to_string(),
         ));
     }
-    let clean_host = hostname
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_lowercase());
+    let clean_host = if prov == "none" {
+        None
+    } else {
+        let host = hostname
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+        if let Some(ref h) = host {
+            if !crate::tunnels::valid_hostname(h) {
+                return Err(ProxyHubError::Invalid(
+                    "public hostname is not valid".to_string(),
+                ));
+            }
+            if !is_hostname_available_for_proxy(conn, proxy_id, h)? {
+                return Err(ProxyHubError::DuplicateHostname);
+            }
+        }
+        host
+    };
     conn.execute(
         "INSERT INTO proxy_tunnels (proxy_id, provider, hostname, tunnel_id, runtime_status, dns_status, last_error, updated_at)
          VALUES (?1, ?2, ?3, ?4, 'stopped', 'unknown', NULL, ?5)
@@ -942,6 +1047,24 @@ pub fn verify_token(
     Ok(rec)
 }
 
+pub fn has_active_token(
+    conn: &Connection,
+    proxy_id: &str,
+    now: i64,
+) -> Result<bool, ProxyHubError> {
+    let found: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM proxy_api_tokens
+             WHERE proxy_id = ?1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?2)
+             LIMIT 1",
+            params![proxy_id, now],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(map_db)?;
+    Ok(found.is_some())
+}
+
 pub fn revoke_token(
     conn: &Connection,
     proxy_id: &str,
@@ -956,6 +1079,54 @@ pub fn revoke_token(
         )
         .map_err(map_db)?;
     Ok(n > 0)
+}
+
+/// Rotate an active proxy API token in a single transaction: revokes the old token
+/// and creates a fresh token with the same expiration policy.
+pub fn rotate_token(
+    conn: &Connection,
+    proxy_id: &str,
+    token_id: &str,
+    now: i64,
+    pepper: &[u8],
+) -> Result<CreatedProxyToken, ProxyHubError> {
+    let found: Option<(Option<i64>, Option<i64>)> = conn
+        .query_row(
+            "SELECT expires_at, revoked_at FROM proxy_api_tokens
+             WHERE id = ?1 AND proxy_id = ?2",
+            params![token_id, proxy_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(map_db)?;
+    let Some((expires_at, revoked_at)) = found else {
+        return Err(ProxyHubError::TokenNotFound);
+    };
+    if revoked_at.is_some() {
+        return Err(ProxyHubError::TokenRevoked);
+    }
+    if expires_at.is_some_and(|exp| now >= exp) {
+        return Err(ProxyHubError::TokenExpired);
+    }
+
+    conn.execute_batch("BEGIN IMMEDIATE;").map_err(map_db)?;
+    let res = (|| -> Result<CreatedProxyToken, ProxyHubError> {
+        if !revoke_token(conn, proxy_id, token_id, now)? {
+            return Err(ProxyHubError::TokenRevoked);
+        }
+        create_token(conn, proxy_id, expires_at, now, pepper)
+    })();
+    match res {
+        Ok(created) => {
+            conn.execute_batch("COMMIT;").map_err(map_db)?;
+            Ok(created)
+        }
+        Err(e) => {
+            // Best-effort rollback on a transaction that has already failed.
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
 }
 
 pub fn get_oauth_config(
@@ -1032,6 +1203,378 @@ pub fn delete_oauth_config(conn: &Connection, proxy_id: &str) -> Result<bool, Pr
         .execute(
             "DELETE FROM proxy_oauth_config WHERE proxy_id = ?1",
             params![proxy_id],
+        )
+        .map_err(map_db)?;
+    Ok(n > 0)
+}
+
+// ---------------------------------------------------------------- Built-in OAuth 2.1 DCR / Code / Refresh store (no MCP scopes)
+
+fn json_str_vec(items: &[String]) -> String {
+    serde_json::to_string(items).unwrap_or_else(|_| "[]".to_string())
+}
+
+fn parse_str_vec(raw: &str) -> Vec<String> {
+    serde_json::from_str(raw).unwrap_or_default()
+}
+
+pub fn create_dynamic_client(
+    conn: &Connection,
+    spec: &NewDynamicOAuthClient<'_>,
+) -> Result<DynamicOAuthClient, ProxyHubError> {
+    let client_id = generate_dcr_client_id();
+    conn.execute(
+        "INSERT INTO proxy_oauth_dynamic_clients
+           (client_id, proxy_id, client_name, redirect_uris_json, grant_types_json,
+            response_types_json, token_endpoint_auth_method, client_secret_hash, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            client_id,
+            spec.workspace_id,
+            spec.client_name,
+            json_str_vec(spec.redirect_uris),
+            json_str_vec(spec.grant_types),
+            json_str_vec(spec.response_types),
+            spec.token_endpoint_auth_method,
+            spec.client_secret_hash,
+            spec.now,
+        ],
+    )
+    .map_err(map_db)?;
+    Ok(DynamicOAuthClient {
+        client_id,
+        workspace_id: spec.workspace_id.to_string(),
+        client_name: spec.client_name.to_string(),
+        redirect_uris: spec.redirect_uris.to_vec(),
+        grant_types: spec.grant_types.to_vec(),
+        response_types: spec.response_types.to_vec(),
+        token_endpoint_auth_method: spec.token_endpoint_auth_method.to_string(),
+        scopes: Vec::new(),
+        created_at: spec.now,
+        last_used_at: None,
+    })
+}
+
+pub fn get_dynamic_client(
+    conn: &Connection,
+    proxy_id: &str,
+    client_id: &str,
+) -> Result<Option<DynamicOAuthClient>, ProxyHubError> {
+    conn.query_row(
+        "SELECT client_id, proxy_id, client_name, redirect_uris_json, grant_types_json,
+                response_types_json, token_endpoint_auth_method, created_at, last_used_at
+           FROM proxy_oauth_dynamic_clients
+          WHERE proxy_id = ?1 AND client_id = ?2",
+        params![proxy_id, client_id],
+        |r| {
+            Ok(DynamicOAuthClient {
+                client_id: r.get(0)?,
+                workspace_id: r.get(1)?,
+                client_name: r.get(2)?,
+                redirect_uris: parse_str_vec(&r.get::<_, String>(3)?),
+                grant_types: parse_str_vec(&r.get::<_, String>(4)?),
+                response_types: parse_str_vec(&r.get::<_, String>(5)?),
+                token_endpoint_auth_method: r.get(6)?,
+                scopes: Vec::new(),
+                created_at: r.get(7)?,
+                last_used_at: r.get(8)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(map_db)
+}
+
+pub fn list_dynamic_clients(
+    conn: &Connection,
+    proxy_id: &str,
+) -> Result<Vec<DynamicOAuthClient>, ProxyHubError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT client_id, proxy_id, client_name, redirect_uris_json, grant_types_json,
+                    response_types_json, token_endpoint_auth_method, created_at, last_used_at
+               FROM proxy_oauth_dynamic_clients
+              WHERE proxy_id = ?1
+              ORDER BY created_at DESC",
+        )
+        .map_err(map_db)?;
+    let rows = stmt
+        .query_map(params![proxy_id], |r| {
+            Ok(DynamicOAuthClient {
+                client_id: r.get(0)?,
+                workspace_id: r.get(1)?,
+                client_name: r.get(2)?,
+                redirect_uris: parse_str_vec(&r.get::<_, String>(3)?),
+                grant_types: parse_str_vec(&r.get::<_, String>(4)?),
+                response_types: parse_str_vec(&r.get::<_, String>(5)?),
+                token_endpoint_auth_method: r.get(6)?,
+                scopes: Vec::new(),
+                created_at: r.get(7)?,
+                last_used_at: r.get(8)?,
+            })
+        })
+        .map_err(map_db)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(map_db)?;
+    Ok(rows)
+}
+
+pub fn touch_dynamic_client(
+    conn: &Connection,
+    proxy_id: &str,
+    client_id: &str,
+    now: i64,
+) -> Result<(), ProxyHubError> {
+    conn.execute(
+        "UPDATE proxy_oauth_dynamic_clients SET last_used_at = ?3
+          WHERE proxy_id = ?1 AND client_id = ?2",
+        params![proxy_id, client_id, now],
+    )
+    .map_err(map_db)?;
+    Ok(())
+}
+
+pub fn verify_dynamic_client_secret(
+    conn: &Connection,
+    proxy_id: &str,
+    client_id: &str,
+    secret: Option<&str>,
+    pepper: &[u8],
+) -> Result<bool, ProxyHubError> {
+    let stored: Option<Option<Vec<u8>>> = conn
+        .query_row(
+            "SELECT client_secret_hash FROM proxy_oauth_dynamic_clients
+              WHERE proxy_id = ?1 AND client_id = ?2",
+            params![proxy_id, client_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(map_db)?;
+    let Some(maybe_hash) = stored else {
+        return Ok(false);
+    };
+    match maybe_hash {
+        None => Ok(true),
+        Some(expected) => {
+            let Some(raw) = secret else {
+                return Ok(false);
+            };
+            let actual = hash_token(raw, pepper);
+            if actual.len() != expected.len() {
+                return Ok(false);
+            }
+            let mut diff = 0u8;
+            for (a, b) in actual.iter().zip(expected.iter()) {
+                diff |= a ^ b;
+            }
+            Ok(diff == 0)
+        }
+    }
+}
+
+pub fn store_auth_code(conn: &Connection, spec: &NewAuthCode<'_>) -> Result<(), ProxyHubError> {
+    conn.execute(
+        "DELETE FROM proxy_oauth_auth_codes WHERE expires_at <= ?1",
+        params![spec.now],
+    )
+    .map_err(map_db)?;
+    let hash = hash_token(spec.raw_code, spec.pepper);
+    conn.execute(
+        "INSERT INTO proxy_oauth_auth_codes
+           (code_hash, proxy_id, client_id, user_id, redirect_uri, code_challenge,
+            code_challenge_method, resource, expires_at, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            hash,
+            spec.workspace_id,
+            spec.client_id,
+            spec.user_id,
+            spec.redirect_uri,
+            spec.code_challenge,
+            spec.code_challenge_method,
+            spec.resource,
+            spec.expires_at,
+            spec.now,
+        ],
+    )
+    .map_err(map_db)?;
+    Ok(())
+}
+
+pub fn consume_auth_code(
+    conn: &Connection,
+    proxy_id: &str,
+    raw_code: &str,
+    now: i64,
+    pepper: &[u8],
+) -> Result<Option<AuthCodeRecord>, ProxyHubError> {
+    let hash = hash_token(raw_code, pepper);
+    let row = conn
+        .query_row(
+            "SELECT proxy_id, client_id, user_id, redirect_uri, code_challenge,
+                    code_challenge_method, resource, expires_at, used_at
+               FROM proxy_oauth_auth_codes
+              WHERE code_hash = ?1 AND proxy_id = ?2",
+            params![hash, proxy_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, Option<i64>>(8)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(map_db)?;
+    let Some((
+        pid,
+        client_id,
+        user_id,
+        redirect_uri,
+        code_challenge,
+        code_challenge_method,
+        resource,
+        expires_at,
+        used_at,
+    )) = row
+    else {
+        return Ok(None);
+    };
+    if used_at.is_some() {
+        conn.execute(
+            "UPDATE proxy_oauth_refresh_tokens SET revoked_at = ?3
+              WHERE proxy_id = ?1 AND client_id = ?2 AND revoked_at IS NULL",
+            params![pid, client_id, now],
+        )
+        .map_err(map_db)?;
+        return Ok(None);
+    }
+    if expires_at <= now {
+        return Ok(None);
+    }
+    let updated = conn
+        .execute(
+            "UPDATE proxy_oauth_auth_codes SET used_at = ?2 WHERE code_hash = ?1 AND used_at IS NULL",
+            params![hash, now],
+        )
+        .map_err(map_db)?;
+    if updated == 0 {
+        return Ok(None);
+    }
+    Ok(Some(AuthCodeRecord {
+        workspace_id: pid,
+        client_id,
+        user_id,
+        redirect_uri,
+        code_challenge,
+        code_challenge_method,
+        scopes: Vec::new(),
+        resource,
+    }))
+}
+
+pub fn store_refresh_token(
+    conn: &Connection,
+    tok: &NewRefreshToken<'_>,
+) -> Result<(), ProxyHubError> {
+    let hash = hash_token(tok.raw_token, tok.pepper);
+    conn.execute(
+        "INSERT INTO proxy_oauth_refresh_tokens
+           (token_hash, proxy_id, client_id, user_id, resource, expires_at, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            hash,
+            tok.workspace_id,
+            tok.client_id,
+            tok.user_id,
+            tok.resource,
+            tok.expires_at,
+            tok.now,
+        ],
+    )
+    .map_err(map_db)?;
+    Ok(())
+}
+
+pub fn consume_refresh_token(
+    conn: &Connection,
+    proxy_id: &str,
+    raw_token: &str,
+    now: i64,
+    pepper: &[u8],
+) -> Result<Option<RefreshTokenRecord>, ProxyHubError> {
+    let hash = hash_token(raw_token, pepper);
+    let row = conn
+        .query_row(
+            "SELECT proxy_id, client_id, user_id, resource, expires_at, revoked_at
+               FROM proxy_oauth_refresh_tokens
+              WHERE token_hash = ?1 AND proxy_id = ?2",
+            params![hash, proxy_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, Option<i64>>(5)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(map_db)?;
+    let Some((pid, client_id, user_id, resource, expires_at, revoked_at)) = row else {
+        return Ok(None);
+    };
+    if revoked_at.is_some() {
+        conn.execute(
+            "UPDATE proxy_oauth_refresh_tokens SET revoked_at = ?3
+              WHERE proxy_id = ?1 AND client_id = ?2 AND revoked_at IS NULL",
+            params![pid, client_id, now],
+        )
+        .map_err(map_db)?;
+        return Ok(None);
+    }
+    if expires_at <= now {
+        return Ok(None);
+    }
+    let updated = conn
+        .execute(
+            "UPDATE proxy_oauth_refresh_tokens SET revoked_at = ?2 WHERE token_hash = ?1 AND revoked_at IS NULL",
+            params![hash, now],
+        )
+        .map_err(map_db)?;
+    if updated == 0 {
+        return Ok(None);
+    }
+    Ok(Some(RefreshTokenRecord {
+        workspace_id: pid,
+        client_id,
+        user_id,
+        scopes: Vec::new(),
+        resource,
+    }))
+}
+
+pub fn revoke_refresh_token(
+    conn: &Connection,
+    proxy_id: &str,
+    raw_token: &str,
+    now: i64,
+    pepper: &[u8],
+) -> Result<bool, ProxyHubError> {
+    let hash = hash_token(raw_token, pepper);
+    let n = conn
+        .execute(
+            "UPDATE proxy_oauth_refresh_tokens SET revoked_at = ?3
+              WHERE token_hash = ?1 AND proxy_id = ?2 AND revoked_at IS NULL",
+            params![hash, proxy_id, now],
         )
         .map_err(map_db)?;
     Ok(n > 0)

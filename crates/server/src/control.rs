@@ -589,6 +589,10 @@ pub fn router(state: SharedState) -> Router {
             delete(crate::proxy_hub_api::proxy_tokens_revoke),
         )
         .route(
+            "/api/v1/proxies/{id}/tokens/{token_id}/rotate",
+            post(crate::proxy_hub_api::proxy_tokens_rotate),
+        )
+        .route(
             "/api/v1/proxies/{id}/oauth",
             get(crate::proxy_hub_api::proxy_oauth_get)
                 .put(crate::proxy_hub_api::proxy_oauth_put)

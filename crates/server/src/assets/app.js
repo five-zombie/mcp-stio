@@ -247,6 +247,7 @@ let allProxies = [];
 let selectedProxyId = null;
 let currentProxy = null;
 let activeProxyTab = "listener";
+let skipNextProxyTunnelAutoVerify = false;
 let currentProxyAuthMethods = [];
 let activeWorkspaceTab = "listener";
 let wsListening = true;
@@ -503,7 +504,9 @@ function renderWorkspaceList() {
 
     const toggleBtn = document.createElement("button");
     toggleBtn.type = "button";
-    toggleBtn.className = isRunning ? "btn btn-danger-soft btn-sm" : "btn btn-emerald btn-sm";
+    toggleBtn.className = isRunning
+      ? "btn btn-danger-soft btn-sm btn-fixed-sm"
+      : "btn btn-emerald btn-sm btn-fixed-sm";
     toggleBtn.append(makeIcon(isRunning ? "stop" : "play"));
     const tTxt = document.createElement("span");
     tTxt.textContent = isRunning ? "Stop" : "Listen";
@@ -522,7 +525,7 @@ function renderWorkspaceList() {
     openBtn.addEventListener("click", () => openWorkspace(item.id));
 
     const newTab = document.createElement("a");
-    newTab.className = "btn btn-ghost btn-icon btn-sm";
+    newTab.className = "btn btn-ghost btn-icon-sm";
     newTab.href = `#ws/${encodeURIComponent(item.id)}`;
     newTab.target = "_blank";
     newTab.rel = "noopener";
@@ -670,19 +673,27 @@ function syncProxyHubSelect() {
 }
 
 function switchProxyTab(tab) {
-  activeProxyTab = tab;
+  const normalized = tab === "target" ? "listener" : tab;
+  activeProxyTab = normalized;
   for (const btn of document.querySelectorAll("[data-proxy-tab]")) {
-    btn.classList.toggle("is-active", btn.getAttribute("data-proxy-tab") === tab);
+    btn.classList.toggle("is-active", btn.getAttribute("data-proxy-tab") === normalized);
   }
-  for (const t of ["listener", "network", "target", "auth", "logs"]) {
+  for (const t of ["listener", "network", "auth", "logs"]) {
     const el = $(`px-tab-${t}`);
-    if (el) el.hidden = t !== tab;
+    if (el) el.hidden = t !== normalized;
   }
-  if (tab === "logs" && currentProxy) {
+  if (normalized === "network" && currentProxy) {
+    const prov = $("px-tunnel-form").provider.value;
+    syncProxyTunnelProviderUI(prov, true);
+  }
+  if (normalized === "logs" && currentProxy) {
     loadProxyTraces(currentProxy.id);
   }
-  if (tab === "auth" && currentProxy) {
-    loadProxyTokens(currentProxy.id);
+  if (normalized === "auth" && currentProxy) {
+    renderProxyAuthMethods();
+    if (currentProxyAuthMethods.some((m) => m.enabled && m.method === "bearer")) {
+      loadProxyTokens(currentProxy.id);
+    }
   }
 }
 
@@ -749,7 +760,9 @@ function renderProxyList() {
 
     const toggleBtn = document.createElement("button");
     toggleBtn.type = "button";
-    toggleBtn.className = isRunning ? "btn btn-danger-soft btn-sm" : "btn btn-emerald btn-sm";
+    toggleBtn.className = isRunning
+      ? "btn btn-danger-soft btn-sm btn-fixed-sm"
+      : "btn btn-emerald btn-sm btn-fixed-sm";
     toggleBtn.append(makeIcon(isRunning ? "stop" : "play"));
     const tTxt = document.createElement("span");
     tTxt.textContent = isRunning ? "Stop" : "Listen";
@@ -768,7 +781,7 @@ function renderProxyList() {
     openBtn.addEventListener("click", () => openProxy(px.id));
 
     const newTab = document.createElement("a");
-    newTab.className = "btn btn-ghost btn-icon btn-sm";
+    newTab.className = "btn btn-ghost btn-icon-sm";
     newTab.href = `#proxy/${encodeURIComponent(px.id)}`;
     newTab.target = "_blank";
     newTab.rel = "noopener";
@@ -865,40 +878,329 @@ function renderProxyDetail(px) {
   tf.tunnel_token.placeholder = tun.has_token ? "Token stored (leave blank to keep)" : "Paste Cloudflare tunnel token";
   tf.clear_tunnel_token.checked = false;
   tf.confirm_target_handles_auth.checked = Boolean(px.confirm_target_handles_auth);
-  $("px-tunnel-guard-warn").hidden = Boolean(px.allows_public_tunnel);
-  $("px-tunnel-status-line").textContent = `Tunnel: ${tun.runtime_status || "stopped"} · DNS: ${tun.dns_status || "unknown"}${tun.last_error ? ` · Error: ${tun.last_error}` : ""}`;
+  const prov = tf.provider.value;
+  $("px-tunnel-guard-warn").hidden = prov === "none" || Boolean(px.allows_public_tunnel);
+  if (prov === "none") {
+    $("px-tunnel-status-line").textContent = "Tunnel: disabled (local only)";
+  } else if (prov === "external") {
+    $("px-tunnel-status-line").textContent = `External routing: ${tun.runtime_status || "pending"} · DNS: ${tun.dns_status || "unknown"}${tun.last_error ? ` · ${tun.last_error}` : ""}`;
+  } else {
+    $("px-tunnel-status-line").textContent = `Tunnel: ${tun.runtime_status || "stopped"} · DNS: ${tun.dns_status || "unknown"}${tun.last_error ? ` · Error: ${tun.last_error}` : ""}`;
+  }
+  const dnsAct = tun.dns_status === "active";
+  const dnsLabel = tun.dns_status && tun.dns_status !== "unknown" ? tun.dns_status : "Not checked yet";
+  for (const dnsEl of [$("px-custom-probe-dns"), $("px-cf-probe-dns")]) {
+    if (!dnsEl) continue;
+    dnsEl.className = dnsAct ? "badge badge-emerald" : (tun.dns_status === "pending" ? "badge badge-amber" : "badge badge-slate");
+    dnsEl.textContent = dnsLabel;
+  }
+  for (const hcEl of [$("px-custom-probe-health"), $("px-cf-probe-health")]) {
+    if (!hcEl) continue;
+    hcEl.className = "badge badge-slate";
+    hcEl.textContent = tun.hostname ? "Not checked yet" : "Hostname not set";
+  }
+  const cfHcNote = $("px-cf-health-note");
+  if (cfHcNote) {
+    cfHcNote.textContent = tun.hostname
+      ? ""
+      : "Enter a Public Hostname above and click Save Tunnel to verify DNS resolution & /health.";
+  }
+  syncProxyTunnelProviderUI(prov, activeProxyTab === "network");
 
   const cf = $("px-cors-form");
   const cors = px.cors || { mode: "auto" };
   cf.mode.value = cors.mode || "auto";
   cf.origins.value = Array.isArray(cors.origins) ? cors.origins.join("\n") : "";
 
-  // Tab 3: Target MCP & Headers
+  // Upstream Target (in Tab 1)
   const tgf = $("px-target-form");
   tgf.target_url.value = px.target_url || "";
-  tgf.transport.value = px.transport || "streamable";
   tgf.timeout_ms.value = String(px.timeout_ms || 30000);
   tgf.allow_localhost_target.checked = Boolean(px.allow_localhost_target);
-  renderProxyHeaders(px);
+  const pathWrap = $("px-test-path-wrap");
+  if (pathWrap) pathWrap.hidden = true;
+  const pathInput = $("px-test-path-input");
+  if (pathInput) pathInput.value = "";
+  const testRes = $("px-test-result");
+  if (testRes) testRes.textContent = "";
 
-  // Tab 4: Auth & Security
-  currentProxyAuthMethods = (px.auth_methods || []).map((m) => ({
+  // Tab 3: Security & Headers (Multi-Auth)
+  renderProxyHeaders(px);
+  const methods = Array.isArray(px.auth_methods) && px.auth_methods.length
+    ? px.auth_methods
+    : [{ method: "passthrough", applies_to: "all", enabled: true }];
+  currentProxyAuthMethods = methods.map((m) => ({
     method: m.method,
-    applies_to: m.applies_to,
+    applies_to: m.applies_to || "all",
     enabled: Boolean(m.enabled),
   }));
-  renderProxyAuthMethods();
 
   const of = $("px-oauth-form");
   const oauth = px.oauth || null;
-  of.issuer.value = oauth ? (oauth.issuer || "") : "";
-  of.client_id.value = oauth ? (oauth.client_id || "") : "";
-  of.audience.value = oauth ? (oauth.audience || "") : "";
-  of.scopes.value = oauth && Array.isArray(oauth.scopes) ? oauth.scopes.join(" ") : "";
-  of.resource.value = oauth ? (oauth.resource || "") : "";
+  if (of) {
+    of.issuer.value = oauth ? (oauth.issuer || "") : "";
+    of.client_id.value = oauth ? (oauth.client_id || "") : "";
+    of.audience.value = oauth ? (oauth.audience || "") : "";
+    of.resource.value = oauth ? (oauth.resource || "") : "";
+  }
+  renderProxyAuthMethods();
 
-  // Tab 5: Danger placeholder
+  // Tab 4: Danger placeholder
   $("px-delete-form").confirm_slug.placeholder = px.slug;
+}
+
+function syncProxyCustomRoutingUI() {
+  const originEl = $("px-custom-origin-target");
+  if (originEl && currentProxy) {
+    const rt = currentProxy.runtime || {};
+    const port = rt.actual_port || currentProxy.preferred_port || "auto";
+    originEl.textContent = `http://${currentProxy.host || "127.0.0.1"}:${port}`;
+  }
+  const tun = (currentProxy && currentProxy.tunnel) || {};
+  const savedExternalHost = tun.provider === "external" && Boolean(tun.hostname);
+  const recheckBtn = $("px-btn-probe-custom");
+  if (recheckBtn) recheckBtn.hidden = !savedExternalHost;
+
+  const noteEl = $("px-custom-probe-note");
+  if (noteEl && !savedExternalHost) {
+    noteEl.textContent =
+      "Enter a Public Hostname above and click Save Tunnel, then configure Nginx, Caddy, or Traefik to forward traffic to the local origin above.";
+  }
+
+  const statusLine = $("px-tunnel-status-line");
+  if (statusLine) {
+    if (savedExternalHost) {
+      statusLine.textContent = `External routing: ${tun.runtime_status || "pending"} · DNS: ${tun.dns_status || "unknown"}${tun.last_error ? ` · ${tun.last_error}` : ""}`;
+    } else {
+      statusLine.textContent = "External routing: managed by your reverse proxy (Nginx / Caddy). Click Save Tunnel after entering Public Hostname.";
+    }
+  }
+}
+
+function renderProxyTunnelVerify(v) {
+  if (!v) return;
+  const isExt = $("px-tunnel-form").provider.value === "external";
+  const isCf = $("px-tunnel-form").provider.value === "cloudflare";
+  const dnsActive = v.dns_status === "active";
+
+  proxyPublicHealthy = dnsActive && v.health_status === "healthy";
+  proxyOAuthHealthStatus = v.health_status || "unreachable";
+  proxyOAuthHealthDetail = v.health_detail || "";
+
+  const prefix = isExt
+    ? `External routing: ${dnsActive && v.reachable !== false ? "running" : (dnsActive ? "degraded" : "pending")} · `
+    : "";
+  $("px-tunnel-status-line").textContent = `${prefix}DNS: ${v.dns_status} · Health: ${v.health_status} (${v.health_detail})`;
+
+  const ips = Array.isArray(v.resolved_ips) && v.resolved_ips.length ? ` (${v.resolved_ips[0]})` : "";
+  for (const dnsBadge of [$("px-custom-probe-dns"), $("px-cf-probe-dns")]) {
+    if (!dnsBadge) continue;
+    dnsBadge.className = dnsActive ? "badge badge-emerald" : "badge badge-amber";
+    dnsBadge.textContent = `${v.dns_status || "pending"}${ips}`;
+  }
+
+  for (const hcBadge of [$("px-custom-probe-health"), $("px-cf-probe-health")]) {
+    if (!hcBadge) continue;
+    if (v.health_status === "healthy") {
+      hcBadge.className = "badge badge-emerald";
+      hcBadge.textContent = v.health_detail || "Healthy";
+    } else if (v.health_status === "origin_unreachable") {
+      hcBadge.className = "badge badge-amber";
+      hcBadge.textContent = "Origin not responding yet";
+    } else if (v.health_status === "dns_pending" || v.health_status === "skipped") {
+      hcBadge.className = "badge badge-slate";
+      hcBadge.textContent = "Waiting for DNS";
+    } else {
+      hcBadge.className = "badge badge-rose";
+      hcBadge.textContent = v.health_detail || "Unreachable";
+    }
+  }
+
+  const customNoteEl = $("px-custom-probe-note");
+  if (customNoteEl && isExt) {
+    customNoteEl.textContent = v.health_detail || "Configure Nginx, Caddy, or Traefik to forward your public hostname to the local origin above.";
+  }
+  const cfHcNoteEl = $("px-cf-health-note");
+  if (cfHcNoteEl && isCf) {
+    cfHcNoteEl.textContent = v.health_detail || "";
+  }
+}
+
+async function verifyProxyTunnel(silent = false) {
+  if (!currentProxy) return;
+  for (const hcBadge of [$("px-custom-probe-health"), $("px-cf-probe-health")]) {
+    if (hcBadge && !silent) {
+      hcBadge.className = "badge badge-slate";
+      hcBadge.textContent = "Checking...";
+    }
+  }
+  const res = await api.post(`/api/v1/proxies/${encodeURIComponent(currentProxy.id)}/tunnel/verify`, {}, api.csrf);
+  if (res.ok && res.data && res.data.verify) {
+    const v = res.data.verify;
+    renderProxyTunnelVerify(v);
+    if (!silent) {
+      toast(`DNS ${v.dns_status}, Health ${v.health_status}`, v.reachable !== false);
+    }
+  } else if (!silent) {
+    toast(errMsg(res.data, "Tunnel verify failed"), false);
+  }
+}
+
+function syncProxyTunnelProviderUI(provider, runProbe = true) {
+  const isCf = provider === "cloudflare";
+  const isExternal = provider === "external";
+  const isNone = provider === "none";
+  const probeBox = $("px-cf-probe-box");
+  const customBox = $("px-custom-routing-box");
+  const credWrap = $("px-tunnel-cf-credentials-wrap");
+  const hostField = $("px-tunnel-hostname-field");
+  const confirmWrap = $("px-tunnel-confirm-auth-wrap");
+  const guardWarn = $("px-tunnel-guard-warn");
+  const startBtn = $("px-btn-tunnel-start");
+  const stopBtn = $("px-btn-tunnel-stop");
+  const verifyBtn = $("px-btn-tunnel-verify");
+  if (!probeBox || !credWrap) return;
+
+  const skipVerify = skipNextProxyTunnelAutoVerify;
+  skipNextProxyTunnelAutoVerify = false;
+
+  if (hostField) hostField.hidden = isNone;
+  if (confirmWrap) confirmWrap.hidden = isNone;
+  if (guardWarn) {
+    guardWarn.hidden = isNone || Boolean(currentProxy && currentProxy.allows_public_tunnel);
+  }
+  probeBox.hidden = !isCf;
+  if (customBox) customBox.hidden = !isExternal;
+  credWrap.hidden = true;
+  startBtn.hidden = true;
+  stopBtn.hidden = true;
+  if (verifyBtn) verifyBtn.hidden = isNone;
+
+  const tun = (currentProxy && currentProxy.tunnel) || {};
+  if (isCf) {
+    if (runProbe) {
+      probeProxyCloudflared();
+      if (!skipVerify && tun.provider === "cloudflare" && tun.hostname) {
+        verifyProxyTunnel(true);
+      }
+    }
+  } else if (isExternal) {
+    syncProxyCustomRoutingUI();
+    if (runProbe && !skipVerify && tun.provider === "external" && tun.hostname) {
+      verifyProxyTunnel(true);
+    }
+  } else {
+    const statusLine = $("px-tunnel-status-line");
+    if (statusLine) statusLine.textContent = "Tunnel: disabled (local only)";
+  }
+}
+
+async function probeProxyCloudflared() {
+  const binEl = $("px-cf-probe-bin");
+  const procEl = $("px-cf-probe-proc");
+  const svcEl = $("px-cf-probe-svc");
+  const noteEl = $("px-cf-probe-note");
+  const credWrap = $("px-tunnel-cf-credentials-wrap");
+  const startBtn = $("px-btn-tunnel-start");
+  const stopBtn = $("px-btn-tunnel-stop");
+  if (!binEl || !procEl || !svcEl || !noteEl) return;
+
+  binEl.className = "badge badge-slate";
+  binEl.textContent = "Checking...";
+  procEl.className = "badge badge-slate";
+  procEl.textContent = "Checking...";
+  svcEl.className = "badge badge-slate";
+  svcEl.textContent = "Checking...";
+  noteEl.textContent = "";
+
+  const res = await api.get("/api/v1/tunnel/cloudflared/status");
+  if (!res.ok || !res.data || !res.data.data) {
+    binEl.className = "badge badge-rose";
+    binEl.textContent = "Check failed";
+    procEl.textContent = "-";
+    svcEl.textContent = "-";
+    if ($("px-tunnel-form").provider.value === "cloudflare") {
+      credWrap.hidden = false;
+      startBtn.hidden = false;
+      stopBtn.hidden = false;
+    }
+    return;
+  }
+  const p = res.data.data;
+
+  if (p.installed) {
+    binEl.className = "badge badge-emerald";
+    const ver = p.version ? p.version.replace(/^cloudflared\s+version\s+/i, "") : "installed";
+    binEl.textContent = ver;
+  } else {
+    binEl.className = "badge badge-rose";
+    binEl.textContent = "Not found";
+  }
+
+  const externalRunning = Boolean(p.service_running || p.cli_running);
+
+  if (p.any_running) {
+    procEl.className = "badge badge-emerald";
+    const sources = [];
+    if (p.service_running) sources.push("service");
+    if (p.cli_running) sources.push("CLI");
+    if (Array.isArray(p.processes) && p.processes.some((x) => x.source === "mcp_studio")) {
+      sources.push("MCP Studio");
+    }
+    const ports = Array.isArray(p.listening_ports) && p.listening_ports.length
+      ? ` · listen :${p.listening_ports.join(", :")}`
+      : "";
+    procEl.textContent = `Running (${sources.join(" + ") || "active"})${ports}`;
+  } else {
+    procEl.className = "badge badge-amber";
+    procEl.textContent = "Not running";
+  }
+
+  const svc = p.startup_service || {};
+  if (svc.configured) {
+    svcEl.className = svc.enabled || svc.active ? "badge badge-emerald" : "badge badge-amber";
+    const modeTxt = svc.run_mode ? ` · ${svc.run_mode}` : "";
+    svcEl.textContent = `${svc.manager || "service"} (${svc.enabled ? "enabled" : "disabled"}${modeTxt})`;
+  } else {
+    svcEl.className = "badge badge-slate";
+    svcEl.textContent = "Not set";
+  }
+
+  if ($("px-tunnel-form").provider.value !== "cloudflare") {
+    return;
+  }
+
+  if (externalRunning) {
+    credWrap.hidden = true;
+    startBtn.hidden = true;
+    stopBtn.hidden = true;
+    noteEl.textContent =
+      "cloudflared is managed outside MCP Studio (service/CLI). Token input and Start/Stop controls are hidden automatically.";
+
+    if (currentProxy) {
+      const tun = currentProxy.tunnel || {};
+      const listenerRunning = Boolean(currentProxy.runtime && currentProxy.runtime.running);
+      const allowsPublic = Boolean(currentProxy.allows_public_tunnel);
+      let rtStatus = "running";
+      let detail = "";
+      if (!allowsPublic) {
+        rtStatus = "degraded";
+        detail = " · requires Edge Auth or passthrough confirmation";
+      } else if (!listenerRunning) {
+        rtStatus = "degraded";
+        detail = " · waiting for proxy listener to start";
+      }
+      $("px-tunnel-status-line").textContent =
+        `Tunnel: ${rtStatus} (external cloudflared) · DNS: ${tun.dns_status || "unknown"}${detail}`;
+    }
+  } else {
+    credWrap.hidden = false;
+    startBtn.hidden = false;
+    stopBtn.hidden = false;
+    noteEl.textContent = p.installed
+      ? "cloudflared is not running outside the system. Enter your Cloudflare Tunnel Token, click Save Tunnel, then click Start Tunnel."
+      : "The cloudflared binary was not found in PATH. Install cloudflared or switch to Custom Routing.";
+  }
 }
 
 function renderProxyHeaders(px) {
@@ -973,50 +1275,143 @@ function renderProxyHeaders(px) {
   }
 }
 
+function proxyDedicatedHostname(px) {
+  if (!px || !px.has_dedicated_hostname) return "";
+  const tun = px.tunnel || {};
+  if (!tun.provider || tun.provider === "none") return "";
+  return (tun.hostname || "").trim().toLowerCase();
+}
+
 function renderProxyAuthMethods() {
   const list = $("px-auth-methods-list");
+  if (!list) return;
   list.textContent = "";
+
+  const host = proxyDedicatedHostname(currentProxy);
+  const oauthHint = $("px-auth-oauth-hint");
+  if (oauthHint) oauthHint.hidden = Boolean(host);
+
   if (!currentProxyAuthMethods.length) {
     const li = document.createElement("li");
     li.className = "muted xs";
     li.textContent = "No auth methods configured. Add at least one method below.";
     list.appendChild(li);
-    return;
-  }
-  currentProxyAuthMethods.forEach((m, idx) => {
-    const li = document.createElement("li");
-    li.className = "item-row";
-    const main = document.createElement("div");
-    main.className = "item-row-main";
-    const title = document.createElement("strong");
-    title.textContent = m.method;
-    const sub = document.createElement("span");
-    sub.className = "badge badge-slate";
-    sub.textContent = m.applies_to;
-    main.append(title, sub);
+  } else {
+    currentProxyAuthMethods.forEach((m, idx) => {
+      const li = document.createElement("li");
+      li.className = "item-row";
 
-    const controls = document.createElement("div");
-    controls.className = "ws-row-actions";
-    const toggleBtn = document.createElement("button");
-    toggleBtn.type = "button";
-    toggleBtn.className = m.enabled ? "btn btn-emerald btn-sm" : "btn btn-secondary btn-sm";
-    toggleBtn.textContent = m.enabled ? "Enabled" : "Disabled";
-    toggleBtn.addEventListener("click", () => {
-      currentProxyAuthMethods[idx].enabled = !currentProxyAuthMethods[idx].enabled;
-      renderProxyAuthMethods();
+      const main = document.createElement("div");
+      main.className = "item-row-main";
+      const title = document.createElement("strong");
+      title.textContent = m.method === "oauth"
+        ? "OAuth 2.1 / OIDC"
+        : m.method === "bearer"
+          ? "Bearer Token (mcs_*)"
+          : "Passthrough";
+      const sub = document.createElement("span");
+      sub.className = "muted xs";
+      sub.textContent = m.method === "oauth"
+        ? "Built-in OAuth 2.1 + DCR or external OIDC JWT verification (no MCP scopes)"
+        : m.method === "bearer"
+          ? "Verify proxy mcs_* token at edge and strip before forwarding"
+          : "Forward client Authorization header directly to upstream";
+      main.append(title, sub);
+
+      const acts = document.createElement("div");
+      acts.className = "item-row-actions";
+
+      const sel = document.createElement("select");
+      sel.setAttribute("aria-label", `Applies To for ${m.method}`);
+      for (const [val, lbl] of [
+        ["all", "All (Local + Public)"],
+        ["public_only", "Public Only"],
+        ["local_only", "Local Only"],
+      ]) {
+        const opt = document.createElement("option");
+        opt.value = val;
+        opt.textContent = lbl;
+        sel.appendChild(opt);
+      }
+      sel.value = m.applies_to || "all";
+      sel.addEventListener("change", () => {
+        currentProxyAuthMethods[idx].applies_to = sel.value;
+      });
+
+      const chkWrap = document.createElement("label");
+      chkWrap.className = "checkbox-row";
+      const chk = document.createElement("input");
+      chk.type = "checkbox";
+      chk.checked = Boolean(m.enabled);
+      chk.addEventListener("change", () => {
+        currentProxyAuthMethods[idx].enabled = chk.checked;
+        syncProxyAuthPanels();
+      });
+      const chkTxt = document.createElement("span");
+      chkTxt.textContent = "Enabled";
+      chkWrap.append(chk, chkTxt);
+
+      const remBtn = document.createElement("button");
+      remBtn.type = "button";
+      remBtn.className = "btn btn-ghost btn-sm";
+      remBtn.textContent = "Remove";
+      remBtn.disabled = currentProxyAuthMethods.length <= 1;
+      remBtn.addEventListener("click", () => {
+        currentProxyAuthMethods.splice(idx, 1);
+        renderProxyAuthMethods();
+      });
+
+      acts.append(sel, chkWrap, remBtn);
+      li.append(main, acts);
+      list.appendChild(li);
     });
-    const remBtn = document.createElement("button");
-    remBtn.type = "button";
-    remBtn.className = "btn btn-ghost btn-sm";
-    remBtn.textContent = "Remove";
-    remBtn.addEventListener("click", () => {
-      currentProxyAuthMethods.splice(idx, 1);
-      renderProxyAuthMethods();
-    });
-    controls.append(toggleBtn, remBtn);
-    li.append(main, controls);
-    list.appendChild(li);
-  });
+  }
+
+  syncProxyAuthPanels();
+}
+
+function syncProxyAuthPanels() {
+  const hasOAuth = currentProxyAuthMethods.some((m) => m.enabled && m.method === "oauth");
+  const hasBearer = currentProxyAuthMethods.some((m) => m.enabled && m.method === "bearer");
+
+  const oauthPanel = $("px-sec-panel-oauth");
+  if (oauthPanel) oauthPanel.hidden = !hasOAuth;
+
+  const bearerPanel = $("px-sec-panel-bearer");
+  if (bearerPanel) bearerPanel.hidden = !hasBearer;
+
+  const host = proxyDedicatedHostname(currentProxy);
+  const missingBox = $("px-oauth-missing-host-box");
+  const resolvedBox = $("px-oauth-resolved-box");
+  if (missingBox) missingBox.hidden = Boolean(host);
+  if (resolvedBox) resolvedBox.hidden = !host;
+
+  const oauth = (currentProxy && currentProxy.oauth) || null;
+  const autoBase = host ? `https://${host}` : "";
+  const customIssuer = oauth && oauth.issuer ? oauth.issuer.trim().replace(/\/$/, "") : "";
+  const isCustomExternal = Boolean(customIssuer && autoBase && customIssuer !== autoBase && customIssuer !== `${autoBase}/mcp`);
+  const effectiveIssuer = customIssuer || autoBase;
+
+  const modeBadge = $("px-oauth-mode-badge");
+  if (modeBadge) {
+    modeBadge.className = isCustomExternal ? "badge badge-indigo" : "badge badge-emerald";
+    modeBadge.textContent = isCustomExternal ? "External OIDC" : "Built-in OAuth 2.1";
+  }
+
+  const issEl = $("px-oauth-resolved-issuer");
+  const asEl = $("px-oauth-resolved-as");
+  const prmEl = $("px-oauth-resolved-prm");
+  if (issEl) issEl.textContent = effectiveIssuer || "-";
+  if (asEl) asEl.textContent = effectiveIssuer ? `${effectiveIssuer}/.well-known/oauth-authorization-server` : "-";
+  if (prmEl) prmEl.textContent = autoBase ? `${autoBase}/.well-known/oauth-protected-resource` : "-";
+}
+
+function showProxyTokenOnce(tok) {
+  const pre = $("px-token-once");
+  if (!pre) return;
+  pre.textContent = `Save it now (shown only once):
+${tok}`;
+  pre.hidden = false;
 }
 
 async function loadProxyTokens(proxyId) {
@@ -1028,7 +1423,7 @@ async function loadProxyTokens(proxyId) {
   if (!tokens.length) {
     const li = document.createElement("li");
     li.className = "muted xs";
-    li.textContent = "No proxy API tokens issued yet.";
+    li.textContent = "No proxy API tokens yet.";
     list.appendChild(li);
     return;
   }
@@ -1037,13 +1432,33 @@ async function loadProxyTokens(proxyId) {
     li.className = "item-row";
     const main = document.createElement("div");
     main.className = "item-row-main";
-    const pref = document.createElement("code");
-    pref.textContent = `${t.prefix}…`;
+    const pref = document.createElement("strong");
+    pref.textContent = `${t.prefix}…${t.revoked_at ? " (revoked)" : ""}`;
     const meta = document.createElement("span");
     meta.className = "muted xs";
-    meta.textContent = t.revoked_at ? "revoked" : (t.expires_at ? `expires ${new Date(t.expires_at).toLocaleDateString()}` : "no expiry");
+    meta.textContent = t.expires_at ? `expires ${new Date(t.expires_at).toLocaleDateString()}` : "permanent";
     main.append(pref, meta);
+    li.appendChild(main);
+
     if (!t.revoked_at) {
+      const acts = document.createElement("div");
+      acts.className = "item-row-actions";
+
+      const rotBtn = document.createElement("button");
+      rotBtn.type = "button";
+      rotBtn.className = "btn btn-secondary btn-sm";
+      rotBtn.textContent = "Rotate";
+      rotBtn.addEventListener("click", async () => {
+        const r = await api.post(`/api/v1/proxies/${encodeURIComponent(proxyId)}/tokens/${encodeURIComponent(t.id)}/rotate`, {}, api.csrf);
+        if (r.ok && r.data && r.data.plaintext) {
+          showProxyTokenOnce(r.data.plaintext);
+          toast("Token rotated", true);
+        } else {
+          toast(errMsg(r.data, "Failed to rotate token"), false);
+        }
+        loadProxyTokens(proxyId);
+      });
+
       const revBtn = document.createElement("button");
       revBtn.type = "button";
       revBtn.className = "btn btn-danger-soft btn-sm";
@@ -1051,11 +1466,11 @@ async function loadProxyTokens(proxyId) {
       revBtn.addEventListener("click", async () => {
         const r = await api.del(`/api/v1/proxies/${encodeURIComponent(proxyId)}/tokens/${encodeURIComponent(t.id)}`, api.csrf);
         toast(r.ok ? "Token revoked" : errMsg(r.data, "Failed to revoke token"), r.ok);
-        if (r.ok) loadProxyTokens(proxyId);
+        loadProxyTokens(proxyId);
       });
-      li.append(main, revBtn);
-    } else {
-      li.append(main);
+
+      acts.append(rotBtn, revBtn);
+      li.appendChild(acts);
     }
     list.appendChild(li);
   }
@@ -1710,7 +2125,7 @@ function renderAuthMethods() {
     info.appendChild(descEl);
 
     const controls = document.createElement("div");
-    controls.className = "session-actions";
+    controls.className = "item-row-actions";
 
     const scopeSel = document.createElement("select");
     scopeSel.setAttribute("aria-label", `Applies To for ${meta.title}`);
@@ -1805,7 +2220,9 @@ function syncCustomRoutingUI() {
   const hasHost = Boolean(savedHostname);
   const recheckBtn = $("btn-probe-custom");
   if (recheckBtn) recheckBtn.hidden = !hasHost;
-  $("tunnel-conn-actions").hidden = savedTunnelProvider === "external";
+  $("tunnel-conn-actions").hidden = false;
+  $("tunnel-start").hidden = true;
+  $("tunnel-stop").hidden = true;
   const noteEl = $("custom-probe-note");
   if (noteEl && !hasHost) {
     noteEl.textContent =
@@ -2352,7 +2769,7 @@ function renderTraceList() {
 
   if (wsRequestTraces.length === 0) {
     const li = document.createElement("li");
-    li.className = "muted xs list-empty-note";
+    li.className = "txt-color-muted txt-xs py-2 px-1";
     li.textContent = "No requests captured yet. Send an MCP/OAuth request to this workspace listener.";
     list.appendChild(li);
     return;
@@ -2365,7 +2782,7 @@ function renderTraceList() {
     const top = document.createElement("div");
     top.className = "trace-row-top";
     const left = document.createElement("div");
-    left.className = "meta-row meta-row-tight";
+    left.className = "meta-row mt-0";
     const mBadge = document.createElement("span");
     mBadge.className = "badge badge-slate";
     mBadge.textContent = tr.method || "GET";
@@ -2422,7 +2839,7 @@ function renderWsLogs() {
 
   if (filtered.length === 0) {
     const li = document.createElement("li");
-    li.className = "muted xs list-empty-note";
+    li.className = "txt-color-muted txt-xs py-2 px-1";
     li.textContent = "No workspace logs matching filter.";
     list.appendChild(li);
     return;
@@ -2700,7 +3117,7 @@ function renderWsSessions(sessions) {
   list.textContent = "";
   if (!sessions.length) {
     const li = document.createElement("li");
-    li.className = "muted xs list-empty-note";
+    li.className = "txt-color-muted txt-xs py-2 px-1";
     li.textContent = "No connected AI sessions in this workspace.";
     list.appendChild(li);
     return;
@@ -2749,7 +3166,7 @@ function renderWsSessions(sessions) {
     main.append(top, sub);
 
     const actions = document.createElement("div");
-    actions.className = "session-actions";
+    actions.className = "btn-row";
 
     const delegateBtn = document.createElement("button");
     delegateBtn.type = "button";
@@ -2885,7 +3302,7 @@ function renderPlanList() {
   list.textContent = "";
   if (!allPlans.length) {
     const li = document.createElement("li");
-    li.className = "muted xs list-empty-note";
+    li.className = "txt-color-muted txt-xs py-2 px-1";
     li.textContent = "No plans created in this workspace yet. Agents can create multi-ticket sprint/milestone plans via plan.create.";
     list.appendChild(li);
     return;
@@ -2925,7 +3342,7 @@ function renderPlanList() {
     main.append(top, sub);
 
     const actions = document.createElement("div");
-    actions.className = "plan-actions";
+    actions.className = "btn-row";
 
     if (p.status === "draft" || p.status === "ready") {
       if (!p.approved) {
@@ -3892,7 +4309,7 @@ function bind() {
     closeNewProxyModal();
     toast(`Proxy "${created.title}" created`, true);
     await loadProxyHub();
-    await openProxy(created.id, "target");
+    await openProxy(created.id, "listener");
   });
 
   $("btn-back-proxy").addEventListener("click", async () => {
@@ -3945,21 +4362,44 @@ function bind() {
     }
   });
 
+  $("px-tunnel-form").provider.addEventListener("change", (e) => {
+    syncProxyTunnelProviderUI(e.target.value, true);
+  });
+  $("px-btn-probe-cf").addEventListener("click", () => {
+    probeProxyCloudflared();
+    const tun = (currentProxy && currentProxy.tunnel) || {};
+    if (tun.provider === "cloudflare" && tun.hostname) {
+      verifyProxyTunnel(false);
+    }
+  });
+
   $("px-tunnel-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     if (!currentProxy) return;
     const f = e.target;
+    const isNone = f.provider.value === "none";
     const body = {
       provider: f.provider.value,
-      hostname: f.hostname.value.trim() || null,
-      tunnel_id: f.tunnel_id.value.trim() || null,
+      hostname: isNone ? null : (f.hostname.value.trim() || null),
+      tunnel_id: isNone ? null : (f.tunnel_id.value.trim() || null),
       clear_tunnel_token: f.clear_tunnel_token.checked,
-      confirm_target_handles_auth: f.confirm_target_handles_auth.checked,
+      confirm_target_handles_auth: isNone ? false : f.confirm_target_handles_auth.checked,
     };
-    if (f.tunnel_token.value.trim()) body.tunnel_token = f.tunnel_token.value.trim();
+    if (!isNone && f.tunnel_token.value.trim()) body.tunnel_token = f.tunnel_token.value.trim();
     const res = await api.put(`/api/v1/proxies/${encodeURIComponent(currentProxy.id)}/tunnel`, body, api.csrf);
-    toast(res.ok ? "Tunnel settings saved" : errMsg(res.data, "Failed to save tunnel"), res.ok);
-    if (res.ok) await openProxy(currentProxy.id, "network", false);
+    if (!res.ok) {
+      toast(errMsg(res.data, "Failed to save tunnel"), false);
+      return;
+    }
+    const verify = res.data && res.data.verify;
+    skipNextProxyTunnelAutoVerify = Boolean(verify);
+    await openProxy(currentProxy.id, "network", false);
+    if (verify) {
+      renderProxyTunnelVerify(verify);
+      toast(`Tunnel saved · ${verify.health_detail || `DNS ${verify.dns_status}`}`, true);
+    } else {
+      toast("Tunnel settings saved", true);
+    }
   });
   $("px-btn-tunnel-start").addEventListener("click", async () => {
     if (!currentProxy) return;
@@ -3973,17 +4413,8 @@ function bind() {
     toast(res.ok ? "Proxy tunnel stopped" : errMsg(res.data, "Failed to stop tunnel"), res.ok);
     if (res.ok) await openProxy(currentProxy.id, "network", false);
   });
-  $("px-btn-tunnel-verify").addEventListener("click", async () => {
-    if (!currentProxy) return;
-    const res = await api.post(`/api/v1/proxies/${encodeURIComponent(currentProxy.id)}/tunnel/verify`, {}, api.csrf);
-    if (res.ok && res.data && res.data.verify) {
-      const v = res.data.verify;
-      $("px-tunnel-status-line").textContent = `DNS: ${v.dns_status} · Health: ${v.health_status} (${v.health_detail})`;
-      toast(`DNS ${v.dns_status}, Health ${v.health_status}`, v.reachable !== false);
-    } else {
-      toast(errMsg(res.data, "Tunnel verify failed"), false);
-    }
-  });
+  $("px-btn-tunnel-verify").addEventListener("click", () => verifyProxyTunnel(false));
+  $("px-btn-probe-custom")?.addEventListener("click", () => verifyProxyTunnel(false));
 
   $("px-cors-form").addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -3995,13 +4426,39 @@ function bind() {
     if (res.ok) await openProxy(currentProxy.id, "network", false);
   });
 
+  const runProxyTargetTest = async (customPath = "") => {
+    if (!currentProxy) return;
+    const label = customPath || "/mcp (default)";
+    $("px-test-result").textContent = `Probing upstream target (${label})…`;
+    const payload = customPath ? { path: customPath } : {};
+    const res = await api.post(`/api/v1/proxies/${encodeURIComponent(currentProxy.id)}/test-target`, payload, api.csrf);
+    if (res.ok && res.data && res.data.result) {
+      const r = res.data.result;
+      const pathWrap = $("px-test-path-wrap");
+      const pathInput = $("px-test-path-input");
+      if (r.reachable) {
+        if (pathWrap) pathWrap.hidden = true;
+        $("px-test-result").textContent = `OK · ${r.detail} (${r.probed_url}) · ${r.latency_ms}ms`;
+        toast(`Upstream reachable (${r.tested_path})`, true);
+      } else {
+        if (pathWrap) pathWrap.hidden = false;
+        if (pathInput) pathInput.focus();
+        $("px-test-result").textContent = `FAILED · ${r.detail} (${r.probed_url}) · ${r.latency_ms}ms`;
+        toast(`Target probe failed: ${r.detail}`, false);
+      }
+    } else {
+      const msg = errMsg(res.data, "Target probe failed");
+      $("px-test-result").textContent = msg;
+      toast(msg, false);
+    }
+  };
+
   $("px-target-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     if (!currentProxy) return;
     const f = e.target;
     const body = {
       target_url: f.target_url.value.trim(),
-      transport: f.transport.value,
       timeout_ms: Number(f.timeout_ms.value) || 30000,
       allow_localhost_target: f.allow_localhost_target.checked,
     };
@@ -4009,19 +4466,15 @@ function bind() {
     toast(res.ok ? "Target settings saved" : errMsg(res.data, "Failed to save target settings"), res.ok);
     if (res.ok && res.data.proxy) renderProxyDetail(res.data.proxy);
   });
-  $("px-btn-test-target").addEventListener("click", async () => {
-    if (!currentProxy) return;
-    $("px-test-result").textContent = "Probing target MCP server…";
-    const res = await api.post(`/api/v1/proxies/${encodeURIComponent(currentProxy.id)}/test-target`, {}, api.csrf);
-    if (res.ok && res.data && res.data.result) {
-      const r = res.data.result;
-      const srv = r.server_info && r.server_info.name ? ` · server: ${r.server_info.name}` : "";
-      $("px-test-result").textContent = `${r.reachable ? "OK" : "FAILED"} · ${r.detail}${srv} · ${r.latency_ms}ms`;
-      toast(r.reachable ? "Target MCP reachable" : `Target probe failed: ${r.detail}`, r.reachable);
-    } else {
-      const msg = errMsg(res.data, "Target probe failed");
-      $("px-test-result").textContent = msg;
-      toast(msg, false);
+  $("px-btn-test-target").addEventListener("click", () => runProxyTargetTest(""));
+  $("px-btn-retest-path").addEventListener("click", () => {
+    const customPath = $("px-test-path-input").value.trim();
+    runProxyTargetTest(customPath);
+  });
+  $("px-test-path-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      runProxyTargetTest(e.target.value.trim());
     }
   });
 
@@ -4060,7 +4513,7 @@ function bind() {
     e.preventDefault();
     const f = e.target;
     const method = f.method.value;
-    const applies_to = f.applies_to.value;
+    const applies_to = f.applies_to.value || "all";
     const existing = currentProxyAuthMethods.find((m) => m.method === method);
     if (existing) {
       existing.applies_to = applies_to;
@@ -4069,11 +4522,86 @@ function bind() {
       currentProxyAuthMethods.push({ method, applies_to, enabled: true });
     }
     renderProxyAuthMethods();
+    if (method === "bearer" && currentProxy) {
+      loadProxyTokens(currentProxy.id);
+    }
   });
+
   $("px-btn-save-auth").addEventListener("click", async () => {
     if (!currentProxy) return;
-    const res = await api.put(`/api/v1/proxies/${encodeURIComponent(currentProxy.id)}/auth`, { methods: currentProxyAuthMethods }, api.csrf);
-    toast(res.ok ? "Proxy auth policy saved" : errMsg(res.data, "Failed to save auth policy"), res.ok);
+    if (!currentProxyAuthMethods.length) {
+      toast("Add at least one auth method", false);
+      return;
+    }
+    const res = await api.put(
+      `/api/v1/proxies/${encodeURIComponent(currentProxy.id)}/auth`,
+      { methods: currentProxyAuthMethods },
+      api.csrf,
+    );
+    if (!res.ok) {
+      toast(errMsg(res.data, "Failed to save auth policy"), false);
+      return;
+    }
+    const autoTok = res.data && res.data.default_token && res.data.default_token.plaintext;
+    await openProxy(currentProxy.id, "auth", false);
+    if (autoTok) {
+      showProxyTokenOnce(autoTok);
+      toast("Auth policy saved & default Bearer token auto-generated", true);
+    } else {
+      toast("Proxy auth policy saved", true);
+    }
+  });
+
+  $("px-oauth-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!currentProxy) return;
+    const f = e.target;
+    const body = {
+      issuer: f.issuer.value.trim(),
+      client_id: f.client_id.value.trim() || null,
+      audience: f.audience.value.trim() || null,
+      resource: f.resource.value.trim() || null,
+    };
+    const res = await api.put(
+      `/api/v1/proxies/${encodeURIComponent(currentProxy.id)}/oauth`,
+      body,
+      api.csrf,
+    );
+    if (res.ok) {
+      toast("Proxy OAuth settings saved", true);
+      await openProxy(currentProxy.id, "auth", false);
+    } else {
+      toast(errMsg(res.data, "Failed to save OAuth settings"), false);
+    }
+  });
+
+  $("px-btn-goto-tunnel")?.addEventListener("click", () => {
+    switchProxyTab("network");
+    const tf = $("px-tunnel-form");
+    if (tf) {
+      if (tf.provider.value === "none") {
+        tf.provider.value = "cloudflare";
+        syncProxyTunnelProviderUI("cloudflare", true);
+      }
+      tf.hostname.focus();
+    }
+  });
+
+  $("px-btn-copy-oauth-issuer")?.addEventListener("click", async () => {
+    const val = $("px-oauth-resolved-issuer")?.textContent || "";
+    if (!val || val === "-") return;
+    try {
+      await navigator.clipboard.writeText(val);
+      toast("OAuth Issuer URL copied", true);
+    } catch {
+      toast("Failed to copy Issuer URL", false);
+    }
+  });
+
+  $("px-btn-delete-oauth").addEventListener("click", async () => {
+    if (!currentProxy) return;
+    const res = await api.del(`/api/v1/proxies/${encodeURIComponent(currentProxy.id)}/oauth`, api.csrf);
+    toast(res.ok ? "Reset to built-in OAuth 2.1 defaults" : errMsg(res.data, "Failed to reset OAuth"), res.ok);
     if (res.ok) await openProxy(currentProxy.id, "auth", false);
   });
 
@@ -4084,48 +4612,16 @@ function bind() {
     const body = daysRaw ? { expires_in_days: Number(daysRaw) } : {};
     const res = await api.post(`/api/v1/proxies/${encodeURIComponent(currentProxy.id)}/tokens`, body, api.csrf);
     if (res.ok && res.data && res.data.plaintext) {
-      $("px-new-token-value").textContent = res.data.plaintext;
-      $("px-new-token-box").hidden = false;
+      showProxyTokenOnce(res.data.plaintext);
       e.target.reset();
-      toast("Proxy token generated", true);
+      toast("New proxy token created", true);
       loadProxyTokens(currentProxy.id);
     } else {
-      toast(errMsg(res.data, "Failed to generate token"), false);
-    }
-  });
-  $("px-btn-copy-token").addEventListener("click", async () => {
-    const val = $("px-new-token-value").textContent;
-    if (!val) return;
-    try {
-      await navigator.clipboard.writeText(val);
-      toast("Token copied", true);
-    } catch {
-      toast("Failed to copy token", false);
+      toast(errMsg(res.data, "Failed to create token"), false);
     }
   });
 
-  $("px-oauth-form").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    if (!currentProxy) return;
-    const f = e.target;
-    const scopes = f.scopes.value.trim().split(/[\s,]+/).filter(Boolean);
-    const body = {
-      issuer: f.issuer.value.trim(),
-      client_id: f.client_id.value.trim() || null,
-      audience: f.audience.value.trim() || null,
-      resource: f.resource.value.trim() || null,
-      scopes,
-    };
-    const res = await api.put(`/api/v1/proxies/${encodeURIComponent(currentProxy.id)}/oauth`, body, api.csrf);
-    toast(res.ok ? "Proxy OAuth saved" : errMsg(res.data, "Failed to save OAuth"), res.ok);
-    if (res.ok) await openProxy(currentProxy.id, "auth", false);
-  });
-  $("px-btn-delete-oauth").addEventListener("click", async () => {
-    if (!currentProxy) return;
-    const res = await api.del(`/api/v1/proxies/${encodeURIComponent(currentProxy.id)}/oauth`, api.csrf);
-    toast(res.ok ? "Proxy OAuth removed" : errMsg(res.data, "Failed to remove OAuth"), res.ok);
-    if (res.ok) await openProxy(currentProxy.id, "auth", false);
-  });
+
 
   $("px-btn-refresh-traces").addEventListener("click", () => currentProxy && loadProxyTraces(currentProxy.id));
   $("px-btn-clear-traces").addEventListener("click", async () => {

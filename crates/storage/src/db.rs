@@ -77,6 +77,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "standalone_proxy_hub",
         sql: include_str!("migrations/0013_standalone_proxy_hub.sql"),
     },
+    Migration {
+        version: 14,
+        name: "proxy_oauth_provider",
+        sql: include_str!("migrations/0014_proxy_oauth_provider.sql"),
+    },
 ];
 
 pub struct Migration {
