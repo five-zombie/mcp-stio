@@ -1713,168 +1713,183 @@
         <header class="page-head">
           <div>
             <h1>Global Settings</h1>
-            <p class="muted">Operator account settings, session security, and instance information.</p>
+            <p class="muted">Operator account security, AI collaboration profile, and runtime instance info.</p>
           </div>
         </header>
 
-        <div class="panel-grid">
-          <article class="card">
-            <div class="card-head">
-              <h2>Operator Account</h2>
-            </div>
-            <form id="account-form" class="form-stack">
-              <label class="field">
-                <span>Display name</span>
-                <input name="display_name" required>
-              </label>
-              <div class="form-actions">
-                <button type="submit" class="btn btn-primary">Save Profile</button>
+        <div class="tabs" role="tablist">
+          <button type="button" class="tab is-active" data-settings-tab="account"><span class="ico" data-icon="shield"></span><span>Account &amp; Security</span></button>
+          <button type="button" class="tab" data-settings-tab="ai-profile"><span class="ico" data-icon="user"></span><span>AI Collaboration Profile</span></button>
+          <button type="button" class="tab" data-settings-tab="instance"><span class="ico" data-icon="cpu"></span><span>Instance &amp; Runtime</span></button>
+        </div>
+
+        <!-- SETTINGS TAB 1: ACCOUNT, PASSWORD, MFA & ACTIVE SESSIONS -->
+        <div id="settings-tab-account" class="tab-panel">
+          <div class="panel-grid">
+            <article class="card">
+              <div class="card-head">
+                <h2>Operator Account</h2>
               </div>
-            </form>
-
-            <hr class="divider">
-
-            <div class="card-head">
-              <h3>Change Password</h3>
-              <p class="muted xs">Minimum 12 characters. Sessions on other devices are revoked automatically.</p>
-            </div>
-            <form id="password-form" class="form-stack" autocomplete="off">
-              <label class="field">
-                <span>Current password</span>
-                <input name="current_password" type="password" required>
-              </label>
-              <label class="field">
-                <span>New password</span>
-                <input name="new_password" type="password" required minlength="12">
-              </label>
-              <div class="form-actions">
-                <button type="submit" class="btn btn-secondary">Update Password</button>
-              </div>
-            </form>
-
-            <hr class="divider">
-
-            <div class="card-head-row">
-              <div>
-                <h3>Two-Factor Authentication (TOTP MFA)</h3>
-                <p id="mfa-status-desc" class="muted xs">Protect dashboard sign-in with an RFC 6238 authenticator app.</p>
-              </div>
-              <span id="mfa-status-badge" class="badge">Disabled</span>
-            </div>
-
-            <div id="mfa-disabled-actions" class="form-actions">
-              <button id="mfa-enroll-btn" type="button" class="btn btn-primary">Enable TOTP MFA</button>
-            </div>
-
-            <div id="mfa-enroll-box" class="form-stack" hidden>
-              <p class="muted xs">Add this secret or URI to your authenticator app, then verify with a 6-digit code.</p>
-              <label class="field">
-                <span>Secret (Base32)</span>
-                <input id="mfa-secret-out" readonly>
-              </label>
-              <label class="field">
-                <span>otpauth URI</span>
-                <input id="mfa-uri-out" readonly>
-              </label>
-              <form id="mfa-confirm-form" class="form-stack" autocomplete="off">
+              <form id="account-form" class="form-stack">
                 <label class="field">
-                  <span>Verification code (6 digits)</span>
-                  <input name="code" required inputmode="numeric" autocomplete="one-time-code" placeholder="123456">
+                  <span>Display name</span>
+                  <input name="display_name" required>
                 </label>
                 <div class="form-actions">
-                  <button type="submit" class="btn btn-primary">Verify &amp; Activate MFA</button>
+                  <button type="submit" class="btn btn-primary">Save Profile</button>
                 </div>
               </form>
-            </div>
 
-            <div id="mfa-recovery-box" class="form-stack" hidden>
-              <p class="muted xs">Save these one-time recovery codes now. They will not be shown again.</p>
-              <pre id="mfa-recovery-list" class="code-box"></pre>
-            </div>
+              <hr class="divider">
 
-            <form id="mfa-disable-form" class="form-stack" autocomplete="off" hidden>
+              <div class="card-head">
+                <h3>Change Password</h3>
+                <p class="muted xs">Minimum 12 characters. Sessions on other devices are revoked automatically.</p>
+              </div>
+              <form id="password-form" class="form-stack" autocomplete="off">
+                <label class="field">
+                  <span>Current password</span>
+                  <input name="current_password" type="password" required>
+                </label>
+                <label class="field">
+                  <span>New password</span>
+                  <input name="new_password" type="password" required minlength="12">
+                </label>
+                <div class="form-actions">
+                  <button type="submit" class="btn btn-secondary">Update Password</button>
+                </div>
+              </form>
+            </article>
+
+            <div class="stack-col">
+              <article class="card">
+                <div class="card-head-row">
+                  <div>
+                    <h2>Two-Factor Authentication (TOTP MFA)</h2>
+                    <p id="mfa-status-desc" class="muted xs">Protect dashboard sign-in with an RFC 6238 authenticator app.</p>
+                  </div>
+                  <span id="mfa-status-badge" class="badge">Disabled</span>
+                </div>
+
+                <div id="mfa-disabled-actions" class="form-actions">
+                  <button id="mfa-enroll-btn" type="button" class="btn btn-primary">Enable TOTP MFA</button>
+                </div>
+
+                <div id="mfa-enroll-box" class="form-stack" hidden>
+                  <p class="muted xs">Add this secret or URI to your authenticator app, then verify with a 6-digit code.</p>
+                  <label class="field">
+                    <span>Secret (Base32)</span>
+                    <input id="mfa-secret-out" readonly>
+                  </label>
+                  <label class="field">
+                    <span>otpauth URI</span>
+                    <input id="mfa-uri-out" readonly>
+                  </label>
+                  <form id="mfa-confirm-form" class="form-stack" autocomplete="off">
+                    <label class="field">
+                      <span>Verification code (6 digits)</span>
+                      <input name="code" required inputmode="numeric" autocomplete="one-time-code" placeholder="123456">
+                    </label>
+                    <div class="form-actions">
+                      <button type="submit" class="btn btn-primary">Verify &amp; Activate MFA</button>
+                    </div>
+                  </form>
+                </div>
+
+                <div id="mfa-recovery-box" class="form-stack" hidden>
+                  <p class="muted xs">Save these one-time recovery codes now. They will not be shown again.</p>
+                  <pre id="mfa-recovery-list" class="code-box"></pre>
+                </div>
+
+                <form id="mfa-disable-form" class="form-stack" autocomplete="off" hidden>
+                  <label class="field">
+                    <span>Current password</span>
+                    <input name="current_password" type="password" required>
+                  </label>
+                  <label class="field">
+                    <span>Authenticator code (or recovery code)</span>
+                    <input name="otp" required autocomplete="one-time-code" placeholder="123456 or XXXX-XXXX">
+                  </label>
+                  <div class="form-actions">
+                    <button type="submit" class="btn btn-danger-soft">Disable MFA</button>
+                  </div>
+                </form>
+              </article>
+
+              <article class="card">
+                <div class="card-head-row">
+                  <div>
+                    <h2>Active Sessions</h2>
+                    <p class="muted xs">Browser sessions that are currently authenticated.</p>
+                  </div>
+                  <button id="logout-all" type="button" class="btn btn-danger-soft btn-sm">Logout All</button>
+                </div>
+                <ul id="session-list" class="item-list"></ul>
+              </article>
+            </div>
+          </div>
+        </div>
+
+        <!-- SETTINGS TAB 2: GLOBAL USER PROFILE (AI COLLABORATION) -->
+        <div id="settings-tab-ai-profile" class="tab-panel" hidden>
+          <article class="card">
+            <div class="card-head">
+              <h2>Global User Profile (AI Collaboration)</h2>
+              <p class="muted xs">Stored once in SQLite across all workspaces (never committed to Git repos).</p>
+            </div>
+            <form id="user-profile-form" class="form-stack">
+              <div class="form-row">
+                <label class="field">
+                  <span>Role</span>
+                  <input name="role" required placeholder="solo_dev, tech_lead, team_engineer">
+                </label>
+                <label class="field">
+                  <span>Engineering Maturity</span>
+                  <input name="engineering_maturity" placeholder="e.g. senior_systems">
+                </label>
+              </div>
+              <div class="form-row-3">
+                <label class="field">
+                  <span>Autonomy Level</span>
+                  <select name="autonomy_level">
+                    <option value="execute_first">execute_first</option>
+                    <option value="ask_on_architecture">ask_on_architecture</option>
+                    <option value="strict_gate">strict_gate</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Trade-off Bias</span>
+                  <input name="tradeoff_bias" placeholder="pragmatic_value_first">
+                </label>
+                <label class="field">
+                  <span>Pushback Level</span>
+                  <input name="pushback_level" placeholder="sparring_partner">
+                </label>
+              </div>
               <label class="field">
-                <span>Current password</span>
-                <input name="current_password" type="password" required>
+                <span>Communication Style</span>
+                <input name="communication_style" placeholder="concise_direct">
               </label>
               <label class="field">
-                <span>Authenticator code (or recovery code)</span>
-                <input name="otp" required autocomplete="one-time-code" placeholder="123456 or XXXX-XXXX">
+                <span>Negative Constraints (one per line)</span>
+                <textarea name="negative_constraints" rows="3" placeholder="Do not add abstractions for single use&#10;Do not keep legacy backward-compat in dev"></textarea>
               </label>
               <div class="form-actions">
-                <button type="submit" class="btn btn-danger-soft">Disable MFA</button>
+                <button type="submit" class="btn btn-primary">Save User Profile</button>
               </div>
             </form>
           </article>
+        </div>
 
-          <div class="stack-col">
-            <article class="card">
-              <div class="card-head">
-                <h2>Global User Profile (AI Collaboration)</h2>
-                <p class="muted xs">Stored once in SQLite across all workspaces (never committed to Git repos).</p>
-              </div>
-              <form id="user-profile-form" class="form-stack">
-                <div class="form-row">
-                  <label class="field">
-                    <span>Role</span>
-                    <input name="role" required placeholder="solo_dev, tech_lead, team_engineer">
-                  </label>
-                  <label class="field">
-                    <span>Engineering Maturity</span>
-                    <input name="engineering_maturity" placeholder="e.g. senior_systems">
-                  </label>
-                </div>
-                <div class="form-row-3">
-                  <label class="field">
-                    <span>Autonomy Level</span>
-                    <select name="autonomy_level">
-                      <option value="execute_first">execute_first</option>
-                      <option value="ask_on_architecture">ask_on_architecture</option>
-                      <option value="strict_gate">strict_gate</option>
-                    </select>
-                  </label>
-                  <label class="field">
-                    <span>Trade-off Bias</span>
-                    <input name="tradeoff_bias" placeholder="pragmatic_value_first">
-                  </label>
-                  <label class="field">
-                    <span>Pushback Level</span>
-                    <input name="pushback_level" placeholder="sparring_partner">
-                  </label>
-                </div>
-                <label class="field">
-                  <span>Communication Style</span>
-                  <input name="communication_style" placeholder="concise_direct">
-                </label>
-                <label class="field">
-                  <span>Negative Constraints (one per line)</span>
-                  <textarea name="negative_constraints" rows="3" placeholder="Do not add abstractions for single use&#10;Do not keep legacy backward-compat in dev"></textarea>
-                </label>
-                <div class="form-actions">
-                  <button type="submit" class="btn btn-primary">Save User Profile</button>
-                </div>
-              </form>
-            </article>
-
-            <article class="card">
-              <div class="card-head-row">
-                <div>
-                  <h2>Active Sessions</h2>
-                  <p class="muted xs">Browser sessions that are currently authenticated.</p>
-                </div>
-                <button id="logout-all" type="button" class="btn btn-danger-soft btn-sm">Logout All</button>
-              </div>
-              <ul id="session-list" class="item-list"></ul>
-            </article>
-
-            <article class="card">
-              <div class="card-head">
-                <h2>Instance Info</h2>
-                <p class="muted xs">Global runtime configuration (read-only).</p>
-              </div>
-              <dl id="settings" class="kv-list"></dl>
-            </article>
-          </div>
+        <!-- SETTINGS TAB 3: INSTANCE & RUNTIME INFO -->
+        <div id="settings-tab-instance" class="tab-panel" hidden>
+          <article class="card">
+            <div class="card-head">
+              <h2>Instance Info</h2>
+              <p class="muted xs">Global runtime configuration (read-only).</p>
+            </div>
+            <dl id="settings" class="kv-list"></dl>
+          </article>
         </div>
       </section>
     </main>

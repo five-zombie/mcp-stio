@@ -4021,6 +4021,20 @@ function bind() {
     btn.addEventListener("click", () => switchTab(btn.getAttribute("data-tab")));
   }
 
+  // Global settings sub-tabs
+  for (const btn of document.querySelectorAll("[data-settings-tab]")) {
+    btn.addEventListener("click", () => {
+      const target = btn.getAttribute("data-settings-tab");
+      for (const b of document.querySelectorAll("[data-settings-tab]")) {
+        b.classList.toggle("is-active", b.getAttribute("data-settings-tab") === target);
+      }
+      for (const t of ["account", "ai-profile", "instance"]) {
+        const panel = $(`settings-tab-${t}`);
+        if (panel) panel.hidden = t !== target;
+      }
+    });
+  }
+
   $("btn-back-ws").addEventListener("click", () => {
     selectedWsId = null;
     navigate("workspaces");
