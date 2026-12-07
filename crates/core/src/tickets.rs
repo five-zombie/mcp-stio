@@ -10,9 +10,41 @@ use serde_json::{Value, json};
 /// Hard lifetime limit for a `virtual:write` session (`buffer.open`): max 3 minutes (D28).
 pub const MAX_VIRTUAL_SESSION_TTL_MS: i64 = 180_000;
 
+/// Lead Planner review window before an `emergency`-urgency request auto-escalates: 1 minute (D40).
+pub const EMERGENCY_REVIEW_WINDOW_MS: i64 = 60_000;
+
+/// Maximum active `emergency` tickets (pending escalation or escalated) per creator session (D40).
+pub const MAX_ACTIVE_EMERGENCY_PER_SESSION: u32 = 5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RequestUrgency {
+    Normal,
+    Emergency,
+}
+
+impl RequestUrgency {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RequestUrgency::Normal => "normal",
+            RequestUrgency::Emergency => "emergency",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<RequestUrgency> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "normal" => Some(RequestUrgency::Normal),
+            "emergency" => Some(RequestUrgency::Emergency),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TicketState {
     Open,
+    Requested,
+    Emergency,
     Claimed,
     InProgress,
     Review,
@@ -27,6 +59,8 @@ impl TicketState {
     pub fn as_str(self) -> &'static str {
         match self {
             TicketState::Open => "open",
+            TicketState::Requested => "requested",
+            TicketState::Emergency => "emergency",
             TicketState::Claimed => "claimed",
             TicketState::InProgress => "in_progress",
             TicketState::Review => "review",
@@ -41,6 +75,8 @@ impl TicketState {
     pub fn parse(s: &str) -> Option<TicketState> {
         Some(match s {
             "open" => TicketState::Open,
+            "requested" => TicketState::Requested,
+            "emergency" => TicketState::Emergency,
             "claimed" => TicketState::Claimed,
             "in_progress" => TicketState::InProgress,
             "review" => TicketState::Review,
@@ -93,7 +129,15 @@ pub fn can_transition(from: TicketState, to: TicketState, actor: Actor) -> bool 
         | (Pending, Claimed)
         | (Pending, InProgress)
         | (Pending, Open)
-        | (Pending, Cancelled) => true,
+        | (Pending, Cancelled)
+        // Worker bug request & emergency lifecycle (D40).
+        | (Requested, Open)
+        | (Requested, Cancelled)
+        | (Emergency, Claimed)
+        | (Emergency, Open)
+        | (Emergency, Cancelled) => true,
+        // Automatic promotion to `emergency` by system janitor after 1-minute review window (D40).
+        (Requested, Emergency) => actor == Actor::System,
         // Automatic `pending` when a virtual session expires or on reference cascade (D28).
         (Open, Pending) | (Claimed, Pending) | (InProgress, Pending) | (Blocked, Pending) => {
             actor == Actor::System
@@ -143,6 +187,9 @@ pub enum NoticeKind {
     UnfinishedSet,
     ConflictEscalation,
     OperatorNote,
+    TicketRequested,
+    TicketEmergency,
+    TicketRequestRejected,
 }
 
 impl NoticeKind {
@@ -153,6 +200,9 @@ impl NoticeKind {
             NoticeKind::UnfinishedSet => "unfinished_set",
             NoticeKind::ConflictEscalation => "conflict_escalation",
             NoticeKind::OperatorNote => "operator_note",
+            NoticeKind::TicketRequested => "ticket_requested",
+            NoticeKind::TicketEmergency => "ticket_emergency",
+            NoticeKind::TicketRequestRejected => "ticket_request_rejected",
         }
     }
 }
@@ -229,6 +279,8 @@ pub fn plan_propagation(
             TicketState::Claimed
             | TicketState::InProgress
             | TicketState::Open
+            | TicketState::Requested
+            | TicketState::Emergency
             | TicketState::Blocked
             | TicketState::Pending
             | TicketState::Unfinished => {
@@ -1184,6 +1236,90 @@ mod tests {
                 None
             ),
             Err(ManifestError::ConflictingFileOps { .. })
+        ));
+    }
+
+    #[test]
+    fn f22_request_and_emergency_state_transitions() {
+        assert_eq!(
+            RequestUrgency::parse("NORMAL"),
+            Some(RequestUrgency::Normal)
+        );
+        assert_eq!(
+            RequestUrgency::parse("emergency"),
+            Some(RequestUrgency::Emergency)
+        );
+        assert_eq!(RequestUrgency::parse("urgent"), None);
+        assert_eq!(EMERGENCY_REVIEW_WINDOW_MS, 60_000);
+        assert_eq!(MAX_ACTIVE_EMERGENCY_PER_SESSION, 5);
+
+        assert_eq!(
+            TicketState::parse("requested"),
+            Some(TicketState::Requested)
+        );
+        assert_eq!(
+            TicketState::parse("emergency"),
+            Some(TicketState::Emergency)
+        );
+        assert!(!TicketState::Requested.allows_work());
+        assert!(!TicketState::Emergency.allows_work());
+
+        // Requested -> Emergency is system-only (1-minute janitor escalation)
+        assert!(can_transition(
+            TicketState::Requested,
+            TicketState::Emergency,
+            Actor::System
+        ));
+        assert!(!can_transition(
+            TicketState::Requested,
+            TicketState::Emergency,
+            Actor::Agent
+        ));
+
+        // Review / claim / cancel transitions
+        assert!(can_transition(
+            TicketState::Requested,
+            TicketState::Open,
+            Actor::Agent
+        ));
+        assert!(can_transition(
+            TicketState::Requested,
+            TicketState::Cancelled,
+            Actor::Agent
+        ));
+        assert!(!can_transition(
+            TicketState::Requested,
+            TicketState::Claimed,
+            Actor::Agent
+        ));
+        assert!(can_transition(
+            TicketState::Emergency,
+            TicketState::Claimed,
+            Actor::Agent
+        ));
+        assert!(can_transition(
+            TicketState::Emergency,
+            TicketState::Open,
+            Actor::Agent
+        ));
+
+        // Contract propagation covers Requested and Emergency tickets
+        let refs = vec![RefRow {
+            ticket_id: "t_req".into(),
+            ref_ticket_id: "t_upstream".into(),
+            symbol: "foo".into(),
+            baseline_version: 1,
+            consumer_state: TicketState::Requested,
+        }];
+        let mut actions = plan_propagation("t_upstream", "foo", 2, &refs, &[]);
+        assert_eq!(actions.len(), 1);
+        assert!(matches!(
+            actions.pop(),
+            Some(PropagationAction::Notify {
+                ticket_id,
+                kind: NoticeKind::PlanChanged,
+                ..
+            }) if ticket_id == "t_req"
         ));
     }
 }

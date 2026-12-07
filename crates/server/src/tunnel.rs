@@ -228,11 +228,16 @@ impl TunnelSupervisor {
             (ws, cfg, tok)
         };
 
-        // Hard rule: a workspace with `auth: none` may not be exposed publicly.
-        if ws.auth_mode == "none" {
+        // Hard rule: a workspace must have at least one public-capable auth method (bearer/oauth).
+        let allows_public = {
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            mcp_studio_storage::auth::workspace_allows_public_auth(conn.conn(), workspace_id)
+                .unwrap_or(false)
+        };
+        if !allows_public {
             return Err(TunnelActionError::new(
                 "public_requires_auth",
-                "a workspace with auth_mode 'none' cannot be exposed publicly; enable bearer or oauth",
+                "a workspace with no public-capable auth method (bearer/oauth) cannot be exposed publicly",
             ));
         }
 

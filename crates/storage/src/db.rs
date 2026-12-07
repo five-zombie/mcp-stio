@@ -9,7 +9,7 @@ use std::path::Path;
 
 use rusqlite::Connection;
 
-pub const SCHEMA_EPOCH: &str = "v1-clean";
+pub const SCHEMA_EPOCH: &str = "v1-clean-2";
 
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -61,6 +61,16 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 10,
         name: "durable_queue_and_memory",
         sql: include_str!("migrations/0010_durable_queue_and_memory.sql"),
+    },
+    Migration {
+        version: 11,
+        name: "user_profile",
+        sql: include_str!("migrations/0011_user_profile.sql"),
+    },
+    Migration {
+        version: 12,
+        name: "workspace_auth_methods",
+        sql: include_str!("migrations/0012_workspace_auth_methods.sql"),
     },
 ];
 
@@ -862,6 +872,34 @@ mod tests {
         let err = migrate(&db, &db_path, &backup_dir, 20).unwrap_err();
         assert!(matches!(err, DbError::LegacySchemaEpoch(_)));
         assert!(err.to_string().contains("--reset-dev-db"));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn f22_rejects_v1_clean_epoch_with_reset_instruction() {
+        let dir = temp_dir("v1_clean_epoch");
+        let db_path = dir.join("old_v1_clean.db");
+        let backup_dir = dir.join("backups");
+
+        let db = Db::open(&db_path).unwrap();
+        db.exec(
+            "CREATE TABLE schema_migrations (
+                 version     INTEGER PRIMARY KEY,
+                 name        TEXT NOT NULL,
+                 applied_at  INTEGER NOT NULL
+             );
+             CREATE TABLE app_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO app_meta (key, value) VALUES ('schema_epoch', 'v1-clean');
+             INSERT INTO schema_migrations (version, name, applied_at) VALUES (10, 'durable_queue_and_memory', 1);",
+        )
+        .unwrap();
+
+        let err = migrate(&db, &db_path, &backup_dir, 20).unwrap_err();
+        assert!(matches!(err, DbError::LegacySchemaEpoch(_)));
+        let msg = err.to_string();
+        assert!(msg.contains("v1-clean-2"), "{msg}");
+        assert!(msg.contains("--reset-dev-db"), "{msg}");
 
         std::fs::remove_dir_all(&dir).ok();
     }

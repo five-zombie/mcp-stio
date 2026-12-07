@@ -316,6 +316,7 @@
 
         <div class="tabs" role="tablist">
           <button type="button" class="tab is-active" data-tab="listener"><span class="ico" data-icon="sliders"></span><span>Listener &amp; Path</span></button>
+          <button type="button" class="tab" data-tab="profile"><span class="ico" data-icon="shield"></span><span>Profile &amp; Principles</span></button>
           <button type="button" class="tab" data-tab="sessions"><span class="ico" data-icon="user"></span><span>Sessions</span><span id="ws-tab-sessions-count" class="badge badge-slate">0</span></button>
           <button type="button" class="tab" data-tab="tickets"><span class="ico" data-icon="list"></span><span>Tickets</span></button>
           <button type="button" class="tab" data-tab="security"><span class="ico" data-icon="key"></span><span>Security &amp; Tokens</span></button>
@@ -408,6 +409,140 @@
           </article>
         </div>
 
+        <!-- TAB PROFILE: PROJECT PROFILE & PRINCIPLES CONSTITUTION (F23 / D41) -->
+        <div id="tab-profile" class="tab-panel" hidden>
+          <article class="card">
+            <div class="card-head-row">
+              <div>
+                <h2>Project Profile &amp; Principles Constitution</h2>
+                <p class="muted xs">Stored in <code>.knowledges/project-profile.md</code> (Tier 0) and injected automatically into every AI session.</p>
+              </div>
+              <div class="session-actions">
+                <span id="ws-profile-audit-badge" class="badge badge-slate">Audit: OK</span>
+                <button id="btn-ws-audit-done" type="button" class="btn btn-secondary btn-sm">Mark Audit Done</button>
+              </div>
+            </div>
+
+            <form id="ws-profile-form" class="form-stack">
+              <div class="form-row-3">
+                <label class="field">
+                  <span>Project Type</span>
+                  <input name="project_type" required placeholder="backend_service, cli, game, web_app">
+                </label>
+                <label class="field">
+                  <span>Lifecycle Phase</span>
+                  <select name="phase">
+                    <option value="prototype">prototype</option>
+                    <option value="dev">dev</option>
+                    <option value="production">production</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Stack Familiarity</span>
+                  <input name="stack_familiarity" required placeholder="beginner, intermediate, expert">
+                </label>
+              </div>
+
+              <div class="field">
+                <span>Engineering Principles (Multi-Select Constitution)</span>
+                <div id="ws-profile-principles" class="chip-grid">
+                  <label class="checkbox-inline xs"><input type="checkbox" value="KISS"><span>KISS</span></label>
+                  <label class="checkbox-inline xs"><input type="checkbox" value="YAGNI"><span>YAGNI</span></label>
+                  <label class="checkbox-inline xs"><input type="checkbox" value="SRP"><span>SRP</span></label>
+                  <label class="checkbox-inline xs"><input type="checkbox" value="Zero-Unwrap"><span>Zero-Unwrap</span></label>
+                  <label class="checkbox-inline xs"><input type="checkbox" value="Fail-Fast"><span>Fail-Fast</span></label>
+                  <label class="checkbox-inline xs"><input type="checkbox" value="Data-Oriented"><span>Data-Oriented</span></label>
+                  <label class="checkbox-inline xs"><input type="checkbox" value="Security-First"><span>Security-First</span></label>
+                  <label class="checkbox-inline xs"><input type="checkbox" value="DRY"><span>DRY</span></label>
+                </div>
+              </div>
+
+              <label class="field">
+                <span>Extra / Custom Principles (comma-separated, optional)</span>
+                <input name="extra_principles" placeholder="e.g. Offline-First, Zero-CDN">
+              </label>
+
+              <div class="form-row-3">
+                <label class="field">
+                  <span>Audit Cadence</span>
+                  <select name="audit_cadence">
+                    <option value="every_change">every_change</option>
+                    <option value="every_n_turns">every_n_turns</option>
+                    <option value="per_feature">per_feature</option>
+                    <option value="per_release">per_release</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Every N Changes</span>
+                  <input name="audit_every_n" type="number" min="1" max="100" value="5">
+                </label>
+                <label class="field">
+                  <span>Definition of Done Preset</span>
+                  <select name="dod_preset">
+                    <option value="prototype">prototype</option>
+                    <option value="strict_dev">strict_dev</option>
+                    <option value="custom">custom</option>
+                  </select>
+                </label>
+              </div>
+
+              <div class="form-row">
+                <label class="field">
+                  <span>Audit Skills Source</span>
+                  <input name="audit_skills_source" placeholder="https://github.com/rachmanzz/skills">
+                </label>
+                <label class="field">
+                  <span>Selected Audit Skills (comma-separated)</span>
+                  <input name="audit_skills" placeholder="architecture-and-config-hygiene, resilience-and-error-handling">
+                </label>
+              </div>
+
+              <label class="field">
+                <span>Vision &amp; Core Flow</span>
+                <textarea name="vision" rows="2" placeholder="What are you building and how does the core workflow run?"></textarea>
+              </label>
+
+              <div class="form-row">
+                <label class="field">
+                  <span>v1 Target</span>
+                  <input name="v1_target" placeholder="What does a successful v1 look like?">
+                </label>
+                <label class="field">
+                  <span>Future Potential (Keep Door Open)</span>
+                  <input name="future_potential" placeholder="Expansions to keep possible without building yet">
+                </label>
+              </div>
+
+              <div class="form-row">
+                <label class="field">
+                  <span>Hard Constraints (one per line)</span>
+                  <textarea name="hard_constraints" rows="3" placeholder="Single binary&#10;Zero CDN"></textarea>
+                </label>
+                <label class="field">
+                  <span>Non-Goals (one per line)</span>
+                  <textarea name="non_goals" rows="3" placeholder="Cloud SaaS billing"></textarea>
+                </label>
+              </div>
+
+              <label class="field">
+                <span>Definition of Done Checklist (one per line)</span>
+                <textarea name="dod_items" rows="3" placeholder="Formatted cleanly&#10;Lint-clean&#10;Tests pass"></textarea>
+              </label>
+
+              <div class="form-actions">
+                <button type="submit" class="btn btn-primary">Save Project Profile</button>
+              </div>
+            </form>
+
+            <hr class="divider">
+            <div class="card-head">
+              <h3>Active Compact Constitution Digest</h3>
+              <p class="muted xs">Automatically injected into MCP <code>initialize.instructions</code> and <code>mcp-studio://profile/active</code>.</p>
+            </div>
+            <pre id="ws-profile-digest" class="code-box">Not configured yet.</pre>
+          </article>
+        </div>
+
         <!-- TAB TICKETS: PLANS, MILESTONES, TASK BOARD & OPERATOR NOTES (D27–D32) -->
         <div id="tab-tickets" class="tab-panel" hidden>
           <article class="card card-mb">
@@ -447,6 +582,8 @@
                   <span>Filter Status</span>
                   <select id="ticket-filter-state">
                     <option value="all">All</option>
+                    <option value="requested">Requested</option>
+                    <option value="emergency">Emergency</option>
                     <option value="open">Open</option>
                     <option value="claimed">Claimed</option>
                     <option value="in_progress">In Progress</option>
@@ -490,6 +627,26 @@
                   </div>
                 </div>
                 <p id="td-desc" class="muted xs"></p>
+
+                <div id="td-request-panel" class="detail-group" hidden>
+                  <div class="meta-row xs">
+                    <strong class="xs">Worker Bug Request &amp; Ownership</strong>
+                    <span id="td-req-urgency" class="badge badge-slate">normal</span>
+                    <span id="td-req-countdown" class="badge badge-amber" hidden></span>
+                  </div>
+                  <div class="meta-row xs muted">
+                    <span id="td-req-creator"></span>
+                    <span id="td-req-blocked" hidden></span>
+                  </div>
+                  <p id="td-req-reason" class="xs"></p>
+                  <pre id="td-req-evidence" class="code-box xs" hidden></pre>
+                  <div id="td-req-actions" class="btn-row">
+                    <button id="btn-td-approve-creator" type="button" class="btn btn-primary btn-sm" hidden>Approve (Creator Only)</button>
+                    <button id="btn-td-approve-open" type="button" class="btn btn-ghost btn-sm" hidden>Approve (Open to Others)</button>
+                    <button id="btn-td-reject-request" type="button" class="btn btn-danger btn-sm" hidden>Reject Request</button>
+                    <button id="btn-td-release-ownership" type="button" class="btn btn-ghost btn-sm" hidden>Release Ownership</button>
+                  </div>
+                </div>
 
                 <div class="detail-group">
                   <strong class="xs">Target Files Manifest</strong>
@@ -566,24 +723,30 @@
         <!-- TAB 2: SECURITY & TOKENS -->
         <div id="tab-security" class="tab-panel" hidden>
           <article class="card">
-            <div class="card-head">
-              <h2>MCP Authentication</h2>
-              <p class="muted xs">Choose the workspace authentication method; the configuration form below adjusts automatically to the selected mode.</p>
-            </div>
-            <form id="auth-form" class="form-stack">
-              <label class="field">
-                <span>Auth Mode</span>
-                <select name="mode">
-                  <option value="bearer">bearer — API Token</option>
-                  <option id="auth-opt-oauth" value="oauth" hidden disabled>oauth — JWT / OIDC JWKS</option>
-                  <option value="none">none — Loopback only</option>
-                </select>
-              </label>
-              <p id="auth-oauth-hint" class="muted xs">The <code>oauth</code> option appears automatically once a domain/tunnel is configured and DNS resolves (<code>active</code>) in the <strong>Hostname, Tunnel &amp; CORS</strong> tab.</p>
-              <div class="form-actions">
-                <button id="btn-save-auth-mode" type="submit" class="btn btn-primary">Save Mode</button>
+            <div class="card-head-row">
+              <div>
+                <h2>MCP Authentication</h2>
+                <p class="muted xs">Combine multiple auth methods (e.g. Bearer API Tokens + OAuth2/OIDC) and scope each method to All, Local Only, or Public Only.</p>
               </div>
-            </form>
+              <div class="session-actions">
+                <select id="add-auth-select" aria-label="Authentication method to add">
+                  <option value="bearer">Bearer API Tokens</option>
+                  <option id="auth-opt-oauth" value="oauth">OAuth2 / OIDC Provider</option>
+                  <option value="none">No Auth (Loopback Only)</option>
+                </select>
+                <button id="btn-add-auth" type="button" class="btn btn-secondary btn-sm">
+                  <span class="ico" data-icon="plus"></span>
+                  <span>+ Add Auth</span>
+                </button>
+              </div>
+            </div>
+            <div id="auth-form" class="form-stack">
+              <ul id="auth-methods-list" class="item-list"></ul>
+              <p id="auth-oauth-hint" class="muted xs">OAuth2 / OIDC requires a resolved domain/tunnel (<code>active</code>) in the <strong>Hostname, Tunnel &amp; CORS</strong> tab before saving new OAuth endpoints.</p>
+              <div class="form-actions">
+                <button id="btn-save-auth-mode" type="button" class="btn btn-primary">Save Auth Methods</button>
+              </div>
+            </div>
 
             <hr class="divider">
 
@@ -1178,6 +1341,54 @@
           </article>
 
           <div class="stack-col">
+            <article class="card">
+              <div class="card-head">
+                <h2>Global User Profile (AI Collaboration)</h2>
+                <p class="muted xs">Stored once in SQLite across all workspaces (never committed to Git repos).</p>
+              </div>
+              <form id="user-profile-form" class="form-stack">
+                <div class="form-row">
+                  <label class="field">
+                    <span>Role</span>
+                    <input name="role" required placeholder="solo_dev, tech_lead, team_engineer">
+                  </label>
+                  <label class="field">
+                    <span>Engineering Maturity</span>
+                    <input name="engineering_maturity" placeholder="e.g. senior_systems">
+                  </label>
+                </div>
+                <div class="form-row-3">
+                  <label class="field">
+                    <span>Autonomy Level</span>
+                    <select name="autonomy_level">
+                      <option value="execute_first">execute_first</option>
+                      <option value="ask_on_architecture">ask_on_architecture</option>
+                      <option value="strict_gate">strict_gate</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>Trade-off Bias</span>
+                    <input name="tradeoff_bias" placeholder="pragmatic_value_first">
+                  </label>
+                  <label class="field">
+                    <span>Pushback Level</span>
+                    <input name="pushback_level" placeholder="sparring_partner">
+                  </label>
+                </div>
+                <label class="field">
+                  <span>Communication Style</span>
+                  <input name="communication_style" placeholder="concise_direct">
+                </label>
+                <label class="field">
+                  <span>Negative Constraints (one per line)</span>
+                  <textarea name="negative_constraints" rows="3" placeholder="Do not add abstractions for single use&#10;Do not keep legacy backward-compat in dev"></textarea>
+                </label>
+                <div class="form-actions">
+                  <button type="submit" class="btn btn-primary">Save User Profile</button>
+                </div>
+              </form>
+            </article>
+
             <article class="card">
               <div class="card-head-row">
                 <div>

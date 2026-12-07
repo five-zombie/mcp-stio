@@ -352,6 +352,9 @@ async fn run(cfg: config::Config, env: EnvLookup) {
             "initial setup open — enter the setup token in the dashboard",
             &[field("setup_token", &t)],
         );
+        let use_color = std::io::IsTerminal::is_terminal(&std::io::stderr())
+            && std::env::var_os("NO_COLOR").is_none();
+        eprintln!("\n{}\n", format_setup_token_block(&t, use_color));
         Some(t)
     } else {
         None
@@ -373,7 +376,7 @@ async fn run(cfg: config::Config, env: EnvLookup) {
     // expired leases, transition expired virtual sessions to `pending` (freezing their buffers),
     // and purge expired open/blocked/cancelled tickets with audit.
     {
-        let rt_janitor = state.runtime.clone();
+        let st_janitor = state.clone();
         let log_janitor = logger.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
@@ -384,8 +387,34 @@ async fn run(cfg: config::Config, env: EnvLookup) {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_millis() as i64)
                     .unwrap_or(0);
-                if let Err(e) = rt_janitor.run_janitor_tick(now) {
-                    log_janitor.warn("background janitor tick failed", &[field("error", &e)]);
+                match st_janitor.runtime.run_janitor_tick_with_events(now) {
+                    Ok((_, _, escalated)) => {
+                        for (ws_id, tid, creator_sid) in escalated {
+                            let ev_payload = serde_json::json!({
+                                "workspace_id": ws_id,
+                                "ticket_id": tid,
+                                "created_by_session_id": creator_sid,
+                                "reason": "lead_review_timeout_60s",
+                                "escalated_at": now,
+                            })
+                            .to_string();
+                            st_janitor
+                                .control
+                                .publish_event("ticket.emergency", ev_payload.clone());
+                            st_janitor
+                                .control
+                                .publish_event("ticket.updated", ev_payload.clone());
+                            crate::observability::dispatch_webhooks_for_event(
+                                &st_janitor,
+                                Some(ws_id.as_str()),
+                                "ticket.emergency",
+                                ev_payload,
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        log_janitor.warn("background janitor tick failed", &[field("error", &e)]);
+                    }
                 }
             }
         });
@@ -1174,9 +1203,69 @@ fn run_replication_apply_cli(
     }
 }
 
+fn format_setup_token_block(token: &str, color: bool) -> String {
+    let title = "KEY ACCESS (INITIAL SETUP)";
+    let token_len = token.chars().count();
+    let inner_width = token_len.max(title.chars().count()).max(44) + 4;
+    let bar = "─".repeat(inner_width);
+    let centered_title = format!("{title:^inner_width$}");
+    let padded_token = format!("  {token:<width$}  ", width = inner_width - 4);
+
+    if color {
+        format!(
+            "\x1b[36m╭{bar}╮\x1b[0m\n\
+             \x1b[36m│\x1b[1;33m{centered_title}\x1b[0;36m│\x1b[0m\n\
+             \x1b[36m├{bar}┤\x1b[0m\n\
+             \x1b[36m│\x1b[1;92m{padded_token}\x1b[0;36m│\x1b[0m\n\
+             \x1b[36m╰{bar}╯\x1b[0m"
+        )
+    } else {
+        format!(
+            "╭{bar}╮\n\
+             │{centered_title}│\n\
+             ├{bar}┤\n\
+             │{padded_token}│\n\
+             ╰{bar}╯"
+        )
+    }
+}
+
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_setup_token_block;
+
+    #[test]
+    fn setup_token_block_renders_aligned_box_and_token() {
+        let token = "964935aed95642a52539da103832027ca211ada9ff2c39872692845a8bf91cd8";
+        let rendered = format_setup_token_block(token, false);
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(lines.len(), 5);
+
+        let expected_width = lines[0].chars().count();
+        assert_eq!(expected_width, 70);
+        for line in &lines {
+            assert_eq!(line.chars().count(), expected_width);
+        }
+        assert!(lines[0].starts_with('╭') && lines[0].ends_with('╮'));
+        assert!(lines[1].contains("KEY ACCESS (INITIAL SETUP)"));
+        assert!(lines[2].starts_with('├') && lines[2].ends_with('┤'));
+        assert_eq!(lines[3], format!("│  {token}  │"));
+        assert!(lines[4].starts_with('╰') && lines[4].ends_with('╯'));
+    }
+
+    #[test]
+    fn setup_token_block_color_mode_includes_ansi_sequences() {
+        let token = "abcd1234";
+        let rendered = format_setup_token_block(token, true);
+        assert!(rendered.contains("\x1b[36m"));
+        assert!(rendered.contains("\x1b[1;92m"));
+        assert!(rendered.contains(token));
+    }
 }

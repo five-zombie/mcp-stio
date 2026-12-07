@@ -41,6 +41,25 @@ pub struct RenameSessionAliasBody {
     pub alias: String,
 }
 
+#[derive(Deserialize, Default)]
+pub struct ApproveRequestBody {
+    #[serde(default)]
+    pub open_to_others: bool,
+    pub files: Option<Value>,
+    pub knowledge_refs: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+pub struct RejectRequestBody {
+    pub reason: String,
+}
+
+#[derive(Deserialize, Default)]
+pub struct ReleaseOwnershipBody {
+    #[serde(default)]
+    pub reason: String,
+}
+
 fn ensure_workspace(
     state: &SharedState,
     ws_id_or_slug: &str,
@@ -78,6 +97,7 @@ fn parse_json_array(raw: &str) -> Vec<Value> {
 fn ticket_summary_json(
     t: &repo::Ticket,
     session_alias: Option<&str>,
+    created_by_alias: Option<&str>,
     contract_count: usize,
     pending_notes: usize,
 ) -> Value {
@@ -94,6 +114,13 @@ fn ticket_summary_json(
         "owner_agent": t.owner_agent,
         "mcp_session_id": t.mcp_session_id,
         "session_alias": session_alias,
+        "created_by_session_id": t.created_by_session_id,
+        "created_by_alias": created_by_alias,
+        "request_urgency": t.request_urgency,
+        "request_reason": t.request_reason,
+        "request_evidence": t.request_evidence,
+        "blocked_ticket_id": t.blocked_ticket_id,
+        "emergency_at": t.emergency_at,
         "files": repo::parse_ticket_files(&t.files_json),
         "scope": mcp_studio_core::tickets::scope_paths_from_manifest(&repo::parse_ticket_files(&t.files_json)),
         "knowledge_refs": parse_json_array(&t.knowledge_refs_json),
@@ -159,7 +186,18 @@ pub async fn tickets_list(
                 .as_ref()
                 .and_then(|s| aliases.get(s))
                 .map(String::as_str);
-            out.push(ticket_summary_json(t, alias, contracts.len(), pending));
+            let creator_alias = t
+                .created_by_session_id
+                .as_ref()
+                .and_then(|s| aliases.get(s))
+                .map(String::as_str);
+            out.push(ticket_summary_json(
+                t,
+                alias,
+                creator_alias,
+                contracts.len(),
+                pending,
+            ));
         }
         out
     };
@@ -208,6 +246,11 @@ pub async fn ticket_get(
             .as_ref()
             .and_then(|s| aliases.get(s))
             .map(String::as_str);
+        let created_by_alias = t
+            .created_by_session_id
+            .as_ref()
+            .and_then(|s| aliases.get(s))
+            .map(String::as_str);
 
         let mut audit_rows = Vec::new();
         if let Ok(mut stmt) = conn.conn().prepare(
@@ -245,7 +288,7 @@ pub async fn ticket_get(
         }
 
         json!({
-            "ticket": ticket_summary_json(&t, session_alias, contracts.len(), pending),
+            "ticket": ticket_summary_json(&t, session_alias, created_by_alias, contracts.len(), pending),
             "contracts": contracts.iter().map(|c| json!({
                 "symbol": c.symbol,
                 "kind": c.kind,
@@ -459,6 +502,300 @@ pub async fn ticket_delete(
                 "ticket_id": ticket_id,
                 "final_status": final_status,
                 "updated_knowledge_files": updated_files,
+            }
+        })),
+    )
+        .into_response())
+}
+
+/// `POST /api/v1/workspaces/{id}/tickets/{ticket_id}/approve-request` (D40)
+pub async fn ticket_approve_request(
+    State(state): State<SharedState>,
+    Path((id, ticket_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<ApproveRequestBody>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+    let ws = ensure_workspace(&state, &id)?;
+
+    let proj_dir = ws.project_dir.trim();
+    let proj_path = (!proj_dir.is_empty()).then(|| std::path::Path::new(proj_dir));
+    let updated_files_json = if let Some(fv) = body.files.as_ref().filter(|v| !v.is_null()) {
+        let (_, targets) =
+            mcp_studio_core::tickets::parse_and_normalize_manifest(Some("bugfix"), Some(fv), None)
+                .map_err(|_| {
+                    ApiError::new(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "invalid_files",
+                        "invalid files manifest",
+                    )
+                })?;
+        let ignored_paths: Vec<String> =
+            serde_json::from_str(&ws.ignored_paths_json).unwrap_or_default();
+        crate::tools::validate_bugfix_manifest_targets(
+            proj_path,
+            &targets,
+            &ignored_paths,
+            &ws.symbol_source,
+            &state.runtime.trusted_dir_projects,
+            "approve_request",
+        )
+        .map_err(|f| {
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                if f.code == "symbol_not_found" {
+                    "symbol_not_found"
+                } else {
+                    "invalid_files"
+                },
+                "invalid bugfix files manifest target",
+            )
+        })?;
+        Some(serde_json::to_string(&targets).unwrap_or_else(|_| "[]".to_string()))
+    } else {
+        None
+    };
+    let updated_refs_json = if let Some(refs) = body.knowledge_refs.as_ref() {
+        let cleaned: Vec<String> = refs
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if cleaned.is_empty() {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_knowledge_ref",
+                "knowledge_refs must contain at least one .knowledges/ path when provided",
+            ));
+        }
+        let normalized = crate::tools::normalize_ticket_knowledge_refs(proj_path, &cleaned)
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "invalid_knowledge_ref",
+                    "invalid knowledge_refs path",
+                )
+            })?;
+        Some(serde_json::to_string(&normalized).unwrap_or_else(|_| "[]".to_string()))
+    } else {
+        None
+    };
+
+    let ticket = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let username = mcp_studio_storage::accounts::get_user(conn.conn())
+            .ok()
+            .flatten()
+            .map(|u| u.username)
+            .unwrap_or_else(|| format!("user:{}", auth.user_id));
+        repo::approve_ticket_request(
+            conn.conn(),
+            &ws.id,
+            &ticket_id,
+            body.open_to_others,
+            updated_files_json.as_deref(),
+            updated_refs_json.as_deref(),
+            "user",
+            Some(&username),
+            now,
+        )
+        .map_err(|e| match e {
+            repo::TicketError::NotFound => ApiError::new(
+                StatusCode::NOT_FOUND,
+                "ticket_not_found",
+                "ticket not found",
+            ),
+            repo::TicketError::InvalidTransition { .. } => ApiError::new(
+                StatusCode::CONFLICT,
+                "invalid_state",
+                "ticket is not in 'requested' state",
+            ),
+            repo::TicketError::DuplicateActiveBugfix { .. } => ApiError::new(
+                StatusCode::CONFLICT,
+                "duplicate_active_bugfix",
+                "revised files overlap an existing active bugfix ticket",
+            ),
+            _ => ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "db_error",
+                "database error",
+            ),
+        })?
+    };
+
+    state.control.publish_event(
+        "ticket.updated",
+        json!({
+            "workspace_id": ws.id,
+            "ticket_id": ticket.id,
+            "state": ticket.state,
+            "action": "approve_request",
+            "open_to_others": body.open_to_others,
+        })
+        .to_string(),
+    );
+
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "data": {
+                "ticket_id": ticket.id,
+                "state": ticket.state,
+                "open_to_others": body.open_to_others,
+                "created_by_session_id": ticket.created_by_session_id,
+            }
+        })),
+    )
+        .into_response())
+}
+
+/// `POST /api/v1/workspaces/{id}/tickets/{ticket_id}/reject-request` (D40)
+pub async fn ticket_reject_request(
+    State(state): State<SharedState>,
+    Path((id, ticket_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<RejectRequestBody>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+    let ws = ensure_workspace(&state, &id)?;
+
+    let reason = body.reason.trim();
+    if reason.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "reject_reason_required",
+            "reason is required to reject a ticket request",
+        ));
+    }
+
+    let ticket = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let username = mcp_studio_storage::accounts::get_user(conn.conn())
+            .ok()
+            .flatten()
+            .map(|u| u.username)
+            .unwrap_or_else(|| format!("user:{}", auth.user_id));
+        repo::reject_ticket_request(
+            conn.conn(),
+            &ws.id,
+            &ticket_id,
+            reason,
+            "user",
+            Some(&username),
+            now,
+        )
+        .map_err(|e| match e {
+            repo::TicketError::NotFound => ApiError::new(
+                StatusCode::NOT_FOUND,
+                "ticket_not_found",
+                "ticket not found",
+            ),
+            repo::TicketError::InvalidTransition { .. } => ApiError::new(
+                StatusCode::CONFLICT,
+                "invalid_state",
+                "ticket is not in 'requested' state",
+            ),
+            _ => ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "db_error",
+                "database error",
+            ),
+        })?
+    };
+
+    state.control.publish_event(
+        "ticket.updated",
+        json!({
+            "workspace_id": ws.id,
+            "ticket_id": ticket.id,
+            "state": ticket.state,
+            "action": "reject_request",
+        })
+        .to_string(),
+    );
+
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "data": {
+                "ticket_id": ticket.id,
+                "state": ticket.state,
+                "reason": reason,
+            }
+        })),
+    )
+        .into_response())
+}
+
+/// `POST /api/v1/workspaces/{id}/tickets/{ticket_id}/release-ownership` (D40)
+pub async fn ticket_release_ownership(
+    State(state): State<SharedState>,
+    Path((id, ticket_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<ReleaseOwnershipBody>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+    let ws = ensure_workspace(&state, &id)?;
+
+    let ticket = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let username = mcp_studio_storage::accounts::get_user(conn.conn())
+            .ok()
+            .flatten()
+            .map(|u| u.username)
+            .unwrap_or_else(|| format!("user:{}", auth.user_id));
+        repo::release_ticket_ownership(
+            conn.conn(),
+            &ws.id,
+            &ticket_id,
+            body.reason.trim(),
+            "user",
+            Some(&username),
+            now,
+        )
+        .map_err(|e| match e {
+            repo::TicketError::NotFound => ApiError::new(
+                StatusCode::NOT_FOUND,
+                "ticket_not_found",
+                "ticket not found",
+            ),
+            repo::TicketError::InvalidTransition { .. } => ApiError::new(
+                StatusCode::CONFLICT,
+                "invalid_state",
+                "cannot release ownership on a completed or cancelled ticket",
+            ),
+            _ => ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "db_error",
+                "database error",
+            ),
+        })?
+    };
+
+    state.control.publish_event(
+        "ticket.updated",
+        json!({
+            "workspace_id": ws.id,
+            "ticket_id": ticket.id,
+            "state": ticket.state,
+            "action": "release_ownership",
+        })
+        .to_string(),
+    );
+
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "data": {
+                "ticket_id": ticket.id,
+                "state": ticket.state,
+                "created_by_session_id": ticket.created_by_session_id,
             }
         })),
     )
@@ -868,7 +1205,7 @@ pub async fn plan_get(
                     .as_ref()
                     .and_then(|s| aliases.get(s))
                     .map(String::as_str);
-                ticket_summary_json(t, alias, 0, 0)
+                ticket_summary_json(t, alias, None, 0, 0)
             })
             .collect();
         json!({
@@ -1612,6 +1949,278 @@ mod tests {
             revoke_body["data"]["session"]["ticket_create_delegated"],
             false
         );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn f22_control_plane_request_review_ownership_and_sse() {
+        let dir = std::env::temp_dir().join(format!(
+            "mcp-studio-f22-api-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let proj = dir.join("proj");
+        std::fs::create_dir_all(proj.join(".knowledges/docs")).unwrap();
+        std::fs::write(proj.join(".knowledges/docs/plan.md"), "# Plan\n").unwrap();
+
+        let db_path = dir.join("t.db");
+        let db = mcp_studio_storage::db::Db::open(&db_path).unwrap();
+        mcp_studio_storage::db::migrate(&db, &db_path, &dir.join("b"), 1).unwrap();
+        let ws = mcp_studio_storage::workspaces::create(
+            db.conn(),
+            &mcp_studio_storage::workspaces::NewWorkspace {
+                slug: "f22-ws".into(),
+                title: "F22 WS".into(),
+                description: String::new(),
+                project_dir: proj.to_string_lossy().into_owned(),
+                host: "127.0.0.1".into(),
+                preferred_port: None,
+                mcp_name: "mcp-f22".into(),
+                mcp_version: "0.1.0".into(),
+                mcp_instructions: String::new(),
+                auth_mode: "bearer".into(),
+                auto_start: false,
+                symbol_source: "auto".into(),
+                ignored_paths_json: "[]".into(),
+            },
+            10,
+        )
+        .unwrap();
+
+        let creator_sid = "aaaa2222-1111-4111-8111-111111111111";
+        mcp_studio_storage::mcp_sessions::upsert_session(
+            db.conn(),
+            &ws.id,
+            creator_sid,
+            mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID,
+            Some("worker-1"),
+            "2025-06-18",
+            mcp_studio_storage::mcp_sessions::BODY_UUID_SESSION_IDLE_MS,
+            20,
+        )
+        .unwrap();
+        mcp_studio_storage::mcp_sessions::set_alias(
+            db.conn(),
+            &ws.id,
+            creator_sid,
+            "Sinta",
+            "oauth",
+            Some("worker-1"),
+            21,
+        )
+        .unwrap();
+
+        let t_approve = repo::create_ticket_request(
+            db.conn(),
+            &ws.id,
+            &repo::TicketRequestInput {
+                title: "Approve via UI",
+                description: "",
+                reason: "null ptr check",
+                evidence: "panic at line 12",
+                urgency: mcp_studio_core::tickets::RequestUrgency::Emergency,
+                creator_session_id: creator_sid,
+                blocked_ticket_id: None,
+                files_json: r#"[{"op":"update","path":"src/a.rs"}]"#,
+                knowledge_refs_json: r#"[".knowledges/docs/plan.md"]"#,
+            },
+            30,
+        )
+        .unwrap();
+        let t_reject = repo::create_ticket_request(
+            db.conn(),
+            &ws.id,
+            &repo::TicketRequestInput {
+                title: "Reject via UI",
+                description: "",
+                reason: "out of scope",
+                evidence: "",
+                urgency: mcp_studio_core::tickets::RequestUrgency::Normal,
+                creator_session_id: creator_sid,
+                blocked_ticket_id: None,
+                files_json: r#"[{"op":"update","path":"src/b.rs"}]"#,
+                knowledge_refs_json: r#"[".knowledges/docs/plan.md"]"#,
+            },
+            31,
+        )
+        .unwrap();
+
+        let rt = ToolRuntime::new(db, 60_000);
+        let state = build_state(
+            &Config::default(),
+            &dir.to_string_lossy(),
+            rt,
+            Some("tok-f22-api"),
+            Arc::new(Logger::new(Level::Error)),
+        );
+        let app = control::router(state.clone());
+
+        let mut setup_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/setup")
+            .header(header::HOST, CP_HOST)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-setup-token", "tok-f22-api")
+            .body(Body::from(
+                json!({
+                    "username": "operator",
+                    "display_name": "Operator",
+                    "password": "password-f22-strong-2026"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        setup_req
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 45002))));
+        let setup_res = app.clone().oneshot(setup_req).await.unwrap();
+        assert_eq!(setup_res.status(), StatusCode::CREATED);
+        let cookie = setup_res
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .strip_prefix(&format!("{SESSION_COOKIE}="))
+            .unwrap()
+            .to_string();
+        let csrf = read_json(setup_res).await["data"]["csrf_token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let mut sse_rx = state.control.subscribe_events();
+
+        // 1. GET /tickets/{id} returns D40 metadata + creator alias
+        let detail_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!(
+                        "/api/v1/workspaces/{}/tickets/{}",
+                        ws.id, t_approve.id
+                    ))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, format!("{SESSION_COOKIE}={cookie}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(detail_res.status(), StatusCode::OK);
+        let detail = read_json(detail_res).await;
+        assert_eq!(detail["data"]["ticket"]["created_by_alias"], "Sinta");
+        assert_eq!(detail["data"]["ticket"]["request_urgency"], "emergency");
+        assert_eq!(detail["data"]["ticket"]["request_reason"], "null ptr check");
+        assert_eq!(
+            detail["data"]["ticket"]["request_evidence"],
+            "panic at line 12"
+        );
+
+        // 2. Approve keeping creator ownership (`open_to_others: false`) -> SSE `ticket.updated`
+        let app_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!(
+                        "/api/v1/workspaces/{}/tickets/{}/approve-request",
+                        ws.id, t_approve.id
+                    ))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("{SESSION_COOKIE}={cookie}"))
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::from(json!({ "open_to_others": false }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(app_res.status(), StatusCode::OK);
+        let app_body = read_json(app_res).await;
+        assert_eq!(app_body["data"]["state"], "open");
+        assert_eq!(app_body["data"]["created_by_session_id"], creator_sid);
+
+        // 3. Release ownership -> clears `created_by_session_id`
+        let rel_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!(
+                        "/api/v1/workspaces/{}/tickets/{}/release-ownership",
+                        ws.id, t_approve.id
+                    ))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("{SESSION_COOKIE}={cookie}"))
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::from(json!({ "reason": "open to team" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rel_res.status(), StatusCode::OK);
+        let rel_body = read_json(rel_res).await;
+        assert_eq!(rel_body["data"]["state"], "open");
+        assert!(rel_body["data"]["created_by_session_id"].is_null());
+
+        // 4. Reject request requires non-empty reason (422) and cancels on valid reason
+        let rej_bad = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!(
+                        "/api/v1/workspaces/{}/tickets/{}/reject-request",
+                        ws.id, t_reject.id
+                    ))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("{SESSION_COOKIE}={cookie}"))
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::from(json!({ "reason": "   " }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rej_bad.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        let rej_ok = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!(
+                        "/api/v1/workspaces/{}/tickets/{}/reject-request",
+                        ws.id, t_reject.id
+                    ))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("{SESSION_COOKIE}={cookie}"))
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::from(json!({ "reason": "duplicate" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rej_ok.status(), StatusCode::OK);
+        assert_eq!(read_json(rej_ok).await["data"]["state"], "cancelled");
+
+        let mut updated_events = 0usize;
+        while let Ok((ev, _)) = sse_rx.try_recv() {
+            if ev == "ticket.updated" {
+                updated_events += 1;
+            }
+        }
+        assert_eq!(updated_events, 3);
 
         std::fs::remove_dir_all(&dir).ok();
     }

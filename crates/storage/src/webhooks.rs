@@ -13,6 +13,7 @@ pub const WEBHOOK_SECRET_NAME: &str = "signing_secret";
 pub const SUPPORTED_WEBHOOK_EVENTS: &[&str] = &[
     "workspace.error",
     "ticket.frozen",
+    "ticket.emergency",
     "plan.promoted",
     "quota.exceeded",
     "*",

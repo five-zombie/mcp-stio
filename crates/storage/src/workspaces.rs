@@ -406,6 +406,18 @@ pub fn create(
         )
         .map_err(map_ws_err)?;
 
+        let initial_applies_to = if spec.auth_mode == "none" {
+            "local_only"
+        } else {
+            "all"
+        };
+        conn.execute(
+            "INSERT INTO workspace_auth_methods (workspace_id, method, applies_to, enabled, updated_at)
+             VALUES (?1, ?2, ?3, 1, ?4)",
+            params![id, spec.auth_mode, initial_applies_to, now],
+        )
+        .map_err(map_ws_err)?;
+
         conn.execute(
             "INSERT INTO workspace_runtime (workspace_id, status, actual_port, pid, started_at, last_error, updated_at)
              VALUES (?1, 'stopped', NULL, NULL, NULL, NULL, ?2)",
@@ -708,12 +720,26 @@ pub fn set_cors(conn: &Connection, id: &str, cors_json: &str, now: i64) -> Resul
 }
 
 pub fn set_auth_mode(conn: &Connection, id: &str, mode: &str, now: i64) -> Result<bool, DbError> {
+    let applies_to = if mode == "none" { "local_only" } else { "all" };
     let n = conn
         .execute(
             "UPDATE workspaces SET auth_mode = ?2, updated_at = ?3 WHERE id = ?1",
             params![id, mode, now],
         )
         .map_err(map)?;
+    if n > 0 {
+        conn.execute(
+            "DELETE FROM workspace_auth_methods WHERE workspace_id = ?1",
+            params![id],
+        )
+        .map_err(map)?;
+        conn.execute(
+            "INSERT INTO workspace_auth_methods (workspace_id, method, applies_to, enabled, updated_at)
+             VALUES (?1, ?2, ?3, 1, ?4)",
+            params![id, mode, applies_to, now],
+        )
+        .map_err(map)?;
+    }
     Ok(n > 0)
 }
 

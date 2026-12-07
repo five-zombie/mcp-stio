@@ -276,6 +276,11 @@ pub fn router(state: SharedState) -> Router {
             get(crate::oauth_provider::consent_details).post(crate::oauth_provider::decide_consent),
         )
         .route("/api/v1/account", get(account_get).patch(account_patch))
+        // F23 (T-23.4 / D41) — Global User Profile singleton (SQLite, never in git repos)
+        .route(
+            "/api/v1/account/profile",
+            get(account_profile_get).put(account_profile_put),
+        )
         .route(
             "/api/v1/account/password",
             post(account_password).patch(account_password),
@@ -557,6 +562,15 @@ pub fn router(state: SharedState) -> Router {
         )
         .route("/api/v1/workspaces/{id}/diagnostics", post(ws_diagnostics))
         .route("/api/v1/workspaces/{id}/snippets", get(ws_snippets))
+        // F23 (T-23.4 / D41) — Project Profile & Constitution (.knowledges/project-profile.md)
+        .route(
+            "/api/v1/workspaces/{id}/profile",
+            get(ws_profile_get).put(ws_profile_put),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/profile/audit-done",
+            post(ws_profile_mark_audit_done),
+        )
         // F12 — Guided Workflow Plans & Milestones (D32 / T-12.6)
         .route(
             "/api/v1/workspaces/{id}/plans",
@@ -586,6 +600,18 @@ pub fn router(state: SharedState) -> Router {
         .route(
             "/api/v1/workspaces/{id}/tickets/{ticket_id}/notes",
             post(crate::tickets_api::ticket_add_note),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/tickets/{ticket_id}/approve-request",
+            post(crate::tickets_api::ticket_approve_request),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/tickets/{ticket_id}/reject-request",
+            post(crate::tickets_api::ticket_reject_request),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/tickets/{ticket_id}/release-ownership",
+            post(crate::tickets_api::ticket_release_ownership),
         )
         // F9 D29 (T-9.9) — Active agent sessions & alias rename
         .route(
@@ -1204,6 +1230,459 @@ async fn account_get(
     let (_, auth) = session_from(&state, &headers, now)?;
     let user = load_user(&state, auth.user_id)?;
     Ok(Json(json!({ "data": { "user": user_json(&user) } })).into_response())
+}
+
+// ---------------------------------------------------------------- F23 User & Project Profile
+
+#[derive(Deserialize)]
+struct UserProfileBody {
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    engineering_maturity: Option<String>,
+    #[serde(default)]
+    autonomy_level: Option<String>,
+    #[serde(default)]
+    tradeoff_bias: Option<String>,
+    #[serde(default)]
+    communication_style: Option<String>,
+    #[serde(default)]
+    pushback_level: Option<String>,
+    #[serde(default)]
+    negative_constraints: Option<Vec<String>>,
+}
+
+async fn account_profile_get(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, _auth) = session_from(&state, &headers, now)?;
+    let profile = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        mcp_studio_storage::profile::get_user_profile(conn.conn()).map_err(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "db_error",
+                "failed to load user profile",
+            )
+        })?
+    };
+    Ok(Json(json!({
+        "data": {
+            "user_profile": profile,
+            "configured": profile.is_some(),
+        }
+    }))
+    .into_response())
+}
+
+async fn account_profile_put(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    ApiJson(req): ApiJson<UserProfileBody>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+
+    let mut profile = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        mcp_studio_storage::profile::get_user_profile(conn.conn())
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    };
+    if let Some(v) = req.role {
+        profile.role = v.trim().to_string();
+    }
+    if let Some(v) = req.engineering_maturity {
+        profile.engineering_maturity = v.trim().to_string();
+    }
+    if let Some(v) = req.autonomy_level {
+        profile.autonomy_level =
+            mcp_studio_core::profile::AutonomyLevel::parse(&v).map_err(|_| {
+                ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_params",
+                    "invalid autonomy_level",
+                )
+            })?;
+    }
+    if let Some(v) = req.tradeoff_bias {
+        profile.tradeoff_bias = v.trim().to_string();
+    }
+    if let Some(v) = req.communication_style {
+        profile.communication_style = v.trim().to_string();
+    }
+    if let Some(v) = req.pushback_level {
+        profile.pushback_level = v.trim().to_string();
+    }
+    if let Some(list) = req.negative_constraints {
+        profile.negative_constraints = list
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    profile.validate().map_err(|_| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_params",
+            "user profile validation failed",
+        )
+    })?;
+
+    let saved = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let saved = mcp_studio_storage::profile::upsert_user_profile(conn.conn(), &profile, now)
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "db_error",
+                    "failed to save user profile",
+                )
+            })?;
+        let uid_s = auth.user_id.to_string();
+        audit_conn(
+            &state.control.logger,
+            conn.conn(),
+            "user",
+            Some(&uid_s),
+            "account.profile.update",
+            now,
+        );
+        saved
+    };
+
+    Ok(Json(json!({
+        "data": {
+            "user_profile": saved,
+            "configured": true,
+        }
+    }))
+    .into_response())
+}
+
+#[derive(Deserialize)]
+struct ProjectProfileBody {
+    #[serde(default)]
+    project_type: Option<String>,
+    #[serde(default)]
+    phase: Option<String>,
+    #[serde(default)]
+    stack_familiarity: Option<String>,
+    #[serde(default)]
+    principles: Option<Vec<String>>,
+    #[serde(default)]
+    audit_cadence: Option<String>,
+    #[serde(default)]
+    audit_every_n: Option<u32>,
+    #[serde(default)]
+    audit_skills_source: Option<String>,
+    #[serde(default)]
+    audit_skills: Option<Vec<String>>,
+    #[serde(default)]
+    install_audit_skills: Option<bool>,
+    #[serde(default)]
+    dod_preset: Option<String>,
+    #[serde(default)]
+    dod_items: Option<Vec<String>>,
+    #[serde(default)]
+    vision: Option<String>,
+    #[serde(default)]
+    v1_target: Option<String>,
+    #[serde(default)]
+    future_potential: Option<String>,
+    #[serde(default)]
+    hard_constraints: Option<Vec<String>>,
+    #[serde(default)]
+    non_goals: Option<Vec<String>>,
+    #[serde(default)]
+    project_constraints: Option<Vec<String>>,
+}
+
+async fn ws_profile_get(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, _auth) = session_from(&state, &headers, now)?;
+    let (ws, user_profile, changes_since_audit) = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let ws = mcp_studio_storage::workspaces::get(conn.conn(), &id)
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "db_error",
+                    "failed to query workspace",
+                )
+            })?
+            .ok_or_else(|| {
+                ApiError::new(StatusCode::NOT_FOUND, "not_found", "workspace not found")
+            })?;
+        let user_profile = mcp_studio_storage::profile::get_user_profile(conn.conn())
+            .ok()
+            .flatten();
+        let changes =
+            mcp_studio_storage::profile::get_workspace_audit_changes(conn.conn(), &id).unwrap_or(0);
+        (ws, user_profile, changes)
+    };
+    let project_profile = if ws.project_dir.trim().is_empty() {
+        None
+    } else {
+        crate::knowledges::read_project_profile(std::path::Path::new(&ws.project_dir))
+            .ok()
+            .flatten()
+    };
+    let audit_due = project_profile
+        .as_ref()
+        .is_some_and(|p| p.audit_cadence.is_due(changes_since_audit, p.audit_every_n));
+    let compact_digest = mcp_studio_core::profile::build_compact_constitution_digest(
+        user_profile.as_ref(),
+        project_profile.as_ref(),
+        audit_due,
+    );
+    let recommended = mcp_studio_core::profile::recommended_audit_skills(
+        project_profile
+            .as_ref()
+            .map(|p| p.stack_familiarity.as_str())
+            .unwrap_or(""),
+        project_profile
+            .as_ref()
+            .map(|p| p.project_type.as_str())
+            .unwrap_or("service"),
+    );
+
+    Ok(Json(json!({
+        "data": {
+            "workspace_id": id,
+            "project_profile": project_profile,
+            "configured": project_profile.is_some(),
+            "compact_digest": compact_digest,
+            "changes_since_audit": changes_since_audit,
+            "audit_due": audit_due,
+            "recommended_audit_skills": recommended,
+        }
+    }))
+    .into_response())
+}
+
+async fn ws_profile_put(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    ApiJson(req): ApiJson<ProjectProfileBody>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+
+    let ws = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        mcp_studio_storage::workspaces::get(conn.conn(), &id)
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "db_error",
+                    "failed to query workspace",
+                )
+            })?
+            .ok_or_else(|| {
+                ApiError::new(StatusCode::NOT_FOUND, "not_found", "workspace not found")
+            })?
+    };
+    if ws.project_dir.trim().is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_params",
+            "workspace project_dir is not configured",
+        ));
+    }
+    let dir = std::path::PathBuf::from(&ws.project_dir);
+    let mut profile = crate::knowledges::read_project_profile(&dir)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+
+    let clean_vec = |v: Vec<String>| -> Vec<String> {
+        v.into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+
+    if let Some(v) = req.project_type {
+        profile.project_type = v.trim().to_string();
+    }
+    if let Some(v) = req.phase {
+        profile.phase = mcp_studio_core::profile::ProjectPhase::parse(&v).map_err(|_| {
+            ApiError::new(StatusCode::BAD_REQUEST, "invalid_params", "invalid phase")
+        })?;
+    }
+    if let Some(v) = req.stack_familiarity {
+        profile.stack_familiarity = v.trim().to_string();
+    }
+    if let Some(v) = req.principles {
+        profile.principles = clean_vec(v);
+    }
+    if let Some(v) = req.audit_cadence {
+        profile.audit_cadence =
+            mcp_studio_core::profile::AuditCadence::parse(&v).map_err(|_| {
+                ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_params",
+                    "invalid audit_cadence",
+                )
+            })?;
+    }
+    if let Some(v) = req.audit_every_n {
+        profile.audit_every_n = v.clamp(1, 100);
+    }
+    if let Some(v) = req.audit_skills_source {
+        profile.audit_skills_source = v.trim().to_string();
+    }
+    if let Some(v) = req.audit_skills {
+        profile.audit_skills = clean_vec(v);
+    }
+    if let Some(v) = req.dod_preset {
+        let preset = mcp_studio_core::profile::DodPreset::parse(&v).map_err(|_| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_params",
+                "invalid dod_preset",
+            )
+        })?;
+        profile.dod_preset = preset;
+        if req.dod_items.is_none() && preset != mcp_studio_core::profile::DodPreset::Custom {
+            profile.dod_items = preset.default_items();
+        }
+    }
+    if let Some(v) = req.dod_items {
+        profile.dod_items = clean_vec(v);
+    }
+    if let Some(v) = req.vision {
+        profile.vision = v.trim().to_string();
+    }
+    if let Some(v) = req.v1_target {
+        profile.v1_target = v.trim().to_string();
+    }
+    if let Some(v) = req.future_potential {
+        profile.future_potential = v.trim().to_string();
+    }
+    if let Some(v) = req.hard_constraints {
+        profile.hard_constraints = clean_vec(v);
+    }
+    if let Some(v) = req.non_goals {
+        profile.non_goals = clean_vec(v);
+    }
+    if let Some(v) = req.project_constraints {
+        profile.project_constraints = clean_vec(v);
+    }
+
+    let (path, recalibration_hint, warnings) =
+        crate::knowledges::write_project_profile(&dir, &profile, now).map_err(|_| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_params",
+                "failed to write project profile",
+            )
+        })?;
+
+    let sync_skills = req
+        .install_audit_skills
+        .unwrap_or(!profile.audit_skills.is_empty());
+    let audit_skills_sync = if sync_skills {
+        Some(crate::knowledges::sync_audit_skills_offline_safe(
+            &dir,
+            &profile.audit_skills_source,
+            &profile.audit_skills,
+        ))
+    } else {
+        None
+    };
+
+    profile.updated_at = now;
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let uid_s = auth.user_id.to_string();
+        audit_conn_target(
+            &state.control.logger,
+            conn.conn(),
+            "user",
+            Some(&uid_s),
+            "workspace.profile.update",
+            Some("workspace"),
+            Some(&id),
+            now,
+        );
+    }
+
+    Ok(Json(json!({
+        "data": {
+            "workspace_id": id,
+            "path": path,
+            "project_profile": profile,
+            "phase_recalibration_hint": recalibration_hint,
+            "audit_skills_sync": audit_skills_sync,
+            "warnings": warnings,
+        }
+    }))
+    .into_response())
+}
+
+async fn ws_profile_mark_audit_done(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        mcp_studio_storage::workspaces::get(conn.conn(), &id)
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "db_error",
+                    "failed to query workspace",
+                )
+            })?
+            .ok_or_else(|| {
+                ApiError::new(StatusCode::NOT_FOUND, "not_found", "workspace not found")
+            })?;
+        mcp_studio_storage::profile::reset_workspace_audit_counter(conn.conn(), &id, now).map_err(
+            |_| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "db_error",
+                    "failed to reset audit counter",
+                )
+            },
+        )?;
+        let uid_s = auth.user_id.to_string();
+        audit_conn_target(
+            &state.control.logger,
+            conn.conn(),
+            "user",
+            Some(&uid_s),
+            "workspace.profile.audit_done",
+            Some("workspace"),
+            Some(&id),
+            now,
+        );
+    }
+    Ok(Json(json!({
+        "data": {
+            "workspace_id": id,
+            "changes_since_audit": 0,
+            "audit_due": false,
+            "reset_at": now,
+        }
+    }))
+    .into_response())
 }
 
 #[derive(Deserialize)]
@@ -2531,17 +3010,20 @@ async fn ws_auth_get(
     let now = now_ms();
     session_from(&state, &headers, now)?;
     let ws = workspace_or_404(&state, &id)?;
-    let (tokens, oauth) = {
+    let (auth_methods, tokens, oauth) = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
+        let auth_methods = token_repo::list_auth_methods(conn.conn(), &id)
+            .map_err(|e| map_auth_err(&state, &e))?;
         let tokens =
             token_repo::list_tokens(conn.conn(), &id).map_err(|e| map_auth_err(&state, &e))?;
         let oauth =
             token_repo::get_oauth_config(conn.conn(), &id).map_err(|e| map_auth_err(&state, &e))?;
-        (tokens, oauth)
+        (auth_methods, tokens, oauth)
     };
     Ok(Json(json!({
         "data": {
             "mode": ws.auth_mode,
+            "auth_methods": auth_methods,
             "tokens": tokens.iter().map(token_json).collect::<Vec<_>>(),
             "oauth": oauth.as_ref().map(oauth_config_json),
         }
@@ -2550,8 +3032,28 @@ async fn ws_auth_get(
 }
 
 #[derive(Deserialize)]
+struct AuthMethodInput {
+    method: String,
+    #[serde(default = "default_applies_to")]
+    applies_to: String,
+    #[serde(default = "default_enabled_true")]
+    enabled: bool,
+}
+
+fn default_applies_to() -> String {
+    "all".to_string()
+}
+
+fn default_enabled_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
 struct AuthModeBody {
-    mode: String,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    auth_methods: Option<Vec<AuthMethodInput>>,
 }
 
 async fn ws_auth_put(
@@ -2564,24 +3066,76 @@ async fn ws_auth_put(
     let (_, auth) = session_from(&state, &headers, now)?;
     require_csrf(&headers, &auth)?;
     let ws = workspace_or_404(&state, &id)?;
-    let mode = body.mode.as_str();
-    if !["bearer", "oauth", "none"].contains(&mode) {
+
+    let desired_methods: Vec<token_repo::AuthMethodConfig> = if let Some(list) = body.auth_methods {
+        if list.is_empty() {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_config",
+                "at least one auth method is required",
+            ));
+        }
+        let mut out = Vec::with_capacity(list.len());
+        for item in list {
+            let method = item.method.trim().to_ascii_lowercase();
+            let applies_to = item.applies_to.trim().to_ascii_lowercase();
+            token_repo::validate_auth_method(&method, &applies_to).map_err(|_| {
+                ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "invalid_config",
+                    "invalid auth method or applies_to (none requires local_only)",
+                )
+            })?;
+            if method == "none" && item.enabled && !is_loopback(&ws.host) {
+                return Err(ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "invalid_config",
+                    "auth 'none' is only for loopback host",
+                ));
+            }
+            out.push(token_repo::AuthMethodConfig {
+                method,
+                applies_to,
+                enabled: item.enabled,
+                updated_at: now,
+            });
+        }
+        out
+    } else if let Some(raw_mode) = body.mode {
+        let mode = raw_mode.trim().to_ascii_lowercase();
+        if !["bearer", "oauth", "none"].contains(&mode.as_str()) {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_config",
+                "auth_mode must be bearer/oauth/none",
+            ));
+        }
+        if mode == "none" && !is_loopback(&ws.host) {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_config",
+                "auth 'none' is only for loopback host",
+            ));
+        }
+        let applies_to = if mode == "none" { "local_only" } else { "all" };
+        vec![token_repo::AuthMethodConfig {
+            method: mode,
+            applies_to: applies_to.to_string(),
+            enabled: true,
+            updated_at: now,
+        }]
+    } else {
         return Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_config",
-            "auth_mode must be bearer/oauth/none",
+            "auth_methods or mode is required",
         ));
-    }
-    if mode == "none" && !is_loopback(&ws.host) {
-        return Err(ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "invalid_config",
-            "auth 'none' is only for loopback host",
-        ));
-    }
-    {
+    };
+
+    let saved_methods = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
-        ws_repo::set_auth_mode(conn.conn(), &id, mode, now).map_err(|e| map_ws_err(&state, &e))?;
+        let saved = token_repo::set_workspace_auth_methods(conn.conn(), &id, &desired_methods, now)
+            .map_err(|e| map_auth_err(&state, &e))?;
         let uid_s = auth.user_id.to_string();
         audit_conn_target(
             &state.control.logger,
@@ -2593,8 +3147,16 @@ async fn ws_auth_put(
             Some(&id),
             now,
         );
-    }
-    Ok(Json(json!({ "data": { "mode": mode } })).into_response())
+        saved
+    };
+    let summary_mode = token_repo::summarize_auth_mode(&saved_methods);
+    Ok(Json(json!({
+        "data": {
+            "mode": summary_mode,
+            "auth_methods": saved_methods,
+        }
+    }))
+    .into_response())
 }
 
 fn is_loopback(host: &str) -> bool {
@@ -2609,6 +3171,14 @@ fn map_auth_err(state: &AppState, e: &mcp_studio_storage::auth::AuthError) -> Ap
             "invalid_config",
             "unknown scope",
         ),
+        AuthError::Invalid(_) => ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_config",
+            "invalid auth configuration",
+        ),
+        AuthError::NotFound => {
+            ApiError::new(StatusCode::NOT_FOUND, "not_found", "workspace not found")
+        }
         AuthError::TokenNotFound => {
             ApiError::new(StatusCode::NOT_FOUND, "not_found", "token not found")
         }
@@ -5445,5 +6015,237 @@ mod tests {
             .unwrap();
             assert_eq!(m.content, "v2-remote");
         }
+    }
+
+    #[tokio::test]
+    async fn f23_control_plane_account_and_workspace_profile_api() {
+        let dir = std::env::temp_dir().join(format!(
+            "mcp_studio_f23_ctrl_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let st = test_state(Some("tok-f23-ctrl"));
+        let app = router(st.clone());
+        let (cookie, csrf) = setup_operator(&app, "tok-f23-ctrl").await;
+
+        let ws_id = {
+            let conn = mcp_studio_core::lock(&st.runtime.db);
+            mcp_studio_storage::workspaces::create(
+                conn.conn(),
+                &mcp_studio_storage::workspaces::NewWorkspace {
+                    slug: "f23-ctrl".into(),
+                    title: "F23 Ctrl Workspace".into(),
+                    description: String::new(),
+                    project_dir: dir.to_string_lossy().to_string(),
+                    host: "127.0.0.1".into(),
+                    preferred_port: None,
+                    mcp_name: "f23-ctrl".into(),
+                    mcp_version: "0.1.0".into(),
+                    mcp_instructions: String::new(),
+                    auth_mode: "bearer".into(),
+                    auto_start: false,
+                    symbol_source: "auto".into(),
+                    ignored_paths_json: "[]".into(),
+                },
+                3_000,
+            )
+            .unwrap()
+            .id
+        };
+
+        // 1. PUT /api/v1/account/profile (global SQLite user profile)
+        let put_u = app
+            .clone()
+            .oneshot(req(
+                Method::PUT,
+                "/api/v1/account/profile",
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({
+                    "role": "tech_lead",
+                    "engineering_maturity": "staff_rust",
+                    "autonomy_level": "execute_first",
+                    "negative_constraints": ["No premature abstractions"]
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(put_u.status(), StatusCode::OK);
+        let (_, put_u_j) = cookie_and_json(put_u).await;
+        assert_eq!(put_u_j["data"]["user_profile"]["role"], "tech_lead");
+
+        // 2. PUT /api/v1/workspaces/{id}/profile (Tier 0 .knowledges/project-profile.md)
+        let put_p = app
+            .clone()
+            .oneshot(req(
+                Method::PUT,
+                &format!("/api/v1/workspaces/{ws_id}/profile"),
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({
+                    "project_type": "cli",
+                    "phase": "dev",
+                    "stack_familiarity": "expert",
+                    "principles": ["KISS", "YAGNI", "Zero-Unwrap"],
+                    "audit_cadence": "every_change",
+                    "dod_preset": "strict_dev"
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(put_p.status(), StatusCode::OK);
+        assert!(dir.join(".knowledges/project-profile.md").is_file());
+
+        // 3. Record audit change -> GET returns audit_due=true -> POST audit-done resets it
+        {
+            let conn = mcp_studio_core::lock(&st.runtime.db);
+            mcp_studio_storage::profile::record_workspace_audit_change(conn.conn(), &ws_id, 3_500)
+                .unwrap();
+        }
+        let get_p = app
+            .clone()
+            .oneshot(req(
+                Method::GET,
+                &format!("/api/v1/workspaces/{ws_id}/profile"),
+                Some(&cookie),
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(get_p.status(), StatusCode::OK);
+        let (_, get_p_j) = cookie_and_json(get_p).await;
+        assert_eq!(get_p_j["data"]["audit_due"], true);
+        assert!(
+            get_p_j["data"]["compact_digest"]
+                .as_str()
+                .unwrap()
+                .contains("role=tech_lead")
+        );
+
+        let done_res = app
+            .oneshot(req(
+                Method::POST,
+                &format!("/api/v1/workspaces/{ws_id}/profile/audit-done"),
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(done_res.status(), StatusCode::OK);
+        let (_, done_j) = cookie_and_json(done_res).await;
+        assert_eq!(done_j["data"]["audit_due"], false);
+        assert_eq!(done_j["data"]["changes_since_audit"], 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn f24_control_plane_multi_auth_crud_and_validation() {
+        let st = test_state(Some("tok-f24-ctrl"));
+        let app = router(st.clone());
+        let (cookie, csrf) = setup_operator(&app, "tok-f24-ctrl").await;
+
+        let ws_id = {
+            let conn = mcp_studio_core::lock(&st.runtime.db);
+            mcp_studio_storage::workspaces::create(
+                conn.conn(),
+                &mcp_studio_storage::workspaces::NewWorkspace {
+                    slug: "f24-multi".into(),
+                    title: "F24 Multi Auth".into(),
+                    description: String::new(),
+                    project_dir: "/tmp/f24-multi".into(),
+                    host: "127.0.0.1".into(),
+                    preferred_port: None,
+                    mcp_name: "f24-multi".into(),
+                    mcp_version: "0.1.0".into(),
+                    mcp_instructions: String::new(),
+                    auth_mode: "bearer".into(),
+                    auto_start: false,
+                    symbol_source: "auto".into(),
+                    ignored_paths_json: "[]".into(),
+                },
+                4_000,
+            )
+            .unwrap()
+            .id
+        };
+
+        // 1. Invalid: none with applies_to="all" rejected 422
+        let bad_none = app
+            .clone()
+            .oneshot(req(
+                Method::PUT,
+                &format!("/api/v1/workspaces/{ws_id}/auth"),
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({
+                    "auth_methods": [
+                        { "method": "none", "applies_to": "all", "enabled": true }
+                    ]
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(bad_none.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        // 2. Valid: bearer (all) + oauth (public_only) + none (local_only)
+        let put_ok = app
+            .clone()
+            .oneshot(req(
+                Method::PUT,
+                &format!("/api/v1/workspaces/{ws_id}/auth"),
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({
+                    "auth_methods": [
+                        { "method": "bearer", "applies_to": "all", "enabled": true },
+                        { "method": "oauth", "applies_to": "public_only", "enabled": true },
+                        { "method": "none", "applies_to": "local_only", "enabled": true }
+                    ]
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(put_ok.status(), StatusCode::OK);
+        let (_, put_j) = cookie_and_json(put_ok).await;
+        assert_eq!(put_j["data"]["auth_methods"].as_array().unwrap().len(), 3);
+
+        // 3. GET /api/v1/workspaces/{id}/auth returns all 3 methods
+        let get_ok = app
+            .oneshot(req(
+                Method::GET,
+                &format!("/api/v1/workspaces/{ws_id}/auth"),
+                Some(&cookie),
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(get_ok.status(), StatusCode::OK);
+        let (_, get_j) = cookie_and_json(get_ok).await;
+        let methods = get_j["data"]["auth_methods"].as_array().unwrap();
+        assert_eq!(methods.len(), 3);
+        assert!(
+            methods
+                .iter()
+                .any(|m| m["method"] == "bearer" && m["applies_to"] == "all")
+        );
+        assert!(
+            methods
+                .iter()
+                .any(|m| m["method"] == "oauth" && m["applies_to"] == "public_only")
+        );
+        assert!(
+            methods
+                .iter()
+                .any(|m| m["method"] == "none" && m["applies_to"] == "local_only")
+        );
     }
 }

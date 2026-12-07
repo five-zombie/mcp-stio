@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::db::{DbError, map_sql_err};
-use crate::tickets::{TicketError, audit, release_ticket_locks};
+use crate::tickets::{TicketError, audit, commit_or_rollback, release_ticket_locks};
 
 /// Idle timeout for `Mcp-Session-Id` HTTP header sessions (20 minutes).
 pub const HEADER_SESSION_IDLE_MS: i64 = 20 * 60 * 1000;
@@ -519,85 +519,171 @@ pub fn expire_idle_sessions(
     conn: &Connection,
     now: i64,
 ) -> Result<(u32, Vec<(String, String)>), TicketError> {
-    let mut expired_rows: Vec<(Vec<u8>, String, String, String)> = Vec::new();
-    {
-        let mut stmt = conn
-            .prepare(
-                "SELECT id_hash, workspace_id, session_key, session_source
-                 FROM mcp_sessions
-                 WHERE expires_at <= ?1",
-            )
-            .map_err(|e| TicketError::Db(db_err(e)))?;
-        let rows = stmt
-            .query_map(params![now], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-            })
-            .map_err(|e| TicketError::Db(db_err(e)))?;
-        for r in rows {
-            expired_rows.push(r.map_err(|e| TicketError::Db(db_err(e)))?);
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|e| TicketError::Db(db_err(e)))?;
+    let result = (|| {
+        let mut expired_rows: Vec<(Vec<u8>, String, String, String)> = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id_hash, workspace_id, session_key, session_source
+                     FROM mcp_sessions
+                     WHERE expires_at <= ?1",
+                )
+                .map_err(|e| TicketError::Db(db_err(e)))?;
+            let rows = stmt
+                .query_map(params![now], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })
+                .map_err(|e| TicketError::Db(db_err(e)))?;
+            for r in rows {
+                expired_rows.push(r.map_err(|e| TicketError::Db(db_err(e)))?);
+            }
         }
-    }
 
-    let mut reopened: Vec<(String, String)> = Vec::new();
-    let expired_count = expired_rows.len() as u32;
+        let mut reopened: Vec<(String, String)> = Vec::new();
+        let expired_count = expired_rows.len() as u32;
 
-    for (id_hash, ws_id, session_key, source) in expired_rows {
-        if !session_key.is_empty() {
-            let mut tids: Vec<String> = Vec::new();
-            {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT id FROM tickets
-                         WHERE workspace_id = ?1 AND mcp_session_id = ?2
-                           AND state IN ('claimed','in_progress','pending')",
-                    )
-                    .map_err(|e| TicketError::Db(db_err(e)))?;
-                let rows = stmt
-                    .query_map(params![&ws_id, &session_key], |r| r.get(0))
-                    .map_err(|e| TicketError::Db(db_err(e)))?;
-                for r in rows {
-                    tids.push(r.map_err(|e| TicketError::Db(db_err(e)))?);
+        for (id_hash, ws_id, session_key, source) in expired_rows {
+            if !session_key.is_empty() {
+                let mut tids: Vec<(String, String)> = Vec::new();
+                {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT id, state FROM tickets
+                             WHERE workspace_id = ?1 AND mcp_session_id = ?2
+                               AND state IN ('claimed','in_progress','pending','blocked','unfinished','review')",
+                        )
+                        .map_err(|e| TicketError::Db(db_err(e)))?;
+                    let rows = stmt
+                        .query_map(params![&ws_id, &session_key], |r| {
+                            Ok((r.get(0)?, r.get(1)?))
+                        })
+                        .map_err(|e| TicketError::Db(db_err(e)))?;
+                    for r in rows {
+                        tids.push(r.map_err(|e| TicketError::Db(db_err(e)))?);
+                    }
+                }
+
+                for (tid, st) in tids {
+                    if st == "review" {
+                        conn.execute(
+                            "UPDATE tickets
+                             SET owner_agent = NULL, mcp_session_id = NULL, updated_at = ?1
+                             WHERE workspace_id = ?2 AND id = ?3",
+                            params![now, &ws_id, &tid],
+                        )
+                        .map_err(|e| TicketError::Db(db_err(e)))?;
+                    } else {
+                        release_ticket_locks(conn, &ws_id, &tid)?;
+                        conn.execute(
+                            "UPDATE tickets
+                             SET state = 'open', pending_reason = '', owner_agent = NULL,
+                                 mcp_session_id = NULL, claim_expires_at = NULL, updated_at = ?1
+                             WHERE workspace_id = ?2 AND id = ?3",
+                            params![now, &ws_id, &tid],
+                        )
+                        .map_err(|e| TicketError::Db(db_err(e)))?;
+                        reopened.push((ws_id.clone(), tid.clone()));
+                    }
+                    audit(
+                        conn,
+                        "system",
+                        None,
+                        "session.idle_expired",
+                        Some(&ws_id),
+                        Some("ticket"),
+                        Some(&tid),
+                        &serde_json::json!({
+                            "mcp_session_id": session_key,
+                            "session_source": source,
+                            "previous_state": st,
+                            "reason": "session_idle_timeout",
+                        })
+                        .to_string(),
+                        now,
+                    )?;
+                }
+
+                // D40: if the expired session was the `created_by_session_id` on any requested/emergency/
+                // open/blocked/unfinished/review ticket, clear ownership so no ticket deadlocks permanently.
+                let mut creator_tids: Vec<(String, String)> = Vec::new();
+                {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT id, state FROM tickets
+                             WHERE workspace_id = ?1 AND created_by_session_id = ?2
+                               AND state IN ('requested','emergency','open','blocked','unfinished','review')",
+                        )
+                        .map_err(|e| TicketError::Db(db_err(e)))?;
+                    let rows = stmt
+                        .query_map(params![&ws_id, &session_key], |r| {
+                            Ok((r.get(0)?, r.get(1)?))
+                        })
+                        .map_err(|e| TicketError::Db(db_err(e)))?;
+                    for r in rows {
+                        creator_tids.push(r.map_err(|e| TicketError::Db(db_err(e)))?);
+                    }
+                }
+                for (tid, st) in creator_tids {
+                    if matches!(st.as_str(), "blocked" | "unfinished" | "review") {
+                        conn.execute(
+                            "UPDATE tickets
+                             SET created_by_session_id = NULL, emergency_at = NULL, updated_at = ?1
+                             WHERE workspace_id = ?2 AND id = ?3",
+                            params![now, &ws_id, &tid],
+                        )
+                        .map_err(|e| TicketError::Db(db_err(e)))?;
+                    } else {
+                        release_ticket_locks(conn, &ws_id, &tid)?;
+                        conn.execute(
+                            "UPDATE tickets
+                             SET state = 'open', created_by_session_id = NULL, emergency_at = NULL, updated_at = ?1
+                             WHERE workspace_id = ?2 AND id = ?3",
+                            params![now, &ws_id, &tid],
+                        )
+                        .map_err(|e| TicketError::Db(db_err(e)))?;
+                        conn.execute(
+                            "UPDATE ticket_notices SET state = 'acked'
+                             WHERE workspace_id = ?1 AND ticket_id = ?2
+                               AND kind IN ('ticket_requested','ticket_emergency') AND state = 'pending'",
+                            params![&ws_id, &tid],
+                        )
+                        .map_err(|e| TicketError::Db(db_err(e)))?;
+                        if !reopened.iter().any(|(w, id)| w == &ws_id && id == &tid) {
+                            reopened.push((ws_id.clone(), tid.clone()));
+                        }
+                    }
+                    audit(
+                        conn,
+                        "system",
+                        None,
+                        "session.idle_expired_creator_released",
+                        Some(&ws_id),
+                        Some("ticket"),
+                        Some(&tid),
+                        &serde_json::json!({
+                            "created_by_session_id": session_key,
+                            "session_source": source,
+                            "previous_state": st,
+                            "reason": "creator_session_idle_timeout",
+                        })
+                        .to_string(),
+                        now,
+                    )?;
                 }
             }
 
-            for tid in tids {
-                release_ticket_locks(conn, &ws_id, &tid)?;
-                conn.execute(
-                    "UPDATE tickets
-                     SET state = 'open', pending_reason = '', owner_agent = NULL,
-                         mcp_session_id = NULL, claim_expires_at = NULL, updated_at = ?1
-                     WHERE workspace_id = ?2 AND id = ?3",
-                    params![now, &ws_id, &tid],
-                )
-                .map_err(|e| TicketError::Db(db_err(e)))?;
-                audit(
-                    conn,
-                    "system",
-                    None,
-                    "session.idle_expired",
-                    Some(&ws_id),
-                    Some("ticket"),
-                    Some(&tid),
-                    &serde_json::json!({
-                        "mcp_session_id": session_key,
-                        "session_source": source,
-                        "reason": "session_idle_timeout",
-                    })
-                    .to_string(),
-                    now,
-                )?;
-                reopened.push((ws_id.clone(), tid));
-            }
+            conn.execute(
+                "DELETE FROM mcp_sessions WHERE id_hash = ?1",
+                params![id_hash],
+            )
+            .map_err(|e| TicketError::Db(db_err(e)))?;
         }
 
-        conn.execute(
-            "DELETE FROM mcp_sessions WHERE id_hash = ?1",
-            params![id_hash],
-        )
-        .map_err(|e| TicketError::Db(db_err(e)))?;
-    }
-
-    Ok((expired_count, reopened))
+        Ok((expired_count, reopened))
+    })();
+    commit_or_rollback(conn, result)
 }
 
 fn row_to_session(row: &rusqlite::Row) -> rusqlite::Result<McpSessionRecord> {
@@ -793,6 +879,79 @@ mod tests {
         .unwrap();
         assert!(!revoked.ticket_create_delegated);
         assert!(!has_ticket_create_delegate(c, DEFAULT_WORKSPACE, sid, now + 21).unwrap());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn f22_idle_expired_creator_session_releases_requested_and_emergency_ownership() {
+        use crate::tickets::{TicketRequestInput, create_ticket_request};
+        use mcp_studio_core::tickets::RequestUrgency;
+        let (dir, db) = test_db();
+        let c = db.conn();
+        let now = 80_000;
+        let creator_sid = "aaaa1111-2222-4333-8444-555555555555";
+        let other_sid = "bbbb1111-2222-4333-8444-555555555555";
+
+        upsert_session(
+            c,
+            DEFAULT_WORKSPACE,
+            creator_sid,
+            SOURCE_BODY_UUID,
+            Some("worker-1"),
+            "2025-06-18",
+            BODY_UUID_SESSION_IDLE_MS,
+            now,
+        )
+        .unwrap();
+
+        let req_ticket = create_ticket_request(
+            c,
+            DEFAULT_WORKSPACE,
+            &TicketRequestInput {
+                title: "Creator idle bug",
+                description: "",
+                reason: "panic on empty input",
+                evidence: "",
+                urgency: RequestUrgency::Emergency,
+                creator_session_id: creator_sid,
+                blocked_ticket_id: None,
+                files_json: r#"[{"op":"update","path":"src/idle.rs"}]"#,
+                knowledge_refs_json: r#"[".knowledges/plan.md"]"#,
+            },
+            now + 10,
+        )
+        .unwrap();
+        assert_eq!(req_ticket.state, "requested");
+        assert_eq!(
+            req_ticket.created_by_session_id.as_deref(),
+            Some(creator_sid)
+        );
+
+        // Idle expiry of creator_sid opens the ticket and clears `created_by_session_id`
+        let (expired, reopened) =
+            expire_idle_sessions(c, now + BODY_UUID_SESSION_IDLE_MS + 100).unwrap();
+        assert_eq!(expired, 1);
+        assert!(reopened.iter().any(|(_, tid)| tid == &req_ticket.id));
+
+        let after = get_ticket(c, DEFAULT_WORKSPACE, &req_ticket.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.state, "open");
+        assert!(after.created_by_session_id.is_none());
+
+        // Another worker session can now claim it cleanly
+        let claimed = try_claim_with_session(
+            c,
+            DEFAULT_WORKSPACE,
+            &req_ticket.id,
+            "worker-2",
+            Some(other_sid),
+            now + BODY_UUID_SESSION_IDLE_MS + 200,
+            30_000,
+        )
+        .unwrap();
+        assert!(claimed.is_some());
 
         std::fs::remove_dir_all(&dir).ok();
     }

@@ -10,10 +10,13 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::db::DbError;
 use mcp_studio_core::tickets::{
-    Actor, CurrentContract, FileTarget, MAX_VIRTUAL_SESSION_TTL_MS, MutationEvent, NoteCategory,
-    NoticeKind, PropagationAction, ReadRow, RefRow, TicketCategory, TicketState, can_transition,
-    plan_propagation, stale_refs,
+    Actor, CurrentContract, EMERGENCY_REVIEW_WINDOW_MS, FileTarget,
+    MAX_ACTIVE_EMERGENCY_PER_SESSION, MAX_VIRTUAL_SESSION_TTL_MS, MutationEvent, NoteCategory,
+    NoticeKind, PropagationAction, ReadRow, RefRow, RequestUrgency, TicketCategory, TicketState,
+    can_transition, plan_propagation, stale_refs,
 };
+
+pub type EscalatedEmergency = (String, String, Option<String>);
 
 /// Short ID: prefix + 12 random hex bytes.
 pub fn new_id(prefix: &str) -> String {
@@ -38,6 +41,12 @@ pub struct Ticket {
     pub pending_reason: String,
     pub owner_agent: Option<String>,
     pub mcp_session_id: Option<String>,
+    pub created_by_session_id: Option<String>,
+    pub request_urgency: String,
+    pub request_reason: String,
+    pub request_evidence: String,
+    pub blocked_ticket_id: Option<String>,
+    pub emergency_at: Option<i64>,
     pub files_json: String,
     pub knowledge_refs_json: String,
     pub claim_expires_at: Option<i64>,
@@ -106,12 +115,29 @@ pub struct ToolCall {
 pub enum TicketError {
     Db(DbError),
     NotFound,
-    ClaimBlocked { dependency: String },
-    InvalidTransition { from: String, to: String },
+    ClaimBlocked {
+        dependency: String,
+    },
+    InvalidTransition {
+        from: String,
+        to: String,
+    },
     Frozen(String),
     ContractNotFound,
     RefNotFound,
     Duplicate(String),
+    EmergencyQuotaExceeded {
+        active: u32,
+        max: u32,
+    },
+    RequestReviewPending {
+        emergency_at: Option<i64>,
+    },
+    CreatorOwnershipLocked(String),
+    DuplicateActiveBugfix {
+        existing_ticket_id: String,
+        state: String,
+    },
 }
 
 impl std::fmt::Display for TicketError {
@@ -132,6 +158,25 @@ impl std::fmt::Display for TicketError {
             TicketError::ContractNotFound => write!(f, "contract not found"),
             TicketError::RefNotFound => write!(f, "reference not found"),
             TicketError::Duplicate(m) => write!(f, "{m}"),
+            TicketError::EmergencyQuotaExceeded { active, max } => write!(
+                f,
+                "emergency quota exceeded: session already has {active}/{max} active emergency tickets"
+            ),
+            TicketError::RequestReviewPending { emergency_at } => match emergency_at {
+                Some(ts) => write!(
+                    f,
+                    "ticket is awaiting lead review (auto-escalates to emergency at {ts})"
+                ),
+                None => write!(f, "ticket is awaiting lead review"),
+            },
+            TicketError::CreatorOwnershipLocked(msg) => write!(f, "{msg}"),
+            TicketError::DuplicateActiveBugfix {
+                existing_ticket_id,
+                state,
+            } => write!(
+                f,
+                "duplicate active bugfix ticket '{existing_ticket_id}' (state='{state}') already covers the same target"
+            ),
         }
     }
 }
@@ -314,7 +359,8 @@ fn serde_json_string(s: &str) -> String {
 pub fn get_ticket(conn: &Connection, ws: &str, id: &str) -> Result<Option<Ticket>, TicketError> {
     conn.query_row(
         "SELECT id, workspace_id, plan_id, milestone, title, description, ticket_type, state, pending_reason, owner_agent,
-                mcp_session_id, files_json, knowledge_refs_json, claim_expires_at, expires_at,
+                mcp_session_id, created_by_session_id, request_urgency, request_reason, request_evidence,
+                blocked_ticket_id, emergency_at, files_json, knowledge_refs_json, claim_expires_at, expires_at,
                 plan_version, contract_mutations, plan_frozen, plan_frozen_reason, created_at, updated_at
          FROM tickets WHERE workspace_id = ?1 AND id = ?2",
         params![ws, id],
@@ -337,16 +383,22 @@ fn row_to_ticket(row: &rusqlite::Row) -> rusqlite::Result<Ticket> {
         pending_reason: row.get(8)?,
         owner_agent: row.get(9)?,
         mcp_session_id: row.get(10)?,
-        files_json: row.get(11)?,
-        knowledge_refs_json: row.get(12)?,
-        claim_expires_at: row.get(13)?,
-        expires_at: row.get(14)?,
-        plan_version: row.get(15)?,
-        contract_mutations: row.get(16)?,
-        plan_frozen: row.get::<_, i64>(17)? != 0,
-        plan_frozen_reason: row.get(18)?,
-        created_at: row.get(19)?,
-        updated_at: row.get(20)?,
+        created_by_session_id: row.get(11)?,
+        request_urgency: row.get(12)?,
+        request_reason: row.get(13)?,
+        request_evidence: row.get(14)?,
+        blocked_ticket_id: row.get(15)?,
+        emergency_at: row.get(16)?,
+        files_json: row.get(17)?,
+        knowledge_refs_json: row.get(18)?,
+        claim_expires_at: row.get(19)?,
+        expires_at: row.get(20)?,
+        plan_version: row.get(21)?,
+        contract_mutations: row.get(22)?,
+        plan_frozen: row.get::<_, i64>(23)? != 0,
+        plan_frozen_reason: row.get(24)?,
+        created_at: row.get(25)?,
+        updated_at: row.get(26)?,
     })
 }
 
@@ -358,7 +410,8 @@ pub fn list_tickets(
     let mut stmt = conn
         .prepare(
             "SELECT id, workspace_id, plan_id, milestone, title, description, ticket_type, state, pending_reason, owner_agent,
-                    mcp_session_id, files_json, knowledge_refs_json, claim_expires_at, expires_at,
+                    mcp_session_id, created_by_session_id, request_urgency, request_reason, request_evidence,
+                    blocked_ticket_id, emergency_at, files_json, knowledge_refs_json, claim_expires_at, expires_at,
                     plan_version, contract_mutations, plan_frozen, plan_frozen_reason, created_at, updated_at
              FROM tickets WHERE workspace_id = ?1 AND (?2 IS NULL OR state = ?2)
              ORDER BY created_at DESC LIMIT 500",
@@ -371,7 +424,8 @@ pub fn list_tickets(
         .map_err(|e| from_db(db_err(e)))
 }
 
-/// Explicit ticket deletion with a permanent record in `audit_log` (D27).
+/// Explicit ticket deletion with a permanent record in `audit_log` (D27),
+/// restoring any `blocked_ticket_id` paused for this bugfix ticket (D40).
 pub fn delete_ticket_with_audit(
     conn: &Connection,
     ws: &str,
@@ -381,32 +435,111 @@ pub fn delete_ticket_with_audit(
     reason: &str,
     now: i64,
 ) -> Result<Ticket, TicketError> {
-    let snapshot = get_ticket(conn, ws, ticket_id)?.ok_or(TicketError::NotFound)?;
-    let meta = serde_json::json!({
-        "title": snapshot.title,
-        "last_state": snapshot.state,
-        "knowledge_refs": serde_json::from_str::<serde_json::Value>(&snapshot.knowledge_refs_json)
-            .unwrap_or_else(|_| serde_json::json!([])),
-        "reason": reason,
-    })
-    .to_string();
-    audit(
-        conn,
-        actor_type,
-        actor_id,
-        "ticket.delete",
-        Some(ws),
-        Some("ticket"),
-        Some(ticket_id),
-        &meta,
-        now,
-    )?;
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|e| from_db(db_err(e)))?;
+    let result = (|| {
+        let snapshot = get_ticket(conn, ws, ticket_id)?.ok_or(TicketError::NotFound)?;
+        let meta = serde_json::json!({
+            "title": snapshot.title,
+            "last_state": snapshot.state,
+            "knowledge_refs": serde_json::from_str::<serde_json::Value>(&snapshot.knowledge_refs_json)
+                .unwrap_or_else(|_| serde_json::json!([])),
+            "reason": reason,
+        })
+        .to_string();
+        audit(
+            conn,
+            actor_type,
+            actor_id,
+            "ticket.delete",
+            Some(ws),
+            Some("ticket"),
+            Some(ticket_id),
+            &meta,
+            now,
+        )?;
+        release_ticket_locks(conn, ws, ticket_id)?;
+        conn.execute(
+            "DELETE FROM tickets WHERE workspace_id = ?1 AND id = ?2",
+            params![ws, ticket_id],
+        )
+        .map_err(|e| from_db(db_err(e)))?;
+        if let Some(ref blocked_id) = snapshot.blocked_ticket_id {
+            restore_paused_blocked_ticket(conn, ws, ticket_id, blocked_id, now)?;
+        }
+        Ok(snapshot)
+    })();
+    commit_or_rollback(conn, result)
+}
+
+fn restore_paused_blocked_ticket(
+    conn: &Connection,
+    ws: &str,
+    bugfix_ticket_id: &str,
+    blocked_id: &str,
+    now: i64,
+) -> Result<(), TicketError> {
+    let Some(bt) = get_ticket(conn, ws, blocked_id)? else {
+        return Ok(());
+    };
+    if bt.state != "blocked" || bt.pending_reason != format!("paused for bugfix {bugfix_ticket_id}")
+    {
+        return Ok(());
+    }
+    let mut next_state = "open";
+    let mut restored_owner = bt.owner_agent.clone();
+    let mut restored_session = bt.mcp_session_id.clone();
+    let mut restored_lease = bt.claim_expires_at;
+    if bt.mcp_session_id.is_some() || bt.owner_agent.is_some() {
+        match acquire_manifest_locks(conn, ws, blocked_id, &bt.files_json) {
+            Ok(()) => {
+                next_state = "claimed";
+                let refreshed = now.saturating_add(MAX_VIRTUAL_SESSION_TTL_MS);
+                restored_lease = Some(bt.claim_expires_at.map_or(refreshed, |e| e.max(refreshed)));
+            }
+            Err(TicketError::Duplicate(_)) => {
+                // Another active ticket grabbed a target lock while paused; clear any partial
+                // locks from this manifest and fall back to open.
+                release_ticket_locks(conn, ws, blocked_id)?;
+                restored_owner = None;
+                restored_session = None;
+                restored_lease = None;
+            }
+            Err(e) => return Err(e),
+        }
+    }
     conn.execute(
-        "DELETE FROM tickets WHERE workspace_id = ?1 AND id = ?2",
-        params![ws, ticket_id],
+        "UPDATE tickets
+         SET state = ?1, pending_reason = '', owner_agent = ?2, mcp_session_id = ?3,
+             claim_expires_at = ?4, updated_at = ?5
+         WHERE workspace_id = ?6 AND id = ?7",
+        params![
+            next_state,
+            restored_owner,
+            restored_session,
+            restored_lease,
+            now,
+            ws,
+            blocked_id
+        ],
     )
     .map_err(|e| from_db(db_err(e)))?;
-    Ok(snapshot)
+    audit(
+        conn,
+        "system",
+        None,
+        "ticket.resumed_after_bugfix",
+        Some(ws),
+        Some("ticket"),
+        Some(blocked_id),
+        &serde_json::json!({
+            "resolved_bugfix_ticket": bugfix_ticket_id,
+            "restored_state": next_state,
+        })
+        .to_string(),
+        now,
+    )?;
+    Ok(())
 }
 
 /// State transition with transition-table validation + audit (T-1.5).
@@ -487,9 +620,82 @@ fn transition_inner(
         .to_string(),
         now,
     )?;
+    if matches!(to, TicketState::Done | TicketState::Cancelled) {
+        // D40: restore any paused `blocked_ticket_id` owned by the creator after bugfix completes or cancels.
+        if let Some(ref blocked_id) = t.blocked_ticket_id {
+            restore_paused_blocked_ticket(conn, ws, ticket_id, blocked_id, now)?;
+        }
+    }
     if to == TicketState::Done {
         // Count of restored children is not needed by transition_inner; errors propagate via `?`.
         let _ = restore_unblocked_pending_children(conn, ws, ticket_id, now)?;
+        // D40: close any remaining overlapping `requested`/`emergency` bugfix requests as `duplicate_resolved`.
+        if t.ticket_type.as_deref() == Some("bugfix") {
+            let done_targets = parse_ticket_files(&t.files_json);
+            if !done_targets.is_empty() {
+                let mut dup_stmt = conn
+                    .prepare(
+                        "SELECT id, files_json FROM tickets
+                         WHERE workspace_id = ?1
+                           AND id <> ?2
+                           AND ticket_type = 'bugfix'
+                           AND state IN ('requested','emergency')",
+                    )
+                    .map_err(|e| from_db(db_err(e)))?;
+                let candidates: Vec<(String, String)> = dup_stmt
+                    .query_map(params![ws, ticket_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .map_err(|e| from_db(db_err(e)))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| from_db(db_err(e)))?;
+                for (dup_id, dup_files) in candidates {
+                    let dup_targets = parse_ticket_files(&dup_files);
+                    if targets_overlap(&done_targets, &dup_targets) {
+                        conn.execute(
+                            "UPDATE tickets
+                             SET state = 'cancelled', pending_reason = 'duplicate_resolved',
+                                 emergency_at = NULL, updated_at = ?1
+                             WHERE workspace_id = ?2 AND id = ?3",
+                            params![now, ws, &dup_id],
+                        )
+                        .map_err(|e| from_db(db_err(e)))?;
+                        conn.execute(
+                            "UPDATE ticket_notices SET state = 'acked'
+                             WHERE workspace_id = ?1 AND ticket_id = ?2
+                               AND kind IN ('ticket_requested','ticket_emergency') AND state = 'pending'",
+                            params![ws, &dup_id],
+                        )
+                        .map_err(|e| from_db(db_err(e)))?;
+                        insert_notice(
+                            conn,
+                            ws,
+                            &dup_id,
+                            "system",
+                            "",
+                            NoticeKind::TicketRequestRejected.as_str(),
+                            &format!(
+                                "duplicate_resolved: covered by completed bugfix ticket {ticket_id}"
+                            ),
+                            now,
+                        )?;
+                        audit(
+                            conn,
+                            "system",
+                            None,
+                            "ticket.duplicate_resolved",
+                            Some(ws),
+                            Some("ticket"),
+                            Some(&dup_id),
+                            &serde_json::json!({
+                                "resolved_by_ticket_id": ticket_id,
+                                "reason": "duplicate_resolved",
+                            })
+                            .to_string(),
+                            now,
+                        )?;
+                    }
+                }
+            }
+        }
         if let Some(ref pid) = t.plan_id {
             crate::plans::maybe_complete_plan(conn, ws, pid, now)?;
         }
@@ -497,7 +703,7 @@ fn transition_inner(
     get_ticket(conn, ws, ticket_id)?.ok_or(TicketError::NotFound)
 }
 
-fn commit_or_rollback<T>(
+pub(crate) fn commit_or_rollback<T>(
     conn: &Connection,
     result: Result<T, TicketError>,
 ) -> Result<T, TicketError> {
@@ -527,7 +733,7 @@ pub fn try_claim(
     try_claim_with_session(conn, ws, ticket_id, agent_id, None, now, lease_ms)
 }
 
-/// Atomic claim binding both `owner_agent` and `mcp_session_id` (D29 / T-9.9).
+/// Atomic claim binding both `owner_agent` and `mcp_session_id` (D29 / T-9.9 / D40).
 #[allow(clippy::too_many_arguments)] // maps 1:1 to claim parameters + session binding
 pub fn try_claim_with_session(
     conn: &Connection,
@@ -542,9 +748,24 @@ pub fn try_claim_with_session(
         .map_err(|e| from_db(db_err(e)))?;
     let result = (|| {
         let t = get_ticket(conn, ws, ticket_id)?.ok_or(TicketError::NotFound)?;
-        if t.state != "open" {
+        if t.state == "requested" {
+            return Err(TicketError::RequestReviewPending {
+                emergency_at: t.emergency_at,
+            });
+        }
+        if !matches!(t.state.as_str(), "open" | "emergency") {
             return Ok(None); // double claim: loses, not a false success
         }
+        // D40: tickets bound to `created_by_session_id` (approved creator-only or emergency)
+        // may only be claimed by that creator session until Lead releases ownership.
+        if let Some(ref creator_sid) = t.created_by_session_id
+            && mcp_session_id != Some(creator_sid.as_str())
+        {
+            return Err(TicketError::CreatorOwnershipLocked(format!(
+                "ticket '{ticket_id}' is reserved for creator session '{creator_sid}' unless released by Lead Planner"
+            )));
+        }
+
         // dependency not finished → claim is blocked
         let mut stmt = conn
             .prepare(
@@ -567,6 +788,43 @@ pub fn try_claim_with_session(
             }
         }
 
+        // D40 anti-self-locking: if this bugfix ticket specifies `blocked_ticket_id` currently
+        // held by the same session, pause that ticket and release its locks before acquiring locks.
+        if let Some(ref blocked_id) = t.blocked_ticket_id
+            && let Some(bt) = get_ticket(conn, ws, blocked_id)?
+            && matches!(bt.state.as_str(), "claimed" | "in_progress")
+            && mcp_session_id.is_some()
+            && bt.mcp_session_id.as_deref() == mcp_session_id
+        {
+            release_ticket_locks(conn, ws, blocked_id)?;
+            conn.execute(
+                "UPDATE tickets SET state = 'blocked', pending_reason = ?1, updated_at = ?2
+                 WHERE workspace_id = ?3 AND id = ?4",
+                params![
+                    format!("paused for bugfix {ticket_id}"),
+                    now,
+                    ws,
+                    blocked_id
+                ],
+            )
+            .map_err(|e| from_db(db_err(e)))?;
+            audit(
+                conn,
+                "system",
+                Some(agent_id),
+                "ticket.paused_for_bugfix",
+                Some(ws),
+                Some("ticket"),
+                Some(blocked_id),
+                &serde_json::json!({
+                    "bugfix_ticket_id": ticket_id,
+                    "mcp_session_id": mcp_session_id,
+                })
+                .to_string(),
+                now,
+            )?;
+        }
+
         // Eager granular locking (D31 / T-11.3): acquire all (path, symbol) locks from
         // `files_json` atomically before marking the ticket claimed. Any conflict rolls back
         // the entire claim transaction (fail-fast).
@@ -575,7 +833,7 @@ pub fn try_claim_with_session(
         conn.execute(
             "UPDATE tickets SET state = 'claimed', owner_agent = ?1, mcp_session_id = ?2,
                  claim_expires_at = ?3, updated_at = ?4
-             WHERE workspace_id = ?5 AND id = ?6 AND state = 'open'",
+             WHERE workspace_id = ?5 AND id = ?6 AND state IN ('open','emergency')",
             params![agent_id, mcp_session_id, now + lease_ms, now, ws, ticket_id],
         )
         .map_err(|e| from_db(db_err(e)))?;
@@ -591,6 +849,490 @@ pub fn try_claim_with_session(
             now,
         )?;
         get_ticket(conn, ws, ticket_id)
+    })();
+    commit_or_rollback(conn, result)
+}
+
+/// Parameters for creating a worker bugfix request (`ticket.request`, D40).
+pub struct TicketRequestInput<'a> {
+    pub title: &'a str,
+    pub description: &'a str,
+    pub reason: &'a str,
+    pub evidence: &'a str,
+    pub urgency: RequestUrgency,
+    pub creator_session_id: &'a str,
+    pub blocked_ticket_id: Option<&'a str>,
+    pub files_json: &'a str,
+    pub knowledge_refs_json: &'a str,
+}
+
+fn targets_overlap(a: &[FileTarget], b: &[FileTarget]) -> bool {
+    for ta in a {
+        for tb in b {
+            if ta.path != tb.path {
+                continue;
+            }
+            if ta.symbol.is_none() || tb.symbol.is_none() || ta.symbol == tb.symbol {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Count active emergency requests/tickets (`requested` with `emergency` urgency OR `emergency`)
+/// owned by `creator_session_id` in `ws` (max `MAX_ACTIVE_EMERGENCY_PER_SESSION = 5`, D40).
+pub fn count_active_emergency_for_session(
+    conn: &Connection,
+    ws: &str,
+    creator_session_id: &str,
+) -> Result<u32, TicketError> {
+    let n: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM tickets
+             WHERE workspace_id = ?1
+               AND created_by_session_id = ?2
+               AND ((state = 'requested' AND request_urgency = 'emergency') OR state = 'emergency')",
+            params![ws, creator_session_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| from_db(db_err(e)))?;
+    Ok(n as u32)
+}
+
+fn ensure_no_overlapping_active_bugfix(
+    conn: &Connection,
+    ws: &str,
+    exclude_ticket_id: Option<&str>,
+    req_targets: &[FileTarget],
+) -> Result<(), TicketError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, state, files_json FROM tickets
+             WHERE workspace_id = ?1
+               AND ticket_type = 'bugfix'
+               AND (?2 IS NULL OR id <> ?2)
+               AND state IN ('requested','emergency','open','claimed','in_progress')",
+        )
+        .map_err(|e| from_db(db_err(e)))?;
+    let active_bugs: Vec<(String, String, String)> = stmt
+        .query_map(params![ws, exclude_ticket_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .map_err(|e| from_db(db_err(e)))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| from_db(db_err(e)))?;
+    for (eid, estate, efiles) in active_bugs {
+        let existing_targets = parse_ticket_files(&efiles);
+        if targets_overlap(req_targets, &existing_targets) {
+            return Err(TicketError::DuplicateActiveBugfix {
+                existing_ticket_id: eid,
+                state: estate,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Create a worker bugfix request (`state = 'requested'`, `ticket_type = 'bugfix'`, D40).
+/// - Deduplicates against any active `bugfix` ticket targeting the same `(path, symbol)`.
+/// - Enforces max 5 active `emergency` tickets per `created_by_session_id`; `normal` is unlimited.
+/// - Sets `emergency_at = now + 60_000` (1 minute) for `urgency = emergency`, else `NULL`.
+pub fn create_ticket_request(
+    conn: &Connection,
+    ws: &str,
+    input: &TicketRequestInput<'_>,
+    now: i64,
+) -> Result<Ticket, TicketError> {
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|e| from_db(db_err(e)))?;
+    let result = (|| {
+        let req_targets = parse_ticket_files(input.files_json);
+        // 1. Deduplication check against active bugfix tickets targeting the same (path, symbol).
+        ensure_no_overlapping_active_bugfix(conn, ws, None, &req_targets)?;
+
+        // 2. Per-session quota for `emergency` urgency (5x max; `normal` is unlimited).
+        let emergency_at = if input.urgency == RequestUrgency::Emergency {
+            let active = count_active_emergency_for_session(conn, ws, input.creator_session_id)?;
+            if active >= MAX_ACTIVE_EMERGENCY_PER_SESSION {
+                return Err(TicketError::EmergencyQuotaExceeded {
+                    active,
+                    max: MAX_ACTIVE_EMERGENCY_PER_SESSION,
+                });
+            }
+            Some(now.saturating_add(EMERGENCY_REVIEW_WINDOW_MS))
+        } else {
+            None
+        };
+
+        let id = new_id("t");
+        conn.execute(
+            "INSERT INTO tickets (
+                id, workspace_id, plan_id, milestone, title, description, ticket_type,
+                state, pending_reason, created_by_session_id, request_urgency, request_reason,
+                request_evidence, blocked_ticket_id, emergency_at, files_json, knowledge_refs_json,
+                created_at, updated_at
+             ) VALUES (
+                ?1, ?2, NULL, '', ?3, ?4, 'bugfix',
+                'requested', '', ?5, ?6, ?7,
+                ?8, ?9, ?10, ?11, ?12,
+                ?13, ?13
+             )",
+            params![
+                id,
+                ws,
+                input.title,
+                input.description,
+                input.creator_session_id,
+                input.urgency.as_str(),
+                input.reason,
+                input.evidence,
+                input.blocked_ticket_id,
+                emergency_at,
+                input.files_json,
+                input.knowledge_refs_json,
+                now,
+            ],
+        )
+        .map_err(|e| from_db(db_err(e)))?;
+
+        insert_notice(
+            conn,
+            ws,
+            &id,
+            input.creator_session_id,
+            "",
+            NoticeKind::TicketRequested.as_str(),
+            &format!(
+                "bugfix request '{}' (urgency={}) submitted by session {}: {}",
+                input.title,
+                input.urgency.as_str(),
+                input.creator_session_id,
+                input.reason
+            ),
+            now,
+        )?;
+
+        audit(
+            conn,
+            "oauth",
+            Some(input.creator_session_id),
+            "ticket.request",
+            Some(ws),
+            Some("ticket"),
+            Some(&id),
+            &serde_json::json!({
+                "title": input.title,
+                "urgency": input.urgency.as_str(),
+                "reason": input.reason,
+                "blocked_ticket_id": input.blocked_ticket_id,
+                "emergency_at": emergency_at,
+            })
+            .to_string(),
+            now,
+        )?;
+        get_ticket(conn, ws, &id)?.ok_or(TicketError::NotFound)
+    })();
+    commit_or_rollback(conn, result)
+}
+
+/// Lead Planner / Operator approves a `requested` ticket -> `open` (D40).
+/// When `open_to_others == true`, clears `created_by_session_id = NULL`.
+// maps 1:1 to request approval columns and audit actor metadata
+#[allow(clippy::too_many_arguments)]
+pub fn approve_ticket_request(
+    conn: &Connection,
+    ws: &str,
+    ticket_id: &str,
+    open_to_others: bool,
+    updated_files_json: Option<&str>,
+    updated_knowledge_refs_json: Option<&str>,
+    actor_type: &str,
+    actor_id: Option<&str>,
+    now: i64,
+) -> Result<Ticket, TicketError> {
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|e| from_db(db_err(e)))?;
+    let result = (|| {
+        let t = get_ticket(conn, ws, ticket_id)?.ok_or(TicketError::NotFound)?;
+        if t.state != "requested" {
+            return Err(TicketError::InvalidTransition {
+                from: t.state,
+                to: "open".into(),
+            });
+        }
+        let next_creator = if open_to_others {
+            None
+        } else {
+            t.created_by_session_id.clone()
+        };
+        let next_files = updated_files_json.unwrap_or(&t.files_json);
+        let effective_targets = parse_ticket_files(next_files);
+        ensure_no_overlapping_active_bugfix(conn, ws, Some(ticket_id), &effective_targets)?;
+        let next_refs = updated_knowledge_refs_json.unwrap_or(&t.knowledge_refs_json);
+        conn.execute(
+            "UPDATE tickets
+             SET state = 'open',
+                 created_by_session_id = ?1,
+                 emergency_at = NULL,
+                 files_json = ?2,
+                 knowledge_refs_json = ?3,
+                 updated_at = ?4
+             WHERE workspace_id = ?5 AND id = ?6",
+            params![next_creator, next_files, next_refs, now, ws, ticket_id],
+        )
+        .map_err(|e| from_db(db_err(e)))?;
+        conn.execute(
+            "UPDATE ticket_notices SET state = 'acked'
+             WHERE workspace_id = ?1 AND ticket_id = ?2 AND kind = 'ticket_requested' AND state = 'pending'",
+            params![ws, ticket_id],
+        )
+        .map_err(|e| from_db(db_err(e)))?;
+        audit(
+            conn,
+            actor_type,
+            actor_id,
+            "ticket.approve_request",
+            Some(ws),
+            Some("ticket"),
+            Some(ticket_id),
+            &serde_json::json!({
+                "open_to_others": open_to_others,
+                "created_by_session_id": next_creator,
+            })
+            .to_string(),
+            now,
+        )?;
+        get_ticket(conn, ws, ticket_id)?.ok_or(TicketError::NotFound)
+    })();
+    commit_or_rollback(conn, result)
+}
+
+/// Lead Planner / Operator rejects a `requested` ticket -> `cancelled` with mandatory `reason` (D40).
+pub fn reject_ticket_request(
+    conn: &Connection,
+    ws: &str,
+    ticket_id: &str,
+    reason: &str,
+    actor_type: &str,
+    actor_id: Option<&str>,
+    now: i64,
+) -> Result<Ticket, TicketError> {
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|e| from_db(db_err(e)))?;
+    let result = (|| {
+        let t = get_ticket(conn, ws, ticket_id)?.ok_or(TicketError::NotFound)?;
+        if t.state != "requested" {
+            return Err(TicketError::InvalidTransition {
+                from: t.state,
+                to: "cancelled".into(),
+            });
+        }
+        conn.execute(
+            "UPDATE tickets
+             SET state = 'cancelled', emergency_at = NULL, updated_at = ?1
+             WHERE workspace_id = ?2 AND id = ?3",
+            params![now, ws, ticket_id],
+        )
+        .map_err(|e| from_db(db_err(e)))?;
+        conn.execute(
+            "UPDATE ticket_notices SET state = 'acked'
+             WHERE workspace_id = ?1 AND ticket_id = ?2 AND kind = 'ticket_requested' AND state = 'pending'",
+            params![ws, ticket_id],
+        )
+        .map_err(|e| from_db(db_err(e)))?;
+        insert_notice(
+            conn,
+            ws,
+            ticket_id,
+            actor_id.unwrap_or("lead"),
+            "",
+            NoticeKind::TicketRequestRejected.as_str(),
+            &format!("bugfix request rejected: {reason}"),
+            now,
+        )?;
+        audit(
+            conn,
+            actor_type,
+            actor_id,
+            "ticket.reject_request",
+            Some(ws),
+            Some("ticket"),
+            Some(ticket_id),
+            &serde_json::json!({ "reason": reason }).to_string(),
+            now,
+        )?;
+        get_ticket(conn, ws, ticket_id)?.ok_or(TicketError::NotFound)
+    })();
+    commit_or_rollback(conn, result)
+}
+
+/// Lead Planner / Operator releases creator ownership (`created_by_session_id = NULL`)
+/// so the ticket becomes open to all workers (D40).
+pub fn release_ticket_ownership(
+    conn: &Connection,
+    ws: &str,
+    ticket_id: &str,
+    reason: &str,
+    actor_type: &str,
+    actor_id: Option<&str>,
+    now: i64,
+) -> Result<Ticket, TicketError> {
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|e| from_db(db_err(e)))?;
+    let result = (|| {
+        let t = get_ticket(conn, ws, ticket_id)?.ok_or(TicketError::NotFound)?;
+        if matches!(t.state.as_str(), "done" | "cancelled") {
+            return Err(TicketError::InvalidTransition {
+                from: t.state,
+                to: "open".into(),
+            });
+        }
+        let prev_creator = t.created_by_session_id.clone();
+        if matches!(
+            t.state.as_str(),
+            "requested" | "emergency" | "open" | "claimed"
+        ) {
+            release_ticket_locks(conn, ws, ticket_id)?;
+            conn.execute(
+                "UPDATE tickets
+                 SET state = 'open',
+                     created_by_session_id = NULL,
+                     owner_agent = NULL,
+                     mcp_session_id = NULL,
+                     claim_expires_at = NULL,
+                     emergency_at = NULL,
+                     updated_at = ?1
+                 WHERE workspace_id = ?2 AND id = ?3",
+                params![now, ws, ticket_id],
+            )
+            .map_err(|e| from_db(db_err(e)))?;
+        } else if t.state == "review" {
+            conn.execute(
+                "UPDATE tickets
+                 SET created_by_session_id = NULL,
+                     owner_agent = NULL,
+                     mcp_session_id = NULL,
+                     emergency_at = NULL,
+                     updated_at = ?1
+                 WHERE workspace_id = ?2 AND id = ?3",
+                params![now, ws, ticket_id],
+            )
+            .map_err(|e| from_db(db_err(e)))?;
+        } else {
+            conn.execute(
+                "UPDATE tickets
+                 SET created_by_session_id = NULL,
+                     emergency_at = NULL,
+                     updated_at = ?1
+                 WHERE workspace_id = ?2 AND id = ?3",
+                params![now, ws, ticket_id],
+            )
+            .map_err(|e| from_db(db_err(e)))?;
+        }
+        conn.execute(
+            "UPDATE ticket_notices SET state = 'acked'
+             WHERE workspace_id = ?1 AND ticket_id = ?2
+               AND kind IN ('ticket_requested','ticket_emergency') AND state = 'pending'",
+            params![ws, ticket_id],
+        )
+        .map_err(|e| from_db(db_err(e)))?;
+        audit(
+            conn,
+            actor_type,
+            actor_id,
+            "ticket.release_ownership",
+            Some(ws),
+            Some("ticket"),
+            Some(ticket_id),
+            &serde_json::json!({
+                "previous_creator_session_id": prev_creator,
+                "reason": reason,
+            })
+            .to_string(),
+            now,
+        )?;
+        get_ticket(conn, ws, ticket_id)?.ok_or(TicketError::NotFound)
+    })();
+    commit_or_rollback(conn, result)
+}
+
+/// Promote all `requested` tickets with `request_urgency = 'emergency'` whose 1-minute
+/// review window (`emergency_at <= now`) has elapsed to `state = 'emergency'` (D40).
+/// Returns `(workspace_id, ticket_id, created_by_session_id)` for each escalated ticket.
+pub fn escalate_due_emergency_requests(
+    conn: &Connection,
+    now: i64,
+) -> Result<Vec<EscalatedEmergency>, TicketError> {
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|e| from_db(db_err(e)))?;
+    let result = (|| {
+        let mut due: Vec<(String, String, Option<String>, String)> = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT workspace_id, id, created_by_session_id, title
+                     FROM tickets
+                     WHERE state = 'requested'
+                       AND request_urgency = 'emergency'
+                       AND emergency_at IS NOT NULL
+                       AND emergency_at <= ?1",
+                )
+                .map_err(|e| from_db(db_err(e)))?;
+            let rows = stmt
+                .query_map(params![now], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })
+                .map_err(|e| from_db(db_err(e)))?;
+            for r in rows {
+                due.push(r.map_err(|e| from_db(db_err(e)))?);
+            }
+        }
+
+        let mut escalated = Vec::with_capacity(due.len());
+        for (ws, tid, creator_sid, title) in due {
+            conn.execute(
+                "UPDATE tickets SET state = 'emergency', updated_at = ?1
+                 WHERE workspace_id = ?2 AND id = ?3 AND state = 'requested'",
+                params![now, &ws, &tid],
+            )
+            .map_err(|e| from_db(db_err(e)))?;
+            conn.execute(
+                "UPDATE ticket_notices SET state = 'acked'
+                 WHERE workspace_id = ?1 AND ticket_id = ?2 AND kind = 'ticket_requested' AND state = 'pending'",
+                params![&ws, &tid],
+            )
+            .map_err(|e| from_db(db_err(e)))?;
+            insert_notice(
+                conn,
+                &ws,
+                &tid,
+                "system",
+                "",
+                NoticeKind::TicketEmergency.as_str(),
+                &format!(
+                    "ticket '{title}' escalated to emergency after 1-minute lead review timeout; creator session may claim and resolve it immediately"
+                ),
+                now,
+            )?;
+            audit(
+                conn,
+                "system",
+                None,
+                "ticket.emergency_escalated",
+                Some(&ws),
+                Some("ticket"),
+                Some(&tid),
+                &serde_json::json!({
+                    "created_by_session_id": creator_sid,
+                    "reason": "lead_review_timeout_60s",
+                })
+                .to_string(),
+                now,
+            )?;
+            escalated.push((ws, tid, creator_sid));
+        }
+        Ok(escalated)
     })();
     commit_or_rollback(conn, result)
 }
@@ -913,11 +1655,16 @@ fn restore_unblocked_pending_children(
     Ok(restored)
 }
 
-/// Janitor (D16 & D28):
-/// 1. Expired virtual sessions (active `ticket_locks`) are moved to `pending` (`expired`) + reference cascade.
-/// 2. Expired regular claims are released back to `open`.
-/// 3. Expired tickets in `open`/`blocked`/`cancelled` state are deleted with audit.
-pub fn janitor_run(conn: &Connection, now: i64) -> Result<(u32, u32), TicketError> {
+/// Janitor (D16, D28, D40):
+/// 1. Escalates due `emergency`-urgency requests (> 1 minute without Lead review) to `emergency`.
+/// 2. Expired virtual sessions (active `ticket_locks`) are moved to `pending` (`expired`) + reference cascade.
+/// 3. Expired regular claims are released back to `open`.
+/// 4. Expired tickets in `open`/`blocked`/`cancelled` state are deleted with audit.
+pub fn janitor_run_with_events(
+    conn: &Connection,
+    now: i64,
+) -> Result<(u32, u32, Vec<EscalatedEmergency>), TicketError> {
+    let escalated = escalate_due_emergency_requests(conn, now)?;
     let mut virtual_expired: Vec<(String, String)> = Vec::new();
     {
         let mut stmt = conn
@@ -942,23 +1689,100 @@ pub fn janitor_run(conn: &Connection, now: i64) -> Result<(u32, u32), TicketErro
         pending_count += 1 + cascaded.len() as u32;
     }
 
-    let released = conn
-        .execute(
-            "UPDATE tickets SET state = 'open', owner_agent = NULL, mcp_session_id = NULL, claim_expires_at = NULL, updated_at = ?1
-             WHERE claim_expires_at IS NOT NULL AND claim_expires_at < ?1
-               AND state IN ('claimed','in_progress')",
-            params![now],
-        )
+    conn.execute_batch("BEGIN IMMEDIATE;")
         .map_err(|e| from_db(db_err(e)))?;
-    let deleted = conn
-        .execute(
-            "DELETE FROM tickets
-             WHERE expires_at IS NOT NULL AND expires_at < ?1
-               AND state IN ('open','blocked','cancelled')",
-            params![now],
-        )
-        .map_err(|e| from_db(db_err(e)))?;
-    Ok((pending_count + released as u32, deleted as u32))
+    let tx_res = (|| -> Result<(usize, usize), TicketError> {
+        let mut expired_leases: Vec<(String, String)> = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT workspace_id, id FROM tickets
+                     WHERE claim_expires_at IS NOT NULL AND claim_expires_at < ?1
+                       AND state IN ('claimed','in_progress')",
+                )
+                .map_err(|e| from_db(db_err(e)))?;
+            let rows = stmt
+                .query_map(params![now], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|e| from_db(db_err(e)))?;
+            for r in rows {
+                expired_leases.push(r.map_err(|e| from_db(db_err(e)))?);
+            }
+        }
+        for (ws_id, tid) in &expired_leases {
+            audit(
+                conn,
+                "system",
+                None,
+                "ticket.lease_expired",
+                Some(ws_id),
+                Some("ticket"),
+                Some(tid),
+                r#"{"reason":"claim_lease_expired"}"#,
+                now,
+            )?;
+        }
+        let released = conn
+            .execute(
+                "UPDATE tickets SET state = 'open', owner_agent = NULL, mcp_session_id = NULL, claim_expires_at = NULL, updated_at = ?1
+                 WHERE claim_expires_at IS NOT NULL AND claim_expires_at < ?1
+                   AND state IN ('claimed','in_progress')",
+                params![now],
+            )
+            .map_err(|e| from_db(db_err(e)))?;
+
+        let mut expired_tickets: Vec<(String, String, Option<String>)> = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT workspace_id, id, blocked_ticket_id FROM tickets
+                     WHERE expires_at IS NOT NULL AND expires_at < ?1
+                       AND state IN ('open','blocked','cancelled')",
+                )
+                .map_err(|e| from_db(db_err(e)))?;
+            let rows = stmt
+                .query_map(params![now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map_err(|e| from_db(db_err(e)))?;
+            for r in rows {
+                expired_tickets.push(r.map_err(|e| from_db(db_err(e)))?);
+            }
+        }
+        for (ws_id, tid, blocked_id) in &expired_tickets {
+            if let Some(bid) = blocked_id {
+                restore_paused_blocked_ticket(conn, ws_id, tid, bid, now)?;
+            }
+            audit(
+                conn,
+                "system",
+                None,
+                "ticket.expired_deleted",
+                Some(ws_id),
+                Some("ticket"),
+                Some(tid),
+                r#"{"reason":"expires_at_elapsed"}"#,
+                now,
+            )?;
+        }
+        let deleted = conn
+            .execute(
+                "DELETE FROM tickets
+                 WHERE expires_at IS NOT NULL AND expires_at < ?1
+                   AND state IN ('open','blocked','cancelled')",
+                params![now],
+            )
+            .map_err(|e| from_db(db_err(e)))?;
+        Ok((released, deleted))
+    })();
+    let (released, deleted) = commit_or_rollback(conn, tx_res)?;
+    Ok((
+        pending_count + released as u32 + escalated.len() as u32,
+        deleted as u32,
+        escalated,
+    ))
+}
+
+pub fn janitor_run(conn: &Connection, now: i64) -> Result<(u32, u32), TicketError> {
+    let (released, deleted, _) = janitor_run_with_events(conn, now)?;
+    Ok((released, deleted))
 }
 
 // ---------------------------------------------------------------- dependency & lock
@@ -3416,5 +4240,481 @@ mod tests {
         })
         .unwrap();
         assert!(c_whole.is_some());
+    }
+
+    #[test]
+    fn f22_bug_request_quota_escalation_ownership_and_anti_self_lock() {
+        let (_dir, db, now) = setup();
+        let sess1 = "sess-worker-1";
+        let sess2 = "sess-worker-2";
+
+        // 1. Normal urgency requests are unlimited (> 6 allowed), stay `requested` past 60s.
+        for i in 0..7 {
+            let files = format!(r#"[{{"op":"update","path":"src/normal_{i}.rs"}}]"#);
+            let req = with_conn(&db, |c| {
+                create_ticket_request(
+                    c,
+                    DEFAULT_WORKSPACE,
+                    &TicketRequestInput {
+                        title: &format!("Normal bug {i}"),
+                        description: "",
+                        reason: "normal bug report",
+                        evidence: "unit fail",
+                        urgency: RequestUrgency::Normal,
+                        creator_session_id: sess1,
+                        blocked_ticket_id: None,
+                        files_json: &files,
+                        knowledge_refs_json: r#"[".knowledges/plan.md"]"#,
+                    },
+                    now,
+                )
+            })
+            .unwrap();
+            assert_eq!(req.state, "requested");
+            assert_eq!(req.request_urgency, "normal");
+            assert_eq!(req.emergency_at, None);
+        }
+
+        // 2. Deduplication rejects another active bugfix touching the same (path, symbol)
+        let dup_err = with_conn(&db, |c| {
+            create_ticket_request(
+                c,
+                DEFAULT_WORKSPACE,
+                &TicketRequestInput {
+                    title: "Dup bug",
+                    description: "",
+                    reason: "duplicate target",
+                    evidence: "",
+                    urgency: RequestUrgency::Normal,
+                    creator_session_id: sess2,
+                    blocked_ticket_id: None,
+                    files_json: r#"[{"op":"update","path":"src/normal_0.rs"}]"#,
+                    knowledge_refs_json: r#"[".knowledges/plan.md"]"#,
+                },
+                now + 1,
+            )
+        })
+        .unwrap_err();
+        assert!(matches!(dup_err, TicketError::DuplicateActiveBugfix { .. }));
+
+        // 3. Emergency urgency is capped at MAX_ACTIVE_EMERGENCY_PER_SESSION = 5 per session
+        let mut emg_ids = Vec::new();
+        for i in 0..5 {
+            let files = format!(r#"[{{"op":"update","path":"src/emg_{i}.rs","symbol":"fn_{i}"}}]"#);
+            let req = with_conn(&db, |c| {
+                create_ticket_request(
+                    c,
+                    DEFAULT_WORKSPACE,
+                    &TicketRequestInput {
+                        title: &format!("Emergency bug {i}"),
+                        description: "",
+                        reason: "critical panic",
+                        evidence: "stacktrace",
+                        urgency: RequestUrgency::Emergency,
+                        creator_session_id: sess1,
+                        blocked_ticket_id: None,
+                        files_json: &files,
+                        knowledge_refs_json: r#"[".knowledges/plan.md"]"#,
+                    },
+                    now,
+                )
+            })
+            .unwrap();
+            assert_eq!(req.emergency_at, Some(now + EMERGENCY_REVIEW_WINDOW_MS));
+            emg_ids.push(req.id);
+        }
+        // 6th emergency request for sess1 fails with EmergencyQuotaExceeded
+        let quota_err = with_conn(&db, |c| {
+            create_ticket_request(
+                c,
+                DEFAULT_WORKSPACE,
+                &TicketRequestInput {
+                    title: "Emergency 6",
+                    description: "",
+                    reason: "too many",
+                    evidence: "",
+                    urgency: RequestUrgency::Emergency,
+                    creator_session_id: sess1,
+                    blocked_ticket_id: None,
+                    files_json: r#"[{"op":"update","path":"src/emg_5.rs"}]"#,
+                    knowledge_refs_json: r#"[".knowledges/plan.md"]"#,
+                },
+                now + 2,
+            )
+        })
+        .unwrap_err();
+        assert!(matches!(
+            quota_err,
+            TicketError::EmergencyQuotaExceeded { active: 5, max: 5 }
+        ));
+
+        // Different session (sess2) still has its own 5-ticket emergency quota
+        let s2_emg = with_conn(&db, |c| {
+            create_ticket_request(
+                c,
+                DEFAULT_WORKSPACE,
+                &TicketRequestInput {
+                    title: "Sess2 Emergency",
+                    description: "",
+                    reason: "isolated quota",
+                    evidence: "",
+                    urgency: RequestUrgency::Emergency,
+                    creator_session_id: sess2,
+                    blocked_ticket_id: None,
+                    files_json: r#"[{"op":"update","path":"src/emg_0.rs","symbol":"other_sym"}]"#,
+                    knowledge_refs_json: r#"[".knowledges/plan.md"]"#,
+                },
+                now + 3,
+            )
+        })
+        .unwrap();
+        assert_eq!(s2_emg.state, "requested");
+
+        // 4. Requested ticket cannot be claimed before review / escalation
+        let pending_err = with_conn(&db, |c| {
+            try_claim_with_session(
+                c,
+                DEFAULT_WORKSPACE,
+                &emg_ids[0],
+                "agent-1",
+                Some(sess1),
+                now + 10,
+                30_000,
+            )
+        })
+        .unwrap_err();
+        assert!(matches!(
+            pending_err,
+            TicketError::RequestReviewPending { .. }
+        ));
+
+        // 5. Before 60s, janitor does NOT escalate emergency requests
+        let (rel_early, _, esc_early) = with_conn(&db, |c| {
+            janitor_run_with_events(c, now + EMERGENCY_REVIEW_WINDOW_MS - 1)
+        })
+        .unwrap();
+        assert_eq!(rel_early, 0);
+        assert!(esc_early.is_empty());
+
+        // At 60s, the 5 `now`-created emergency requests escalate while `now+3` waits 3ms more;
+        // at 60s+3ms, the 6th emergency request escalates too while normal requests stay `requested`.
+        let (_, _, esc_due) = with_conn(&db, |c| {
+            janitor_run_with_events(c, now + EMERGENCY_REVIEW_WINDOW_MS)
+        })
+        .unwrap();
+        assert_eq!(esc_due.len(), 5);
+        let (_, _, esc_due_2) = with_conn(&db, |c| {
+            janitor_run_with_events(c, now + EMERGENCY_REVIEW_WINDOW_MS + 3)
+        })
+        .unwrap();
+        assert_eq!(esc_due_2.len(), 1);
+        assert_eq!(esc_due_2[0].1, s2_emg.id);
+        let escalated_t = with_conn(&db, |c| {
+            get_ticket(c, DEFAULT_WORKSPACE, &emg_ids[0]).unwrap()
+        })
+        .unwrap();
+        assert_eq!(escalated_t.state, "emergency");
+
+        // 6. Another worker (sess2) is blocked from claiming sess1's emergency ticket
+        let locked_err = with_conn(&db, |c| {
+            try_claim_with_session(
+                c,
+                DEFAULT_WORKSPACE,
+                &emg_ids[0],
+                "agent-2",
+                Some(sess2),
+                now + 70_000,
+                30_000,
+            )
+        })
+        .unwrap_err();
+        assert!(matches!(locked_err, TicketError::CreatorOwnershipLocked(_)));
+
+        // Releasing ownership lets sess2 claim it
+        let released_own = with_conn(&db, |c| {
+            release_ticket_ownership(
+                c,
+                DEFAULT_WORKSPACE,
+                &emg_ids[0],
+                "handoff to sess2",
+                "user",
+                Some("lead"),
+                now + 71_000,
+            )
+        })
+        .unwrap();
+        assert_eq!(released_own.state, "open");
+        assert!(released_own.created_by_session_id.is_none());
+        let claimed_by_s2 = with_conn(&db, |c| {
+            try_claim_with_session(
+                c,
+                DEFAULT_WORKSPACE,
+                &emg_ids[0],
+                "agent-2",
+                Some(sess2),
+                now + 72_000,
+                30_000,
+            )
+        })
+        .unwrap();
+        assert!(claimed_by_s2.is_some());
+
+        // 7. Anti-self-locking (`blocked_ticket_id`): claiming bugfix pauses blocked ticket and resumes it on `Done`
+        let feature_t = with_conn(&db, |c| {
+            create_ticket_with_manifest(
+                c,
+                DEFAULT_WORKSPACE,
+                "Feature work",
+                "",
+                Some(TicketCategory::Feature),
+                r#"[{"op":"update","path":"src/shared.rs","symbol":"shared_fn"}]"#,
+                r#"[".knowledges/plan.md"]"#,
+                None,
+                now + 73_000,
+            )
+        })
+        .unwrap();
+        with_conn(&db, |c| {
+            try_claim_with_session(
+                c,
+                DEFAULT_WORKSPACE,
+                &feature_t.id,
+                "agent-1",
+                Some(sess1),
+                now + 74_000,
+                30_000,
+            )
+        })
+        .unwrap()
+        .unwrap();
+
+        let blocking_bug = with_conn(&db, |c| {
+            create_ticket_request(
+                c,
+                DEFAULT_WORKSPACE,
+                &TicketRequestInput {
+                    title: "Bug blocking feature",
+                    description: "",
+                    reason: "shared_fn has bug",
+                    evidence: "",
+                    urgency: RequestUrgency::Normal,
+                    creator_session_id: sess1,
+                    blocked_ticket_id: Some(&feature_t.id),
+                    files_json: r#"[{"op":"update","path":"src/shared.rs","symbol":"shared_fn"}]"#,
+                    knowledge_refs_json: r#"[".knowledges/plan.md"]"#,
+                },
+                now + 75_000,
+            )
+        })
+        .unwrap();
+        with_conn(&db, |c| {
+            approve_ticket_request(
+                c,
+                DEFAULT_WORKSPACE,
+                &blocking_bug.id,
+                false,
+                None,
+                None,
+                "user",
+                Some("lead"),
+                now + 76_000,
+            )
+        })
+        .unwrap();
+
+        // Claiming blocking_bug automatically pauses feature_t (`blocked`) & moves its lock
+        with_conn(&db, |c| {
+            try_claim_with_session(
+                c,
+                DEFAULT_WORKSPACE,
+                &blocking_bug.id,
+                "agent-1",
+                Some(sess1),
+                now + 77_000,
+                30_000,
+            )
+        })
+        .unwrap()
+        .unwrap();
+        let paused_feature = with_conn(&db, |c| {
+            get_ticket(c, DEFAULT_WORKSPACE, &feature_t.id).unwrap()
+        })
+        .unwrap();
+        assert_eq!(paused_feature.state, "blocked");
+        assert_eq!(
+            paused_feature.pending_reason,
+            format!("paused for bugfix {}", blocking_bug.id)
+        );
+
+        // Complete blocking_bug -> feature_t automatically resumes to `claimed` with lock restored
+        with_conn(&db, |c| {
+            transition(
+                c,
+                DEFAULT_WORKSPACE,
+                &blocking_bug.id,
+                TicketState::InProgress,
+                Actor::Agent,
+                Some("agent-1"),
+                "fixing",
+                now + 78_000,
+            )?;
+            transition(
+                c,
+                DEFAULT_WORKSPACE,
+                &blocking_bug.id,
+                TicketState::Review,
+                Actor::Agent,
+                Some("agent-1"),
+                "ready",
+                now + 79_000,
+            )?;
+            transition(
+                c,
+                DEFAULT_WORKSPACE,
+                &blocking_bug.id,
+                TicketState::Done,
+                Actor::Agent,
+                Some("agent-1"),
+                "done",
+                now + 80_000,
+            )
+        })
+        .unwrap();
+        let resumed_feature = with_conn(&db, |c| {
+            get_ticket(c, DEFAULT_WORKSPACE, &feature_t.id).unwrap()
+        })
+        .unwrap();
+        assert_eq!(resumed_feature.state, "claimed");
+        assert!(resumed_feature.pending_reason.is_empty());
+
+        // 8. Reject request cancels it and emits `ticket_request_rejected` notice
+        let to_reject = with_conn(&db, |c| {
+            create_ticket_request(
+                c,
+                DEFAULT_WORKSPACE,
+                &TicketRequestInput {
+                    title: "Reject me",
+                    description: "",
+                    reason: "not needed",
+                    evidence: "",
+                    urgency: RequestUrgency::Normal,
+                    creator_session_id: sess2,
+                    blocked_ticket_id: None,
+                    files_json: r#"[{"op":"update","path":"src/rej.rs"}]"#,
+                    knowledge_refs_json: r#"[".knowledges/plan.md"]"#,
+                },
+                now + 81_000,
+            )
+        })
+        .unwrap();
+        let rejected = with_conn(&db, |c| {
+            reject_ticket_request(
+                c,
+                DEFAULT_WORKSPACE,
+                &to_reject.id,
+                "out of scope",
+                "user",
+                Some("lead"),
+                now + 82_000,
+            )
+        })
+        .unwrap();
+        assert_eq!(rejected.state, "cancelled");
+        let notices = with_conn(&db, |c| {
+            pending_notices(c, DEFAULT_WORKSPACE, std::slice::from_ref(&to_reject.id)).unwrap()
+        });
+        assert!(
+            notices
+                .iter()
+                .any(|n| n.kind == "ticket_request_rejected" && n.message.contains("out of scope"))
+        );
+
+        // 9. release_ticket_ownership rejects terminal `done`/`cancelled` tickets
+        let rel_term_err = with_conn(&db, |c| {
+            release_ticket_ownership(
+                c,
+                DEFAULT_WORKSPACE,
+                &to_reject.id,
+                "cannot reopen cancelled",
+                "user",
+                Some("lead"),
+                now + 83_000,
+            )
+        })
+        .unwrap_err();
+        assert!(matches!(
+            rel_term_err,
+            TicketError::InvalidTransition { .. }
+        ));
+
+        // 10. Deleting a claimed bugfix ticket unpauses its `blocked_ticket_id`
+        let bug_del = with_conn(&db, |c| {
+            create_ticket_request(
+                c,
+                DEFAULT_WORKSPACE,
+                &TicketRequestInput {
+                    title: "Delete me while blocking feature",
+                    description: "",
+                    reason: "duplicate of upstream",
+                    evidence: "",
+                    urgency: RequestUrgency::Normal,
+                    creator_session_id: sess1,
+                    blocked_ticket_id: Some(&feature_t.id),
+                    files_json: r#"[{"op":"update","path":"src/shared.rs","symbol":"shared_fn"}]"#,
+                    knowledge_refs_json: r#"[".knowledges/plan.md"]"#,
+                },
+                now + 84_000,
+            )
+        })
+        .unwrap();
+        with_conn(&db, |c| {
+            approve_ticket_request(
+                c,
+                DEFAULT_WORKSPACE,
+                &bug_del.id,
+                false,
+                None,
+                None,
+                "user",
+                Some("lead"),
+                now + 85_000,
+            )?;
+            try_claim_with_session(
+                c,
+                DEFAULT_WORKSPACE,
+                &bug_del.id,
+                "agent-1",
+                Some(sess1),
+                now + 86_000,
+                30_000,
+            )
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            with_conn(&db, |c| get_ticket(c, DEFAULT_WORKSPACE, &feature_t.id)
+                .unwrap())
+            .unwrap()
+            .state,
+            "blocked"
+        );
+        with_conn(&db, |c| {
+            delete_ticket_with_audit(
+                c,
+                DEFAULT_WORKSPACE,
+                &bug_del.id,
+                "user",
+                Some("lead"),
+                "superseded",
+                now + 87_000,
+            )
+        })
+        .unwrap();
+        let resumed_after_del = with_conn(&db, |c| {
+            get_ticket(c, DEFAULT_WORKSPACE, &feature_t.id).unwrap()
+        })
+        .unwrap();
+        assert_eq!(resumed_after_del.state, "claimed");
+        assert!(resumed_after_del.pending_reason.is_empty());
     }
 }

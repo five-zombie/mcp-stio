@@ -909,7 +909,7 @@ async fn mcp_post_for(
                 .clone()
                 .unwrap_or_else(|| format!("session:{uuid}"));
             let conn = mcp_studio_core::lock(&state.runtime.db);
-            let _ = mcp_studio_storage::mcp_sessions::upsert_session(
+            if let Err(e) = mcp_studio_storage::mcp_sessions::upsert_session(
                 conn.conn(),
                 &principal.workspace_id,
                 uuid,
@@ -918,7 +918,12 @@ async fn mcp_post_for(
                 negotiated,
                 mcp_studio_storage::mcp_sessions::BODY_UUID_SESSION_IDLE_MS,
                 now,
-            );
+            ) {
+                state.control.logger.warn(
+                    "upsert_session failed",
+                    &[crate::logging::field("error", &e.to_string())],
+                );
+            }
             drop(conn);
             state.control.publish_event(
                 "workspace.session_updated",
@@ -977,16 +982,11 @@ async fn mcp_post_for(
                 let agent_label = req_agent_id_header
                     .clone()
                     .unwrap_or_else(|| format!("session:{uuid}"));
-                let conn = mcp_studio_core::lock(&state.runtime.db);
-                let _ = mcp_studio_storage::mcp_sessions::expire_idle_sessions(conn.conn(), now);
-                let _ = mcp_studio_storage::mcp_sessions::upsert_session(
-                    conn.conn(),
+                maintain_body_uuid_session(
+                    &state,
                     &principal.workspace_id,
                     uuid,
-                    mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID,
-                    Some(&agent_label),
-                    mcp::PROTOCOL_VERSION,
-                    mcp_studio_storage::mcp_sessions::BODY_UUID_SESSION_IDLE_MS,
+                    &agent_label,
                     now,
                 );
             }
@@ -1089,6 +1089,13 @@ async fn mcp_post_for(
                     &response_headers,
                 );
             };
+            if uri == "mcp-studio://profile/active" {
+                let res = build_active_profile_resource(&state.runtime, &workspace_id);
+                return apply_response_headers(
+                    to_response(mcp::HandleResult::ok(parsed.req_id.as_ref(), res)),
+                    &response_headers,
+                );
+            }
             match crate::mcp_guides::resource_read_json(uri) {
                 Ok(res) => to_response(mcp::HandleResult::ok(parsed.req_id.as_ref(), res)),
                 Err(msg) => to_response(mcp::HandleResult::error(
@@ -1145,20 +1152,13 @@ async fn mcp_post_for(
             let effective_agent_id = req_agent_id_header
                 .clone()
                 .unwrap_or_else(|| format!("session:{effective_session_id}"));
-            {
-                let conn = mcp_studio_core::lock(&state.runtime.db);
-                let _ = mcp_studio_storage::mcp_sessions::expire_idle_sessions(conn.conn(), now);
-                let _ = mcp_studio_storage::mcp_sessions::upsert_session(
-                    conn.conn(),
-                    &principal.workspace_id,
-                    &effective_session_id,
-                    mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID,
-                    Some(&effective_agent_id),
-                    mcp::PROTOCOL_VERSION,
-                    mcp_studio_storage::mcp_sessions::BODY_UUID_SESSION_IDLE_MS,
-                    now,
-                );
-            }
+            maintain_body_uuid_session(
+                &state,
+                &principal.workspace_id,
+                &effective_session_id,
+                &effective_agent_id,
+                now,
+            );
             if newly_claimed {
                 state.control.publish_event(
                     "workspace.session_updated",
@@ -1445,6 +1445,46 @@ async fn mcp_post_for(
                             &params,
                         )
                         .await;
+                        if let Ok(ref val) = res
+                            && let Some(name) = called_name.as_deref()
+                        {
+                            match name {
+                                "ticket.request" => {
+                                    let ev_payload = serde_json::json!({
+                                        "workspace_id": principal.workspace_id,
+                                        "ticket_id": val.get("ticket_id"),
+                                        "state": val.get("state"),
+                                        "urgency": val.get("urgency"),
+                                        "created_by_session_id": val.get("created_by_session_id"),
+                                    })
+                                    .to_string();
+                                    state
+                                        .control
+                                        .publish_event("ticket.requested", ev_payload.clone());
+                                    state.control.publish_event("ticket.updated", ev_payload);
+                                }
+                                "ticket.approve_request"
+                                | "ticket.reject_request"
+                                | "ticket.release_ownership"
+                                | "ticket.create"
+                                | "ticket.claim"
+                                | "ticket.release"
+                                | "ticket.update"
+                                | "ticket.delete" => {
+                                    state.control.publish_event(
+                                        "ticket.updated",
+                                        serde_json::json!({
+                                            "workspace_id": principal.workspace_id,
+                                            "ticket_id": val.get("ticket_id"),
+                                            "state": val.get("state"),
+                                            "tool": name,
+                                        })
+                                        .to_string(),
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
                         let dur_ms = call_started.elapsed().as_millis() as u64;
                         let out_bytes = match &res {
                             Ok(v) => v.to_string().len(),
@@ -1495,6 +1535,52 @@ async fn mcp_post_for(
         &format!("rpc={}", parsed.method),
     );
     apply_response_headers(resp, &response_headers)
+}
+
+fn maintain_body_uuid_session(
+    state: &AppState,
+    workspace_id: &str,
+    session_id: &str,
+    agent_label: &str,
+    now: i64,
+) {
+    let reopened = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let reopened =
+            match mcp_studio_storage::mcp_sessions::expire_idle_sessions(conn.conn(), now) {
+                Ok((_, pairs)) => pairs,
+                Err(e) => {
+                    state.control.logger.warn(
+                        "expire_idle_sessions failed",
+                        &[crate::logging::field("error", &e.to_string())],
+                    );
+                    Vec::new()
+                }
+            };
+        if let Err(e) = mcp_studio_storage::mcp_sessions::upsert_session(
+            conn.conn(),
+            workspace_id,
+            session_id,
+            mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID,
+            Some(agent_label),
+            mcp::PROTOCOL_VERSION,
+            mcp_studio_storage::mcp_sessions::BODY_UUID_SESSION_IDLE_MS,
+            now,
+        ) {
+            state.control.logger.warn(
+                "upsert_session failed",
+                &[crate::logging::field("error", &e.to_string())],
+            );
+        }
+        reopened
+    };
+    if !reopened.is_empty() {
+        let mut ve = mcp_studio_core::lock(&state.runtime.virtual_editor);
+        for (ws_id, tid) in reopened {
+            // Best-effort buffer discard when an idle session expires and its ticket reopens.
+            let _ = ve.discard_buffer(&ws_id, &tid);
+        }
+    }
 }
 
 /// Tool name in `tools/call` (None when params are invalid).
@@ -1887,15 +1973,63 @@ fn check_batch_steps_auth(
     Ok(())
 }
 
+fn build_active_profile_resource(runtime: &ToolRuntime, workspace_id: &str) -> serde_json::Value {
+    let (user_profile, proj_dir, changes_since_audit) = {
+        let db = mcp_studio_core::lock(&runtime.db);
+        let u = mcp_studio_storage::profile::get_user_profile(db.conn())
+            .ok()
+            .flatten();
+        let dir = mcp_studio_storage::workspaces::get(db.conn(), workspace_id)
+            .ok()
+            .flatten()
+            .map(|w| w.project_dir)
+            .filter(|d| !d.trim().is_empty());
+        let c = mcp_studio_storage::profile::get_workspace_audit_changes(db.conn(), workspace_id)
+            .unwrap_or(0);
+        (u, dir, c)
+    };
+    let project_profile = proj_dir.as_deref().and_then(|d| {
+        crate::knowledges::read_project_profile(std::path::Path::new(d))
+            .ok()
+            .flatten()
+    });
+    let audit_due = project_profile
+        .as_ref()
+        .is_some_and(|p| p.audit_cadence.is_due(changes_since_audit, p.audit_every_n));
+    let compact_digest = mcp_studio_core::profile::build_compact_constitution_digest(
+        user_profile.as_ref(),
+        project_profile.as_ref(),
+        audit_due,
+    );
+    let payload = serde_json::json!({
+        "workspace_id": workspace_id,
+        "user_profile": user_profile,
+        "project_profile": project_profile,
+        "compact_digest": compact_digest,
+        "changes_since_audit": changes_since_audit,
+        "audit_due": audit_due,
+    });
+    let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string());
+    serde_json::json!({
+        "contents": [
+            {
+                "uri": "mcp-studio://profile/active",
+                "mimeType": "application/json",
+                "text": text,
+            }
+        ]
+    })
+}
+
 fn workspace_identity(
     runtime: &ToolRuntime,
     workspace_id: &str,
 ) -> (String, String, String, String) {
     let db = mcp_studio_core::lock(&runtime.db);
     let knl_installed = crate::knowledges::is_knl_view_installed();
-    let workflow_hint = "Guided workflow & coding rules (D32/D35):\n\
+    let workflow_hint = "Guided workflow & coding rules (D32/D35/D40):\n\
 1. START HERE: Call `workflow.status` first (with `session_id: null` on your first call, then reuse the returned `session_id` UUID on every subsequent call). It returns your `session_role` (`lead_planner` vs `worker`), `current_stage`, `next_recommended_action` (whether to START or WAIT), `ticket_creation_rules`, and `coding_lifecycle`.\n\
-2. ROLES & WHEN TO WAIT: Only sessions with `ticket.create` delegation enabled in Dashboard -> Connected Sessions (`session_role.role == \"lead_planner\"`) may call `ticket.create`, `ticket.delete`, `ticket.freeze`, `plan.create`, `plan.update`, or `plan.promote`. If your session is a `worker` (`can_manage_tickets == false`) and `tickets.ready_to_claim` is empty, WAIT and poll `workflow.status` / `ticket.list` (do NOT attempt `ticket.create` or `plan.create`).\n\
+2. ROLES, WAITING & WORKER BUG REQUESTS: Only sessions with `ticket.create` delegation enabled in Dashboard -> Connected Sessions (`session_role.role == \"lead_planner\"`) may call `ticket.create`, `ticket.delete`, `ticket.freeze`, `ticket.approve_request`, `ticket.reject_request`, `ticket.release_ownership`, `plan.create`, `plan.update`, or `plan.promote`. Lead Planners must review `tickets.requested` before planning new work. If your session is a `worker` (`can_manage_tickets == false`) and `tickets.ready_to_claim` is empty, WAIT and poll `workflow.status` / `ticket.list` (do NOT call `ticket.create` or `plan.create`). If a worker discovers a real bug outside active ticket scope, submit `ticket.request` (`reason`, `knowledge_refs`, `files`, optional `evidence`/`blocked_ticket_id`, `urgency: \"normal\" | \"emergency\"`; `emergency` max 5 active/session with 1-minute Lead review auto-escalation; creator-owned until done unless Lead calls `ticket.release_ownership`).\n\
 3. HOW TO CREATE TICKETS (Lead Planner only): Never create tickets before relevant `.knowledges/` docs exist (`knowledge.scaffold` / `knowledge.write`). Every `ticket.create` requires `title`, `ticket_type` (`feature|refactor|bugfix|cleanup`), `knowledge_refs` (>= 1 existing `.knowledges/...` file), and `files` (`[{\"op\": \"create|update|delete\", \"path\": \"src/...\", \"symbol\": \"optional_rust_symbol\"}]`, never `.knowledges/`). Use `plan.create` -> `plan.validate` -> `plan.promote` for >= 2 tickets.\n\
 4. WHEN CODING STARTS & EXACT CODING LOOP: NEVER edit or create source files before claiming a ticket (`ticket.claim`). Once a ticket is claimed by your session: `ticket.claim(ticket_id)` -> `ticket.update(ticket_id, state=\"in_progress\")` -> `buffer.open(ticket_id, path, expires_in_ms=120000)` (max `180000` ms) -> `symbol.replace`/`symbol.insert`/`symbol.rename`/`symbol.delete` or `buffer.patch` -> `ticket.check()` -> `buffer.commit(ticket_id)` -> `ticket.update(ticket_id, state=\"review\")` -> `ticket.update(ticket_id, state=\"done\")`.\n\
 5. BUILT-IN SKILLS: Read MCP prompts (`mcp-studio-workflow`, `mcp-studio-ticket-rules`, `mcp-studio-coding-loop`, `mcp-studio-worker-sync`) or resources (`mcp-studio://skills/*`) for full examples.";
@@ -1918,6 +2052,31 @@ fn workspace_identity(
             }
             if !instructions.contains("session_id") {
                 instructions = format!("{instructions}\n\n{session_hint}");
+            }
+            let user_profile = mcp_studio_storage::profile::get_user_profile(db.conn())
+                .ok()
+                .flatten();
+            let changes_since_audit =
+                mcp_studio_storage::profile::get_workspace_audit_changes(db.conn(), workspace_id)
+                    .unwrap_or(0);
+            let project_profile = if ws.project_dir.trim().is_empty() {
+                None
+            } else {
+                crate::knowledges::read_project_profile(std::path::Path::new(&ws.project_dir))
+                    .ok()
+                    .flatten()
+            };
+            let audit_due = project_profile
+                .as_ref()
+                .is_some_and(|p| p.audit_cadence.is_due(changes_since_audit, p.audit_every_n));
+            let digest = mcp_studio_core::profile::build_compact_constitution_digest(
+                user_profile.as_ref(),
+                project_profile.as_ref(),
+                audit_due,
+            );
+            if !digest.is_empty() {
+                instructions =
+                    format!("{instructions}\n\nActive Profile & Constitution (D41):\n{digest}");
             }
             let title = if ws.title.trim().is_empty() {
                 mcp::SERVER_NAME.to_string()
@@ -3570,5 +3729,773 @@ mod tests {
         let rread = json_body(rread_res).await;
         let rtext = rread["result"]["contents"][0]["text"].as_str().unwrap();
         assert!(rtext.contains("buffer.open"));
+    }
+
+    #[tokio::test]
+    async fn f22_worker_bug_request_lead_review_escalation_and_webhook_e2e() {
+        use std::io::{Read, Write};
+        use std::net::Ipv4Addr;
+
+        let (state, token) = bearer_state(&["tools:read", "tickets:read", "tickets:write"]);
+        let ws_id = auth::default_workspace().to_string();
+        let proj = std::env::temp_dir().join(format!(
+            "mcp-studio-f22-http-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(proj.join(".knowledges/docs")).unwrap();
+        std::fs::create_dir_all(proj.join("src")).unwrap();
+        std::fs::write(proj.join(".knowledges/docs/plan.md"), "# Plan\n").unwrap();
+        std::fs::write(
+            proj.join("src/lib.rs"),
+            "pub fn buggy_fn() -> i32 { 0 }\npub fn other_fn() -> i32 { 1 }\n",
+        )
+        .unwrap();
+
+        {
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            conn.conn()
+                .execute(
+                    "UPDATE workspaces SET project_dir = ?1 WHERE id = ?2",
+                    params![proj.to_string_lossy().as_ref(), ws_id],
+                )
+                .unwrap();
+        }
+        state.runtime.start_queue();
+        state.runtime.set_allow_private_dev(true);
+
+        // Configure webhook listening for `ticket.emergency`
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (wh_tx, wh_rx) = tokio::sync::oneshot::channel::<String>();
+        let _mock_wh = std::thread::spawn(move || {
+            if let Ok((mut sock, _)) = listener.accept() {
+                let mut data = Vec::new();
+                let mut buf = [0u8; 2048];
+                loop {
+                    let n = sock.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    data.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hdr_text = String::from_utf8_lossy(&data[..pos]);
+                        let content_len: usize = hdr_text
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    v.trim().parse().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        if data.len() >= pos + 4 + content_len {
+                            break;
+                        }
+                    }
+                }
+                let _ = sock.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+                let _ = wh_tx.send(String::from_utf8_lossy(&data).into_owned());
+            }
+        });
+        {
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            let wh = mcp_studio_storage::webhooks::create(
+                conn.conn(),
+                Some(&ws_id),
+                &format!("http://{addr}/hook"),
+                &["ticket.emergency".to_string()],
+                true,
+                now_ms(),
+            )
+            .unwrap();
+            mcp_studio_storage::secrets::put_secret(
+                conn.conn(),
+                &state.runtime.master_key.key,
+                1,
+                mcp_studio_storage::secrets::SecretOwnerType::Webhook,
+                &wh.id,
+                mcp_studio_storage::webhooks::WEBHOOK_SECRET_NAME,
+                b"f22-webhook-secret",
+                now_ms(),
+            )
+            .unwrap();
+        }
+
+        let mut sse_rx = state.control.subscribe_events();
+        let app = mcp_router(state.max_body).with_state(state.clone());
+        let init_res = app
+            .clone()
+            .oneshot(request(Method::POST, "/mcp", Some(&token), None))
+            .await
+            .unwrap();
+        assert_eq!(init_res.status(), StatusCode::OK);
+        let transport_sid = init_res
+            .headers()
+            .get(mcp::SESSION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_string();
+        let init_json = json_body(init_res).await;
+        assert!(
+            init_json["result"]["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("ticket.request")
+        );
+
+        let lead_sid = "11111111-aaaa-4111-8111-111111111111";
+        let worker_sid = "22222222-bbbb-4222-8222-222222222222";
+        let worker2_sid = "33333333-cccc-4333-8333-333333333333";
+
+        let call_tool = |id: i64, payload: serde_json::Value| {
+            let app = app.clone();
+            let token = token.clone();
+            let sid = transport_sid.clone();
+            async move {
+                app.oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/mcp")
+                        .header("host", HOST)
+                        .header("content-type", "application/json")
+                        .header("authorization", format!("Bearer {token}"))
+                        .header(mcp::SESSION_HEADER, &sid)
+                        .body(Body::from(
+                            serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "method": "tools/call",
+                                "params": payload
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+            }
+        };
+
+        // Initialize Lead session (delegated) and Worker sessions (undelegated)
+        let _ = call_tool(
+            2,
+            serde_json::json!({ "name": "workflow.status", "arguments": { "session_id": lead_sid } }),
+        )
+        .await;
+        let _ = call_tool(
+            3,
+            serde_json::json!({ "name": "workflow.status", "arguments": { "session_id": worker_sid } }),
+        )
+        .await;
+        {
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            mcp_studio_storage::mcp_sessions::set_ticket_create_delegate(
+                conn.conn(),
+                &ws_id,
+                lead_sid,
+                true,
+                "user",
+                Some("operator"),
+                now_ms(),
+            )
+            .unwrap();
+        }
+
+        // 1. AST symbol validation rejects missing symbol on ticket.request
+        let bad_sym = call_tool(
+            4,
+            serde_json::json!({
+                "name": "ticket.request",
+                "arguments": {
+                    "session_id": worker_sid,
+                    "title": "Bad sym",
+                    "reason": "test",
+                    "urgency": "normal",
+                    "knowledge_refs": [".knowledges/docs/plan.md"],
+                    "files": [{ "op": "update", "path": "src/lib.rs", "symbol": "missing_sym" }]
+                }
+            }),
+        )
+        .await;
+        assert_eq!(
+            json_body(bad_sym).await["error"]["data"]["code"],
+            "symbol_not_found"
+        );
+
+        // 2. Worker submits valid `normal` bugfix request -> succeeds without ticket_create_delegated
+        let req_res = call_tool(
+            5,
+            serde_json::json!({
+                "name": "ticket.request",
+                "arguments": {
+                    "session_id": worker_sid,
+                    "title": "Fix buggy_fn return value",
+                    "reason": "buggy_fn returns 0 instead of 42",
+                    "evidence": "assert_eq!(buggy_fn(), 42) failed",
+                    "urgency": "normal",
+                    "knowledge_refs": [".knowledges/docs/plan.md"],
+                    "files": [{ "op": "update", "path": "src/lib.rs", "symbol": "buggy_fn" }]
+                }
+            }),
+        )
+        .await;
+        assert_eq!(req_res.status(), StatusCode::OK);
+        let req_body = json_body(req_res).await;
+        let req_data: serde_json::Value =
+            serde_json::from_str(req_body["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let req_tid = req_data["ticket_id"].as_str().unwrap().to_string();
+        assert_eq!(req_data["state"], "requested");
+        assert_eq!(req_data["created_by_session_id"], worker_sid);
+
+        // Verify SSE `ticket.requested` emitted for Dashboard
+        let mut saw_requested_sse = false;
+        while let Ok((ev, _)) = sse_rx.try_recv() {
+            if ev == "ticket.requested" {
+                saw_requested_sse = true;
+                break;
+            }
+        }
+        assert!(saw_requested_sse, "expected ticket.requested SSE event");
+
+        // 3. Lead Planner receives `ticket_requested` piggyback notice and workflow.status prioritizes review
+        let lead_ws = call_tool(
+            6,
+            serde_json::json!({ "name": "workflow.status", "arguments": { "session_id": lead_sid } }),
+        )
+        .await;
+        let lead_ws_json = json_body(lead_ws).await;
+        let notices = lead_ws_json["result"]["notices"].as_array().unwrap();
+        assert!(notices.iter().any(|n| n["kind"] == "ticket_requested"));
+        let lead_status: serde_json::Value = serde_json::from_str(
+            lead_ws_json["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            lead_status["next_recommended_action"]["mode"],
+            "review_request"
+        );
+        assert_eq!(
+            lead_status["next_recommended_action"]["tool"],
+            "ticket.approve_request"
+        );
+
+        // Lead reads request details (`request_reason`, `request_evidence`)
+        let read_res = call_tool(
+            7,
+            serde_json::json!({
+                "name": "ticket.read",
+                "arguments": { "session_id": lead_sid, "ticket_id": req_tid }
+            }),
+        )
+        .await;
+        let read_data: serde_json::Value = serde_json::from_str(
+            json_body(read_res).await["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(read_data["request_urgency"], "normal");
+        assert_eq!(
+            read_data["request_reason"],
+            "buggy_fn returns 0 instead of 42"
+        );
+        assert_eq!(
+            read_data["request_evidence"],
+            "assert_eq!(buggy_fn(), 42) failed"
+        );
+
+        // Worker cannot bypass Lead review via `ticket.update`
+        let bypass_res = call_tool(
+            8,
+            serde_json::json!({
+                "name": "ticket.update",
+                "arguments": { "session_id": worker_sid, "ticket_id": req_tid, "state": "open" }
+            }),
+        )
+        .await;
+        assert_eq!(
+            json_body(bypass_res).await["error"]["data"]["code"],
+            "request_review_pending"
+        );
+
+        // Lead approves keeping creator ownership (rejecting invalid revised symbol first)
+        let bad_app = call_tool(
+            90,
+            serde_json::json!({
+                "name": "ticket.approve_request",
+                "arguments": {
+                    "session_id": lead_sid,
+                    "ticket_id": req_tid,
+                    "files": [{ "op": "update", "path": "src/lib.rs", "symbol": "no_such_fn" }]
+                }
+            }),
+        )
+        .await;
+        assert_eq!(
+            json_body(bad_app).await["error"]["data"]["code"],
+            "symbol_not_found"
+        );
+
+        let app_res = call_tool(
+            9,
+            serde_json::json!({
+                "name": "ticket.approve_request",
+                "arguments": { "session_id": lead_sid, "ticket_id": req_tid, "open_to_others": false }
+            }),
+        )
+        .await;
+        assert_eq!(app_res.status(), StatusCode::OK);
+
+        // Other worker cannot sabotage or claim creator-locked open ticket via ticket.update
+        let sab_cancel = call_tool(
+            91,
+            serde_json::json!({
+                "name": "ticket.update",
+                "arguments": { "session_id": worker2_sid, "ticket_id": req_tid, "state": "cancelled" }
+            }),
+        )
+        .await;
+        assert_eq!(
+            json_body(sab_cancel).await["error"]["data"]["code"],
+            "creator_ownership_locked"
+        );
+        let claim_via_update = call_tool(
+            92,
+            serde_json::json!({
+                "name": "ticket.update",
+                "arguments": { "session_id": worker_sid, "ticket_id": req_tid, "state": "claimed" }
+            }),
+        )
+        .await;
+        assert_eq!(
+            json_body(claim_via_update).await["error"]["data"]["code"],
+            "invalid_state"
+        );
+
+        // Worker sees `my_priority` claim as action #1, claims it, cannot `ticket.release` or `ticket.update(open)`
+        let worker_ws = call_tool(
+            10,
+            serde_json::json!({ "name": "workflow.status", "arguments": { "session_id": worker_sid } }),
+        )
+        .await;
+        let worker_status: serde_json::Value = serde_json::from_str(
+            json_body(worker_ws).await["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            worker_status["next_recommended_action"]["tool"],
+            "ticket.claim"
+        );
+        assert_eq!(
+            worker_status["tickets"]["my_priority"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let claim_res = call_tool(
+            11,
+            serde_json::json!({ "name": "ticket.claim", "arguments": { "session_id": worker_sid, "ticket_id": req_tid } }),
+        )
+        .await;
+        assert_eq!(claim_res.status(), StatusCode::OK);
+
+        let rel_res = call_tool(
+            12,
+            serde_json::json!({ "name": "ticket.release", "arguments": { "session_id": worker_sid, "ticket_id": req_tid, "reason": "nope" } }),
+        )
+        .await;
+        assert_eq!(
+            json_body(rel_res).await["error"]["data"]["code"],
+            "creator_ownership_locked"
+        );
+
+        let upd_open = call_tool(
+            13,
+            serde_json::json!({ "name": "ticket.update", "arguments": { "session_id": worker_sid, "ticket_id": req_tid, "state": "open" } }),
+        )
+        .await;
+        assert_eq!(
+            json_body(upd_open).await["error"]["data"]["code"],
+            "creator_ownership_locked"
+        );
+
+        // 4. Worker submits `emergency` request on `other_fn` -> 1-minute janitor escalation + HMAC webhook
+        let emg_res = call_tool(
+            14,
+            serde_json::json!({
+                "name": "ticket.request",
+                "arguments": {
+                    "session_id": worker_sid,
+                    "title": "Fix other_fn emergency",
+                    "reason": "production crash in other_fn",
+                    "urgency": "emergency",
+                    "knowledge_refs": [".knowledges/docs/plan.md"],
+                    "files": [{ "op": "update", "path": "src/lib.rs", "symbol": "other_fn" }]
+                }
+            }),
+        )
+        .await;
+        assert_eq!(emg_res.status(), StatusCode::OK);
+        let emg_data: serde_json::Value = serde_json::from_str(
+            json_body(emg_res).await["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let emg_tid = emg_data["ticket_id"].as_str().unwrap().to_string();
+        let esc_at = emg_data["emergency_at"].as_i64().unwrap();
+
+        let (_, _, escalated) = state.runtime.run_janitor_tick_with_events(esc_at).unwrap();
+        assert_eq!(escalated.len(), 1);
+        assert_eq!(escalated[0].1, emg_tid);
+
+        for (ews, etid, csid) in escalated {
+            crate::observability::dispatch_webhooks_for_event(
+                &state,
+                Some(ews.as_str()),
+                "ticket.emergency",
+                serde_json::json!({
+                    "workspace_id": ews,
+                    "ticket_id": etid,
+                    "created_by_session_id": csid,
+                    "reason": "lead_review_timeout_60s",
+                })
+                .to_string(),
+            );
+        }
+        let wh_req = tokio::time::timeout(std::time::Duration::from_secs(3), wh_rx)
+            .await
+            .expect("expected ticket.emergency webhook delivery")
+            .unwrap();
+        let wh_lower = wh_req.to_ascii_lowercase();
+        assert!(
+            wh_lower.contains("x-mcp-studio-event: ticket.emergency"),
+            "{wh_req}"
+        );
+        assert!(
+            wh_lower.contains("x-mcp-studio-signature-256: sha256="),
+            "{wh_req}"
+        );
+        assert!(wh_req.contains(&emg_tid));
+
+        // 5. Lead releases ownership on emergency ticket so worker2_sid can claim it
+        let rel_own = call_tool(
+            15,
+            serde_json::json!({
+                "name": "ticket.release_ownership",
+                "arguments": { "session_id": lead_sid, "ticket_id": emg_tid, "reason": "reassign" }
+            }),
+        )
+        .await;
+        assert_eq!(rel_own.status(), StatusCode::OK);
+
+        let w2_claim = call_tool(
+            16,
+            serde_json::json!({ "name": "ticket.claim", "arguments": { "session_id": worker2_sid, "ticket_id": emg_tid } }),
+        )
+        .await;
+        assert_eq!(w2_claim.status(), StatusCode::OK);
+
+        let _ = std::fs::remove_dir_all(&proj);
+    }
+
+    #[tokio::test]
+    async fn f23_profile_onboarding_initialize_digest_and_active_resource_e2e() {
+        let dir = std::env::temp_dir().join(format!(
+            "mcp_studio_f23_e2e_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (state, token) = bearer_state(&["tools:read", "tickets:read", "knowledges:write"]);
+        let ws_id = auth::default_workspace().to_string();
+        {
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            conn.conn()
+                .execute(
+                    "UPDATE workspaces SET project_dir = ?1 WHERE id = ?2",
+                    params![dir.to_string_lossy().as_ref(), ws_id],
+                )
+                .unwrap();
+        }
+        state.runtime.start_queue();
+        let app = mcp_router(state.max_body).with_state(state.clone());
+
+        let post_rpc = |app: Router, body: serde_json::Value, sid: Option<&str>| {
+            let auth_hdr = format!("Bearer {token}");
+            let sid_owned = sid.map(str::to_string);
+            async move {
+                let mut b = Request::builder()
+                    .method(Method::POST)
+                    .uri("/mcp")
+                    .header("host", HOST)
+                    .header("content-type", "application/json")
+                    .header("authorization", auth_hdr);
+                if let Some(s) = sid_owned {
+                    b = b.header(mcp::SESSION_HEADER, s);
+                }
+                app.oneshot(b.body(Body::from(body.to_string())).unwrap())
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // 1. Initialize handshake & verify 7-step onboarding prompt exists
+        let init_res = post_rpc(
+            app.clone(),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "test", "version": "1.0" } }
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(init_res.status(), StatusCode::OK);
+        let http_sid = init_res
+            .headers()
+            .get("mcp-session-id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        let prompt_res = post_rpc(
+            app.clone(),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "prompts/get",
+                "params": { "name": "mcp-studio-profile-onboarding" }
+            }),
+            Some(&http_sid),
+        )
+        .await;
+        assert_eq!(prompt_res.status(), StatusCode::OK);
+        let prompt_j = json_body(prompt_res).await;
+        let prompt_txt = prompt_j["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(prompt_txt.contains("Vision & Core Flow"));
+        assert!(prompt_txt.contains("https://github.com/rachmanzz/skills"));
+        assert!(prompt_txt.contains("Definition of Done"));
+
+        // 2. First workflow.status -> profile_onboarding
+        let wf1_res = post_rpc(
+            app.clone(),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "workflow.status", "arguments": { "session_id": null } }
+            }),
+            Some(&http_sid),
+        )
+        .await;
+        assert_eq!(wf1_res.status(), StatusCode::OK);
+        let wf1_j = json_body(wf1_res).await;
+        let wf1: serde_json::Value =
+            serde_json::from_str(wf1_j["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let body_sid = wf1["session_id"].as_str().unwrap().to_string();
+        assert_eq!(wf1["current_stage"], "profile_onboarding");
+        assert_eq!(wf1["active_profile"]["user_profile_ready"], false);
+        assert_eq!(wf1["active_profile"]["project_profile_ready"], false);
+
+        // 3. Save Global User Profile in SQLite (never touches repo .knowledges/)
+        let set_u = post_rpc(
+            app.clone(),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "profile.set_user",
+                    "arguments": {
+                        "session_id": body_sid,
+                        "role": "solo_dev",
+                        "engineering_maturity": "senior_systems",
+                        "autonomy_level": "execute_first",
+                        "negative_constraints": ["No premature abstractions"]
+                    }
+                }
+            }),
+            Some(&http_sid),
+        )
+        .await;
+        assert_eq!(set_u.status(), StatusCode::OK);
+        assert!(!dir.join(".knowledges").exists());
+
+        // Delegate knowledge.write so profile.set_project can write Tier 0 .knowledges/project-profile.md
+        let now_test = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        {
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            mcp_studio_storage::mcp_sessions::set_knowledge_write_delegate(
+                conn.conn(),
+                &ws_id,
+                &body_sid,
+                true,
+                "user",
+                Some("op"),
+                now_test,
+            )
+            .unwrap();
+        }
+
+        // 4. Save Project Profile (prototype -> production triggers recalibration hint)
+        let set_p1 = post_rpc(
+            app.clone(),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "profile.set_project",
+                    "arguments": {
+                        "session_id": body_sid,
+                        "project_type": "backend_service",
+                        "phase": "prototype",
+                        "stack_familiarity": "intermediate",
+                        "principles": ["KISS", "YAGNI", "SRP"],
+                        "audit_cadence": "every_change",
+                        "audit_skills": ["architecture-and-config-hygiene"],
+                        "dod_preset": "prototype",
+                        "vision": "Fast Rust MCP server"
+                    }
+                }
+            }),
+            Some(&http_sid),
+        )
+        .await;
+        assert_eq!(set_p1.status(), StatusCode::OK);
+        assert!(dir.join(".knowledges/project-profile.md").is_file());
+        assert!(dir.join(".knowledges/map.json").is_file());
+        assert!(dir.join(".knowledges/README.md").is_file());
+        assert!(dir.join("skills-lock.json").is_file());
+
+        let set_p2 = post_rpc(
+            app.clone(),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "profile.set_project",
+                    "arguments": {
+                        "session_id": body_sid,
+                        "phase": "production"
+                    }
+                }
+            }),
+            Some(&http_sid),
+        )
+        .await;
+        assert_eq!(set_p2.status(), StatusCode::OK);
+        let p2_j = json_body(set_p2).await;
+        let p2_data: serde_json::Value =
+            serde_json::from_str(p2_j["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(
+            p2_data["phase_recalibration_hint"]
+                .as_str()
+                .unwrap()
+                .contains("production")
+        );
+
+        // 5. Simulate 1 audit-tracked change -> audit_due becomes true
+        {
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            mcp_studio_storage::profile::record_workspace_audit_change(
+                conn.conn(),
+                &ws_id,
+                now_test,
+            )
+            .unwrap();
+        }
+
+        // 6. Fresh initialize handshake injects compact constitution digest into instructions
+        let init2 = post_rpc(
+            app.clone(),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "test2", "version": "1.0" } }
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(init2.status(), StatusCode::OK);
+        let init2_j = json_body(init2).await;
+        let instr = init2_j["result"]["instructions"].as_str().unwrap();
+        assert!(instr.contains("Active Profile & Constitution (D41)"));
+        assert!(instr.contains("role=solo_dev"));
+        assert!(instr.contains("principles=[KISS>YAGNI>SRP]"));
+        assert!(instr.contains("status=DUE NOW"));
+
+        // 7. resources/read mcp-studio://profile/active returns live profile + audit_due=true
+        let res_read = post_rpc(
+            app.clone(),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "resources/read",
+                "params": { "uri": "mcp-studio://profile/active" }
+            }),
+            Some(&http_sid),
+        )
+        .await;
+        assert_eq!(res_read.status(), StatusCode::OK);
+        let res_j = json_body(res_read).await;
+        let res_payload: serde_json::Value =
+            serde_json::from_str(res_j["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(res_payload["audit_due"], true);
+        assert_eq!(res_payload["user_profile"]["role"], "solo_dev");
+        assert_eq!(res_payload["project_profile"]["phase"], "production");
+
+        // 8. profile.mark_audit_done resets audit_due to false
+        let mark_done = post_rpc(
+            app.clone(),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {
+                    "name": "profile.mark_audit_done",
+                    "arguments": { "session_id": body_sid }
+                }
+            }),
+            Some(&http_sid),
+        )
+        .await;
+        assert_eq!(mark_done.status(), StatusCode::OK);
+        let md_j = json_body(mark_done).await;
+        let md_data: serde_json::Value =
+            serde_json::from_str(md_j["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(md_data["audit_due"], false);
+        assert_eq!(md_data["changes_since_audit"], 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

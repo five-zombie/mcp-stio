@@ -1,4 +1,7 @@
-//! Lightweight desktop wrapper for MCP Studio (F21: T-21.1).
+//! [DEPRECATED] Lightweight desktop wrapper for MCP Studio (F21: T-21.1).
+//!
+//! Scheduled for removal. Do not add features or fixes; active development
+//! focuses on the web dashboard (`crates/server`) and CLI.
 //!
 //! Wraps the local loopback Control Plane Dashboard in a native OS webview
 //! (`tao` + `wry` under the `native-webview` feature) with a system tray,

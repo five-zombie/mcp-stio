@@ -75,9 +75,19 @@ pub enum AuthResult {
 pub fn required_scope(tool: &str) -> &'static str {
     match tool {
         "workflow.status" | "plan.list" | "plan.read" | "plan.validate" | "ticket.list"
-        | "ticket.read" | "ticket.check" | "ticket.notices" | "ticket.history" => "tickets:read",
-        "job.status" | "job.wait" | "job.list" | "session.alias" | "symbol.list"
-        | "symbol.find" | "symbol.references" | "batch.exec" => "tools:read",
+        | "ticket.read" | "ticket.check" | "ticket.notices" | "ticket.history"
+        | "ticket.request" => "tickets:read",
+        "job.status"
+        | "job.wait"
+        | "job.list"
+        | "session.alias"
+        | "symbol.list"
+        | "symbol.find"
+        | "symbol.references"
+        | "batch.exec"
+        | "profile.get"
+        | "profile.set_user"
+        | "profile.mark_audit_done" => "tools:read",
         "job.start" | "job.cancel" => "tools:job",
         "buffer.open"
         | "buffer.patch"
@@ -90,8 +100,13 @@ pub fn required_scope(tool: &str) -> &'static str {
         | "virtual.merge" => "virtual:write",
         t if t.starts_with("symbol.") => "virtual:write",
         "knowledge.list" | "knowledge.read" | "memory.list" | "memory.read" => "knowledges:read",
-        "knowledge.write" | "knowledge.scaffold" | "memory.write" | "memory.rename"
-        | "memory.delete" | "memory.onboarding" => "knowledges:write",
+        "knowledge.write"
+        | "knowledge.scaffold"
+        | "memory.write"
+        | "memory.rename"
+        | "memory.delete"
+        | "memory.onboarding"
+        | "profile.set_project" => "knowledges:write",
         "git.status" | "git.diff" | "git.log" | "git.branch_list" => "git:read",
         "git.add" | "git.commit" | "git.branch_create" | "git.checkout" | "git.push" => "git:write",
         "gh.actions_list" | "gh.actions_view" | "gh.actions_logs" | "gh.pr_list" | "gh.pr_view" => {
@@ -106,20 +121,61 @@ fn all_scopes() -> Vec<String> {
     repo::ALLOWED_SCOPES.iter().map(|s| s.to_string()).collect()
 }
 
-/// `WWW-Authenticate` challenge for bearer/oauth clients.
-pub fn challenge_for(rt: &ToolRuntime, workspace_id: &str, resource_base: &str) -> Option<String> {
-    let mode = {
+fn host_without_port(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or("").to_ascii_lowercase();
+    }
+    trimmed.split(':').next().unwrap_or("").to_ascii_lowercase()
+}
+
+fn is_loopback_host_header(raw: &str) -> bool {
+    let h = host_without_port(raw);
+    matches!(h.as_str(), "" | "localhost" | "127.0.0.1" | "::1")
+}
+
+/// Detect whether an incoming MCP request arrived via a public/tunnel host rather than loopback.
+pub fn is_public_request(headers: &HeaderMap) -> bool {
+    if headers.contains_key("cf-connecting-ip") {
+        return true;
+    }
+    if let Some(xfh) = headers
+        .get("x-forwarded-host")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return !is_loopback_host_header(xfh);
+    }
+    if let Some(host) = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return !is_loopback_host_header(host);
+    }
+    false
+}
+
+/// `WWW-Authenticate` challenge for bearer/oauth clients (RFC 9728 when OAuth is active).
+pub fn challenge_for_context(
+    rt: &ToolRuntime,
+    workspace_id: &str,
+    resource_base: &str,
+    is_public: Option<bool>,
+) -> Option<String> {
+    let oauth_active = {
         let conn = mcp_studio_core::lock(&rt.db);
-        repo::workspace_auth_mode(conn.conn(), workspace_id)
-            .ok()
-            .flatten()
+        repo::workspace_has_oauth_enabled(conn.conn(), workspace_id, is_public).unwrap_or(false)
     };
-    match mode.as_deref() {
-        Some("oauth") => Some(format!(
+    if oauth_active {
+        Some(format!(
             "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource/mcp\"",
             resource_base.trim_end_matches('/')
-        )),
-        _ => Some("Bearer realm=\"mcp-studio\"".to_string()),
+        ))
+    } else {
+        Some("Bearer realm=\"mcp-studio\"".to_string())
     }
 }
 
@@ -159,10 +215,20 @@ pub async fn authenticate(
     now: i64,
     resource_base: &str,
 ) -> AuthResult {
-    let mode = {
+    let is_public = is_public_request(headers);
+    let methods = {
         let conn = mcp_studio_core::lock(&rt.db);
         match repo::workspace_auth_mode(conn.conn(), workspace_id) {
-            Ok(Some(m)) => m,
+            Ok(Some(_)) => match repo::list_auth_methods(conn.conn(), workspace_id) {
+                Ok(m) => m,
+                Err(e) => {
+                    return AuthResult::Denied(AuthDenied::new(
+                        500,
+                        "internal_error",
+                        e.to_string(),
+                    ));
+                }
+            },
             Ok(None) => {
                 return AuthResult::Denied(AuthDenied::new(
                     500,
@@ -176,21 +242,56 @@ pub async fn authenticate(
         }
     };
 
-    match mode.as_str() {
-        "none" => AuthResult::Allowed(Principal {
-            workspace_id: workspace_id.to_string(),
-            subject: "dev".to_string(),
-            scopes: all_scopes(),
-            kind: PrincipalKind::Open,
-        }),
-        "bearer" => match bearer_token(headers) {
-            None => AuthResult::Denied(need_auth(
+    let allow_bearer = methods
+        .iter()
+        .any(|m| m.method == "bearer" && m.matches_context(is_public));
+    let allow_oauth = methods
+        .iter()
+        .any(|m| m.method == "oauth" && m.matches_context(is_public));
+    let allow_none = !is_public
+        && methods
+            .iter()
+            .any(|m| m.method == "none" && m.matches_context(false));
+
+    match bearer_token(headers) {
+        None => {
+            if allow_none {
+                return AuthResult::Allowed(Principal {
+                    workspace_id: workspace_id.to_string(),
+                    subject: "dev".to_string(),
+                    scopes: all_scopes(),
+                    kind: PrincipalKind::Open,
+                });
+            }
+            let msg = if allow_oauth && !allow_bearer {
+                "an OAuth access token is required"
+            } else if allow_bearer || allow_oauth {
+                "a Bearer token is required"
+            } else {
+                "no authentication method is enabled for this endpoint context"
+            };
+            AuthResult::Denied(need_auth_ctx(
                 rt,
                 workspace_id,
                 resource_base,
-                "a Bearer token is required",
-            )),
-            Some(raw) => {
+                Some(is_public),
+                msg,
+            ))
+        }
+        Some(raw) => {
+            let is_opaque_api_token = raw.starts_with("mcs_") && raw.split('.').count() != 3;
+            let route_to_bearer = if allow_bearer && allow_oauth {
+                is_opaque_api_token
+            } else {
+                allow_bearer
+            };
+            let route_to_oauth = if allow_bearer && allow_oauth {
+                !is_opaque_api_token
+            } else {
+                allow_oauth
+            };
+
+            if route_to_bearer {
                 let check = {
                     let conn = mcp_studio_core::lock(&rt.db);
                     repo::verify_token(conn.conn(), &raw, now, &rt.token_pepper)
@@ -202,50 +303,61 @@ pub async fn authenticate(
                         scopes: p.scopes,
                         kind: PrincipalKind::Bearer,
                     }),
-                    Ok(_) => AuthResult::Denied(need_auth(
+                    Ok(_) => AuthResult::Denied(need_auth_ctx(
                         rt,
                         workspace_id,
                         resource_base,
+                        Some(is_public),
                         "token does not belong to this workspace",
                     )),
-                    Err(e) => AuthResult::Denied(need_auth(
+                    Err(e) => AuthResult::Denied(need_auth_ctx(
                         rt,
                         workspace_id,
                         resource_base,
+                        Some(is_public),
                         e.to_string(),
                     )),
                 }
+            } else if route_to_oauth {
+                match authenticate_oauth(rt, workspace_id, &raw, now, resource_base).await {
+                    Ok(p) => AuthResult::Allowed(p),
+                    Err(msg) => AuthResult::Denied(need_auth_ctx(
+                        rt,
+                        workspace_id,
+                        resource_base,
+                        Some(is_public),
+                        msg,
+                    )),
+                }
+            } else if allow_none {
+                AuthResult::Allowed(Principal {
+                    workspace_id: workspace_id.to_string(),
+                    subject: "dev".to_string(),
+                    scopes: all_scopes(),
+                    kind: PrincipalKind::Open,
+                })
+            } else {
+                AuthResult::Denied(need_auth_ctx(
+                    rt,
+                    workspace_id,
+                    resource_base,
+                    Some(is_public),
+                    "no authentication method is enabled for this endpoint context",
+                ))
             }
-        },
-        "oauth" => match bearer_token(headers) {
-            None => AuthResult::Denied(need_auth(
-                rt,
-                workspace_id,
-                resource_base,
-                "an OAuth access token is required",
-            )),
-            Some(raw) => match authenticate_oauth(rt, workspace_id, &raw, now, resource_base).await
-            {
-                Ok(p) => AuthResult::Allowed(p),
-                Err(msg) => AuthResult::Denied(need_auth(rt, workspace_id, resource_base, msg)),
-            },
-        },
-        other => AuthResult::Denied(AuthDenied::new(
-            500,
-            "internal_error",
-            format!("unknown auth_mode: {other}"),
-        )),
+        }
     }
 }
 
-fn need_auth(
+fn need_auth_ctx(
     rt: &ToolRuntime,
     workspace_id: &str,
     resource_base: &str,
+    is_public: Option<bool>,
     message: impl Into<String>,
 ) -> AuthDenied {
     let mut d = AuthDenied::new(401, "unauthorized", message);
-    d.challenge = challenge_for(rt, workspace_id, resource_base);
+    d.challenge = challenge_for_context(rt, workspace_id, resource_base, is_public);
     d
 }
 
@@ -385,9 +497,10 @@ pub fn protected_resource_metadata(
     workspace_id: &str,
     resource_base: &str,
 ) -> Option<Value> {
-    let mode =
-        repo::workspace_auth_mode(mcp_studio_core::lock(&rt.db).conn(), workspace_id).ok()??;
-    if mode != "oauth" {
+    let oauth_on =
+        repo::workspace_has_oauth_enabled(mcp_studio_core::lock(&rt.db).conn(), workspace_id, None)
+            .ok()?;
+    if !oauth_on {
         return None;
     }
     let (cfg, _) = crate::oauth_provider::resolved_config(rt, workspace_id, resource_base).ok()?;
@@ -1102,6 +1215,198 @@ LW+sxsD83UbTkMOaquwR5Ec=
             }
             AuthResult::Denied(d) => panic!("expected acceptance: {}", d.message),
         }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn f24_multi_auth_bearer_and_oauth_context_routing_and_rfc9728() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let issuer = format!("http://{addr}");
+        let issuer_srv = issuer.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut sock) = stream else {
+                    break;
+                };
+                let issuer = issuer_srv.clone();
+                std::thread::spawn(move || {
+                    use std::io::{Read, Write};
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf);
+                    let req = String::from_utf8_lossy(&buf).to_string();
+                    let body = if req.contains("/.well-known/openid-configuration") {
+                        format!(r#"{{"jwks_uri":"{issuer}/jwks.json"}}"#)
+                    } else {
+                        JWKS_JSON.to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes());
+                });
+            }
+        });
+
+        let (dir, rt) = rt_with_auth_mode("bearer");
+        rt.set_allow_private_dev(true);
+        let now = now_ms();
+        let ws = default_workspace();
+
+        // Enable BOTH bearer (local_only) and oauth (all), plus create a Bearer mcs_* token & OAuth config.
+        let bearer_raw = {
+            let conn = mcp_studio_core::lock(&rt.db);
+            repo::set_workspace_auth_methods(
+                conn.conn(),
+                ws,
+                &[
+                    repo::AuthMethodConfig {
+                        method: "bearer".into(),
+                        applies_to: "local_only".into(),
+                        enabled: true,
+                        updated_at: now,
+                    },
+                    repo::AuthMethodConfig {
+                        method: "oauth".into(),
+                        applies_to: "all".into(),
+                        enabled: true,
+                        updated_at: now,
+                    },
+                ],
+                now,
+            )
+            .unwrap();
+            repo::upsert_oauth_config(
+                conn.conn(),
+                &OAuthConfig {
+                    workspace_id: ws.to_string(),
+                    issuer: issuer.clone(),
+                    client_id: Some("client-f24".into()),
+                    scopes: vec!["tools:read".into()],
+                    audience: Some("mcp-studio".into()),
+                    resource: Some("https://mcp.example.com/mcp".into()),
+                    pkce_required: true,
+                    jwks_cache_ttl_ms: 60_000,
+                    introspection: false,
+                    updated_at: now,
+                },
+                now,
+            )
+            .unwrap();
+            repo::create_token(
+                conn.conn(),
+                ws,
+                &["tools:read".into()],
+                None,
+                now,
+                &rt.token_pepper,
+            )
+            .unwrap()
+            .plaintext
+        };
+        assert!(bearer_raw.starts_with("mcs_"));
+
+        let mut c = claims(300, "tools:read", "mcp-studio");
+        c["iss"] = json!(issuer);
+        c["resource"] = json!("https://mcp.example.com/mcp");
+        let jwt = sign(c);
+
+        // 1. Local request with mcs_* token -> accepted as Bearer
+        let mut h_local_bearer = HeaderMap::new();
+        h_local_bearer.insert(axum::http::header::HOST, "127.0.0.1:9845".parse().unwrap());
+        h_local_bearer.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {bearer_raw}").parse().unwrap(),
+        );
+        match authenticate(&rt, ws, &h_local_bearer, now, "https://mcp.example.com").await {
+            AuthResult::Allowed(p) => assert_eq!(p.kind, PrincipalKind::Bearer),
+            AuthResult::Denied(d) => panic!("expected local bearer acceptance: {}", d.message),
+        }
+
+        // 2. Local request with JWT -> accepted as OAuth simultaneously on the same workspace
+        let mut h_local_jwt = HeaderMap::new();
+        h_local_jwt.insert(axum::http::header::HOST, "127.0.0.1:9845".parse().unwrap());
+        h_local_jwt.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {jwt}").parse().unwrap(),
+        );
+        match authenticate(&rt, ws, &h_local_jwt, now, "https://mcp.example.com").await {
+            AuthResult::Allowed(p) => assert_eq!(p.kind, PrincipalKind::OAuth),
+            AuthResult::Denied(d) => panic!("expected local oauth acceptance: {}", d.message),
+        }
+
+        // 3. Public request (X-Forwarded-Host) with mcs_* token -> rejected because bearer is local_only,
+        //    and 401 response includes RFC 9728 resource_metadata because oauth is active!
+        let mut h_pub_bearer = HeaderMap::new();
+        h_pub_bearer.insert("x-forwarded-host", "mcp.example.com".parse().unwrap());
+        h_pub_bearer.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {bearer_raw}").parse().unwrap(),
+        );
+        match authenticate(&rt, ws, &h_pub_bearer, now, "https://mcp.example.com").await {
+            AuthResult::Denied(d) => {
+                assert_eq!(d.status, 401);
+                assert!(
+                    d.challenge
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains("resource_metadata=")
+                );
+            }
+            AuthResult::Allowed(_) => panic!("local_only bearer must be rejected on public host"),
+        }
+
+        // 4. Public request with JWT -> accepted because oauth applies_to=all
+        let mut h_pub_jwt = HeaderMap::new();
+        h_pub_jwt.insert("x-forwarded-host", "mcp.example.com".parse().unwrap());
+        h_pub_jwt.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {jwt}").parse().unwrap(),
+        );
+        match authenticate(&rt, ws, &h_pub_jwt, now, "https://mcp.example.com").await {
+            AuthResult::Allowed(p) => assert_eq!(p.kind, PrincipalKind::OAuth),
+            AuthResult::Denied(d) => panic!("expected public oauth acceptance: {}", d.message),
+        }
+
+        // 5. `none` (local_only) + `bearer` (public_only): local unauth allowed, public unauth rejected
+        {
+            let conn = mcp_studio_core::lock(&rt.db);
+            repo::set_workspace_auth_methods(
+                conn.conn(),
+                ws,
+                &[
+                    repo::AuthMethodConfig {
+                        method: "none".into(),
+                        applies_to: "local_only".into(),
+                        enabled: true,
+                        updated_at: now,
+                    },
+                    repo::AuthMethodConfig {
+                        method: "bearer".into(),
+                        applies_to: "public_only".into(),
+                        enabled: true,
+                        updated_at: now,
+                    },
+                ],
+                now,
+            )
+            .unwrap();
+        }
+        let mut h_local_open = HeaderMap::new();
+        h_local_open.insert(axum::http::header::HOST, "127.0.0.1:9845".parse().unwrap());
+        match authenticate(&rt, ws, &h_local_open, now, "https://mcp.example.com").await {
+            AuthResult::Allowed(p) => assert_eq!(p.kind, PrincipalKind::Open),
+            AuthResult::Denied(d) => panic!("local none must allow unauth: {}", d.message),
+        }
+        let mut h_pub_open = HeaderMap::new();
+        h_pub_open.insert("x-forwarded-host", "mcp.example.com".parse().unwrap());
+        match authenticate(&rt, ws, &h_pub_open, now, "https://mcp.example.com").await {
+            AuthResult::Denied(d) => assert_eq!(d.status, 401),
+            AuthResult::Allowed(_) => panic!("public unauth must never be allowed"),
+        }
+
         std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -37,12 +37,15 @@ Follow this exact sequence every time you connect to an MCP Studio workspace:\n\
    - **`session_role.role == \"lead_planner\"` (`can_manage_tickets: true`):** You are delegated in the Dashboard to create/validate/promote Plans (`plan.*`) and create/freeze/delete Tickets (`ticket.create`, `ticket.freeze`, `ticket.delete`).\n\
    - **`session_role.role == \"worker\"` (`can_manage_tickets: false`):** You are a coding/execution worker. You CANNOT create, delete, or freeze tickets/plans.\n\n\
 ## Phase 2 — Decide: Start Immediately vs Wait\n\
-- **If `session_role.my_active_tickets` is non-empty:** You already own an active ticket. Jump directly to **Phase 4 (Coding Loop)** on that ticket.\n\
+- **If `tickets.requested` is non-empty and `session_role.role == \"lead_planner\"`:** Inspect via `ticket.read` and review with `ticket.approve_request` or `ticket.reject_request` first.\n\
+- **Else if `tickets.my_priority` is non-empty:** Call `ticket.claim` on your approved/emergency bugfix ticket immediately.\n\
+- **Else if `session_role.my_active_tickets` is non-empty:** You already own an active ticket. Jump directly to **Phase 4 (Coding Loop)** on that ticket.\n\
 - **Else if `tickets.ready_to_claim` is non-empty:** Call `ticket.claim` on an unblocked open ticket immediately, then proceed to **Phase 4 (Coding Loop)**.\n\
 - **Else if `session_role.role == \"worker\"` (`can_manage_tickets == false`):**\n\
   - **WAIT — DO NOT GUESS OR CALL `ticket.create` / `plan.create` (it will return 403 `ticket_create_not_delegated`).**\n\
+  - If you discover a real bug outside active ticket scope, submit `ticket.request` (`bugfix`, `reason`, `knowledge_refs`, `files`, `urgency: \"normal\" | \"emergency\"`).\n\
   - Poll `workflow.status` or `ticket.list` every ~15 seconds until the Lead Planner or Operator creates/promotes tickets into `ready_to_claim` (or ask the operator to click **Delegate ticket.create** for your session in Dashboard -> Connected Sessions).\n\
-- **Else (`session_role.role == \"lead_planner\"`):**\n\
+- **Else (`session_role.role == \"lead_planner\"`):**\n\\
   - If `knowledge.tier1_ready == false` (`bootstrap_knowledge` stage): write Tier 1 docs first via `knowledge.scaffold` / `knowledge.write` (requires `can_write_knowledge: true` in Dashboard).\n\
   - Once `.knowledges/` docs exist (`planning` stage): create a Plan (`plan.create` -> `plan.validate` -> `plan.promote`) for >= 2 tickets, or `ticket.create` for 1 isolated task.\n\n\
 ## Phase 3 — How to Create Valid Tickets & Plans (Lead Planner Only)\n\
@@ -97,7 +100,12 @@ Coding starts ONLY after `ticket.claim` succeeds for your `session_id`:\n\
 - `files` (REQUIRED, >= 1 item):\n\
   - `op`: `\"create\"` (file must NOT exist on disk yet; omit `symbol`), `\"update\"` (file must exist on disk or be created by a `depends_on` ticket; optional Rust `symbol`), or `\"delete\"` (file must exist on disk; no dangling Rust `mod`/`use` references outside this ticket).\n\
   - `path`: Relative to workspace project root. **Forbidden:** paths inside `.knowledges/` (use `knowledge.write` instead).\n\
-  - `symbol` (optional): Rust item name (`fn`, `struct`, `enum`, `trait`, `mod`). Locking at symbol granularity allows another agent to edit a different symbol in the same file concurrently!\n",
+  - `symbol` (optional): Rust item name (`fn`, `struct`, `enum`, `trait`, `mod`). Locking at symbol granularity allows another agent to edit a different symbol in the same file concurrently!\n\n\
+## 4. Worker Bug Requests (`ticket.request`) & Lead Review (`D40`)\n\
+- Workers without `ticket_create_delegated` may file bugfixes via `ticket.request` (`reason`, `knowledge_refs`, `files`, optional `evidence`/`blocked_ticket_id`, `urgency: \"normal\" | \"emergency\"`).\n\
+- `normal` requests have no per-session cap and wait for Lead review (`ticket.approve_request` / `ticket.reject_request`).\n\
+- `emergency` requests are capped at **5 active per `created_by_session_id`** and auto-escalate to `emergency` after **1 minute (`60_000 ms`)** if unreviewed.\n\
+- Approved creator-owned and `emergency` tickets must be completed by `created_by_session_id` unless Lead calls `ticket.release_ownership`.\n",
     },
     PromptSpec {
         name: "mcp-studio-coding-loop",
@@ -134,14 +142,41 @@ Coding starts ONLY after `ticket.claim` succeeds for your `session_id`:\n\
 2. **When to WAIT:**\n\
    - If `session_role.my_active_tickets` is empty AND `tickets.ready_to_claim` is empty:\n\
      - **Wait** (do NOT call `ticket.create`, `ticket.delete`, `ticket.freeze`, or `plan.*` — those require Dashboard delegation and will return `403 ticket_create_not_delegated`).\n\
-     - Poll `workflow.status` (or `ticket.list`) every ~15 seconds until tickets appear in `tickets.ready_to_claim`.\n\
+     - If you encounter a concrete bug blocking work outside your active ticket scope, submit `ticket.request` (`reason`, `knowledge_refs`, `files`, `urgency: \"normal\" | \"emergency\"`; `emergency` max 5 active/session with 1-minute Lead review timeout).\n\
+     - Poll `workflow.status` (or `ticket.list`) every ~15 seconds until tickets appear in `tickets.ready_to_claim` or `tickets.my_priority`.\n\
      - If no planner session is active, inform the user/operator that your `session_id` needs **Delegate ticket.create** enabled in Dashboard -> Workspace -> **Connected Sessions**.\n\
 3. **When to START:**\n\
-   - As soon as `tickets.ready_to_claim` contains an unblocked ticket, call `ticket.claim`, transition to `in_progress`, and execute the Virtual Editor coding loop (`buffer.open` -> `symbol.*`/`buffer.patch` -> `ticket.check` -> `buffer.commit` -> `ticket.update(review)` -> `ticket.update(done)`).\n",
+   - As soon as `tickets.my_priority` or `tickets.ready_to_claim` contains an unblocked ticket, call `ticket.claim`, transition to `in_progress`, and execute the Virtual Editor coding loop (`buffer.open` -> `symbol.*`/`buffer.patch` -> `ticket.check` -> `buffer.commit` -> `ticket.update(review)` -> `ticket.update(done)`).\n",
+    },
+    PromptSpec {
+        name: "mcp-studio-profile-onboarding",
+        title: "MCP Studio: 7-Step User & Project Profile Onboarding",
+        description: "Structured 7-step English interview (greenfield vs brownfield aware) to capture Global User Profile (SQLite) and Tier 0 .knowledges/project-profile.md constitution, audit cadence, skills, and DoD.",
+        body: "# MCP Studio User & Project Profile Onboarding (7-Step Interview)\n\n\
+First call `profile.get` to inspect what is already set (and inspect existing files to know whether this is a **greenfield** or **brownfield** project). Only ask for missing layers.\n\n\
+## Layer 1 — Global User Profile (Saved Once in SQLite via `profile.set_user`)\n\
+If `user_profile` is null, briefly ask for: `role` (`solo_dev` | `tech_lead` | `team_engineer` | `founder` | `learner`), `engineering_maturity`, `autonomy_level` (`execute_first` | `ask_on_architecture` | `strict_gate`), `tradeoff_bias`, `communication_style`, `pushback_level`, and `negative_constraints` (things you hate AI doing). Save with `profile.set_user`.\n\n\
+## Layer 2 — Project Profile & Constitution (7-Step Interview -> `profile.set_project`)\n\
+1. **Vision & Core Flow:** \"What are you building, and how do you picture the core workflow working from start to finish? (Give me the rough idea—I'll help shape it into a clean PRD.)\"\n\
+2. **Value Now vs. Future Potential:** \"What does a successful v1 look like, and what future features or expansions do you want to keep the door open for—without building them yet?\"\n\
+3. **Hard Constraints & Non-Goals:** \"Are there any hard constraints or things explicitly out of scope (e.g., single binary, offline-first, no heavy runtime, specific stack)?\"\n\
+4. **Idea Optimization & Structure Proposal (AI-led checkpoint):** \"Before we lock the PRD, would you like me to challenge the scope (suggest cuts or simpler alternatives) and propose a project directory structure—or stick strictly to your initial spec?\" *(For brownfield repos, inspect the existing layout first and only propose changes if asked.)*\n\
+5. **Stack Familiarity & Principles Constitution:** \"How familiar are you with this project's stack? Based on what you're building, here are the engineering principles I recommend (`KISS`, `YAGNI`, `SRP`, etc.)—pick the ones you want as our project constitution in priority order.\"\n\
+6. **Audit Cadence & Audit Skills (`https://github.com/rachmanzz/skills`):** \"When should I run audits: `every_change`, `every_n_turns`, `per_feature`, or `per_release`? Based on your project, these audit skills from `https://github.com/rachmanzz/skills` fit well [list with 1-line reason each from `profile.get.recommended_audit_skills`]—want `mcp-studio` to record/sync any of them (offline-safe), use custom skills, or skip audit skills?\"\n\
+7. **Definition of Done (DoD):** \"What does 'done' mean for this project? Pick a baseline and tweak it: (A) `prototype` (runs & proves the idea); (B) `strict_dev` (formatted, lint-clean, tested, docs synced); or (C) `custom` checklist.\"\n\n\
+Save Layer 2 with `profile.set_project` (writes `.knowledges/project-profile.md` + updates `map.json` & `README.md`).\n",
     },
 ];
 
 pub const RESOURCES: &[ResourceSpec] = &[
+    ResourceSpec {
+        uri: "mcp-studio://profile/active",
+        name: "active-profile",
+        title: "Active User & Project Profile Constitution",
+        description: "Live combined Global User Profile (SQLite), Project Profile (.knowledges/project-profile.md), compact constitution digest, and audit_due status for this workspace.",
+        mime_type: "application/json",
+        text: "{\"note\": \"Read via workspace MCP endpoint for live profile state.\"}",
+    },
     ResourceSpec {
         uri: "mcp-studio://skills/workflow-and-coding",
         name: "workflow-and-coding",
@@ -302,6 +337,128 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
 
     match tool {
         "workflow.status" => schema_with(session_prop, vec![], &[]),
+        "profile.get" => schema_with(
+            session_prop,
+            vec![(
+                "stack",
+                s(
+                    "Optional stack hint (e.g. 'rust', 'typescript', 'godot') to tailor offline-safe audit skill recommendations.",
+                ),
+            )],
+            &[],
+        ),
+        "profile.set_user" => schema_with(
+            session_prop,
+            vec![
+                (
+                    "role",
+                    s("User role (e.g. solo_dev, tech_lead, team_engineer, founder, learner)."),
+                ),
+                (
+                    "engineering_maturity",
+                    s("Overall software engineering maturity, independent of this repo's stack."),
+                ),
+                (
+                    "autonomy_level",
+                    json!({ "type": "string", "enum": ["execute_first", "ask_on_architecture", "strict_gate"], "description": "How autonomously AI agents should act." }),
+                ),
+                (
+                    "tradeoff_bias",
+                    s(
+                        "Decision bias when principles collide (e.g. pragmatic_value_first, exhaustive_hardening).",
+                    ),
+                ),
+                (
+                    "communication_style",
+                    s("Preferred response style (e.g. concise_direct, analytical)."),
+                ),
+                (
+                    "pushback_level",
+                    s(
+                        "How strongly AI should challenge over-engineering or risky designs (e.g. sparring_partner, compliant).",
+                    ),
+                ),
+                (
+                    "negative_constraints",
+                    str_arr("Explicit list of behaviors AI agents must avoid."),
+                ),
+            ],
+            &[],
+        ),
+        "profile.set_project" => schema_with(
+            session_prop,
+            vec![
+                (
+                    "project_type",
+                    s("Project type (e.g. backend_service, cli, game, library, web_app)."),
+                ),
+                (
+                    "phase",
+                    json!({ "type": "string", "enum": ["prototype", "dev", "production"], "description": "Current project lifecycle phase." }),
+                ),
+                (
+                    "stack_familiarity",
+                    s("User's familiarity with this specific project's stack."),
+                ),
+                (
+                    "principles",
+                    str_arr(
+                        "Selected engineering principles in priority order (e.g. ['KISS', 'YAGNI', 'SRP']).",
+                    ),
+                ),
+                (
+                    "audit_cadence",
+                    json!({ "type": "string", "enum": ["every_change", "every_n_turns", "per_feature", "per_release"], "description": "Server-tracked audit cadence." }),
+                ),
+                (
+                    "audit_every_n",
+                    i("Threshold N when audit_cadence is 'every_n_turns' (1..=100)."),
+                ),
+                (
+                    "audit_skills_source",
+                    s(
+                        "Audit skill catalog URL (default https://github.com/rachmanzz/skills), 'local', or 'none'.",
+                    ),
+                ),
+                (
+                    "audit_skills",
+                    str_arr(
+                        "Selected audit skill names to record in skills-lock.json (offline-safe).",
+                    ),
+                ),
+                (
+                    "install_audit_skills",
+                    b(
+                        "If true (default when audit_skills is non-empty), sync selected skills offline-safe into skills-lock.json.",
+                    ),
+                ),
+                (
+                    "dod_preset",
+                    json!({ "type": "string", "enum": ["prototype", "strict_dev", "custom"], "description": "Definition of Done baseline preset." }),
+                ),
+                (
+                    "dod_items",
+                    str_arr("Explicit Definition of Done checklist items."),
+                ),
+                ("vision", s("Project vision and core workflow summary.")),
+                ("v1_target", s("What a successful v1 looks like.")),
+                (
+                    "future_potential",
+                    s("Future expansions to keep the door open for without building now."),
+                ),
+                (
+                    "hard_constraints",
+                    str_arr("Non-negotiable technical or product constraints."),
+                ),
+                ("non_goals", str_arr("Explicit out-of-scope items.")),
+                (
+                    "project_constraints",
+                    str_arr("Additional repo-specific negative rules."),
+                ),
+            ],
+            &[],
+        ),
+        "profile.mark_audit_done" => schema_with(session_prop, vec![], &[]),
         "plan.create" => schema_with(
             session_prop,
             vec![
@@ -446,6 +603,99 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
             ],
             &["title", "files", "knowledge_refs"],
         ),
+        "ticket.request" => schema_with(
+            session_prop,
+            vec![
+                ("title", s("Concise bugfix ticket title.")),
+                (
+                    "reason",
+                    s(
+                        "REQUIRED clear explanation of the bug root cause, symptoms, and why it cannot be fixed inside the active ticket.",
+                    ),
+                ),
+                (
+                    "description",
+                    s("Optional additional technical context or reproduction steps."),
+                ),
+                (
+                    "evidence",
+                    s(
+                        "Optional structured bug evidence (compiler diagnostics, failing test output, or error snippet) for fast Lead review.",
+                    ),
+                ),
+                (
+                    "ticket_type",
+                    json!({ "type": "string", "enum": ["bugfix"], "default": "bugfix", "description": "Optional; strictly locked to 'bugfix'." }),
+                ),
+                (
+                    "urgency",
+                    json!({ "type": "string", "enum": ["normal", "emergency"], "default": "normal", "description": "'normal' (unlimited, waits for Lead review) or 'emergency' (max 5 active per session, auto-escalates after 1 minute if unreviewed)." }),
+                ),
+                (
+                    "files",
+                    json!({ "type": "array", "minItems": 1, "items": file_target_item_schema(), "description": "REQUIRED declarative manifest [{op, path, symbol}] of files/symbols to fix." }),
+                ),
+                (
+                    "knowledge_refs",
+                    str_arr(
+                        "REQUIRED (>= 1) existing relative paths under .knowledges/ relevant to this bug.",
+                    ),
+                ),
+                (
+                    "blocked_ticket_id",
+                    s(
+                        "Optional active ticket_id owned by this session that is blocked by this bug (auto-paused when claiming the bugfix to avoid self-locking).",
+                    ),
+                ),
+            ],
+            &["title", "reason", "files", "knowledge_refs"],
+        ),
+        "ticket.approve_request" => schema_with(
+            session_prop,
+            vec![
+                ("ticket_id", s("ID of the 'requested' ticket to approve.")),
+                (
+                    "open_to_others",
+                    json!({ "type": "boolean", "default": false, "description": "If true, clears created_by_session_id so any worker can claim; if false, keeps ownership bound to the creator session." }),
+                ),
+                (
+                    "files",
+                    json!({ "type": "array", "items": file_target_item_schema(), "description": "Optional revised files manifest." }),
+                ),
+                (
+                    "knowledge_refs",
+                    str_arr("Optional revised .knowledges/ references."),
+                ),
+            ],
+            &["ticket_id"],
+        ),
+        "ticket.reject_request" => schema_with(
+            session_prop,
+            vec![
+                ("ticket_id", s("ID of the 'requested' ticket to reject.")),
+                (
+                    "reason",
+                    s("REQUIRED explanation for rejecting the request."),
+                ),
+            ],
+            &["ticket_id", "reason"],
+        ),
+        "ticket.release_ownership" => schema_with(
+            session_prop,
+            vec![
+                (
+                    "ticket_id",
+                    s(
+                        "ID of the requested/emergency/creator-locked ticket to open to all workers.",
+                    ),
+                ),
+                (
+                    "reason",
+                    s("Optional reason for releasing creator ownership."),
+                ),
+            ],
+            &["ticket_id"],
+        ),
         "ticket.claim" => schema_with(
             session_prop,
             vec![(
@@ -485,7 +735,7 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
             session_prop,
             vec![(
                 "state",
-                json!({ "type": "string", "enum": ["open", "claimed", "in_progress", "review", "done", "blocked", "pending", "unfinished", "cancelled"], "description": "Optional state filter." }),
+                json!({ "type": "string", "enum": ["open", "requested", "emergency", "claimed", "in_progress", "review", "done", "blocked", "pending", "unfinished", "cancelled"], "description": "Optional state filter." }),
             )],
             &[],
         ),

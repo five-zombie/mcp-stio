@@ -202,6 +202,8 @@ let allWorkspaces = [];
 let selectedWsId = null;
 let currentWs = null;
 let domainResolved = false;
+let currentAuthMethods = [];
+let savedAuthMethods = [];
 let publicHealthy = false;
 let oauthHealthChecking = false;
 let oauthHealthStatus = "skipped";
@@ -280,8 +282,11 @@ function switchTab(tab) {
   for (const btn of document.querySelectorAll("[data-tab]")) {
     btn.classList.toggle("is-active", btn.getAttribute("data-tab") === normalized);
   }
-  for (const t of ["listener", "sessions", "tickets", "security", "network", "logs", "danger"]) {
+  for (const t of ["listener", "profile", "sessions", "tickets", "security", "network", "logs", "danger"]) {
     $(`tab-${t}`).hidden = t !== normalized;
+  }
+  if (normalized === "profile" && currentWs) {
+    loadWorkspaceProfile();
   }
   if (normalized === "sessions" && currentWs) {
     loadWsSessions();
@@ -375,6 +380,7 @@ async function loadDashboard() {
     refreshMfaStatus(),
     refreshSettings(),
     refreshAudit(),
+    loadUserProfile(),
   ]);
   startLiveStream();
   showView("view-dashboard");
@@ -792,9 +798,11 @@ async function openWorkspace(id, initialTab = "listener", updateHash = true) {
   oauthHealthDetail = "";
   renderWorkspaceHero(currentWs);
   fillGeneralForm(currentWs);
-  const authMode = currentWs.auth_mode || "bearer";
-  $("auth-form").mode.value = authMode;
-  syncAuthModeUI(authMode);
+  const fallbackMode = currentWs.auth_mode || "bearer";
+  currentAuthMethods = [{ method: fallbackMode, applies_to: fallbackMode === "none" ? "local_only" : "all", enabled: true }];
+  savedAuthMethods = currentAuthMethods.map((m) => Object.assign({}, m));
+  renderAuthMethods();
+  syncAuthModeUI();
   $("ws-delete-form").confirm_slug.value = "";
   $("ws-delete-form").confirm_slug.placeholder = currentWs.slug;
   $("token-once").hidden = true;
@@ -815,6 +823,8 @@ async function openWorkspace(id, initialTab = "listener", updateHash = true) {
   renderTicketDetailEmpty();
 
   await Promise.all([
+    loadWorkspaceProfile(),
+    loadAuthMethods(),
     loadPlans(),
     loadTickets(),
     loadWsSessions(),
@@ -826,6 +836,67 @@ async function openWorkspace(id, initialTab = "listener", updateHash = true) {
     loadWorkspaceRequests(),
     loadWorkspaceLogs(),
   ]);
+}
+
+async function loadUserProfile() {
+  const f = $("user-profile-form");
+  if (!f) return;
+  const res = await api.get("/api/v1/account/profile");
+  if (!res.ok) return;
+  const p = res.data?.data?.user_profile;
+  f.role.value = p?.role || "solo_dev";
+  f.engineering_maturity.value = p?.engineering_maturity || "";
+  f.autonomy_level.value = p?.autonomy_level || "ask_on_architecture";
+  f.tradeoff_bias.value = p?.tradeoff_bias || "pragmatic_value_first";
+  f.communication_style.value = p?.communication_style || "concise_direct";
+  f.pushback_level.value = p?.pushback_level || "sparring_partner";
+  f.negative_constraints.value = Array.isArray(p?.negative_constraints)
+    ? p.negative_constraints.join("\n")
+    : "";
+}
+
+async function loadWorkspaceProfile() {
+  if (!currentWs) return;
+  const f = $("ws-profile-form");
+  if (!f) return;
+  const res = await api.get(`/api/v1/workspaces/${currentWs.id}/profile`);
+  if (!res.ok) return;
+  const d = res.data?.data || {};
+  const p = d.project_profile;
+  f.project_type.value = p?.project_type || "service";
+  f.phase.value = p?.phase || "dev";
+  f.stack_familiarity.value = p?.stack_familiarity || "intermediate";
+  const selectedSet = new Set(Array.isArray(p?.principles) ? p.principles : ["KISS", "YAGNI", "SRP"]);
+  const presetValues = new Set();
+  for (const cb of document.querySelectorAll("#ws-profile-principles input[type=checkbox]")) {
+    presetValues.add(cb.value);
+    cb.checked = selectedSet.has(cb.value);
+  }
+  const extras = Array.from(selectedSet).filter((v) => !presetValues.has(v));
+  f.extra_principles.value = extras.join(", ");
+  f.audit_cadence.value = p?.audit_cadence || "per_feature";
+  f.audit_every_n.value = String(p?.audit_every_n || 5);
+  f.audit_skills_source.value = p?.audit_skills_source || "https://github.com/rachmanzz/skills";
+  f.audit_skills.value = Array.isArray(p?.audit_skills) ? p.audit_skills.join(", ") : "";
+  f.dod_preset.value = p?.dod_preset || "strict_dev";
+  f.dod_items.value = Array.isArray(p?.dod_items) ? p.dod_items.join("\n") : "";
+  f.vision.value = p?.vision || "";
+  f.v1_target.value = p?.v1_target || "";
+  f.future_potential.value = p?.future_potential || "";
+  f.hard_constraints.value = Array.isArray(p?.hard_constraints) ? p.hard_constraints.join("\n") : "";
+  f.non_goals.value = Array.isArray(p?.non_goals) ? p.non_goals.join("\n") : "";
+
+  const badge = $("ws-profile-audit-badge");
+  if (badge) {
+    const due = Boolean(d.audit_due);
+    const cnt = Number(d.changes_since_audit || 0);
+    badge.textContent = due ? `Audit DUE (${cnt} changes)` : `Audit: OK (${cnt} changes)`;
+    badge.className = due ? "badge badge-amber" : "badge badge-slate";
+  }
+  const digestEl = $("ws-profile-digest");
+  if (digestEl) {
+    digestEl.textContent = d.compact_digest || "Not configured yet.";
+  }
 }
 
 function fillGeneralForm(d) {
@@ -1058,10 +1129,9 @@ function syncOAuthAccessUI() {
   }
 
   if (modeSaveBtn) {
-    const selectedMode = $("auth-form").mode.value;
-    const persistedMode = (currentWs && currentWs.auth_mode) || "bearer";
-    const blockOAuthSwitch = selectedMode === "oauth" && persistedMode !== "oauth" && !canEdit;
-    modeSaveBtn.disabled = blockOAuthSwitch;
+    const hasNewOAuth = currentAuthMethods.some((m) => m.method === "oauth" && m.enabled)
+      && !savedAuthMethods.some((m) => m.method === "oauth" && m.enabled);
+    modeSaveBtn.disabled = currentAuthMethods.length === 0 || (hasNewOAuth && !canEdit);
   }
 }
 
@@ -1155,29 +1225,167 @@ async function saveHeaders() {
   renderHeaders();
 }
 
-function syncAuthModeUI(requestedMode) {
-  const persistedOAuth = Boolean(currentWs && currentWs.auth_mode === "oauth");
-  const allowOAuth = domainResolved || persistedOAuth;
-  const oauthOpt = $("auth-opt-oauth");
-  if (oauthOpt) {
-    oauthOpt.hidden = !allowOAuth;
-    oauthOpt.disabled = !allowOAuth;
+const AUTH_METHOD_META = {
+  bearer: {
+    title: "Bearer API Tokens",
+    desc: "Opaque mcs_* tokens scoped per agent or client.",
+  },
+  oauth: {
+    title: "OAuth2 / OIDC Provider",
+    desc: "JWT / OIDC access tokens with RFC 9728 discovery.",
+  },
+  none: {
+    title: "No Auth (Loopback Only)",
+    desc: "Unauthenticated local development access (locked to Local Only).",
+  },
+};
+
+async function loadAuthMethods() {
+  if (!currentWs) return;
+  const res = await api.get(`/api/v1/workspaces/${currentWs.id}/auth`);
+  if (!res.ok || !res.data?.data) return;
+  const list = Array.isArray(res.data.data.auth_methods) ? res.data.data.auth_methods : [];
+  if (list.length > 0) {
+    currentAuthMethods = list.map((m) => ({
+      method: m.method,
+      applies_to: m.method === "none" ? "local_only" : (m.applies_to || "all"),
+      enabled: Boolean(m.enabled),
+    }));
+  } else {
+    const fallback = res.data.data.mode || currentWs.auth_mode || "bearer";
+    currentAuthMethods = [{
+      method: fallback,
+      applies_to: fallback === "none" ? "local_only" : "all",
+      enabled: true,
+    }];
   }
+  savedAuthMethods = currentAuthMethods.map((m) => Object.assign({}, m));
+  renderAuthMethods();
+  syncAuthModeUI();
+}
+
+function renderAuthMethods() {
+  const listEl = $("auth-methods-list");
+  if (!listEl) return;
+  listEl.replaceChildren();
+
+  const existing = new Set(currentAuthMethods.map((m) => m.method));
+  const addSel = $("add-auth-select");
+  const addBtn = $("btn-add-auth");
+  if (addSel) {
+    const persistedOAuth = savedAuthMethods.some((m) => m.method === "oauth");
+    const allowOAuth = domainResolved || persistedOAuth;
+    let firstAvailable = null;
+    for (const opt of addSel.options) {
+      const blocked = existing.has(opt.value) || (opt.value === "oauth" && !allowOAuth);
+      opt.disabled = blocked;
+      opt.hidden = existing.has(opt.value);
+      if (!blocked && !firstAvailable) firstAvailable = opt.value;
+    }
+    if (firstAvailable && addSel.options[addSel.selectedIndex]?.disabled) {
+      addSel.value = firstAvailable;
+    }
+    if (addBtn) addBtn.disabled = !firstAvailable;
+  }
+
+  for (let idx = 0; idx < currentAuthMethods.length; idx += 1) {
+    const item = currentAuthMethods[idx];
+    const meta = AUTH_METHOD_META[item.method] || { title: item.method, desc: "" };
+    const li = document.createElement("li");
+    li.className = "item-row";
+
+    const info = document.createElement("div");
+    const titleEl = document.createElement("strong");
+    titleEl.textContent = meta.title;
+    const descEl = document.createElement("div");
+    descEl.className = "muted xs";
+    descEl.textContent = meta.desc;
+    info.appendChild(titleEl);
+    info.appendChild(descEl);
+
+    const controls = document.createElement("div");
+    controls.className = "session-actions";
+
+    const scopeSel = document.createElement("select");
+    scopeSel.setAttribute("aria-label", `Applies To for ${meta.title}`);
+    const scopeOpts = [
+      ["all", "All (Local & Public)"],
+      ["local_only", "Local Only"],
+      ["public_only", "Public Only"],
+    ];
+    for (const [val, label] of scopeOpts) {
+      const o = document.createElement("option");
+      o.value = val;
+      o.textContent = label;
+      if (item.method === "none" && val !== "local_only") {
+        o.disabled = true;
+      }
+      scopeSel.appendChild(o);
+    }
+    scopeSel.value = item.method === "none" ? "local_only" : (item.applies_to || "all");
+    scopeSel.disabled = item.method === "none";
+    scopeSel.addEventListener("change", () => {
+      currentAuthMethods[idx].applies_to = scopeSel.value;
+      syncAuthModeUI();
+    });
+
+    const toggleLbl = document.createElement("label");
+    toggleLbl.className = "checkbox-inline xs";
+    const toggleCb = document.createElement("input");
+    toggleCb.type = "checkbox";
+    toggleCb.checked = Boolean(item.enabled);
+    toggleCb.addEventListener("change", () => {
+      currentAuthMethods[idx].enabled = toggleCb.checked;
+      syncAuthModeUI();
+    });
+    const toggleTxt = document.createElement("span");
+    toggleTxt.textContent = item.enabled ? "Enabled" : "Disabled";
+    toggleCb.addEventListener("change", () => {
+      toggleTxt.textContent = toggleCb.checked ? "Enabled" : "Disabled";
+    });
+    toggleLbl.appendChild(toggleCb);
+    toggleLbl.appendChild(toggleTxt);
+
+    const removeBtn = document.createElement("button");
+    removeBtn.type = "button";
+    removeBtn.className = "btn btn-ghost btn-sm";
+    removeBtn.textContent = "Remove";
+    removeBtn.disabled = currentAuthMethods.length <= 1;
+    removeBtn.addEventListener("click", () => {
+      if (currentAuthMethods.length <= 1) return;
+      currentAuthMethods.splice(idx, 1);
+      renderAuthMethods();
+      syncAuthModeUI();
+    });
+
+    controls.appendChild(scopeSel);
+    controls.appendChild(toggleLbl);
+    controls.appendChild(removeBtn);
+
+    li.appendChild(info);
+    li.appendChild(controls);
+    listEl.appendChild(li);
+  }
+}
+
+function syncAuthModeUI() {
+  const persistedOAuth = savedAuthMethods.some((m) => m.method === "oauth");
+  const allowOAuth = domainResolved || persistedOAuth;
   const oauthHint = $("auth-oauth-hint");
   if (oauthHint) oauthHint.hidden = domainResolved;
 
-  let mode = requestedMode || "bearer";
-  if (mode === "oauth" && !allowOAuth) {
-    mode = "bearer";
-    $("auth-form").mode.value = mode;
-  }
-  $("sec-panel-bearer").hidden = mode !== "bearer";
-  $("sec-panel-oauth").hidden = mode !== "oauth" || !allowOAuth;
-  $("sec-panel-none").hidden = mode !== "none";
+  const hasBearer = currentAuthMethods.some((m) => m.method === "bearer");
+  const hasOAuth = currentAuthMethods.some((m) => m.method === "oauth");
+  const hasNone = currentAuthMethods.some((m) => m.method === "none");
 
-  if (mode === "oauth" && allowOAuth && savedHostname && !publicHealthy && !oauthHealthChecking) {
+  $("sec-panel-bearer").hidden = !hasBearer;
+  $("sec-panel-oauth").hidden = !hasOAuth || !allowOAuth;
+  $("sec-panel-none").hidden = !hasNone;
+
+  if (hasOAuth && allowOAuth && savedHostname && !publicHealthy && !oauthHealthChecking) {
     runPublicHealthCheck(true);
   }
+  renderAuthMethods();
   syncOAuthAccessUI();
 }
 
@@ -1490,7 +1698,7 @@ async function runPublicHealthCheck(silent = true) {
   publicHealthy = domainResolved && d.health_status === "healthy";
   oauthHealthStatus = d.health_status || "unreachable";
   oauthHealthDetail = d.health_detail || d.dns_status || "";
-  syncAuthModeUI($("auth-form").mode.value);
+  syncAuthModeUI();
   if (!silent) {
     const ok = d.health_status === "healthy";
     toast(`Healthcheck: ${d.health_detail || d.dns_status}`, ok);
@@ -1542,7 +1750,7 @@ async function loadTunnel() {
 
   $("dns-info-text").textContent = d.dns_instructions || "Just enter the public hostname; the HTTPS URL and healthcheck run automatically when saved.";
   domainResolved = provider !== "none" && Boolean(hostname) && dnsStatus === "active";
-  syncAuthModeUI($("auth-form").mode.value);
+  syncAuthModeUI();
   $("tunnel-status").textContent = rt.last_error
     ? `Error: ${rt.last_error}`
     : (rtStatus === "running" ? "Public connection is active and connected to the local listener." : "Public connection is not active yet.");
@@ -1603,13 +1811,13 @@ async function saveTunnelConfig(options = {}) {
       publicHealthy = domainResolved && check.health_status === "healthy";
       oauthHealthStatus = check.health_status || "skipped";
       oauthHealthDetail = check.health_detail || "";
-      syncAuthModeUI($("auth-form").mode.value);
+      syncAuthModeUI();
     } else if (!savedHostname || provider === "none") {
       domainResolved = false;
       publicHealthy = false;
       oauthHealthStatus = "skipped";
       oauthHealthDetail = "Hostname not set";
-      syncAuthModeUI($("auth-form").mode.value);
+      syncAuthModeUI();
     }
     if (check) {
       renderHostnameCheck(check);
@@ -2030,8 +2238,8 @@ function initScopeBuilder(rootEl, hiddenInput, onChange) {
 function ticketStateBadgeClass(state) {
   if (state === "done") return "badge badge-emerald";
   if (state === "in_progress" || state === "claimed" || state === "review") return "badge badge-sky";
-  if (state === "pending" || state === "unfinished" || state === "blocked") return "badge badge-amber";
-  if (state === "cancelled") return "badge badge-rose";
+  if (state === "requested" || state === "pending" || state === "unfinished" || state === "blocked") return "badge badge-amber";
+  if (state === "emergency" || state === "cancelled") return "badge badge-rose";
   return "badge badge-slate";
 }
 
@@ -2533,6 +2741,59 @@ function renderTicketDetail(detail) {
   $("td-plan-ver").textContent = `Plan v${t.plan_version}`;
   $("td-desc").textContent = t.description || "No description.";
 
+  const reqPanel = $("td-request-panel");
+  if (reqPanel) {
+    const isReq = t.state === "requested" || t.state === "emergency" || Boolean(t.created_by_session_id) || Boolean(t.request_reason);
+    reqPanel.hidden = !isReq;
+    if (isReq) {
+      const urgEl = $("td-req-urgency");
+      const urg = t.request_urgency || "normal";
+      urgEl.textContent = `urgency: ${urg}`;
+      urgEl.className = urg === "emergency" ? "badge badge-rose" : "badge badge-slate";
+
+      const cdEl = $("td-req-countdown");
+      if (t.state === "requested" && t.emergency_at) {
+        const remSec = Math.max(0, Math.ceil((t.emergency_at - Date.now()) / 1000));
+        cdEl.hidden = false;
+        cdEl.textContent = remSec > 0 ? `Escalates in ${remSec}s` : "Escalation due";
+      } else {
+        cdEl.hidden = true;
+      }
+
+      const creatorEl = $("td-req-creator");
+      if (t.created_by_session_id) {
+        const label = t.created_by_alias
+          ? `${t.created_by_alias} (${t.created_by_session_id.slice(0, 8)})`
+          : t.created_by_session_id;
+        creatorEl.textContent = `Creator session: ${label}`;
+      } else {
+        creatorEl.textContent = "Creator ownership: Open to all workers";
+      }
+
+      const blockedEl = $("td-req-blocked");
+      if (t.blocked_ticket_id) {
+        blockedEl.hidden = false;
+        blockedEl.textContent = `Blocks: ${t.blocked_ticket_id}`;
+      } else {
+        blockedEl.hidden = true;
+      }
+
+      $("td-req-reason").textContent = t.request_reason ? `Reason: ${t.request_reason}` : "";
+      const evEl = $("td-req-evidence");
+      if (t.request_evidence) {
+        evEl.hidden = false;
+        evEl.textContent = t.request_evidence;
+      } else {
+        evEl.hidden = true;
+      }
+
+      $("btn-td-approve-creator").hidden = t.state !== "requested";
+      $("btn-td-approve-open").hidden = t.state !== "requested";
+      $("btn-td-reject-request").hidden = t.state !== "requested";
+      $("btn-td-release-ownership").hidden = !t.created_by_session_id;
+    }
+  }
+
   const scopeWrap = $("td-scope");
   scopeWrap.textContent = "";
   const files = Array.isArray(t.files) ? t.files : [];
@@ -2690,6 +2951,17 @@ function startLiveStream() {
       }
     } catch { /* ignore */ }
   });
+  const onTicketSse = (e) => {
+    try {
+      const ev = JSON.parse(e.data);
+      if (currentWs && ev.workspace_id === currentWs.id) {
+        loadTickets();
+      }
+    } catch { /* ignore */ }
+  };
+  liveSource.addEventListener("ticket.requested", onTicketSse);
+  liveSource.addEventListener("ticket.emergency", onTicketSse);
+  liveSource.addEventListener("ticket.updated", onTicketSse);
   liveSource.addEventListener("plan.updated", (e) => {
     try {
       const ev = JSON.parse(e.data);
@@ -3018,6 +3290,99 @@ function bind() {
     toast(res.ok ? "Profile updated" : errMsg(res.data, "Failed to update profile"), res.ok);
   });
 
+  // F23 Global User Profile
+  const userProfForm = $("user-profile-form");
+  if (userProfForm) {
+    userProfForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const f = e.target;
+      const negs = (f.negative_constraints.value || "")
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const res = await api.put(
+        "/api/v1/account/profile",
+        {
+          role: f.role.value.trim(),
+          engineering_maturity: f.engineering_maturity.value.trim(),
+          autonomy_level: f.autonomy_level.value,
+          tradeoff_bias: f.tradeoff_bias.value.trim(),
+          communication_style: f.communication_style.value.trim(),
+          pushback_level: f.pushback_level.value.trim(),
+          negative_constraints: negs,
+        },
+        api.csrf,
+      );
+      toast(res.ok ? "Global User Profile saved" : errMsg(res.data, "Failed to save user profile"), res.ok);
+      if (res.ok && currentWs) loadWorkspaceProfile();
+    });
+  }
+
+  // F23 Project Profile & Principles
+  const wsProfForm = $("ws-profile-form");
+  if (wsProfForm) {
+    wsProfForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!currentWs) return;
+      const f = e.target;
+      const checkedPrinciples = Array.from(
+        document.querySelectorAll("#ws-profile-principles input[type=checkbox]:checked"),
+      ).map((cb) => cb.value);
+      const extraPrinciples = (f.extra_principles.value || "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const principles = Array.from(new Set([...checkedPrinciples, ...extraPrinciples]));
+      const auditSkills = (f.audit_skills.value || "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const splitLines = (v) =>
+        (v || "")
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+      const res = await api.put(
+        `/api/v1/workspaces/${currentWs.id}/profile`,
+        {
+          project_type: f.project_type.value.trim(),
+          phase: f.phase.value,
+          stack_familiarity: f.stack_familiarity.value.trim(),
+          principles,
+          audit_cadence: f.audit_cadence.value,
+          audit_every_n: Number(f.audit_every_n.value) || 5,
+          audit_skills_source: f.audit_skills_source.value.trim(),
+          audit_skills: auditSkills,
+          dod_preset: f.dod_preset.value,
+          dod_items: splitLines(f.dod_items.value),
+          vision: f.vision.value.trim(),
+          v1_target: f.v1_target.value.trim(),
+          future_potential: f.future_potential.value.trim(),
+          hard_constraints: splitLines(f.hard_constraints.value),
+          non_goals: splitLines(f.non_goals.value),
+        },
+        api.csrf,
+      );
+      if (res.ok) {
+        const hint = res.data?.data?.phase_recalibration_hint;
+        toast(hint ? `Project Profile saved. ${hint}` : "Project Profile saved", true);
+        await loadWorkspaceProfile();
+      } else {
+        toast(errMsg(res.data, "Failed to save project profile"), false);
+      }
+    });
+  }
+
+  const auditDoneBtn = $("btn-ws-audit-done");
+  if (auditDoneBtn) {
+    auditDoneBtn.addEventListener("click", async () => {
+      if (!currentWs) return;
+      const res = await api.post(`/api/v1/workspaces/${currentWs.id}/profile/audit-done`, {}, api.csrf);
+      toast(res.ok ? "Audit counter reset" : errMsg(res.data, "Failed to reset audit counter"), res.ok);
+      if (res.ok) await loadWorkspaceProfile();
+    });
+  }
+
   $("password-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const f = e.target;
@@ -3248,18 +3613,39 @@ function bind() {
     }
   });
 
-  // Security: Auth, OAuth, Tokens
-  $("auth-form").mode.addEventListener("change", (e) => {
-    syncAuthModeUI(e.target.value);
-  });
+  // Security: Multi-Auth (+ Add Auth), OAuth, Tokens
+  const addAuthBtn = $("btn-add-auth");
+  if (addAuthBtn) {
+    addAuthBtn.addEventListener("click", () => {
+      const sel = $("add-auth-select");
+      if (!sel || !sel.value) return;
+      const method = sel.value;
+      if (currentAuthMethods.some((m) => m.method === method)) return;
+      currentAuthMethods.push({
+        method,
+        applies_to: method === "none" ? "local_only" : "all",
+        enabled: true,
+      });
+      renderAuthMethods();
+      syncAuthModeUI();
+    });
+  }
 
-  $("auth-form").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    if (!currentWs) return;
-    const res = await api.put(`/api/v1/workspaces/${currentWs.id}/auth`, { mode: e.target.mode.value }, api.csrf);
-    toast(res.ok ? "Auth mode updated" : errMsg(res.data, "Failed to change auth mode"), res.ok);
-    if (res.ok) { await refreshWorkspaces(); }
-  });
+  const saveAuthBtn = $("btn-save-auth-mode");
+  if (saveAuthBtn) {
+    saveAuthBtn.addEventListener("click", async () => {
+      if (!currentWs) return;
+      const res = await api.put(
+        `/api/v1/workspaces/${currentWs.id}/auth`,
+        { auth_methods: currentAuthMethods },
+        api.csrf,
+      );
+      toast(res.ok ? "Auth methods saved" : errMsg(res.data, "Failed to save auth methods"), res.ok);
+      if (res.ok) {
+        await Promise.all([loadAuthMethods(), refreshWorkspaces()]);
+      }
+    });
+  }
 
   $("btn-oauth-recheck").addEventListener("click", () => {
     runPublicHealthCheck(false);
@@ -3546,6 +3932,53 @@ function bind() {
     }
   });
 
+  const approveTicketReq = async (openToOthers) => {
+    if (!currentWs || !selectedTicketId) return;
+    const res = await api.post(
+      `/api/v1/workspaces/${currentWs.id}/tickets/${encodeURIComponent(selectedTicketId)}/approve-request`,
+      { open_to_others: openToOthers },
+      api.csrf
+    );
+    if (res.ok) {
+      toast(openToOthers ? "Request approved (open to all workers)" : "Request approved (creator ownership kept)", true);
+      await loadTickets();
+    } else {
+      toast(errMsg(res.data, "Failed to approve request"), false);
+    }
+  };
+  $("btn-td-approve-creator").addEventListener("click", () => approveTicketReq(false));
+  $("btn-td-approve-open").addEventListener("click", () => approveTicketReq(true));
+  $("btn-td-reject-request").addEventListener("click", async () => {
+    if (!currentWs || !selectedTicketId) return;
+    const reason = window.prompt("Reason for rejecting this bugfix request:");
+    if (!reason || !reason.trim()) return;
+    const res = await api.post(
+      `/api/v1/workspaces/${currentWs.id}/tickets/${encodeURIComponent(selectedTicketId)}/reject-request`,
+      { reason: reason.trim() },
+      api.csrf
+    );
+    if (res.ok) {
+      toast("Request rejected", true);
+      await loadTickets();
+    } else {
+      toast(errMsg(res.data, "Failed to reject request"), false);
+    }
+  });
+  $("btn-td-release-ownership").addEventListener("click", async () => {
+    if (!currentWs || !selectedTicketId) return;
+    const res = await api.post(
+      `/api/v1/workspaces/${currentWs.id}/tickets/${encodeURIComponent(selectedTicketId)}/release-ownership`,
+      { reason: "released from dashboard" },
+      api.csrf
+    );
+    if (res.ok) {
+      toast("Creator ownership released; ticket is now open to all workers", true);
+      await loadTickets();
+    } else {
+      toast(errMsg(res.data, "Failed to release ownership"), false);
+    }
+  });
+
   $("ticket-delete-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     if (!currentWs || !selectedTicketId) return;
@@ -3578,7 +4011,7 @@ async function boot() {
   oauthScopeBuilder = initScopeBuilder($("oauth-scope-builder"), $("oauth-form").scopes, () => {
     syncOAuthAccessUI();
   });
-  syncAuthModeUI($("auth-form").mode.value);
+  syncAuthModeUI();
   syncTunnelProviderUI($("tunnel-conn-form").provider.value, false);
   syncCorsModeUI($("cors-form").mode.value);
   bind();

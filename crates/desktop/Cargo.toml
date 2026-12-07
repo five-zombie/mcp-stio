@@ -3,7 +3,7 @@ name = "mcp-studio-desktop"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Lightweight native OS webview wrapper & system tray launcher for MCP Studio (F21: T-21.1)"
+description = "[DEPRECATED] Native OS webview wrapper & system tray launcher for MCP Studio (scheduled for removal)"
 
 [lib]
 name = "mcp_studio_desktop"

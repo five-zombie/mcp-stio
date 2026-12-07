@@ -153,11 +153,16 @@ pub async fn tunnel_get(
             && (probe.service_running || probe.cli_running)
         {
             let listener_running = state.control.supervisor.is_running(&ws.id);
-            let (synced_status, synced_err) = if ws.auth_mode == "none" {
+            let allows_public = {
+                let db = mcp_studio_core::lock(&state.runtime.db);
+                mcp_studio_storage::auth::workspace_allows_public_auth(db.conn(), &ws.id)
+                    .unwrap_or(false)
+            };
+            let (synced_status, synced_err) = if !allows_public {
                 (
                     "degraded",
                     Some(
-                        "auth_mode is still 'none'; change it to bearer or oauth for public access"
+                        "no public-capable auth method is active; enable bearer or oauth for public access"
                             .into(),
                     ),
                 )
@@ -381,12 +386,16 @@ pub async fn tunnel_start(
     require_csrf(&headers, &auth)?;
     let ws = ensure_ws(&state, &id)?;
 
-    // Reject immediately with 422 when auth_mode == 'none' (control-plane-api.md §5.7).
-    if ws.auth_mode == "none" {
+    // Reject immediately with 422 when no public-capable auth method is enabled (D42).
+    let allows_public = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        mcp_studio_storage::auth::workspace_allows_public_auth(db.conn(), &ws.id).unwrap_or(false)
+    };
+    if !allows_public {
         return Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "public_requires_auth",
-            "a workspace with auth_mode 'none' may not be exposed publicly",
+            "a workspace with no public-capable auth method (bearer/oauth) may not be exposed publicly",
         ));
     }
 
@@ -512,11 +521,15 @@ pub async fn tunnel_restart(
     require_csrf(&headers, &auth)?;
     let ws = ensure_ws(&state, &id)?;
 
-    if ws.auth_mode == "none" {
+    let allows_public = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        mcp_studio_storage::auth::workspace_allows_public_auth(db.conn(), &ws.id).unwrap_or(false)
+    };
+    if !allows_public {
         return Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "public_requires_auth",
-            "a workspace with auth_mode 'none' may not be exposed publicly",
+            "a workspace with no public-capable auth method (bearer/oauth) may not be exposed publicly",
         ));
     }
 

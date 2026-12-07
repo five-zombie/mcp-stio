@@ -23,5 +23,6 @@ Thumbs.db
 # Knowledge base & agent docs (local, not tracked)
 .knowledges/
 AGENTS.md
+GEMINI.md
 .agents/skills/knl-view/
 .serena/

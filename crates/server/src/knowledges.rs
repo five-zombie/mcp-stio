@@ -366,9 +366,12 @@ fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Summary of `.knowledges/` completeness across Tier 1 (docs), Tier 2 (features), and Tier 3 (roadmap) (D32).
+pub const PROJECT_PROFILE_PATH: &str = ".knowledges/project-profile.md";
+
+/// Summary of `.knowledges/` completeness across Tier 0 (project-profile), Tier 1 (docs), Tier 2 (features), and Tier 3 (roadmap) (D32 / D41).
 #[derive(Debug, Clone)]
 pub struct KnowledgeTierReport {
+    pub project_profile_ready: bool,
     pub tier1_ready: bool,
     pub tier1_present: Vec<String>,
     pub tier1_missing: Vec<String>,
@@ -431,7 +434,13 @@ pub fn inspect_knowledge_tiers(project_dir: &Path) -> KnowledgeTierReport {
         }
     }
 
+    let project_profile_ready = has(PROJECT_PROFILE_PATH);
+    if !project_profile_ready {
+        missing_recommended.insert(0, PROJECT_PROFILE_PATH.to_string());
+    }
+
     KnowledgeTierReport {
+        project_profile_ready,
         tier1_ready: tier1_missing.is_empty(),
         tier1_present,
         tier1_missing,
@@ -439,6 +448,220 @@ pub fn inspect_knowledge_tiers(project_dir: &Path) -> KnowledgeTierReport {
         tier3_roadmap,
         missing_recommended,
     }
+}
+
+/// Read and parse `.knowledges/project-profile.md` (Tier 0) if present.
+pub fn read_project_profile(
+    project_dir: &Path,
+) -> Result<Option<mcp_studio_core::profile::ProjectProfile>, String> {
+    let Ok((_, abs)) = resolve_knowledge_path(project_dir, PROJECT_PROFILE_PATH, true) else {
+        return Ok(None);
+    };
+    let raw =
+        fs::read_to_string(&abs).map_err(|e| format!("failed to read project-profile.md: {e}"))?;
+    mcp_studio_core::profile::parse_project_profile_markdown(&raw).map(Some)
+}
+
+/// Write `.knowledges/project-profile.md` atomically and keep `.knowledges/map.json`
+/// and `.knowledges/README.md` synchronized (F23 / D41).
+/// Returns `(normalized_path, optional_phase_recalibration_hint, sync_warnings)`.
+pub fn write_project_profile(
+    project_dir: &Path,
+    profile: &mcp_studio_core::profile::ProjectProfile,
+    now_ms: i64,
+) -> Result<(String, Option<String>, Vec<String>), String> {
+    profile.validate()?;
+    let previous = read_project_profile(project_dir).ok().flatten();
+    let recalibration_hint = previous.as_ref().and_then(|old| {
+        mcp_studio_core::profile::phase_recalibration_hint(old.phase, profile.phase)
+    });
+
+    let mut to_save = profile.clone();
+    to_save.updated_at = now_ms;
+    let rendered = mcp_studio_core::profile::render_project_profile_markdown(&to_save);
+
+    let (norm, abs) = resolve_knowledge_path(project_dir, PROJECT_PROFILE_PATH, false)?;
+    atomic_write(&abs, rendered.as_bytes())?;
+
+    let mut warnings: Vec<String> = Vec::new();
+
+    // Sync `.knowledges/map.json`
+    match resolve_knowledge_path(project_dir, ".knowledges/map.json", false) {
+        Ok((_, map_path)) => {
+            let mut map_val: Value = if map_path.exists() {
+                fs::read_to_string(&map_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_else(|| json!({ "sections": {} }))
+            } else {
+                json!({ "sections": {} })
+            };
+            if !map_val.is_object() {
+                map_val = json!({ "sections": {} });
+            }
+            if let Some(root_obj) = map_val.as_object_mut() {
+                let sections = root_obj.entry("sections").or_insert_with(|| json!({}));
+                if let Some(sec_obj) = sections.as_object_mut() {
+                    let tier0 = sec_obj.entry("profile").or_insert_with(
+                        || json!({ "title": "Project Profile", "order": 0, "docs": {} }),
+                    );
+                    if let Some(docs_obj) = tier0
+                        .as_object_mut()
+                        .and_then(|t| t.get_mut("docs"))
+                        .and_then(|d| d.as_object_mut())
+                    {
+                        docs_obj.insert(
+                            "project-profile.md".to_string(),
+                            json!({ "title": "Project Profile & Constitution", "order": 0 }),
+                        );
+                    }
+                }
+                match serde_json::to_string_pretty(&map_val) {
+                    Ok(pretty) => {
+                        if let Err(e) = atomic_write(&map_path, format!("{pretty}\n").as_bytes()) {
+                            warnings.push(format!("failed to sync .knowledges/map.json: {e}"));
+                        }
+                    }
+                    Err(e) => {
+                        warnings.push(format!("failed to serialize .knowledges/map.json: {e}"))
+                    }
+                }
+            }
+        }
+        Err(e) => warnings.push(format!("failed to resolve .knowledges/map.json: {e}")),
+    }
+
+    // Sync `.knowledges/README.md`
+    match resolve_knowledge_path(project_dir, ".knowledges/README.md", false) {
+        Ok((_, readme_path)) => {
+            let entry_line =
+                "- `project-profile.md` — Tier 0 Project Profile & Principles Constitution.";
+            let updated_readme = if readme_path.exists() {
+                let existing = fs::read_to_string(&readme_path).unwrap_or_default();
+                if existing.contains("project-profile.md") {
+                    None
+                } else {
+                    let mut next = existing;
+                    if !next.ends_with('\n') {
+                        next.push('\n');
+                    }
+                    next.push_str(entry_line);
+                    next.push('\n');
+                    Some(next)
+                }
+            } else {
+                Some(format!(
+                    "# Knowledge Base\n\n## Reading Map\n\n{entry_line}\n"
+                ))
+            };
+            if let Some(body) = updated_readme
+                && let Err(e) = atomic_write(&readme_path, body.as_bytes())
+            {
+                warnings.push(format!("failed to sync .knowledges/README.md: {e}"));
+            }
+        }
+        Err(e) => warnings.push(format!("failed to resolve .knowledges/README.md: {e}")),
+    }
+
+    Ok((norm, recalibration_hint, warnings))
+}
+
+/// Offline-safe audit skill synchronization helper (F23 / D41).
+/// Never blocks onboarding on network outages; records selected skills into `skills-lock.json`
+/// and reports which skills are already cached locally under `.agents/skills/`.
+pub fn sync_audit_skills_offline_safe(
+    project_dir: &Path,
+    source: &str,
+    skills: &[String],
+) -> Value {
+    if skills.is_empty() {
+        return json!({
+            "status": "skipped",
+            "source": source,
+            "skills": [],
+            "offline_safe": true
+        });
+    }
+
+    let trimmed_source = source.trim();
+    let source_allowed = trimmed_source.is_empty()
+        || trimmed_source == "local"
+        || trimmed_source == "none"
+        || trimmed_source.starts_with("https://");
+    if !source_allowed {
+        return json!({
+            "status": "rejected_source",
+            "reason": "audit_skills_source must be an https:// URL, 'local', or 'none'",
+            "offline_safe": true
+        });
+    }
+
+    let mut local_cached = Vec::new();
+    let mut lock_recorded = Vec::new();
+    for raw_name in skills {
+        let name = raw_name.trim();
+        if name.is_empty() || name.contains("..") || name.contains('/') || name.contains('\\') {
+            continue;
+        }
+        let local_skill_md = project_dir
+            .join(".agents")
+            .join("skills")
+            .join(name)
+            .join("SKILL.md");
+        if local_skill_md.is_file() {
+            local_cached.push(name.to_string());
+        }
+        lock_recorded.push(name.to_string());
+    }
+
+    // Update `skills-lock.json` at project root without clobbering existing entries.
+    let lock_path = project_dir.join("skills-lock.json");
+    let mut lock_json: Value = if lock_path.is_file() {
+        fs::read_to_string(&lock_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| json!({ "version": 1, "skills": {} }))
+    } else {
+        json!({ "version": 1, "skills": {} })
+    };
+    if let Some(root_obj) = lock_json.as_object_mut() {
+        root_obj.entry("version").or_insert_with(|| json!(1));
+        let skills_map = root_obj.entry("skills").or_insert_with(|| json!({}));
+        if let Some(map_obj) = skills_map.as_object_mut() {
+            let src_val = if trimmed_source.is_empty() {
+                mcp_studio_core::profile::DEFAULT_AUDIT_SKILLS_REPO
+            } else {
+                trimmed_source
+            };
+            for name in &lock_recorded {
+                map_obj.entry(name.clone()).or_insert_with(|| {
+                    json!({
+                        "source": src_val,
+                        "sourceType": if src_val == "local" { "local" } else { "github" },
+                        "managedBy": "mcp-studio-profile"
+                    })
+                });
+            }
+        }
+    }
+    let mut warnings: Vec<String> = Vec::new();
+    match serde_json::to_string_pretty(&lock_json) {
+        Ok(pretty) => {
+            if let Err(e) = atomic_write(&lock_path, format!("{pretty}\n").as_bytes()) {
+                warnings.push(format!("failed to write skills-lock.json: {e}"));
+            }
+        }
+        Err(e) => warnings.push(format!("failed to serialize skills-lock.json: {e}")),
+    }
+
+    json!({
+        "status": if warnings.is_empty() { "synced_offline_safe" } else { "synced_with_warnings" },
+        "source": trimmed_source,
+        "recorded_in_lock": lock_recorded,
+        "available_locally": local_cached,
+        "warnings": warnings,
+        "offline_safe": true
+    })
 }
 
 fn validate_kebab_slug(raw: &str) -> Result<String, String> {
@@ -622,19 +845,28 @@ pub fn scaffold_knowledge(
         && let Ok((_, map_path)) = resolve_knowledge_path(project_dir, ".knowledges/map.json", true)
         && let Ok(raw_map) = fs::read_to_string(&map_path)
         && let Ok(mut map_val) = serde_json::from_str::<Value>(&raw_map)
-        && let Some(features_docs) = map_val
-            .pointer_mut("/sections/features/docs")
-            .and_then(|v| v.as_object_mut())
+        && let Some(root_obj) = map_val.as_object_mut()
     {
-        let fname = format!("{slug}.md");
-        if !features_docs.contains_key(&fname) {
-            let next_order = features_docs.len() + 1;
-            features_docs.insert(
-                fname,
-                json!({ "title": title_from_slug(&slug), "order": next_order }),
-            );
-            if let Ok(pretty) = serde_json::to_string_pretty(&map_val) {
-                atomic_write(&map_path, format!("{pretty}\n").as_bytes())?;
+        let sections = root_obj.entry("sections").or_insert_with(|| json!({}));
+        if let Some(sec_obj) = sections.as_object_mut() {
+            let features = sec_obj
+                .entry("features")
+                .or_insert_with(|| json!({ "title": "Features", "order": 3, "docs": {} }));
+            if let Some(features_docs) = features
+                .as_object_mut()
+                .and_then(|f| f.entry("docs").or_insert_with(|| json!({})).as_object_mut())
+            {
+                let fname = format!("{slug}.md");
+                if !features_docs.contains_key(&fname) {
+                    let next_order = features_docs.len() + 1;
+                    features_docs.insert(
+                        fname,
+                        json!({ "title": title_from_slug(&slug), "order": next_order }),
+                    );
+                    if let Ok(pretty) = serde_json::to_string_pretty(&map_val) {
+                        atomic_write(&map_path, format!("{pretty}\n").as_bytes())?;
+                    }
+                }
             }
         }
     }
@@ -737,6 +969,12 @@ mod tests {
             pending_reason: String::new(),
             owner_agent: Some("agent-a".into()),
             mcp_session_id: Some("sess-a".into()),
+            created_by_session_id: None,
+            request_urgency: "normal".into(),
+            request_reason: String::new(),
+            request_evidence: String::new(),
+            blocked_ticket_id: None,
+            emergency_at: None,
             files_json: "[]".into(),
             knowledge_refs_json: r#"[".knowledges/docs/plan.md"]"#.into(),
             claim_expires_at: None,

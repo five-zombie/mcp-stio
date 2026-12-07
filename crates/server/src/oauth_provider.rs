@@ -230,14 +230,12 @@ fn default_scopes() -> Vec<String> {
 }
 
 fn workspace_oauth_enabled(state: &AppState, workspace_id: &str) -> bool {
-    let enabled = repo::workspace_auth_mode(
+    let enabled = repo::workspace_has_oauth_enabled(
         mcp_studio_core::lock(&state.runtime.db).conn(),
         workspace_id,
+        None,
     )
-    .ok()
-    .flatten()
-    .as_deref()
-        == Some("oauth");
+    .unwrap_or(false);
     enabled
         && matches!(
             resolved_config(

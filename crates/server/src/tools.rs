@@ -17,6 +17,9 @@ use mcp_studio_storage::tickets as repo;
 use mcp_studio_storage::tickets::DEFAULT_WORKSPACE;
 use mcp_studio_storage::tickets::TicketError;
 
+pub type EscalatedEmergency = mcp_studio_storage::tickets::EscalatedEmergency;
+pub type JanitorTickEvents = (u32, u32, Vec<EscalatedEmergency>);
+
 /// Returns true when the tool mutates ticket lifecycle (`ticket.create`, `ticket.delete`,
 /// `ticket.freeze`) or plan lifecycle (`plan.create`, `plan.update`, `plan.promote`) and therefore
 /// requires explicit per-session delegation from the workspace Connected Sessions panel.
@@ -26,6 +29,9 @@ pub fn requires_ticket_create_delegation(tool: &str) -> bool {
         "ticket.create"
             | "ticket.delete"
             | "ticket.freeze"
+            | "ticket.approve_request"
+            | "ticket.reject_request"
+            | "ticket.release_ownership"
             | "plan.create"
             | "plan.update"
             | "plan.promote"
@@ -36,7 +42,23 @@ pub fn requires_ticket_create_delegation(tool: &str) -> bool {
 pub const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "workflow.status",
-        description: "Inspect the workspace guided workflow stage (bootstrap_knowledge, planning, execution, review_and_sync), .knowledges/ Tier 1-3 completeness, active plans, ready tickets, and next recommended action (D32).",
+        description: "Inspect the workspace guided workflow stage (profile_onboarding, bootstrap_knowledge, planning, execution, review_and_sync), Tier 0-3 .knowledges/ completeness, active profile & audit_due state, active plans, ready tickets, and next recommended action (D32/D41).",
+    },
+    ToolDef {
+        name: "profile.get",
+        description: "Read the active combined Global User Profile (SQLite) and Project Profile (.knowledges/project-profile.md), compact constitution digest, audit_due status, and offline-safe audit skill recommendations (D41).",
+    },
+    ToolDef {
+        name: "profile.set_user",
+        description: "Create or update the singleton Global User Profile in SQLite (role, engineering_maturity, autonomy_level, tradeoff_bias, communication_style, pushback_level, negative_constraints; never written to git repos, D41).",
+    },
+    ToolDef {
+        name: "profile.set_project",
+        description: "Create or update Tier 0 .knowledges/project-profile.md with structured YAML frontmatter, auto-sync map.json & README.md, optionally record offline-safe audit skills, and return phase recalibration hints (D41).",
+    },
+    ToolDef {
+        name: "profile.mark_audit_done",
+        description: "Reset the server-side workspace audit change counter after completing an audit pass (D41).",
     },
     ToolDef {
         name: "plan.create",
@@ -65,6 +87,22 @@ pub const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "ticket.create",
         description: "Create a single ticket with a declarative files manifest (op/path/symbol) and knowledge_refs. Use plan.create -> plan.promote for multi-ticket sprints or milestones.",
+    },
+    ToolDef {
+        name: "ticket.request",
+        description: "Worker bugfix request without ticket.create delegation (D40): requires reason, knowledge_refs, files manifest (path/symbol), and urgency ('normal' unlimited | 'emergency' max 5 active/session with 1-minute lead review window).",
+    },
+    ToolDef {
+        name: "ticket.approve_request",
+        description: "Lead Planner approves a 'requested' bugfix ticket into 'open' (optionally open_to_others=true to clear created_by_session_id, D40).",
+    },
+    ToolDef {
+        name: "ticket.reject_request",
+        description: "Lead Planner rejects a 'requested' bugfix ticket into 'cancelled' with a mandatory reason and notifies the creator session (D40).",
+    },
+    ToolDef {
+        name: "ticket.release_ownership",
+        description: "Lead Planner clears created_by_session_id and opens a creator-locked requested/emergency/open ticket to all workers (D40).",
     },
     ToolDef {
         name: "ticket.claim",
@@ -578,20 +616,20 @@ impl ToolRuntime {
         self.default_max_tool_answer_chars.load(Ordering::Relaxed)
     }
 
-    /// Periodic background janitor tick (D28 / D29 / T-9.4 & T-9.9):
-    /// 1) Evicts idle MCP sessions (20m header / 1h body UUID) and reopens active tickets
-    ///    still bound to them back to `open`, discarding their virtual buffers & locks.
-    /// 2) Runs `repo::janitor_run` to release expired leases, move expired virtual sessions
-    ///    to `pending` (with cascade), and purge expired open/blocked/cancelled tickets.
-    /// 3) Freezes any virtual buffer whose ticket is now in `pending` state.
-    pub fn run_janitor_tick(&self, now: i64) -> Result<(u32, u32), String> {
-        let (stats, reopened_pairs, pending_pairs) = {
+    /// Periodic background janitor tick (D28 / D29 / D40 / T-9.4 & T-9.9):
+    /// 1. Evicts idle MCP sessions (20m header / 1h body UUID), reopens active tickets
+    ///    and releases creator ownership on expired sessions, discarding virtual buffers & locks.
+    /// 2. Runs `repo::janitor_run_with_events` to escalate due emergency requests (1 min),
+    ///    release expired leases, move expired virtual sessions to `pending`, and purge expired tickets.
+    /// 3. Freezes any virtual buffer whose ticket is now in `pending` state.
+    pub fn run_janitor_tick_with_events(&self, now: i64) -> Result<JanitorTickEvents, String> {
+        let (stats, escalated, reopened_pairs, pending_pairs) = {
             let conn = mcp_studio_core::lock(&self.db);
             let (_expired_sessions, reopened) =
                 mcp_studio_storage::mcp_sessions::expire_idle_sessions(conn.conn(), now)
                     .map_err(|e| e.to_string())?;
-            let (released, deleted) =
-                repo::janitor_run(conn.conn(), now).map_err(|e| e.to_string())?;
+            let (released, deleted, escalated) =
+                repo::janitor_run_with_events(conn.conn(), now).map_err(|e| e.to_string())?;
             let mut pairs: Vec<(String, String)> = Vec::new();
             if let Ok(mut stmt) = conn
                 .conn()
@@ -603,7 +641,12 @@ impl ToolRuntime {
                     pairs.push(row);
                 }
             }
-            ((released + reopened.len() as u32, deleted), reopened, pairs)
+            (
+                (released + reopened.len() as u32, deleted),
+                escalated,
+                reopened,
+                pairs,
+            )
         };
         if !reopened_pairs.is_empty() || !pending_pairs.is_empty() {
             let mut ve = mcp_studio_core::lock(&self.virtual_editor);
@@ -615,7 +658,12 @@ impl ToolRuntime {
                 ve.freeze_ticket(&ws_id, &tid);
             }
         }
-        Ok(stats)
+        Ok((stats.0, stats.1, escalated))
+    }
+
+    pub fn run_janitor_tick(&self, now: i64) -> Result<(u32, u32), String> {
+        let (released, deleted, _) = self.run_janitor_tick_with_events(now)?;
+        Ok((released, deleted))
     }
 
     pub fn ssrf_policy(&self) -> mcp_studio_core::proxy::SsrfPolicy {
@@ -1243,6 +1291,12 @@ impl ToolRuntime {
             "workflow.status" => {
                 return self.handle_workflow_status(workspace_id, session_id);
             }
+            "profile.get"
+            | "profile.set_user"
+            | "profile.set_project"
+            | "profile.mark_audit_done" => {
+                return self.handle_profile_tool(workspace_id, tool, session_id, args, now);
+            }
             "plan.create" | "plan.update" | "plan.list" | "plan.read" | "plan.validate"
             | "plan.promote" => {
                 return self.handle_plan_tool(workspace_id, tool, agent_id, args, now);
@@ -1389,29 +1443,8 @@ impl ToolRuntime {
                     .map(|w| w.symbol_source.clone())
                     .unwrap_or_else(|| "auto".to_string());
 
-                let mut normalized_refs = Vec::with_capacity(raw_refs.len());
-                for r in &raw_refs {
-                    if let Some(ref dir) = proj_dir {
-                        let (norm, _) = crate::knowledges::validate_ticket_knowledge_ref(dir, r)
-                            .map_err(|e| ToolFailure::new("invalid_params", e))?;
-                        normalized_refs.push(norm);
-                    } else {
-                        if !r.starts_with(".knowledges/")
-                            || r.contains("..")
-                            || r.contains('\0')
-                            || r.contains('\\')
-                            || r.contains(".knl-data")
-                        {
-                            return Err(ToolFailure::new(
-                                "invalid_params",
-                                format!(
-                                    "invalid_knowledge_ref: '{r}' must be a relative path under .knowledges/"
-                                ),
-                            ));
-                        }
-                        normalized_refs.push(r.clone());
-                    }
-                }
+                let normalized_refs =
+                    normalize_ticket_knowledge_refs(proj_dir.as_deref(), &raw_refs)?;
 
                 // Validate `files` targets against workspace filesystem & AST `SymbolSource` (D31 / T-11.2).
                 if let Some(ref dir) = proj_dir {
@@ -1601,18 +1634,323 @@ impl ToolRuntime {
                     )),
                 }
             }
+            "ticket.request" => {
+                let creator_sid = session_id.ok_or_else(|| {
+                    ToolFailure::new(
+                        "session_required",
+                        "ticket.request requires an active session_id (created_by_session_id)",
+                    )
+                })?;
+                let title = arg("title")
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "title is required"))?;
+                let reason = arg("reason")
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        ToolFailure::new(
+                            "invalid_params",
+                            "reason is required and must clearly explain the bug",
+                        )
+                    })?;
+                let desc = arg("description").unwrap_or_default();
+                let evidence = arg("evidence").unwrap_or_default();
+                let blocked_ticket_id = arg("blocked_ticket_id").filter(|s| !s.trim().is_empty());
+
+                // ticket.request is strictly locked to `bugfix` so workers cannot bypass plan.create.
+                if let Some(raw_tt) = arg("ticket_type")
+                    && !raw_tt.trim().eq_ignore_ascii_case("bugfix")
+                {
+                    return Err(ToolFailure::new(
+                        "invalid_params",
+                        "ticket.request is restricted to ticket_type='bugfix'",
+                    ));
+                }
+
+                let urgency = match arg("urgency") {
+                    None => domain::RequestUrgency::Normal,
+                    Some(raw) => domain::RequestUrgency::parse(&raw).ok_or_else(|| {
+                        ToolFailure::new(
+                            "invalid_params",
+                            "urgency must be 'normal' or 'emergency'",
+                        )
+                    })?,
+                };
+
+                let (_, targets) = domain::parse_and_normalize_manifest(
+                    Some("bugfix"),
+                    args.get("files"),
+                    args.get("scope"),
+                )
+                .map_err(|e| match e {
+                    domain::ManifestError::EmptyFiles => {
+                        ToolFailure::new("scope_denied", e.to_string())
+                    }
+                    other => ToolFailure::new("invalid_params", other.to_string()),
+                })?;
+
+                for target in &targets {
+                    if crate::virtual_editor::is_knowledges_path(&target.path) {
+                        return Err(ToolFailure::new(
+                            "scope_denied",
+                            "ticket.request files cannot include .knowledges/",
+                        ));
+                    }
+                }
+
+                let raw_refs: Vec<String> = args
+                    .get("knowledge_refs")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if raw_refs.is_empty() {
+                    return Err(ToolFailure::new(
+                        "invalid_params",
+                        "knowledge_refs is required and must contain at least one .knowledges/ file",
+                    ));
+                }
+
+                if let Some(ref btid) = blocked_ticket_id {
+                    let bt = repo::get_ticket(conn, workspace_id, btid)
+                        .map_err(fail)?
+                        .ok_or_else(|| {
+                            ToolFailure::new(
+                                "invalid_params",
+                                format!("blocked_ticket_id '{btid}' not found in workspace"),
+                            )
+                        })?;
+                    if bt.mcp_session_id.as_deref() != Some(creator_sid) {
+                        return Err(ToolFailure::new(
+                            "ticket_not_owned",
+                            format!(
+                                "blocked_ticket_id '{btid}' is not owned by your current session"
+                            ),
+                        ));
+                    }
+                }
+
+                let ws_info = mcp_studio_storage::workspaces::get(conn, workspace_id)
+                    .ok()
+                    .flatten();
+                let proj_dir = ws_info
+                    .as_ref()
+                    .map(|w| w.project_dir.clone())
+                    .filter(|p| !p.trim().is_empty())
+                    .map(PathBuf::from);
+                let ignored_paths: Vec<String> = ws_info
+                    .as_ref()
+                    .and_then(|w| serde_json::from_str(&w.ignored_paths_json).ok())
+                    .unwrap_or_default();
+                let symbol_source_mode = ws_info
+                    .as_ref()
+                    .map(|w| w.symbol_source.clone())
+                    .unwrap_or_else(|| "auto".to_string());
+
+                let normalized_refs =
+                    normalize_ticket_knowledge_refs(proj_dir.as_deref(), &raw_refs)?;
+
+                validate_bugfix_manifest_targets(
+                    proj_dir.as_deref(),
+                    &targets,
+                    &ignored_paths,
+                    &symbol_source_mode,
+                    &self.trusted_dir_projects,
+                    "ticket.request",
+                )?;
+
+                let knl_json =
+                    serde_json::to_string(&normalized_refs).unwrap_or_else(|_| "[]".to_string());
+                let files_json =
+                    serde_json::to_string(&targets).unwrap_or_else(|_| "[]".to_string());
+
+                let t = repo::create_ticket_request(
+                    conn,
+                    workspace_id,
+                    &repo::TicketRequestInput {
+                        title: &title,
+                        description: &desc,
+                        reason: &reason,
+                        evidence: &evidence,
+                        urgency,
+                        creator_session_id: creator_sid,
+                        blocked_ticket_id: blocked_ticket_id.as_deref(),
+                        files_json: &files_json,
+                        knowledge_refs_json: &knl_json,
+                    },
+                    now,
+                )
+                .map_err(fail)?;
+
+                Ok(json!({
+                    "ticket_id": t.id,
+                    "ticket_type": t.ticket_type,
+                    "state": t.state,
+                    "urgency": t.request_urgency,
+                    "reason": t.request_reason,
+                    "evidence": t.request_evidence,
+                    "created_by_session_id": t.created_by_session_id,
+                    "blocked_ticket_id": t.blocked_ticket_id,
+                    "emergency_at": t.emergency_at,
+                    "review_window_ms": if urgency == domain::RequestUrgency::Emergency { Some(domain::EMERGENCY_REVIEW_WINDOW_MS) } else { None },
+                    "files": targets,
+                    "knowledge_refs": normalized_refs,
+                }))
+            }
+            "ticket.approve_request" => {
+                let tid = arg("ticket_id")
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "ticket_id is required"))?;
+                let open_to_others = args
+                    .get("open_to_others")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let ws_info = mcp_studio_storage::workspaces::get(conn, workspace_id)
+                    .ok()
+                    .flatten();
+                let proj_dir = ws_info
+                    .as_ref()
+                    .map(|w| w.project_dir.clone())
+                    .filter(|p| !p.trim().is_empty())
+                    .map(PathBuf::from);
+                let updated_files_json =
+                    if let Some(fv) = args.get("files").filter(|v| !v.is_null()) {
+                        let (_, targets) =
+                            domain::parse_and_normalize_manifest(Some("bugfix"), Some(fv), None)
+                                .map_err(|e| ToolFailure::new("invalid_params", e.to_string()))?;
+                        let ignored_paths: Vec<String> = ws_info
+                            .as_ref()
+                            .and_then(|w| serde_json::from_str(&w.ignored_paths_json).ok())
+                            .unwrap_or_default();
+                        let symbol_source_mode = ws_info
+                            .as_ref()
+                            .map(|w| w.symbol_source.clone())
+                            .unwrap_or_else(|| "auto".to_string());
+                        validate_bugfix_manifest_targets(
+                            proj_dir.as_deref(),
+                            &targets,
+                            &ignored_paths,
+                            &symbol_source_mode,
+                            &self.trusted_dir_projects,
+                            "ticket.approve_request",
+                        )?;
+                        Some(serde_json::to_string(&targets).unwrap_or_else(|_| "[]".to_string()))
+                    } else {
+                        None
+                    };
+                let updated_refs_json = match args.get("knowledge_refs").filter(|v| !v.is_null()) {
+                    Some(v) => {
+                        let arr = v.as_array().ok_or_else(|| {
+                            ToolFailure::new(
+                                "invalid_params",
+                                "knowledge_refs must be an array of .knowledges/ paths",
+                            )
+                        })?;
+                        let raw_refs: Vec<String> = arr
+                            .iter()
+                            .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        if raw_refs.is_empty() {
+                            return Err(ToolFailure::new(
+                                "invalid_params",
+                                "knowledge_refs must contain at least one .knowledges/ file when provided",
+                            ));
+                        }
+                        let normalized =
+                            normalize_ticket_knowledge_refs(proj_dir.as_deref(), &raw_refs)?;
+                        Some(
+                            serde_json::to_string(&normalized).unwrap_or_else(|_| "[]".to_string()),
+                        )
+                    }
+                    None => None,
+                };
+                let t = repo::approve_ticket_request(
+                    conn,
+                    workspace_id,
+                    &tid,
+                    open_to_others,
+                    updated_files_json.as_deref(),
+                    updated_refs_json.as_deref(),
+                    "oauth",
+                    Some(agent_id),
+                    now,
+                )
+                .map_err(fail)?;
+                Ok(json!({
+                    "ticket_id": t.id,
+                    "state": t.state,
+                    "open_to_others": open_to_others,
+                    "created_by_session_id": t.created_by_session_id,
+                }))
+            }
+            "ticket.reject_request" => {
+                let tid = arg("ticket_id")
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "ticket_id is required"))?;
+                let reason = arg("reason")
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "reason is required"))?;
+                let t = repo::reject_ticket_request(
+                    conn,
+                    workspace_id,
+                    &tid,
+                    &reason,
+                    "oauth",
+                    Some(agent_id),
+                    now,
+                )
+                .map_err(fail)?;
+                Ok(json!({
+                    "ticket_id": t.id,
+                    "state": t.state,
+                    "reason": reason,
+                }))
+            }
+            "ticket.release_ownership" => {
+                let tid = arg("ticket_id")
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "ticket_id is required"))?;
+                let reason = arg("reason").unwrap_or_default();
+                let t = repo::release_ticket_ownership(
+                    conn,
+                    workspace_id,
+                    &tid,
+                    &reason,
+                    "oauth",
+                    Some(agent_id),
+                    now,
+                )
+                .map_err(fail)?;
+                Ok(json!({
+                    "ticket_id": t.id,
+                    "state": t.state,
+                    "created_by_session_id": t.created_by_session_id,
+                }))
+            }
             "ticket.release" => {
                 let tid = arg("ticket_id")
                     .ok_or_else(|| ToolFailure::new("invalid_params", "ticket_id is required"))?;
                 let reason = arg("reason").unwrap_or_default();
-                if let Some(existing) = repo::get_ticket(conn, workspace_id, &tid).map_err(fail)?
-                    && (existing.owner_agent.is_some() || existing.mcp_session_id.is_some())
-                    && !ticket_owned_by(&existing, agent_id, session_id)
-                {
-                    return Err(ToolFailure::new(
-                        "ticket_not_owned",
-                        format!("ticket '{tid}' is owned by another session"),
-                    ));
+                if let Some(existing) = repo::get_ticket(conn, workspace_id, &tid).map_err(fail)? {
+                    if (existing.owner_agent.is_some() || existing.mcp_session_id.is_some())
+                        && !ticket_owned_by(&existing, agent_id, session_id)
+                    {
+                        return Err(ToolFailure::new(
+                            "ticket_not_owned",
+                            format!("ticket '{tid}' is owned by another session"),
+                        ));
+                    }
+                    // D40: request/emergency tickets bound to `created_by_session_id` MUST be completed
+                    // by their creator unless Lead Planner / Operator calls `ticket.release_ownership`.
+                    if let Some(ref creator_sid) = existing.created_by_session_id {
+                        return Err(ToolFailure::new(
+                            "creator_ownership_locked",
+                            format!(
+                                "ticket '{tid}' is bound to creator session '{creator_sid}' and must be completed by the creator unless Lead Planner calls ticket.release_ownership"
+                            ),
+                        ));
+                    }
                 }
                 let t = repo::transition(
                     conn,
@@ -1637,6 +1975,55 @@ impl ToolRuntime {
                 let state = domain::TicketState::parse(&to)
                     .ok_or_else(|| ToolFailure::new("invalid_params", "unknown state"))?;
                 let reason = arg("reason").unwrap_or_default();
+
+                if state == domain::TicketState::Claimed {
+                    return Err(ToolFailure::new(
+                        "invalid_state",
+                        "use ticket.claim to claim a ticket",
+                    ));
+                }
+                if let Some(existing) = repo::get_ticket(conn, workspace_id, &tid).map_err(fail)? {
+                    if existing.state == "requested" {
+                        return Err(ToolFailure::new(
+                            "request_review_pending",
+                            "requested tickets cannot be transitioned via ticket.update; use ticket.approve_request or ticket.reject_request",
+                        ));
+                    }
+                    if let Some(ref creator_sid) = existing.created_by_session_id {
+                        if state == domain::TicketState::Open {
+                            return Err(ToolFailure::new(
+                                "creator_ownership_locked",
+                                format!(
+                                    "ticket '{tid}' is bound to creator session and must be completed by the creator unless Lead Planner calls ticket.release_ownership"
+                                ),
+                            ));
+                        }
+                        if session_id != Some(creator_sid.as_str()) {
+                            return Err(ToolFailure::new(
+                                "creator_ownership_locked",
+                                format!(
+                                    "ticket '{tid}' is reserved for creator session '{creator_sid}'"
+                                ),
+                            ));
+                        }
+                        if state == domain::TicketState::Cancelled {
+                            return Err(ToolFailure::new(
+                                "creator_ownership_locked",
+                                format!(
+                                    "ticket '{tid}' is bound to creator session and cannot be cancelled via ticket.update without Lead Planner action"
+                                ),
+                            ));
+                        }
+                    }
+                    if (existing.owner_agent.is_some() || existing.mcp_session_id.is_some())
+                        && !ticket_owned_by(&existing, agent_id, session_id)
+                    {
+                        return Err(ToolFailure::new(
+                            "ticket_not_owned",
+                            format!("ticket '{tid}' is owned by another session"),
+                        ));
+                    }
+                }
 
                 // Commit (→ review) requires base_versions (D24 optimistic locking).
                 if state == domain::TicketState::Review {
@@ -1680,6 +2067,24 @@ impl ToolRuntime {
                     now,
                 )
                 .map_err(fail)?;
+                if t.state == "done"
+                    && let Err(e) = mcp_studio_storage::profile::record_workspace_audit_change(
+                        conn,
+                        workspace_id,
+                        now,
+                    )
+                {
+                    self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                    eprintln!(
+                        "{}",
+                        json!({
+                            "level": "warn",
+                            "msg": "failed to record workspace audit change on ticket.update(done)",
+                            "workspace_id": workspace_id,
+                            "error": e.to_string(),
+                        })
+                    );
+                }
                 Ok(json!({ "ticket_id": t.id, "state": t.state }))
             }
             "ticket.list" => {
@@ -1710,6 +2115,9 @@ impl ToolRuntime {
                                 "owner": t.owner_agent,
                                 "mcp_session_id": visible_sid,
                                 "session_alias": alias,
+                                "created_by_session_id": t.created_by_session_id,
+                                "request_urgency": t.request_urgency,
+                                "emergency_at": t.emergency_at,
                                 "files": repo::parse_ticket_files(&t.files_json),
                                 "plan_version": t.plan_version,
                                 "frozen": t.plan_frozen,
@@ -1893,6 +2301,11 @@ impl ToolRuntime {
                     .as_ref()
                     .and_then(|s| aliases.get(s))
                     .cloned();
+                let created_by_alias = plan
+                    .created_by_session_id
+                    .as_ref()
+                    .and_then(|s| aliases.get(s))
+                    .cloned();
                 let ack_actor = session_id
                     .and_then(|s| aliases.get(s).map(String::as_str))
                     .unwrap_or(agent_id);
@@ -1904,12 +2317,20 @@ impl ToolRuntime {
                     "ticket_id": plan.id,
                     "plan_id": plan.plan_id,
                     "milestone": if plan.milestone.is_empty() { None } else { Some(plan.milestone.as_str()) },
+                    "title": plan.title,
                     "ticket_type": plan.ticket_type,
                     "state": plan.state,
                     "pending_reason": plan.pending_reason,
                     "owner": plan.owner_agent,
                     "mcp_session_id": if plan.mcp_session_id.as_deref() == session_id { plan.mcp_session_id.clone() } else { None },
                     "session_alias": session_alias,
+                    "created_by_session_id": plan.created_by_session_id,
+                    "created_by_alias": created_by_alias,
+                    "request_urgency": plan.request_urgency,
+                    "request_reason": plan.request_reason,
+                    "request_evidence": plan.request_evidence,
+                    "blocked_ticket_id": plan.blocked_ticket_id,
+                    "emergency_at": plan.emergency_at,
                     "plan_version": plan.plan_version,
                     "description": plan.description,
                     "files": repo::parse_ticket_files(&plan.files_json),
@@ -2472,13 +2893,28 @@ impl ToolRuntime {
                 .map_err(fail)?
                 .ok_or_else(|| ToolFailure::new("not_found", "ticket not found"))?;
 
+            if let Some(ref creator_sid) = ticket.created_by_session_id
+                && session_id != Some(creator_sid.as_str())
+            {
+                return Err(ToolFailure::new(
+                    "creator_ownership_locked",
+                    format!("ticket '{tid}' is reserved for creator session '{creator_sid}'"),
+                ));
+            }
+            if !ticket_owned_by(&ticket, agent_id, session_id) {
+                return Err(ToolFailure::new(
+                    "ticket_not_owned",
+                    format!("ticket '{tid}' is not owned by this session/agent"),
+                ));
+            }
+
             let mut restored_children = Vec::new();
             if ticket.state == "pending" {
                 let (resumed, restored) = repo::resume_pending_ticket_with_session(
                     conn.conn(),
                     workspace_id,
                     tid,
-                    owner,
+                    agent_id,
                     session_id,
                     expires_in_ms,
                     now,
@@ -2486,13 +2922,6 @@ impl ToolRuntime {
                 .map_err(fail)?;
                 ticket = resumed;
                 restored_children = restored;
-            }
-
-            if !ticket_owned_by(&ticket, owner, session_id) {
-                return Err(ToolFailure::new(
-                    "ticket_not_owned",
-                    format!("ticket '{tid}' is not owned by this session/agent"),
-                ));
             }
             let st = domain::TicketState::parse(&ticket.state)
                 .ok_or_else(|| ToolFailure::new("invalid_state", "unknown ticket state"))?;
@@ -4463,6 +4892,26 @@ impl ToolRuntime {
             })
             .collect();
 
+        {
+            let conn = mcp_studio_core::lock(&self.db);
+            if let Err(e) = mcp_studio_storage::profile::record_workspace_audit_change(
+                conn.conn(),
+                workspace_id,
+                now,
+            ) {
+                self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                eprintln!(
+                    "{}",
+                    json!({
+                        "level": "warn",
+                        "msg": "failed to record workspace audit change on buffer.commit",
+                        "workspace_id": workspace_id,
+                        "error": e.to_string(),
+                    })
+                );
+            }
+        }
+
         Ok(json!({
             "committed": true,
             "ticket_id": tid,
@@ -4620,7 +5069,16 @@ impl ToolRuntime {
         workspace_id: &str,
         session_id: Option<&str>,
     ) -> Result<Value, ToolFailure> {
-        let (proj_dir, require_approval, plans, tickets, deps_not_done, sess_rec) = {
+        let (
+            proj_dir,
+            require_approval,
+            plans,
+            tickets,
+            deps_not_done,
+            sess_rec,
+            user_profile,
+            changes_since_audit,
+        ) = {
             let conn = mcp_studio_core::lock(&self.db);
             let ws = mcp_studio_storage::workspaces::get(conn.conn(), workspace_id)
                 .map_err(|e| ToolFailure::new("db_error", e.to_string()))?
@@ -4651,6 +5109,12 @@ impl ToolRuntime {
                     .ok()
                     .flatten()
             });
+            let user_profile = mcp_studio_storage::profile::get_user_profile(conn.conn())
+                .ok()
+                .flatten();
+            let changes_since_audit =
+                mcp_studio_storage::profile::get_workspace_audit_changes(conn.conn(), workspace_id)
+                    .unwrap_or(0);
             (
                 dir,
                 ws.require_plan_approval,
@@ -4658,6 +5122,8 @@ impl ToolRuntime {
                 tickets,
                 blocked_by_dep,
                 sess_rec,
+                user_profile,
+                changes_since_audit,
             )
         };
 
@@ -4683,8 +5149,24 @@ impl ToolRuntime {
             .as_deref()
             .map(crate::knowledges::inspect_knowledge_tiers);
         let tier1_ready = tier_report.as_ref().is_some_and(|r| r.tier1_ready);
+        let project_profile = proj_dir
+            .as_deref()
+            .and_then(|d| crate::knowledges::read_project_profile(d).ok().flatten());
+        let user_profile_ready = user_profile.is_some();
+        let project_profile_ready = project_profile.is_some();
+        let audit_due = project_profile
+            .as_ref()
+            .is_some_and(|p| p.audit_cadence.is_due(changes_since_audit, p.audit_every_n));
+        let compact_digest = mcp_studio_core::profile::build_compact_constitution_digest(
+            user_profile.as_ref(),
+            project_profile.as_ref(),
+            audit_due,
+        );
 
         let mut ready_to_claim = Vec::new();
+        let mut my_priority_tickets = Vec::new();
+        let mut requested_tickets = Vec::new();
+        let mut emergency_tickets = Vec::new();
         let mut in_progress = Vec::new();
         let mut blocked = Vec::new();
         let mut pending = Vec::new();
@@ -4699,6 +5181,9 @@ impl ToolRuntime {
                 "title": t.title,
                 "ticket_type": t.ticket_type,
                 "state": t.state,
+                "request_urgency": t.request_urgency,
+                "created_by_session_id": t.created_by_session_id,
+                "emergency_at": t.emergency_at,
                 "files": repo::parse_ticket_files(&t.files_json),
             });
             if let Some(sid) = session_id
@@ -4708,9 +5193,23 @@ impl ToolRuntime {
                 my_active_tickets.push(summary.clone());
             }
             match t.state.as_str() {
+                "requested" => {
+                    requested_tickets.push(summary);
+                }
+                "emergency" => {
+                    emergency_tickets.push(summary.clone());
+                    if session_id.is_some() && t.created_by_session_id.as_deref() == session_id {
+                        my_priority_tickets.push(summary);
+                    }
+                }
                 "open" => {
                     if deps_not_done.contains(&t.id) {
                         blocked.push(summary);
+                    } else if let Some(ref creator_sid) = t.created_by_session_id {
+                        if session_id == Some(creator_sid.as_str()) {
+                            my_priority_tickets.push(summary.clone());
+                            ready_to_claim.push(summary);
+                        }
                     } else {
                         ready_to_claim.push(summary);
                     }
@@ -4722,6 +5221,14 @@ impl ToolRuntime {
                 _ => {}
             }
         }
+        // Sort requested tickets so `emergency` urgency appears first for Lead Planner review.
+        requested_tickets.sort_by_key(|v| {
+            if v["request_urgency"].as_str() == Some("emergency") {
+                0
+            } else {
+                1
+            }
+        });
 
         let draft_plans = plans.iter().filter(|p| p.status == "draft").count();
         let ready_plans = plans.iter().filter(|p| p.status == "ready").count();
@@ -4743,7 +5250,33 @@ impl ToolRuntime {
             .collect();
 
         let (current_stage, action_mode, next_tool, next_reason, poll_after_ms) =
-            if !my_active_tickets.is_empty() {
+            if can_manage_tickets && !requested_tickets.is_empty() {
+                let first_id = requested_tickets[0]["id"].as_str().unwrap_or("");
+                let urg = requested_tickets[0]["request_urgency"]
+                    .as_str()
+                    .unwrap_or("normal");
+                (
+                    "execution",
+                    "review_request",
+                    "ticket.approve_request",
+                    format!(
+                        "Worker bugfix request '{first_id}' (urgency='{urg}') awaits Lead Planner review. Inspect via ticket.read and call ticket.approve_request or ticket.reject_request before creating new plans/tickets."
+                    ),
+                    Value::Null,
+                )
+            } else if !my_priority_tickets.is_empty() {
+                let first_id = my_priority_tickets[0]["id"].as_str().unwrap_or("");
+                let first_state = my_priority_tickets[0]["state"].as_str().unwrap_or("");
+                (
+                    "execution",
+                    "claim",
+                    "ticket.claim",
+                    format!(
+                        "Your requested/emergency bugfix ticket '{first_id}' (state='{first_state}') is ready for you to claim and must be completed by your session. Call ticket.claim immediately."
+                    ),
+                    Value::Null,
+                )
+            } else if !my_active_tickets.is_empty() {
                 let first_id = my_active_tickets[0]["id"].as_str().unwrap_or("");
                 let first_state = my_active_tickets[0]["state"].as_str().unwrap_or("");
                 if first_state == "claimed" {
@@ -4780,12 +5313,36 @@ impl ToolRuntime {
                 )
             } else if !can_manage_tickets {
                 (
-                if !tier1_ready { "bootstrap_knowledge" } else if !in_progress.is_empty() || !pending.is_empty() { "execution" } else { "planning" },
+                if !user_profile_ready || !project_profile_ready { "profile_onboarding" } else if !tier1_ready { "bootstrap_knowledge" } else if !in_progress.is_empty() || !pending.is_empty() { "execution" } else { "planning" },
                 "wait",
                 "workflow.status",
                 "Your session is a 'worker' (ticket.create delegation is OFF in Dashboard -> Connected Sessions) and no open tickets are ready to claim yet. WAIT and poll workflow.status (or ticket.list) every ~15s until the Lead Planner or Operator creates/promotes tickets — do NOT call ticket.create or plan.create (will return 403 ticket_create_not_delegated).".to_string(),
                 json!(15_000),
             )
+            } else if !user_profile_ready || !project_profile_ready {
+                let (tool_name, reason) = if !user_profile_ready && !project_profile_ready {
+                    (
+                        "profile.set_user",
+                        "Global User Profile and Tier 0 .knowledges/project-profile.md are missing. Run the 7-step onboarding interview (prompt 'mcp-studio-profile-onboarding'), then save both via profile.set_user and profile.set_project before scaffolding docs or creating plans.".to_string(),
+                    )
+                } else if !user_profile_ready {
+                    (
+                        "profile.set_user",
+                        "Global User Profile is missing in SQLite. Collect the user's role, engineering_maturity, autonomy_level, tradeoff_bias, communication_style, pushback_level, and negative_constraints, then call profile.set_user.".to_string(),
+                    )
+                } else {
+                    (
+                        "profile.set_project",
+                        "Tier 0 .knowledges/project-profile.md is missing. Run the 7-step project onboarding interview (prompt 'mcp-studio-profile-onboarding') and save via profile.set_project before scaffolding docs or creating plans.".to_string(),
+                    )
+                };
+                (
+                    "profile_onboarding",
+                    "onboard_profile",
+                    tool_name,
+                    reason,
+                    Value::Null,
+                )
             } else if !tier1_ready {
                 (
                     "bootstrap_knowledge",
@@ -4853,6 +5410,7 @@ impl ToolRuntime {
 
         let knowledge_json = match tier_report {
             Some(r) => json!({
+                "project_profile_ready": r.project_profile_ready,
                 "tier1_ready": r.tier1_ready,
                 "tier1_present": r.tier1_present,
                 "tier1_missing": r.tier1_missing,
@@ -4861,6 +5419,7 @@ impl ToolRuntime {
                 "missing_recommended": r.missing_recommended,
             }),
             None => json!({
+                "project_profile_ready": false,
                 "tier1_ready": false,
                 "tier1_present": [],
                 "tier1_missing": [".knowledges/docs/prd.md", ".knowledges/docs/architecture.md"],
@@ -4870,11 +5429,28 @@ impl ToolRuntime {
             }),
         };
 
+        let active_profile_json = json!({
+            "user_profile_ready": user_profile_ready,
+            "project_profile_ready": project_profile_ready,
+            "user_profile": user_profile,
+            "project_profile": project_profile,
+            "compact_digest": compact_digest,
+            "audit_cadence": project_profile.as_ref().map(|p| p.audit_cadence.as_str()),
+            "changes_since_audit": changes_since_audit,
+            "audit_due": audit_due,
+            "audit_skills": project_profile.as_ref().map(|p| p.audit_skills.clone()).unwrap_or_default(),
+            "dod": project_profile.as_ref().map(|p| json!({
+                "preset": p.dod_preset.as_str(),
+                "items": p.dod_items,
+            })),
+        });
+
         Ok(json!({
             "workspace_id": workspace_id,
             "current_stage": current_stage,
             "knl_view_detected": crate::knowledges::is_knl_view_installed(),
             "require_plan_approval": require_approval,
+            "active_profile": active_profile_json,
             "session_role": {
                 "session_id": session_id,
                 "alias": sess_rec.as_ref().map(|s| s.alias.as_str()).filter(|a| !a.is_empty()),
@@ -4892,6 +5468,9 @@ impl ToolRuntime {
             },
             "tickets": {
                 "ready_to_claim": ready_to_claim,
+                "requested": requested_tickets,
+                "emergency": emergency_tickets,
+                "my_priority": my_priority_tickets,
                 "in_progress": in_progress,
                 "blocked": blocked,
                 "pending": pending,
@@ -4904,9 +5483,10 @@ impl ToolRuntime {
                 "rules": [
                     "Call workflow.status first to inspect session_role and active stage.",
                     "Worker sessions (can_manage_tickets=false) MUST wait and poll workflow.status when ready_to_claim is empty; never call ticket.create or plan.create without Dashboard delegation.",
+                    "If a worker discovers a concrete bug outside active ticket scope, submit ticket.request (bugfix, reason, knowledge_refs, files, urgency='normal'|'emergency'; emergency max 5 active/session, 1-minute auto-escalation).",
                     "Do not create tickets before relevant .knowledges/ docs exist (Tier 1 -> Tier 2 -> Tier 3).",
                     "Use plan.create -> plan.validate -> plan.promote for multi-ticket sprints or milestones (>= 2 tickets); use ticket.create only for 1 isolated task.",
-                    "If ready_to_claim is non-empty, call ticket.claim instead of creating duplicate tickets."
+                    "If ready_to_claim or my_priority is non-empty, call ticket.claim instead of creating duplicate tickets."
                 ]
             },
             "ticket_creation_rules": {
@@ -5673,6 +6253,266 @@ impl ToolRuntime {
         Ok(result)
     }
 
+    /// Profile & Constitution tools (`profile.get`, `profile.set_user`, `profile.set_project`,
+    /// `profile.mark_audit_done` — F23 / D41).
+    fn handle_profile_tool(
+        &self,
+        workspace_id: &str,
+        tool: &str,
+        session_id: Option<&str>,
+        args: &Value,
+        now: i64,
+    ) -> Result<Value, ToolFailure> {
+        let proj_dir = {
+            let conn = mcp_studio_core::lock(&self.db);
+            workspace_project_dir(conn.conn(), workspace_id)
+        };
+
+        let parse_str_list = |key: &str| -> Option<Vec<String>> {
+            args.get(key).and_then(|v| v.as_array()).map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+        };
+
+        match tool {
+            "profile.get" => {
+                let (user_profile, changes_since_audit) = {
+                    let conn = mcp_studio_core::lock(&self.db);
+                    let u = mcp_studio_storage::profile::get_user_profile(conn.conn())
+                        .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
+                    let c = mcp_studio_storage::profile::get_workspace_audit_changes(
+                        conn.conn(),
+                        workspace_id,
+                    )
+                    .unwrap_or(0);
+                    (u, c)
+                };
+                let project_profile = proj_dir
+                    .as_deref()
+                    .and_then(|d| crate::knowledges::read_project_profile(d).ok().flatten());
+                let audit_due = project_profile
+                    .as_ref()
+                    .is_some_and(|p| p.audit_cadence.is_due(changes_since_audit, p.audit_every_n));
+                let compact_digest = mcp_studio_core::profile::build_compact_constitution_digest(
+                    user_profile.as_ref(),
+                    project_profile.as_ref(),
+                    audit_due,
+                );
+                let stack_hint = args
+                    .get("stack")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_else(|| {
+                        project_profile
+                            .as_ref()
+                            .map(|p| p.stack_familiarity.as_str())
+                            .unwrap_or("")
+                    });
+                let type_hint = project_profile
+                    .as_ref()
+                    .map(|p| p.project_type.as_str())
+                    .unwrap_or("service");
+                let recommended =
+                    mcp_studio_core::profile::recommended_audit_skills(stack_hint, type_hint);
+
+                Ok(json!({
+                    "workspace_id": workspace_id,
+                    "user_profile": user_profile,
+                    "project_profile": project_profile,
+                    "compact_digest": compact_digest,
+                    "changes_since_audit": changes_since_audit,
+                    "audit_due": audit_due,
+                    "recommended_audit_skills": recommended,
+                }))
+            }
+            "profile.set_user" => {
+                let mut profile = {
+                    let conn = mcp_studio_core::lock(&self.db);
+                    mcp_studio_storage::profile::get_user_profile(conn.conn())
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default()
+                };
+                if let Some(v) = args.get("role").and_then(|v| v.as_str()) {
+                    profile.role = v.trim().to_string();
+                }
+                if let Some(v) = args.get("engineering_maturity").and_then(|v| v.as_str()) {
+                    profile.engineering_maturity = v.trim().to_string();
+                }
+                if let Some(v) = args.get("autonomy_level").and_then(|v| v.as_str()) {
+                    profile.autonomy_level = mcp_studio_core::profile::AutonomyLevel::parse(v)
+                        .map_err(|e| ToolFailure::new("invalid_params", e))?;
+                }
+                if let Some(v) = args.get("tradeoff_bias").and_then(|v| v.as_str()) {
+                    profile.tradeoff_bias = v.trim().to_string();
+                }
+                if let Some(v) = args.get("communication_style").and_then(|v| v.as_str()) {
+                    profile.communication_style = v.trim().to_string();
+                }
+                if let Some(v) = args.get("pushback_level").and_then(|v| v.as_str()) {
+                    profile.pushback_level = v.trim().to_string();
+                }
+                if let Some(list) = parse_str_list("negative_constraints") {
+                    profile.negative_constraints = list;
+                }
+                profile
+                    .validate()
+                    .map_err(|e| ToolFailure::new("invalid_params", e))?;
+
+                let saved = {
+                    let conn = mcp_studio_core::lock(&self.db);
+                    mcp_studio_storage::profile::upsert_user_profile(conn.conn(), &profile, now)
+                        .map_err(|e| ToolFailure::new("db_error", e.to_string()))?
+                };
+                Ok(json!({
+                    "saved": true,
+                    "scope": "global_sqlite",
+                    "user_profile": saved,
+                }))
+            }
+            "profile.set_project" => {
+                let dir = proj_dir.ok_or_else(|| {
+                    ToolFailure::new(
+                        "invalid_params",
+                        "workspace project_dir is not configured for .knowledges/project-profile.md",
+                    )
+                })?;
+
+                let delegated = match session_id {
+                    Some(sid) => {
+                        let conn = mcp_studio_core::lock(&self.db);
+                        mcp_studio_storage::mcp_sessions::has_knowledge_write_delegate(
+                            conn.conn(),
+                            workspace_id,
+                            sid,
+                            now,
+                        )
+                        .unwrap_or(false)
+                    }
+                    None => true,
+                };
+                if !delegated {
+                    return Err(ToolFailure::new(
+                        "knowledge_write_not_delegated",
+                        "profile.set_project requires active session delegation; enable Delegate knowledge.write in Dashboard -> Connected Sessions",
+                    ));
+                }
+
+                let mut profile = crate::knowledges::read_project_profile(&dir)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+
+                if let Some(v) = args.get("project_type").and_then(|v| v.as_str()) {
+                    profile.project_type = v.trim().to_string();
+                }
+                if let Some(v) = args.get("phase").and_then(|v| v.as_str()) {
+                    profile.phase = mcp_studio_core::profile::ProjectPhase::parse(v)
+                        .map_err(|e| ToolFailure::new("invalid_params", e))?;
+                }
+                if let Some(v) = args.get("stack_familiarity").and_then(|v| v.as_str()) {
+                    profile.stack_familiarity = v.trim().to_string();
+                }
+                if let Some(list) = parse_str_list("principles") {
+                    profile.principles = list;
+                }
+                if let Some(v) = args.get("audit_cadence").and_then(|v| v.as_str()) {
+                    profile.audit_cadence = mcp_studio_core::profile::AuditCadence::parse(v)
+                        .map_err(|e| ToolFailure::new("invalid_params", e))?;
+                }
+                if let Some(v) = args.get("audit_every_n").and_then(|v| v.as_u64()) {
+                    profile.audit_every_n = v.clamp(1, 100) as u32;
+                }
+                if let Some(v) = args.get("audit_skills_source").and_then(|v| v.as_str()) {
+                    profile.audit_skills_source = v.trim().to_string();
+                }
+                if let Some(list) = parse_str_list("audit_skills") {
+                    profile.audit_skills = list;
+                }
+                if let Some(v) = args.get("dod_preset").and_then(|v| v.as_str()) {
+                    let preset = mcp_studio_core::profile::DodPreset::parse(v)
+                        .map_err(|e| ToolFailure::new("invalid_params", e))?;
+                    profile.dod_preset = preset;
+                    if args.get("dod_items").is_none()
+                        && preset != mcp_studio_core::profile::DodPreset::Custom
+                    {
+                        profile.dod_items = preset.default_items();
+                    }
+                }
+                if let Some(list) = parse_str_list("dod_items") {
+                    profile.dod_items = list;
+                }
+                if let Some(v) = args.get("vision").and_then(|v| v.as_str()) {
+                    profile.vision = v.trim().to_string();
+                }
+                if let Some(v) = args.get("v1_target").and_then(|v| v.as_str()) {
+                    profile.v1_target = v.trim().to_string();
+                }
+                if let Some(v) = args.get("future_potential").and_then(|v| v.as_str()) {
+                    profile.future_potential = v.trim().to_string();
+                }
+                if let Some(list) = parse_str_list("hard_constraints") {
+                    profile.hard_constraints = list;
+                }
+                if let Some(list) = parse_str_list("non_goals") {
+                    profile.non_goals = list;
+                }
+                if let Some(list) = parse_str_list("project_constraints") {
+                    profile.project_constraints = list;
+                }
+
+                let (path, recalibration_hint, warnings) =
+                    crate::knowledges::write_project_profile(&dir, &profile, now)
+                        .map_err(|e| ToolFailure::new("invalid_params", e))?;
+
+                let sync_skills = args
+                    .get("install_audit_skills")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(!profile.audit_skills.is_empty());
+                let skills_sync = if sync_skills {
+                    Some(crate::knowledges::sync_audit_skills_offline_safe(
+                        &dir,
+                        &profile.audit_skills_source,
+                        &profile.audit_skills,
+                    ))
+                } else {
+                    None
+                };
+
+                profile.updated_at = now;
+                Ok(json!({
+                    "saved": true,
+                    "path": path,
+                    "project_profile": profile,
+                    "phase_recalibration_hint": recalibration_hint,
+                    "audit_skills_sync": skills_sync,
+                    "warnings": warnings,
+                }))
+            }
+            "profile.mark_audit_done" => {
+                {
+                    let conn = mcp_studio_core::lock(&self.db);
+                    mcp_studio_storage::profile::reset_workspace_audit_counter(
+                        conn.conn(),
+                        workspace_id,
+                        now,
+                    )
+                    .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
+                }
+                Ok(json!({
+                    "workspace_id": workspace_id,
+                    "changes_since_audit": 0,
+                    "audit_due": false,
+                    "reset_at": now,
+                }))
+            }
+            _ => Err(ToolFailure::new("unknown_tool", "unknown profile tool")),
+        }
+    }
+
     fn handle_knowledge_tool(
         &self,
         workspace_id: &str,
@@ -6251,10 +7091,25 @@ pub fn pending_notices_for_workspace_with_session(
 ) -> Vec<Value> {
     let mut out: Vec<Value> = {
         let conn = mcp_studio_core::lock(&rt.db);
+        let now = now_ms();
+        let is_lead = match session_id {
+            Some(sid) => mcp_studio_storage::mcp_sessions::has_ticket_create_delegate(
+                conn.conn(),
+                workspace_id,
+                sid,
+                now,
+            )
+            .unwrap_or(false),
+            None => false,
+        };
         let owned: Vec<String> = repo::list_tickets(conn.conn(), workspace_id, None)
             .unwrap_or_default()
             .into_iter()
-            .filter(|t| ticket_owned_by(t, agent_id, session_id))
+            .filter(|t| {
+                ticket_owned_by(t, agent_id, session_id)
+                    || (session_id.is_some() && t.created_by_session_id.as_deref() == session_id)
+                    || (is_lead && t.state == "requested")
+            })
             .map(|t| t.id)
             .collect();
         repo::pending_notices(conn.conn(), workspace_id, &owned)
@@ -6275,6 +7130,32 @@ pub fn pending_notices_for_workspace_with_session(
             "finished_at_ms": jn.finished_at_ms,
         }));
     }
+    // Server-side audit cadence piggyback notice (F23 / D41).
+    let (proj_dir_opt, changes_since_audit) = {
+        let conn = mcp_studio_core::lock(&rt.db);
+        (
+            workspace_project_dir(conn.conn(), workspace_id),
+            mcp_studio_storage::profile::get_workspace_audit_changes(conn.conn(), workspace_id)
+                .unwrap_or(0),
+        )
+    };
+    if let Some(dir) = proj_dir_opt
+        && let Ok(Some(proj)) = crate::knowledges::read_project_profile(&dir)
+        && proj
+            .audit_cadence
+            .is_due(changes_since_audit, proj.audit_every_n)
+    {
+        out.push(json!({
+            "kind": "audit_due",
+            "changes_since_audit": changes_since_audit,
+            "audit_cadence": proj.audit_cadence.as_str(),
+            "audit_skills": proj.audit_skills,
+            "message": format!(
+                "Audit is due ({changes_since_audit} changes since last audit, cadence={}). Run selected audit skills and call profile.mark_audit_done when complete.",
+                proj.audit_cadence.as_str()
+            ),
+        }));
+    }
     out
 }
 
@@ -6293,8 +7174,159 @@ fn fail(e: TicketError) -> ToolFailure {
     match e {
         TicketError::Frozen(msg) => ToolFailure::new("ERR_CONTRACT_FROZEN", msg),
         TicketError::Duplicate(msg) => ToolFailure::new("duplicate", msg),
+        TicketError::EmergencyQuotaExceeded { active, max } => ToolFailure::new(
+            "emergency_quota_exceeded",
+            format!(
+                "emergency quota exceeded: session already has {active}/{max} active emergency tickets"
+            ),
+        ),
+        TicketError::RequestReviewPending { emergency_at } => ToolFailure::new(
+            "request_review_pending",
+            match emergency_at {
+                Some(ts) => format!("ticket is awaiting lead review until {ts}"),
+                None => "ticket is awaiting lead review".to_string(),
+            },
+        ),
+        TicketError::CreatorOwnershipLocked(msg) => {
+            ToolFailure::new("creator_ownership_locked", msg)
+        }
+        TicketError::DuplicateActiveBugfix {
+            existing_ticket_id,
+            state,
+        } => ToolFailure::new(
+            "duplicate_active_bugfix",
+            format!(
+                "duplicate active bugfix ticket '{existing_ticket_id}' (state='{state}') already covers the same target"
+            ),
+        ),
         other => ToolFailure::new("ticket_error", other.to_string()),
     }
+}
+
+pub(crate) fn validate_bugfix_manifest_targets(
+    proj_dir: Option<&std::path::Path>,
+    targets: &[domain::FileTarget],
+    ignored_paths: &[String],
+    symbol_source_mode: &str,
+    trusted_dir_projects: &[PathBuf],
+    tool_label: &str,
+) -> Result<(), ToolFailure> {
+    for target in targets {
+        if crate::virtual_editor::is_knowledges_path(&target.path) {
+            return Err(ToolFailure::new(
+                "scope_denied",
+                format!("{tool_label} files cannot include .knowledges/"),
+            ));
+        }
+    }
+    let Some(dir) = proj_dir else {
+        return Ok(());
+    };
+    let enforce_trusted = !trusted_dir_projects.is_empty();
+    let manifest_paths = domain::scope_paths_from_manifest(targets);
+    let mode =
+        mcp_studio_ast_engine::SymbolSourceMode::parse(symbol_source_mode).unwrap_or_default();
+    use mcp_studio_ast_engine::SymbolSource;
+
+    for target in targets {
+        let safe_abs = mcp_studio_core::policy::resolve_safe_path(
+            dir,
+            &target.path,
+            ignored_paths,
+            enforce_trusted,
+            trusted_dir_projects,
+        )
+        .map_err(|e| ToolFailure::new("scope_denied", e.to_string()))?;
+        match target.op {
+            domain::FileOp::Create => {
+                if safe_abs.exists() {
+                    return Err(ToolFailure::new(
+                        "invalid_params",
+                        format!(
+                            "cannot create '{}': file already exists on disk",
+                            target.path
+                        ),
+                    ));
+                }
+            }
+            domain::FileOp::Update | domain::FileOp::Delete => {
+                if !safe_abs.exists() {
+                    return Err(ToolFailure::new(
+                        "invalid_params",
+                        format!("target file '{}' does not exist on disk", target.path),
+                    ));
+                }
+                if let Some(ref sym) = target.symbol {
+                    let src = std::fs::read_to_string(&safe_abs).map_err(|e| {
+                        ToolFailure::new(
+                            "io_error",
+                            format!("failed to read '{}': {e}", target.path),
+                        )
+                    })?;
+                    let resolver = mcp_studio_ast_engine::CompositeSymbolSource::new(mode, dir)
+                        .with_file_path(&target.path);
+                    let found = resolver
+                        .find_definition(&src, sym)
+                        .map_err(|e| ToolFailure::new("ast_error", e.to_string()))?;
+                    if found.is_none() {
+                        return Err(ToolFailure::new(
+                            "symbol_not_found",
+                            format!("symbol '{}' not found in '{}'", sym, target.path),
+                        ));
+                    }
+                } else if target.op == domain::FileOp::Delete {
+                    let dangling = crate::virtual_editor::find_dangling_rust_module_refs(
+                        dir,
+                        &target.path,
+                        &manifest_paths,
+                    );
+                    if !dangling.is_empty() {
+                        return Err(ToolFailure::new(
+                            "invalid_params",
+                            format!(
+                                "cannot delete '{}': active Rust module/import references remain at {} (include referring files in this ticket or remove references first)",
+                                target.path,
+                                dangling.join(", ")
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn normalize_ticket_knowledge_refs(
+    proj_dir: Option<&std::path::Path>,
+    raw_refs: &[String],
+) -> Result<Vec<String>, ToolFailure> {
+    let mut normalized_refs = Vec::with_capacity(raw_refs.len());
+    for r in raw_refs {
+        if let Some(dir) = proj_dir {
+            let (norm, _) = crate::knowledges::validate_ticket_knowledge_ref(dir, r)
+                .map_err(|e| ToolFailure::new("invalid_params", e))?;
+            normalized_refs.push(norm);
+        } else {
+            let rest = r.strip_prefix(".knowledges/").unwrap_or("");
+            if !r.starts_with(".knowledges/")
+                || rest.trim().is_empty()
+                || r.contains("..")
+                || r.contains('\0')
+                || r.contains('\\')
+                || r.contains(".knl-data")
+            {
+                return Err(ToolFailure::new(
+                    "invalid_params",
+                    format!(
+                        "invalid_knowledge_ref: '{r}' must be a relative path under .knowledges/"
+                    ),
+                ));
+            }
+            normalized_refs.push(r.clone());
+        }
+    }
+    Ok(normalized_refs)
 }
 
 fn short_id() -> String {
@@ -9145,7 +10177,49 @@ pub fn caller() -> i32 { compute(5) }
             .id
         };
 
-        // 1. Fresh project without .knowledges/ -> workflow.status reports `bootstrap_knowledge`.
+        // 1a. Fresh project without profiles -> workflow.status reports `profile_onboarding` (D41).
+        let st_prof = rt
+            .call_in_workspace(
+                &ws_id,
+                "agent-1",
+                &json!({ "name": "workflow.status", "arguments": {} }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(st_prof["current_stage"], "profile_onboarding");
+        assert_eq!(
+            st_prof["next_recommended_action"]["tool"],
+            "profile.set_user"
+        );
+
+        // Complete Layer 1 (Global User Profile) & Layer 2 (Tier 0 project-profile.md).
+        rt.call_in_workspace(
+            &ws_id,
+            "agent-1",
+            &json!({
+                "name": "profile.set_user",
+                "arguments": { "role": "solo_dev", "autonomy_level": "execute_first" }
+            }),
+        )
+        .await
+        .unwrap();
+        rt.call_in_workspace(
+            &ws_id,
+            "agent-1",
+            &json!({
+                "name": "profile.set_project",
+                "arguments": {
+                    "project_type": "backend_service",
+                    "phase": "dev",
+                    "stack_familiarity": "intermediate",
+                    "principles": ["KISS", "YAGNI", "SRP"]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+        // 1b. Profiles ready, Tier 1 docs missing -> workflow.status transitions to `bootstrap_knowledge`.
         let st0 = rt
             .call_in_workspace(
                 &ws_id,
@@ -9156,6 +10230,7 @@ pub fn caller() -> i32 { compute(5) }
             .unwrap();
         assert_eq!(st0["current_stage"], "bootstrap_knowledge");
         assert_eq!(st0["next_recommended_action"]["tool"], "knowledge.scaffold");
+        assert_eq!(st0["knowledge"]["project_profile_ready"], true);
         assert_eq!(st0["knowledge"]["tier1_ready"], false);
 
         // 2. knowledge.scaffold requires active session delegation (`knowledge_write_delegated`).

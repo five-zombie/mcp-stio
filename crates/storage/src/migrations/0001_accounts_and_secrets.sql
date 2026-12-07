@@ -6,7 +6,7 @@ CREATE TABLE app_meta (
   value TEXT NOT NULL
 );
 
-INSERT INTO app_meta (key, value) VALUES ('schema_epoch', 'v1-clean');
+INSERT INTO app_meta (key, value) VALUES ('schema_epoch', 'v1-clean-2');
 INSERT INTO app_meta (key, value) VALUES ('schema_baseline', '0001');
 INSERT INTO app_meta (key, value) VALUES ('key_version', '1');
 INSERT INTO app_meta (key, value) VALUES ('schema_created_at_ms', CAST(strftime('%s','now') AS INTEGER) * 1000);

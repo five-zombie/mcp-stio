@@ -9,6 +9,7 @@ pub mod editor;
 pub mod jobs;
 pub mod plans;
 pub mod policy;
+pub mod profile;
 pub mod proxy;
 pub mod queue;
 pub mod sessions;

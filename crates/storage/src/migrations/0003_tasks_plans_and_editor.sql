@@ -27,13 +27,20 @@ CREATE TABLE tickets (
   workspace_id        TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
   title               TEXT NOT NULL,
   description         TEXT NOT NULL DEFAULT '',
-  state               TEXT NOT NULL CHECK (state IN (
-                        'open','claimed','in_progress','review','blocked',
-                        'pending','done','cancelled','unfinished')),
-  pending_reason      TEXT NOT NULL DEFAULT '',
-  owner_agent         TEXT,
-  mcp_session_id      TEXT,
-  ticket_type         TEXT CHECK (ticket_type IS NULL OR ticket_type IN ('feature','refactor','bugfix','cleanup')),
+  state                 TEXT NOT NULL CHECK (state IN (
+                          'open','requested','emergency','claimed','in_progress',
+                          'review','blocked','pending','done','cancelled','unfinished')),
+  pending_reason        TEXT NOT NULL DEFAULT '',
+  owner_agent           TEXT,
+  mcp_session_id        TEXT,
+  created_by_session_id TEXT,
+  request_urgency       TEXT NOT NULL DEFAULT 'normal'
+                          CHECK (request_urgency IN ('normal','emergency')),
+  request_reason        TEXT NOT NULL DEFAULT '',
+  request_evidence      TEXT NOT NULL DEFAULT '',
+  blocked_ticket_id     TEXT,
+  emergency_at          INTEGER,
+  ticket_type           TEXT CHECK (ticket_type IS NULL OR ticket_type IN ('feature','refactor','bugfix','cleanup')),
   files_json          TEXT NOT NULL DEFAULT '[]',
   knowledge_refs_json TEXT NOT NULL DEFAULT '[]',
   plan_id             TEXT,
@@ -121,7 +128,8 @@ CREATE TABLE ticket_notices (
   symbol       TEXT NOT NULL DEFAULT '',
   kind         TEXT NOT NULL CHECK (kind IN (
                  'plan_changed','stale_ref','unfinished_set',
-                 'conflict_escalation','operator_note')),
+                 'conflict_escalation','operator_note',
+                 'ticket_requested','ticket_emergency','ticket_request_rejected')),
   message      TEXT NOT NULL,
   state        TEXT NOT NULL CHECK (state IN ('pending','acked')),
   created_at   INTEGER NOT NULL,
@@ -172,6 +180,7 @@ CREATE TABLE metrics_rollup (
 CREATE INDEX idx_plans_workspace_status   ON plans(workspace_id, status);
 CREATE INDEX idx_tickets_workspace_state  ON tickets(workspace_id, state);
 CREATE INDEX idx_tickets_workspace_session ON tickets(workspace_id, mcp_session_id);
+CREATE INDEX idx_tickets_workspace_creator_session ON tickets(workspace_id, created_by_session_id, state);
 CREATE INDEX idx_tickets_workspace_plan   ON tickets(workspace_id, plan_id);
 CREATE INDEX idx_contracts_symbol         ON ticket_contracts(workspace_id, symbol);
 CREATE INDEX idx_refs_symbol              ON ticket_refs(workspace_id, symbol);
