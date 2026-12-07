@@ -386,6 +386,61 @@ svg {
 .user-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sidebar-foot-actions { display: flex; gap: 3px; }
 
+/* Collapsible Sidebar Rail (Desktop) */
+.app-shell.is-sidebar-collapsed {
+  grid-template-columns: 64px 1fr;
+}
+.app-shell.is-sidebar-collapsed .sidebar {
+  padding: 14px 8px;
+  align-items: center;
+  gap: 14px;
+}
+.app-shell.is-sidebar-collapsed .sidebar-head {
+  flex-direction: column;
+  padding: 0;
+  gap: 8px;
+}
+.app-shell.is-sidebar-collapsed #sidebar-toggle {
+  margin-left: 0;
+}
+.app-shell.is-sidebar-collapsed .brand-copy,
+.app-shell.is-sidebar-collapsed .nav-label,
+.app-shell.is-sidebar-collapsed .nav-text,
+.app-shell.is-sidebar-collapsed .nav-item .pill,
+.app-shell.is-sidebar-collapsed .listening-list,
+.app-shell.is-sidebar-collapsed .listening-empty,
+.app-shell.is-sidebar-collapsed .user-chip {
+  display: none;
+}
+.app-shell.is-sidebar-collapsed .nav-section {
+  justify-items: center;
+}
+.app-shell.is-sidebar-collapsed .nav-label-row {
+  padding-right: 0;
+  justify-content: center;
+}
+.app-shell.is-sidebar-collapsed .nav-item {
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  justify-content: center;
+  position: relative;
+}
+.app-shell.is-sidebar-collapsed .nav-item .dot {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  margin-left: 0;
+}
+.app-shell.is-sidebar-collapsed .sidebar-foot {
+  width: 100%;
+  justify-content: center;
+}
+.app-shell.is-sidebar-collapsed .sidebar-foot-actions {
+  flex-direction: column;
+  align-items: center;
+}
+
 /* Main Area */
 .main-area {
   padding: 26px 32px 60px;
@@ -1671,7 +1726,9 @@ input[readonly] {
 @media (max-width: 900px) {
   .tickets-layout, .inspector-layout { grid-template-columns: 1fr; }
   .kv-headers { grid-template-columns: 1fr; gap: 2px; }
-  .app-shell { grid-template-columns: 1fr; }
+  .app-shell,
+  .app-shell.is-sidebar-collapsed { grid-template-columns: 1fr; }
+  #sidebar-toggle { display: none; }
   .sidebar { position: static; height: auto; border-right: 0; border-bottom: 1px solid var(--border); }
   .main-area { padding: 18px 16px 48px; }
   .ws-row { grid-template-columns: 1fr; gap: 8px; }

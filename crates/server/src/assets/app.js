@@ -106,6 +106,10 @@ const ICONS = {
     ["line", { x1: "3", y1: "12", x2: "3.01", y2: "12" }],
     ["line", { x1: "3", y1: "18", x2: "3.01", y2: "18" }],
   ],
+  "panel-left": [
+    ["rect", { x: "3", y: "3", width: "18", height: "18", rx: "2" }],
+    ["line", { x1: "9", y1: "3", x2: "9", y2: "21" }],
+  ],
 };
 
 function makeIcon(name) {
@@ -283,22 +287,25 @@ function navigate(page, updateHash = true) {
 }
 
 function switchTab(tab) {
-  const normalized = tab === "danger" ? "listener" : (tab === "connect" ? "logs" : tab);
+  const aliasMap = {
+    danger: "listener",
+    security: "network",
+    sessions: "logs",
+    connect: "logs",
+  };
+  const normalized = aliasMap[tab] || tab;
   activeWorkspaceTab = normalized;
   for (const btn of document.querySelectorAll("[data-tab]")) {
     btn.classList.toggle("is-active", btn.getAttribute("data-tab") === normalized);
   }
-  for (const t of ["listener", "profile", "sessions", "tickets", "security", "network", "logs"]) {
+  for (const t of ["listener", "tickets", "profile", "network", "logs"]) {
     $(`tab-${t}`).hidden = t !== normalized;
   }
   if (normalized === "profile" && currentWs) {
     loadWorkspaceProfile();
   }
-  if (normalized === "sessions" && currentWs) {
-    loadWsSessions();
-  }
   if (normalized === "logs" && currentWs) {
-    Promise.all([loadWorkspaceRequests(), loadWorkspaceLogs()]);
+    Promise.all([loadWsSessions(), loadWorkspaceRequests(), loadWorkspaceLogs()]);
   }
 }
 
@@ -3983,6 +3990,19 @@ function bind() {
     ico.textContent = "";
     ico.appendChild(makeIcon(next === "dark" ? "sun" : "moon"));
   });
+
+  // Sidebar collapse toggle (in-memory)
+  const sidebarToggle = $("sidebar-toggle");
+  if (sidebarToggle) {
+    sidebarToggle.addEventListener("click", () => {
+      const shell = $("view-dashboard");
+      const collapsed = shell.classList.toggle("is-sidebar-collapsed");
+      sidebarToggle.setAttribute("aria-expanded", String(!collapsed));
+      const label = collapsed ? "Expand sidebar" : "Collapse sidebar";
+      sidebarToggle.title = label;
+      sidebarToggle.setAttribute("aria-label", label);
+    });
+  }
 
   // Sidebar nav
   for (const btn of document.querySelectorAll("[data-nav]")) {

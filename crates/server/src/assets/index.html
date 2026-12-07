@@ -107,19 +107,22 @@
           <strong>MCP Studio</strong>
           <span class="muted xs">Control Plane</span>
         </div>
+        <button id="sidebar-toggle" type="button" class="btn btn-ghost btn-icon-sm ml-auto" title="Collapse sidebar" aria-label="Collapse sidebar" aria-expanded="true">
+          <span class="ico" data-icon="panel-left"></span>
+        </button>
       </div>
 
       <div class="nav-section">
         <div class="nav-label">Workspace &amp; Gateway</div>
         <nav class="nav-group">
-          <button type="button" class="nav-item is-active" data-nav="workspaces">
+          <button type="button" class="nav-item is-active" data-nav="workspaces" title="Workspaces">
             <span class="ico" data-icon="layers"></span>
-            <span>Workspaces</span>
+            <span class="nav-text">Workspaces</span>
             <span id="nav-ws-count" class="pill">0</span>
           </button>
-          <button type="button" class="nav-item" data-nav="proxy-hub">
+          <button type="button" class="nav-item" data-nav="proxy-hub" title="MCP Proxy">
             <span class="ico" data-icon="plug"></span>
-            <span>MCP Proxy</span>
+            <span class="nav-text">MCP Proxy</span>
             <span id="nav-proxy-count" class="pill">0</span>
           </button>
         </nav>
@@ -128,14 +131,14 @@
       <div class="nav-section">
         <div class="nav-label">Global</div>
         <nav class="nav-group">
-          <button type="button" class="nav-item" data-nav="observability">
+          <button type="button" class="nav-item" data-nav="observability" title="Observability">
             <span class="ico" data-icon="activity"></span>
-            <span>Observability</span>
+            <span class="nav-text">Observability</span>
             <span id="nav-live-dot" class="dot dot-idle"></span>
           </button>
-          <button type="button" class="nav-item" data-nav="settings">
+          <button type="button" class="nav-item" data-nav="settings" title="Global Settings">
             <span class="ico" data-icon="sliders"></span>
-            <span>Global Settings</span>
+            <span class="nav-text">Global Settings</span>
           </button>
         </nav>
       </div>
@@ -792,12 +795,10 @@
 
         <div class="tabs" role="tablist">
           <button type="button" class="tab is-active" data-tab="listener"><span class="ico" data-icon="sliders"></span><span>Listener &amp; Path</span></button>
-          <button type="button" class="tab" data-tab="profile"><span class="ico" data-icon="shield"></span><span>Profile &amp; Principles</span></button>
-          <button type="button" class="tab" data-tab="sessions"><span class="ico" data-icon="user"></span><span>Sessions</span><span id="ws-tab-sessions-count" class="badge badge-slate">0</span></button>
           <button type="button" class="tab" data-tab="tickets"><span class="ico" data-icon="list"></span><span>Tickets</span></button>
-          <button type="button" class="tab" data-tab="security"><span class="ico" data-icon="key"></span><span>Security &amp; Tokens</span></button>
-          <button type="button" class="tab" data-tab="network"><span class="ico" data-icon="globe"></span><span>Hostname, Tunnel &amp; CORS</span></button>
-          <button type="button" class="tab" data-tab="logs"><span class="ico" data-icon="terminal"></span><span>Logs &amp; Inspector</span></button>
+          <button type="button" class="tab" data-tab="profile"><span class="ico" data-icon="shield"></span><span>Profile &amp; Rules</span></button>
+          <button type="button" class="tab" data-tab="network"><span class="ico" data-icon="globe"></span><span>Access &amp; Network</span></button>
+          <button type="button" class="tab" data-tab="logs"><span class="ico" data-icon="terminal"></span><span>Live &amp; Sessions</span><span id="ws-tab-sessions-count" class="badge badge-slate">0</span></button>
         </div>
 
         <!-- TAB 1: LISTENER & PATH -->
@@ -883,23 +884,6 @@
                 </button>
               </div>
             </form>
-          </article>
-        </div>
-
-        <!-- TAB SESSIONS: CONNECTED AI SESSIONS & PER-SESSION DELEGATIONS (D29) -->
-        <div id="tab-sessions" class="tab-panel" hidden>
-          <article class="card">
-            <div class="card-head-row">
-              <div>
-                <h2>Connected Sessions &amp; Capability Delegation</h2>
-                <p class="muted xs">Active MCP sessions connected to this workspace (claimed via tool parameter <code>session_id: string | null</code>, idle TTL 1h). Scopes <code>knowledges:write</code> and <code>tickets:write</code> in Security &amp; Tokens only grant baseline capability — each session <strong>must also be explicitly delegated</strong> here before it can run <code>knowledge.write</code> or manage ticket lifecycle (<code>ticket.create</code>, <code>ticket.delete</code>, <code>ticket.freeze</code>, <code>plan.create</code>, <code>plan.update</code>, <code>plan.promote</code>).</p>
-              </div>
-              <button id="btn-refresh-ws-sessions" type="button" class="btn btn-ghost btn-sm">
-                <span class="ico" data-icon="refresh"></span>
-                <span>Refresh Sessions</span>
-              </button>
-            </div>
-            <ul id="ws-session-list" class="item-list"></ul>
           </article>
         </div>
 
@@ -1214,8 +1198,8 @@
           </div>
         </div>
 
-        <!-- TAB 2: SECURITY & TOKENS -->
-        <div id="tab-security" class="tab-panel" hidden>
+        <!-- TAB ACCESS & NETWORK: AUTHENTICATION, HOSTNAME, TUNNEL, CORS & HEADERS -->
+        <div id="tab-network" class="tab-panel" hidden>
           <article class="card">
             <div class="card-head-row">
               <div>
@@ -1236,7 +1220,7 @@
             </div>
             <div id="auth-form" class="form-stack">
               <ul id="auth-methods-list" class="item-list"></ul>
-              <p id="auth-oauth-hint" class="muted xs">OAuth2 / OIDC requires a resolved domain/tunnel (<code>active</code>) in the <strong>Hostname, Tunnel &amp; CORS</strong> tab before saving new OAuth endpoints.</p>
+              <p id="auth-oauth-hint" class="muted xs">OAuth2 / OIDC requires a resolved domain/tunnel (<code>active</code>) in the Tunnel &amp; Hostname section below before saving new OAuth endpoints.</p>
               <div class="form-actions">
                 <button id="btn-save-auth-mode" type="button" class="btn btn-primary">Save Auth Methods</button>
               </div>
@@ -1356,10 +1340,7 @@
               </div>
             </div>
           </article>
-        </div>
 
-        <!-- TAB 3: HOSTNAME, TUNNEL, CORS & HEADERS -->
-        <div id="tab-network" class="tab-panel" hidden>
           <div class="panel-grid panel-grid-stretch">
             <!-- CARD 1: TUNNEL CONNECTION / CLOUDFLARED -->
             <article class="card">
@@ -1549,8 +1530,22 @@
           </div>
         </div>
 
-        <!-- TAB 4: LIVE LOGS & HTTP REQUEST INSPECTOR -->
+        <!-- TAB LIVE & SESSIONS: CONNECTED SESSIONS, LIVE LOGS & HTTP REQUEST INSPECTOR -->
         <div id="tab-logs" class="tab-panel" hidden>
+          <article class="card">
+            <div class="card-head-row">
+              <div>
+                <h2>Connected Sessions &amp; Capability Delegation</h2>
+                <p class="muted xs">Active MCP sessions connected to this workspace (claimed via tool parameter <code>session_id: string | null</code>, idle TTL 1h). Scopes <code>knowledges:write</code> and <code>tickets:write</code> in Access &amp; Network only grant baseline capability — each session <strong>must also be explicitly delegated</strong> here before it can run <code>knowledge.write</code> or manage ticket lifecycle (<code>ticket.create</code>, <code>ticket.delete</code>, <code>ticket.freeze</code>, <code>plan.create</code>, <code>plan.update</code>, <code>plan.promote</code>).</p>
+              </div>
+              <button id="btn-refresh-ws-sessions" type="button" class="btn btn-ghost btn-sm">
+                <span class="ico" data-icon="refresh"></span>
+                <span>Refresh Sessions</span>
+              </button>
+            </div>
+            <ul id="ws-session-list" class="item-list"></ul>
+          </article>
+
           <div class="card card-compact d-flex flex-wrap items-center justify-between gap-3">
             <div class="logs-toolbar-left">
               <span id="ws-listen-dot" class="dot dot-running"></span>
