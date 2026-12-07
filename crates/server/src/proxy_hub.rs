@@ -2212,4 +2212,195 @@ mod tests {
         assert_eq!(ok.runtime_status, "running");
         assert!(state.control.proxy_hub.stop_tunnel(&state, &px.id, now + 1));
     }
+
+    #[tokio::test]
+    async fn multi_instance_parallel_sse_and_applies_to_context_routing() {
+        let state = test_state();
+        let (mock_port, _mock_stop) = spawn_mock_serena().await;
+
+        // Spawn a second mock MCP endpoint serving SSE (text/event-stream)
+        let sse_app = Router::new().route(
+            "/sse",
+            axum::routing::get(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                    "event: endpoint\ndata: /messages?session_id=sse-123\n\n",
+                )
+            }),
+        );
+        let sse_listener = TcpListener::bind(format!("{LOOPBACK}:0")).await.unwrap();
+        let sse_port = sse_listener.local_addr().unwrap().port();
+        let (sse_tx, sse_rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let _ = axum::serve(sse_listener, sse_app)
+                .with_graceful_shutdown(async move {
+                    let _ = sse_rx.await;
+                })
+                .await;
+        });
+
+        let now = 1_700_000_010_000i64;
+        let (px_a, px_b, tok_b) = {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            let a = repo::create_proxy(
+                db.conn(),
+                &NewProxyInstance {
+                    slug: Some("serena-a".into()),
+                    title: "Serena A".into(),
+                    description: String::new(),
+                    host: LOOPBACK.into(),
+                    preferred_port: None,
+                    target_url: local_url(mock_port, "/mcp"),
+                    transport: "streamable".into(),
+                    timeout_ms: 10_000,
+                    allow_localhost_target: true,
+                    auto_start: false,
+                },
+                now,
+            )
+            .unwrap();
+            // Context-aware auth: passthrough locally, bearer on public tunnel requests
+            repo::set_auth_methods(
+                db.conn(),
+                &a.id,
+                &[
+                    ProxyAuthMethod {
+                        method: "passthrough".into(),
+                        applies_to: "local_only".into(),
+                        enabled: true,
+                        updated_at: now,
+                    },
+                    ProxyAuthMethod {
+                        method: "bearer".into(),
+                        applies_to: "public_only".into(),
+                        enabled: true,
+                        updated_at: now,
+                    },
+                ],
+                now,
+            )
+            .unwrap();
+            let tok = repo::create_token(db.conn(), &a.id, None, now, &state.runtime.token_pepper)
+                .unwrap();
+
+            let b = repo::create_proxy(
+                db.conn(),
+                &NewProxyInstance {
+                    slug: Some("tessel-sse".into()),
+                    title: "Tessel SSE".into(),
+                    description: String::new(),
+                    host: LOOPBACK.into(),
+                    preferred_port: None,
+                    target_url: local_url(sse_port, "/sse"),
+                    transport: "sse".into(),
+                    timeout_ms: 10_000,
+                    allow_localhost_target: true,
+                    auto_start: false,
+                },
+                now,
+            )
+            .unwrap();
+            (a, b, tok)
+        };
+
+        // Start both independent proxies concurrently on separate ports
+        let st_a = state
+            .control
+            .proxy_hub
+            .start(&state, &px_a.id, true, now)
+            .await
+            .unwrap();
+        let st_b = state
+            .control
+            .proxy_hub
+            .start(&state, &px_b.id, true, now)
+            .await
+            .unwrap();
+        assert_ne!(st_a.actual_port, st_b.actual_port);
+        assert_eq!(state.control.proxy_hub.list_active().len(), 2);
+
+        // Local request to Proxy A uses passthrough (no edge token required)
+        let url_a = local_url(st_a.actual_port, "/mcp");
+        let url_a_local = url_a.clone();
+        let local_resp: Value = tokio::task::spawn_blocking(move || {
+            let payload = serde_json::to_string(
+                &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+            )
+            .unwrap();
+            let r = ureq::post(&url_a_local)
+                .set("authorization", "Bearer upstream-native-token")
+                .set("content-type", "application/json")
+                .send_string(&payload)
+                .unwrap();
+            serde_json::from_str(&r.into_string().unwrap()).unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            local_resp["result"]["echo_auth"].as_str(),
+            Some("Bearer upstream-native-token")
+        );
+
+        // Public request (X-Forwarded-Host non-loopback) requires Edge Bearer token & strips it
+        let url_a_pub_unauth = url_a.clone();
+        let pub_unauth = tokio::task::spawn_blocking(move || {
+            let payload = serde_json::to_string(
+                &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+            )
+            .unwrap();
+            match ureq::post(&url_a_pub_unauth)
+                .set("x-forwarded-host", "serena.public.test")
+                .set("content-type", "application/json")
+                .send_string(&payload)
+            {
+                Err(ureq::Error::Status(code, _)) => code,
+                other => panic!("expected 401 on public_only bearer, got {other:?}"),
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(pub_unauth, 401);
+
+        let url_a_pub_auth = url_a.clone();
+        let plain_tok = tok_b.plaintext.clone();
+        let pub_resp: Value = tokio::task::spawn_blocking(move || {
+            let payload = serde_json::to_string(
+                &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
+            )
+            .unwrap();
+            let r = ureq::post(&url_a_pub_auth)
+                .set("x-forwarded-host", "serena.public.test")
+                .set("authorization", &format!("Bearer {plain_tok}"))
+                .set("content-type", "application/json")
+                .send_string(&payload)
+                .unwrap();
+            serde_json::from_str(&r.into_string().unwrap()).unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(pub_resp["result"]["echo_auth"].is_null());
+
+        // Verify trace inspector recorded requests with masked Authorization
+        let traces = state.control.request_traces.recent(&trace_key(&px_a.id));
+        assert!(traces.len() >= 3);
+        let auth_hdr = traces[0]
+            .request_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            .map(|(_, v)| v.as_str());
+        assert_eq!(auth_hdr, Some("Bearer [REDACTED]"));
+
+        // SSE streaming pass-through on Proxy B
+        let url_b = local_url(st_b.actual_port, "/sse");
+        let sse_body = tokio::task::spawn_blocking(move || {
+            ureq::get(&url_b).call().unwrap().into_string().unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(sse_body.contains("event: endpoint"));
+        assert!(sse_body.contains("/messages?session_id=sse-123"));
+
+        state.control.proxy_hub.stop_all(&state, now + 1);
+        let _ = sse_tx.send(());
+    }
 }
