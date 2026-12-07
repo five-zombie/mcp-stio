@@ -243,6 +243,11 @@ let oauthScopeBuilder = null;
 let allPlans = [];
 let allTickets = [];
 let selectedTicketId = null;
+let allProxies = [];
+let selectedProxyId = null;
+let currentProxy = null;
+let activeProxyTab = "listener";
+let currentProxyAuthMethods = [];
 let activeWorkspaceTab = "listener";
 let wsListening = true;
 let wsRequestTraces = [];
@@ -264,14 +269,14 @@ function setHash(hash) {
 
 function navigate(page, updateHash = true) {
   currentPage = page;
-  for (const p of ["workspaces", "proxy-hub", "ws-detail", "observability", "settings"]) {
+  for (const p of ["workspaces", "proxy-hub", "proxy-detail", "ws-detail", "observability", "settings"]) {
     $(`page-${p}`).hidden = p !== page;
   }
-  const activeNav = page === "ws-detail" ? "workspaces" : page;
+  const activeNav = page === "ws-detail" ? "workspaces" : (page === "proxy-detail" ? "proxy-hub" : page);
   for (const btn of document.querySelectorAll("[data-nav]")) {
     btn.classList.toggle("is-active", btn.getAttribute("data-nav") === activeNav);
   }
-  if (updateHash && page !== "ws-detail") {
+  if (updateHash && page !== "ws-detail" && page !== "proxy-detail") {
     setHash(`#${page}`);
   }
 }
@@ -302,6 +307,13 @@ async function applyHashRoute() {
     const id = decodeURIComponent(h.slice(4));
     if (id) {
       await openWorkspace(id, "listener", false);
+      return;
+    }
+  }
+  if (h.startsWith("#proxy/")) {
+    const id = decodeURIComponent(h.slice(7));
+    if (id) {
+      await openProxy(id, "listener", false);
       return;
     }
   }
@@ -376,6 +388,7 @@ async function loadDashboard() {
 
   await Promise.all([
     refreshWorkspaces(),
+    loadProxyHub(),
     refreshSessions(),
     refreshMfaStatus(),
     refreshSettings(),
@@ -650,38 +663,431 @@ function closeRestartModal() {
   $("btn-confirm-restart").disabled = true;
 }
 
-// ---------------------------------------------------------------- MCP Proxy Hub (Global)
+// ---------------------------------------------------------------- Standalone MCP Proxy Hub (F25 / T-25.5)
 
 function syncProxyHubSelect() {
-  const sel = $("proxy-hub-ws");
-  if (!sel) return;
-  const prev = sel.value;
-  sel.textContent = "";
-  for (const w of allWorkspaces) {
-    const opt = document.createElement("option");
-    opt.value = w.id;
-    opt.textContent = `${w.title} (${w.slug})`;
-    sel.appendChild(opt);
+  // No-op kept for backward compatibility with workspace refresh hook.
+}
+
+function switchProxyTab(tab) {
+  activeProxyTab = tab;
+  for (const btn of document.querySelectorAll("[data-proxy-tab]")) {
+    btn.classList.toggle("is-active", btn.getAttribute("data-proxy-tab") === tab);
   }
-  if (prev && allWorkspaces.some((w) => w.id === prev)) {
-    sel.value = prev;
+  for (const t of ["listener", "network", "target", "auth", "logs"]) {
+    const el = $(`px-tab-${t}`);
+    if (el) el.hidden = t !== tab;
+  }
+  if (tab === "logs" && currentProxy) {
+    loadProxyTraces(currentProxy.id);
+  }
+  if (tab === "auth" && currentProxy) {
+    loadProxyTokens(currentProxy.id);
+  }
+}
+
+function renderProxyList() {
+  const rows = $("proxy-list");
+  const empty = $("proxy-empty");
+  const summary = $("proxy-summary-text");
+  if (!rows) return;
+  rows.textContent = "";
+  $("nav-proxy-count").textContent = String(allProxies.length);
+  const runningCount = allProxies.filter((p) => p.runtime && p.runtime.running).length;
+  summary.textContent = `${allProxies.length} prox${allProxies.length === 1 ? "y" : "ies"} · ${runningCount} running`;
+  empty.hidden = allProxies.length > 0;
+
+  for (const px of allProxies) {
+    const isRunning = Boolean(px.runtime && px.runtime.running);
+    const status = (px.runtime && px.runtime.status) || "stopped";
+    const row = document.createElement("div");
+    row.className = "ws-row";
+
+    const cMain = document.createElement("div");
+    cMain.className = "ws-row-main";
+    const dot = document.createElement("span");
+    dot.className = statusDotClass(status);
+    const titles = document.createElement("div");
+    titles.className = "ws-row-titles";
+    const nameEl = document.createElement("div");
+    nameEl.className = "ws-row-name";
+    nameEl.textContent = px.title;
+    const sub = document.createElement("div");
+    sub.className = "ws-row-sub";
+    const slugCode = document.createElement("code");
+    slugCode.textContent = px.slug;
+    const enabledAuth = (px.auth_methods || []).filter((m) => m.enabled).map((m) => m.method);
+    const authBadge = document.createElement("span");
+    authBadge.className = "badge badge-slate";
+    authBadge.textContent = enabledAuth.length ? enabledAuth.join("+") : "passthrough";
+    sub.append(slugCode, authBadge);
+    if (px.tunnel && px.tunnel.hostname) {
+      const tunBadge = document.createElement("span");
+      tunBadge.className = px.tunnel.runtime_status === "running" ? "badge badge-emerald" : "badge badge-slate";
+      tunBadge.textContent = px.tunnel.hostname;
+      sub.append(tunBadge);
+    }
+    titles.append(nameEl, sub);
+    cMain.append(dot, titles);
+
+    const cEp = document.createElement("div");
+    cEp.className = "ws-row-col";
+    cEp.append(makeIcon("terminal"));
+    const epCode = document.createElement("code");
+    epCode.textContent = (px.endpoints && px.endpoints.local) || `${px.host}:auto`;
+    cEp.append(epCode);
+
+    const cTarget = document.createElement("div");
+    cTarget.className = "ws-row-col";
+    cTarget.append(makeIcon("plug"));
+    const tgtCode = document.createElement("code");
+    tgtCode.textContent = px.target_url || "(target not set)";
+    cTarget.append(tgtCode);
+
+    const cAct = document.createElement("div");
+    cAct.className = "ws-row-actions";
+
+    const toggleBtn = document.createElement("button");
+    toggleBtn.type = "button";
+    toggleBtn.className = isRunning ? "btn btn-danger-soft btn-sm" : "btn btn-emerald btn-sm";
+    toggleBtn.append(makeIcon(isRunning ? "stop" : "play"));
+    const tTxt = document.createElement("span");
+    tTxt.textContent = isRunning ? "Stop" : "Listen";
+    toggleBtn.append(tTxt);
+    toggleBtn.addEventListener("click", async () => {
+      await doProxyAction(px.id, isRunning ? "stop" : "start");
+    });
+
+    const openBtn = document.createElement("button");
+    openBtn.type = "button";
+    openBtn.className = "btn btn-secondary btn-sm";
+    openBtn.append(makeIcon("sliders"));
+    const oTxt = document.createElement("span");
+    oTxt.textContent = "Open";
+    openBtn.append(oTxt);
+    openBtn.addEventListener("click", () => openProxy(px.id));
+
+    const newTab = document.createElement("a");
+    newTab.className = "btn btn-ghost btn-icon btn-sm";
+    newTab.href = `#proxy/${encodeURIComponent(px.id)}`;
+    newTab.target = "_blank";
+    newTab.rel = "noopener";
+    newTab.title = "Open proxy in a new tab";
+    newTab.append(makeIcon("external"));
+
+    cAct.append(toggleBtn, openBtn, newTab);
+    row.append(cMain, cEp, cTarget, cAct);
+    rows.appendChild(row);
   }
 }
 
 async function loadProxyHub() {
-  syncProxyHubSelect();
-  const wsId = $("proxy-hub-ws").value;
-  const list = $("hub-conn-list");
-  list.textContent = "";
-  if (!wsId) {
-    $("nav-proxy-count").textContent = "0";
+  const res = await api.get("/api/v1/proxies");
+  if (!res.ok || !res.data) return;
+  allProxies = res.data.proxies || [];
+  renderProxyList();
+  if (selectedProxyId && currentPage === "proxy-detail") {
+    const found = allProxies.find((p) => p.id === selectedProxyId);
+    if (found) renderProxyDetail(found);
+  }
+}
+
+async function doProxyAction(proxyId, action, body) {
+  const res = await api.post(`/api/v1/proxies/${encodeURIComponent(proxyId)}/actions/${action}`, body, api.csrf);
+  toast(res.ok ? `Proxy ${action} succeeded` : errMsg(res.data, `Failed to ${action} proxy`), res.ok);
+  await loadProxyHub();
+  if (selectedProxyId === proxyId) {
+    await openProxy(proxyId, activeProxyTab, false);
+  }
+}
+
+async function openProxy(id, tab = "listener", updateHash = true) {
+  const res = await api.get(`/api/v1/proxies/${encodeURIComponent(id)}`);
+  if (!res.ok || !res.data || !res.data.proxy) {
+    toast(errMsg(res.data, "Proxy not found"), false);
+    navigate("proxy-hub");
+    await loadProxyHub();
     return;
   }
-  const res = await api.get(`/api/v1/workspaces/${wsId}/connections`);
-  if (!res.ok) return;
-  const items = res.data.data || [];
-  $("nav-proxy-count").textContent = String(items.length);
-  renderConnectionRows(list, items, () => loadProxyHub());
+  selectedProxyId = id;
+  currentProxy = res.data.proxy;
+  navigate("proxy-detail", false);
+  if (updateHash) setHash(`#proxy/${encodeURIComponent(id)}`);
+  renderProxyDetail(currentProxy);
+  switchProxyTab(tab);
+}
+
+function renderProxyDetail(px) {
+  currentProxy = px;
+  const status = (px.runtime && px.runtime.status) || "stopped";
+  const isRunning = Boolean(px.runtime && px.runtime.running);
+
+  $("px-crumb-name").textContent = px.title;
+  $("px-open-new-tab").href = `#proxy/${encodeURIComponent(px.id)}`;
+  $("px-detail-dot").className = statusDotClass(status);
+  $("px-detail-title").textContent = px.title;
+  const badge = $("px-detail-status-badge");
+  badge.className = statusBadgeClass(status);
+  badge.textContent = status;
+  $("px-detail-id").textContent = px.id;
+  const localEp = (px.endpoints && px.endpoints.local) || `${px.host}:auto`;
+  $("px-detail-endpoint").textContent = localEp;
+  $("px-detail-target").textContent = px.target_url || "(target not set)";
+
+  const pubWrap = $("px-detail-pub-wrap");
+  if (px.endpoints && px.endpoints.public) {
+    pubWrap.hidden = false;
+    $("px-detail-pub").textContent = px.endpoints.public;
+  } else {
+    pubWrap.hidden = true;
+  }
+
+  $("px-btn-start").disabled = isRunning;
+  $("px-btn-stop").disabled = !isRunning;
+
+  // Tab 1: Listener
+  const lf = $("px-listener-form");
+  lf.title.value = px.title || "";
+  lf.description.value = px.description || "";
+  lf.host.value = px.host || "127.0.0.1";
+  lf.preferred_port.value = px.preferred_port != null ? String(px.preferred_port) : "";
+  lf.auto_start.checked = Boolean(px.auto_start);
+  lf.enabled.checked = Boolean(px.enabled);
+  $("px-listener-endpoint-box").textContent = localEp;
+
+  // Tab 2: Hostname, Tunnel & CORS
+  const tf = $("px-tunnel-form");
+  const tun = px.tunnel || {};
+  tf.provider.value = tun.provider || "none";
+  tf.hostname.value = tun.hostname || "";
+  tf.tunnel_id.value = tun.tunnel_id || "";
+  tf.tunnel_token.value = "";
+  tf.tunnel_token.placeholder = tun.has_token ? "Token stored (leave blank to keep)" : "Paste Cloudflare tunnel token";
+  tf.clear_tunnel_token.checked = false;
+  tf.confirm_target_handles_auth.checked = Boolean(px.confirm_target_handles_auth);
+  $("px-tunnel-guard-warn").hidden = Boolean(px.allows_public_tunnel);
+  $("px-tunnel-status-line").textContent = `Tunnel: ${tun.runtime_status || "stopped"} · DNS: ${tun.dns_status || "unknown"}${tun.last_error ? ` · Error: ${tun.last_error}` : ""}`;
+
+  const cf = $("px-cors-form");
+  const cors = px.cors || { mode: "auto" };
+  cf.mode.value = cors.mode || "auto";
+  cf.origins.value = Array.isArray(cors.origins) ? cors.origins.join("\n") : "";
+
+  // Tab 3: Target MCP & Headers
+  const tgf = $("px-target-form");
+  tgf.target_url.value = px.target_url || "";
+  tgf.transport.value = px.transport || "streamable";
+  tgf.timeout_ms.value = String(px.timeout_ms || 30000);
+  tgf.allow_localhost_target.checked = Boolean(px.allow_localhost_target);
+  renderProxyHeaders(px);
+
+  // Tab 4: Auth & Security
+  currentProxyAuthMethods = (px.auth_methods || []).map((m) => ({
+    method: m.method,
+    applies_to: m.applies_to,
+    enabled: Boolean(m.enabled),
+  }));
+  renderProxyAuthMethods();
+
+  const of = $("px-oauth-form");
+  const oauth = px.oauth || null;
+  of.issuer.value = oauth ? (oauth.issuer || "") : "";
+  of.client_id.value = oauth ? (oauth.client_id || "") : "";
+  of.audience.value = oauth ? (oauth.audience || "") : "";
+  of.scopes.value = oauth && Array.isArray(oauth.scopes) ? oauth.scopes.join(" ") : "";
+  of.resource.value = oauth ? (oauth.resource || "") : "";
+
+  // Tab 5: Danger placeholder
+  $("px-delete-form").confirm_slug.placeholder = px.slug;
+}
+
+function renderProxyHeaders(px) {
+  const plainList = $("px-plain-headers-list");
+  plainList.textContent = "";
+  const plainEntries = Object.entries(px.forwarded_headers || {});
+  if (!plainEntries.length) {
+    const li = document.createElement("li");
+    li.className = "muted xs";
+    li.textContent = "No plain forwarded headers configured.";
+    plainList.appendChild(li);
+  } else {
+    for (const [k, v] of plainEntries) {
+      const li = document.createElement("li");
+      li.className = "item-row";
+      const main = document.createElement("div");
+      main.className = "item-row-main";
+      const nameEl = document.createElement("strong");
+      nameEl.textContent = k;
+      const valEl = document.createElement("code");
+      valEl.className = "muted xs";
+      valEl.textContent = v;
+      main.append(nameEl, valEl);
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn btn-ghost btn-sm";
+      delBtn.textContent = "Remove";
+      delBtn.addEventListener("click", async () => {
+        const next = { ...(px.forwarded_headers || {}) };
+        delete next[k];
+        const res = await api.patch(`/api/v1/proxies/${encodeURIComponent(px.id)}`, { forwarded_headers: next }, api.csrf);
+        toast(res.ok ? `Removed header ${k}` : errMsg(res.data, "Failed to update headers"), res.ok);
+        if (res.ok && res.data.proxy) renderProxyDetail(res.data.proxy);
+      });
+      li.append(main, delBtn);
+      plainList.appendChild(li);
+    }
+  }
+
+  const secList = $("px-secret-headers-list");
+  secList.textContent = "";
+  const secNames = px.secret_headers || [];
+  if (!secNames.length) {
+    const li = document.createElement("li");
+    li.className = "muted xs";
+    li.textContent = "No encrypted secret headers stored.";
+    secList.appendChild(li);
+  } else {
+    for (const name of secNames) {
+      const li = document.createElement("li");
+      li.className = "item-row";
+      const main = document.createElement("div");
+      main.className = "item-row-main";
+      const nameEl = document.createElement("strong");
+      nameEl.textContent = name;
+      const maskEl = document.createElement("code");
+      maskEl.className = "muted xs";
+      maskEl.textContent = "•••••••• (AEAD encrypted)";
+      main.append(nameEl, maskEl);
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn btn-danger-soft btn-sm";
+      delBtn.textContent = "Delete";
+      delBtn.addEventListener("click", async () => {
+        const res = await api.patch(`/api/v1/proxies/${encodeURIComponent(px.id)}`, { delete_secret_headers: [name] }, api.csrf);
+        toast(res.ok ? `Deleted secret header ${name}` : errMsg(res.data, "Failed to delete secret header"), res.ok);
+        if (res.ok && res.data.proxy) renderProxyDetail(res.data.proxy);
+      });
+      li.append(main, delBtn);
+      secList.appendChild(li);
+    }
+  }
+}
+
+function renderProxyAuthMethods() {
+  const list = $("px-auth-methods-list");
+  list.textContent = "";
+  if (!currentProxyAuthMethods.length) {
+    const li = document.createElement("li");
+    li.className = "muted xs";
+    li.textContent = "No auth methods configured. Add at least one method below.";
+    list.appendChild(li);
+    return;
+  }
+  currentProxyAuthMethods.forEach((m, idx) => {
+    const li = document.createElement("li");
+    li.className = "item-row";
+    const main = document.createElement("div");
+    main.className = "item-row-main";
+    const title = document.createElement("strong");
+    title.textContent = m.method;
+    const sub = document.createElement("span");
+    sub.className = "badge badge-slate";
+    sub.textContent = m.applies_to;
+    main.append(title, sub);
+
+    const controls = document.createElement("div");
+    controls.className = "ws-row-actions";
+    const toggleBtn = document.createElement("button");
+    toggleBtn.type = "button";
+    toggleBtn.className = m.enabled ? "btn btn-emerald btn-sm" : "btn btn-secondary btn-sm";
+    toggleBtn.textContent = m.enabled ? "Enabled" : "Disabled";
+    toggleBtn.addEventListener("click", () => {
+      currentProxyAuthMethods[idx].enabled = !currentProxyAuthMethods[idx].enabled;
+      renderProxyAuthMethods();
+    });
+    const remBtn = document.createElement("button");
+    remBtn.type = "button";
+    remBtn.className = "btn btn-ghost btn-sm";
+    remBtn.textContent = "Remove";
+    remBtn.addEventListener("click", () => {
+      currentProxyAuthMethods.splice(idx, 1);
+      renderProxyAuthMethods();
+    });
+    controls.append(toggleBtn, remBtn);
+    li.append(main, controls);
+    list.appendChild(li);
+  });
+}
+
+async function loadProxyTokens(proxyId) {
+  const res = await api.get(`/api/v1/proxies/${encodeURIComponent(proxyId)}/tokens`);
+  const list = $("px-tokens-list");
+  list.textContent = "";
+  if (!res.ok || !res.data) return;
+  const tokens = res.data.tokens || [];
+  if (!tokens.length) {
+    const li = document.createElement("li");
+    li.className = "muted xs";
+    li.textContent = "No proxy API tokens issued yet.";
+    list.appendChild(li);
+    return;
+  }
+  for (const t of tokens) {
+    const li = document.createElement("li");
+    li.className = "item-row";
+    const main = document.createElement("div");
+    main.className = "item-row-main";
+    const pref = document.createElement("code");
+    pref.textContent = `${t.prefix}…`;
+    const meta = document.createElement("span");
+    meta.className = "muted xs";
+    meta.textContent = t.revoked_at ? "revoked" : (t.expires_at ? `expires ${new Date(t.expires_at).toLocaleDateString()}` : "no expiry");
+    main.append(pref, meta);
+    if (!t.revoked_at) {
+      const revBtn = document.createElement("button");
+      revBtn.type = "button";
+      revBtn.className = "btn btn-danger-soft btn-sm";
+      revBtn.textContent = "Revoke";
+      revBtn.addEventListener("click", async () => {
+        const r = await api.del(`/api/v1/proxies/${encodeURIComponent(proxyId)}/tokens/${encodeURIComponent(t.id)}`, api.csrf);
+        toast(r.ok ? "Token revoked" : errMsg(r.data, "Failed to revoke token"), r.ok);
+        if (r.ok) loadProxyTokens(proxyId);
+      });
+      li.append(main, revBtn);
+    } else {
+      li.append(main);
+    }
+    list.appendChild(li);
+  }
+}
+
+async function loadProxyTraces(proxyId) {
+  const res = await api.get(`/api/v1/proxies/${encodeURIComponent(proxyId)}/requests`);
+  const list = $("px-traces-list");
+  list.textContent = "";
+  if (!res.ok || !res.data) return;
+  const traces = res.data.requests || [];
+  if (!traces.length) {
+    const li = document.createElement("li");
+    li.className = "muted xs";
+    li.textContent = "No HTTP requests captured yet.";
+    list.appendChild(li);
+    return;
+  }
+  for (const tr of traces) {
+    const li = document.createElement("li");
+    li.className = "item-row";
+    const main = document.createElement("div");
+    main.className = "item-row-main";
+    const title = document.createElement("strong");
+    title.textContent = `${tr.method} ${tr.path}${tr.rpc_method ? ` (${tr.rpc_method})` : ""}`;
+    const meta = document.createElement("code");
+    meta.className = "muted xs";
+    meta.textContent = `HTTP ${tr.status} · ${tr.duration_ms}ms · req ${tr.request_body_bytes}B · resp ${tr.response_body_bytes}B`;
+    main.append(title, meta);
+    li.append(main);
+    list.appendChild(li);
+  }
 }
 
 function renderConnectionRows(listEl, items, onReload) {
@@ -3461,23 +3867,293 @@ function bind() {
     await openWorkspace(created.id, "listener");
   });
 
-  // MCP Proxy Hub
-  $("proxy-hub-ws").addEventListener("change", loadProxyHub);
-  $("hub-conn-form").addEventListener("submit", async (e) => {
+  // Standalone MCP Proxy Hub & Detail (F25 / T-25.5)
+  $("btn-open-new-proxy").addEventListener("click", () => {
+    $("modal-new-proxy").hidden = false;
+    $("proxy-create-form").title.focus();
+  });
+  const closeNewProxyModal = () => {
+    $("modal-new-proxy").hidden = true;
+    $("proxy-create-form").reset();
+  };
+  $("btn-close-new-proxy").addEventListener("click", closeNewProxyModal);
+  $("btn-cancel-new-proxy").addEventListener("click", closeNewProxyModal);
+  $("proxy-create-form").addEventListener("submit", async (e) => {
     e.preventDefault();
-    const wsId = $("proxy-hub-ws").value;
-    if (!wsId) { toast("Select a target workspace first", false); return; }
+    const f = e.target;
+    const body = { title: f.title.value.trim() };
+    if (f.target_url.value.trim()) body.target_url = f.target_url.value.trim();
+    const res = await api.post("/api/v1/proxies", body, api.csrf);
+    if (!res.ok || !res.data || !res.data.proxy) {
+      toast(errMsg(res.data, "Failed to create proxy"), false);
+      return;
+    }
+    const created = res.data.proxy;
+    closeNewProxyModal();
+    toast(`Proxy "${created.title}" created`, true);
+    await loadProxyHub();
+    await openProxy(created.id, "target");
+  });
+
+  $("btn-back-proxy").addEventListener("click", async () => {
+    selectedProxyId = null;
+    currentProxy = null;
+    navigate("proxy-hub");
+    await loadProxyHub();
+  });
+  for (const btn of document.querySelectorAll("[data-proxy-tab]")) {
+    btn.addEventListener("click", () => switchProxyTab(btn.getAttribute("data-proxy-tab")));
+  }
+  $("px-copy-id").addEventListener("click", async () => {
+    if (!currentProxy) return;
+    try {
+      await navigator.clipboard.writeText(currentProxy.id);
+      toast("Proxy ID copied", true);
+    } catch {
+      toast("Failed to copy Proxy ID", false);
+    }
+  });
+  $("px-btn-start").addEventListener("click", () => currentProxy && doProxyAction(currentProxy.id, "start", { port_fallback: true }));
+  $("px-btn-stop").addEventListener("click", () => currentProxy && doProxyAction(currentProxy.id, "stop"));
+  $("px-btn-restart").addEventListener("click", () => currentProxy && doProxyAction(currentProxy.id, "restart", { port_fallback: true, keep_port: true }));
+
+  $("px-btn-reset-port").addEventListener("click", async () => {
+    if (!currentProxy) return;
+    const res = await api.patch(`/api/v1/proxies/${encodeURIComponent(currentProxy.id)}`, { preferred_port: null }, api.csrf);
+    toast(res.ok ? "Port reset — a new port will be locked on next Listen" : errMsg(res.data, "Failed to reset port"), res.ok);
+    if (res.ok && res.data.proxy) renderProxyDetail(res.data.proxy);
+  });
+
+  $("px-listener-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!currentProxy) return;
+    const f = e.target;
+    const portRaw = f.preferred_port.value.trim();
+    const body = {
+      title: f.title.value.trim(),
+      description: f.description.value.trim(),
+      host: f.host.value.trim(),
+      preferred_port: portRaw ? Number(portRaw) : null,
+      auto_start: f.auto_start.checked,
+      enabled: f.enabled.checked,
+    };
+    const res = await api.patch(`/api/v1/proxies/${encodeURIComponent(currentProxy.id)}`, body, api.csrf);
+    toast(res.ok ? "Listener settings saved" : errMsg(res.data, "Failed to save listener settings"), res.ok);
+    if (res.ok && res.data.proxy) {
+      renderProxyDetail(res.data.proxy);
+      loadProxyHub();
+    }
+  });
+
+  $("px-tunnel-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!currentProxy) return;
     const f = e.target;
     const body = {
-      name: f.name.value.trim(),
-      url: f.url.value.trim(),
-      transport: f.transport.value,
-      auth_mode: f.bearer_token.value ? "bearer" : "none",
+      provider: f.provider.value,
+      hostname: f.hostname.value.trim() || null,
+      tunnel_id: f.tunnel_id.value.trim() || null,
+      clear_tunnel_token: f.clear_tunnel_token.checked,
+      confirm_target_handles_auth: f.confirm_target_handles_auth.checked,
     };
-    if (f.bearer_token.value) body.bearer_token = f.bearer_token.value;
-    const res = await api.post(`/api/v1/workspaces/${wsId}/connections`, body, api.csrf);
-    toast(res.ok ? "MCP upstream added" : errMsg(res.data, "Failed to add upstream"), res.ok);
-    if (res.ok) { f.reset(); loadProxyHub(); }
+    if (f.tunnel_token.value.trim()) body.tunnel_token = f.tunnel_token.value.trim();
+    const res = await api.put(`/api/v1/proxies/${encodeURIComponent(currentProxy.id)}/tunnel`, body, api.csrf);
+    toast(res.ok ? "Tunnel settings saved" : errMsg(res.data, "Failed to save tunnel"), res.ok);
+    if (res.ok) await openProxy(currentProxy.id, "network", false);
+  });
+  $("px-btn-tunnel-start").addEventListener("click", async () => {
+    if (!currentProxy) return;
+    const res = await api.post(`/api/v1/proxies/${encodeURIComponent(currentProxy.id)}/tunnel/actions/start`, {}, api.csrf);
+    toast(res.ok ? "Proxy tunnel started" : errMsg(res.data, "Failed to start tunnel"), res.ok);
+    if (res.ok) await openProxy(currentProxy.id, "network", false);
+  });
+  $("px-btn-tunnel-stop").addEventListener("click", async () => {
+    if (!currentProxy) return;
+    const res = await api.post(`/api/v1/proxies/${encodeURIComponent(currentProxy.id)}/tunnel/actions/stop`, {}, api.csrf);
+    toast(res.ok ? "Proxy tunnel stopped" : errMsg(res.data, "Failed to stop tunnel"), res.ok);
+    if (res.ok) await openProxy(currentProxy.id, "network", false);
+  });
+  $("px-btn-tunnel-verify").addEventListener("click", async () => {
+    if (!currentProxy) return;
+    const res = await api.post(`/api/v1/proxies/${encodeURIComponent(currentProxy.id)}/tunnel/verify`, {}, api.csrf);
+    if (res.ok && res.data && res.data.verify) {
+      const v = res.data.verify;
+      $("px-tunnel-status-line").textContent = `DNS: ${v.dns_status} · Health: ${v.health_status} (${v.health_detail})`;
+      toast(`DNS ${v.dns_status}, Health ${v.health_status}`, v.reachable !== false);
+    } else {
+      toast(errMsg(res.data, "Tunnel verify failed"), false);
+    }
+  });
+
+  $("px-cors-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!currentProxy) return;
+    const f = e.target;
+    const origins = f.origins.value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    const res = await api.put(`/api/v1/proxies/${encodeURIComponent(currentProxy.id)}/cors`, { mode: f.mode.value, origins }, api.csrf);
+    toast(res.ok ? "CORS policy saved" : errMsg(res.data, "Failed to save CORS"), res.ok);
+    if (res.ok) await openProxy(currentProxy.id, "network", false);
+  });
+
+  $("px-target-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!currentProxy) return;
+    const f = e.target;
+    const body = {
+      target_url: f.target_url.value.trim(),
+      transport: f.transport.value,
+      timeout_ms: Number(f.timeout_ms.value) || 30000,
+      allow_localhost_target: f.allow_localhost_target.checked,
+    };
+    const res = await api.patch(`/api/v1/proxies/${encodeURIComponent(currentProxy.id)}`, body, api.csrf);
+    toast(res.ok ? "Target settings saved" : errMsg(res.data, "Failed to save target settings"), res.ok);
+    if (res.ok && res.data.proxy) renderProxyDetail(res.data.proxy);
+  });
+  $("px-btn-test-target").addEventListener("click", async () => {
+    if (!currentProxy) return;
+    $("px-test-result").textContent = "Probing target MCP server…";
+    const res = await api.post(`/api/v1/proxies/${encodeURIComponent(currentProxy.id)}/test-target`, {}, api.csrf);
+    if (res.ok && res.data && res.data.result) {
+      const r = res.data.result;
+      const srv = r.server_info && r.server_info.name ? ` · server: ${r.server_info.name}` : "";
+      $("px-test-result").textContent = `${r.reachable ? "OK" : "FAILED"} · ${r.detail}${srv} · ${r.latency_ms}ms`;
+      toast(r.reachable ? "Target MCP reachable" : `Target probe failed: ${r.detail}`, r.reachable);
+    } else {
+      const msg = errMsg(res.data, "Target probe failed");
+      $("px-test-result").textContent = msg;
+      toast(msg, false);
+    }
+  });
+
+  $("px-plain-header-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!currentProxy) return;
+    const f = e.target;
+    const name = f.name.value.trim();
+    const value = f.value.value.trim();
+    if (!name) return;
+    const next = { ...(currentProxy.forwarded_headers || {}), [name]: value };
+    const res = await api.patch(`/api/v1/proxies/${encodeURIComponent(currentProxy.id)}`, { forwarded_headers: next }, api.csrf);
+    toast(res.ok ? `Saved header ${name}` : errMsg(res.data, "Failed to save header"), res.ok);
+    if (res.ok && res.data.proxy) {
+      f.reset();
+      renderProxyDetail(res.data.proxy);
+    }
+  });
+
+  $("px-secret-header-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!currentProxy) return;
+    const f = e.target;
+    const name = f.name.value.trim();
+    const value = f.value.value;
+    if (!name || !value) return;
+    const res = await api.patch(`/api/v1/proxies/${encodeURIComponent(currentProxy.id)}`, { set_secret_headers: { [name]: value } }, api.csrf);
+    toast(res.ok ? `Encrypted secret header ${name} stored` : errMsg(res.data, "Failed to store secret header"), res.ok);
+    if (res.ok && res.data.proxy) {
+      f.reset();
+      renderProxyDetail(res.data.proxy);
+    }
+  });
+
+  $("px-auth-add-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const f = e.target;
+    const method = f.method.value;
+    const applies_to = f.applies_to.value;
+    const existing = currentProxyAuthMethods.find((m) => m.method === method);
+    if (existing) {
+      existing.applies_to = applies_to;
+      existing.enabled = true;
+    } else {
+      currentProxyAuthMethods.push({ method, applies_to, enabled: true });
+    }
+    renderProxyAuthMethods();
+  });
+  $("px-btn-save-auth").addEventListener("click", async () => {
+    if (!currentProxy) return;
+    const res = await api.put(`/api/v1/proxies/${encodeURIComponent(currentProxy.id)}/auth`, { methods: currentProxyAuthMethods }, api.csrf);
+    toast(res.ok ? "Proxy auth policy saved" : errMsg(res.data, "Failed to save auth policy"), res.ok);
+    if (res.ok) await openProxy(currentProxy.id, "auth", false);
+  });
+
+  $("px-token-create-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!currentProxy) return;
+    const daysRaw = e.target.expires_in_days.value.trim();
+    const body = daysRaw ? { expires_in_days: Number(daysRaw) } : {};
+    const res = await api.post(`/api/v1/proxies/${encodeURIComponent(currentProxy.id)}/tokens`, body, api.csrf);
+    if (res.ok && res.data && res.data.plaintext) {
+      $("px-new-token-value").textContent = res.data.plaintext;
+      $("px-new-token-box").hidden = false;
+      e.target.reset();
+      toast("Proxy token generated", true);
+      loadProxyTokens(currentProxy.id);
+    } else {
+      toast(errMsg(res.data, "Failed to generate token"), false);
+    }
+  });
+  $("px-btn-copy-token").addEventListener("click", async () => {
+    const val = $("px-new-token-value").textContent;
+    if (!val) return;
+    try {
+      await navigator.clipboard.writeText(val);
+      toast("Token copied", true);
+    } catch {
+      toast("Failed to copy token", false);
+    }
+  });
+
+  $("px-oauth-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!currentProxy) return;
+    const f = e.target;
+    const scopes = f.scopes.value.trim().split(/[\s,]+/).filter(Boolean);
+    const body = {
+      issuer: f.issuer.value.trim(),
+      client_id: f.client_id.value.trim() || null,
+      audience: f.audience.value.trim() || null,
+      resource: f.resource.value.trim() || null,
+      scopes,
+    };
+    const res = await api.put(`/api/v1/proxies/${encodeURIComponent(currentProxy.id)}/oauth`, body, api.csrf);
+    toast(res.ok ? "Proxy OAuth saved" : errMsg(res.data, "Failed to save OAuth"), res.ok);
+    if (res.ok) await openProxy(currentProxy.id, "auth", false);
+  });
+  $("px-btn-delete-oauth").addEventListener("click", async () => {
+    if (!currentProxy) return;
+    const res = await api.del(`/api/v1/proxies/${encodeURIComponent(currentProxy.id)}/oauth`, api.csrf);
+    toast(res.ok ? "Proxy OAuth removed" : errMsg(res.data, "Failed to remove OAuth"), res.ok);
+    if (res.ok) await openProxy(currentProxy.id, "auth", false);
+  });
+
+  $("px-btn-refresh-traces").addEventListener("click", () => currentProxy && loadProxyTraces(currentProxy.id));
+  $("px-btn-clear-traces").addEventListener("click", async () => {
+    if (!currentProxy) return;
+    const res = await api.del(`/api/v1/proxies/${encodeURIComponent(currentProxy.id)}/requests`, api.csrf);
+    toast(res.ok ? "Traces cleared" : errMsg(res.data, "Failed to clear traces"), res.ok);
+    if (res.ok) loadProxyTraces(currentProxy.id);
+  });
+
+  $("px-delete-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!currentProxy) return;
+    const typed = e.target.confirm_slug.value.trim();
+    if (typed !== currentProxy.slug) {
+      toast(`Type "${currentProxy.slug}" to confirm deletion`, false);
+      return;
+    }
+    const res = await api.del(`/api/v1/proxies/${encodeURIComponent(currentProxy.id)}`, api.csrf);
+    if (res.ok) {
+      toast(`Proxy "${currentProxy.title}" deleted`, true);
+      e.target.reset();
+      selectedProxyId = null;
+      currentProxy = null;
+      navigate("proxy-hub");
+      await loadProxyHub();
+    } else {
+      toast(errMsg(res.data, "Failed to delete proxy"), false);
+    }
   });
 
   // Folder Picker & Reset Port

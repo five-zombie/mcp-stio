@@ -199,61 +199,443 @@
         </div>
       </section>
 
-      <!-- =================== PAGE: MCP PROXY HUB ======================= -->
+      <!-- =================== PAGE: STANDALONE MCP PROXY HUB ============ -->
       <section id="page-proxy-hub" class="page" hidden>
         <header class="page-head">
           <div>
             <h1>MCP Proxy Gateway</h1>
-            <p class="muted">Manage MCP upstream connections in one place without opening each workspace's settings.</p>
+            <p class="muted">Standalone transparent MCP reverse proxies for Serena, Tessel MCP, or any local/remote MCP server — independent of Workspaces.</p>
           </div>
-          <div class="proxy-ws-select">
-            <label class="inline-label">
-              <span>Target workspace</span>
-              <select id="proxy-hub-ws"></select>
-            </label>
+          <button id="btn-open-new-proxy" type="button" class="btn btn-primary">
+            <span class="ico" data-icon="plus"></span>
+            <span>New Proxy</span>
+          </button>
+        </header>
+
+        <div class="table-card">
+          <div class="table-head-bar">
+            <span class="table-title">Proxy Instances</span>
+            <span id="proxy-summary-text" class="muted xs"></span>
+          </div>
+          <div id="proxy-list" class="ws-rows"></div>
+          <div id="proxy-empty" class="empty-state" hidden>
+            <span class="empty-ico" data-icon="plug"></span>
+            <h3>No standalone proxies yet</h3>
+            <p class="muted">Click <strong>+ New Proxy</strong> to create a transparent MCP proxy for Serena or any MCP server.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- =================== PAGE: PROXY INSTANCE DETAIL =============== -->
+      <section id="page-proxy-detail" class="page" hidden>
+        <div class="breadcrumb-row">
+          <button id="btn-back-proxy" type="button" class="btn btn-ghost btn-sm">
+            <span class="ico" data-icon="arrow-left"></span>
+            <span>Proxy Hub</span>
+          </button>
+          <span class="muted xs">/</span>
+          <span id="px-crumb-name" class="xs"></span>
+          <div class="breadcrumb-right">
+            <a id="px-open-new-tab" class="btn btn-ghost btn-sm" target="_blank" rel="noopener">
+              <span class="ico" data-icon="external"></span>
+              <span>New Tab</span>
+            </a>
+          </div>
+        </div>
+
+        <header class="ws-hero">
+          <div class="ws-hero-info">
+            <div class="ws-hero-title-row">
+              <span id="px-detail-dot" class="dot dot-idle"></span>
+              <h1 id="px-detail-title">Proxy</h1>
+              <span id="px-detail-status-badge" class="badge badge-slate">stopped</span>
+            </div>
+            <div class="ws-hero-meta">
+              <button id="px-copy-id" type="button" class="meta-chip" title="Copy Proxy ID">
+                <span class="muted">ID:</span>
+                <code id="px-detail-id">-</code>
+                <span class="ico" data-icon="copy"></span>
+              </button>
+              <span class="meta-item"><span class="ico" data-icon="terminal"></span><code id="px-detail-endpoint">-</code></span>
+              <span class="meta-item"><span class="ico" data-icon="plug"></span><code id="px-detail-target">(target not set)</code></span>
+              <span id="px-detail-pub-wrap" class="meta-item" hidden><span class="ico" data-icon="globe"></span><code id="px-detail-pub"></code></span>
+            </div>
+          </div>
+          <div class="ws-hero-actions">
+            <button id="px-btn-start" type="button" class="btn btn-emerald">
+              <span class="ico" data-icon="play"></span>
+              <span>Listen</span>
+            </button>
+            <button id="px-btn-restart" type="button" class="btn btn-secondary">
+              <span class="ico" data-icon="refresh"></span>
+              <span>Restart</span>
+            </button>
+            <button id="px-btn-stop" type="button" class="btn btn-danger-soft">
+              <span class="ico" data-icon="stop"></span>
+              <span>Stop</span>
+            </button>
           </div>
         </header>
 
-        <div class="panel-grid">
+        <div class="tabs" role="tablist">
+          <button type="button" class="tab is-active" data-proxy-tab="listener"><span class="ico" data-icon="sliders"></span><span>Listener</span></button>
+          <button type="button" class="tab" data-proxy-tab="network"><span class="ico" data-icon="globe"></span><span>Hostname, Tunnel &amp; CORS</span></button>
+          <button type="button" class="tab" data-proxy-tab="target"><span class="ico" data-icon="plug"></span><span>Target MCP &amp; Headers</span></button>
+          <button type="button" class="tab" data-proxy-tab="auth"><span class="ico" data-icon="key"></span><span>Auth &amp; Security</span></button>
+          <button type="button" class="tab tab-danger" data-proxy-tab="logs"><span class="ico" data-icon="terminal"></span><span>Logs &amp; Danger</span></button>
+        </div>
+
+        <!-- PROXY TAB 1: LISTENER -->
+        <div id="px-tab-listener" class="tab-panel">
           <article class="card">
             <div class="card-head">
-              <h2>Active Upstreams</h2>
-              <p class="muted xs">Upstream tools are exposed as <code>&lt;name&gt;.&lt;tool&gt;</code>.</p>
+              <h2>Listener Settings</h2>
+              <p class="muted xs">Configure bind host, locked listener port, and auto-start for this standalone proxy.</p>
             </div>
-            <ul id="hub-conn-list" class="item-list"></ul>
+            <form id="px-listener-form" class="form-stack">
+              <div class="form-row">
+                <label class="field">
+                  <span>Proxy Name</span>
+                  <input name="title" required>
+                </label>
+                <label class="field">
+                  <span>Description</span>
+                  <input name="description" placeholder="Short note (optional)">
+                </label>
+              </div>
+              <div class="form-row-3">
+                <label class="field">
+                  <span>Bind Host</span>
+                  <input name="host" required placeholder="loopback host">
+                </label>
+                <label class="field">
+                  <span>Listener Port (auto-locked when blank)</span>
+                  <div class="input-action">
+                    <input name="preferred_port" type="number" min="1024" max="65535" placeholder="auto">
+                    <button id="px-btn-reset-port" type="button" class="btn btn-secondary btn-sm">Reset Port</button>
+                  </div>
+                </label>
+                <div class="field">
+                  <span>Local Endpoint</span>
+                  <code id="px-listener-endpoint-box">-</code>
+                </div>
+              </div>
+              <div class="form-row">
+                <label class="checkbox-row">
+                  <input type="checkbox" name="auto_start">
+                  <span>Auto-start listener on boot</span>
+                </label>
+                <label class="checkbox-row">
+                  <input type="checkbox" name="enabled">
+                  <span>Proxy enabled</span>
+                </label>
+              </div>
+              <div class="form-actions">
+                <button type="submit" class="btn btn-primary">Save Listener Settings</button>
+              </div>
+            </form>
+          </article>
+        </div>
+
+        <!-- PROXY TAB 2: HOSTNAME, TUNNEL & CORS -->
+        <div id="px-tab-network" class="tab-panel" hidden>
+          <div class="panel-grid">
+            <article class="card">
+              <div class="card-head">
+                <h2>Hostname &amp; Tunnel</h2>
+                <p class="muted xs">Expose this proxy publicly via Cloudflare Tunnel or Custom Routing (Nginx/Caddy).</p>
+              </div>
+              <div id="px-tunnel-guard-warn" class="modal-warn-box" hidden>
+                Public tunnel with <strong>passthrough</strong> auth requires explicit confirmation that the target MCP server handles its own authentication, or enable Edge Auth (Bearer/OAuth) in Tab 4.
+              </div>
+              <form id="px-tunnel-form" class="form-stack">
+                <div class="form-row">
+                  <label class="field">
+                    <span>Tunnel Provider</span>
+                    <select name="provider">
+                      <option value="none">None (Local only)</option>
+                      <option value="cloudflare">Cloudflare Tunnel</option>
+                      <option value="external">Custom Routing (Nginx / Caddy)</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>Public Hostname</span>
+                    <input name="hostname" placeholder="proxy-hostname">
+                  </label>
+                </div>
+                <div class="form-row">
+                  <label class="field">
+                    <span>Tunnel ID (optional)</span>
+                    <input name="tunnel_id" placeholder="Cloudflare tunnel UUID">
+                  </label>
+                  <label class="field">
+                    <span>Cloudflare Tunnel Token (AEAD encrypted)</span>
+                    <input name="tunnel_token" type="password" placeholder="Leave blank to keep existing" autocomplete="off">
+                  </label>
+                </div>
+                <div class="form-row">
+                  <label class="checkbox-row">
+                    <input type="checkbox" name="clear_tunnel_token">
+                    <span>Clear stored tunnel token</span>
+                  </label>
+                  <label class="checkbox-row">
+                    <input type="checkbox" name="confirm_target_handles_auth">
+                    <span>Target MCP handles its own auth (required for public passthrough)</span>
+                  </label>
+                </div>
+                <div class="form-actions">
+                  <button type="submit" class="btn btn-primary">Save Tunnel</button>
+                  <button id="px-btn-tunnel-start" type="button" class="btn btn-emerald">Start Tunnel</button>
+                  <button id="px-btn-tunnel-stop" type="button" class="btn btn-danger-soft">Stop Tunnel</button>
+                  <button id="px-btn-tunnel-verify" type="button" class="btn btn-secondary">Verify DNS &amp; Health</button>
+                </div>
+              </form>
+              <p id="px-tunnel-status-line" class="muted xs"></p>
+            </article>
+
+            <article class="card">
+              <div class="card-head">
+                <h2>CORS Policy</h2>
+                <p class="muted xs">Automatically allows the active public hostname in <code>auto</code> mode.</p>
+              </div>
+              <form id="px-cors-form" class="form-stack">
+                <label class="field">
+                  <span>CORS Mode</span>
+                  <select name="mode">
+                    <option value="auto">auto (allow active tunnel origin)</option>
+                    <option value="allow_all">allow_all (*)</option>
+                    <option value="allowlist">allowlist (explicit origins)</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Allowed Origins (one per line, for allowlist mode)</span>
+                  <textarea name="origins" rows="4" placeholder="One origin per line"></textarea>
+                </label>
+                <div class="form-actions">
+                  <button type="submit" class="btn btn-primary">Save CORS</button>
+                </div>
+              </form>
+            </article>
+          </div>
+        </div>
+
+        <!-- PROXY TAB 3: TARGET MCP & HEADERS -->
+        <div id="px-tab-target" class="tab-panel" hidden>
+          <article class="card">
+            <div class="card-head">
+              <h2>Target MCP Server</h2>
+              <p class="muted xs">Traffic is forwarded transparently without rewriting <code>serverInfo</code> or tool names.</p>
+            </div>
+            <form id="px-target-form" class="form-stack">
+              <label class="field">
+                <span>Target MCP URL</span>
+                <input name="target_url" placeholder="Target MCP endpoint URL">
+              </label>
+              <div class="form-row-3">
+                <label class="field">
+                  <span>Transport</span>
+                  <select name="transport">
+                    <option value="streamable">streamable (HTTP Streamable)</option>
+                    <option value="sse">sse (HTTP + SSE)</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Timeout (ms)</span>
+                  <input name="timeout_ms" type="number" min="1000" max="300000" value="30000">
+                </label>
+                <label class="checkbox-row">
+                  <input type="checkbox" name="allow_localhost_target" checked>
+                  <span>Allow localhost target (metadata IPs stay blocked)</span>
+                </label>
+              </div>
+              <div class="form-actions">
+                <button type="submit" class="btn btn-primary">Save Target Settings</button>
+                <button id="px-btn-test-target" type="button" class="btn btn-secondary">
+                  <span class="ico" data-icon="activity"></span>
+                  <span>Test Target</span>
+                </button>
+              </div>
+            </form>
+            <p id="px-test-result" class="muted xs"></p>
+          </article>
+
+          <div class="panel-grid">
+            <article class="card">
+              <div class="card-head">
+                <h2>Forwarded Headers (Plain)</h2>
+                <p class="muted xs">Injected into every request forwarded to the target MCP server.</p>
+              </div>
+              <ul id="px-plain-headers-list" class="item-list"></ul>
+              <form id="px-plain-header-form" class="form-stack">
+                <div class="form-row">
+                  <label class="field">
+                    <span>Header Name</span>
+                    <input name="name" placeholder="X-Client-Name" required>
+                  </label>
+                  <label class="field">
+                    <span>Value</span>
+                    <input name="value" placeholder="mcp-studio" required>
+                  </label>
+                </div>
+                <div class="form-actions">
+                  <button type="submit" class="btn btn-secondary btn-sm">Add / Update Header</button>
+                </div>
+              </form>
+            </article>
+
+            <article class="card">
+              <div class="card-head">
+                <h2>Encrypted Secret Headers (AEAD)</h2>
+                <p class="muted xs">Stored encrypted in SQLite; values are masked and never returned by the API.</p>
+              </div>
+              <ul id="px-secret-headers-list" class="item-list"></ul>
+              <form id="px-secret-header-form" class="form-stack">
+                <div class="form-row">
+                  <label class="field">
+                    <span>Secret Header Name</span>
+                    <input name="name" placeholder="Authorization or X-API-Key" required>
+                  </label>
+                  <label class="field">
+                    <span>Secret Value</span>
+                    <input name="value" type="password" placeholder="••••••••" autocomplete="off" required>
+                  </label>
+                </div>
+                <div class="form-actions">
+                  <button type="submit" class="btn btn-primary btn-sm">Store Encrypted Header</button>
+                </div>
+              </form>
+            </article>
+          </div>
+        </div>
+
+        <!-- PROXY TAB 4: AUTH & SECURITY -->
+        <div id="px-tab-auth" class="tab-panel" hidden>
+          <article class="card">
+            <div class="card-head">
+              <h2>Edge Auth Policy (Multi-Auth)</h2>
+              <p class="muted xs">Default is <strong>passthrough</strong> (target MCP handles auth). When Edge Auth (<code>bearer</code> / <code>oauth</code>) is active, client <code>Authorization</code> is stripped before forwarding.</p>
+            </div>
+            <ul id="px-auth-methods-list" class="item-list"></ul>
+            <form id="px-auth-add-form" class="form-row-3">
+              <label class="field">
+                <span>Add Auth Method</span>
+                <select name="method">
+                  <option value="passthrough">passthrough (No Edge Auth)</option>
+                  <option value="bearer">bearer (API Tokens mcs_*)</option>
+                  <option value="oauth">oauth (OAuth2 / OIDC + RFC 9728)</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Applies To</span>
+                <select name="applies_to">
+                  <option value="all">All (Local + Public)</option>
+                  <option value="local_only">Local Only</option>
+                  <option value="public_only">Public Only</option>
+                </select>
+              </label>
+              <div class="form-actions">
+                <button type="submit" class="btn btn-secondary btn-sm">
+                  <span class="ico" data-icon="plus"></span>
+                  <span>Add Auth</span>
+                </button>
+                <button id="px-btn-save-auth" type="button" class="btn btn-primary btn-sm">Save Auth Policy</button>
+              </div>
+            </form>
+          </article>
+
+          <div class="panel-grid">
+            <article class="card">
+              <div class="card-head">
+                <h2>Proxy Bearer Tokens (<code>mcs_*</code>)</h2>
+                <p class="muted xs">Used when <code>bearer</code> edge auth is enabled for this proxy.</p>
+              </div>
+              <form id="px-token-create-form" class="form-row">
+                <label class="field">
+                  <span>Expires in days (blank = never)</span>
+                  <input name="expires_in_days" type="number" min="1" max="3650" placeholder="90">
+                </label>
+                <div class="form-actions">
+                  <button type="submit" class="btn btn-primary btn-sm">
+                    <span class="ico" data-icon="key"></span>
+                    <span>Generate Token</span>
+                  </button>
+                </div>
+              </form>
+              <div id="px-new-token-box" class="modal-warn-box" hidden>
+                <span class="xs">Copy this token now (shown once): </span>
+                <code id="px-new-token-value"></code>
+                <button id="px-btn-copy-token" type="button" class="btn btn-ghost btn-sm">Copy</button>
+              </div>
+              <ul id="px-tokens-list" class="item-list"></ul>
+            </article>
+
+            <article class="card">
+              <div class="card-head">
+                <h2>OAuth2 / OIDC Provider (RFC 9728)</h2>
+                <p class="muted xs">Configure external IdP issuer &amp; scopes for Edge OAuth validation.</p>
+              </div>
+              <form id="px-oauth-form" class="form-stack">
+                <label class="field">
+                  <span>Issuer URL</span>
+                  <input name="issuer" placeholder="OIDC issuer URL" required>
+                </label>
+                <div class="form-row">
+                  <label class="field">
+                    <span>Client ID (optional)</span>
+                    <input name="client_id" placeholder="client-id">
+                  </label>
+                  <label class="field">
+                    <span>Audience (optional)</span>
+                    <input name="audience" placeholder="mcp-proxy">
+                  </label>
+                </div>
+                <div class="form-row">
+                  <label class="field">
+                    <span>Scopes (space-separated)</span>
+                    <input name="scopes" placeholder="mcp:use">
+                  </label>
+                  <label class="field">
+                    <span>Resource Override (optional)</span>
+                    <input name="resource" placeholder="Protected resource URL">
+                  </label>
+                </div>
+                <div class="form-actions">
+                  <button type="submit" class="btn btn-primary btn-sm">Save OAuth</button>
+                  <button id="px-btn-delete-oauth" type="button" class="btn btn-danger-soft btn-sm">Remove OAuth</button>
+                </div>
+              </form>
+            </article>
+          </div>
+        </div>
+
+        <!-- PROXY TAB 5: LOGS & DANGER -->
+        <div id="px-tab-logs" class="tab-panel" hidden>
+          <article class="card">
+            <div class="card-head">
+              <h2>Request Trace Inspector</h2>
+              <p class="muted xs">Recent HTTP requests forwarded through this proxy (sensitive headers are masked).</p>
+            </div>
+            <div class="form-actions">
+              <button id="px-btn-refresh-traces" type="button" class="btn btn-secondary btn-sm">Refresh Traces</button>
+              <button id="px-btn-clear-traces" type="button" class="btn btn-ghost btn-sm">Clear Traces</button>
+            </div>
+            <ul id="px-traces-list" class="item-list"></ul>
           </article>
 
           <article class="card">
             <div class="card-head">
-              <h2>Add MCP Upstream</h2>
-              <p class="muted xs">Connect an external MCP server to the selected workspace.</p>
+              <h2>Danger Zone — Delete Proxy</h2>
+              <p class="muted xs">Stops listener and tunnel, clears traces, and permanently deletes this proxy and its AEAD secrets.</p>
             </div>
-            <form id="hub-conn-form" class="form-stack">
-              <div class="form-row">
-                <label class="field">
-                  <span>Namespace Name</span>
-                  <input name="name" placeholder="github" required>
-                </label>
-                <label class="field">
-                  <span>Transport</span>
-                  <select name="transport">
-                    <option value="streamable">streamable</option>
-                    <option value="sse">sse</option>
-                  </select>
-                </label>
-              </div>
+            <form id="px-delete-form" class="form-row">
               <label class="field">
-                <span>Endpoint URL</span>
-                <input name="url" placeholder="https://mcp.example.com/mcp" required>
-              </label>
-              <label class="field">
-                <span>Bearer Token (optional)</span>
-                <input name="bearer_token" type="password" placeholder="••••••••">
+                <span>Type proxy slug to confirm</span>
+                <input name="confirm_slug" placeholder="proxy-slug" autocomplete="off" required>
               </label>
               <div class="form-actions">
-                <button type="submit" class="btn btn-primary">
-                  <span class="ico" data-icon="plus"></span>
-                  <span>Add Upstream</span>
+                <button type="submit" class="btn btn-danger">
+                  <span class="ico" data-icon="trash"></span>
+                  <span>Delete Proxy</span>
                 </button>
               </div>
             </form>
@@ -1511,6 +1893,38 @@
           <button id="btn-confirm-restart" type="submit" class="btn btn-primary" disabled>
             <span class="ico" data-icon="refresh"></span>
             <span>Restart Listener</span>
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Create New Standalone Proxy (progressive disclosure) -->
+  <div id="modal-new-proxy" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-new-proxy-title">
+      <div class="modal-head">
+        <div>
+          <h2 id="modal-new-proxy-title">New Standalone Proxy</h2>
+          <p class="muted xs">Give your proxy a name to create it, then configure listener, target, tunnel, and auth inside.</p>
+        </div>
+        <button id="btn-close-new-proxy" type="button" class="btn btn-ghost btn-icon" aria-label="Close">
+          <span class="ico" data-icon="x"></span>
+        </button>
+      </div>
+      <form id="proxy-create-form" class="form-stack">
+        <label class="field">
+          <span>Proxy Name</span>
+          <input name="title" required placeholder="e.g. Serena Local, Tessel MCP" autocomplete="off">
+        </label>
+        <label class="field">
+          <span>Target MCP URL (optional — can be set later)</span>
+          <input name="target_url" placeholder="Target MCP endpoint URL" autocomplete="off">
+        </label>
+        <div class="modal-foot">
+          <button id="btn-cancel-new-proxy" type="button" class="btn btn-ghost">Cancel</button>
+          <button type="submit" class="btn btn-primary">
+            <span class="ico" data-icon="plus"></span>
+            <span>Create Proxy</span>
           </button>
         </div>
       </form>
