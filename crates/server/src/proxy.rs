@@ -623,7 +623,7 @@ fn persist_runtime(
     now_ms: i64,
 ) {
     let db = mcp_studio_core::lock(&state.runtime.db);
-    let _ = upstreams::upsert_runtime(
+    if let Err(err) = upstreams::upsert_runtime(
         db.conn(),
         &UpstreamRuntime {
             connection_id: connection_id.to_string(),
@@ -633,7 +633,21 @@ fn persist_runtime(
             last_error: last_error.map(|s| s.chars().take(256).collect()),
             updated_at: now_ms,
         },
-    );
+    ) {
+        state
+            .runtime
+            .metrics
+            .persist_errors
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        state.control.logger.error(
+            "failed to persist upstream runtime status",
+            &[
+                crate::logging::field("connection_id", connection_id),
+                crate::logging::field("status", status),
+                crate::logging::field("error", &err.to_string()),
+            ],
+        );
+    }
 }
 
 /// Send a JSON-RPC request to the upstream with full SSRF enforcement (T-6.9):

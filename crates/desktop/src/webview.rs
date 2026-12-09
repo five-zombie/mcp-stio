@@ -74,7 +74,11 @@ pub fn run(cfg: DesktopConfig, supervisor: InProcessSupervisor) -> Result<(), St
             }
             match crate::navigation::NavigationPolicy::evaluate_external(&target_url) {
                 NavigationDecision::OpenExternalBrowser(ext) => {
-                    let _ = open_in_os_browser(&ext);
+                    if let Err(e) = open_in_os_browser(&ext) {
+                        eprintln!(
+                            "mcp-studio-desktop: failed to open external URL in browser: {e}"
+                        );
+                    }
                     false
                 }
                 NavigationDecision::Deny(_) => false,
@@ -87,13 +91,21 @@ pub fn run(cfg: DesktopConfig, supervisor: InProcessSupervisor) -> Result<(), St
     let tray_menu = Menu::new();
     for item in default_tray_menu() {
         let mi = MenuItem::with_id(item.id, item.label, true, None);
-        let _ = tray_menu.append(&mi);
+        tray_menu
+            .append(&mi)
+            .map_err(|e| format!("failed to append tray menu item '{}': {e}", item.id))?;
     }
-    let _tray_icon = TrayIconBuilder::new()
+    let _tray_icon = match TrayIconBuilder::new()
         .with_tooltip(&cfg.window_title)
         .with_menu(Box::new(tray_menu))
         .build()
-        .ok();
+    {
+        Ok(icon) => Some(icon),
+        Err(e) => {
+            eprintln!("mcp-studio-desktop: system tray icon unavailable: {e}");
+            None
+        }
+    };
 
     let menu_rx = MenuEvent::receiver();
 

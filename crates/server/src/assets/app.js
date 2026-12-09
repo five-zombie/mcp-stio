@@ -151,7 +151,21 @@ const api = {
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     let data = null;
-    try { data = await res.json(); } catch { /* 204 */ }
+    if (res.status !== 204 && res.status !== 205) {
+      const rawText = await res.text();
+      if (rawText.trim().length > 0) {
+        try {
+          data = JSON.parse(rawText);
+        } catch (err) {
+          console.warn("[api] failed to parse JSON response", {
+            method,
+            path,
+            status: res.status,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+    }
     return { status: res.status, ok: res.ok, data };
   },
   get(p) { return this.req("GET", p); },
@@ -4387,41 +4401,47 @@ function startLiveStream() {
   $("live-mode").textContent = "SSE Live";
   $("nav-live-dot").className = "dot dot-running";
   liveSource = new EventSource("/api/v1/events", { withCredentials: true });
+  const handleSseEvent = (eventName, e, handler) => {
+    try {
+      handler(JSON.parse(e.data));
+    } catch (err) {
+      console.warn("[sse] failed to process live event", {
+        event: eventName,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
   const onData = (e) => {
-    try { renderLiveSnapshot(JSON.parse(e.data)); } catch { /* ignore */ }
+    handleSseEvent(e.type || "snapshot", e, (payload) => renderLiveSnapshot(payload));
   };
   liveSource.addEventListener("status", onData);
   liveSource.addEventListener("metric", onData);
   liveSource.addEventListener("ticket.note_added", (e) => {
-    try {
-      const ev = JSON.parse(e.data);
+    handleSseEvent("ticket.note_added", e, (ev) => {
       if (currentWs && ev.workspace_id === currentWs.id) {
         loadTickets();
       }
-    } catch { /* ignore */ }
+    });
   });
   const onTicketSse = (e) => {
-    try {
-      const ev = JSON.parse(e.data);
+    handleSseEvent(e.type || "ticket", e, (ev) => {
       if (currentWs && ev.workspace_id === currentWs.id) {
         loadTickets();
       }
-    } catch { /* ignore */ }
+    });
   };
   liveSource.addEventListener("ticket.requested", onTicketSse);
   liveSource.addEventListener("ticket.emergency", onTicketSse);
   liveSource.addEventListener("ticket.updated", onTicketSse);
   liveSource.addEventListener("plan.updated", (e) => {
-    try {
-      const ev = JSON.parse(e.data);
+    handleSseEvent("plan.updated", e, (ev) => {
       if (currentWs && ev.workspace_id === currentWs.id) {
         loadPlans();
       }
-    } catch { /* ignore */ }
+    });
   });
   liveSource.addEventListener("workspace.trace", (e) => {
-    try {
-      const ev = JSON.parse(e.data);
+    handleSseEvent("workspace.trace", e, (ev) => {
       if (!wsListening || !currentWs || ev.workspace_id !== currentWs.id || !ev.trace) return;
       wsRequestTraces = [ev.trace, ...wsRequestTraces.filter((t) => t.id !== ev.trace.id)].slice(
         0,
@@ -4432,24 +4452,22 @@ function startLiveStream() {
       }
       renderTraceList();
       renderTraceInspector(wsRequestTraces.find((t) => t.id === selectedTraceId) || null);
-    } catch { /* ignore */ }
+    });
   });
   liveSource.addEventListener("workspace.log", (e) => {
-    try {
-      const ev = JSON.parse(e.data);
+    handleSseEvent("workspace.log", e, (ev) => {
       if (!wsListening || !currentWs || ev.workspace_id !== currentWs.id || !ev.entry) return;
       wsLogEntries = [ev.entry, ...wsLogEntries].slice(0, 200);
       renderWsLogs();
-    } catch { /* ignore */ }
+    });
   });
   liveSource.addEventListener("workspace.session_updated", (e) => {
-    try {
-      const ev = JSON.parse(e.data);
+    handleSseEvent("workspace.session_updated", e, (ev) => {
       refreshWorkspaces();
       if (currentWs && ev.workspace_id === currentWs.id) {
         loadWsSessions();
       }
-    } catch { /* ignore */ }
+    });
   });
   liveSource.onerror = () => {
     if (liveSource) { liveSource.close(); liveSource = null; }

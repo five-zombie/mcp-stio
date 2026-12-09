@@ -1339,8 +1339,15 @@ fn authenticate_token_client(
         {
             return Err(oauth_invalid_client("client authentication failed"));
         }
-        // Best-effort `last_used_at` timestamp update; client authentication already succeeded.
-        let _ = repo::touch_dynamic_client(conn.conn(), workspace_id, expected_client_id, now);
+        repo::touch_dynamic_client(conn.conn(), workspace_id, expected_client_id, now).map_err(
+            |err| {
+                oauth_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    &format!("failed to update OAuth client activity: {err}"),
+                )
+            },
+        )?;
     }
 
     Ok(())
@@ -1586,13 +1593,19 @@ pub async fn token_endpoint(
                     }
                     Ok(repo::RefreshTokenLookup::ReplayRevoked) => {
                         // Replay outside grace window: revoke remaining active tokens in the client family.
-                        let _ = repo::consume_refresh_token(
+                        if let Err(err) = repo::consume_refresh_token(
                             conn.conn(),
                             &workspace_id,
                             raw_rt,
                             now,
                             &state.runtime.token_pepper,
-                        );
+                        ) {
+                            return oauth_error(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "server_error",
+                                &format!("failed to consume replayed refresh token: {err}"),
+                            );
+                        }
                         return oauth_error(
                             StatusCode::BAD_REQUEST,
                             "invalid_grant",
@@ -2012,7 +2025,15 @@ fn authenticate_proxy_token_client(
         {
             return Err(oauth_invalid_client("client authentication failed"));
         }
-        let _ = proxy_repo::touch_dynamic_client(conn.conn(), proxy_id, expected_client_id, now);
+        proxy_repo::touch_dynamic_client(conn.conn(), proxy_id, expected_client_id, now).map_err(
+            |err| {
+                oauth_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    &format!("failed to update proxy OAuth client activity: {err}"),
+                )
+            },
+        )?;
     }
     Ok(())
 }

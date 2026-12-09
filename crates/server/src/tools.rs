@@ -2033,7 +2033,7 @@ impl ToolRuntime {
                 )
                 .map_err(fail)?;
                 // Release any active ticket locks held by this ticket (D28).
-                let _ = repo::release_ticket_locks(conn, workspace_id, &tid);
+                repo::release_ticket_locks(conn, workspace_id, &tid).map_err(fail)?;
                 Ok(json!({ "ticket_id": t.id, "state": t.state }))
             }
             "ticket.update" => {
@@ -3133,12 +3133,8 @@ impl ToolRuntime {
                 && exp <= now
             {
                 // Expire immediately to `pending` + cascade to references/dependents.
-                let _ = repo::expire_virtual_session_to_pending(
-                    conn.conn(),
-                    workspace_id,
-                    ticket_id,
-                    now,
-                );
+                repo::expire_virtual_session_to_pending(conn.conn(), workspace_id, ticket_id, now)
+                    .map_err(fail)?;
                 true
             } else {
                 let st = domain::TicketState::parse(&ticket.state)
@@ -3163,10 +3159,17 @@ impl ToolRuntime {
                 if let Some(exp) = ticket.claim_expires_at {
                     let target_exp = now.saturating_add(domain::DEFAULT_VIRTUAL_SESSION_TTL_MS);
                     if target_exp > exp {
-                        let _ = conn.conn().execute(
-                            "UPDATE tickets SET claim_expires_at = ?1, updated_at = ?2 WHERE workspace_id = ?3 AND id = ?4",
-                            params![target_exp, now, workspace_id, ticket_id],
-                        );
+                        conn.conn()
+                            .execute(
+                                "UPDATE tickets SET claim_expires_at = ?1, updated_at = ?2 WHERE workspace_id = ?3 AND id = ?4",
+                                params![target_exp, now, workspace_id, ticket_id],
+                            )
+                            .map_err(|e| {
+                                ToolFailure::new(
+                                    "db_error",
+                                    format!("failed to renew virtual session lease: {e}"),
+                                )
+                            })?;
                     }
                 }
                 false
@@ -3491,12 +3494,18 @@ impl ToolRuntime {
 
             let revert_prov_id = {
                 let conn = mcp_studio_core::lock(&self.db);
-                let _ = mcp_studio_storage::edit_provenance::mark_reverted(
+                mcp_studio_storage::edit_provenance::mark_reverted(
                     conn.conn(),
                     workspace_id,
                     edit_id,
                     now,
-                );
+                )
+                .map_err(|e| {
+                    ToolFailure::new(
+                        "db_error",
+                        format!("failed to mark edit provenance reverted: {e}"),
+                    )
+                })?;
                 let rev_id = mcp_studio_storage::edit_provenance::record_entry(
                     conn.conn(),
                     workspace_id,
@@ -3510,28 +3519,70 @@ impl ToolRuntime {
                     &unified_diff,
                     now,
                 )
-                .ok();
+                .map_err(|e| {
+                    ToolFailure::new(
+                        "db_error",
+                        format!("failed to record revert edit provenance: {e}"),
+                    )
+                })?;
                 let abs = proj_dir.join(&entry.path);
                 if abs.exists() {
-                    if let Ok(content) = std::fs::read_to_string(&abs) {
-                        let mtime = mcp_studio_storage::symbol_index::file_mtime_ms(&abs);
-                        let _ = mcp_studio_storage::symbol_index::reindex_file(
-                            conn.conn(),
-                            workspace_id,
-                            &entry.path,
-                            &content,
-                            mtime,
-                            now,
-                        );
+                    match std::fs::read_to_string(&abs) {
+                        Ok(content) => {
+                            let mtime = mcp_studio_storage::symbol_index::file_mtime_ms(&abs);
+                            if let Err(e) = mcp_studio_storage::symbol_index::reindex_file(
+                                conn.conn(),
+                                workspace_id,
+                                &entry.path,
+                                &content,
+                                mtime,
+                                now,
+                            ) {
+                                self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                                eprintln!(
+                                    "{}",
+                                    json!({
+                                        "level": "warn",
+                                        "msg": "failed to reindex file after edit.revert",
+                                        "workspace_id": workspace_id,
+                                        "path": entry.path,
+                                        "error": e.to_string(),
+                                    })
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                            eprintln!(
+                                "{}",
+                                json!({
+                                    "level": "warn",
+                                    "msg": "failed to read reverted file for symbol reindex",
+                                    "workspace_id": workspace_id,
+                                    "path": entry.path,
+                                    "error": e.to_string(),
+                                })
+                            );
+                        }
                     }
-                } else {
-                    let _ = mcp_studio_storage::symbol_index::remove_file(
-                        conn.conn(),
-                        workspace_id,
-                        &entry.path,
+                } else if let Err(e) = mcp_studio_storage::symbol_index::remove_file(
+                    conn.conn(),
+                    workspace_id,
+                    &entry.path,
+                ) {
+                    self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                    eprintln!(
+                        "{}",
+                        json!({
+                            "level": "warn",
+                            "msg": "failed to remove deleted file from symbol index after edit.revert",
+                            "workspace_id": workspace_id,
+                            "path": entry.path,
+                            "error": e.to_string(),
+                        })
                     );
                 }
-                rev_id
+                Some(rev_id)
             };
 
             return Ok(json!({
@@ -5064,14 +5115,26 @@ impl ToolRuntime {
         {
             let mtime = mcp_studio_storage::symbol_index::file_mtime_ms(&target_path);
             let conn = mcp_studio_core::lock(&self.db);
-            let _ = mcp_studio_storage::symbol_index::reindex_file(
+            if let Err(e) = mcp_studio_storage::symbol_index::reindex_file(
                 conn.conn(),
                 workspace_id,
                 rel_path,
                 &source_text,
                 mtime,
                 now,
-            );
+            ) {
+                self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                eprintln!(
+                    "{}",
+                    json!({
+                        "level": "warn",
+                        "msg": "failed to refresh symbol index on read query",
+                        "workspace_id": workspace_id,
+                        "path": rel_path,
+                        "error": e.to_string(),
+                    })
+                );
+            }
         }
 
         let mode = mcp_studio_ast_engine::SymbolSourceMode::parse(&mode_str).unwrap_or_default();
@@ -5572,8 +5635,8 @@ impl ToolRuntime {
             .ok_or_else(|| ToolFailure::new("ticket_required", "ticket_id is required"))?;
 
         // Run janitor tick first so expired virtual sessions move to `pending` and freeze.
-        // Best-effort: commit checks ticket state directly right after.
-        let _ = self.run_janitor_tick(now);
+        self.run_janitor_tick(now)
+            .map_err(|e| ToolFailure::new("db_error", format!("janitor tick failed: {e}")))?;
 
         let excluded_pending = self.collect_pending_tickets_json(workspace_id);
 
@@ -5671,8 +5734,19 @@ impl ToolRuntime {
         let mut provenance_ids: Vec<i64> = Vec::with_capacity(committed_entries.len());
         {
             let conn = mcp_studio_core::lock(&self.db);
-            // Best-effort lock cleanup after atomic publish; ticket completion also releases locks.
-            let _ = repo::release_ticket_locks(conn.conn(), workspace_id, tid);
+            if let Err(e) = repo::release_ticket_locks(conn.conn(), workspace_id, tid) {
+                self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                eprintln!(
+                    "{}",
+                    json!({
+                        "level": "warn",
+                        "msg": "failed to release ticket locks after buffer.commit",
+                        "workspace_id": workspace_id,
+                        "ticket_id": tid,
+                        "error": e.to_string(),
+                    })
+                );
+            }
             for entry in &committed_entries {
                 match entry {
                     crate::virtual_editor::CommittedFileEntry::Published {
@@ -5715,15 +5789,27 @@ impl ToolRuntime {
                         let abs = proj_dir.join(path);
                         if let Ok(content) = std::fs::read_to_string(&abs) {
                             let mtime = mcp_studio_storage::symbol_index::file_mtime_ms(&abs);
-                            // Best-effort incremental symbol reindex after commit.
-                            let _ = mcp_studio_storage::symbol_index::reindex_file(
+                            if let Err(e) = mcp_studio_storage::symbol_index::reindex_file(
                                 conn.conn(),
                                 workspace_id,
                                 path,
                                 &content,
                                 mtime,
                                 now,
-                            );
+                            ) {
+                                self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                                eprintln!(
+                                    "{}",
+                                    json!({
+                                        "level": "warn",
+                                        "msg": "failed to reindex file after buffer.commit",
+                                        "workspace_id": workspace_id,
+                                        "ticket_id": tid,
+                                        "path": path,
+                                        "error": e.to_string(),
+                                    })
+                                );
+                            }
                         }
                     }
                     crate::virtual_editor::CommittedFileEntry::Deleted {
@@ -5762,12 +5848,24 @@ impl ToolRuntime {
                                 );
                             }
                         }
-                        // Best-effort removal of deleted file from symbol index.
-                        let _ = mcp_studio_storage::symbol_index::remove_file(
+                        if let Err(e) = mcp_studio_storage::symbol_index::remove_file(
                             conn.conn(),
                             workspace_id,
                             path,
-                        );
+                        ) {
+                            self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                            eprintln!(
+                                "{}",
+                                json!({
+                                    "level": "warn",
+                                    "msg": "failed to remove deleted file from symbol index after buffer.commit",
+                                    "workspace_id": workspace_id,
+                                    "ticket_id": tid,
+                                    "path": path,
+                                    "error": e.to_string(),
+                                })
+                            );
+                        }
                     }
                 }
             }
@@ -5860,7 +5958,8 @@ impl ToolRuntime {
         now: i64,
     ) -> Result<Value, ToolFailure> {
         // Expire overdue virtual sessions to `pending` and freeze them before merging (D28).
-        let _ = self.run_janitor_tick(now);
+        self.run_janitor_tick(now)
+            .map_err(|e| ToolFailure::new("db_error", format!("janitor tick failed: {e}")))?;
 
         let requested: Vec<String> = args
             .get("ticket_ids")
@@ -5924,8 +6023,19 @@ impl ToolRuntime {
             match commit_res {
                 Ok(entries) => {
                     let conn = mcp_studio_core::lock(&self.db);
-                    // Best-effort lock cleanup after atomic merge.
-                    let _ = repo::release_ticket_locks(conn.conn(), workspace_id, &tid);
+                    if let Err(e) = repo::release_ticket_locks(conn.conn(), workspace_id, &tid) {
+                        self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                        eprintln!(
+                            "{}",
+                            json!({
+                                "level": "warn",
+                                "msg": "failed to release ticket locks after buffer.merge_pending",
+                                "workspace_id": workspace_id,
+                                "ticket_id": tid,
+                                "error": e.to_string(),
+                            })
+                        );
+                    }
                     for entry in entries {
                         match entry {
                             crate::virtual_editor::CommittedFileEntry::Published {
@@ -5936,20 +6046,39 @@ impl ToolRuntime {
                                 before_content,
                                 unified_diff,
                             } => {
-                                let prov_id = mcp_studio_storage::edit_provenance::record_entry(
-                                    conn.conn(),
-                                    workspace_id,
-                                    &tid,
-                                    t.owner_agent.as_deref().unwrap_or(""),
-                                    &path,
-                                    "published",
-                                    &before_hash,
-                                    &after_hash,
-                                    &before_content,
-                                    &unified_diff,
-                                    now,
-                                )
-                                .ok();
+                                let prov_id =
+                                    match mcp_studio_storage::edit_provenance::record_entry(
+                                        conn.conn(),
+                                        workspace_id,
+                                        &tid,
+                                        t.owner_agent.as_deref().unwrap_or(""),
+                                        &path,
+                                        "published",
+                                        &before_hash,
+                                        &after_hash,
+                                        &before_content,
+                                        &unified_diff,
+                                        now,
+                                    ) {
+                                        Ok(id) => Some(id),
+                                        Err(e) => {
+                                            self.metrics
+                                                .persist_errors
+                                                .fetch_add(1, Ordering::Relaxed);
+                                            eprintln!(
+                                                "{}",
+                                                json!({
+                                                    "level": "warn",
+                                                    "msg": "failed to record edit_provenance on buffer.merge_pending",
+                                                    "workspace_id": workspace_id,
+                                                    "ticket_id": tid,
+                                                    "path": path,
+                                                    "error": e.to_string(),
+                                                })
+                                            );
+                                            None
+                                        }
+                                    };
                                 merged.push(json!({
                                     "ticket_id": tid,
                                     "op": "published",
@@ -5966,20 +6095,39 @@ impl ToolRuntime {
                                 unified_diff,
                             } => {
                                 let empty_hash = mcp_studio_core::editor::diff::sha256_bytes(&[]);
-                                let prov_id = mcp_studio_storage::edit_provenance::record_entry(
-                                    conn.conn(),
-                                    workspace_id,
-                                    &tid,
-                                    t.owner_agent.as_deref().unwrap_or(""),
-                                    &path,
-                                    "deleted",
-                                    &before_hash,
-                                    &empty_hash,
-                                    &before_content,
-                                    &unified_diff,
-                                    now,
-                                )
-                                .ok();
+                                let prov_id =
+                                    match mcp_studio_storage::edit_provenance::record_entry(
+                                        conn.conn(),
+                                        workspace_id,
+                                        &tid,
+                                        t.owner_agent.as_deref().unwrap_or(""),
+                                        &path,
+                                        "deleted",
+                                        &before_hash,
+                                        &empty_hash,
+                                        &before_content,
+                                        &unified_diff,
+                                        now,
+                                    ) {
+                                        Ok(id) => Some(id),
+                                        Err(e) => {
+                                            self.metrics
+                                                .persist_errors
+                                                .fetch_add(1, Ordering::Relaxed);
+                                            eprintln!(
+                                                "{}",
+                                                json!({
+                                                    "level": "warn",
+                                                    "msg": "failed to record delete edit_provenance on buffer.merge_pending",
+                                                    "workspace_id": workspace_id,
+                                                    "ticket_id": tid,
+                                                    "path": path,
+                                                    "error": e.to_string(),
+                                                })
+                                            );
+                                            None
+                                        }
+                                    };
                                 merged.push(json!({
                                     "ticket_id": tid,
                                     "op": "deleted",
@@ -8184,7 +8332,7 @@ Recorded automatically.
                                 .unwrap_or_else(|_| "{}".into())
                         )
                     };
-                    let _ = memories::write(
+                    memories::write(
                         conn.conn(),
                         workspace_id,
                         memories::SCOPE_PROJECT,
@@ -8192,7 +8340,13 @@ Recorded automatically.
                         &body,
                         false,
                         now,
-                    );
+                    )
+                    .map_err(|e| {
+                        ToolFailure::new(
+                            "db_error",
+                            format!("failed to persist onboarding memory: {e}"),
+                        )
+                    })?;
                 }
 
                 Ok(json!({

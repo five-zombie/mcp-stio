@@ -402,7 +402,7 @@ pub async fn workspaces_create(
         }
         if let Some(t) = tpl {
             if t.require_plan_approval {
-                let _ = workspaces::update(
+                workspaces::update(
                     conn.conn(),
                     &ws.id,
                     &workspaces::WorkspacePatch {
@@ -410,7 +410,8 @@ pub async fn workspaces_create(
                         ..Default::default()
                     },
                     now,
-                );
+                )
+                .map_err(map_ws_err)?;
                 ws.require_plan_approval = true;
             }
             if t.default_max_tool_calls_per_minute > 0 {
@@ -418,7 +419,8 @@ pub async fn workspaces_create(
                     max_tool_calls_per_minute: t.default_max_tool_calls_per_minute,
                     ..Default::default()
                 };
-                let _ = workspaces::set_quotas(conn.conn(), &ws.id, &q, now);
+                workspaces::set_quotas(conn.conn(), &ws.id, &q, now)
+                    .map_err(|e| map_ws_err(workspaces::WorkspaceError::Db(e.to_string())))?;
             }
         }
         let rt = workspaces::get_runtime(conn.conn(), &ws.id).ok().flatten();
