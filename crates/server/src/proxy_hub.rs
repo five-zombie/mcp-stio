@@ -455,7 +455,6 @@ impl ProxyHubSupervisor {
             .await
     }
 
-    #[allow(dead_code)]
     pub fn stop_all(&self, state: &SharedState, now: i64) {
         let ids: Vec<String> = {
             let g = mcp_studio_core::lock(&self.listeners);
@@ -820,7 +819,7 @@ pub(crate) fn proxy_resource_base(state: &AppState, proxy_id: &str) -> String {
         }
         return format!("http://{}", px.host);
     }
-    format!("http://{}", "127.0.0.1")
+    format!("http://{}", mcp_studio_core::DEFAULT_BIND_HOST)
 }
 
 pub fn proxy_protected_resource_metadata(

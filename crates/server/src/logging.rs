@@ -40,16 +40,10 @@ pub fn is_sensitive_key(k: &str) -> bool {
         || lower == "key"
 }
 
-// Variants U/B (and the static S) are used starting in F1 (queue/tool telemetry);
-// Phase 0 does not have them yet — this is not permanent dead code.
-#[allow(dead_code)]
 #[derive(Clone)]
 pub enum Value {
-    S(&'static str),
     SRef(String),
     I(i64),
-    U(u64),
-    B(bool),
 }
 
 #[derive(Clone)]
@@ -62,15 +56,6 @@ pub fn field(name: &'static str, v: &str) -> Field {
     Field {
         name,
         value: Value::SRef(v.to_string()),
-    }
-}
-
-// Prepared for static string fields without allocation; used across phases.
-#[allow(dead_code)]
-pub fn sfield(name: &'static str, v: &'static str) -> Field {
-    Field {
-        name,
-        value: Value::S(v),
     }
 }
 
@@ -297,10 +282,6 @@ impl Logger {
             push_quoted(&mut out, f.name);
             out.push(':');
             let raw_val = match &f.value {
-                Value::S(s) => {
-                    push_quoted(&mut out, s);
-                    (*s).to_string()
-                }
                 Value::SRef(s) => {
                     push_quoted(&mut out, s);
                     s.clone()
@@ -309,16 +290,6 @@ impl Logger {
                     let s = v.to_string();
                     out.push_str(&s);
                     s
-                }
-                Value::U(v) => {
-                    let s = v.to_string();
-                    out.push_str(&s);
-                    s
-                }
-                Value::B(v) => {
-                    let s = if *v { "true" } else { "false" };
-                    out.push_str(s);
-                    s.to_string()
                 }
             };
             let safe_val = if is_sensitive_key(f.name) {
@@ -402,9 +373,8 @@ fn extract_workspace_id(fields: &[Field]) -> Option<String> {
     for f in fields {
         if f.name == "workspace_id" {
             let val = match &f.value {
-                Value::S(s) => *s,
                 Value::SRef(s) => s.as_str(),
-                _ => continue,
+                Value::I(_) => continue,
             };
             let trimmed = val.trim();
             if !trimmed.is_empty() {

@@ -550,6 +550,11 @@ async fn run(cfg: config::Config, env: EnvLookup) {
         )
         .await
     };
+    let shutdown_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    state.control.proxy_hub.stop_all(&state, shutdown_ms);
     if let Err(e) = serve_result {
         logger.error("control plane stopped", &[field("error", &e.to_string())]);
         std::process::exit(2);

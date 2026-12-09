@@ -881,10 +881,19 @@ impl ToolRuntime {
             let rt = rt.clone();
             Box::pin(async move { rt.execute_sync(job).await })
         });
+        if self.queue.get().is_some() {
+            return;
+        }
         let q = Queue::start(QueueConfig::default(), executor);
-        // Only called once at startup; a failed set = a wiring bug, not a
-        // runtime condition — an empty queue will be obvious in tools/call.
-        let _ = self.queue.set(q);
+        if self.queue.set(q).is_err() {
+            eprintln!(
+                "{}",
+                json!({
+                    "level": "warn",
+                    "msg": "tool runtime queue was already initialized concurrently",
+                })
+            );
+        }
     }
 }
 

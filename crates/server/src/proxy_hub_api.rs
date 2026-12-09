@@ -351,7 +351,9 @@ pub async fn proxies_create(
                 slug: body.slug,
                 title: body.title,
                 description: body.description.unwrap_or_default(),
-                host: body.host.unwrap_or_else(|| "127.0.0.1".to_string()),
+                host: body
+                    .host
+                    .unwrap_or_else(|| mcp_studio_core::DEFAULT_BIND_HOST.to_string()),
                 preferred_port: body.preferred_port,
                 target_url: body.target_url.unwrap_or_default(),
                 transport: body.transport.unwrap_or_else(|| "streamable".to_string()),

@@ -37,39 +37,42 @@ pub fn run(cfg: DesktopConfig, supervisor: InProcessSupervisor) -> Result<(), St
     let sup_custom = sup.clone();
 
     let _webview = WebViewBuilder::new()
-        .with_url("mcpstudio://localhost/")
-        .with_custom_protocol("mcpstudio".into(), move |_webview_id, request| {
-            let uri = request.uri();
-            let path_and_query = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
-            let method = request.method().as_str();
-            let req_headers: Vec<(String, String)> = request
-                .headers()
-                .iter()
-                .filter_map(|(k, v)| {
-                    v.to_str()
-                        .ok()
-                        .map(|s| (k.as_str().to_string(), s.to_string()))
-                })
-                .collect();
-            let body = request.body().clone();
+        .with_url(crate::config::DESKTOP_START_URL)
+        .with_custom_protocol(
+            crate::config::DESKTOP_PROTOCOL_SCHEME.into(),
+            move |_webview_id, request| {
+                let uri = request.uri();
+                let path_and_query = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
+                let method = request.method().as_str();
+                let req_headers: Vec<(String, String)> = request
+                    .headers()
+                    .iter()
+                    .filter_map(|(k, v)| {
+                        v.to_str()
+                            .ok()
+                            .map(|s| (k.as_str().to_string(), s.to_string()))
+                    })
+                    .collect();
+                let body = request.body().clone();
 
-            let (status, headers, bytes) =
-                sup_custom.dispatch_blocking(path_and_query, method, &req_headers, body);
+                let (status, headers, bytes) =
+                    sup_custom.dispatch_blocking(path_and_query, method, &req_headers, body);
 
-            let mut resp_builder = axum::http::Response::builder().status(status.as_u16());
-            for (k, v) in headers.iter() {
-                resp_builder = resp_builder.header(k.as_str(), v.as_bytes());
-            }
-            resp_builder
-                .body(std::borrow::Cow::Owned(bytes))
-                .unwrap_or_else(|_| {
-                    axum::http::Response::new(std::borrow::Cow::Borrowed(
-                        b"internal error".as_slice(),
-                    ))
-                })
-        })
+                let mut resp_builder = axum::http::Response::builder().status(status.as_u16());
+                for (k, v) in headers.iter() {
+                    resp_builder = resp_builder.header(k.as_str(), v.as_bytes());
+                }
+                resp_builder
+                    .body(std::borrow::Cow::Owned(bytes))
+                    .unwrap_or_else(|_| {
+                        axum::http::Response::new(std::borrow::Cow::Borrowed(
+                            b"internal error".as_slice(),
+                        ))
+                    })
+            },
+        )
         .with_navigation_handler(move |target_url| {
-            if target_url.starts_with("mcpstudio://") {
+            if target_url.starts_with(&format!("{}://", crate::config::DESKTOP_PROTOCOL_SCHEME)) {
                 return true;
             }
             match crate::navigation::NavigationPolicy::evaluate_external(&target_url) {

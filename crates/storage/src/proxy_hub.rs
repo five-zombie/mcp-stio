@@ -347,7 +347,7 @@ pub fn create_proxy(
         )));
     }
     let host = if spec.host.trim().is_empty() {
-        "127.0.0.1".to_string()
+        mcp_studio_core::DEFAULT_BIND_HOST.to_string()
     } else {
         spec.host.trim().to_string()
     };

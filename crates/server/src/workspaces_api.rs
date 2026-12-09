@@ -206,7 +206,7 @@ pub struct CreateWorkspaceBody {
 }
 
 fn default_host() -> String {
-    "127.0.0.1".into()
+    mcp_studio_core::DEFAULT_BIND_HOST.into()
 }
 fn default_mcp_version() -> String {
     crate::VERSION.into()

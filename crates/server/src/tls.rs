@@ -49,7 +49,8 @@ pub fn build_tls_acceptor_from_pem(cert_pem: &[u8], key_pem: &[u8]) -> Result<Tl
     let key = PrivateKeyDer::from_pem_slice(key_pem)
         .map_err(|e| format!("failed to parse TLS private key PEM: {e}"))?;
 
-    // `ring` is already the project's crypto backend (zero OpenSSL / CMake dependency).
+    // `ring` is deliberately selected over `aws-lc-rs` to keep zero CMake/OpenSSL build dependencies;
+    // `rustls` marks `ring::default_provider` deprecated solely due to lack of post-quantum key exchange.
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut cfg = ServerConfig::builder_with_provider(provider)

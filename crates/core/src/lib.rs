@@ -17,6 +17,9 @@ pub mod tickets;
 
 use std::sync::{Mutex, MutexGuard};
 
+/// Default loopback bind host for Control Plane, Workspaces, and Proxy Hub listeners.
+pub const DEFAULT_BIND_HOST: &str = "127.0.0.1";
+
 /// Lock a Mutex with poison recovery (no `unwrap` — coding-rules).
 ///
 /// Another thread panicking must not take down the whole server: data inside

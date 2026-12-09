@@ -136,11 +136,16 @@ impl InProcessSupervisor {
             _ => Method::GET,
         };
 
+        let default_cfg = Config::default();
+        let inprocess_host = format!(
+            "{}:{}",
+            default_cfg.control_plane_host, default_cfg.control_plane_port
+        );
         let mut builder = Request::builder()
             .method(meth)
             .uri(uri_path)
-            .header("host", "127.0.0.1:8787")
-            .header("origin", "mcpstudio://localhost");
+            .header("host", inprocess_host)
+            .header("origin", crate::config::DESKTOP_ORIGIN);
 
         let mut has_content_type = false;
         for (name, value) in req_headers {

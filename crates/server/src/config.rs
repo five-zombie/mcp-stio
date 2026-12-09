@@ -130,7 +130,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
-            control_plane_host: "127.0.0.1".into(),
+            control_plane_host: mcp_studio_core::DEFAULT_BIND_HOST.into(),
             control_plane_port: 8787,
             data_dir: None,
             log_level: Level::Info,

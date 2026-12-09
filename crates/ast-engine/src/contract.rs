@@ -178,13 +178,6 @@ fn has_visibility(node: Node<'_>) -> bool {
         .any(|c| c.kind() == "visibility_modifier")
 }
 
-/// Canonical public surface for a Rust item node, or `None` when the kind has no
-/// contract (e.g. `const_item`).
-#[allow(dead_code)]
-pub(crate) fn canonical_signature(node: Node<'_>, source: &str) -> Option<String> {
-    canonical_signature_in(node, source, AstLanguage::Rust)
-}
-
 /// Canonical public surface for an item node in `lang`, or `None` when the kind
 /// has no public contract.
 pub(crate) fn canonical_signature_in(

@@ -6,6 +6,9 @@ use std::path::PathBuf;
 pub const DEFAULT_WINDOW_TITLE: &str = "MCP Studio";
 pub const DEFAULT_WINDOW_WIDTH: u32 = 1280;
 pub const DEFAULT_WINDOW_HEIGHT: u32 = 840;
+pub const DESKTOP_PROTOCOL_SCHEME: &str = "mcpstudio";
+pub const DESKTOP_ORIGIN: &str = "mcpstudio://localhost";
+pub const DESKTOP_START_URL: &str = "mcpstudio://localhost/";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigError {

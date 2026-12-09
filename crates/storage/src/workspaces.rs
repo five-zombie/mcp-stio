@@ -431,7 +431,7 @@ pub fn create(
         return Err(WorkspaceError::InvalidAuthMode);
     }
     let host = if spec.host.trim().is_empty() {
-        "127.0.0.1"
+        mcp_studio_core::DEFAULT_BIND_HOST
     } else {
         spec.host.trim()
     };

@@ -855,7 +855,7 @@ pub fn apply_replication(
                 EntityAction::Create => {
                     let ws_id = format!("ws-{}", crate::accounts::new_id());
                     let host = if ws_delta.host.trim().is_empty() {
-                        "127.0.0.1"
+                        mcp_studio_core::DEFAULT_BIND_HOST
                     } else {
                         ws_delta.host.trim()
                     };

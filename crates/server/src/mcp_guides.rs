@@ -180,7 +180,7 @@ Initial project profiling CANNOT be skipped on fresh projects. Interview the use
 3. **Hard Constraints & Non-Goals:** \"Are there any hard constraints or things explicitly out of scope (e.g., single binary, offline-first, specific stack)?\"\n\
 4. **Idea Optimization & Structure Proposal (AI-led checkpoint):** Challenge vague scope or over-engineering and propose simpler alternatives before locking.\n\
 5. **Stack Familiarity & Principles Constitution:** Confirm stack familiarity and priority-ordered engineering principles (`KISS`, `YAGNI`, `SRP`, etc.).\n\
-6. **Audit Cadence & Audit Skills (`https://github.com/rachmanzz/skills`):** Pick cadence (`every_change` | `every_n_turns` | `per_feature` | `per_release`) and optional audit skills.\n\
+6. **Audit Cadence & Audit Skills (`{default_audit_skills_repo}`):** Pick cadence (`every_change` | `every_n_turns` | `per_feature` | `per_release`) and optional audit skills.\n\
 7. **Definition of Done (DoD):** Pick `prototype`, `strict_dev`, or `custom` checklist.\n\
 Present the complete draft, ask the user to confirm accuracy and fill any gaps, then call `profile.set_project(..., user_confirmed=true, confidence_score=<80..100>)`.\n\n\
 ### Mode B — Existing Project (`project_mode == \"brownfield\"`): Study -> Ask Permission -> Verify & Confirm\n\
@@ -260,9 +260,13 @@ pub fn prompt_get_json(name: &str, arguments: Option<&Value>) -> Result<Value, S
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let rendered_body = spec.body.replace(
+        "{default_audit_skills_repo}",
+        mcp_studio_core::profile::DEFAULT_AUDIT_SKILLS_REPO,
+    );
     let text = match extra {
-        Some(ctx) => format!("{}\n\n---\nCurrent context: {ctx}", spec.body),
-        None => spec.body.to_string(),
+        Some(ctx) => format!("{rendered_body}\n\n---\nCurrent context: {ctx}"),
+        None => rendered_body,
     };
     Ok(json!({
         "description": spec.description,
@@ -439,9 +443,10 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
                 ),
                 (
                     "audit_skills_source",
-                    s(
-                        "Audit skill catalog URL (default https://github.com/rachmanzz/skills), 'local', or 'none'.",
-                    ),
+                    s(&format!(
+                        "Audit skill catalog URL (default {}), 'local', or 'none'.",
+                        mcp_studio_core::profile::DEFAULT_AUDIT_SKILLS_REPO
+                    )),
                 ),
                 (
                     "audit_skills",
