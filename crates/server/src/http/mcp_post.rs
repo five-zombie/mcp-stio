@@ -1,0 +1,900 @@
+//! Primary JSON-RPC `POST /mcp` handler: CORS, auth, session resolution,
+//! policy/quota enforcement, tool/prompt/resource dispatch, and notice piggybacking.
+
+use super::*;
+
+pub(super) async fn mcp_post_for(
+    State(state): State<SharedState>,
+    workspace_id: String,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    // Evaluate CORS for browser requests (when an Origin is present). Auth is still required afterwards.
+    let cors_decision = evaluate_workspace_cors(&state.runtime, &workspace_id, &headers, false);
+    if headers.contains_key("origin") && !cors_decision.allowed {
+        let origin = headers
+            .get("origin")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        log_mcp_route(
+            &state,
+            &workspace_id,
+            "POST",
+            "/mcp",
+            StatusCode::FORBIDDEN,
+            &format!("cors_denied origin={origin}"),
+        );
+        return apply_response_headers(
+            to_response(mcp::HandleResult::error(
+                403,
+                None,
+                -32001,
+                "origin not allowed by the workspace CORS policy",
+            )),
+            &cors_decision.headers,
+        );
+    }
+
+    if body.len() > state.max_body {
+        return apply_response_headers(
+            to_response(mcp::HandleResult::error(
+                413,
+                None,
+                -32600,
+                "payload too large",
+            )),
+            &cors_decision.headers,
+        );
+    }
+    if let Err(e) = mcp::check_content_type(&headers) {
+        let ct = headers
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        log_mcp_route(
+            &state,
+            &workspace_id,
+            "POST",
+            "/mcp",
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            &format!("bad_content_type={ct}"),
+        );
+        return apply_response_headers(to_response(e), &cors_decision.headers);
+    }
+
+    let now = now_ms();
+    let base = resource_base(&state, &workspace_id);
+    // Optional Cloudflare Access JWT edge validation (F17: T-17.3) — additional layer, never replaces workspace auth.
+    if let Err(d) =
+        auth::verify_cf_access_header_with_state(&state, &workspace_id, &headers, now).await
+    {
+        let st = StatusCode::from_u16(d.status).unwrap_or(StatusCode::UNAUTHORIZED);
+        log_mcp_route(
+            &state,
+            &workspace_id,
+            "POST",
+            "/mcp",
+            st,
+            &format!("cf_access_denied code={} msg={}", d.code, d.message),
+        );
+        return apply_response_headers(auth_denied(d), &cors_decision.headers);
+    }
+    // Auth before touching the core (F3c): all requests, including initialize.
+    let principal =
+        match auth::authenticate_with_state(&state, &workspace_id, &headers, now, &base).await {
+            AuthResult::Allowed(p) => p,
+            AuthResult::Denied(d) => {
+                let has_auth = headers.contains_key("authorization");
+                let st = StatusCode::from_u16(d.status).unwrap_or(StatusCode::UNAUTHORIZED);
+                log_mcp_route(
+                    &state,
+                    &workspace_id,
+                    "POST",
+                    "/mcp",
+                    st,
+                    &format!(
+                        "auth_denied code={} has_auth={} msg={}",
+                        d.code, has_auth, d.message
+                    ),
+                );
+                return apply_response_headers(auth_denied(d), &cors_decision.headers);
+            }
+        };
+    // Required inbound headers & response headers + per-workspace CORS (F3b/F5).
+    let (require_headers, mut response_headers) =
+        workspace_headers(&state.runtime, &principal.workspace_id);
+    response_headers.extend(cors_decision.headers);
+    if let Some(missing) = check_required_headers(&headers, &require_headers) {
+        return apply_response_headers(
+            to_response(mcp::HandleResult::error(
+                400,
+                None,
+                -32600,
+                &format!("required header missing: {missing}"),
+            )),
+            &response_headers,
+        );
+    }
+
+    let binding = format!(
+        "{}:{}:{:?}",
+        principal.workspace_id, principal.subject, principal.kind
+    );
+
+    let parsed = match mcp::parse(&body) {
+        Ok(p) => p,
+        Err(e) => return apply_response_headers(to_response(e), &response_headers),
+    };
+
+    let req_agent_id_header = headers
+        .get("x-agent-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let body_session = extract_body_session_id(&body);
+
+    // initialize: create an ephemeral transport session (`Mcp-Session-Id`) without persisting
+    // per-handshake rows in SQLite `mcp_sessions` (stateless clients like Gemini Web re-initialize
+    // before every tool call; persistent sessions are claimed via `session_id: string | null`).
+    if parsed.method == "initialize" {
+        if parsed.is_notification {
+            return apply_response_headers(
+                to_response(mcp::HandleResult::error(
+                    400,
+                    None,
+                    -32600,
+                    "initialize must have an id",
+                )),
+                &response_headers,
+            );
+        }
+        if let BodySessionId::Invalid(ref msg) = body_session {
+            return apply_response_headers(
+                to_response(mcp::HandleResult::error(
+                    400,
+                    parsed.req_id.as_ref(),
+                    -32602,
+                    msg,
+                )),
+                &response_headers,
+            );
+        }
+        let requested_protocol = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| {
+                v.get("params")
+                    .and_then(|p| p.get("protocolVersion"))
+                    .and_then(|pv| pv.as_str())
+                    .map(str::to_string)
+            });
+        let negotiated = mcp::negotiate_protocol_version(requested_protocol.as_deref());
+        let (name, title, ver, instr) = workspace_identity(&state.runtime, &principal.workspace_id);
+        if let BodySessionId::Uuid(ref uuid) = body_session {
+            if !is_active_persisted_session(&state, &principal.workspace_id, uuid, now) {
+                return apply_response_headers(
+                    to_response(mcp::HandleResult::error(
+                        400,
+                        parsed.req_id.as_ref(),
+                        -32602,
+                        &format!(
+                            "unknown or expired session_id '{uuid}'; pass session_id: null on your first tools/call to claim a server-issued session"
+                        ),
+                    )),
+                    &response_headers,
+                );
+            }
+            let agent_label = req_agent_id_header
+                .clone()
+                .unwrap_or_else(|| format!("session:{uuid}"));
+            maintain_body_uuid_session(&state, &principal.workspace_id, uuid, &agent_label, now);
+        }
+        let init_res = mcp::initialize_with_identity(
+            &state.sessions,
+            &name,
+            Some(&title),
+            &ver,
+            &instr,
+            requested_protocol.as_deref(),
+            now,
+            parsed.req_id.unwrap_or(serde_json::Value::Null),
+            &binding,
+        );
+        log_mcp_route(
+            &state,
+            &workspace_id,
+            "POST",
+            "/mcp",
+            StatusCode::OK,
+            &format!(
+                "rpc=initialize req_proto={} negotiated={}",
+                requested_protocol.as_deref().unwrap_or(""),
+                negotiated
+            ),
+        );
+        return apply_response_headers(to_response(init_res), &response_headers);
+    }
+
+    // notification (no id) → empty 202.
+    if parsed.is_notification {
+        log_mcp_route(
+            &state,
+            &workspace_id,
+            "POST",
+            "/mcp",
+            StatusCode::ACCEPTED,
+            &format!("notification={}", parsed.method),
+        );
+        return apply_response_headers(
+            to_response(mcp::HandleResult {
+                status: 202,
+                body: serde_json::json!({}),
+                session_id: None,
+            }),
+            &response_headers,
+        );
+    }
+
+    if parsed.method != "tools/call" {
+        match body_session {
+            BodySessionId::Invalid(ref msg) => {
+                return apply_response_headers(
+                    to_response(mcp::HandleResult::error(
+                        400,
+                        parsed.req_id.as_ref(),
+                        -32602,
+                        msg,
+                    )),
+                    &response_headers,
+                );
+            }
+            BodySessionId::Uuid(ref uuid) => {
+                if !is_active_persisted_session(&state, &principal.workspace_id, uuid, now) {
+                    return apply_response_headers(
+                        to_response(mcp::HandleResult::error(
+                            400,
+                            parsed.req_id.as_ref(),
+                            -32602,
+                            &format!(
+                                "unknown or expired session_id '{uuid}'; pass session_id: null on your first tools/call to claim a server-issued session"
+                            ),
+                        )),
+                        &response_headers,
+                    );
+                }
+                let agent_label = req_agent_id_header
+                    .clone()
+                    .unwrap_or_else(|| format!("session:{uuid}"));
+                maintain_body_uuid_session(
+                    &state,
+                    &principal.workspace_id,
+                    uuid,
+                    &agent_label,
+                    now,
+                );
+            }
+            BodySessionId::Missing | BodySessionId::Null => {
+                if let Err(e) = mcp::check_session(&state.sessions, &headers, now, &binding) {
+                    return apply_response_headers(to_response(e), &response_headers);
+                }
+            }
+        }
+    }
+
+    let resp = match parsed.method.as_str() {
+        "ping" => to_response(mcp::ping_result(parsed.req_id)),
+        "tools/list" => {
+            if let Err(d) = auth::check_scope(&principal, "tools:read") {
+                return apply_response_headers(auth_denied(d), &response_headers);
+            }
+            let mut list_val = tools::tools_list_json_filtered(
+                &state.runtime,
+                &principal.workspace_id,
+                &principal.scopes,
+            );
+            let upstream_tools = state.control.proxy.aggregated_tools_json(
+                &state,
+                &principal.workspace_id,
+                &principal.scopes,
+            );
+            if let Some(arr) = list_val.get_mut("tools").and_then(|v| v.as_array_mut()) {
+                arr.extend(upstream_tools);
+            }
+            to_response(mcp::HandleResult::ok(parsed.req_id.as_ref(), list_val))
+        }
+        "prompts/list" => {
+            if let Err(d) = auth::check_scope(&principal, "tools:read") {
+                return apply_response_headers(auth_denied(d), &response_headers);
+            }
+            to_response(mcp::HandleResult::ok(
+                parsed.req_id.as_ref(),
+                crate::mcp_guides::prompts_list_json(),
+            ))
+        }
+        "prompts/get" => {
+            if let Err(d) = auth::check_scope(&principal, "tools:read") {
+                return apply_response_headers(auth_denied(d), &response_headers);
+            }
+            let params = crate::mcp::extract_params(&body).unwrap_or(serde_json::Value::Null);
+            let Some(prompt_name) = params
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return apply_response_headers(
+                    to_response(mcp::HandleResult::error(
+                        400,
+                        parsed.req_id.as_ref(),
+                        -32602,
+                        "prompts/get requires 'name'",
+                    )),
+                    &response_headers,
+                );
+            };
+            match crate::mcp_guides::prompt_get_json(prompt_name, params.get("arguments")) {
+                Ok(res) => to_response(mcp::HandleResult::ok(parsed.req_id.as_ref(), res)),
+                Err(msg) => to_response(mcp::HandleResult::error(
+                    400,
+                    parsed.req_id.as_ref(),
+                    -32602,
+                    &msg,
+                )),
+            }
+        }
+        "resources/list" => {
+            if let Err(d) = auth::check_scope(&principal, "tools:read") {
+                return apply_response_headers(auth_denied(d), &response_headers);
+            }
+            to_response(mcp::HandleResult::ok(
+                parsed.req_id.as_ref(),
+                crate::mcp_guides::resources_list_json(),
+            ))
+        }
+        "resources/read" => {
+            if let Err(d) = auth::check_scope(&principal, "tools:read") {
+                return apply_response_headers(auth_denied(d), &response_headers);
+            }
+            let params = crate::mcp::extract_params(&body).unwrap_or(serde_json::Value::Null);
+            let Some(uri) = params
+                .get("uri")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return apply_response_headers(
+                    to_response(mcp::HandleResult::error(
+                        400,
+                        parsed.req_id.as_ref(),
+                        -32602,
+                        "resources/read requires 'uri'",
+                    )),
+                    &response_headers,
+                );
+            };
+            if uri == "mcp-studio://profile/active" {
+                let res = build_active_profile_resource(&state.runtime, &workspace_id);
+                return apply_response_headers(
+                    to_response(mcp::HandleResult::ok(parsed.req_id.as_ref(), res)),
+                    &response_headers,
+                );
+            }
+            match crate::mcp_guides::resource_read_json(uri) {
+                Ok(res) => to_response(mcp::HandleResult::ok(parsed.req_id.as_ref(), res)),
+                Err(msg) => to_response(mcp::HandleResult::error(
+                    400,
+                    parsed.req_id.as_ref(),
+                    -32602,
+                    &msg,
+                )),
+            }
+        }
+        "tools/call" => {
+            // AUD-22: `session_id` in request body takes strict precedence (ignoring `Mcp-Session-Id`
+            // header when present). When `session_id` is `null`, reuse any persistent session already
+            // bound to the transport `Mcp-Session-Id` header before minting a new UUID so parallel
+            // turn-1 calls do not create duplicate sessions. Reject unknown/expired client-invented
+            // UUIDs, and defer DB upsert until after auth/scope/policy/quota/delegation checks pass.
+            let req_hdr_sid = headers
+                .get(mcp::SESSION_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let (resolved_existing_sid, replace_stale_header_binding) = match body_session {
+                BodySessionId::Missing => {
+                    return apply_response_headers(
+                        to_response(mcp::HandleResult::error(
+                            400,
+                            parsed.req_id.as_ref(),
+                            -32602,
+                            "missing required 'session_id': pass your existing session UUID string, or pass null on your first call to claim a new session",
+                        )),
+                        &response_headers,
+                    );
+                }
+                BodySessionId::Invalid(msg) => {
+                    return apply_response_headers(
+                        to_response(mcp::HandleResult::error(
+                            400,
+                            parsed.req_id.as_ref(),
+                            -32602,
+                            &msg,
+                        )),
+                        &response_headers,
+                    );
+                }
+                BodySessionId::Null => {
+                    if let Some(ref hsid) = req_hdr_sid
+                        && let Some(bound_uuid) =
+                            state.sessions.peek_persistent_id(hsid, &binding, now)
+                    {
+                        if is_active_persisted_session(
+                            &state,
+                            &principal.workspace_id,
+                            &bound_uuid,
+                            now,
+                        ) {
+                            (Some(bound_uuid), false)
+                        } else {
+                            (None, true)
+                        }
+                    } else {
+                        (None, false)
+                    }
+                }
+                BodySessionId::Uuid(uuid) => {
+                    if !is_active_persisted_session(&state, &principal.workspace_id, &uuid, now) {
+                        return apply_response_headers(
+                            to_response(mcp::HandleResult::error(
+                                400,
+                                parsed.req_id.as_ref(),
+                                -32602,
+                                &format!(
+                                    "unknown or expired session_id '{uuid}'; pass session_id: null on your first tools/call to claim a server-issued session"
+                                ),
+                            )),
+                            &response_headers,
+                        );
+                    }
+                    (Some(uuid), false)
+                }
+            };
+            let pre_auth_session_id = resolved_existing_sid.as_deref().unwrap_or("");
+            let effective_agent_id = req_agent_id_header.clone().unwrap_or_else(|| {
+                if pre_auth_session_id.is_empty() {
+                    "session:pending".to_string()
+                } else {
+                    format!("session:{pre_auth_session_id}")
+                }
+            });
+
+            // Scope + tool allowlist/denylist are checked BEFORE queue / proxy.
+            let called_name = tool_name(&body);
+            let is_upstream = called_name.as_deref().is_some_and(|n| {
+                state
+                    .control
+                    .proxy
+                    .is_upstream_tool(&state, &principal.workspace_id, n)
+            });
+            if let Some(name) = called_name.as_deref() {
+                let needed_scope = if is_upstream {
+                    if state.control.proxy.is_upstream_tool_read_only(
+                        &state,
+                        &principal.workspace_id,
+                        name,
+                    ) {
+                        "tools:read"
+                    } else {
+                        "proxy:write"
+                    }
+                } else {
+                    auth::required_scope(name)
+                };
+                if let Err(d) = auth::check_scope(&principal, needed_scope) {
+                    return apply_response_headers(auth_denied(d), &response_headers);
+                }
+                if !state.runtime.is_tool_allowed(&principal.workspace_id, name) {
+                    return apply_response_headers(
+                        auth_denied(AuthDenied {
+                            status: 403,
+                            code: "tool_denied",
+                            message: "tool not allowed by the workspace policy".into(),
+                            challenge: None,
+                        }),
+                        &response_headers,
+                    );
+                }
+                // Phase 17 (T-17.2): evaluate deterministic workspace Policy DSL before admission to queue.
+                {
+                    let (arg_path, arg_branch) = extract_body_path_and_branch(&body);
+                    let effective_branch = arg_branch
+                        .or_else(|| state.runtime.workspace_git_branch(&principal.workspace_id));
+                    let pctx = mcp_studio_core::policy::PolicyContext {
+                        agent_id: Some(&effective_agent_id),
+                        session_source: Some(mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID),
+                        tool: name,
+                        path: arg_path.as_deref(),
+                        branch: effective_branch.as_deref(),
+                        now_ms: now,
+                    };
+                    let decision = state
+                        .runtime
+                        .evaluate_policy_dsl(&principal.workspace_id, &pctx);
+                    if !decision.allowed {
+                        return apply_response_headers(
+                            auth_denied(AuthDenied {
+                                status: 403,
+                                code: "policy_denied",
+                                message: decision.reason,
+                                challenge: None,
+                            }),
+                            &response_headers,
+                        );
+                    }
+                }
+                // Phase 18 (T-18.2): enforce per-workspace resource & rate-budget quotas before queue admission.
+                if let Err(v) = state
+                    .runtime
+                    .check_workspace_quota(&principal.workspace_id, now)
+                {
+                    let quota_payload = serde_json::json!({
+                        "event": "quota.exceeded",
+                        "workspace_id": principal.workspace_id,
+                        "resource": v.resource,
+                        "limit": v.limit,
+                        "current": v.current,
+                        "retry_after_secs": v.retry_after_secs,
+                    })
+                    .to_string();
+                    state
+                        .control
+                        .publish_event("quota.exceeded", quota_payload.clone());
+                    crate::observability::dispatch_webhooks_for_event(
+                        &state,
+                        Some(&principal.workspace_id),
+                        "quota.exceeded",
+                        quota_payload,
+                    );
+                    return apply_response_headers(quota_exceeded_response(v), &response_headers);
+                }
+                // Per-session delegation gate for `knowledge.write` & mutating `memory.*` tools (token scope alone is not enough).
+                if matches!(
+                    name,
+                    "knowledge.write"
+                        | "memory.write"
+                        | "memory.rename"
+                        | "memory.delete"
+                        | "memory.onboarding"
+                ) {
+                    let delegated = if pre_auth_session_id.is_empty() {
+                        false
+                    } else {
+                        let conn = mcp_studio_core::lock(&state.runtime.db);
+                        mcp_studio_storage::mcp_sessions::has_knowledge_write_delegate(
+                            conn.conn(),
+                            &principal.workspace_id,
+                            pre_auth_session_id,
+                            now,
+                        )
+                        .unwrap_or(false)
+                    };
+                    if !delegated {
+                        return apply_response_headers(
+                            auth_denied(AuthDenied {
+                                status: 403,
+                                code: "knowledge_write_not_delegated",
+                                message: "session does not have knowledge.write delegation; grant it from the workspace Connected Sessions panel in the dashboard".into(),
+                                challenge: None,
+                            }),
+                            &response_headers,
+                        );
+                    }
+                }
+                // Per-session delegation gate for ticket creation/deletion/freeze & plan promotion.
+                if crate::tools::requires_ticket_create_delegation(name) {
+                    let delegated = if pre_auth_session_id.is_empty() {
+                        false
+                    } else {
+                        let conn = mcp_studio_core::lock(&state.runtime.db);
+                        mcp_studio_storage::mcp_sessions::has_ticket_create_delegate(
+                            conn.conn(),
+                            &principal.workspace_id,
+                            pre_auth_session_id,
+                            now,
+                        )
+                        .unwrap_or(false)
+                    };
+                    if !delegated {
+                        return apply_response_headers(
+                            auth_denied(AuthDenied {
+                                status: 403,
+                                code: "ticket_create_not_delegated",
+                                message: "session does not have ticket.create delegation (required for ticket.create/delete/freeze and plan.create/update/promote); grant it from the workspace Connected Sessions panel in the dashboard".into(),
+                                challenge: None,
+                            }),
+                            &response_headers,
+                        );
+                    }
+                }
+                // Phase 10 (T-10.3): enforce per-step scope, Policy DSL, knowledge.write delegation & job binary policy on `batch.exec`.
+                if name == "batch.exec"
+                    && let Err(d) = check_batch_steps_auth(
+                        &state,
+                        &principal,
+                        &effective_agent_id,
+                        pre_auth_session_id,
+                        now,
+                        &body,
+                    )
+                {
+                    return apply_response_headers(auth_denied(d), &response_headers);
+                }
+                // Phase 9 (D28 / T-9.6): enforce forbidden binary blocklist & dynamic `cmd:{program}` scope on job.start.
+                if name == "job.start"
+                    && let Some(prog) = tool_arg_str(&body, "program")
+                {
+                    if mcp_studio_core::policy::is_forbidden_job_program(&prog) {
+                        return apply_response_headers(
+                            auth_denied(AuthDenied {
+                                status: 403,
+                                code: "policy_denied",
+                                message: format!(
+                                    "program '{prog}' is blocked by the background job security policy"
+                                ),
+                                challenge: None,
+                            }),
+                            &response_headers,
+                        );
+                    }
+                    if principal.kind != auth::PrincipalKind::Open {
+                        let cmd_scope = format!("cmd:{prog}");
+                        if let Err(d) = auth::check_scope(&principal, &cmd_scope) {
+                            return apply_response_headers(auth_denied(d), &response_headers);
+                        }
+                    }
+                }
+            }
+            let (effective_session_id, newly_claimed) = match resolved_existing_sid {
+                Some(sid) => (sid, false),
+                None => {
+                    let candidate = mcp_studio_storage::mcp_sessions::new_uuid();
+                    if let Some(ref hsid) = req_hdr_sid
+                        && let Some((bound, newly_bound)) = state.sessions.bind_persistent_id(
+                            hsid,
+                            &binding,
+                            now,
+                            candidate.clone(),
+                            replace_stale_header_binding,
+                        )
+                    {
+                        (bound, newly_bound)
+                    } else {
+                        (candidate, true)
+                    }
+                }
+            };
+            let agent_id = req_agent_id_header
+                .clone()
+                .unwrap_or_else(|| format!("session:{effective_session_id}"));
+            maintain_body_uuid_session(
+                &state,
+                &principal.workspace_id,
+                &effective_session_id,
+                &agent_id,
+                now,
+            );
+            if newly_claimed {
+                state.control.publish_event(
+                    "workspace.session_updated",
+                    serde_json::json!({ "workspace_id": principal.workspace_id }).to_string(),
+                );
+            }
+            let call_started = std::time::Instant::now();
+            let before_saved = {
+                let m = state.runtime.metrics_for(&principal.workspace_id);
+                m.total_target_file_bytes
+                    .saturating_sub(m.total_patch_bytes)
+            };
+            match crate::mcp::extract_params(&body) {
+                Ok(params) => {
+                    if is_upstream && let Some(name) = called_name {
+                        let mut args = params
+                            .get("arguments")
+                            .cloned()
+                            .unwrap_or_else(|| serde_json::json!({}));
+                        if let Some(obj) = args.as_object_mut() {
+                            obj.remove("session_id");
+                            obj.remove("session-id");
+                        }
+                        let idem = headers
+                            .get("x-idempotency-key")
+                            .and_then(|v| v.to_str().ok())
+                            .map(|s| s.to_string())
+                            .or_else(|| {
+                                args.get("idempotency_key")
+                                    .and_then(|v| v.as_str())
+                                    .map(|s| s.to_string())
+                            });
+                        let st_bg = state.clone();
+                        let ws_bg = principal.workspace_id.clone();
+                        let res = tokio::task::spawn_blocking(move || {
+                            st_bg.control.proxy.call_upstream_tool(
+                                &st_bg,
+                                &ws_bg,
+                                &name,
+                                &args,
+                                idem.as_deref(),
+                                now,
+                            )
+                        })
+                        .await;
+                        let dur_ms = call_started.elapsed().as_millis() as u64;
+                        match res {
+                            Ok(Ok(mut val)) => {
+                                if let Some(obj) = val.as_object_mut() {
+                                    obj.insert(
+                                        "session_id".to_string(),
+                                        serde_json::Value::String(effective_session_id.clone()),
+                                    );
+                                }
+                                let out_bytes = val.to_string().len();
+                                state.runtime.record_tool_usage_analytics(
+                                    &principal.workspace_id,
+                                    &agent_id,
+                                    &effective_session_id,
+                                    body.len(),
+                                    out_bytes,
+                                    0,
+                                    dur_ms,
+                                    now_ms(),
+                                );
+                                to_response(mcp::HandleResult::ok(parsed.req_id.as_ref(), val))
+                            }
+                            Ok(Err(e)) => {
+                                let msg = format!("{}: {}", e.code, e.message);
+                                state.runtime.record_tool_usage_analytics(
+                                    &principal.workspace_id,
+                                    &agent_id,
+                                    &effective_session_id,
+                                    body.len(),
+                                    msg.len(),
+                                    0,
+                                    dur_ms,
+                                    now_ms(),
+                                );
+                                to_response(mcp::HandleResult {
+                                    status: 200,
+                                    body: serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": parsed.req_id.clone().unwrap_or(serde_json::Value::Null),
+                                        "error": {
+                                            "code": -32000,
+                                            "message": msg,
+                                            "data": {
+                                                "code": e.code,
+                                                "session_id": effective_session_id,
+                                            }
+                                        }
+                                    }),
+                                    session_id: None,
+                                })
+                            }
+                            Err(_) => to_response(mcp::HandleResult {
+                                status: 200,
+                                body: serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": parsed.req_id.clone().unwrap_or(serde_json::Value::Null),
+                                    "error": {
+                                        "code": -32603,
+                                        "message": "upstream proxy worker failed",
+                                        "data": {
+                                            "code": "upstream_worker_failed",
+                                            "session_id": effective_session_id,
+                                        }
+                                    }
+                                }),
+                                session_id: None,
+                            }),
+                        }
+                    } else {
+                        let res = tools::call_agent_in_workspace_with_session(
+                            &state.runtime,
+                            &principal.workspace_id,
+                            &agent_id,
+                            Some(&effective_session_id),
+                            &params,
+                        )
+                        .await;
+                        if let Ok(ref val) = res
+                            && let Some(name) = called_name.as_deref()
+                        {
+                            match name {
+                                "ticket.request" => {
+                                    let ev_payload = serde_json::json!({
+                                        "workspace_id": principal.workspace_id,
+                                        "ticket_id": val.get("ticket_id"),
+                                        "state": val.get("state"),
+                                        "urgency": val.get("urgency"),
+                                        "created_by_session_id": val.get("created_by_session_id"),
+                                    })
+                                    .to_string();
+                                    state
+                                        .control
+                                        .publish_event("ticket.requested", ev_payload.clone());
+                                    state.control.publish_event("ticket.updated", ev_payload);
+                                }
+                                "ticket.approve_request"
+                                | "ticket.reject_request"
+                                | "ticket.release_ownership"
+                                | "ticket.create"
+                                | "ticket.claim"
+                                | "ticket.release"
+                                | "ticket.update"
+                                | "ticket.delete" => {
+                                    state.control.publish_event(
+                                        "ticket.updated",
+                                        serde_json::json!({
+                                            "workspace_id": principal.workspace_id,
+                                            "ticket_id": val.get("ticket_id"),
+                                            "state": val.get("state"),
+                                            "tool": name,
+                                        })
+                                        .to_string(),
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                        let dur_ms = call_started.elapsed().as_millis() as u64;
+                        let out_bytes = match &res {
+                            Ok(v) => v.to_string().len(),
+                            Err(e) => e.message.len(),
+                        };
+                        let after_saved = {
+                            let m = state.runtime.metrics_for(&principal.workspace_id);
+                            m.total_target_file_bytes
+                                .saturating_sub(m.total_patch_bytes)
+                        };
+                        let delta_saved = after_saved.saturating_sub(before_saved);
+                        state.runtime.record_tool_usage_analytics(
+                            &principal.workspace_id,
+                            &agent_id,
+                            &effective_session_id,
+                            body.len(),
+                            out_bytes,
+                            delta_saved,
+                            dur_ms,
+                            now_ms(),
+                        );
+                        to_response_with_notices(
+                            parsed.req_id,
+                            res,
+                            &state.runtime,
+                            &principal.workspace_id,
+                            &agent_id,
+                            Some(&effective_session_id),
+                        )
+                    }
+                }
+                Err(e) => to_response(e),
+            }
+        }
+        other => to_response(mcp::HandleResult::error(
+            200,
+            parsed.req_id.as_ref(),
+            -32601,
+            &format!("unknown method '{other}' (tool registry: tools/list)"),
+        )),
+    };
+    log_mcp_route(
+        &state,
+        &workspace_id,
+        "POST",
+        "/mcp",
+        resp.status(),
+        &format!("rpc={}", parsed.method),
+    );
+    apply_response_headers(resp, &response_headers)
+}

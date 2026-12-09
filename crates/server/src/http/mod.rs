@@ -1,0 +1,561 @@
+//! axum router: control plane (healthz + metrics) + MCP listener
+//! (T-0.4/T-0.5/T-1.8). The control plane and data plane never share a port.
+
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+
+use crate::VERSION;
+use crate::auth::{self, AuthDenied, AuthResult};
+use crate::config::Config;
+use crate::mcp::{self, SESSION_HEADER};
+use crate::tools::{self, ToolRuntime};
+use mcp_studio_core::sessions::Sessions;
+
+mod helpers;
+mod mcp_post;
+#[cfg(test)]
+mod tests;
+mod trace;
+
+pub(crate) use helpers::resource_base;
+use helpers::*;
+use mcp_post::mcp_post_for;
+use trace::trace_mcp_http;
+
+pub struct AppState {
+    pub sessions: Sessions,
+    pub max_body: usize,
+    pub runtime: Arc<ToolRuntime>,
+    pub control: crate::control::ControlState,
+}
+
+pub type SharedState = Arc<AppState>;
+
+/// Default MCP header session idle TTL (20 minutes in milliseconds, D29 / T-9.9).
+pub const DEFAULT_MCP_SESSION_IDLE_MS: i64 =
+    mcp_studio_storage::mcp_sessions::HEADER_SESSION_IDLE_MS;
+
+pub fn build_state(
+    cfg: &Config,
+    data_dir: &str,
+    runtime: Arc<ToolRuntime>,
+    setup_token: Option<&str>,
+    logger: Arc<crate::logging::Logger>,
+) -> SharedState {
+    let started_at_ms = now_ms();
+    let instance = crate::control::InstanceView::from_config(cfg, data_dir);
+    let trusted_proxy_cidrs =
+        mcp_studio_core::cors::parse_cidrs(&cfg.control_plane_trusted_proxy_cidrs)
+            .unwrap_or_default();
+    let state = Arc::new(AppState {
+        sessions: Sessions::new(DEFAULT_MCP_SESSION_IDLE_MS),
+        max_body: cfg.max_body_bytes,
+        runtime,
+        control: crate::control::ControlState::new(
+            instance,
+            cfg.control_plane_tls_mode,
+            started_at_ms,
+            started_at_ms,
+            setup_token,
+            logger.clone(),
+            trusted_proxy_cidrs,
+            cfg.cloudflared_bin.clone(),
+        ),
+    });
+    let weak = Arc::downgrade(&state);
+    logger.set_workspace_log_hook(Arc::new(move |ws_id, entry| {
+        if let Some(st) = weak.upgrade() {
+            let fields: serde_json::Map<String, serde_json::Value> = entry
+                .fields
+                .iter()
+                .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+                .collect();
+            let payload = serde_json::json!({
+                "workspace_id": ws_id,
+                "entry": {
+                    "ts": entry.ts,
+                    "ts_ms": entry.ts_ms,
+                    "level": entry.level.label(),
+                    "msg": entry.msg,
+                    "fields": fields,
+                }
+            });
+            st.control
+                .publish_event("workspace.log", payload.to_string());
+        }
+    }));
+    state
+}
+
+/// Production MCP listener router for a single workspace with live HTTP request/response
+/// capture (max 20 newest entries per workspace; older entries evicted automatically).
+pub fn mcp_app_for_workspace(workspace_id: String, state: SharedState) -> Router {
+    let ws_for_trace = workspace_id.clone();
+    mcp_router_for_workspace(workspace_id, state.max_body)
+        .layer(axum::middleware::from_fn_with_state(
+            (state.clone(), ws_for_trace),
+            trace_mcp_http,
+        ))
+        .with_state(state)
+}
+
+/// Test helper: MCP router bound to the dev fixture workspace (production always uses `mcp_app_for_workspace`).
+#[cfg(test)]
+pub fn mcp_router(max_body: usize) -> Router<SharedState> {
+    mcp_router_for_workspace(auth::default_workspace().to_string(), max_body)
+}
+
+fn log_mcp_route(
+    state: &AppState,
+    workspace_id: &str,
+    method: &str,
+    path: &str,
+    status: StatusCode,
+    detail: &str,
+) {
+    let code = status.as_u16();
+    let level = if code >= 500 {
+        crate::config::Level::Error
+    } else if code >= 400 {
+        crate::config::Level::Warn
+    } else if path.starts_with("/.well-known/") {
+        crate::config::Level::Debug
+    } else {
+        crate::config::Level::Info
+    };
+    state.control.logger.log(
+        level,
+        "mcp listener request",
+        &[
+            crate::logging::field("workspace_id", workspace_id),
+            crate::logging::field("method", method),
+            crate::logging::field("path", path),
+            crate::logging::int_field("status", i64::from(code)),
+            crate::logging::field("detail", detail),
+        ],
+    );
+}
+
+fn mcp_method_not_allowed_empty() -> Response {
+    Response::builder()
+        .status(StatusCode::METHOD_NOT_ALLOWED)
+        .header("allow", "POST, OPTIONS")
+        .body(Body::empty())
+        .unwrap_or_else(|_| StatusCode::METHOD_NOT_ALLOWED.into_response())
+}
+
+/// MCP listener bound to a single `workspace_id` (F4b: T-4.4, T-4.5; F5: T-5.6–T-5.7; F7: T-7.1).
+pub fn mcp_router_for_workspace(workspace_id: String, max_body: usize) -> Router<SharedState> {
+    let ws_post = workspace_id.clone();
+    let ws_opt = workspace_id.clone();
+    let ws_get_mcp = workspace_id.clone();
+    let ws_del_mcp = workspace_id.clone();
+    let ws_meta = workspace_id.clone();
+    let ws_meta_mcp = workspace_id.clone();
+    let ws_as_meta = workspace_id.clone();
+    let ws_as_meta_mcp = workspace_id.clone();
+    let ws_oidc_meta = workspace_id.clone();
+    let ws_oidc_meta_mcp = workspace_id.clone();
+    let ws_jwks = workspace_id.clone();
+    let ws_register = workspace_id.clone();
+    let ws_register_opt = workspace_id.clone();
+    let ws_auth_get = workspace_id.clone();
+    let ws_token = workspace_id.clone();
+    let ws_token_opt = workspace_id.clone();
+    let ws_revoke = workspace_id.clone();
+    let ws_revoke_opt = workspace_id.clone();
+    let ws_root = workspace_id.clone();
+    let ws_health = workspace_id.clone();
+    let ws_healthz = workspace_id.clone();
+    let ws_fallback = workspace_id;
+    Router::new()
+        .route(
+            "/",
+            get(move |state| {
+                let ws = ws_root.clone();
+                async move { workspace_health_for(state, ws).await }
+            }),
+        )
+        .route(
+            "/health",
+            get(move |state| {
+                let ws = ws_health.clone();
+                async move { workspace_health_for(state, ws).await }
+            }),
+        )
+        .route(
+            "/healthz",
+            get(move |state| {
+                let ws = ws_healthz.clone();
+                async move { workspace_health_for(state, ws).await }
+            }),
+        )
+        .route(
+            "/mcp",
+            post(move |state, headers, body| {
+                let ws = ws_post.clone();
+                async move { mcp_post_for(state, ws, headers, body).await }
+            })
+            .options(move |state, headers| {
+                let ws = ws_opt.clone();
+                async move { mcp_options_for(state, ws, headers).await }
+            })
+            .get(
+                move |State(state): State<SharedState>, headers: HeaderMap| {
+                    let ws = ws_get_mcp.clone();
+                    async move {
+                        let accept = headers
+                            .get("accept")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        let has_auth = headers.contains_key("authorization");
+                        let resp = mcp_method_not_allowed_empty();
+                        log_mcp_route(
+                            &state,
+                            &ws,
+                            "GET",
+                            "/mcp",
+                            resp.status(),
+                            &format!("accept={accept} has_auth={has_auth}"),
+                        );
+                        resp
+                    }
+                },
+            )
+            .delete(move |State(state): State<SharedState>| {
+                let ws = ws_del_mcp.clone();
+                async move {
+                    let resp = mcp_method_not_allowed_empty();
+                    log_mcp_route(&state, &ws, "DELETE", "/mcp", resp.status(), "");
+                    resp
+                }
+            }),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource",
+            oauth_get_route(
+                ws_meta,
+                "/.well-known/oauth-protected-resource",
+                protected_resource_for,
+            ),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/mcp",
+            oauth_get_route(
+                ws_meta_mcp,
+                "/.well-known/oauth-protected-resource/mcp",
+                protected_resource_for,
+            ),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server",
+            oauth_get_route(
+                ws_as_meta,
+                "/.well-known/oauth-authorization-server",
+                crate::oauth_provider::authorization_server_metadata,
+            ),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server/mcp",
+            oauth_get_route(
+                ws_as_meta_mcp,
+                "/.well-known/oauth-authorization-server/mcp",
+                crate::oauth_provider::authorization_server_metadata,
+            ),
+        )
+        .route(
+            "/.well-known/openid-configuration",
+            oauth_get_route(
+                ws_oidc_meta,
+                "/.well-known/openid-configuration",
+                crate::oauth_provider::authorization_server_metadata,
+            ),
+        )
+        .route(
+            "/.well-known/openid-configuration/mcp",
+            oauth_get_route(
+                ws_oidc_meta_mcp,
+                "/.well-known/openid-configuration/mcp",
+                crate::oauth_provider::authorization_server_metadata,
+            ),
+        )
+        .route(
+            "/.well-known/jwks.json",
+            oauth_get_route(
+                ws_jwks,
+                "/.well-known/jwks.json",
+                crate::oauth_provider::jwks_endpoint,
+            ),
+        )
+        .route(
+            "/oauth/register",
+            post(move |state: State<SharedState>, headers: HeaderMap, body| {
+                let ws = ws_register.clone();
+                async move {
+                    with_oauth_cors(state, ws, headers, "POST", "/oauth/register", |s, w| {
+                        crate::oauth_provider::register_client(s, w, body)
+                    })
+                    .await
+                }
+            })
+            .options(move |state: State<SharedState>, headers: HeaderMap| {
+                let ws = ws_register_opt.clone();
+                async move { oauth_options_for(state, ws, headers, "/oauth/register").await }
+            }),
+        )
+        .route(
+            "/oauth/authorize",
+            get(move |state: State<SharedState>, query| {
+                let ws = ws_auth_get.clone();
+                async move {
+                    let st = state.0.clone();
+                    let resp = crate::oauth_provider::authorize_get(state, ws.clone(), query).await;
+                    log_mcp_route(&st, &ws, "GET", "/oauth/authorize", resp.status(), "");
+                    resp
+                }
+            }),
+        )
+        .route(
+            "/oauth/token",
+            post(move |state: State<SharedState>, headers: HeaderMap, body| {
+                let ws = ws_token.clone();
+                async move {
+                    let h2 = headers.clone();
+                    with_oauth_cors(state, ws, headers, "POST", "/oauth/token", move |s, w| {
+                        crate::oauth_provider::token_endpoint(s, w, h2, body)
+                    })
+                    .await
+                }
+            })
+            .options(move |state: State<SharedState>, headers: HeaderMap| {
+                let ws = ws_token_opt.clone();
+                async move { oauth_options_for(state, ws, headers, "/oauth/token").await }
+            }),
+        )
+        .route(
+            "/oauth/revoke",
+            post(move |state: State<SharedState>, headers: HeaderMap, body| {
+                let ws = ws_revoke.clone();
+                async move {
+                    with_oauth_cors(state, ws, headers, "POST", "/oauth/revoke", |s, w| {
+                        crate::oauth_provider::revoke_endpoint(s, w, body)
+                    })
+                    .await
+                }
+            })
+            .options(move |state: State<SharedState>, headers: HeaderMap| {
+                let ws = ws_revoke_opt.clone();
+                async move { oauth_options_for(state, ws, headers, "/oauth/revoke").await }
+            }),
+        )
+        // Hard transport cap at max_body + 1 so Axum rejects multi-MiB floods early while
+        // still letting requests just over max_body return the JSON-RPC 413 envelope + CORS.
+        .layer(axum::extract::DefaultBodyLimit::max(
+            max_body.saturating_add(1),
+        ))
+        .fallback(move |state: State<SharedState>, request: Request| {
+            let ws = ws_fallback.clone();
+            async move { mcp_fallback(state, ws, request).await }
+        })
+}
+
+/// Public identity & health of the workspace listener (`/` / `/health` / `/healthz`, F7: T-7.1).
+/// Never contains a token/secret.
+async fn workspace_health_for(State(state): State<SharedState>, workspace_id: String) -> Response {
+    let (ws, rt) = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        let ws = mcp_studio_storage::workspaces::get(db.conn(), &workspace_id)
+            .ok()
+            .flatten();
+        let rt = mcp_studio_storage::workspaces::get_runtime(db.conn(), &workspace_id)
+            .ok()
+            .flatten();
+        (ws, rt)
+    };
+    let live_port = state.control.supervisor.actual_port(&workspace_id);
+    match ws {
+        Some(w) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "ok",
+                "version": VERSION,
+                "workspace_id": w.id,
+                "slug": w.slug,
+                "title": w.title,
+                "project_dir": w.project_dir,
+                "mcp_name": mcp_studio_storage::workspaces::effective_mcp_name(&w.mcp_name, &w.title, &w.slug),
+                "mcp_version": if w.mcp_version.is_empty() { VERSION.to_string() } else { w.mcp_version },
+                "auth_mode": w.auth_mode,
+                "host": w.host,
+                "preferred_port": w.preferred_port,
+                "actual_port": live_port.map(i64::from).or_else(|| rt.and_then(|r| r.actual_port)),
+            })),
+        )
+            .into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "error": { "code": "not_found", "message": "workspace not found" }
+            })),
+        )
+            .into_response(),
+    }
+}
+
+/// RFC 9728 resource server metadata (no auth; contains public info only).
+async fn protected_resource_for(
+    State(state): State<SharedState>,
+    workspace_id: String,
+) -> Response {
+    let base = resource_base(&state, &workspace_id);
+    match auth::protected_resource_metadata(&state.runtime, &workspace_id, &base) {
+        Some(v) => (StatusCode::OK, Json(v)).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "error": { "code": "not_found", "message": "workspace OAuth is not configured" }
+            })),
+        )
+            .into_response(),
+    }
+}
+
+async fn not_found() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(serde_json::json!({
+            "error": { "code": "not_found", "message": "unknown MCP endpoint" }
+        })),
+    )
+        .into_response()
+}
+
+/// Preflight `OPTIONS /mcp`: answered WITHOUT auth per T-5.7; foreign origin → 403 without ACAO.
+async fn mcp_options_for(
+    State(state): State<SharedState>,
+    workspace_id: String,
+    headers: HeaderMap,
+) -> Response {
+    let decision = evaluate_workspace_cors(&state.runtime, &workspace_id, &headers, true);
+    let status = if decision.allowed {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::FORBIDDEN
+    };
+    let resp = Response::builder()
+        .status(status)
+        .body(Body::empty())
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    apply_response_headers(resp, &decision.headers)
+}
+
+async fn oauth_options_for(
+    state: State<SharedState>,
+    workspace_id: String,
+    headers: HeaderMap,
+    path: &'static str,
+) -> Response {
+    let st = state.0.clone();
+    let resp = mcp_options_for(state, workspace_id.clone(), headers).await;
+    log_mcp_route(&st, &workspace_id, "OPTIONS", path, resp.status(), "");
+    resp
+}
+
+async fn with_oauth_cors<F, Fut>(
+    state: State<SharedState>,
+    workspace_id: String,
+    headers: HeaderMap,
+    method: &str,
+    path: &str,
+    handler: F,
+) -> Response
+where
+    F: FnOnce(State<SharedState>, String) -> Fut,
+    Fut: std::future::Future<Output = Response>,
+{
+    let cors_decision = evaluate_workspace_cors(&state.runtime, &workspace_id, &headers, false);
+    if headers.contains_key("origin") && !cors_decision.allowed {
+        let resp = (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": { "code": "cors_denied", "message": "origin not allowed by the workspace CORS policy" }
+            })),
+        )
+            .into_response();
+        log_mcp_route(
+            &state.0,
+            &workspace_id,
+            method,
+            path,
+            resp.status(),
+            "cors_denied",
+        );
+        return apply_response_headers(resp, &cors_decision.headers);
+    }
+    let st = state.0.clone();
+    let resp = handler(state, workspace_id.clone()).await;
+    log_mcp_route(&st, &workspace_id, method, path, resp.status(), "");
+    apply_response_headers(resp, &cors_decision.headers)
+}
+
+fn oauth_get_route<F, Fut>(
+    ws: String,
+    path: &'static str,
+    handler: F,
+) -> axum::routing::MethodRouter<SharedState>
+where
+    F: Fn(State<SharedState>, String) -> Fut + Clone + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Response> + Send + 'static,
+{
+    let ws_get = ws.clone();
+    let ws_opt = ws;
+    get(move |state: State<SharedState>, headers: HeaderMap| {
+        let ws = ws_get.clone();
+        let h = handler.clone();
+        async move { with_oauth_cors(state, ws, headers, "GET", path, h).await }
+    })
+    .options(move |state: State<SharedState>, headers: HeaderMap| {
+        let ws = ws_opt.clone();
+        async move { oauth_options_for(state, ws, headers, path).await }
+    })
+}
+
+fn evaluate_workspace_cors(
+    runtime: &ToolRuntime,
+    workspace_id: &str,
+    headers: &HeaderMap,
+    is_preflight: bool,
+) -> mcp_studio_core::cors::CorsDecision {
+    let origin = headers.get("origin").and_then(|v| v.to_str().ok());
+    let (cors_cfg, req_headers, public_urls) = {
+        let db = mcp_studio_core::lock(&runtime.db);
+        let ws = mcp_studio_storage::workspaces::get(db.conn(), workspace_id)
+            .ok()
+            .flatten();
+        let cfg = ws
+            .as_ref()
+            .map(|w| mcp_studio_core::cors::CorsConfig::from_json(&w.cors_json))
+            .unwrap_or_default();
+        let req_h: Vec<String> = ws
+            .as_ref()
+            .and_then(|w| serde_json::from_str(&w.require_headers_json).ok())
+            .unwrap_or_default();
+        let pub_urls =
+            mcp_studio_storage::tunnels::list_active_public_urls(db.conn(), workspace_id)
+                .unwrap_or_default();
+        (cfg, req_h, pub_urls)
+    };
+    mcp_studio_core::cors::evaluate_cors_with_public_urls(
+        &cors_cfg,
+        origin,
+        &public_urls,
+        &req_headers,
+        is_preflight,
+    )
+}
