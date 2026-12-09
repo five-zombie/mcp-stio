@@ -287,7 +287,7 @@ pub async fn proxies_list(
     State(state): State<SharedState>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let _ = session_from(&state, &headers, now_ms())?;
+    session_from(&state, &headers, now_ms())?;
     let list = {
         let db = mcp_studio_core::lock(&state.runtime.db);
         repo::list_proxies(db.conn())
@@ -382,7 +382,7 @@ pub async fn proxies_get(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let _ = session_from(&state, &headers, now_ms())?;
+    session_from(&state, &headers, now_ms())?;
     let px = {
         let db = mcp_studio_core::lock(&state.runtime.db);
         repo::get_proxy(db.conn(), &id)
@@ -455,7 +455,13 @@ pub async fn proxies_patch(
     let cors_json = match body.cors {
         Some(v) => {
             let s = v.to_string();
-            let _ = CorsConfig::from_json(&s);
+            serde_json::from_str::<CorsConfig>(&s).map_err(|_| {
+                ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "invalid_config",
+                    "invalid CORS configuration",
+                )
+            })?;
             Some(s)
         }
         None => None,
@@ -740,7 +746,7 @@ pub async fn proxy_tunnel_get(
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     let now = now_ms();
-    let _ = session_from(&state, &headers, now)?;
+    session_from(&state, &headers, now)?;
     let data = {
         let db = mcp_studio_core::lock(&state.runtime.db);
         let px = repo::get_proxy(db.conn(), &id);
@@ -884,8 +890,16 @@ pub async fn proxy_tunnel_put(
                     ],
                 );
             }
-            if body.clear_tunnel_token {
-                let _ = repo::delete_tunnel_token(db.conn(), &id);
+            if body.clear_tunnel_token
+                && let Err(e) = repo::delete_tunnel_token(db.conn(), &id)
+            {
+                state.control.logger.error(
+                    "failed to clear proxy tunnel token",
+                    &[
+                        crate::logging::field("proxy_id", &id),
+                        crate::logging::field("error", &e.to_string()),
+                    ],
+                );
             } else if let Some(ref tok) = body.tunnel_token
                 && !tok.trim().is_empty()
                 && let Err(e) = repo::put_tunnel_token(
@@ -1033,7 +1047,7 @@ pub async fn proxy_cors_get(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let _ = session_from(&state, &headers, now_ms())?;
+    session_from(&state, &headers, now_ms())?;
     let px = {
         let db = mcp_studio_core::lock(&state.runtime.db);
         repo::get_proxy(db.conn(), &id)
@@ -1063,7 +1077,13 @@ pub async fn proxy_cors_put(
     let (_, sess) = session_from(&state, &headers, now)?;
     require_csrf(&headers, &sess)?;
     let cors_str = body.to_string();
-    let _ = CorsConfig::from_json(&cors_str);
+    serde_json::from_str::<CorsConfig>(&cors_str).map_err(|_| {
+        ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_config",
+            "invalid CORS configuration",
+        )
+    })?;
 
     let res = {
         let db = mcp_studio_core::lock(&state.runtime.db);
@@ -1105,7 +1125,7 @@ pub async fn proxy_auth_get(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let _ = session_from(&state, &headers, now_ms())?;
+    session_from(&state, &headers, now_ms())?;
     let data = {
         let db = mcp_studio_core::lock(&state.runtime.db);
         match repo::get_proxy(db.conn(), &id) {
@@ -1239,7 +1259,15 @@ pub async fn proxy_auth_put(
                     access_token_ttl_secs: None,
                     updated_at: now,
                 };
-                let _ = repo::upsert_oauth_config(db.conn(), &auto_cfg, now);
+                if let Err(e) = repo::upsert_oauth_config(db.conn(), &auto_cfg, now) {
+                    state.control.logger.error(
+                        "failed to persist default OAuth config for proxy",
+                        &[
+                            crate::logging::field("proxy_id", &id),
+                            crate::logging::field("error", &e.to_string()),
+                        ],
+                    );
+                }
             }
             if let Some(confirm) = body.confirm_target_handles_auth
                 && let Err(e) = repo::update_proxy(
@@ -1328,7 +1356,7 @@ pub async fn proxy_tokens_list(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let _ = session_from(&state, &headers, now_ms())?;
+    session_from(&state, &headers, now_ms())?;
     let res = {
         let db = mcp_studio_core::lock(&state.runtime.db);
         if repo::get_proxy(db.conn(), &id).ok().flatten().is_none() {
@@ -1486,7 +1514,7 @@ pub async fn proxy_oauth_get(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let _ = session_from(&state, &headers, now_ms())?;
+    session_from(&state, &headers, now_ms())?;
     let res = {
         let db = mcp_studio_core::lock(&state.runtime.db);
         if repo::get_proxy(db.conn(), &id).ok().flatten().is_none() {
@@ -1625,7 +1653,7 @@ pub async fn proxy_oauth_refresh_tokens_list(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let _ = session_from(&state, &headers, now_ms())?;
+    session_from(&state, &headers, now_ms())?;
     let res = {
         let db = mcp_studio_core::lock(&state.runtime.db);
         if repo::get_proxy(db.conn(), &id).ok().flatten().is_none() {
@@ -1691,7 +1719,7 @@ pub async fn proxy_oauth_clients_list(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let _ = session_from(&state, &headers, now_ms())?;
+    session_from(&state, &headers, now_ms())?;
     let res = {
         let db = mcp_studio_core::lock(&state.runtime.db);
         if repo::get_proxy(db.conn(), &id).ok().flatten().is_none() {
@@ -1787,7 +1815,7 @@ pub async fn proxy_requests_list(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let _ = session_from(&state, &headers, now_ms())?;
+    session_from(&state, &headers, now_ms())?;
     let exists = {
         let db = mcp_studio_core::lock(&state.runtime.db);
         repo::get_proxy(db.conn(), &id).ok().flatten().is_some()
@@ -1825,7 +1853,7 @@ pub async fn proxy_logs_list(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let _ = session_from(&state, &headers, now_ms())?;
+    session_from(&state, &headers, now_ms())?;
     let px = {
         let db = mcp_studio_core::lock(&state.runtime.db);
         repo::get_proxy(db.conn(), &id).ok().flatten()

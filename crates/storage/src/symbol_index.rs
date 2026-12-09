@@ -216,7 +216,7 @@ fn should_skip_dir(name: &str, rel_dir: &str, exclusions: &[String]) -> bool {
     if matches!(
         name,
         ".git"
-            | ".knowledges"
+            | crate::workspaces::DEFAULT_KNOWLEDGE_DIR
             | ".knl-data"
             | "target"
             | "node_modules"

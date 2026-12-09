@@ -456,7 +456,7 @@ pub async fn ticket_delete(
             ApiError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "knowledge_sync_failed",
-                "failed to sync ticket deletion to .knowledges/",
+                "failed to sync ticket deletion to workspace knowledge directory",
             )
         })?
     } else {
@@ -569,7 +569,7 @@ pub async fn ticket_approve_request(
             return Err(ApiError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "invalid_knowledge_ref",
-                "knowledge_refs must contain at least one .knowledges/ path when provided",
+                "knowledge_refs must contain at least one workspace knowledge path when provided",
             ));
         }
         let normalized =

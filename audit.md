@@ -42,18 +42,27 @@ done
 # c. unsafe — MUST BE EMPTY unless there is a written decision (decisions.md)
 grep -rn "unsafe" crates/*/src --include="*.rs"
 
-# d. let _ = — manually classify each occurrence:
-#    by-design (with a justification comment) vs swallowing a failure (fix it)
+# d. let _ = — error-handling bypass scan (strictly forbidden without user-authored justification)
 grep -rn "let _ =" crates/*/src --include="*.rs"
+
+# e. Hardcoded values — scan for hardcoded paths, URLs, hosts, ports, or magic literals in production code
+grep -rnE '\.knowledges|https?://|127\.0\.0\.1|localhost' crates/*/src --include="*.rs"
 ```
 
-Classifications of `let _ =` that are **acceptable** (a justification comment is required in the code):
-- best-effort rollback on a transaction that has already failed;
-- a oneshot send to a receiver that is already gone (the executor still records the result);
-- startup `OnceLock::set` (failure = wiring bug, clearly visible in the usage path).
+### 2.1 Mandatory Error Handling, Cascading Failure Prevention & Strict Prohibition of `_` Bypasses
 
-Classifications that are **not acceptable**: persistence failures for history/audit —
-see NFR-4; these must be visible (metrics/error), for example: `persist_errors`.
+- **Handle errors properly first; logging is strictly a last resort.** Do not take the easy path by swallowing an error and logging it when the error can be handled properly. Propagate (`?`), return a typed/structured error, reject invalid state/params, or take a real corrective action whenever possible. Logging is allowed **only** when there is genuinely no other way to handle the error after exhausting proper handling paths.
+- **Stop instead of causing a cascading failure:** When a silent or ignored error should halt an operation, **stop immediately** (propagate/return `Err` or fail fast) rather than continuing with broken/missing prerequisites.
+  - *Example — missing or undefined knowledge path / env:* If a knowledge directory path (default `.knowledges` or workspace-configured `knowledge_dir`) or a required environment variable/path is missing or undefined and downstream functions depend on it, silently ignoring the error lets execution continue with an uninitialized or implicit path and causes silent cascading failures across dependent steps. Fail explicitly or resolve/enforce the required path instead of ignoring it silently.
+- **Hard-to-know / non-obvious failures — do NOT ignore:** Silent or subtle failures that are **hard to know** (hidden path assumptions, missing env/path configuration, background/async/IO/DB/token errors, or non-obvious state mismatches) **must never be ignored**. Surface them explicitly via error propagation, state transitions, counters/metrics, or non-silent handling — never hide them behind `_` or `catch { /* ignore */ }`.
+- **Handling blocking or lock/IO/async contention safely without breaking behavior:** When an operation blocks or encounters lock/IO/backpressure/async contention, solve the blocking cleanly without corrupting state or breaking callers: use bounded timeouts/leases, release/avoid nested locks, off-load/isolate blocking work properly, propagate cancellation/timeout errors, or degrade explicitly — never swallow errors with `_` just to make a blocking call compile or pass.
+- **Bypassing errors with `_` (e.g. `let _ = ...`, `.ok()`, or empty `catch {}`) is strictly forbidden without an explicit justification.**
+- **User-Only Justification Rule:** Every justification/exception for bypassing an error with `_` **MUST be written or explicitly approved by the user**. **AI agents are strictly forbidden from inventing, assuming, or supplying justifications on their own.** If an AI agent encounters a `let _ =` or believes an exception is needed, it must flag it in the audit report and ask the user to decide whether to fix it or provide an explicit approved reason (tagged in code with the user-approved justification).
+
+### 2.2 Zero Hardcoding Policy
+
+- **Hardcoding is prohibited** in production code (paths such as `.knowledges`, URLs, domains, hosts, ports, credentials, magic limits/timeouts, or environment-specific strings) **unless there is an acceptable, documented reason** (e.g., protocol-mandated constants, RFC/spec literals, or explicitly documented fallback defaults backed by configuration/SQLite).
+- Any hardcoded value found during an audit without an acceptable reason must be refactored into configuration, workspace/DB settings, or a named protocol constant — or escalated to the user for explicit approval.
 
 ## 3. Security (semi-automatic)
 
@@ -119,10 +128,11 @@ Every audit is closed with the following table:
 | --- | --- | --- | --- |
 | 1 | Build gate | 3 commands | ✅/❌ |
 | 2 | Zero unwrap/expect | static scan | ✅/❌ |
-| 3 | Panic/unsafe/`let _ =` | scan + classification | ✅/❌ |
-| 4 | No secrets in logs | grep + review | ✅/❌ |
-| 5 | Docs in sync | file check | ✅/❌ |
-| 6 | Relevant domain skills | per-skill audit (§4) | ✅/❌ + findings |
+| 3 | Panic/unsafe/`let _ =` (no unapproved `_` bypasses) | scan + user-only justification check | ✅/❌ |
+| 4 | Zero hardcoding (no unapproved hardcoded values) | static scan + config review | ✅/❌ |
+| 5 | No secrets in logs | grep + review | ✅/❌ |
+| 6 | Docs in sync | file check | ✅/❌ |
+| 7 | Relevant domain skills | per-skill audit (§4) | ✅/❌ + findings |
 
 Gaps found: **record them in the table with a plan** (which sub-phase will fix them),
 then do not forget `knl-view sources sync` and the commit.
@@ -133,4 +143,5 @@ then do not forget `knl-view sources sync` and the commit.
 - [ ] No audit step is "manual and easy to forget": anything that can be automated
       goes into the gate/CI, and the rest is an explicit command in this document.
 - [ ] Every gap has a remediation plan with a target sub-phase.
-- [ ] Justifications for `let _ =`/`#[allow]` are always present in code, not only in the report.
+- [ ] Zero unapproved `let _ =` error bypasses: every exception has an explicit **user-authored/user-approved** justification in code (never invented by an AI agent), proper handling/stopping is used ahead of logging (logging is a last resort only), blocking is resolved cleanly without breaking behavior, and hard-to-know failures are never ignored.
+- [ ] Zero unapproved hardcoded values in production code; all remaining literals have an acceptable documented reason.

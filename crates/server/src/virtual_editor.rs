@@ -351,10 +351,10 @@ impl VirtualEditorManager {
         now_ms: i64,
     ) -> Result<VirtualSessionInfo, String> {
         if is_knowledges_path(rel_path) {
-            return Err(
-                "virtual:write cannot touch .knowledges/; use knowledge.list / knowledge.read / knowledge.write instead"
-                    .to_string(),
-            );
+            let kdir = crate::knowledges::KNOWLEDGES_DIR;
+            return Err(format!(
+                "virtual:write cannot touch {kdir}/; use knowledge.list / knowledge.read / knowledge.write instead"
+            ));
         }
         if targets.is_empty() {
             return Err(format!(
@@ -1344,7 +1344,8 @@ impl VirtualEditorManager {
         // Verify no dangling Rust module/import references remain before deleting any `.rs` file.
         for del_path in &whole_file_deletes {
             if is_knowledges_path(del_path) {
-                return Err("virtual:write cannot delete files in .knowledges/".to_string());
+                let kdir = crate::knowledges::KNOWLEDGES_DIR;
+                return Err(format!("virtual:write cannot delete files in {kdir}/"));
             }
             let dangling =
                 find_dangling_rust_module_refs(project_dir, del_path, &all_touched_paths);
@@ -1518,7 +1519,8 @@ pub fn revert_provenance_entry(
     force: bool,
 ) -> Result<(String, String, &'static str), String> {
     if is_knowledges_path(&entry.path) {
-        return Err("cannot revert .knowledges/ files via virtual:write".to_string());
+        let kdir = crate::knowledges::KNOWLEDGES_DIR;
+        return Err(format!("cannot revert {kdir}/ files via virtual:write"));
     }
     let rel = safe_relative(&entry.path)
         .ok_or_else(|| format!("invalid path in provenance entry: '{}'", entry.path))?;

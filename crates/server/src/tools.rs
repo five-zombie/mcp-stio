@@ -42,11 +42,11 @@ pub fn requires_ticket_create_delegation(tool: &str) -> bool {
 pub const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "workflow.status",
-        description: "Inspect the workspace guided workflow stage (profile_onboarding, bootstrap_knowledge, planning, execution, review_and_sync), Tier 0-3 .knowledges/ completeness, active profile & audit_due state, active plans, ready tickets, and next recommended action (D32/D41).",
+        description: "Inspect the workspace guided workflow stage (profile_onboarding, bootstrap_knowledge, planning, execution, review_and_sync), Tier 0-3 <knowledge_dir>/ completeness, active profile & audit_due state, active plans, ready tickets, and next recommended action (D32/D41).",
     },
     ToolDef {
         name: "profile.get",
-        description: "Read the active combined Global User Profile (SQLite) and Project Profile (.knowledges/project-profile.md), compact constitution digest, audit_due status, and offline-safe audit skill recommendations (D41).",
+        description: "Read the active combined Global User Profile (SQLite) and Project Profile (<knowledge_dir>/project-profile.md), compact constitution digest, audit_due status, and offline-safe audit skill recommendations (D41).",
     },
     ToolDef {
         name: "profile.set_user",
@@ -54,7 +54,7 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "profile.set_project",
-        description: "Create or update Tier 0 .knowledges/project-profile.md with structured YAML frontmatter, auto-sync map.json & README.md, optionally record offline-safe audit skills, and return phase recalibration hints (D41).",
+        description: "Create or update Tier 0 <knowledge_dir>/project-profile.md with structured YAML frontmatter, auto-sync map.json & README.md, optionally record offline-safe audit skills, and return phase recalibration hints (D41).",
     },
     ToolDef {
         name: "profile.skip",
@@ -154,7 +154,7 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "ticket.delete",
-        description: "Explicitly delete a ticket with a required reason; syncs status & reason to .knowledges/ and audit_log (D27).",
+        description: "Explicitly delete a ticket with a required reason; syncs status & reason to <knowledge_dir>/ and audit_log (D27).",
     },
     ToolDef {
         name: "ticket.freeze",
@@ -178,7 +178,7 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "buffer.open",
-        description: "Open a virtual editor buffer for an existing or new project source file under virtual:write (optional expires_in_ms, default 10 min / max 30 min, auto-renews; .knowledges/ is forbidden — use knowledge.* tools instead, D28/AUD-17).",
+        description: "Open a virtual editor buffer for an existing or new project source file under virtual:write (optional expires_in_ms, default 10 min / max 30 min, auto-renews; <knowledge_dir>/ is forbidden — use knowledge.* tools instead, D28/AUD-17).",
     },
     ToolDef {
         name: "buffer.patch",
@@ -254,19 +254,19 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "knowledge.list",
-        description: "List documents under the workspace .knowledges/ directory (knowledges:read).",
+        description: "List documents under the workspace <knowledge_dir>/ directory (knowledges:read).",
     },
     ToolDef {
         name: "knowledge.read",
-        description: "Read a document under the workspace .knowledges/ directory (knowledges:read).",
+        description: "Read a document under the workspace <knowledge_dir>/ directory (knowledges:read).",
     },
     ToolDef {
         name: "knowledge.write",
-        description: "Write or append a document under the workspace .knowledges/ directory (knowledges:write).",
+        description: "Write or append a document under the workspace <knowledge_dir>/ directory (knowledges:write).",
     },
     ToolDef {
         name: "knowledge.scaffold",
-        description: "Bootstrap 3-Tier .knowledges/ documentation templates (preset: minimal | full | feature) idempotently under knowledges:write + session delegation (D32).",
+        description: "Bootstrap 3-Tier <knowledge_dir>/ documentation templates (preset: minimal | full | feature) idempotently under knowledges:write + session delegation (D32).",
     },
     ToolDef {
         name: "memory.list",
@@ -1441,7 +1441,9 @@ impl ToolRuntime {
                 if raw_refs.is_empty() {
                     return Err(ToolFailure::new(
                         "invalid_params",
-                        "knowledge_refs is required and must contain at least one .knowledges/ file",
+                        format!(
+                            "knowledge_refs is required and must contain at least one {ws_kdir}/ file"
+                        ),
                     ));
                 }
 
@@ -1764,7 +1766,9 @@ impl ToolRuntime {
                 if raw_refs.is_empty() {
                     return Err(ToolFailure::new(
                         "invalid_params",
-                        "knowledge_refs is required and must contain at least one .knowledges/ file",
+                        format!(
+                            "knowledge_refs is required and must contain at least one {req_kdir}/ file"
+                        ),
                     ));
                 }
 
@@ -1905,7 +1909,7 @@ impl ToolRuntime {
                         let arr = v.as_array().ok_or_else(|| {
                             ToolFailure::new(
                                 "invalid_params",
-                                "knowledge_refs must be an array of .knowledges/ paths",
+                                format!("knowledge_refs must be an array of {approve_kdir}/ paths"),
                             )
                         })?;
                         let raw_refs: Vec<String> = arr
@@ -1916,7 +1920,9 @@ impl ToolRuntime {
                         if raw_refs.is_empty() {
                             return Err(ToolFailure::new(
                                 "invalid_params",
-                                "knowledge_refs must contain at least one .knowledges/ file when provided",
+                                format!(
+                                    "knowledge_refs must contain at least one {approve_kdir}/ file when provided"
+                                ),
                             ));
                         }
                         let normalized = normalize_ticket_knowledge_refs(
@@ -6324,7 +6330,9 @@ impl ToolRuntime {
                 let (tool_name, reason) = if user_profiling_required && project_profiling_required {
                     (
                         "profile.set_user",
-                        "Fresh (greenfield) workspace: Global User Profile and Tier 0 .knowledges/project-profile.md are missing (planning/knowledge tools are hard-blocked). Project profiling is MANDATORY for fresh projects (must reach >= 80% shared definition confidence and explicit user_confirmed=true). Global User Profile is optional only if the user confirms 'yes, skip user-profiling'. Act as a gatekeeper: interview ONE question at a time (prompt 'mcp-studio-profile-onboarding'), clarify vague/contradictory answers, confirm the summary, then save via profile.set_user + profile.set_project.".to_string(),
+                        format!(
+                            "Fresh (greenfield) workspace: Global User Profile and Tier 0 {knowledge_dir}/project-profile.md are missing (planning/knowledge tools are hard-blocked). Project profiling is MANDATORY for fresh projects (must reach >= 80% shared definition confidence and explicit user_confirmed=true). Global User Profile is optional only if the user confirms 'yes, skip user-profiling'. Act as a gatekeeper: interview ONE question at a time (prompt 'mcp-studio-profile-onboarding'), clarify vague/contradictory answers, confirm the summary, then save via profile.set_user + profile.set_project."
+                        ),
                     )
                 } else if user_profiling_required {
                     (
@@ -6334,12 +6342,16 @@ impl ToolRuntime {
                 } else if is_brownfield {
                     (
                         "profile.set_project",
-                        "Existing (brownfield) workspace: Tier 0 .knowledges/project-profile.md is missing (planning/knowledge tools are blocked until aligned). Follow the brownfield profiling protocol: (1) inspect .knowledges/ if present via knowledge.list/knowledge.read; (2) ask the user's permission to inspect source files (file.list, file.read, code.grep, symbol.*) to verify project profiling accurately; (3) present the draft project profile AND ask the user about any missing/unclear items; (4) save via profile.set_project(user_confirmed=true, confidence_score>=80) ONLY once shared definition confidence is >= 80% and the user confirms.".to_string(),
+                        format!(
+                            "Existing (brownfield) workspace: Tier 0 {knowledge_dir}/project-profile.md is missing (planning/knowledge tools are blocked until aligned). Follow the brownfield profiling protocol: (1) inspect {knowledge_dir}/ if present via knowledge.list/knowledge.read; (2) ask the user's permission to inspect source files (file.list, file.read, code.grep, symbol.*) to verify project profiling accurately; (3) present the draft project profile AND ask the user about any missing/unclear items; (4) save via profile.set_project(user_confirmed=true, confidence_score>=80) ONLY once shared definition confidence is >= 80% and the user confirms."
+                        ),
                     )
                 } else {
                     (
                         "profile.set_project",
-                        "Fresh (greenfield) workspace: Tier 0 .knowledges/project-profile.md is MANDATORY and cannot be skipped. Run the project onboarding interview ONE question at a time as a gatekeeper, challenge ambiguities, present the summary for confirmation, and call profile.set_project(user_confirmed=true, confidence_score>=80) once shared definition confidence is >= 80%.".to_string(),
+                        format!(
+                            "Fresh (greenfield) workspace: Tier 0 {knowledge_dir}/project-profile.md is MANDATORY and cannot be skipped. Run the project onboarding interview ONE question at a time as a gatekeeper, challenge ambiguities, present the summary for confirmation, and call profile.set_project(user_confirmed=true, confidence_score>=80) once shared definition confidence is >= 80%."
+                        ),
                     )
                 };
                 (
@@ -6356,12 +6368,18 @@ impl ToolRuntime {
                     "knowledge.scaffold",
                     if can_write_knowledge {
                         if is_brownfield {
-                            "Brownfield workspace: audit the existing codebase for the requested feature/task and write .knowledges/ docs first (docs/ for technical docs, features/{feature_name}_prd.md, features/{feature_name}_plan.md, and .knowledges/roadmap.md) via knowledge.scaffold / knowledge.write before creating tickets.".to_string()
+                            format!(
+                                "Brownfield workspace: audit the existing codebase for the requested feature/task and write {knowledge_dir}/ docs first (docs/ for technical docs, features/{{feature_name}}_prd.md, features/{{feature_name}}_plan.md, and {knowledge_dir}/roadmap.md) via knowledge.scaffold / knowledge.write before creating tickets."
+                            )
                         } else {
-                            ".knowledges/ foundation docs are missing. Run knowledge.scaffold (creates docs/architecture.md, .knowledges/roadmap.md, and features/{feature_name}_{prd,plan}.md) or knowledge.write before creating plans or tickets.".to_string()
+                            format!(
+                                "{knowledge_dir}/ foundation docs are missing. Run knowledge.scaffold (creates docs/architecture.md, {knowledge_dir}/roadmap.md, and features/{{feature_name}}_{{prd,plan}}.md) or knowledge.write before creating plans or tickets."
+                            )
                         }
                     } else {
-                        ".knowledges/ foundation docs are missing, and your session lacks knowledge.write delegation. Ask the operator to enable Delegate knowledge.write in Dashboard -> Connected Sessions, then write .knowledges/ docs before creating tickets.".to_string()
+                        format!(
+                            "{knowledge_dir}/ foundation docs are missing, and your session lacks knowledge.write delegation. Ask the operator to enable Delegate knowledge.write in Dashboard -> Connected Sessions, then write {knowledge_dir}/ docs before creating tickets."
+                        )
                     },
                     Value::Null,
                 )
@@ -6402,20 +6420,24 @@ impl ToolRuntime {
                 )
             } else if review_or_done_count > 0 && blocked.is_empty() {
                 (
-                "review_and_sync",
-                "plan",
-                "plan.create",
-                "All active tickets are in review/done. Verify with job.start, archive completed tickets via ticket.delete (auto-syncs .knowledges/), or start the next Plan.".to_string(),
-                Value::Null,
-            )
+                    "review_and_sync",
+                    "plan",
+                    "plan.create",
+                    format!(
+                        "All active tickets are in review/done. Verify with job.start, archive completed tickets via ticket.delete (auto-syncs {knowledge_dir}/), or start the next Plan."
+                    ),
+                    Value::Null,
+                )
             } else {
                 (
-                "planning",
-                "plan",
-                "plan.create",
-                "Foundation .knowledges/ docs exist and no active tickets/plans are queued. Create a Plan (plan.create) for multi-ticket sprints/milestones, or ticket.create for a single isolated task.".to_string(),
-                Value::Null,
-            )
+                    "planning",
+                    "plan",
+                    "plan.create",
+                    format!(
+                        "Foundation {knowledge_dir}/ docs exist and no active tickets/plans are queued. Create a Plan (plan.create) for multi-ticket sprints/milestones, or ticket.create for a single isolated task."
+                    ),
+                    Value::Null,
+                )
             };
 
         let knowledge_json = match tier_report {
@@ -6432,7 +6454,7 @@ impl ToolRuntime {
                 "project_profile_ready": false,
                 "tier1_ready": false,
                 "tier1_present": [],
-                "tier1_missing": [".knowledges/docs/architecture.md"],
+                "tier1_missing": [format!("{knowledge_dir}/docs/architecture.md")],
                 "tier2_features": [],
                 "tier3_roadmap": [],
                 "missing_recommended": ["workspace project_dir is not configured"],
@@ -6501,7 +6523,7 @@ impl ToolRuntime {
                     "Call workflow.status first to inspect session_role and active stage.",
                     "Worker sessions (can_manage_tickets=false) MUST wait and poll workflow.status when ready_to_claim is empty; never call ticket.create or plan.create without Dashboard delegation.",
                     "If a worker discovers a concrete bug outside active ticket scope, submit ticket.request (bugfix, reason, knowledge_refs, files, urgency='normal'|'emergency'; emergency max 5 active/session, 1-minute auto-escalation).",
-                    "Do not create tickets before relevant .knowledges/ docs exist (Tier 1 -> Tier 2 -> Tier 3).",
+                    format!("Do not create tickets before relevant {knowledge_dir}/ docs exist (Tier 1 -> Tier 2 -> Tier 3)."),
                     "Use plan.create -> plan.validate -> plan.promote for multi-ticket sprints or milestones (>= 2 tickets); use ticket.create only for 1 isolated task.",
                     "If ready_to_claim or my_priority is non-empty, call ticket.claim instead of creating duplicate tickets."
                 ]
@@ -6512,7 +6534,7 @@ impl ToolRuntime {
                 "required_fields": ["session_id", "title", "ticket_type", "knowledge_refs", "files"],
                 "files_item_schema": {
                     "op": "create | update | delete",
-                    "path": "relative/path (never .knowledges/)",
+                    "path": format!("relative/path (never {knowledge_dir}/)"),
                     "symbol": "optional_symbol"
                 },
                 "batch_vs_single": "Use plan.create -> plan.validate -> plan.promote for >= 2 tickets; use ticket.create only for 1 isolated task."
@@ -7336,12 +7358,16 @@ impl ToolRuntime {
             if is_brownfield {
                 return Err(ToolFailure::new(
                     "profiling_required",
-                    "Project Profile (.knowledges/project-profile.md) is required for this existing (brownfield) workspace before creating docs, plans, or tickets. First inspect .knowledges/ if present, ask the user's permission to study source files to verify profiling, present the draft + missing items to the user, and save via profile.set_project(user_confirmed=true, confidence_score>=80) once shared definition confidence is >= 80%.",
+                    format!(
+                        "Project Profile ({knowledge_dir}/project-profile.md) is required for this existing (brownfield) workspace before creating docs, plans, or tickets. First inspect {knowledge_dir}/ if present, ask the user's permission to study source files to verify profiling, present the draft + missing items to the user, and save via profile.set_project(user_confirmed=true, confidence_score>=80) once shared definition confidence is >= 80%."
+                    ),
                 ));
             }
             return Err(ToolFailure::new(
                 "profiling_required",
-                "Initial Project Profile (.knowledges/project-profile.md) is MANDATORY for fresh (greenfield) workspaces and cannot be skipped. Interview the user ONE question at a time as a gatekeeper, confirm the draft, and call profile.set_project(user_confirmed=true, confidence_score>=80) once shared definition confidence is >= 80%.",
+                format!(
+                    "Initial Project Profile ({knowledge_dir}/project-profile.md) is MANDATORY for fresh (greenfield) workspaces and cannot be skipped. Interview the user ONE question at a time as a gatekeeper, confirm the draft, and call profile.set_project(user_confirmed=true, confidence_score>=80) once shared definition confidence is >= 80%."
+                ),
             ));
         }
         Ok(())
@@ -7493,7 +7519,7 @@ impl ToolRuntime {
                 let dir = proj_dir.ok_or_else(|| {
                     ToolFailure::new(
                         "invalid_params",
-                        "workspace project_dir is not configured for .knowledges/project-profile.md",
+                        format!("workspace project_dir is not configured for {knowledge_dir}/project-profile.md"),
                     )
                 })?;
 
@@ -7526,9 +7552,13 @@ impl ToolRuntime {
                     .unwrap_or(false);
                 if !user_confirmed {
                     let msg = if is_brownfield {
-                        "Explicit user confirmation is required before writing .knowledges/project-profile.md. For this existing (brownfield) project: (1) study .knowledges/ if present, (2) ask permission to study source files to verify profiling, (3) present the draft project profile AND ask the user about any missing/unclear items, then call profile.set_project(..., user_confirmed=true, confidence_score>=80) ONLY after the user confirms."
+                        format!(
+                            "Explicit user confirmation is required before writing {knowledge_dir}/project-profile.md. For this existing (brownfield) project: (1) study {knowledge_dir}/ if present, (2) ask permission to study source files to verify profiling, (3) present the draft project profile AND ask the user about any missing/unclear items, then call profile.set_project(..., user_confirmed=true, confidence_score>=80) ONLY after the user confirms."
+                        )
                     } else {
-                        "Explicit user confirmation is required before writing .knowledges/project-profile.md. Present the distilled project profile draft and any missing/unclear items to the user, ask if it is accurate, and call profile.set_project(..., user_confirmed=true, confidence_score>=80) ONLY after the user confirms."
+                        format!(
+                            "Explicit user confirmation is required before writing {knowledge_dir}/project-profile.md. Present the distilled project profile draft and any missing/unclear items to the user, ask if it is accurate, and call profile.set_project(..., user_confirmed=true, confidence_score>=80) ONLY after the user confirms."
+                        )
                     };
                     return Err(ToolFailure::new("confirmation_required", msg));
                 }
@@ -7539,7 +7569,7 @@ impl ToolRuntime {
                     .ok_or_else(|| {
                         ToolFailure::new(
                             "alignment_gate_failed",
-                            "confidence_score (0..=100, minimum 80) is required to prove >= 80% shared definition alignment with the user before writing .knowledges/project-profile.md.",
+                            format!("confidence_score (0..=100, minimum 80) is required to prove >= 80% shared definition alignment with the user before writing {knowledge_dir}/project-profile.md."),
                         )
                     })?;
                 if confidence_score > 100 {

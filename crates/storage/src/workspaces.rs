@@ -1578,7 +1578,7 @@ pub fn clone_workspace(
 
     let created = create(conn, &spec, now)?;
     if src.knowledge_dir != DEFAULT_KNOWLEDGE_DIR {
-        let _ = update(
+        let _updated_kdir = update(
             conn,
             &created.id,
             &WorkspacePatch {

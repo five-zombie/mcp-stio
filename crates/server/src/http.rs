@@ -2161,26 +2161,32 @@ fn workspace_identity(
 ) -> (String, String, String, String) {
     let db = mcp_studio_core::lock(&runtime.db);
     let knl_installed = crate::knowledges::is_knl_view_installed();
-    let workflow_hint = "Guided workflow & coding rules (D32/D35/D40):\n\
-1. START HERE: Call `workflow.status` first (with `session_id: null` on your first call, then reuse the returned `session_id` UUID on every subsequent call). It returns your `session_role` (`lead_planner` vs `worker`), `current_stage`, `next_recommended_action` (whether to START or WAIT), `ticket_creation_rules`, and `coding_lifecycle`.\n\
-2. ROLES, WAITING & WORKER BUG REQUESTS: Only sessions with `ticket.create` delegation enabled in Dashboard -> Connected Sessions (`session_role.role == \"lead_planner\"`) may call `ticket.create`, `ticket.delete`, `ticket.freeze`, `ticket.approve_request`, `ticket.reject_request`, `ticket.release_ownership`, `plan.create`, `plan.update`, or `plan.promote`. Lead Planners must review `tickets.requested` before planning new work. If your session is a `worker` (`can_manage_tickets == false`) and `tickets.ready_to_claim` is empty, WAIT and poll `workflow.status` / `ticket.list` (do NOT call `ticket.create` or `plan.create`). If a worker discovers a real bug outside active ticket scope, submit `ticket.request` (`reason`, `knowledge_refs`, `files`, optional `evidence`/`blocked_ticket_id`, `urgency: \"normal\" | \"emergency\"`; `emergency` max 5 active/session with 1-minute Lead review auto-escalation; creator-owned until done unless Lead calls `ticket.release_ownership`).\n\
-3. HOW TO CREATE TICKETS & .knowledges/ RULES (Lead Planner only): Project profiling is MANDATORY for fresh (greenfield) workspaces (cannot be skipped) and required for existing (brownfield) workspaces (study `.knowledges/` if present -> ask user permission to study sources -> present draft & ask about missing items before writing); `profile.set_project` enforces `user_confirmed=true` and `confidence_score>=80`. Global User Profiling is optional only if the user explicitly confirms `yes, skip user-profiling` before calling `profile.skip(scope='user')`. Brownfield workspaces still require tickets: audit the codebase for the user's request, write `.knowledges/` docs (`docs/` for general/technical docs, `features/{feature_name}_prd.md`, `features/{feature_name}_plan.md`, and `.knowledges/roadmap.md`), then create tickets. Every `ticket.create` requires `title`, `ticket_type` (`feature|refactor|bugfix|cleanup`), `knowledge_refs` (>= 1 existing `.knowledges/...` file), and `files` (`[{\"op\": \"create|update|delete\", \"path\": \"src/...\", \"symbol\": \"optional_symbol\"}]`, never `.knowledges/`). Use `plan.create` -> `plan.validate` -> `plan.promote` for >= 2 tickets.\n\
-4. WHEN CODING STARTS & EXACT CODING LOOP: NEVER edit or create source files before claiming a ticket (`ticket.claim`). Once a ticket is claimed by your session: `ticket.claim(ticket_id)` -> `ticket.update(ticket_id, state=\"in_progress\")` -> `buffer.open(ticket_id, path)` (optional `expires_in_ms`, default 10 min, max 30 min, auto-renews) -> `symbol.replace`/`symbol.insert`/`symbol.rename`/`symbol.delete` or `buffer.patch` -> `ticket.check()` -> `buffer.commit(ticket_id)` -> `ticket.update(ticket_id, state=\"review\")` -> `ticket.update(ticket_id, state=\"done\")`.\n\
-5. BUILT-IN SKILLS: Read MCP prompts (`mcp-studio-workflow`, `mcp-studio-ticket-rules`, `mcp-studio-coding-loop`, `mcp-studio-worker-sync`) or resources (`mcp-studio://skills/*`) for full examples.";
     let session_hint = "Session contract: every tool call requires `session_id` (string UUID or null). Pass `session_id: null` ONLY on your first tool call to claim a new session UUID; thereafter ALWAYS pass that exact returned `session_id` UUID on every subsequent tool call.";
+    let default_kdir = crate::knowledges::KNOWLEDGES_DIR;
     match mcp_studio_storage::workspaces::get(db.conn(), workspace_id) {
         Ok(Some(ws)) => {
+            let kdir = crate::knowledges::effective_knowledge_dir(&ws.knowledge_dir);
+            let workflow_hint = format!(
+                "Guided workflow & coding rules (D32/D35/D40):\n\
+1. START HERE: Call `workflow.status` first (with `session_id: null` on your first call, then reuse the returned `session_id` UUID on every subsequent call). It returns your `session_role` (`lead_planner` vs `worker`), `current_stage`, `next_recommended_action` (whether to START or WAIT), `ticket_creation_rules`, and `coding_lifecycle`.\n\
+2. ROLES, WAITING & WORKER BUG REQUESTS: Only sessions with `ticket.create` delegation enabled in Dashboard -> Connected Sessions (`session_role.role == \"lead_planner\"`) may call `ticket.create`, `ticket.delete`, `ticket.freeze`, `ticket.approve_request`, `ticket.reject_request`, `ticket.release_ownership`, `plan.create`, `plan.update`, or `plan.promote`. Lead Planners must review `tickets.requested` before planning new work. If your session is a `worker` (`can_manage_tickets == false`) and `tickets.ready_to_claim` is empty, WAIT and poll `workflow.status` / `ticket.list` (do NOT call `ticket.create` or `plan.create`). If a worker discovers a real bug outside active ticket scope, submit `ticket.request` (`reason`, `knowledge_refs`, `files`, optional `evidence`/`blocked_ticket_id`, `urgency: \"normal\" | \"emergency\"`; `emergency` max 5 active/session with 1-minute Lead review auto-escalation; creator-owned until done unless Lead calls `ticket.release_ownership`).\n\
+3. HOW TO CREATE TICKETS & {kdir}/ RULES (Lead Planner only): Project profiling is MANDATORY for fresh (greenfield) workspaces (cannot be skipped) and required for existing (brownfield) workspaces (study `{kdir}/` if present -> ask user permission to study sources -> present draft & ask about missing items before writing); `profile.set_project` enforces `user_confirmed=true` and `confidence_score>=80`. Global User Profiling is optional only if the user explicitly confirms `yes, skip user-profiling` before calling `profile.skip(scope='user')`. Brownfield workspaces still require tickets: audit the codebase for the user's request, write `{kdir}/` docs (`docs/` for general/technical docs, `features/{{feature_name}}_prd.md`, `features/{{feature_name}}_plan.md`, and `{kdir}/roadmap.md`), then create tickets. Every `ticket.create` requires `title`, `ticket_type` (`feature|refactor|bugfix|cleanup`), `knowledge_refs` (>= 1 existing `{kdir}/...` file), and `files` (`[{{\"op\": \"create|update|delete\", \"path\": \"src/...\", \"symbol\": \"optional_symbol\"}}]`, never `{kdir}/`). Use `plan.create` -> `plan.validate` -> `plan.promote` for >= 2 tickets.\n\
+4. WHEN CODING STARTS & EXACT CODING LOOP: NEVER edit or create source files before claiming a ticket (`ticket.claim`). Once a ticket is claimed by your session: `ticket.claim(ticket_id)` -> `ticket.update(ticket_id, state=\"in_progress\")` -> `buffer.open(ticket_id, path)` (optional `expires_in_ms`, default 10 min, max 30 min, auto-renews) -> `symbol.replace`/`symbol.insert`/`symbol.rename`/`symbol.delete` or `buffer.patch` -> `ticket.check()` -> `buffer.commit(ticket_id)` -> `ticket.update(ticket_id, state=\"review\")` -> `ticket.update(ticket_id, state=\"done\")`.\n\
+5. BUILT-IN SKILLS: Read MCP prompts (`mcp-studio-workflow`, `mcp-studio-ticket-rules`, `mcp-studio-coding-loop`, `mcp-studio-worker-sync`) or resources (`mcp-studio://skills/*`) for full examples."
+            );
             let mut instructions = ws.mcp_instructions;
             if knl_installed && ws.symbol_source != "treesitter" {
-                let hint = "knl-view is installed: prioritize `knl-view` first for symbol/graph tracing (`knl-view sources trace`) and `.knowledges/` synchronization (`knl-view sources sync`, D22/D30).";
+                let hint = format!(
+                    "knl-view is installed: prioritize `knl-view` first for symbol/graph tracing (`knl-view sources trace`) and `{kdir}/` synchronization (`knl-view sources sync`, D22/D30)."
+                );
                 if instructions.is_empty() {
-                    instructions = hint.to_string();
+                    instructions = hint;
                 } else if !instructions.contains("knl-view") {
                     instructions = format!("{instructions}\n\n{hint}");
                 }
             }
             if instructions.is_empty() {
-                instructions = workflow_hint.to_string();
+                instructions = workflow_hint;
             } else if !instructions.contains("workflow.status") {
                 instructions = format!("{instructions}\n\n{workflow_hint}");
             }
@@ -2193,12 +2199,9 @@ fn workspace_identity(
             let changes_since_audit =
                 mcp_studio_storage::profile::get_workspace_audit_changes(db.conn(), workspace_id)
                     .unwrap_or(0);
-            let kdir = crate::knowledges::effective_knowledge_dir(&ws.knowledge_dir);
-            if kdir != crate::knowledges::KNOWLEDGES_DIR {
+            if kdir != default_kdir {
                 instructions = format!(
-                    "{instructions}
-
-Workspace Knowledge Directory: `{kdir}/` (use `{kdir}/...` instead of `.knowledges/...` for `knowledge.*`, `project-profile.md`, and `knowledge_refs`)."
+                    "{instructions}\n\nWorkspace Knowledge Directory: `{kdir}/` (use `{kdir}/...` instead of `{default_kdir}/...` for `knowledge.*`, `project-profile.md`, and `knowledge_refs`)."
                 );
             }
             let project_profile = if ws.project_dir.trim().is_empty() {
@@ -2252,7 +2255,7 @@ Workspace Knowledge Directory: `{kdir}/` (use `{kdir}/...` instead of `.knowledg
             VERSION.to_string(),
             if knl_installed {
                 format!(
-                    "knl-view is installed: prioritize `knl-view` first for symbol/graph tracing (`knl-view sources trace`) and `.knowledges/` synchronization (`knl-view sources sync`, D22/D30).\n\n{session_hint}"
+                    "knl-view is installed: prioritize `knl-view` first for symbol/graph tracing (`knl-view sources trace`) and `{default_kdir}/` synchronization (`knl-view sources sync`, D22/D30).\n\n{session_hint}"
                 )
             } else {
                 session_hint.to_string()

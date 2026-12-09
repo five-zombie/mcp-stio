@@ -437,17 +437,32 @@ fn workspace_log_file_path(dir: &Path, workspace_id: &str) -> PathBuf {
 }
 
 fn append_workspace_log_file(path: &Path, line: &[u8]) {
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+    if let Some(parent) = path.parent()
+        && let Err(e) = fs::create_dir_all(parent)
+    {
+        eprintln!(
+            "failed to create workspace log directory {}: {e}",
+            parent.display()
+        );
+        return;
     }
     if let Ok(meta) = fs::metadata(path)
         && meta.len() >= MAX_WS_LOG_BYTES
     {
         let backup = path.with_extension("jsonl.1");
-        let _ = fs::rename(path, backup);
+        if let Err(e) = fs::rename(path, &backup) {
+            eprintln!("failed to rotate workspace log {}: {e}", path.display());
+        }
     }
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-        let _ = file.write_all(line);
+    match OpenOptions::new().create(true).append(true).open(path) {
+        Ok(mut file) => {
+            if let Err(e) = file.write_all(line) {
+                eprintln!("failed to write workspace log {}: {e}", path.display());
+            }
+        }
+        Err(e) => {
+            eprintln!("failed to open workspace log {}: {e}", path.display());
+        }
     }
 }
 

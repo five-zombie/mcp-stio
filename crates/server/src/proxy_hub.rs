@@ -328,7 +328,7 @@ impl ProxyHubSupervisor {
 
         if (preferred.is_none() || reset_requested) && actual_port >= 1024 {
             let db = mcp_studio_core::lock(&state.runtime.db);
-            let _ = repo::update_proxy(
+            if let Err(e) = repo::update_proxy(
                 db.conn(),
                 proxy_id,
                 &repo::ProxyInstancePatch {
@@ -336,7 +336,16 @@ impl ProxyHubSupervisor {
                     ..Default::default()
                 },
                 now,
-            );
+            ) {
+                state.control.logger.error(
+                    "failed to persist bound port for standalone proxy",
+                    &[
+                        field("proxy_id", proxy_id),
+                        field("port", &actual_port.to_string()),
+                        field("error", &e.to_string()),
+                    ],
+                );
+            }
         }
 
         let (tx, rx) = oneshot::channel::<()>();
@@ -600,8 +609,17 @@ impl ProxyHubSupervisor {
             let _ = ch.kill();
             let _ = ch.wait();
         }
-        let db = mcp_studio_core::lock(&state.runtime.db);
-        let _ = repo::update_tunnel_status(db.conn(), proxy_id, "stopped", "unknown", None, now);
+        {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            if let Err(e) =
+                repo::update_tunnel_status(db.conn(), proxy_id, "stopped", "unknown", None, now)
+            {
+                state.control.logger.error(
+                    "failed to record stopped tunnel status for proxy",
+                    &[field("proxy_id", proxy_id), field("error", &e.to_string())],
+                );
+            }
+        }
         was_active
     }
 
@@ -648,7 +666,7 @@ impl ProxyHubSupervisor {
         };
         {
             let db = mcp_studio_core::lock(&state.runtime.db);
-            let _ = repo::update_tunnel_status(
+            if let Err(e) = repo::update_tunnel_status(
                 db.conn(),
                 proxy_id,
                 next_runtime_status,
@@ -659,7 +677,16 @@ impl ProxyHubSupervisor {
                     None
                 },
                 now,
-            );
+            ) {
+                state.control.logger.error(
+                    "failed to persist verified tunnel status for proxy",
+                    &[
+                        field("proxy_id", proxy_id),
+                        field("status", next_runtime_status),
+                        field("error", &e.to_string()),
+                    ],
+                );
+            }
         }
         Ok(ProxyTunnelVerifyOutcome {
             dns_status,
@@ -710,7 +737,14 @@ impl ProxyHubSupervisor {
 
     fn write_tunnel_error(&self, state: &SharedState, proxy_id: &str, msg: &str, now: i64) {
         let db = mcp_studio_core::lock(&state.runtime.db);
-        let _ = repo::update_tunnel_status(db.conn(), proxy_id, "error", "unknown", Some(msg), now);
+        if let Err(e) =
+            repo::update_tunnel_status(db.conn(), proxy_id, "error", "unknown", Some(msg), now)
+        {
+            state.control.logger.error(
+                "failed to persist tunnel error status for proxy",
+                &[field("proxy_id", proxy_id), field("error", &e.to_string())],
+            );
+        }
     }
 }
 

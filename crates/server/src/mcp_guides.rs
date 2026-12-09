@@ -28,7 +28,7 @@ pub const PROMPTS: &[PromptSpec] = &[
     PromptSpec {
         name: "mcp-studio-workflow",
         title: "MCP Studio: End-to-End Workflow & Coding Lifecycle",
-        description: "Complete step-by-step skill covering session handshake, role detection (Lead Planner vs Worker), when to wait vs start, .knowledges/ docs, Plan/Ticket creation, and safe AST coding.",
+        description: "Complete step-by-step skill covering session handshake, role detection (Lead Planner vs Worker), when to wait vs start, <knowledge_dir>/ docs, Plan/Ticket creation, and safe AST coding.",
         body: "# MCP Studio End-to-End Agent Workflow & Coding Skill\n\n\
 Follow this exact sequence every time you connect to an MCP Studio workspace:\n\n\
 ## Phase 1 — Handshake & Role Orientation (Mandatory First Step)\n\
@@ -47,17 +47,17 @@ Follow this exact sequence every time you connect to an MCP Studio workspace:\n\
   - Poll `workflow.status` or `ticket.list` every ~15 seconds until the Lead Planner or Operator creates/promotes tickets into `ready_to_claim` (or ask the operator to click **Delegate ticket.create** for your session in Dashboard -> Connected Sessions).\n\
 - **Else (`session_role.role == \"lead_planner\"`):**\n\
   - Automatic profiling (`profile_onboarding`) applies ONLY to **greenfield** workspaces, and the user may always decline/skip via `profile.skip`.\n\
-  - For **brownfield** workspaces, tickets remain mandatory: audit the existing codebase / follow the user's prompt, write `.knowledges/` docs first (`docs/` for general/technical docs, `features/{feature_name}_prd.md`, `features/{feature_name}_plan.md`, and `.knowledges/roadmap.md`), then create tickets.\n\
-  - If `knowledge.tier1_ready == false` (`bootstrap_knowledge` stage): write `.knowledges/` docs first via `knowledge.scaffold` / `knowledge.write` (requires `can_write_knowledge: true` in Dashboard).\n\
-  - Once `.knowledges/` docs exist (`planning` stage): create a Plan (`plan.create` -> `plan.validate` -> `plan.promote`) for >= 2 tickets, or `ticket.create` for 1 isolated task.\n\n\
+  - For **brownfield** workspaces, tickets remain mandatory: audit the existing codebase / follow the user's prompt, write `<knowledge_dir>/` docs first (`docs/` for general/technical docs, `features/{feature_name}_prd.md`, `features/{feature_name}_plan.md`, and `<knowledge_dir>/roadmap.md`), then create tickets.\n\
+  - If `knowledge.tier1_ready == false` (`bootstrap_knowledge` stage): write `<knowledge_dir>/` docs first via `knowledge.scaffold` / `knowledge.write` (requires `can_write_knowledge: true` in Dashboard).\n\
+  - Once `<knowledge_dir>/` docs exist (`planning` stage): create a Plan (`plan.create` -> `plan.validate` -> `plan.promote`) for >= 2 tickets, or `ticket.create` for 1 isolated task.\n\n\
 ## Phase 3 — How to Create Valid Tickets & Plans (Lead Planner Only)\n\
-- **Never create tickets before relevant `.knowledges/` documentation exists.**\n\
-- `.knowledges/` structure rules: `docs/` (general/technical docs), `features/{feature_name}_prd.md` (per-feature PRD), `features/{feature_name}_plan.md` (per-feature plan), `.knowledges/roadmap.md` (global roadmap referencing `features/`).\n\
+- **Never create tickets before relevant `<knowledge_dir>/` documentation exists.**\n\
+- `<knowledge_dir>/` structure rules: `docs/` (general/technical docs), `features/{feature_name}_prd.md` (per-feature PRD), `features/{feature_name}_plan.md` (per-feature plan), `<knowledge_dir>/roadmap.md` (global roadmap referencing `features/`).\n\
 - Every `ticket.create` MUST include:\n\
   1. `title`: clear, concise task summary.\n\
   2. `ticket_type`: `\"feature\"` | `\"refactor\"` | `\"bugfix\"` | `\"cleanup\"`.\n\
-  3. `knowledge_refs`: non-empty array of existing `.knowledges/...` relative paths (e.g. `[\".knowledges/features/auth_prd.md\", \".knowledges/docs/architecture.md\"]`).\n\
-  4. `files`: non-empty array of target objects `{\"op\": \"create\" | \"update\" | \"delete\", \"path\": \"src/...\", \"symbol\": \"optional_symbol\"}`. Never put `.knowledges/` paths in `files`.\n\
+  3. `knowledge_refs`: non-empty array of existing `<knowledge_dir>/...` relative paths (e.g. `[\"<knowledge_dir>/features/auth_prd.md\", \"<knowledge_dir>/docs/architecture.md\"]`).\n\
+  4. `files`: non-empty array of target objects `{\"op\": \"create\" | \"update\" | \"delete\", \"path\": \"src/...\", \"symbol\": \"optional_symbol\"}`. Never put `<knowledge_dir>/` paths in `files`.\n\
 - For multi-ticket work (>= 2 tickets or dependent tasks): use `plan.create` -> `plan.validate` -> `plan.promote` so all tickets and `depends_on` edges are created atomically.\n\n\
 ## Phase 4 — When Coding Starts & The Exact Coding Loop (Strictly Enforced)\n\
 **CRITICAL RULE: NEVER edit or create source files before claiming a ticket (`ticket.claim`).**\n\
@@ -79,7 +79,7 @@ Coding starts ONLY after `ticket.claim` succeeds for your `session_id`:\n\
         body: "# MCP Studio Ticket & Plan Creation Rules\n\n\
 ## 1. Prerequisites\n\
 1. Your session MUST have `ticket.create` delegation enabled in Dashboard -> Workspace -> **Connected Sessions** (`session_role.can_manage_tickets == true`).\n\
-2. Relevant specification documents MUST already exist under `.knowledges/` (check with `workflow.status` or `knowledge.list`).\n\n\
+2. Relevant specification documents MUST already exist under `<knowledge_dir>/` (check with `workflow.status` or `knowledge.list`).\n\n\
 ## 2. When to Use `plan.create` vs `ticket.create`\n\
 - **2 or more tickets / sprint / milestone / dependent tasks:** Use `plan.create` -> `plan.validate` -> `plan.promote`.\n\
 - **1 isolated bugfix or cleanup on an already-documented feature:** Use `ticket.create` directly.\n\
@@ -91,7 +91,7 @@ Coding starts ONLY after `ticket.claim` succeeds for your `session_id`:\n\
   \"title\": \"Implement JWT token validation middleware\",\n\
   \"description\": \"Validate Bearer JWT signature and exp claim before routing.\",\n\
   \"ticket_type\": \"feature\",\n\
-  \"knowledge_refs\": [\".knowledges/features/auth.md\"],\n\
+  \"knowledge_refs\": [\"<knowledge_dir>/features/auth.md\"],\n\
   \"files\": [\n\
     { \"op\": \"create\", \"path\": \"src/auth/jwt.rs\" },\n\
     { \"op\": \"update\", \"path\": \"src/router.rs\", \"symbol\": \"build_router\" }\n\
@@ -99,10 +99,10 @@ Coding starts ONLY after `ticket.claim` succeeds for your `session_id`:\n\
   \"depends_on\": []\n\
 }\n\
 ```\n\
-- `knowledge_refs` (REQUIRED, >= 1 item): Must start with `.knowledges/`, contain no `..`, and point to an existing file on disk.\n\
+- `knowledge_refs` (REQUIRED, >= 1 item): Must start with `<knowledge_dir>/`, contain no `..`, and point to an existing file on disk.\n\
 - `files` (REQUIRED, >= 1 item):\n\
   - `op`: `\"create\"` (file must NOT exist on disk yet; omit `symbol`), `\"update\"` (file must exist on disk or be created by a `depends_on` ticket; optional Rust `symbol`), or `\"delete\"` (file must exist on disk; no dangling Rust `mod`/`use` references outside this ticket).\n\
-  - `path`: Relative to workspace project root. **Forbidden:** paths inside `.knowledges/` (use `knowledge.write` instead).\n\
+  - `path`: Relative to workspace project root. **Forbidden:** paths inside `<knowledge_dir>/` (use `knowledge.write` instead).\n\
   - `symbol` (optional): Rust item name (`fn`, `struct`, `enum`, `trait`, `mod`). Locking at symbol granularity allows another agent to edit a different symbol in the same file concurrently!\n\n\
 ## 4. Worker Bug Requests (`ticket.request`) & Lead Review (`D40`)\n\
 - Workers without `ticket_create_delegated` may file bugfixes via `ticket.request` (`reason`, `knowledge_refs`, `files`, optional `evidence`/`blocked_ticket_id`, `urgency: \"normal\" | \"emergency\"`).\n\
@@ -154,7 +154,7 @@ Coding starts ONLY after `ticket.claim` succeeds for your `session_id`:\n\
     PromptSpec {
         name: "mcp-studio-profile-onboarding",
         title: "MCP Studio: 7-Step User & Project Profile Onboarding",
-        description: "Structured 7-step English interview (greenfield vs brownfield aware) to capture Global User Profile (SQLite) and Tier 0 .knowledges/project-profile.md constitution, audit cadence, skills, and DoD.",
+        description: "Structured 7-step English interview (greenfield vs brownfield aware) to capture Global User Profile (SQLite) and Tier 0 <knowledge_dir>/project-profile.md constitution, audit cadence, skills, and DoD.",
         body: "# MCP Studio User & Project Profile Onboarding (7-Step Interview)\n\n\
 First call `profile.get` to inspect `project_mode` (`greenfield` vs `brownfield`), `user_profile_skipped`, `profiling_skipped`, and what is already set. Automatic profiling applies ONLY to **greenfield** projects, and planning/knowledge tools are **hard-blocked** until profiling is completed OR the user explicitly confirms skipping.\n\n\
 ## Mandatory Gatekeeper Rules (Do NOT Skip Silently & Do NOT Bulk-Dump Questions)\n\
@@ -184,7 +184,7 @@ Initial project profiling CANNOT be skipped on fresh projects. Interview the use
 7. **Definition of Done (DoD):** Pick `prototype`, `strict_dev`, or `custom` checklist.\n\
 Present the complete draft, ask the user to confirm accuracy and fill any gaps, then call `profile.set_project(..., user_confirmed=true, confidence_score=<80..100>)`.\n\n\
 ### Mode B — Existing Project (`project_mode == \"brownfield\"`): Study -> Ask Permission -> Verify & Confirm\n\
-1. **Study `.knowledges/` first (if present):** Call `knowledge.list` and `knowledge.read` to extract existing architecture, conventions, and goals.\n\
+1. **Study `<knowledge_dir>/` first (if present):** Call `knowledge.list` and `knowledge.read` to extract existing architecture, conventions, and goals.\n\
 2. **Ask explicit permission to study source code:** Before deep-scanning source files, ask the user for permission to inspect the codebase (`file.list`, `file.read`, `code.grep`, `symbol.*`) to ensure the project profile is accurate.\n\
 3. **Draft + Gap Check BEFORE writing:** Present the inferred draft project profile to the user, explicitly ask **whether the profiling is accurate**, AND **ask about every item that is missing or unclear** (e.g. lifecycle phase, stack familiarity, principles, audit cadence, DoD, non-goals).\n\
 4. **80% Alignment Gate:** Clarify gaps one question at a time until shared definition confidence is `>= 80%` and the user confirms, then call `profile.set_project(..., user_confirmed=true, confidence_score=<80..100>)`.\n",
@@ -196,7 +196,7 @@ pub const RESOURCES: &[ResourceSpec] = &[
         uri: "mcp-studio://profile/active",
         name: "active-profile",
         title: "Active User & Project Profile Constitution",
-        description: "Live combined Global User Profile (SQLite), Project Profile (.knowledges/project-profile.md), compact constitution digest, and audit_due status for this workspace.",
+        description: "Live combined Global User Profile (SQLite), Project Profile (<knowledge_dir>/project-profile.md), compact constitution digest, and audit_due status for this workspace.",
         mime_type: "application/json",
         text: "{\"note\": \"Read via workspace MCP endpoint for live profile state.\"}",
     },
@@ -330,7 +330,7 @@ fn schema_with(
 fn file_target_item_schema() -> Value {
     json!({
         "type": "object",
-        "description": "Target file/symbol mutation entry. Paths under .knowledges/ are forbidden (use knowledge.* tools).",
+        "description": "Target file/symbol mutation entry. Paths under <knowledge_dir>/ are forbidden (use knowledge.* tools).",
         "properties": {
             "op": {
                 "type": "string",
@@ -534,7 +534,7 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
                 (
                     "knowledge_refs",
                     str_arr(
-                        "Existing .knowledges/ document paths backing this plan (e.g. ['.knowledges/docs/prd.md']).",
+                        "Existing <knowledge_dir>/ document paths backing this plan (e.g. ['<knowledge_dir>/docs/prd.md']).",
                     ),
                 ),
                 (
@@ -569,7 +569,7 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
                                 "files": { "type": "array", "items": file_target_item_schema(), "description": "Declarative files manifest for this ticket." },
                                 "depends_on_keys": str_arr("Local ref_key dependencies within this plan (must form a DAG)."),
                                 "depends_on_tickets": str_arr("Optional existing workspace ticket_id dependencies."),
-                                "knowledge_refs": str_arr("Optional .knowledges/ paths (falls back to plan.knowledge_refs if empty).")
+                                "knowledge_refs": str_arr("Optional <knowledge_dir>/ paths (falls back to plan.knowledge_refs if empty).")
                             },
                             "required": ["ref_key", "title", "files"]
                         }
@@ -588,7 +588,7 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
                     "kind",
                     json!({ "type": "string", "enum": ["sprint", "milestone", "epic", "hotfix"] }),
                 ),
-                ("knowledge_refs", str_arr("Updated .knowledges/ paths.")),
+                ("knowledge_refs", str_arr("Updated <knowledge_dir>/ paths.")),
                 (
                     "milestones",
                     json!({ "type": "array", "description": "Updated milestones list." }),
@@ -633,12 +633,12 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
                 ),
                 (
                     "files",
-                    json!({ "type": "array", "minItems": 1, "items": file_target_item_schema(), "description": "REQUIRED declarative manifest of file/symbol operations [{op, path, symbol}]. Must not include .knowledges/." }),
+                    json!({ "type": "array", "minItems": 1, "items": file_target_item_schema(), "description": "REQUIRED declarative manifest of file/symbol operations [{op, path, symbol}]. Must not include <knowledge_dir>/." }),
                 ),
                 (
                     "knowledge_refs",
                     str_arr(
-                        "REQUIRED (>= 1) existing relative paths under .knowledges/ (e.g. ['.knowledges/docs/prd.md']).",
+                        "REQUIRED (>= 1) existing relative paths under <knowledge_dir>/ (e.g. ['<knowledge_dir>/docs/prd.md']).",
                     ),
                 ),
                 (
@@ -693,7 +693,7 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
                 (
                     "knowledge_refs",
                     str_arr(
-                        "REQUIRED (>= 1) existing relative paths under .knowledges/ relevant to this bug.",
+                        "REQUIRED (>= 1) existing relative paths under <knowledge_dir>/ relevant to this bug.",
                     ),
                 ),
                 (
@@ -719,7 +719,7 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
                 ),
                 (
                     "knowledge_refs",
-                    str_arr("Optional revised .knowledges/ references."),
+                    str_arr("Optional revised <knowledge_dir>/ references."),
                 ),
             ],
             &["ticket_id"],
@@ -843,7 +843,7 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
                 (
                     "reason",
                     s(
-                        "REQUIRED non-empty completion or deletion reason (automatically appended to referenced .knowledges/ docs and ticket-history.md).",
+                        "REQUIRED non-empty completion or deletion reason (automatically appended to referenced <knowledge_dir>/ docs and ticket-history.md).",
                     ),
                 ),
             ],
@@ -1028,7 +1028,7 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
                 (
                     "path",
                     s(
-                        "Relative file path declared in the ticket's files manifest (never .knowledges/).",
+                        "Relative file path declared in the ticket's files manifest (never <knowledge_dir>/).",
                     ),
                 ),
                 (
@@ -1531,7 +1531,7 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
             session_prop,
             vec![(
                 "path",
-                s("Relative path under .knowledges/ (e.g. '.knowledges/docs/prd.md')."),
+                s("Relative path under <knowledge_dir>/ (e.g. '<knowledge_dir>/docs/prd.md')."),
             )],
             &["path"],
         ),
@@ -1541,7 +1541,7 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
                 (
                     "path",
                     s(
-                        "Relative path under .knowledges/ (requires Dashboard knowledge.write delegation).",
+                        "Relative path under <knowledge_dir>/ (requires Dashboard knowledge.write delegation).",
                     ),
                 ),
                 ("content", s("Markdown or JSON content to write.")),

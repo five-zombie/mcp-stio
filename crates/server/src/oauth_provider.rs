@@ -625,9 +625,9 @@ pub async fn register_client(
             },
         ) {
             Ok(c) => {
-                if let Err(e) = accounts::insert_audit(
+                if let Err(err) = accounts::insert_audit(
                     conn.conn(),
-                    "oauth_dcr",
+                    "oauth",
                     Some(&c.client_id),
                     "oauth.dcr_registered",
                     Some("workspace"),
@@ -636,12 +636,10 @@ pub async fn register_client(
                     &json!({ "client_name": client_name }).to_string(),
                     now,
                 ) {
-                    state.control.logger.warn(
-                        "oauth dcr audit insert failed",
-                        &[
-                            crate::logging::field("workspace_id", &workspace_id),
-                            crate::logging::field("err", &e.to_string()),
-                        ],
+                    return oauth_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "server_error",
+                        &format!("failed to record OAuth DCR audit log: {err}"),
                     );
                 }
                 c
@@ -958,7 +956,7 @@ pub async fn decide_consent(
                 "Could not save authorization.",
             )
         })?;
-        let _ = accounts::insert_audit(
+        accounts::insert_audit(
             conn.conn(),
             "user",
             Some(&session.user_id.to_string()),
@@ -968,7 +966,14 @@ pub async fn decide_consent(
             None,
             &json!({"client_id": p.client_id}).to_string(),
             now,
-        );
+        )
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "Could not save authorization audit record.",
+            )
+        })?;
         let url = callback_url(&p.redirect_uri, &[("code", &code), ("state", &p.state)]);
         return Ok(Json(json!({"data": {"redirect_uri": url}})));
     }
@@ -1456,13 +1461,19 @@ pub async fn token_endpoint(
                         );
                     }
                     Ok(repo::AuthCodeLookup::ReplayRevoked) => {
-                        let _ = repo::consume_auth_code(
+                        if let Err(err) = repo::consume_auth_code(
                             conn.conn(),
                             &workspace_id,
                             code,
                             now,
                             &state.runtime.token_pepper,
-                        );
+                        ) {
+                            return oauth_error(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "server_error",
+                                &format!("failed to consume replayed authorization code: {err}"),
+                            );
+                        }
                         return oauth_error(
                             StatusCode::BAD_REQUEST,
                             "invalid_grant",
@@ -2197,9 +2208,9 @@ pub async fn proxy_register_client(
             },
         ) {
             Ok(c) => {
-                let _ = accounts::insert_audit(
+                if let Err(err) = accounts::insert_audit(
                     conn.conn(),
-                    "oauth_dcr",
+                    "oauth",
                     Some(&c.client_id),
                     "proxy.oauth.dcr_registered",
                     Some("proxy_instance"),
@@ -2207,7 +2218,13 @@ pub async fn proxy_register_client(
                     None,
                     &json!({ "client_name": client_name }).to_string(),
                     now,
-                );
+                ) {
+                    return oauth_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "server_error",
+                        &format!("failed to record OAuth DCR audit log: {err}"),
+                    );
+                }
                 c
             }
             Err(e) => {
@@ -2466,13 +2483,21 @@ pub async fn proxy_token_endpoint(
                         );
                     }
                     Ok(repo::AuthCodeLookup::ReplayRevoked) => {
-                        let _ = proxy_repo::consume_auth_code(
+                        if let Err(err) = proxy_repo::consume_auth_code(
                             conn.conn(),
                             &proxy_id,
                             code,
                             now,
                             &state.runtime.token_pepper,
-                        );
+                        ) {
+                            return oauth_error(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "server_error",
+                                &format!(
+                                    "failed to consume replayed proxy authorization code: {err}"
+                                ),
+                            );
+                        }
                         return oauth_error(
                             StatusCode::BAD_REQUEST,
                             "invalid_grant",
@@ -2582,13 +2607,19 @@ pub async fn proxy_token_endpoint(
                         );
                     }
                     Ok(repo::RefreshTokenLookup::ReplayRevoked) => {
-                        let _ = proxy_repo::consume_refresh_token(
+                        if let Err(err) = proxy_repo::consume_refresh_token(
                             conn.conn(),
                             &proxy_id,
                             raw_rt,
                             now,
                             &state.runtime.token_pepper,
-                        );
+                        ) {
+                            return oauth_error(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "server_error",
+                                &format!("failed to consume replayed proxy refresh token: {err}"),
+                            );
+                        }
                         return oauth_error(
                             StatusCode::BAD_REQUEST,
                             "invalid_grant",

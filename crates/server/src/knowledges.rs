@@ -456,12 +456,9 @@ pub struct KnowledgeTierReport {
 /// AUD-19 `.knowledges/` structure rules:
 /// `docs/` (general/technical docs), `features/{feature_name}_prd.md`,
 /// `features/{feature_name}_plan.md`, and `.knowledges/roadmap.md`.
-const TIER1_REQUIRED: &[&str] = &[".knowledges/docs/architecture.md"];
-const TIER1_RECOMMENDED: &[&str] = &[
-    ".knowledges/docs/data-model.md",
-    ".knowledges/docs/decisions.md",
-];
-const TIER3_RECOMMENDED: &[&str] = &[".knowledges/roadmap.md"];
+const TIER1_REQUIRED_REL: &[&str] = &["docs/architecture.md"];
+const TIER1_RECOMMENDED_REL: &[&str] = &["docs/data-model.md", "docs/decisions.md"];
+const TIER3_RECOMMENDED_REL: &[&str] = &["roadmap.md"];
 
 /// Inspect `<knowledge_dir>/` directory and classify documents by Tier 0 / Tier 1 / Tier 2 / Tier 3.
 pub fn inspect_knowledge_tiers_in(project_dir: &Path, knowledge_dir: &str) -> KnowledgeTierReport {
@@ -482,8 +479,7 @@ pub fn inspect_knowledge_tiers_in(project_dir: &Path, knowledge_dir: &str) -> Kn
 
     let mut tier1_present = docs_files.clone();
     let mut tier1_missing = Vec::new();
-    for &req in TIER1_REQUIRED {
-        let rel = req.strip_prefix(".knowledges/").unwrap_or(req);
+    for &rel in TIER1_REQUIRED_REL {
         let full = format!("{kdir}/{rel}");
         if !has(&full) && docs_files.is_empty() {
             tier1_missing.push(full);
@@ -491,8 +487,7 @@ pub fn inspect_knowledge_tiers_in(project_dir: &Path, knowledge_dir: &str) -> Kn
     }
 
     let mut missing_recommended = tier1_missing.clone();
-    for &rec in TIER1_RECOMMENDED {
-        let rel = rec.strip_prefix(".knowledges/").unwrap_or(rec);
+    for &rel in TIER1_RECOMMENDED_REL {
         let full = format!("{kdir}/{rel}");
         if !has(&full) {
             missing_recommended.push(full);
@@ -514,8 +509,7 @@ pub fn inspect_knowledge_tiers_in(project_dir: &Path, knowledge_dir: &str) -> Kn
         })
         .cloned()
         .collect();
-    for &rec in TIER3_RECOMMENDED {
-        let rel = rec.strip_prefix(".knowledges/").unwrap_or(rec);
+    for &rel in TIER3_RECOMMENDED_REL {
         let full = format!("{kdir}/{rel}");
         if !has(&full) && tier3_roadmap.is_empty() {
             missing_recommended.push(full);
@@ -542,7 +536,7 @@ pub fn inspect_knowledge_tiers_in(project_dir: &Path, knowledge_dir: &str) -> Kn
 pub fn is_brownfield_project_in(project_dir: &Path, knowledge_dir: &str) -> bool {
     const IGNORED_DIRS: &[&str] = &[
         ".git",
-        ".knowledges",
+        KNOWLEDGES_DIR,
         ".serena",
         ".agents",
         ".vscode",
@@ -1067,7 +1061,7 @@ pub fn scaffold_knowledge_in(
         "skipped": skipped,
         "knl_view_detected": knl_view,
         "sync_hint": if knl_view && kdir == KNOWLEDGES_DIR {
-            "knl-view detected in PATH; run `knl-view sources sync` after editing .knowledges/.".to_string()
+            format!("knl-view detected in PATH; run `knl-view sources sync` after editing {KNOWLEDGES_DIR}/.")
         } else {
             format!("knowledge scaffold written directly under {kdir}/.")
         }

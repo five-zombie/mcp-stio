@@ -463,9 +463,13 @@ pub fn rename(
             Ok(report)
         }
         Err(e) => {
-            let _ = conn.execute_batch(
+            if let Err(rb_err) = conn.execute_batch(
                 "ROLLBACK TO SAVEPOINT sp_memory_rename; RELEASE SAVEPOINT sp_memory_rename;",
-            );
+            ) {
+                return Err(MemoryError::Db(format!(
+                    "{e}; failed to roll back savepoint sp_memory_rename: {rb_err}"
+                )));
+            }
             Err(e)
         }
     }

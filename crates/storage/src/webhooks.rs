@@ -219,8 +219,9 @@ pub fn delete_with_secret(conn: &Connection, id: &str) -> Result<bool, WebhookEr
     conn.execute("BEGIN IMMEDIATE;", [])
         .map_err(|e| tx_err(crate::db::map_sql_err(e, "webhooks")))?;
     let step = (|| -> Result<bool, WebhookError> {
-        let _ = secrets::delete_secret(conn, SecretOwnerType::Webhook, id, WEBHOOK_SECRET_NAME)
-            .map_err(|e| WebhookError::Db(e.to_string()))?;
+        let _deleted_secret =
+            secrets::delete_secret(conn, SecretOwnerType::Webhook, id, WEBHOOK_SECRET_NAME)
+                .map_err(|e| WebhookError::Db(e.to_string()))?;
         let n = conn
             .execute("DELETE FROM webhooks WHERE id = ?1", params![id])
             .map_err(map_err)?;
