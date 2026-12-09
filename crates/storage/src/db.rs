@@ -227,6 +227,20 @@ pub fn seed_dev_workspace(conn: &Connection) -> Result<(), DbError> {
     Ok(())
 }
 
+/// Roll back an active SQLite transaction if one is open, reporting unexpected failures.
+pub fn rollback_tx(conn: &Connection) {
+    if !conn.is_autocommit()
+        && let Err(e) = conn.execute_batch("ROLLBACK;")
+    {
+        eprintln!("mcp-studio-storage: failed to roll back SQLite transaction: {e}");
+    }
+}
+
+/// Roll back an active SQLite transaction on a [`Db`] handle.
+pub fn rollback_db(db: &Db) {
+    rollback_tx(db.conn());
+}
+
 pub(crate) fn map_sql_err(e: rusqlite::Error, _sql: &str) -> DbError {
     match e {
         rusqlite::Error::SqliteFailure(ef, msg) => match ef.code {
@@ -320,7 +334,7 @@ pub fn migrate(
 
         if let Err(err) = step {
             // Best-effort rollback: the connection may already be in an error state.
-            let _ = db.exec("ROLLBACK;");
+            rollback_db(db);
             return Err(err);
         }
 
@@ -351,7 +365,7 @@ fn backup_database(
     }
     drop(dst);
 
-    let _ = db_path; // kept for caller clarity; backup uses the active handle
+    let _db_path = db_path; // kept for caller clarity; backup uses the active handle
     Ok(out_path.to_string_lossy().into_owned())
 }
 
@@ -514,7 +528,7 @@ pub fn create_backup_bundle(
         std::process::id()
     ));
     if tmp_dir.exists() {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
+        mcp_studio_core::remove_temp_dir(&tmp_dir);
     }
     std::fs::create_dir_all(&tmp_dir).map_err(|e| BackupError::Io(e.to_string()))?;
 
@@ -564,18 +578,26 @@ pub fn create_backup_bundle(
         Ok(m) => m,
         Err(e) => {
             // Best-effort cleanup of staging directory on failed backup.
-            let _ = std::fs::remove_dir_all(&tmp_dir);
+            mcp_studio_core::remove_temp_dir(&tmp_dir);
             return Err(e);
         }
     };
 
     if bundle_dir.exists() {
         // Empty target directory existed; remove so atomic rename succeeds cleanly.
-        let _ = std::fs::remove_dir(bundle_dir);
+        if let Err(e) = std::fs::remove_dir(bundle_dir)
+            && e.kind() != std::io::ErrorKind::NotFound
+            && e.kind() != std::io::ErrorKind::DirectoryNotEmpty
+        {
+            eprintln!(
+                "mcp-studio-storage: failed to remove empty bundle dir {}: {e}",
+                bundle_dir.display()
+            );
+        }
     }
     if let Err(e) = std::fs::rename(&tmp_dir, bundle_dir) {
         // Best-effort cleanup of staging directory on rename failure.
-        let _ = std::fs::remove_dir_all(&tmp_dir);
+        mcp_studio_core::remove_temp_dir(&tmp_dir);
         return Err(BackupError::Io(e.to_string()));
     }
 

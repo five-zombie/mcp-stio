@@ -234,7 +234,7 @@ pub fn delete_with_secret(conn: &Connection, id: &str) -> Result<bool, WebhookEr
         }
         Err(e) => {
             // Best-effort rollback on already-failed transaction.
-            let _ = conn.execute("ROLLBACK;", []);
+            crate::db::rollback_tx(conn);
             Err(e)
         }
     }

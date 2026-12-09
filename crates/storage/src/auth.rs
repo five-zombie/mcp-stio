@@ -358,7 +358,7 @@ pub fn rotate_token(
         Err(e) => {
             // Best-effort rollback: the transaction auto-aborts if a statement fails;
             // a second rollback failure adds no information.
-            let _ = conn.execute_batch("ROLLBACK;");
+            crate::db::rollback_tx(conn);
             Err(e)
         }
     }
@@ -564,7 +564,7 @@ pub fn set_workspace_auth_methods(
         Ok(()) => conn.execute_batch("COMMIT;").map_err(from_db)?,
         Err(e) => {
             // Best-effort rollback on a transaction that has already failed.
-            let _ = conn.execute_batch("ROLLBACK;");
+            crate::db::rollback_tx(conn);
             return Err(e);
         }
     }
@@ -1494,7 +1494,7 @@ pub fn rotate_refresh_token_atomic(
         }
         Err(e) => {
             // Best-effort rollback on already-failed transaction.
-            let _ = conn.execute_batch("ROLLBACK");
+            crate::db::rollback_tx(conn);
             Err(e)
         }
     }

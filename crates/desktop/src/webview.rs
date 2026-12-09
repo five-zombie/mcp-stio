@@ -163,6 +163,8 @@ pub fn run(cfg: DesktopConfig, _supervisor: InProcessSupervisor) -> Result<(), S
     }
     eprintln!("[mcp-studio-desktop] Press Enter to exit...");
     let mut line = String::new();
-    let _ = std::io::stdin().read_line(&mut line);
+    if let Err(e) = std::io::stdin().read_line(&mut line) {
+        eprintln!("[mcp-studio-desktop] stdin read ended: {e}");
+    }
     Ok(())
 }

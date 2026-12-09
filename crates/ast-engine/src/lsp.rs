@@ -262,10 +262,7 @@ impl LspSidecarSource {
             )
         };
         if let Err(e) = sync_res {
-            let _ = entry
-                .session
-                .request_best_effort(entry.next_req_id, "shutdown", Value::Null);
-            let _ = entry.session.notify("exit", Value::Null);
+            shutdown_lsp_session(&mut entry);
             return Err(e);
         }
 
@@ -279,11 +276,7 @@ impl LspSidecarSource {
                 Ok((out, diags))
             }
             Err(e) => {
-                let _ =
-                    entry
-                        .session
-                        .request_best_effort(entry.next_req_id, "shutdown", Value::Null);
-                let _ = entry.session.notify("exit", Value::Null);
+                shutdown_lsp_session(&mut entry);
                 Err(e)
             }
         }
@@ -516,10 +509,35 @@ struct ChildGuard {
     child: Child,
 }
 
+fn terminate_lsp_child(child: &mut std::process::Child) {
+    if let Err(e) = child.kill()
+        && e.kind() != std::io::ErrorKind::InvalidInput
+    {
+        eprintln!("mcp-studio-ast-engine: failed to kill LSP child: {e}");
+    }
+    if let Err(e) = child.wait()
+        && e.kind() != std::io::ErrorKind::InvalidInput
+    {
+        eprintln!("mcp-studio-ast-engine: failed to reap LSP child: {e}");
+    }
+}
+
+fn shutdown_lsp_session(entry: &mut PooledLspEntry) {
+    if entry
+        .session
+        .request_best_effort(entry.next_req_id, "shutdown", Value::Null)
+        .is_none()
+    {
+        // Server already closed or unresponsive; still attempt exit notification.
+    }
+    if let Err(e) = entry.session.notify("exit", Value::Null) {
+        eprintln!("mcp-studio-ast-engine: LSP exit notify warning: {e}");
+    }
+}
+
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        terminate_lsp_child(&mut self.child);
     }
 }
 
@@ -542,8 +560,7 @@ impl LspStdioSession {
             .map_err(|e| AstError::ExternalUnavailable(format!("failed to spawn LSP: {e}")))?;
 
         let Some(stdout) = child.stdout.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_lsp_child(&mut child);
             return Err(AstError::ExternalUnavailable(
                 "LSP stdout pipe unavailable".to_string(),
             ));
@@ -561,7 +578,9 @@ impl LspStdioSession {
                     }
                     Ok(None) => break,
                     Err(err) => {
-                        let _ = tx.send(Err(err));
+                        if tx.send(Err(err)).is_err() {
+                            // Receiver dropped before error delivery.
+                        }
                         break;
                     }
                 }

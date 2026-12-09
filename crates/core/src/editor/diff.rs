@@ -426,8 +426,7 @@ pub fn format_bytes_in_memory(bytes: &[u8], lang: Option<AstLanguage>) -> Vec<u8
         && stdin.write_all(source.as_bytes()).is_err()
     {
         // Best-effort process cleanup on broken stdin pipe.
-        let _ = child.kill();
-        let _ = child.wait();
+        crate::terminate_child(&mut child);
         return bytes.to_vec();
     }
 

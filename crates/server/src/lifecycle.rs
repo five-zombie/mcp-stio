@@ -263,7 +263,9 @@ impl WorkspaceSupervisor {
         tokio::spawn(async move {
             let server = axum::serve(listener, router).with_graceful_shutdown(async move {
                 // Shutdown triggers either on explicit send or when the sender is dropped.
-                let _ = rx.await;
+                match rx.await {
+                    Ok(()) | Err(_) => {}
+                }
             });
             if let Err(e) = server.await {
                 logger.error(
@@ -325,7 +327,7 @@ impl WorkspaceSupervisor {
         };
         if let Some(running) = removed {
             // Best-effort signal; send failure means the listener task already exited.
-            let _ = running.shutdown.send(());
+            if running.shutdown.send(()).is_err() { /* listener task already exited */ }
             state.control.logger.info(
                 "workspace listener stopped",
                 &[

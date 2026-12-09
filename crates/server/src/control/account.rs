@@ -534,7 +534,7 @@ pub(super) async fn account_mfa_get(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let now = now_ms();
-    let _ = session_from(&state, &headers, now)?;
+    session_from(&state, &headers, now)?;
     let st = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
         accounts::get_mfa_status(conn.conn()).map_err(|e| map_err(&state, &e))?

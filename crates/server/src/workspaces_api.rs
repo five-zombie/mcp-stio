@@ -1297,7 +1297,7 @@ pub fn export_workspace_config_to_disk(
     })?;
     if let Err(_e) = std::fs::rename(&tmp_path, &target) {
         // Best-effort cleanup of temp file before returning the I/O error.
-        let _ = std::fs::remove_file(&tmp_path);
+        mcp_studio_core::remove_temp_file(&tmp_path);
         return Err(ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "io_error",

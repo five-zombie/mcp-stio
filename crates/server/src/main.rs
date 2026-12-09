@@ -1355,7 +1355,7 @@ fn resolve_home_dir(env: &EnvLookup) -> PathBuf {
 fn run_install_service(cfg: &config::Config, env: &EnvLookup) {
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (cfg, env);
+        let _unused_args = (cfg, env);
         eprintln!("mcp-studio: --install-service is only supported on Linux (systemd --user)");
         std::process::exit(2);
     }
@@ -1414,13 +1414,13 @@ fn run_install_service(cfg: &config::Config, env: &EnvLookup) {
                 if let Err(e) =
                     std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
                 {
-                    let _ = std::fs::remove_file(&staged);
+                    mcp_studio_core::remove_temp_file(&staged);
                     eprintln!("mcp-studio: failed to set executable permissions: {e}");
                     std::process::exit(2);
                 }
             }
             if let Err(e) = std::fs::rename(&staged, &installed_bin) {
-                let _ = std::fs::remove_file(&staged);
+                mcp_studio_core::remove_temp_file(&staged);
                 eprintln!(
                     "mcp-studio: failed to install binary to {}: {e}",
                     installed_bin.display()
@@ -1474,7 +1474,7 @@ Listening on:     http://{}:{}",
 fn run_uninstall_service(env: &EnvLookup) {
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = env;
+        let _unused_env = env;
         eprintln!("mcp-studio: --uninstall-service is only supported on Linux (systemd --user)");
         std::process::exit(2);
     }
@@ -1483,18 +1483,24 @@ fn run_uninstall_service(env: &EnvLookup) {
     {
         let home = resolve_home_dir(env);
         let unit_file = home.join(".config/systemd/user/mcp-studio.service");
-        let _ = std::process::Command::new("systemctl")
+        if let Err(e) = std::process::Command::new("systemctl")
             .args(["--user", "disable", "--now", "mcp-studio.service"])
-            .status();
+            .status()
+        {
+            eprintln!("mcp-studio: warning: failed to run systemctl disable: {e}");
+        }
         if unit_file.exists()
             && let Err(e) = std::fs::remove_file(&unit_file)
         {
             eprintln!("mcp-studio: failed to remove {}: {e}", unit_file.display());
             std::process::exit(2);
         }
-        let _ = std::process::Command::new("systemctl")
+        if let Err(e) = std::process::Command::new("systemctl")
             .args(["--user", "daemon-reload"])
-            .status();
+            .status()
+        {
+            eprintln!("mcp-studio: warning: failed to run systemctl daemon-reload: {e}");
+        }
         println!("Removed systemd user service: {}", unit_file.display());
     }
 }

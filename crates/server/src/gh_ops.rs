@@ -316,7 +316,7 @@ pub fn handle_gh_write(
                 gh_args.push(r.clone());
             }
             // Exit status & stderr already checked by `run_gh`; stdout is unused.
-            let _ = run_gh(&gh_args)?;
+            run_gh(&gh_args)?;
             let meta = json!({ "repo": repo_slug, "run_id": run_id, "failed_only": failed_only });
             Ok((
                 json!({
@@ -403,7 +403,7 @@ pub fn handle_gh_write(
                 gh_args.push(r.clone());
             }
             // Exit status & stderr already checked by `run_gh`; stdout is unused.
-            let _ = run_gh(&gh_args)?;
+            run_gh(&gh_args)?;
             let meta = json!({ "repo": repo_slug, "pr_number": pr_num });
             Ok((
                 json!({ "commented": true, "repo": repo_slug, "pr_number": pr_num }),

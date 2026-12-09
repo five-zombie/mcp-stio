@@ -529,7 +529,7 @@ pub fn create(
         Ok(()) => conn.execute_batch("COMMIT;").map_err(map_ws_err)?,
         Err(e) => {
             // Best-effort rollback on a transaction that already failed.
-            let _ = conn.execute_batch("ROLLBACK;");
+            crate::db::rollback_tx(conn);
             return Err(e);
         }
     }
@@ -728,7 +728,7 @@ pub fn update(
         Ok(()) => conn.execute_batch("COMMIT;").map_err(map_ws_err)?,
         Err(e) => {
             // Best-effort rollback on a transaction that already failed.
-            let _ = conn.execute_batch("ROLLBACK;");
+            crate::db::rollback_tx(conn);
             return Err(e);
         }
     }
@@ -764,7 +764,7 @@ pub fn delete(conn: &Connection, id: &str) -> Result<bool, DbError> {
         }
         Err(e) => {
             // Best-effort rollback on a transaction that already failed.
-            let _ = conn.execute_batch("ROLLBACK;");
+            crate::db::rollback_tx(conn);
             Err(e)
         }
     }
@@ -1589,7 +1589,7 @@ pub fn clone_workspace(
         )?;
     }
     // Copy non-secret headers & CORS (tokens & secrets are NOT copied); returned booleans unused, errors propagate via `?`.
-    let _ = set_headers(
+    set_headers(
         conn,
         &created.id,
         Some(&src.response_headers_json),
@@ -1598,7 +1598,7 @@ pub fn clone_workspace(
     )
     .map_err(|e| WorkspaceError::Db(e.to_string()))?;
     // Returned boolean unused; DB errors propagate via `?`.
-    let _ = set_cors(conn, &created.id, &src.cors_json, now)
+    set_cors(conn, &created.id, &src.cors_json, now)
         .map_err(|e| WorkspaceError::Db(e.to_string()))?;
 
     get(conn, &created.id)

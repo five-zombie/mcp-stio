@@ -681,7 +681,12 @@ impl ToolRuntime {
             let mut ve = mcp_studio_core::lock(&self.virtual_editor);
             for (ws_id, tid) in reopened_pairs {
                 // Best-effort buffer discard when idle session expires and ticket reopens.
-                let _ = ve.discard_buffer(&ws_id, &tid);
+                if let Err(e) = ve.discard_buffer(&ws_id, &tid) {
+                    eprintln!(
+                        "{}",
+                        json!({ "level": "warn", "msg": "failed to discard virtual buffer during janitor tick", "workspace_id": ws_id, "ticket_id": tid, "error": e })
+                    );
+                }
             }
             for (ws_id, tid) in pending_pairs {
                 ve.freeze_ticket(&ws_id, &tid);
@@ -1407,7 +1412,12 @@ impl ToolRuntime {
                 _ => self.lease_ms,
             };
             // Best-effort lease renewal; tool execution continues even if ticket state changed concurrently.
-            let _ = repo::renew_lease(conn, workspace_id, &tid, agent_id, now, renew_ttl);
+            if let Err(e) = repo::renew_lease(conn, workspace_id, &tid, agent_id, now, renew_ttl) {
+                eprintln!(
+                    "{}",
+                    json!({ "level": "warn", "msg": "failed to renew ticket lease", "workspace_id": workspace_id, "ticket_id": tid, "error": e.to_string() })
+                );
+            }
         }
 
         match tool {
@@ -2864,7 +2874,12 @@ impl ToolRuntime {
         {
             let mut ve = mcp_studio_core::lock(&self.virtual_editor);
             // Best-effort discard; ticket deletion succeeds even if no virtual buffer was open.
-            let _ = ve.discard_buffer(workspace_id, tid);
+            if let Err(e) = ve.discard_buffer(workspace_id, tid) {
+                eprintln!(
+                    "{}",
+                    json!({ "level": "warn", "msg": "failed to discard virtual buffer on ticket.delete", "workspace_id": workspace_id, "ticket_id": tid, "error": e })
+                );
+            }
         }
 
         {

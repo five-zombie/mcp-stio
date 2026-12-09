@@ -348,7 +348,8 @@ impl Logger {
             let stderr = std::io::stderr();
             let mut lock = stderr.lock();
             // stderr writes are best-effort so a broken pipe does not stop the server.
-            let _ = lock.write_all(out.as_bytes());
+            if lock.write_all(out.as_bytes()).is_err() { /* broken stderr pipe must not terminate server */
+            }
         }
     }
 

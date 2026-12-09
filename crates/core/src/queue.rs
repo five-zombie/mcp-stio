@@ -242,7 +242,8 @@ impl Queue {
                     // The receiver may already be gone (agent disconnect):
                     // the result is still recorded by the executor (tool_calls) —
                     // a send failure only means there is no receiver.
-                    let _ = done.send(result);
+                    if done.send(result).is_err() { /* receiver dropped (agent disconnected); result already persisted in tool_calls */
+                    }
                 });
             }
         });

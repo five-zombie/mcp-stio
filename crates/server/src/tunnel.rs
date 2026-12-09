@@ -71,8 +71,7 @@ impl Drop for TunnelSupervisor {
             if let Some(mut ch) = act.child.take() {
                 // Best-effort cleanup on shutdown so no zombie process is left behind.
                 // Best-effort kill + reap of supervised tunnel child process on stop/drop.
-                let _ = ch.kill();
-                let _ = ch.wait();
+                mcp_studio_core::terminate_child(&mut ch);
             }
         }
     }
@@ -391,8 +390,7 @@ impl TunnelSupervisor {
             {
                 // Best-effort cleanup of replaced tunnel child process to avoid zombies.
                 // Best-effort kill + reap of supervised tunnel child process on stop/drop.
-                let _ = ch.kill();
-                let _ = ch.wait();
+                mcp_studio_core::terminate_child(&mut ch);
             }
             g.insert(
                 workspace_id.to_string(),
@@ -447,8 +445,7 @@ impl TunnelSupervisor {
         {
             // Best-effort cleanup on tunnel stop to avoid leaving a zombie process.
             // Best-effort kill + reap of supervised tunnel child process on restart/shutdown.
-            let _ = ch.kill();
-            let _ = ch.wait();
+            mcp_studio_core::terminate_child(&mut ch);
         }
         let prev_dns = {
             let db = mcp_studio_core::lock(&state.runtime.db);

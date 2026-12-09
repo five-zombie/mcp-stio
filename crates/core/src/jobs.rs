@@ -359,7 +359,9 @@ impl BackgroundJobs {
         // Wait for completion notification or heartbeat timeout without holding the lock.
         let notified = notify.notified();
         // Elapsed timeout simply wakes the poll loop to re-check terminal job state.
-        let _ = tokio::time::timeout(Duration::from_millis(wait_ms), notified).await;
+        match tokio::time::timeout(Duration::from_millis(wait_ms), notified).await {
+            Ok(()) | Err(_) => {}
+        }
 
         let snap = self.status(workspace_id, job_id)?;
         let is_heartbeat = !snap.status.is_terminal();
@@ -518,8 +520,7 @@ fn run_command_worker(
         if cancel_flag.load(Ordering::SeqCst) {
             // Explicit cleanup so the child process does not become a zombie (A3/A9).
             // Best-effort kill + reap of timed-out or cancelled child process.
-            let _ = child.kill();
-            let _ = child.wait();
+            crate::terminate_child(&mut child);
             final_status = JobStatus::Cancelled;
             final_err = Some("cancelled by agent".to_string());
             break;
@@ -527,8 +528,7 @@ fn run_command_worker(
         if now.saturating_sub(started) >= timeout_ms {
             // Timeout: force-stop & reap the child process (A3/A9).
             // Best-effort kill + reap of timed-out or cancelled child process.
-            let _ = child.kill();
-            let _ = child.wait();
+            crate::terminate_child(&mut child);
             final_status = JobStatus::TimedOut;
             final_err = Some(format!("exceeded time limit {timeout_ms}ms"));
             break;
@@ -557,8 +557,7 @@ fn run_command_worker(
             Err(e) => {
                 // Best-effort kill & reap after try_wait error; error status is recorded below.
                 // Best-effort kill + reap when job exceeds output/runtime limits.
-                let _ = child.kill();
-                let _ = child.wait();
+                crate::terminate_child(&mut child);
                 final_status = JobStatus::Failed;
                 final_err = Some(format!("failed to check process status: {e}"));
                 break;
@@ -569,11 +568,15 @@ fn run_command_worker(
     if matches!(final_status, JobStatus::Succeeded | JobStatus::Failed) {
         if let Some(h) = out_reader {
             // Best-effort join so full output is collected before finish_job.
-            let _ = h.join();
+            if h.join().is_err() {
+                eprintln!("mcp-studio-core: background job output reader thread panicked");
+            }
         }
         if let Some(h) = err_reader {
             // Best-effort join so full output is collected before finish_job.
-            let _ = h.join();
+            if h.join().is_err() {
+                eprintln!("mcp-studio-core: background job output reader thread panicked");
+            }
         }
     }
 

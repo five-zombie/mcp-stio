@@ -563,7 +563,7 @@ pub fn add_domain(
         }
         Err(e) => {
             // Best-effort rollback on already-failed transaction.
-            let _ = conn.execute("ROLLBACK;", []);
+            crate::db::rollback_tx(conn);
             Err(e)
         }
     }
@@ -619,7 +619,7 @@ pub fn promote_primary_domain(
         }
         Err(e) => {
             // Best-effort rollback on already-failed transaction.
-            let _ = conn.execute("ROLLBACK;", []);
+            crate::db::rollback_tx(conn);
             Err(e)
         }
     }
@@ -737,7 +737,7 @@ pub fn remove_domain(
         }
         Err(e) => {
             // Best-effort rollback on already-failed transaction.
-            let _ = conn.execute("ROLLBACK;", []);
+            crate::db::rollback_tx(conn);
             Err(e)
         }
     }

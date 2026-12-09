@@ -314,7 +314,7 @@ pub fn delete(conn: &Connection, id: &str) -> Result<bool, UpstreamError> {
         }
         Err(e) => {
             // Best-effort rollback on a transaction that already failed.
-            let _ = conn.execute_batch("ROLLBACK");
+            crate::db::rollback_tx(conn);
             Err(e)
         }
     }

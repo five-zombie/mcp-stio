@@ -218,7 +218,7 @@ impl ToolRuntime {
         let info = {
             let mut ve = mcp_studio_core::lock(&self.virtual_editor);
             ve.unfreeze_ticket(workspace_id, tid);
-            let _ = &base_versions; // validated against contract versions on commit
+            let _validated_on_commit = &base_versions;
             ve.open_buffer(
                 workspace_id,
                 &proj_dir,
@@ -1134,8 +1134,19 @@ impl ToolRuntime {
                 }
             };
             if let Some((proj_dir, ignored, ticket)) = sync_target {
-                let _ =
-                    self.sync_workspace_index_nonblocking(workspace_id, &proj_dir, &ignored, now);
+                if let Err(e) =
+                    self.sync_workspace_index_nonblocking(workspace_id, &proj_dir, &ignored, now)
+                {
+                    eprintln!(
+                        "{}",
+                        json!({
+                            "level": "warn",
+                            "msg": "non-blocking symbol index sync failed before rename preview",
+                            "workspace_id": workspace_id,
+                            "error": e.message,
+                        })
+                    );
+                }
                 let conn = mcp_studio_core::lock(&self.db);
                 let manifest_paths: std::collections::BTreeSet<String> =
                     repo::parse_ticket_files(&ticket.files_json)

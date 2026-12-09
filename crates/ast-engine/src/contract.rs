@@ -414,7 +414,7 @@ fn js_params_shape(node: Node<'_>, source: &str) -> String {
             _ => parts.push("_".to_string()),
         }
     }
-    let _ = source;
+    let _unused_source = source;
     parts.join(", ")
 }
 

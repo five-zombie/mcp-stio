@@ -535,8 +535,8 @@ pub async fn proxies_delete(
     let (_, sess) = session_from(&state, &headers, now)?;
     require_csrf(&headers, &sess)?;
 
-    let _ = state.control.proxy_hub.stop(&state, &id, now);
-    let _ = state.control.proxy_hub.stop_tunnel(&state, &id, now);
+    state.control.proxy_hub.stop(&state, &id, now);
+    state.control.proxy_hub.stop_tunnel(&state, &id, now);
     state
         .control
         .request_traces
@@ -845,7 +845,7 @@ pub async fn proxy_tunnel_put(
             .map(|t| t.provider)
     };
     if prev_provider.as_deref() != Some(norm_provider.as_str()) && norm_provider != "cloudflare" {
-        let _ = state.control.proxy_hub.stop_tunnel(&state, &id, now);
+        state.control.proxy_hub.stop_tunnel(&state, &id, now);
     }
 
     let res = {

@@ -207,7 +207,9 @@ impl CommitPipeline {
         let has_buffer = store.paths(req.ticket_id).is_ok();
         if has_buffer {
             // Best-effort pin while committing; has_buffer already checked existence above.
-            let _ = store.set_pinned(req.ticket_id, true);
+            if let Err(e) = store.set_pinned(req.ticket_id, true) {
+                eprintln!("mcp-studio-core: failed to pin buffer during commit: {e}");
+            }
         }
 
         let line_ending = self.line_ending;
@@ -251,10 +253,14 @@ impl CommitPipeline {
                 // Failed: release hold, unpin, trunk unchanged, buffer stays alive.
                 // `finish`/`set_pinned(false)` best-effort during error cleanup:
                 // their failure must not replace the original commit error.
-                let _ = self.gate.finish(req.path, req.ticket_id, now_ms);
+                self.gate.finish(req.path, req.ticket_id, now_ms);
                 if has_buffer {
                     // Best-effort unpin during commit cleanup; buffer may already be discarded.
-                    let _ = store.set_pinned(req.ticket_id, false);
+                    if let Err(e) = store.set_pinned(req.ticket_id, false) {
+                        eprintln!(
+                            "mcp-studio-core: failed to unpin buffer during commit cleanup: {e}"
+                        );
+                    }
                 }
                 Err(e)
             }
@@ -282,7 +288,9 @@ impl CommitPipeline {
         let has_buffer = store.paths(ticket_id).is_ok();
         if has_buffer {
             // Best-effort pin while deleting; has_buffer already checked existence above.
-            let _ = store.set_pinned(ticket_id, true);
+            if let Err(e) = store.set_pinned(ticket_id, true) {
+                eprintln!("mcp-studio-core: failed to pin buffer during delete: {e}");
+            }
         }
 
         let remove_res = (|| -> Result<(), CommitError> {
@@ -292,7 +300,7 @@ impl CommitPipeline {
                 && let Ok(d) = File::open(dir)
             {
                 // Best-effort directory fsync so the unlink is crash-safe.
-                let _ = d.sync_all();
+                crate::sync_dir_best_effort(&d);
             }
             Ok(())
         })();
@@ -313,10 +321,14 @@ impl CommitPipeline {
             }
             Err(e) => {
                 // Best-effort gate release & unpin on error cleanup; original error propagates.
-                let _ = self.gate.finish(rel_path, ticket_id, now_ms);
+                self.gate.finish(rel_path, ticket_id, now_ms);
                 if has_buffer {
                     // Best-effort unpin during delete cleanup; buffer may already be discarded.
-                    let _ = store.set_pinned(ticket_id, false);
+                    if let Err(e) = store.set_pinned(ticket_id, false) {
+                        eprintln!(
+                            "mcp-studio-core: failed to unpin buffer during delete cleanup: {e}"
+                        );
+                    }
                 }
                 Err(e)
             }
@@ -350,18 +362,18 @@ pub fn publish_atomic(root: &Path, rel_path: &str, bytes: &[u8]) -> Result<(), C
         Ok(())
     })();
     if let Err(e) = write {
-        let _ = std::fs::remove_file(&tmp); // best-effort cleanup; original error is propagated
+        crate::remove_temp_file(&tmp);
         return Err(CommitError::Publish(e.to_string()));
     }
     if let Err(e) = std::fs::rename(&tmp, &target) {
-        let _ = std::fs::remove_file(&tmp); // best-effort cleanup; original error is propagated
+        crate::remove_temp_file(&tmp);
         return Err(CommitError::Publish(e.to_string()));
     }
     // fsync directory so the rename is crash-safe (best-effort).
     #[cfg(unix)]
     if let Ok(d) = File::open(dir) {
         // Best-effort directory fsync; some filesystems (e.g. tmpfs) do not support dir sync.
-        let _ = d.sync_all();
+        crate::sync_dir_best_effort(&d);
     }
     Ok(())
 }

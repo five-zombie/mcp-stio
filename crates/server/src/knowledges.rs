@@ -430,12 +430,12 @@ fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), String> {
     })();
     if let Err(e) = write_res {
         // Best-effort cleanup of temp file; original write error is propagated.
-        let _ = fs::remove_file(&tmp);
+        mcp_studio_core::remove_temp_file(&tmp);
         return Err(format!("failed to write temporary file: {e}"));
     }
     if let Err(e) = fs::rename(&tmp, target) {
         // Best-effort cleanup of temp file; original rename error is propagated.
-        let _ = fs::remove_file(&tmp);
+        mcp_studio_core::remove_temp_file(&tmp);
         return Err(format!("failed to replace target file: {e}"));
     }
     Ok(())

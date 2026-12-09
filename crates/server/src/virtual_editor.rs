@@ -1281,7 +1281,11 @@ impl VirtualEditorManager {
                 ws.branches
                     .remove(&(ticket_id.to_string(), p.clone(), b.clone()));
                 // Best-effort branch journal cleanup when discarding parent ticket.
-                let _ = ws.store.discard(&branch_store_id(ticket_id, &p, &b));
+                if let Err(e) = ws.store.discard(&branch_store_id(ticket_id, &p, &b)) {
+                    eprintln!(
+                        "mcp-studio: failed to discard branch journal for {ticket_id}/{p}@{b}: {e}"
+                    );
+                }
             }
         }
         Ok(())
@@ -1505,7 +1509,11 @@ impl VirtualEditorManager {
             ws.branches
                 .remove(&(ticket_id.to_string(), p.clone(), b.clone()));
             // Best-effort branch journal cleanup after primary ticket commit.
-            let _ = ws.store.discard(&branch_store_id(ticket_id, &p, &b));
+            if let Err(e) = ws.store.discard(&branch_store_id(ticket_id, &p, &b)) {
+                eprintln!(
+                    "mcp-studio: failed to discard branch journal for {ticket_id}/{p}@{b}: {e}"
+                );
+            }
         }
 
         Ok(committed_entries)

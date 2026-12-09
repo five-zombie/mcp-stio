@@ -489,7 +489,7 @@ pub fn promote_plan_atomic(
         }
         Err(e) => {
             // Best-effort rollback on a failed transaction; original error propagates.
-            let _ = conn.execute_batch("ROLLBACK;");
+            crate::db::rollback_tx(conn);
             Err(e)
         }
     }

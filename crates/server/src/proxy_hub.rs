@@ -356,7 +356,9 @@ impl ProxyHubSupervisor {
 
         tokio::spawn(async move {
             let server = axum::serve(listener, router).with_graceful_shutdown(async move {
-                let _ = rx.await;
+                match rx.await {
+                    Ok(()) | Err(_) => {}
+                }
             });
             if let Err(e) = server.await {
                 logger.error(
@@ -415,8 +417,10 @@ impl ProxyHubSupervisor {
             g.remove(proxy_id)
         };
         let was_running = removed.is_some();
-        if let Some(l) = removed {
-            let _ = l.shutdown.send(());
+        if let Some(l) = removed
+            && l.shutdown.send(()).is_err()
+        {
+            // Proxy listener task already exited.
         }
         self.write_runtime(
             state,
@@ -461,7 +465,7 @@ impl ProxyHubSupervisor {
             g.keys().cloned().collect()
         };
         for id in ids {
-            let _ = self.stop(state, &id, now);
+            self.stop(state, &id, now);
         }
         self.stop_all_tunnels();
     }
@@ -568,8 +572,7 @@ impl ProxyHubSupervisor {
             if let Some(mut prev) = g.remove(proxy_id)
                 && let Some(mut ch) = prev.child.take()
             {
-                let _ = ch.kill();
-                let _ = ch.wait();
+                mcp_studio_core::terminate_child(&mut ch);
             }
             g.insert(proxy_id.to_string(), ActiveProxyTunnel { child });
         }
@@ -583,8 +586,14 @@ impl ProxyHubSupervisor {
 
         {
             let db = mcp_studio_core::lock(&state.runtime.db);
-            let _ =
-                repo::update_tunnel_status(db.conn(), proxy_id, "running", &dns_status, None, now);
+            if let Err(e) =
+                repo::update_tunnel_status(db.conn(), proxy_id, "running", &dns_status, None, now)
+            {
+                state.control.logger.error(
+                    "failed to persist running tunnel status for proxy",
+                    &[field("proxy_id", proxy_id), field("error", &e.to_string())],
+                );
+            }
         }
 
         Ok(ProxyTunnelStartOutcome {
@@ -605,8 +614,7 @@ impl ProxyHubSupervisor {
         if let Some(mut active) = removed
             && let Some(mut ch) = active.child.take()
         {
-            let _ = ch.kill();
-            let _ = ch.wait();
+            mcp_studio_core::terminate_child(&mut ch);
         }
         {
             let db = mcp_studio_core::lock(&state.runtime.db);
@@ -701,8 +709,7 @@ impl ProxyHubSupervisor {
         let mut g = mcp_studio_core::lock(&self.tunnels);
         for (_, mut active) in g.drain() {
             if let Some(mut ch) = active.child.take() {
-                let _ = ch.kill();
-                let _ = ch.wait();
+                mcp_studio_core::terminate_child(&mut ch);
             }
         }
     }
@@ -1299,7 +1306,7 @@ fn forward_blocking(
                             }
                         }
                         Err(e) => {
-                            let _ = tx.blocking_send(Err(e));
+                            if tx.blocking_send(Err(e)).is_err() { /* SSE consumer dropped */ }
                             break;
                         }
                     }
@@ -2023,7 +2030,9 @@ mod tests {
         tokio::spawn(async move {
             let _ = axum::serve(listener, app)
                 .with_graceful_shutdown(async move {
-                    let _ = rx.await;
+                    match rx.await {
+                        Ok(()) | Err(_) => {}
+                    }
                 })
                 .await;
         });

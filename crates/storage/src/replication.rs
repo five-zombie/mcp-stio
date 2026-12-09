@@ -1092,7 +1092,7 @@ pub fn apply_replication(
         }
         Err(e) => {
             // Best-effort rollback after transaction error.
-            let _ = conn.execute_batch("ROLLBACK");
+            crate::db::rollback_tx(conn);
             Err(e)
         }
     }

@@ -431,8 +431,7 @@ impl Drop for ChildReaper {
     fn drop(&mut self) {
         if let Some(mut ch) = self.0.take() {
             // Best-effort cleanup of timed-out checker process so no zombie remains.
-            let _ = ch.kill();
-            let _ = ch.wait();
+            mcp_studio_core::terminate_child(&mut ch);
         }
     }
 }
@@ -508,10 +507,15 @@ pub fn run_workspace_checker(
     if let Some(out) = stdout_pipe {
         thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = out
+            if let Err(e) = out
                 .take(MAX_CHECKER_OUTPUT_BYTES as u64)
-                .read_to_end(&mut buf);
-            let _ = tx_out.send(buf);
+                .read_to_end(&mut buf)
+            {
+                eprintln!("mcp-studio: failed reading diagnostics stdout: {e}");
+            }
+            if tx_out.send(buf).is_err() {
+                // Caller timed out and dropped receiver.
+            }
         });
     }
 
@@ -519,10 +523,15 @@ pub fn run_workspace_checker(
     if let Some(err) = stderr_pipe {
         thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = err
+            if let Err(e) = err
                 .take((MAX_CHECKER_OUTPUT_BYTES / 2) as u64)
-                .read_to_end(&mut buf);
-            let _ = tx_err.send(buf);
+                .read_to_end(&mut buf)
+            {
+                eprintln!("mcp-studio: failed reading diagnostics stderr: {e}");
+            }
+            if tx_err.send(buf).is_err() {
+                // Caller timed out and dropped receiver.
+            }
         });
     }
 
@@ -531,7 +540,7 @@ pub fn run_workspace_checker(
     while let Some(ch) = guard.0.as_mut() {
         match ch.try_wait() {
             Ok(Some(_)) => {
-                let _ = guard.0.take();
+                guard.0.take();
                 break;
             }
             Ok(None) => {

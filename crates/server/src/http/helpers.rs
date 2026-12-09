@@ -57,7 +57,16 @@ pub(super) fn maintain_body_uuid_session(
         let mut ve = mcp_studio_core::lock(&state.runtime.virtual_editor);
         for (ws_id, tid) in reopened {
             // Best-effort buffer discard when an idle session expires and its ticket reopens.
-            let _ = ve.discard_buffer(&ws_id, &tid);
+            if let Err(e) = ve.discard_buffer(&ws_id, &tid) {
+                state.control.logger.warn(
+                    "failed to discard virtual buffer on session expiry",
+                    &[
+                        crate::logging::field("workspace_id", &ws_id),
+                        crate::logging::field("ticket_id", &tid),
+                        crate::logging::field("error", &e),
+                    ],
+                );
+            }
         }
     }
 }

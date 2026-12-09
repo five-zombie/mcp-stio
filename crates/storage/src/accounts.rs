@@ -339,7 +339,7 @@ pub fn reset_password_cli(
         }
         Err(e) => {
             // Best-effort rollback on a transaction that already failed.
-            let _ = conn.execute_batch("ROLLBACK;");
+            crate::db::rollback_tx(conn);
             Err(e)
         }
     }
@@ -1309,7 +1309,7 @@ pub fn confirm_mfa_enrollment(
             Ok(recovery_codes)
         }
         Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK;");
+            crate::db::rollback_tx(conn);
             Err(e)
         }
     }
@@ -1408,7 +1408,7 @@ pub fn regenerate_recovery_codes(
             Ok(codes)
         }
         Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK;");
+            crate::db::rollback_tx(conn);
             Err(e)
         }
     }
@@ -1455,7 +1455,7 @@ pub fn disable_mfa(
             Ok(())
         }
         Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK;");
+            crate::db::rollback_tx(conn);
             Err(e)
         }
     }
@@ -1504,7 +1504,7 @@ pub fn reset_mfa_cli(conn: &Connection, username: &str, now: i64) -> Result<usiz
             Ok(revoked)
         }
         Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK;");
+            crate::db::rollback_tx(conn);
             Err(e)
         }
     }

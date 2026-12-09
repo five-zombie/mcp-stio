@@ -727,7 +727,7 @@ pub(crate) fn commit_or_rollback<T>(
         }
         Err(e) => {
             // Best-effort rollback on a transaction that already failed.
-            let _ = conn.execute_batch("ROLLBACK;");
+            crate::db::rollback_tx(conn);
             Err(e)
         }
     }

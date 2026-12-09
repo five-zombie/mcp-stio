@@ -161,7 +161,7 @@ fn file_mode(path: &Path) -> Result<u32, ResolveError> {
     #[cfg(not(unix))]
     {
         // POSIX 0600 file-mode check is Unix-only; suppress unused parameter warning elsewhere.
-        let _ = path;
+        let _unused_path = path;
         Ok(0o600) // Windows: ACL, not posix mode — full check in F3
     }
 }
@@ -645,7 +645,7 @@ pub fn rotate_all_secrets(
         }
         Err(e) => {
             // Best-effort rollback: the connection will abort the transaction on failure.
-            let _ = conn.execute_batch("ROLLBACK;");
+            crate::db::rollback_tx(conn);
             Err(e)
         }
     }
@@ -676,7 +676,7 @@ pub fn reset_all_secrets(
         }
         Err(e) => {
             // Best-effort rollback on a transaction that already failed.
-            let _ = conn.execute_batch("ROLLBACK;");
+            crate::db::rollback_tx(conn);
             Err(e)
         }
     }

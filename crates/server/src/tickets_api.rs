@@ -467,7 +467,16 @@ pub async fn ticket_delete(
     {
         let mut ve = mcp_studio_core::lock(&state.runtime.virtual_editor);
         // Best-effort buffer discard; ticket deletion must still proceed if no buffer was open.
-        let _ = ve.discard_buffer(&ws.id, &ticket_id);
+        if let Err(e) = ve.discard_buffer(&ws.id, &ticket_id) {
+            state.control.logger.warn(
+                "failed to discard virtual buffer on ticket delete",
+                &[
+                    crate::logging::field("workspace_id", &ws.id),
+                    crate::logging::field("ticket_id", &ticket_id),
+                    crate::logging::field("error", &e),
+                ],
+            );
+        }
     }
 
     {
