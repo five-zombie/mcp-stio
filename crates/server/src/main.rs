@@ -555,6 +555,11 @@ async fn run(cfg: config::Config, env: EnvLookup) {
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
     state.control.proxy_hub.stop_all(&state, shutdown_ms);
+    let _drain_report = state
+        .control
+        .webhooks
+        .drain(std::time::Duration::from_secs(5), &logger)
+        .await;
     if let Err(e) = serve_result {
         logger.error("control plane stopped", &[field("error", &e.to_string())]);
         std::process::exit(2);

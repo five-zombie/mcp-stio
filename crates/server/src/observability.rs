@@ -3,6 +3,8 @@
 
 use std::convert::Infallible;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -762,6 +764,148 @@ pub async fn webhooks_test(
 }
 
 /// Asynchronously dispatch all matching enabled webhooks for a critical event.
+const MAX_CONCURRENT_WEBHOOK_DELIVERIES: usize = 16;
+const MAX_TRACKED_WEBHOOK_TASKS: usize = 256;
+
+/// Summary returned by [`WebhookDispatcher::drain`] on graceful shutdown.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct WebhookDrainReport {
+    pub completed: usize,
+    pub timed_out: usize,
+    pub failed: usize,
+}
+
+/// Tracks active asynchronous webhook delivery tasks with bounded concurrency
+/// and graceful shutdown draining so in-flight retries are not silently dropped (AUD-P2-01).
+pub struct WebhookDispatcher {
+    concurrency: Arc<tokio::sync::Semaphore>,
+    tasks: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    shutting_down: std::sync::atomic::AtomicBool,
+}
+
+impl Default for WebhookDispatcher {
+    fn default() -> Self {
+        Self::new(MAX_CONCURRENT_WEBHOOK_DELIVERIES)
+    }
+}
+
+impl WebhookDispatcher {
+    pub fn new(max_concurrent: usize) -> Self {
+        Self {
+            concurrency: Arc::new(tokio::sync::Semaphore::new(max_concurrent.max(1))),
+            tasks: std::sync::Mutex::new(Vec::new()),
+            shutting_down: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    pub fn spawn_tracked<F>(
+        &self,
+        logger: &Arc<crate::logging::Logger>,
+        context: &str,
+        fut: F,
+    ) -> bool
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        if self.shutting_down.load(Ordering::Acquire) {
+            logger.warn(
+                "skipping webhook dispatch during shutdown",
+                &[crate::logging::field("context", context)],
+            );
+            return false;
+        }
+        let permit_pool = self.concurrency.clone();
+        let logger_clone = logger.clone();
+        let ctx = context.to_string();
+        let handle = tokio::spawn(async move {
+            match permit_pool.acquire_owned().await {
+                Ok(_permit) => fut.await,
+                Err(_) => {
+                    logger_clone.warn(
+                        "webhook concurrency semaphore closed before dispatch",
+                        &[crate::logging::field("context", &ctx)],
+                    );
+                }
+            }
+        });
+        let mut guard = mcp_studio_core::lock(&self.tasks);
+        guard.retain(|h| !h.is_finished());
+        if guard.len() >= MAX_TRACKED_WEBHOOK_TASKS {
+            logger.warn(
+                "webhook task tracker reached capacity",
+                &[crate::logging::int_field("tracked", guard.len() as i64)],
+            );
+        }
+        guard.push(handle);
+        true
+    }
+
+    /// Stop accepting new webhook dispatches and wait up to `timeout` for all
+    /// in-flight deliveries/retries to finish before aborting stragglers.
+    pub async fn drain(
+        &self,
+        timeout: std::time::Duration,
+        logger: &crate::logging::Logger,
+    ) -> WebhookDrainReport {
+        self.shutting_down.store(true, Ordering::Release);
+        let handles: Vec<tokio::task::JoinHandle<()>> = {
+            let mut guard = mcp_studio_core::lock(&self.tasks);
+            std::mem::take(&mut *guard)
+        };
+        let mut report = WebhookDrainReport::default();
+        if handles.is_empty() {
+            return report;
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        for mut handle in handles {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                if handle.is_finished() {
+                    match handle.await {
+                        Ok(()) => report.completed += 1,
+                        Err(e) => {
+                            report.failed += 1;
+                            logger.error(
+                                "tracked webhook task failed during drain",
+                                &[crate::logging::field("error", &e.to_string())],
+                            );
+                        }
+                    }
+                } else {
+                    handle.abort();
+                    report.timed_out += 1;
+                }
+                continue;
+            }
+            match tokio::time::timeout(remaining, &mut handle).await {
+                Ok(Ok(())) => report.completed += 1,
+                Ok(Err(e)) => {
+                    report.failed += 1;
+                    logger.error(
+                        "tracked webhook task failed during drain",
+                        &[crate::logging::field("error", &e.to_string())],
+                    );
+                }
+                Err(_) => {
+                    handle.abort();
+                    report.timed_out += 1;
+                }
+            }
+        }
+        if report.timed_out > 0 || report.failed > 0 {
+            logger.warn(
+                "webhook drain finished with incomplete tasks",
+                &[
+                    crate::logging::int_field("completed", report.completed as i64),
+                    crate::logging::int_field("timed_out", report.timed_out as i64),
+                    crate::logging::int_field("failed", report.failed as i64),
+                ],
+            );
+        }
+        report
+    }
+}
+
 pub fn dispatch_webhooks_for_event(
     state: &SharedState,
     workspace_id: Option<&str>,
@@ -771,23 +915,43 @@ pub fn dispatch_webhooks_for_event(
     let now = now_ms();
     let targets: Vec<(String, String, Option<Vec<u8>>)> = {
         let db = mcp_studio_core::lock(&state.runtime.db);
-        let Ok(list) =
-            mcp_studio_storage::webhooks::list_matching_event(db.conn(), workspace_id, event)
-        else {
-            return;
-        };
+        let list =
+            match mcp_studio_storage::webhooks::list_matching_event(db.conn(), workspace_id, event)
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    state.control.logger.error(
+                        "failed to query matching webhooks for event",
+                        &[
+                            crate::logging::field("workspace_id", workspace_id.unwrap_or("*")),
+                            crate::logging::field("event", event),
+                            crate::logging::field("error", &e.to_string()),
+                        ],
+                    );
+                    return;
+                }
+            };
         list.into_iter()
             .map(|rec| {
-                let sec = mcp_studio_storage::secrets::get_secret(
+                let sec = match mcp_studio_storage::secrets::get_secret(
                     db.conn(),
                     &state.runtime.master_key.key,
                     mcp_studio_storage::secrets::SecretOwnerType::Webhook,
                     &rec.id,
                     mcp_studio_storage::webhooks::WEBHOOK_SECRET_NAME,
-                )
-                .ok()
-                .flatten()
-                .map(|z| z.to_vec());
+                ) {
+                    Ok(opt) => opt.map(|z| z.to_vec()),
+                    Err(e) => {
+                        state.control.logger.warn(
+                            "failed to load webhook signing secret",
+                            &[
+                                crate::logging::field("webhook_id", &rec.id),
+                                crate::logging::field("error", &e.to_string()),
+                            ],
+                        );
+                        None
+                    }
+                };
                 (rec.id, rec.url, sec)
             })
             .collect()
@@ -800,36 +964,54 @@ pub fn dispatch_webhooks_for_event(
     let policy = state.runtime.ssrf_policy();
     let logger = state.control.logger.clone();
     let ev = event.to_string();
-    tokio::spawn(async move {
-        for (wh_id, url, sec) in targets {
-            let delivery_id = format!("{wh_id}-{now}");
-            let payload_clone = payload_json.clone();
-            let ev_clone = ev.clone();
-            let logger_clone = logger.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                if let Err(e) = crate::outbound::deliver_webhook_with_retry(
-                    &url,
-                    &ev_clone,
-                    &delivery_id,
-                    &payload_clone,
-                    sec.as_deref(),
-                    policy,
-                    3,
-                    250,
-                ) {
-                    logger_clone.warn(
-                        "webhook delivery failed",
+    for (wh_id, url, sec) in targets {
+        let delivery_id = format!("{wh_id}-{now}");
+        let payload_clone = payload_json.clone();
+        let ev_clone = ev.clone();
+        let logger_clone = logger.clone();
+        let wh_id_clone = wh_id.clone();
+        let delivery_ctx = delivery_id.clone();
+        state
+            .control
+            .webhooks
+            .spawn_tracked(&logger, &delivery_ctx, async move {
+                let logger_for_blocking = logger_clone.clone();
+                let wh_for_blocking = wh_id_clone.clone();
+                let ev_for_blocking = ev_clone.clone();
+                let join_res = tokio::task::spawn_blocking(move || {
+                    if let Err(e) = crate::outbound::deliver_webhook_with_retry(
+                        &url,
+                        &ev_for_blocking,
+                        &delivery_id,
+                        &payload_clone,
+                        sec.as_deref(),
+                        policy,
+                        3,
+                        250,
+                    ) {
+                        logger_for_blocking.warn(
+                            "webhook delivery failed",
+                            &[
+                                crate::logging::field("webhook_id", &wh_for_blocking),
+                                crate::logging::field("event", &ev_for_blocking),
+                                crate::logging::field("error", &e.to_string()),
+                            ],
+                        );
+                    }
+                })
+                .await;
+                if let Err(join_err) = join_res {
+                    logger_clone.error(
+                        "webhook delivery blocking task failed",
                         &[
-                            crate::logging::field("webhook_id", &wh_id),
+                            crate::logging::field("webhook_id", &wh_id_clone),
                             crate::logging::field("event", &ev_clone),
-                            crate::logging::field("error", &e.to_string()),
+                            crate::logging::field("error", &join_err.to_string()),
                         ],
                     );
                 }
-            })
-            .await;
-        }
-    });
+            });
+    }
 }
 
 /// `GET /api/v1/workspaces/{id}/queue`
@@ -2061,5 +2243,44 @@ mod tests {
         assert_eq!(del_res.status(), StatusCode::NO_CONTENT);
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn aud_p2_01_webhook_dispatcher_tracks_drains_and_rejects_after_shutdown() {
+        let logger = Arc::new(crate::logging::Logger::new(crate::config::Level::Error));
+        let dispatcher = WebhookDispatcher::new(2);
+        let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        for idx in 0..3 {
+            let done_c = done.clone();
+            let accepted = dispatcher.spawn_tracked(&logger, &format!("wh-{idx}"), async move {
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                done_c.fetch_add(1, Ordering::SeqCst);
+            });
+            assert!(accepted);
+        }
+
+        let report = dispatcher
+            .drain(std::time::Duration::from_secs(2), &logger)
+            .await;
+        assert_eq!(report.completed, 3);
+        assert_eq!(report.timed_out, 0);
+        assert_eq!(report.failed, 0);
+        assert_eq!(done.load(Ordering::SeqCst), 3);
+
+        // New dispatches after shutdown must be rejected without spawning.
+        let late = dispatcher.spawn_tracked(&logger, "wh-late", async {});
+        assert!(!late);
+
+        // Straggler exceeding drain timeout is aborted cleanly and counted.
+        let dispatcher2 = WebhookDispatcher::new(1);
+        assert!(dispatcher2.spawn_tracked(&logger, "wh-slow", async {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        }));
+        let report2 = dispatcher2
+            .drain(std::time::Duration::from_millis(25), &logger)
+            .await;
+        assert_eq!(report2.completed, 0);
+        assert_eq!(report2.timed_out, 1);
     }
 }
