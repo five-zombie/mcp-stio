@@ -1413,11 +1413,14 @@ impl ToolRuntime {
                     other => ToolFailure::new("invalid_params", other.to_string()),
                 })?;
 
+                let ws_kdir = workspace_knowledge_dir(conn, workspace_id);
                 for target in &targets {
-                    if crate::virtual_editor::is_knowledges_path(&target.path) {
+                    if crate::virtual_editor::is_knowledges_path_in(&target.path, &ws_kdir) {
                         return Err(ToolFailure::new(
                             "scope_denied",
-                            "ticket files cannot include .knowledges/; .knowledges/ is managed exclusively by knowledge.* tools under knowledges:read / knowledges:write",
+                            format!(
+                                "ticket files cannot include {ws_kdir}/; {ws_kdir}/ is managed exclusively by knowledge.* tools under knowledges:read / knowledges:write"
+                            ),
                         ));
                     }
                 }
@@ -1490,7 +1493,7 @@ impl ToolRuntime {
                     .unwrap_or_else(|| "auto".to_string());
 
                 let normalized_refs =
-                    normalize_ticket_knowledge_refs(proj_dir.as_deref(), &raw_refs)?;
+                    normalize_ticket_knowledge_refs(proj_dir.as_deref(), &ws_kdir, &raw_refs)?;
 
                 // Validate `files` targets against workspace filesystem & AST `SymbolSource` (D31 / T-11.2).
                 if let Some(ref dir) = proj_dir {
@@ -1627,6 +1630,7 @@ impl ToolRuntime {
                 // ticket in this workspace (parallel multi-agent claim), require `.knowledges`
                 // planning artifacts on disk if the workspace has a project_dir.
                 if let Some(ref dir) = workspace_project_dir(conn, workspace_id) {
+                    let ws_kdir = workspace_knowledge_dir(conn, workspace_id);
                     let other_active = repo::list_tickets(conn, workspace_id, None)
                         .unwrap_or_default()
                         .into_iter()
@@ -1634,10 +1638,13 @@ impl ToolRuntime {
                             matches!(t.state.as_str(), "claimed" | "in_progress")
                                 && !ticket_owned_by(&t, agent_id, session_id)
                         });
-                    if other_active && !crate::knowledges::has_planning_artifacts(dir) {
+                    if other_active && !crate::knowledges::has_planning_artifacts_in(dir, &ws_kdir)
+                    {
                         return Err(ToolFailure::new(
                             "planning_gate_blocked",
-                            "parallel multi-agent claim requires planning artifacts in .knowledges/ (D22)",
+                            format!(
+                                "parallel multi-agent claim requires planning artifacts in {ws_kdir}/ (D22)"
+                            ),
                         ));
                     }
                 }
@@ -1734,11 +1741,12 @@ impl ToolRuntime {
                     other => ToolFailure::new("invalid_params", other.to_string()),
                 })?;
 
+                let req_kdir = workspace_knowledge_dir(conn, workspace_id);
                 for target in &targets {
-                    if crate::virtual_editor::is_knowledges_path(&target.path) {
+                    if crate::virtual_editor::is_knowledges_path_in(&target.path, &req_kdir) {
                         return Err(ToolFailure::new(
                             "scope_denied",
-                            "ticket.request files cannot include .knowledges/",
+                            format!("ticket.request files cannot include {req_kdir}/"),
                         ));
                     }
                 }
@@ -1797,10 +1805,11 @@ impl ToolRuntime {
                     .unwrap_or_else(|| "auto".to_string());
 
                 let normalized_refs =
-                    normalize_ticket_knowledge_refs(proj_dir.as_deref(), &raw_refs)?;
+                    normalize_ticket_knowledge_refs(proj_dir.as_deref(), &req_kdir, &raw_refs)?;
 
                 validate_bugfix_manifest_targets(
                     proj_dir.as_deref(),
+                    &req_kdir,
                     &targets,
                     &ignored_paths,
                     &symbol_source_mode,
@@ -1861,6 +1870,10 @@ impl ToolRuntime {
                     .map(|w| w.project_dir.clone())
                     .filter(|p| !p.trim().is_empty())
                     .map(PathBuf::from);
+                let approve_kdir = ws_info
+                    .as_ref()
+                    .map(|w| crate::knowledges::effective_knowledge_dir(&w.knowledge_dir))
+                    .unwrap_or_else(|| crate::knowledges::KNOWLEDGES_DIR.to_string());
                 let updated_files_json =
                     if let Some(fv) = args.get("files").filter(|v| !v.is_null()) {
                         let (_, targets) =
@@ -1876,6 +1889,7 @@ impl ToolRuntime {
                             .unwrap_or_else(|| "auto".to_string());
                         validate_bugfix_manifest_targets(
                             proj_dir.as_deref(),
+                            &approve_kdir,
                             &targets,
                             &ignored_paths,
                             &symbol_source_mode,
@@ -1905,8 +1919,11 @@ impl ToolRuntime {
                                 "knowledge_refs must contain at least one .knowledges/ file when provided",
                             ));
                         }
-                        let normalized =
-                            normalize_ticket_knowledge_refs(proj_dir.as_deref(), &raw_refs)?;
+                        let normalized = normalize_ticket_knowledge_refs(
+                            proj_dir.as_deref(),
+                            &approve_kdir,
+                            &raw_refs,
+                        )?;
                         Some(
                             serde_json::to_string(&normalized).unwrap_or_else(|_| "[]".to_string()),
                         )
@@ -2789,13 +2806,14 @@ impl ToolRuntime {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| ToolFailure::new("delete_reason_required", "reason is required"))?;
 
-        let (snapshot, proj_dir) = {
+        let (snapshot, proj_dir, knowledge_dir) = {
             let conn = mcp_studio_core::lock(&self.db);
             let t = repo::get_ticket(conn.conn(), workspace_id, tid)
                 .map_err(fail)?
                 .ok_or_else(|| ToolFailure::new("not_found", "ticket not found"))?;
             let dir = workspace_project_dir(conn.conn(), workspace_id);
-            (t, dir)
+            let kdir = workspace_knowledge_dir(conn.conn(), workspace_id);
+            (t, dir, kdir)
         };
 
         let final_status = if snapshot.state == "done" {
@@ -2805,8 +2823,9 @@ impl ToolRuntime {
         };
         let actor_label = format!("AI (agent:{agent_id})");
         let updated_files = if let Some(ref dir) = proj_dir {
-            crate::knowledges::sync_ticket_delete_to_knowledges(
+            crate::knowledges::sync_ticket_delete_to_knowledges_in(
                 dir,
+                &knowledge_dir,
                 &snapshot,
                 &actor_label,
                 final_status,
@@ -2912,6 +2931,15 @@ impl ToolRuntime {
                 return Err(ToolFailure::new(
                     "invalid_params",
                     "workspace project_dir is not configured",
+                ));
+            }
+            if crate::virtual_editor::is_knowledges_path_in(&norm_path, &ws.knowledge_dir) {
+                let kdir = crate::knowledges::effective_knowledge_dir(&ws.knowledge_dir);
+                return Err(ToolFailure::new(
+                    "scope_denied",
+                    format!(
+                        "virtual:write cannot touch {kdir}/; use knowledge.list / knowledge.read / knowledge.write instead"
+                    ),
                 ));
             }
             let dir = PathBuf::from(&ws.project_dir);
@@ -3422,11 +3450,12 @@ impl ToolRuntime {
                 })?;
             let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
 
-            let (proj_dir, entry) = {
+            let (proj_dir, knowledge_dir, entry) = {
                 let conn = mcp_studio_core::lock(&self.db);
                 let dir = workspace_project_dir(conn.conn(), workspace_id).ok_or_else(|| {
                     ToolFailure::new("invalid_params", "workspace project_dir is not configured")
                 })?;
+                let kdir = workspace_knowledge_dir(conn.conn(), workspace_id);
                 let rec = mcp_studio_storage::edit_provenance::get_entry(
                     conn.conn(),
                     workspace_id,
@@ -3440,8 +3469,15 @@ impl ToolRuntime {
                         format!("provenance entry {edit_id} was already reverted"),
                     ));
                 }
-                (dir, rec)
+                (dir, kdir, rec)
             };
+
+            if crate::virtual_editor::is_knowledges_path_in(&entry.path, &knowledge_dir) {
+                return Err(ToolFailure::new(
+                    "revert_failed",
+                    format!("cannot revert {knowledge_dir}/ files via virtual:write"),
+                ));
+            }
 
             let (new_hash, unified_diff, revert_op) =
                 crate::virtual_editor::revert_provenance_entry(&proj_dir, &entry, force)
@@ -6002,6 +6038,7 @@ impl ToolRuntime {
     ) -> Result<Value, ToolFailure> {
         let (
             proj_dir,
+            knowledge_dir,
             require_approval,
             plans,
             tickets,
@@ -6021,6 +6058,7 @@ impl ToolRuntime {
             } else {
                 Some(PathBuf::from(&ws.project_dir))
             };
+            let kdir = crate::knowledges::effective_knowledge_dir(&ws.knowledge_dir);
             let plans =
                 mcp_studio_storage::plans::list_plans(conn.conn(), workspace_id, None, None)
                     .unwrap_or_default();
@@ -6057,6 +6095,7 @@ impl ToolRuntime {
                 mcp_studio_storage::profile::is_user_profile_skipped(conn.conn()).unwrap_or(false);
             (
                 dir,
+                kdir,
                 ws.require_plan_approval,
                 plans,
                 tickets,
@@ -6089,16 +6128,18 @@ impl ToolRuntime {
 
         let tier_report = proj_dir
             .as_deref()
-            .map(crate::knowledges::inspect_knowledge_tiers);
+            .map(|d| crate::knowledges::inspect_knowledge_tiers_in(d, &knowledge_dir));
         let tier1_ready = tier_report.as_ref().is_some_and(|r| r.tier1_ready);
-        let project_profile = proj_dir
-            .as_deref()
-            .and_then(|d| crate::knowledges::read_project_profile(d).ok().flatten());
+        let project_profile = proj_dir.as_deref().and_then(|d| {
+            crate::knowledges::read_project_profile_in(d, &knowledge_dir)
+                .ok()
+                .flatten()
+        });
         let user_profile_ready = user_profile.is_some();
         let project_profile_ready = project_profile.is_some();
         let is_brownfield = proj_dir
             .as_deref()
-            .is_some_and(crate::knowledges::is_brownfield_project);
+            .is_some_and(|d| crate::knowledges::is_brownfield_project_in(d, &knowledge_dir));
         let project_mode = if is_brownfield {
             "brownfield"
         } else {
@@ -6422,6 +6463,7 @@ impl ToolRuntime {
 
         Ok(json!({
             "workspace_id": workspace_id,
+            "knowledge_dir": knowledge_dir,
             "current_stage": current_stage,
             "knl_view_detected": crate::knowledges::is_knl_view_installed(),
             "require_plan_approval": require_approval,
@@ -6544,24 +6586,29 @@ impl ToolRuntime {
             .as_ref()
             .map(|w| w.symbol_source.clone())
             .unwrap_or_else(|| "auto".to_string());
+        let plan_kdir = ws_info
+            .as_ref()
+            .map(|w| crate::knowledges::effective_knowledge_dir(&w.knowledge_dir))
+            .unwrap_or_else(|| crate::knowledges::KNOWLEDGES_DIR.to_string());
+        let plan_kdir_prefix = format!("{plan_kdir}/");
 
-        // 1. Validate plan-level `knowledge_refs` (>= 1 valid `.knowledges/` doc).
+        // 1. Validate plan-level `knowledge_refs` (>= 1 valid `<knowledge_dir>/` doc).
         let mut normalized_plan_krefs = Vec::new();
         if plan_krefs.is_empty() {
             issues.push(PlanValidationIssue::plan(
                 "missing_knowledge_refs",
-                "plan must declare at least one valid .knowledges/ file in knowledge_refs",
+                format!("plan must declare at least one valid {plan_kdir}/ file in knowledge_refs"),
             ));
         } else {
             for r in &plan_krefs {
                 if let Some(ref dir) = proj_dir {
-                    match crate::knowledges::validate_ticket_knowledge_ref(dir, r) {
+                    match crate::knowledges::validate_ticket_knowledge_ref_in(dir, &plan_kdir, r) {
                         Ok((norm, _)) => normalized_plan_krefs.push(norm),
                         Err(e) => {
                             issues.push(PlanValidationIssue::plan("invalid_knowledge_ref", e))
                         }
                     }
-                } else if r.starts_with(".knowledges/")
+                } else if r.starts_with(&plan_kdir_prefix)
                     && !r.contains("..")
                     && !r.contains('\0')
                     && !r.contains('\\')
@@ -6594,7 +6641,9 @@ impl ToolRuntime {
                 let mut norm_tk_krefs = Vec::new();
                 for r in &dt.knowledge_refs {
                     if let Some(ref dir) = proj_dir {
-                        match crate::knowledges::validate_ticket_knowledge_ref(dir, r) {
+                        match crate::knowledges::validate_ticket_knowledge_ref_in(
+                            dir, &plan_kdir, r,
+                        ) {
                             Ok((norm, _)) => norm_tk_krefs.push(norm),
                             Err(e) => issues.push(PlanValidationIssue::ticket(
                                 &dt.ref_key,
@@ -6632,11 +6681,11 @@ impl ToolRuntime {
 
             let manifest_paths = domain::scope_paths_from_manifest(&dt.files);
             for target in &dt.files {
-                if crate::virtual_editor::is_knowledges_path(&target.path) {
+                if crate::virtual_editor::is_knowledges_path_in(&target.path, &plan_kdir) {
                     issues.push(PlanValidationIssue::ticket(
                         &dt.ref_key,
                         "scope_denied",
-                        format!("target '{}' cannot point inside .knowledges/", target.path),
+                        format!("target '{}' cannot point inside {plan_kdir}/", target.path),
                     ));
                     continue;
                 }
@@ -7234,14 +7283,20 @@ impl ToolRuntime {
     /// Hard gate: block greenfield planning/knowledge mutations until profiling is completed
     /// or explicitly confirmed skipped by the user.
     fn require_profiling_gate(&self, workspace_id: &str) -> Result<(), ToolFailure> {
-        let (proj_dir, user_profile_ready, user_profile_skipped, ws_skipped) = {
+        let (proj_dir, knowledge_dir, user_profile_ready, user_profile_skipped, ws_skipped) = {
             let conn = mcp_studio_core::lock(&self.db);
-            let dir = mcp_studio_storage::workspaces::get(conn.conn(), workspace_id)
+            let ws = mcp_studio_storage::workspaces::get(conn.conn(), workspace_id)
                 .ok()
-                .flatten()
-                .map(|w| w.project_dir)
+                .flatten();
+            let dir = ws
+                .as_ref()
+                .map(|w| w.project_dir.clone())
                 .filter(|p| !p.trim().is_empty())
                 .map(PathBuf::from);
+            let kdir = ws
+                .as_ref()
+                .map(|w| crate::knowledges::effective_knowledge_dir(&w.knowledge_dir))
+                .unwrap_or_else(|| crate::knowledges::KNOWLEDGES_DIR.to_string());
             let u_ready = mcp_studio_storage::profile::get_user_profile(conn.conn())
                 .ok()
                 .flatten()
@@ -7253,17 +7308,18 @@ impl ToolRuntime {
                 workspace_id,
             )
             .unwrap_or(false);
-            (dir, u_ready, u_skip, w_skip)
+            (dir, kdir, u_ready, u_skip, w_skip)
         };
 
         let Some(dir) = proj_dir else {
             return Ok(());
         };
-        let is_brownfield = crate::knowledges::is_brownfield_project(&dir);
-        let project_profile_ready = crate::knowledges::read_project_profile(&dir)
-            .ok()
-            .flatten()
-            .is_some();
+        let is_brownfield = crate::knowledges::is_brownfield_project_in(&dir, &knowledge_dir);
+        let project_profile_ready =
+            crate::knowledges::read_project_profile_in(&dir, &knowledge_dir)
+                .ok()
+                .flatten()
+                .is_some();
         let user_required = !is_brownfield && !user_profile_ready && !user_profile_skipped;
         let project_required = if is_brownfield {
             !project_profile_ready && !ws_skipped
@@ -7299,9 +7355,12 @@ impl ToolRuntime {
         args: &Value,
         now: i64,
     ) -> Result<Value, ToolFailure> {
-        let proj_dir = {
+        let (proj_dir, knowledge_dir) = {
             let conn = mcp_studio_core::lock(&self.db);
-            workspace_project_dir(conn.conn(), workspace_id)
+            (
+                workspace_project_dir(conn.conn(), workspace_id),
+                workspace_knowledge_dir(conn.conn(), workspace_id),
+            )
         };
 
         let parse_str_list = |key: &str| -> Option<Vec<String>> {
@@ -7336,15 +7395,17 @@ impl ToolRuntime {
                 };
                 let project_mode = if proj_dir
                     .as_deref()
-                    .is_some_and(crate::knowledges::is_brownfield_project)
+                    .is_some_and(|d| crate::knowledges::is_brownfield_project_in(d, &knowledge_dir))
                 {
                     "brownfield"
                 } else {
                     "greenfield"
                 };
-                let project_profile = proj_dir
-                    .as_deref()
-                    .and_then(|d| crate::knowledges::read_project_profile(d).ok().flatten());
+                let project_profile = proj_dir.as_deref().and_then(|d| {
+                    crate::knowledges::read_project_profile_in(d, &knowledge_dir)
+                        .ok()
+                        .flatten()
+                });
                 let audit_due = project_profile
                     .as_ref()
                     .is_some_and(|p| p.audit_cadence.is_due(changes_since_audit, p.audit_every_n));
@@ -7371,6 +7432,7 @@ impl ToolRuntime {
 
                 Ok(json!({
                     "workspace_id": workspace_id,
+                    "knowledge_dir": knowledge_dir,
                     "project_mode": project_mode,
                     "profiling_skipped": profiling_skipped,
                     "user_profile_skipped": user_profile_skipped,
@@ -7456,7 +7518,8 @@ impl ToolRuntime {
                 }
 
                 const MIN_PROFILING_CONFIDENCE: u64 = 80;
-                let is_brownfield = crate::knowledges::is_brownfield_project(&dir);
+                let is_brownfield =
+                    crate::knowledges::is_brownfield_project_in(&dir, &knowledge_dir);
                 let user_confirmed = args
                     .get("user_confirmed")
                     .and_then(|v| v.as_bool())
@@ -7494,7 +7557,7 @@ impl ToolRuntime {
                     ));
                 }
 
-                let mut profile = crate::knowledges::read_project_profile(&dir)
+                let mut profile = crate::knowledges::read_project_profile_in(&dir, &knowledge_dir)
                     .ok()
                     .flatten()
                     .unwrap_or_default();
@@ -7558,8 +7621,13 @@ impl ToolRuntime {
                 }
 
                 let (path, recalibration_hint, warnings) =
-                    crate::knowledges::write_project_profile(&dir, &profile, now)
-                        .map_err(|e| ToolFailure::new("invalid_params", e))?;
+                    crate::knowledges::write_project_profile_in(
+                        &dir,
+                        &knowledge_dir,
+                        &profile,
+                        now,
+                    )
+                    .map_err(|e| ToolFailure::new("invalid_params", e))?;
 
                 let sync_skills = args
                     .get("install_audit_skills")
@@ -7617,9 +7685,9 @@ impl ToolRuntime {
                         ));
                     }
                 };
-                let is_brownfield = proj_dir
-                    .as_deref()
-                    .is_some_and(crate::knowledges::is_brownfield_project);
+                let is_brownfield = proj_dir.as_deref().is_some_and(|d| {
+                    crate::knowledges::is_brownfield_project_in(d, &knowledge_dir)
+                });
                 if skipped && !is_brownfield && matches!(scope.as_str(), "project" | "all") {
                     return Err(ToolFailure::new(
                         "profiling_mandatory",
@@ -7724,22 +7792,26 @@ impl ToolRuntime {
         args: &Value,
         now: i64,
     ) -> Result<Value, ToolFailure> {
-        let proj_dir = {
+        let (proj_dir_opt, knowledge_dir) = {
             let conn = mcp_studio_core::lock(&self.db);
-            workspace_project_dir(conn.conn(), workspace_id)
-        }
-        .ok_or_else(|| {
+            (
+                workspace_project_dir(conn.conn(), workspace_id),
+                workspace_knowledge_dir(conn.conn(), workspace_id),
+            )
+        };
+        let proj_dir = proj_dir_opt.ok_or_else(|| {
             ToolFailure::new(
                 "invalid_params",
-                "workspace project_dir is not configured for .knowledges/ access",
+                format!("workspace project_dir is not configured for {knowledge_dir}/ access"),
             )
         })?;
 
         match tool {
             "knowledge.list" => {
-                let files = crate::knowledges::list_knowledge_files(&proj_dir)
+                let files = crate::knowledges::list_knowledge_files_in(&proj_dir, &knowledge_dir)
                     .map_err(|e| ToolFailure::new("knowledge_error", e))?;
                 Ok(json!({
+                    "knowledge_dir": knowledge_dir,
                     "files": files,
                     "knl_view_detected": crate::knowledges::is_knl_view_installed(),
                 }))
@@ -7749,9 +7821,10 @@ impl ToolRuntime {
                     .get("path")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| ToolFailure::new("invalid_params", "path is required"))?;
-                let (norm, content) = crate::knowledges::read_knowledge_file(&proj_dir, path)
-                    .map_err(|e| ToolFailure::new("knowledge_error", e))?;
-                Ok(json!({ "path": norm, "content": content }))
+                let (norm, content) =
+                    crate::knowledges::read_knowledge_file_in(&proj_dir, &knowledge_dir, path)
+                        .map_err(|e| ToolFailure::new("knowledge_error", e))?;
+                Ok(json!({ "knowledge_dir": knowledge_dir, "path": norm, "content": content }))
             }
             "knowledge.write" => {
                 let delegated = match session_id {
@@ -7785,8 +7858,14 @@ impl ToolRuntime {
                     .get("append")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                crate::knowledges::write_knowledge_file(&proj_dir, path, content, append)
-                    .map_err(|e| ToolFailure::new("knowledge_error", e))
+                crate::knowledges::write_knowledge_file_in(
+                    &proj_dir,
+                    &knowledge_dir,
+                    path,
+                    content,
+                    append,
+                )
+                .map_err(|e| ToolFailure::new("knowledge_error", e))
             }
             "knowledge.scaffold" => {
                 let delegated = match session_id {
@@ -7818,8 +7897,9 @@ impl ToolRuntime {
                     .get("overwrite")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                crate::knowledges::scaffold_knowledge(
+                crate::knowledges::scaffold_knowledge_in(
                     &proj_dir,
+                    &knowledge_dir,
                     preset,
                     feature_slug,
                     project_name,
@@ -8105,6 +8185,14 @@ fn workspace_project_dir(conn: &rusqlite::Connection, workspace_id: &str) -> Opt
         .map(PathBuf::from)
 }
 
+fn workspace_knowledge_dir(conn: &rusqlite::Connection, workspace_id: &str) -> String {
+    mcp_studio_storage::workspaces::get(conn, workspace_id)
+        .ok()
+        .flatten()
+        .map(|w| crate::knowledges::effective_knowledge_dir(&w.knowledge_dir))
+        .unwrap_or_else(|| crate::knowledges::KNOWLEDGES_DIR.to_string())
+}
+
 fn resolve_effective_file_targets(ticket: &repo::Ticket, args: &Value) -> Vec<domain::FileTarget> {
     let parsed = repo::parse_ticket_files(&ticket.files_json);
     if !parsed.is_empty() {
@@ -8334,16 +8422,17 @@ pub fn pending_notices_for_workspace_with_session(
         }));
     }
     // Server-side audit cadence piggyback notice (F23 / D41).
-    let (proj_dir_opt, changes_since_audit) = {
+    let (proj_dir_opt, knowledge_dir, changes_since_audit) = {
         let conn = mcp_studio_core::lock(&rt.db);
         (
             workspace_project_dir(conn.conn(), workspace_id),
+            workspace_knowledge_dir(conn.conn(), workspace_id),
             mcp_studio_storage::profile::get_workspace_audit_changes(conn.conn(), workspace_id)
                 .unwrap_or(0),
         )
     };
     if let Some(dir) = proj_dir_opt
-        && let Ok(Some(proj)) = crate::knowledges::read_project_profile(&dir)
+        && let Ok(Some(proj)) = crate::knowledges::read_project_profile_in(&dir, &knowledge_dir)
         && proj
             .audit_cadence
             .is_due(changes_since_audit, proj.audit_every_n)
@@ -8408,17 +8497,19 @@ fn fail(e: TicketError) -> ToolFailure {
 
 pub(crate) fn validate_bugfix_manifest_targets(
     proj_dir: Option<&std::path::Path>,
+    knowledge_dir: &str,
     targets: &[domain::FileTarget],
     ignored_paths: &[String],
     symbol_source_mode: &str,
     trusted_dir_projects: &[PathBuf],
     tool_label: &str,
 ) -> Result<(), ToolFailure> {
+    let kdir = crate::knowledges::effective_knowledge_dir(knowledge_dir);
     for target in targets {
-        if crate::virtual_editor::is_knowledges_path(&target.path) {
+        if crate::virtual_editor::is_knowledges_path_in(&target.path, &kdir) {
             return Err(ToolFailure::new(
                 "scope_denied",
-                format!("{tool_label} files cannot include .knowledges/"),
+                format!("{tool_label} files cannot include {kdir}/"),
             ));
         }
     }
@@ -8502,17 +8593,20 @@ pub(crate) fn validate_bugfix_manifest_targets(
 
 pub(crate) fn normalize_ticket_knowledge_refs(
     proj_dir: Option<&std::path::Path>,
+    knowledge_dir: &str,
     raw_refs: &[String],
 ) -> Result<Vec<String>, ToolFailure> {
+    let kdir = crate::knowledges::effective_knowledge_dir(knowledge_dir);
+    let prefix = format!("{kdir}/");
     let mut normalized_refs = Vec::with_capacity(raw_refs.len());
     for r in raw_refs {
         if let Some(dir) = proj_dir {
-            let (norm, _) = crate::knowledges::validate_ticket_knowledge_ref(dir, r)
+            let (norm, _) = crate::knowledges::validate_ticket_knowledge_ref_in(dir, &kdir, r)
                 .map_err(|e| ToolFailure::new("invalid_params", e))?;
             normalized_refs.push(norm);
         } else {
-            let rest = r.strip_prefix(".knowledges/").unwrap_or("");
-            if !r.starts_with(".knowledges/")
+            let rest = r.strip_prefix(&prefix).unwrap_or("");
+            if !r.starts_with(&prefix)
                 || rest.trim().is_empty()
                 || r.contains("..")
                 || r.contains('\0')
@@ -8521,9 +8615,7 @@ pub(crate) fn normalize_ticket_knowledge_refs(
             {
                 return Err(ToolFailure::new(
                     "invalid_params",
-                    format!(
-                        "invalid_knowledge_ref: '{r}' must be a relative path under .knowledges/"
-                    ),
+                    format!("invalid_knowledge_ref: '{r}' must be a relative path under {kdir}/"),
                 ));
             }
             normalized_refs.push(r.clone());
@@ -14234,6 +14326,199 @@ pub fn api_pong() -> i32 { 3 }
             .await
             .unwrap_err();
         assert_eq!(patch_beta.code, "buffer_error");
+
+        std::fs::remove_dir_all(&proj).ok();
+    }
+
+    #[tokio::test]
+    async fn custom_knowledge_dir_mcp_workflow_and_virtual_editor_guard() {
+        let rt = runtime();
+        rt.start_queue();
+        let proj = std::env::temp_dir().join(format!(
+            "mcp_studio_custom_kdir_mcp_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(proj.join("src")).unwrap();
+        std::fs::write(proj.join("src/lib.rs"), "pub fn ping() -> i32 { 1 }\n").unwrap();
+
+        let ws_id = {
+            let conn = mcp_studio_core::lock(&rt.db);
+            let ws = mcp_studio_storage::workspaces::create(
+                conn.conn(),
+                &mcp_studio_storage::workspaces::NewWorkspace {
+                    slug: format!("custom-specs-{}", short_id()),
+                    title: "Custom Specs WS".into(),
+                    description: String::new(),
+                    project_dir: proj.to_string_lossy().into_owned(),
+                    host: "127.0.0.1".into(),
+                    preferred_port: None,
+                    mcp_name: "custom-specs".into(),
+                    mcp_version: "0.1.0".into(),
+                    mcp_instructions: String::new(),
+                    auth_mode: "bearer".into(),
+                    auto_start: false,
+                    symbol_source: "treesitter".into(),
+                    ignored_paths_json: "[]".into(),
+                },
+                now_ms(),
+            )
+            .unwrap();
+            mcp_studio_storage::workspaces::update(
+                conn.conn(),
+                &ws.id,
+                &mcp_studio_storage::workspaces::WorkspacePatch {
+                    knowledge_dir: Some(".specs".into()),
+                    ..Default::default()
+                },
+                now_ms(),
+            )
+            .unwrap();
+            ws.id
+        };
+
+        let sid = delegate_test_ticket_session(&rt, &ws_id);
+        {
+            let conn = mcp_studio_core::lock(&rt.db);
+            mcp_studio_storage::mcp_sessions::set_knowledge_write_delegate(
+                conn.conn(),
+                &ws_id,
+                &sid,
+                true,
+                "user",
+                Some("operator"),
+                now_ms(),
+            )
+            .unwrap()
+            .unwrap();
+        }
+
+        // 1. profile.set_project writes into `.specs/project-profile.md` (not `.knowledges/`)
+        let saved = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "agent-1",
+                Some(&sid),
+                &json!({
+                    "name": "profile.set_project",
+                    "arguments": {
+                        "project_type": "backend_service",
+                        "phase": "dev",
+                        "stack_familiarity": "intermediate",
+                        "principles": ["KISS", "SRP"],
+                        "user_confirmed": true,
+                        "confidence_score": 90
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(saved["path"], ".specs/project-profile.md");
+        assert!(proj.join(".specs/project-profile.md").is_file());
+        assert!(!proj.join(".knowledges").exists());
+
+        // 2. knowledge.scaffold writes under `.specs/`
+        let scaf = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "agent-1",
+                Some(&sid),
+                &json!({
+                    "name": "knowledge.scaffold",
+                    "arguments": { "preset": "minimal", "project_name": "Custom Specs" }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(scaf["knowledge_dir"], ".specs");
+        assert!(proj.join(".specs/docs/architecture.md").is_file());
+
+        // 3. workflow.status reports `knowledge_dir: ".specs"` and ready tiers
+        let wf = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "agent-1",
+                Some(&sid),
+                &json!({ "name": "workflow.status", "arguments": {} }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wf["knowledge_dir"], ".specs");
+        assert_eq!(wf["knowledge"]["project_profile_ready"], true);
+        assert_eq!(wf["knowledge"]["tier1_ready"], true);
+
+        // 4. ticket.create rejects `.specs/...` as a code target (`scope_denied`) and rejects wrong prefix `.knowledges/...`
+        let bad_target = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "agent-1",
+                Some(&sid),
+                &json!({
+                    "name": "ticket.create",
+                    "arguments": {
+                        "title": "Illegal specs edit",
+                        "files": [{ "op": "update", "path": ".specs/docs/architecture.md" }],
+                        "knowledge_refs": [".specs/docs/architecture.md"]
+                    }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(bad_target.code, "scope_denied");
+
+        let bad_ref = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "agent-1",
+                Some(&sid),
+                &json!({
+                    "name": "ticket.create",
+                    "arguments": {
+                        "title": "Wrong ref prefix",
+                        "files": [{ "op": "update", "path": "src/lib.rs" }],
+                        "knowledge_refs": [".knowledges/docs/architecture.md"]
+                    }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(bad_ref.code, "invalid_params");
+
+        // 5. ticket.create succeeds with `.specs/docs/architecture.md` and `buffer.open` blocks `.specs/...`
+        let ok_ticket = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "agent-1",
+                Some(&sid),
+                &json!({
+                    "name": "ticket.create",
+                    "arguments": {
+                        "title": "Update ping helper",
+                        "files": [{ "op": "update", "path": "src/lib.rs" }],
+                        "knowledge_refs": [".specs/docs/architecture.md"]
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        let tid = ok_ticket["ticket_id"].as_str().unwrap().to_string();
+
+        let blocked_buf = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "agent-1",
+                Some(&sid),
+                &json!({
+                    "name": "buffer.open",
+                    "arguments": { "ticket_id": tid, "path": ".specs/docs/architecture.md" }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(blocked_buf.code, "scope_denied");
 
         std::fs::remove_dir_all(&proj).ok();
     }

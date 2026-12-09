@@ -123,8 +123,14 @@ pub struct WorkspaceDelta {
     pub require_headers_json: String,
     pub cors_json: String,
     pub require_plan_approval: bool,
+    #[serde(default = "default_knowledge_dir")]
+    pub knowledge_dir: String,
     pub updated_at: i64,
     pub content_hash: String,
+}
+
+fn default_knowledge_dir() -> String {
+    crate::workspaces::DEFAULT_KNOWLEDGE_DIR.to_string()
 }
 
 /// Template preset metadata snapshot (non-secret).
@@ -316,6 +322,7 @@ pub fn workspace_content_hash(w: &Workspace) -> String {
         "require_headers_json": w.require_headers_json,
         "cors_json": w.cors_json,
         "require_plan_approval": w.require_plan_approval,
+        "knowledge_dir": w.knowledge_dir,
     });
     sha256_hex(canonical.to_string().as_bytes())
 }
@@ -340,6 +347,7 @@ fn workspace_delta_from(w: &Workspace) -> WorkspaceDelta {
         require_headers_json: w.require_headers_json.clone(),
         cors_json: w.cors_json.clone(),
         require_plan_approval: w.require_plan_approval,
+        knowledge_dir: w.knowledge_dir.clone(),
         updated_at: w.updated_at,
         content_hash: workspace_content_hash(w),
     }
@@ -887,17 +895,19 @@ pub fn apply_replication(
                         ws_delta.cors_json.as_str()
                     };
 
+                    let kdir = crate::workspaces::normalize_knowledge_dir(&ws_delta.knowledge_dir)
+                        .unwrap_or_else(|_| crate::workspaces::DEFAULT_KNOWLEDGE_DIR.to_string());
                     conn.execute(
                         "INSERT INTO workspaces (
                             id, slug, title, description, project_dir, host, preferred_port,
                             mcp_name, mcp_version, mcp_instructions, auth_mode, enabled,
                             auto_start, maintenance, symbol_source, require_plan_approval,
-                            created_at, updated_at
+                            knowledge_dir, created_at, updated_at
                          ) VALUES (
                             ?1, ?2, ?3, ?4, '', ?5, ?6,
                             ?7, ?8, ?9, ?10, ?11,
                             ?12, ?13, ?14, ?15,
-                            ?16, ?17
+                            ?16, ?17, ?18
                          )",
                         params![
                             ws_id,
@@ -915,6 +925,7 @@ pub fn apply_replication(
                             i64::from(ws_delta.maintenance),
                             sym_src,
                             i64::from(ws_delta.require_plan_approval),
+                            kdir,
                             effective_now,
                             ws_delta.updated_at,
                         ],
@@ -947,6 +958,11 @@ pub fn apply_replication(
                 }
                 EntityAction::Update | EntityAction::OverwriteRemote => {
                     if let Some(local) = local_opt {
+                        let kdir =
+                            crate::workspaces::normalize_knowledge_dir(&ws_delta.knowledge_dir)
+                                .unwrap_or_else(|_| {
+                                    crate::workspaces::DEFAULT_KNOWLEDGE_DIR.to_string()
+                                });
                         // Preserve local `project_dir` (machine-local filesystem path).
                         conn.execute(
                             "UPDATE workspaces
@@ -963,7 +979,8 @@ pub fn apply_replication(
                                     maintenance = ?12,
                                     symbol_source = ?13,
                                     require_plan_approval = ?14,
-                                    updated_at = ?15
+                                    knowledge_dir = ?15,
+                                    updated_at = ?16
                               WHERE id = ?1",
                             params![
                                 local.id,
@@ -980,6 +997,7 @@ pub fn apply_replication(
                                 i64::from(ws_delta.maintenance),
                                 ws_delta.symbol_source,
                                 i64::from(ws_delta.require_plan_approval),
+                                kdir,
                                 ws_delta.updated_at,
                             ],
                         )

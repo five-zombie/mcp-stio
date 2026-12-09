@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
-use axum::extract::{ConnectInfo, Extension, FromRequest, Path, Request, State};
+use axum::extract::{ConnectInfo, Extension, FromRequest, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Response};
@@ -691,6 +691,15 @@ pub fn router(state: SharedState) -> Router {
         .route(
             "/api/v1/workspaces/{id}/profile/audit-done",
             post(ws_profile_mark_audit_done),
+        )
+        // Read-only .knowledges/ viewer for remote concept review in Dashboard
+        .route(
+            "/api/v1/workspaces/{id}/knowledges",
+            get(ws_knowledges_list),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/knowledges/file",
+            get(ws_knowledges_file),
         )
         // F12 — Guided Workflow Plans & Milestones (D32 / T-12.6)
         .route(
@@ -1613,8 +1622,10 @@ async fn ws_profile_get(
         (ws, user_profile, changes, skipped)
     };
     let project_mode = if !ws.project_dir.trim().is_empty()
-        && crate::knowledges::is_brownfield_project(std::path::Path::new(&ws.project_dir))
-    {
+        && crate::knowledges::is_brownfield_project_in(
+            std::path::Path::new(&ws.project_dir),
+            &ws.knowledge_dir,
+        ) {
         "brownfield"
     } else {
         "greenfield"
@@ -1622,9 +1633,12 @@ async fn ws_profile_get(
     let project_profile = if ws.project_dir.trim().is_empty() {
         None
     } else {
-        crate::knowledges::read_project_profile(std::path::Path::new(&ws.project_dir))
-            .ok()
-            .flatten()
+        crate::knowledges::read_project_profile_in(
+            std::path::Path::new(&ws.project_dir),
+            &ws.knowledge_dir,
+        )
+        .ok()
+        .flatten()
     };
     let audit_due = project_profile
         .as_ref()
@@ -1693,7 +1707,7 @@ async fn ws_profile_put(
         ));
     }
     let dir = std::path::PathBuf::from(&ws.project_dir);
-    let mut profile = crate::knowledges::read_project_profile(&dir)
+    let mut profile = crate::knowledges::read_project_profile_in(&dir, &ws.knowledge_dir)
         .ok()
         .flatten()
         .unwrap_or_default();
@@ -1774,13 +1788,14 @@ async fn ws_profile_put(
     }
 
     let (path, recalibration_hint, warnings) =
-        crate::knowledges::write_project_profile(&dir, &profile, now).map_err(|_| {
-            ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "invalid_params",
-                "failed to write project profile",
-            )
-        })?;
+        crate::knowledges::write_project_profile_in(&dir, &ws.knowledge_dir, &profile, now)
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_params",
+                    "failed to write project profile",
+                )
+            })?;
 
     let sync_skills = req
         .install_audit_skills
@@ -1872,6 +1887,122 @@ async fn ws_profile_mark_audit_done(
             "changes_since_audit": 0,
             "audit_due": false,
             "reset_at": now,
+        }
+    }))
+    .into_response())
+}
+
+#[derive(Deserialize)]
+struct KnowledgeFileQuery {
+    path: String,
+}
+
+async fn ws_knowledges_list(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    session_from(&state, &headers, now)?;
+    let ws = workspace_or_404(&state, &id)?;
+    let kdir = crate::knowledges::effective_knowledge_dir(&ws.knowledge_dir);
+    let kdir_warning = mcp_studio_storage::workspaces::knowledge_dir_warning(&kdir);
+    if ws.project_dir.trim().is_empty() {
+        return Ok(Json(json!({
+            "data": {
+                "workspace_id": id,
+                "configured": false,
+                "knowledge_dir": kdir,
+                "knowledge_dir_warning": kdir_warning,
+                "project_mode": "greenfield",
+                "project_profile_ready": false,
+                "tier1_ready": false,
+                "files": [],
+            }
+        }))
+        .into_response());
+    }
+    let dir = std::path::Path::new(&ws.project_dir);
+    let files = crate::knowledges::list_knowledge_files_in(dir, &kdir).unwrap_or_default();
+    let tiers = crate::knowledges::inspect_knowledge_tiers_in(dir, &kdir);
+    let is_brownfield = crate::knowledges::is_brownfield_project_in(dir, &kdir);
+    let project_profile_ready = crate::knowledges::read_project_profile_in(dir, &kdir)
+        .ok()
+        .flatten()
+        .is_some();
+    Ok(Json(json!({
+        "data": {
+            "workspace_id": id,
+            "configured": true,
+            "knowledge_dir": kdir,
+            "knowledge_dir_warning": kdir_warning,
+            "project_mode": if is_brownfield { "brownfield" } else { "greenfield" },
+            "project_profile_ready": project_profile_ready,
+            "tier1_ready": tiers.tier1_ready,
+            "files": files,
+        }
+    }))
+    .into_response())
+}
+
+async fn ws_knowledges_file(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    Query(query): Query<KnowledgeFileQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    session_from(&state, &headers, now)?;
+    let ws = workspace_or_404(&state, &id)?;
+    if ws.project_dir.trim().is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_params",
+            "workspace project_dir is not configured",
+        ));
+    }
+    let dir = std::path::Path::new(&ws.project_dir);
+    let (norm_path, content) =
+        crate::knowledges::read_knowledge_file_in(dir, &ws.knowledge_dir, &query.path).map_err(
+            |msg| {
+                let lower = msg.to_ascii_lowercase();
+                if lower.contains("not found")
+                    || lower.contains("no such file")
+                    || lower.contains("does not exist")
+                    || lower.contains("does not have")
+                {
+                    ApiError::new(
+                        StatusCode::NOT_FOUND,
+                        "not_found",
+                        "knowledge file not found",
+                    )
+                } else if lower.contains("exceeds") {
+                    ApiError::new(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "payload_too_large",
+                        "knowledge file exceeds maximum readable size",
+                    )
+                } else if lower.contains("utf-8") {
+                    ApiError::new(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "invalid_encoding",
+                        "knowledge file is not valid UTF-8",
+                    )
+                } else {
+                    ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_params",
+                        "invalid knowledge file path",
+                    )
+                }
+            },
+        )?;
+    Ok(Json(json!({
+        "data": {
+            "workspace_id": id,
+            "path": norm_path,
+            "bytes": content.len(),
+            "content": content,
         }
     }))
     .into_response())
@@ -6874,5 +7005,325 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn ws_knowledges_list_and_read_file_with_traversal_guard() {
+        let dir = std::env::temp_dir().join(format!(
+            "mcp_studio_knl_viewer_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join(".knowledges/features")).unwrap();
+        std::fs::create_dir_all(dir.join(".knowledges/.knl-data")).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("src/main.rs"),
+            "fn main() {}
+",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(".knowledges/features/auth_prd.md"),
+            "# Auth PRD
+
+- OAuth 2.1
+",
+        )
+        .unwrap();
+        std::fs::write(dir.join(".knowledges/.knl-data/internal.bin"), "secret").unwrap();
+        crate::knowledges::write_project_profile(&dir, &Default::default(), now_ms()).unwrap();
+
+        let st = test_state(Some("tok-knl-view"));
+        let app = router(st.clone());
+        let (cookie, _csrf) = setup_operator(&app, "tok-knl-view").await;
+
+        let ws_id = {
+            let conn = mcp_studio_core::lock(&st.runtime.db);
+            mcp_studio_storage::workspaces::create(
+                conn.conn(),
+                &mcp_studio_storage::workspaces::NewWorkspace {
+                    slug: "knl-view-ws".into(),
+                    title: "Knowledge Viewer WS".into(),
+                    description: String::new(),
+                    project_dir: dir.to_string_lossy().to_string(),
+                    host: "127.0.0.1".into(),
+                    preferred_port: None,
+                    mcp_name: "knl-view-ws".into(),
+                    mcp_version: "0.1.0".into(),
+                    mcp_instructions: String::new(),
+                    auth_mode: "bearer".into(),
+                    auto_start: false,
+                    symbol_source: "auto".into(),
+                    ignored_paths_json: "[]".into(),
+                },
+                now_ms(),
+            )
+            .unwrap()
+            .id
+        };
+
+        // 1. GET /api/v1/workspaces/{id}/knowledges lists files (excluding .knl-data) + metadata badges
+        let list_res = app
+            .clone()
+            .oneshot(req(
+                Method::GET,
+                &format!("/api/v1/workspaces/{ws_id}/knowledges"),
+                Some(&cookie),
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(list_res.status(), StatusCode::OK);
+        let (_, list_j) = cookie_and_json(list_res).await;
+        assert_eq!(list_j["data"]["project_mode"], "brownfield");
+        assert_eq!(list_j["data"]["project_profile_ready"], true);
+        assert_eq!(list_j["data"]["tier1_ready"], true);
+        let files: Vec<String> = list_j["data"]["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        assert!(files.contains(&".knowledges/project-profile.md".to_string()));
+        assert!(files.contains(&".knowledges/features/auth_prd.md".to_string()));
+        assert!(!files.iter().any(|f| f.contains(".knl-data")));
+
+        // 2. GET /api/v1/workspaces/{id}/knowledges/file reads existing doc
+        let read_res = app
+            .clone()
+            .oneshot(req(
+                Method::GET,
+                &format!(
+                    "/api/v1/workspaces/{ws_id}/knowledges/file?path=.knowledges/features/auth_prd.md"
+                ),
+                Some(&cookie),
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(read_res.status(), StatusCode::OK);
+        let (_, read_j) = cookie_and_json(read_res).await;
+        assert_eq!(read_j["data"]["path"], ".knowledges/features/auth_prd.md");
+        assert!(
+            read_j["data"]["content"]
+                .as_str()
+                .unwrap()
+                .contains("# Auth PRD")
+        );
+
+        // 3. Missing file returns 404
+        let miss_res = app
+            .clone()
+            .oneshot(req(
+                Method::GET,
+                &format!(
+                    "/api/v1/workspaces/{ws_id}/knowledges/file?path=.knowledges/does-not-exist.md"
+                ),
+                Some(&cookie),
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(miss_res.status(), StatusCode::NOT_FOUND);
+
+        // 4. Path traversal outside .knowledges/ is rejected with 400
+        let trav_res = app
+            .oneshot(req(
+                Method::GET,
+                &format!("/api/v1/workspaces/{ws_id}/knowledges/file?path=../../src/main.rs"),
+                Some(&cookie),
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(trav_res.status(), StatusCode::BAD_REQUEST);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn ws_custom_knowledge_dir_and_non_dot_warning_e2e() {
+        let dir = std::env::temp_dir().join(format!(
+            "mcp_studio_custom_kdir_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join(".specs/features")).unwrap();
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(
+            dir.join(".specs/features/billing_prd.md"),
+            "# Billing PRD\n\n- Subscription invoices\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("docs/guide.md"), "# User Guide\n").unwrap();
+        crate::knowledges::write_project_profile_in(&dir, ".specs", &Default::default(), now_ms())
+            .unwrap();
+
+        let st = test_state(Some("tok-custom-kdir"));
+        let app = router(st.clone());
+        let (cookie, csrf) = setup_operator(&app, "tok-custom-kdir").await;
+
+        let ws_id = {
+            let conn = mcp_studio_core::lock(&st.runtime.db);
+            mcp_studio_storage::workspaces::create(
+                conn.conn(),
+                &mcp_studio_storage::workspaces::NewWorkspace {
+                    slug: "custom-kdir-ws".into(),
+                    title: "Custom Kdir WS".into(),
+                    description: String::new(),
+                    project_dir: dir.to_string_lossy().to_string(),
+                    host: "127.0.0.1".into(),
+                    preferred_port: None,
+                    mcp_name: "custom-kdir-ws".into(),
+                    mcp_version: "0.1.0".into(),
+                    mcp_instructions: String::new(),
+                    auth_mode: "bearer".into(),
+                    auto_start: false,
+                    symbol_source: "auto".into(),
+                    ignored_paths_json: "[]".into(),
+                },
+                now_ms(),
+            )
+            .unwrap()
+            .id
+        };
+
+        // 1. Switch workspace knowledge_dir to dot-prefixed `.specs` -> 200 OK, no warning
+        let patch_specs = app
+            .clone()
+            .oneshot(req(
+                Method::PATCH,
+                &format!("/api/v1/workspaces/{ws_id}"),
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({ "knowledge_dir": ".specs" })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(patch_specs.status(), StatusCode::OK);
+        let (_, patch_j) = cookie_and_json(patch_specs).await;
+        assert_eq!(patch_j["data"]["knowledge_dir"], ".specs");
+        assert!(patch_j["data"]["knowledge_dir_warning"].is_null());
+
+        // 2. Knowledges viewer lists and reads from `.specs/`
+        let list_res = app
+            .clone()
+            .oneshot(req(
+                Method::GET,
+                &format!("/api/v1/workspaces/{ws_id}/knowledges"),
+                Some(&cookie),
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(list_res.status(), StatusCode::OK);
+        let (_, list_j) = cookie_and_json(list_res).await;
+        assert_eq!(list_j["data"]["knowledge_dir"], ".specs");
+        assert!(list_j["data"]["knowledge_dir_warning"].is_null());
+        assert_eq!(list_j["data"]["project_profile_ready"], true);
+        let files: Vec<String> = list_j["data"]["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        assert!(files.contains(&".specs/project-profile.md".to_string()));
+        assert!(files.contains(&".specs/features/billing_prd.md".to_string()));
+
+        let read_res = app
+            .clone()
+            .oneshot(req(
+                Method::GET,
+                &format!(
+                    "/api/v1/workspaces/{ws_id}/knowledges/file?path=.specs/features/billing_prd.md"
+                ),
+                Some(&cookie),
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(read_res.status(), StatusCode::OK);
+        let (_, read_j) = cookie_and_json(read_res).await;
+        assert!(
+            read_j["data"]["content"]
+                .as_str()
+                .unwrap()
+                .contains("# Billing PRD")
+        );
+
+        // 3. Non-dot folder (`docs`) is allowed with an explicit advisory warning
+        let patch_docs = app
+            .clone()
+            .oneshot(req(
+                Method::PATCH,
+                &format!("/api/v1/workspaces/{ws_id}"),
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({ "knowledge_dir": "docs" })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(patch_docs.status(), StatusCode::OK);
+        let (_, docs_j) = cookie_and_json(patch_docs).await;
+        assert_eq!(docs_j["data"]["knowledge_dir"], "docs");
+        assert!(
+            docs_j["data"]["knowledge_dir_warning"]
+                .as_str()
+                .unwrap()
+                .contains("end-user and API documentation")
+        );
+
+        let list_docs = app
+            .clone()
+            .oneshot(req(
+                Method::GET,
+                &format!("/api/v1/workspaces/{ws_id}/knowledges"),
+                Some(&cookie),
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(list_docs.status(), StatusCode::OK);
+        let (_, list_docs_j) = cookie_and_json(list_docs).await;
+        assert_eq!(list_docs_j["data"]["knowledge_dir"], "docs");
+        assert!(list_docs_j["data"]["knowledge_dir_warning"].is_string());
+
+        // 4. Reserved / traversal paths are still strictly rejected with 422
+        for bad in [".git", "../escape", "node_modules", "/etc"] {
+            let bad_res = app
+                .clone()
+                .oneshot(req(
+                    Method::PATCH,
+                    &format!("/api/v1/workspaces/{ws_id}"),
+                    Some(&cookie),
+                    Some(&csrf),
+                    Some(json!({ "knowledge_dir": bad })),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                bad_res.status(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "expected 422 for knowledge_dir={bad:?}"
+            );
+        }
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

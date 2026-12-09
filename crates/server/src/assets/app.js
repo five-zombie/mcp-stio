@@ -205,6 +205,12 @@ function statusBadgeClass(status) {
 let allWorkspaces = [];
 let selectedWsId = null;
 let currentWs = null;
+let knlDir = ".knowledges";
+let knlFiles = [];
+let knlSelectedPath = null;
+let knlViewMode = "preview";
+let knlCurrentContent = "";
+let pendingWsEditBody = null;
 let domainResolved = false;
 let currentAuthMethods = [];
 let savedAuthMethods = [];
@@ -293,17 +299,19 @@ function switchTab(tab) {
     security: "network",
     sessions: "logs",
     connect: "logs",
+    profile: "knowledges",
   };
   const normalized = aliasMap[tab] || tab;
   activeWorkspaceTab = normalized;
   for (const btn of document.querySelectorAll("[data-tab]")) {
     btn.classList.toggle("is-active", btn.getAttribute("data-tab") === normalized);
   }
-  for (const t of ["listener", "tickets", "profile", "network", "logs"]) {
-    $(`tab-${t}`).hidden = t !== normalized;
+  for (const t of ["listener", "tickets", "knowledges", "network", "logs"]) {
+    const el = $(`tab-${t}`);
+    if (el) el.hidden = t !== normalized;
   }
-  if (normalized === "profile" && currentWs) {
-    loadWorkspaceProfile();
+  if (normalized === "knowledges" && currentWs) {
+    loadWorkspaceKnowledges();
   }
   if (normalized === "logs" && currentWs) {
     Promise.all([loadWsSessions(), loadWorkspaceRequests(), loadWorkspaceLogs()]);
@@ -402,7 +410,6 @@ async function loadDashboard() {
     refreshMfaStatus(),
     refreshSettings(),
     refreshAudit(),
-    loadUserProfile(),
   ]);
   startLiveStream();
   showView("view-dashboard");
@@ -1754,11 +1761,16 @@ async function openWorkspace(id, initialTab = "listener", updateHash = true) {
   switchTab(initialTab);
 
   selectedTicketId = null;
+  knlDir = currentWs.knowledge_dir || ".knowledges";
+  knlFiles = [];
+  knlSelectedPath = null;
+  knlCurrentContent = "";
   if (tokenScopeBuilder) tokenScopeBuilder.setValues(DEFAULT_SCOPES);
   renderTicketDetailEmpty();
+  renderKnowledgeEmpty();
 
   await Promise.all([
-    loadWorkspaceProfile(),
+    loadWorkspaceKnowledges(),
     loadAuthMethods(),
     loadPlans(),
     loadTickets(),
@@ -1773,110 +1785,441 @@ async function openWorkspace(id, initialTab = "listener", updateHash = true) {
   ]);
 }
 
-async function loadUserProfile() {
-  const view = $("user-profile-view");
-  if (!view) return;
-  const badge = $("user-profile-status-badge");
-  const resetBtn = $("btn-reset-user-profile");
-  const res = await api.get("/api/v1/account/profile");
-  if (!res.ok) return;
-  const d = res.data?.data || {};
-  const p = d.user_profile;
-  const skipped = Boolean(d.user_profile_skipped);
+function renderKnowledgeEmpty(msg = "Select a document on the left to inspect its contents in read-only mode.") {
+  const empty = $("knl-doc-empty");
+  const body = $("knl-doc-body");
+  if (empty) {
+    empty.hidden = false;
+    const p = empty.querySelector("p");
+    if (p) p.textContent = msg;
+  }
+  if (body) body.hidden = true;
+}
 
-  view.textContent = "";
-  const addRow = (k, v) => {
-    const dt = document.createElement("dt");
-    dt.textContent = k;
-    const dd = document.createElement("dd");
-    dd.textContent = v;
-    view.append(dt, dd);
-  };
+function setKnowledgeViewMode(mode) {
+  knlViewMode = mode === "raw" ? "raw" : "preview";
+  const prevEl = $("knl-doc-preview");
+  const rawEl = $("knl-doc-raw");
+  const btnPrev = $("btn-knl-mode-preview");
+  const btnRaw = $("btn-knl-mode-raw");
+  if (prevEl) prevEl.hidden = knlViewMode !== "preview";
+  if (rawEl) rawEl.hidden = knlViewMode !== "raw";
+  if (btnPrev) btnPrev.className = knlViewMode === "preview" ? "btn btn-primary btn-sm" : "btn btn-ghost btn-sm";
+  if (btnRaw) btnRaw.className = knlViewMode === "raw" ? "btn btn-primary btn-sm" : "btn btn-ghost btn-sm";
+}
 
-  if (badge) {
-    if (p) {
-      badge.textContent = "Configured via AI";
-      badge.className = "badge badge-emerald";
-    } else if (skipped) {
-      badge.textContent = "Skipped (Confirmed)";
-      badge.className = "badge badge-amber";
-    } else {
-      badge.textContent = "Pending AI Interview";
-      badge.className = "badge badge-slate";
+function appendInlineMarkdown(parent, text) {
+  const pattern = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|\[[^\]]+\]\([^)]+\))/g;
+  let last = 0;
+  let m;
+  while ((m = pattern.exec(text)) !== null) {
+    if (m.index > last) {
+      parent.appendChild(document.createTextNode(text.slice(last, m.index)));
     }
+    const tok = m[0];
+    if (tok.startsWith("`") && tok.endsWith("`")) {
+      const code = document.createElement("code");
+      code.textContent = tok.slice(1, -1);
+      parent.appendChild(code);
+    } else if (tok.startsWith("**") && tok.endsWith("**")) {
+      const strong = document.createElement("strong");
+      strong.textContent = tok.slice(2, -2);
+      parent.appendChild(strong);
+    } else if (tok.startsWith("*") && tok.endsWith("*")) {
+      const em = document.createElement("em");
+      em.textContent = tok.slice(1, -1);
+      parent.appendChild(em);
+    } else if (tok.startsWith("[")) {
+      const split = tok.indexOf("](");
+      const label = tok.slice(1, split);
+      const href = tok.slice(split + 2, -1).trim();
+      if (/^(https?:\/\/|#)/i.test(href)) {
+        const a = document.createElement("a");
+        a.textContent = label;
+        a.href = href;
+        if (/^https?:\/\//i.test(href)) {
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+        }
+        parent.appendChild(a);
+      } else {
+        parent.appendChild(document.createTextNode(label));
+      }
+    } else {
+      parent.appendChild(document.createTextNode(tok));
+    }
+    last = m.index + tok.length;
   }
-  if (resetBtn) {
-    resetBtn.disabled = !p && !skipped;
-  }
-
-  if (!p) {
-    addRow(
-      "Status",
-      skipped
-        ? "User explicitly confirmed skipping Global User Profiling ('yes, skip user-profiling'). Click Reset / Clear Profile to re-enable AI onboarding."
-        : "Not configured yet. Connect an AI agent to a greenfield workspace to run the one-by-one gatekeeper interview (or confirm 'yes, skip user-profiling' in chat).",
-    );
-    return;
-  }
-
-  addRow("Role", p.role || "—");
-  addRow("Engineering Maturity", p.engineering_maturity || "—");
-  addRow("Autonomy Level", p.autonomy_level || "—");
-  addRow("Trade-off Bias", p.tradeoff_bias || "—");
-  addRow("Communication Style", p.communication_style || "—");
-  addRow("Pushback Level", p.pushback_level || "—");
-  addRow(
-    "Negative Constraints",
-    Array.isArray(p.negative_constraints) && p.negative_constraints.length
-      ? p.negative_constraints.join(" · ")
-      : "—",
-  );
-  if (p.updated_at) {
-    addRow("Last Updated", new Date(p.updated_at).toLocaleString());
+  if (last < text.length) {
+    parent.appendChild(document.createTextNode(text.slice(last)));
   }
 }
 
-async function loadWorkspaceProfile() {
+function renderMarkdownSafe(container, markdown) {
+  container.textContent = "";
+  const lines = String(markdown || "").replace(/\r\n/g, "\n").split("\n");
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    if (!trimmed) {
+      i += 1;
+      continue;
+    }
+
+    // Fenced code block
+    if (trimmed.startsWith("```")) {
+      const pre = document.createElement("pre");
+      const code = document.createElement("code");
+      const buf = [];
+      i += 1;
+      while (i < lines.length && !lines[i].trim().startsWith("```")) {
+        buf.push(lines[i]);
+        i += 1;
+      }
+      if (i < lines.length) i += 1;
+      code.textContent = buf.join("\n");
+      pre.appendChild(code);
+      container.appendChild(pre);
+      continue;
+    }
+
+    // Horizontal rule
+    if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+      container.appendChild(document.createElement("hr"));
+      i += 1;
+      continue;
+    }
+
+    // Heading
+    const hMatch = /^(#{1,4})\s+(.+)$/.exec(trimmed);
+    if (hMatch) {
+      const h = document.createElement(`h${hMatch[1].length}`);
+      appendInlineMarkdown(h, hMatch[2].trim());
+      container.appendChild(h);
+      i += 1;
+      continue;
+    }
+
+    // Blockquote
+    if (trimmed.startsWith(">")) {
+      const bq = document.createElement("blockquote");
+      const bqLines = [];
+      while (i < lines.length && lines[i].trim().startsWith(">")) {
+        bqLines.push(lines[i].trim().replace(/^>\s?/, ""));
+        i += 1;
+      }
+      const p = document.createElement("p");
+      appendInlineMarkdown(p, bqLines.join(" "));
+      bq.appendChild(p);
+      container.appendChild(bq);
+      continue;
+    }
+
+    // Pipe table
+    if (
+      trimmed.includes("|") &&
+      i + 1 < lines.length &&
+      /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])
+    ) {
+      const parseCells = (row) =>
+        row
+          .trim()
+          .replace(/^\|/, "")
+          .replace(/\|$/, "")
+          .split("|")
+          .map((c) => c.trim());
+      const headers = parseCells(line);
+      i += 2;
+      const table = document.createElement("table");
+      const thead = document.createElement("thead");
+      const trH = document.createElement("tr");
+      for (const hCell of headers) {
+        const th = document.createElement("th");
+        appendInlineMarkdown(th, hCell);
+        trH.appendChild(th);
+      }
+      thead.appendChild(trH);
+      table.appendChild(thead);
+
+      const tbody = document.createElement("tbody");
+      while (i < lines.length && lines[i].trim().includes("|") && lines[i].trim() !== "") {
+        const tr = document.createElement("tr");
+        for (const cell of parseCells(lines[i])) {
+          const td = document.createElement("td");
+          appendInlineMarkdown(td, cell);
+          tr.appendChild(td);
+        }
+        tbody.appendChild(tr);
+        i += 1;
+      }
+      table.appendChild(tbody);
+      container.appendChild(table);
+      continue;
+    }
+
+    // Unordered list
+    if (/^\s*[-*+]\s+/.test(line)) {
+      const ul = document.createElement("ul");
+      while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+        const li = document.createElement("li");
+        appendInlineMarkdown(li, lines[i].replace(/^\s*[-*+]\s+/, ""));
+        ul.appendChild(li);
+        i += 1;
+      }
+      container.appendChild(ul);
+      continue;
+    }
+
+    // Ordered list
+    if (/^\s*\d+\.\s+/.test(line)) {
+      const ol = document.createElement("ol");
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        const li = document.createElement("li");
+        appendInlineMarkdown(li, lines[i].replace(/^\s*\d+\.\s+/, ""));
+        ol.appendChild(li);
+        i += 1;
+      }
+      container.appendChild(ol);
+      continue;
+    }
+
+    // Paragraph
+    const pLines = [];
+    while (
+      i < lines.length &&
+      lines[i].trim() !== "" &&
+      !lines[i].trim().startsWith("```") &&
+      !/^(#{1,4})\s+/.test(lines[i].trim()) &&
+      !lines[i].trim().startsWith(">") &&
+      !/^\s*[-*+]\s+/.test(lines[i]) &&
+      !/^\s*\d+\.\s+/.test(lines[i]) &&
+      !/^(-{3,}|\*{3,}|_{3,})$/.test(lines[i].trim())
+    ) {
+      pLines.push(lines[i].trim());
+      i += 1;
+    }
+    const p = document.createElement("p");
+    appendInlineMarkdown(p, pLines.join(" "));
+    container.appendChild(p);
+  }
+}
+
+function renderKnowledgeFileList() {
+  const listEl = $("knl-file-list");
+  if (!listEl) return;
+  const query = ($("knl-filter")?.value || "").trim().toLowerCase();
+  listEl.textContent = "";
+
+  const filtered = query
+    ? knlFiles.filter((f) => f.toLowerCase().includes(query))
+    : knlFiles;
+
+  if (!filtered.length) {
+    const p = document.createElement("p");
+    p.className = "muted xs";
+    p.textContent = knlFiles.length
+      ? "No files match your filter."
+      : `No files in ${knlDir}/ yet. Connect an AI agent to scaffold or profile this project.`;
+    listEl.appendChild(p);
+    return;
+  }
+
+  const dirPrefix = `${knlDir}/`;
+  const groups = new Map();
+  for (const full of filtered) {
+    const rel = full.startsWith(dirPrefix) ? full.slice(dirPrefix.length) : full;
+    const slash = rel.indexOf("/");
+    const group = slash === -1 ? "root" : rel.slice(0, slash);
+    if (!groups.has(group)) groups.set(group, []);
+    groups.get(group).push({ full, label: slash === -1 ? rel : rel.slice(slash + 1) });
+  }
+
+  const orderedKeys = Array.from(groups.keys()).sort((a, b) => {
+    if (a === "root") return -1;
+    if (b === "root") return 1;
+    return a.localeCompare(b);
+  });
+
+  for (const groupName of orderedKeys) {
+    const wrap = document.createElement("div");
+    wrap.className = "knl-group";
+    const heading = document.createElement("div");
+    heading.className = "knl-group-title";
+    heading.textContent = groupName === "root" ? `${knlDir}/` : `${knlDir}/${groupName}/`;
+    wrap.appendChild(heading);
+
+    for (const item of groups.get(groupName)) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "knl-file-btn" + (item.full === knlSelectedPath ? " is-active" : "");
+      btn.textContent = item.label;
+      btn.title = item.full;
+      btn.addEventListener("click", () => openKnowledgeFile(item.full));
+      wrap.appendChild(btn);
+    }
+    listEl.appendChild(wrap);
+  }
+}
+
+async function openKnowledgeFile(filePath) {
+  if (!currentWs || !filePath) return;
+  knlSelectedPath = filePath;
+  renderKnowledgeFileList();
+
+  const res = await api.get(
+    `/api/v1/workspaces/${encodeURIComponent(currentWs.id)}/knowledges/file?path=${encodeURIComponent(filePath)}`,
+  );
+  if (!res.ok) {
+    renderKnowledgeEmpty(errMsg(res.data, `Failed to read ${filePath}`));
+    return;
+  }
+  const d = res.data?.data || {};
+  knlSelectedPath = d.path || filePath;
+  knlCurrentContent = String(d.content || "");
+
+  const empty = $("knl-doc-empty");
+  const body = $("knl-doc-body");
+  if (empty) empty.hidden = true;
+  if (body) body.hidden = false;
+
+  const pathEl = $("knl-doc-path");
+  if (pathEl) pathEl.textContent = knlSelectedPath;
+  const metaEl = $("knl-doc-meta");
+  if (metaEl) {
+    const linesCount = knlCurrentContent ? knlCurrentContent.split("\n").length : 0;
+    metaEl.textContent = `Read-only · ${d.bytes ?? knlCurrentContent.length} bytes · ${linesCount} lines`;
+  }
+
+  const rawEl = $("knl-doc-raw");
+  if (rawEl) rawEl.textContent = knlCurrentContent;
+  const prevEl = $("knl-doc-preview");
+  if (prevEl) {
+    if (knlSelectedPath.toLowerCase().endsWith(".md")) {
+      renderMarkdownSafe(prevEl, knlCurrentContent);
+    } else {
+      prevEl.textContent = "";
+      const pre = document.createElement("pre");
+      const code = document.createElement("code");
+      code.textContent = knlCurrentContent;
+      pre.appendChild(code);
+      prevEl.appendChild(pre);
+    }
+  }
+  setKnowledgeViewMode(knlViewMode);
+  renderKnowledgeFileList();
+}
+
+async function loadWorkspaceKnowledges(preferredPath = null) {
   if (!currentWs) return;
-  const f = $("ws-profile-form");
-  if (!f) return;
-  const res = await api.get(`/api/v1/workspaces/${currentWs.id}/profile`);
+  const res = await api.get(`/api/v1/workspaces/${encodeURIComponent(currentWs.id)}/knowledges`);
   if (!res.ok) return;
   const d = res.data?.data || {};
-  const p = d.project_profile;
-  f.project_type.value = p?.project_type || "service";
-  f.phase.value = p?.phase || "dev";
-  f.stack_familiarity.value = p?.stack_familiarity || "intermediate";
-  const selectedSet = new Set(Array.isArray(p?.principles) ? p.principles : ["KISS", "YAGNI", "SRP"]);
-  const presetValues = new Set();
-  for (const cb of document.querySelectorAll("#ws-profile-principles input[type=checkbox]")) {
-    presetValues.add(cb.value);
-    cb.checked = selectedSet.has(cb.value);
+  knlDir = d.knowledge_dir || currentWs.knowledge_dir || ".knowledges";
+  const dirHeading = $("knl-dir-heading");
+  if (dirHeading) dirHeading.textContent = `${knlDir}/`;
+  const nonDotWarn = $("knl-nondot-warn");
+  if (nonDotWarn) {
+    const warnMsg = d.knowledge_dir_warning || knowledgeDirWarningText(knlDir);
+    nonDotWarn.textContent = warnMsg || "";
+    nonDotWarn.hidden = !warnMsg;
   }
-  const extras = Array.from(selectedSet).filter((v) => !presetValues.has(v));
-  f.extra_principles.value = extras.join(", ");
-  f.audit_cadence.value = p?.audit_cadence || "per_feature";
-  f.audit_every_n.value = String(p?.audit_every_n || 5);
-  f.audit_skills_source.value = p?.audit_skills_source || "https://github.com/rachmanzz/skills";
-  f.audit_skills.value = Array.isArray(p?.audit_skills) ? p.audit_skills.join(", ") : "";
-  f.dod_preset.value = p?.dod_preset || "strict_dev";
-  f.dod_items.value = Array.isArray(p?.dod_items) ? p.dod_items.join("\n") : "";
-  f.vision.value = p?.vision || "";
-  f.v1_target.value = p?.v1_target || "";
-  f.future_potential.value = p?.future_potential || "";
-  f.hard_constraints.value = Array.isArray(p?.hard_constraints) ? p.hard_constraints.join("\n") : "";
-  f.non_goals.value = Array.isArray(p?.non_goals) ? p.non_goals.join("\n") : "";
 
-  const badge = $("ws-profile-audit-badge");
-  if (badge) {
-    const due = Boolean(d.audit_due);
-    const cnt = Number(d.changes_since_audit || 0);
-    badge.textContent = due ? `Audit DUE (${cnt} changes)` : `Audit: OK (${cnt} changes)`;
-    badge.className = due ? "badge badge-amber" : "badge badge-slate";
+  const modeBadge = $("knl-mode-badge");
+  if (modeBadge) {
+    const mode = d.project_mode || "greenfield";
+    modeBadge.textContent = mode;
+    modeBadge.className = mode === "brownfield" ? "badge badge-sky" : "badge badge-slate";
   }
-  const digestEl = $("ws-profile-digest");
-  if (digestEl) {
-    digestEl.textContent = d.compact_digest || "Not configured yet.";
+  const profBadge = $("knl-profile-badge");
+  if (profBadge) {
+    const ok = Boolean(d.project_profile_ready);
+    profBadge.textContent = ok ? "Profile: Ready" : "Profile: Missing";
+    profBadge.className = ok ? "badge badge-emerald" : "badge badge-amber";
+  }
+  const t1Badge = $("knl-tier1-badge");
+  if (t1Badge) {
+    const ok = Boolean(d.tier1_ready);
+    t1Badge.textContent = ok ? "Tier 1: Ready" : "Tier 1: Missing";
+    t1Badge.className = ok ? "badge badge-emerald" : "badge badge-slate";
+  }
+
+  knlFiles = Array.isArray(d.files) ? d.files : [];
+  renderKnowledgeFileList();
+
+  if (!knlFiles.length) {
+    knlSelectedPath = null;
+    knlCurrentContent = "";
+    renderKnowledgeEmpty(`No ${knlDir}/ files found in this workspace yet.`);
+    return;
+  }
+
+  const defaultProfile = `${knlDir}/project-profile.md`;
+  const target =
+    (preferredPath && knlFiles.includes(preferredPath) ? preferredPath : null) ||
+    (knlSelectedPath && knlFiles.includes(knlSelectedPath) ? knlSelectedPath : null) ||
+    (knlFiles.includes(defaultProfile) ? defaultProfile : null) ||
+    knlFiles[0];
+
+  if (target) {
+    await openKnowledgeFile(target);
+  }
+}
+
+function normalizeKnowledgeDirPreview(raw) {
+  let s = String(raw || "").trim();
+  if (!s) return ".knowledges";
+  while (s.startsWith("./")) s = s.slice(2);
+  while (s.endsWith("/")) s = s.slice(0, -1);
+  return s || ".knowledges";
+}
+
+function knowledgeDirWarningText(raw) {
+  const norm = normalizeKnowledgeDirPreview(raw);
+  if (!norm || norm.startsWith(".")) return "";
+  const lower = norm.toLowerCase();
+  if (lower === "docs" || lower.startsWith("docs/")) {
+    return `Warning: "${norm}/" does not start with a dot. The "docs/" folder is commonly used for end-user and API documentation, which may collide with internal AI planning docs. Using ".knowledges" (or ".specs") is strongly recommended.`;
+  }
+  return `Warning: "${norm}/" does not start with a dot. You can still use it, but a dot-prefixed folder like ".knowledges" or ".specs" is recommended to keep internal AI specs separate from end-user documentation.`;
+}
+
+function updateKnowledgeDirInlineWarning(raw) {
+  const box = $("ws-kdir-warn");
+  if (!box) return;
+  const msg = knowledgeDirWarningText(raw);
+  box.textContent = msg;
+  box.hidden = !msg;
+}
+
+function openKnowledgeDirWarningModal(normDir, body) {
+  pendingWsEditBody = body;
+  const modal = $("modal-kdir-warn");
+  const msgBox = $("kdir-warn-modal-body");
+  if (msgBox) {
+    msgBox.textContent = knowledgeDirWarningText(normDir);
+  }
+  if (modal) modal.hidden = false;
+}
+
+function closeKnowledgeDirWarningModal() {
+  pendingWsEditBody = null;
+  const modal = $("modal-kdir-warn");
+  if (modal) modal.hidden = true;
+}
+
+async function submitWorkspaceSettingsPatch(body) {
+  if (!currentWs) return;
+  const res = await api.patch(`/api/v1/workspaces/${currentWs.id}`, body, api.csrf);
+  if (res.ok) {
+    const warn = res.data?.data?.knowledge_dir_warning;
+    toast(warn ? "Workspace settings saved (non-dot knowledge_dir active)" : "Workspace settings saved", true);
+    await refreshWorkspaces();
+    await openWorkspace(currentWs.id, "listener", false);
+  } else {
+    toast(errMsg(res.data, "Failed to save settings"), false);
   }
 }
 
@@ -1888,6 +2231,10 @@ function fillGeneralForm(d) {
   f.host.value = d.host || "127.0.0.1";
   f.preferred_port.value = d.preferred_port || "";
   f.symbol_source.value = d.symbol_source || "auto";
+  if (f.knowledge_dir) {
+    f.knowledge_dir.value = d.knowledge_dir || ".knowledges";
+    updateKnowledgeDirInlineWarning(f.knowledge_dir.value);
+  }
   if (f.ignored_paths) {
     f.ignored_paths.value = Array.isArray(d.ignored_paths) ? d.ignored_paths.join("\n") : "";
   }
@@ -3931,9 +4278,16 @@ function renderTicketDetail(detail) {
     krefsWrap.appendChild(s);
   } else {
     for (const k of krefs) {
-      const chip = document.createElement("code");
-      chip.className = "meta-chip";
-      chip.textContent = String(k);
+      const refPath = String(k);
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "meta-chip meta-chip-btn";
+      chip.textContent = refPath;
+      chip.title = `Open ${refPath} in Knowledges viewer`;
+      chip.addEventListener("click", () => {
+        switchTab("knowledges");
+        loadWorkspaceKnowledges(refPath);
+      });
       krefsWrap.appendChild(chip);
 
       const pChip = document.createElement("code");
@@ -3944,7 +4298,7 @@ function renderTicketDetail(detail) {
   }
   const histChip = document.createElement("code");
   histChip.className = "meta-chip";
-  histChip.textContent = ".knowledges/ticket-history.md";
+  histChip.textContent = `${(currentWs && currentWs.knowledge_dir) || ".knowledges"}/ticket-history.md`;
   delPreview.appendChild(histChip);
 
   const locksWrap = $("td-locks");
@@ -4290,7 +4644,7 @@ function bind() {
       for (const b of document.querySelectorAll("[data-settings-tab]")) {
         b.classList.toggle("is-active", b.getAttribute("data-settings-tab") === target);
       }
-      for (const t of ["account", "ai-profile", "instance"]) {
+      for (const t of ["account", "instance"]) {
         const panel = $(`settings-tab-${t}`);
         if (panel) panel.hidden = t !== target;
       }
@@ -4412,87 +4766,34 @@ function bind() {
     toast(res.ok ? "Profile updated" : errMsg(res.data, "Failed to update profile"), res.ok);
   });
 
-  // F23 Global User Profile (Read-Only Viewer + Reset)
-  const resetUserProfBtn = $("btn-reset-user-profile");
-  if (resetUserProfBtn) {
-    resetUserProfBtn.addEventListener("click", async () => {
-      const res = await api.del("/api/v1/account/profile", api.csrf);
-      toast(
-        res.ok
-          ? "Global User Profile cleared; AI agent will re-interview on next greenfield session"
-          : errMsg(res.data, "Failed to clear user profile"),
-        res.ok,
-      );
-      if (res.ok) {
-        await loadUserProfile();
-        if (currentWs) loadWorkspaceProfile();
+  // Read-only .knowledges/ viewer controls
+  const btnRefreshKnl = $("btn-refresh-knowledges");
+  if (btnRefreshKnl) {
+    btnRefreshKnl.addEventListener("click", () => loadWorkspaceKnowledges());
+  }
+  const knlFilter = $("knl-filter");
+  if (knlFilter) {
+    knlFilter.addEventListener("input", () => renderKnowledgeFileList());
+  }
+  const btnKnlCopyPath = $("btn-knl-copy-path");
+  if (btnKnlCopyPath) {
+    btnKnlCopyPath.addEventListener("click", async () => {
+      if (!knlSelectedPath) return;
+      try {
+        await navigator.clipboard.writeText(knlSelectedPath);
+        toast(`Copied path: ${knlSelectedPath}`, true);
+      } catch {
+        toast("Clipboard unavailable", false);
       }
     });
   }
-
-  // F23 Project Profile & Principles
-  const wsProfForm = $("ws-profile-form");
-  if (wsProfForm) {
-    wsProfForm.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      if (!currentWs) return;
-      const f = e.target;
-      const checkedPrinciples = Array.from(
-        document.querySelectorAll("#ws-profile-principles input[type=checkbox]:checked"),
-      ).map((cb) => cb.value);
-      const extraPrinciples = (f.extra_principles.value || "")
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean);
-      const principles = Array.from(new Set([...checkedPrinciples, ...extraPrinciples]));
-      const auditSkills = (f.audit_skills.value || "")
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean);
-      const splitLines = (v) =>
-        (v || "")
-          .split(/\r?\n/)
-          .map((s) => s.trim())
-          .filter(Boolean);
-      const res = await api.put(
-        `/api/v1/workspaces/${currentWs.id}/profile`,
-        {
-          project_type: f.project_type.value.trim(),
-          phase: f.phase.value,
-          stack_familiarity: f.stack_familiarity.value.trim(),
-          principles,
-          audit_cadence: f.audit_cadence.value,
-          audit_every_n: Number(f.audit_every_n.value) || 5,
-          audit_skills_source: f.audit_skills_source.value.trim(),
-          audit_skills: auditSkills,
-          dod_preset: f.dod_preset.value,
-          dod_items: splitLines(f.dod_items.value),
-          vision: f.vision.value.trim(),
-          v1_target: f.v1_target.value.trim(),
-          future_potential: f.future_potential.value.trim(),
-          hard_constraints: splitLines(f.hard_constraints.value),
-          non_goals: splitLines(f.non_goals.value),
-        },
-        api.csrf,
-      );
-      if (res.ok) {
-        const hint = res.data?.data?.phase_recalibration_hint;
-        toast(hint ? `Project Profile saved. ${hint}` : "Project Profile saved", true);
-        await loadWorkspaceProfile();
-      } else {
-        toast(errMsg(res.data, "Failed to save project profile"), false);
-      }
-    });
+  const btnKnlPreview = $("btn-knl-mode-preview");
+  if (btnKnlPreview) {
+    btnKnlPreview.addEventListener("click", () => setKnowledgeViewMode("preview"));
   }
-
-  const auditDoneBtn = $("btn-ws-audit-done");
-  if (auditDoneBtn) {
-    auditDoneBtn.addEventListener("click", async () => {
-      if (!currentWs) return;
-      const res = await api.post(`/api/v1/workspaces/${currentWs.id}/profile/audit-done`, {}, api.csrf);
-      toast(res.ok ? "Audit counter reset" : errMsg(res.data, "Failed to reset audit counter"), res.ok);
-      if (res.ok) await loadWorkspaceProfile();
-    });
+  const btnKnlRaw = $("btn-knl-mode-raw");
+  if (btnKnlRaw) {
+    btnKnlRaw.addEventListener("click", () => setKnowledgeViewMode("raw"));
   }
 
   $("password-form").addEventListener("submit", async (e) => {
@@ -5028,6 +5329,36 @@ function bind() {
     await doWorkspaceAction(targetWs.id, targetWs.slug, "restart", payload);
   });
 
+  // Live warning on non-dot knowledge_dir + confirmation modal
+  const wsEditForm = $("ws-edit-form");
+  if (wsEditForm && wsEditForm.knowledge_dir) {
+    wsEditForm.knowledge_dir.addEventListener("input", () => {
+      updateKnowledgeDirInlineWarning(wsEditForm.knowledge_dir.value);
+    });
+  }
+  const closeKdirModalBtn = $("btn-close-kdir-warn");
+  if (closeKdirModalBtn) closeKdirModalBtn.addEventListener("click", closeKnowledgeDirWarningModal);
+  const cancelKdirModalBtn = $("btn-cancel-kdir-warn");
+  if (cancelKdirModalBtn) cancelKdirModalBtn.addEventListener("click", closeKnowledgeDirWarningModal);
+  const useDefaultKdirBtn = $("btn-kdir-use-default");
+  if (useDefaultKdirBtn) {
+    useDefaultKdirBtn.addEventListener("click", () => {
+      if (wsEditForm && wsEditForm.knowledge_dir) {
+        wsEditForm.knowledge_dir.value = ".knowledges";
+        updateKnowledgeDirInlineWarning(".knowledges");
+      }
+      closeKnowledgeDirWarningModal();
+    });
+  }
+  const confirmKdirBtn = $("btn-confirm-kdir-warn");
+  if (confirmKdirBtn) {
+    confirmKdirBtn.addEventListener("click", async () => {
+      const body = pendingWsEditBody;
+      closeKnowledgeDirWarningModal();
+      if (body) await submitWorkspaceSettingsPatch(body);
+    });
+  }
+
   // Workspace Listener & Path Edit
   $("ws-edit-form").addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -5040,6 +5371,8 @@ function bind() {
       return;
     }
     const portVal = f.preferred_port.value.trim();
+    const rawKdir = f.knowledge_dir ? f.knowledge_dir.value.trim() : "";
+    const normKdir = normalizeKnowledgeDirPreview(rawKdir);
     const body = {
       title,
       description: f.description.value.trim(),
@@ -5047,19 +5380,17 @@ function bind() {
       host: f.host.value.trim(),
       preferred_port: portVal ? parseInt(portVal, 10) : null,
       symbol_source: f.symbol_source.value,
+      knowledge_dir: f.knowledge_dir ? rawKdir : undefined,
       ignored_paths: f.ignored_paths
         ? f.ignored_paths.value.split(/\r?\n|,/).map((s) => s.trim()).filter(Boolean)
         : undefined,
       auto_start: f.auto_start.checked,
     };
-    const res = await api.patch(`/api/v1/workspaces/${currentWs.id}`, body, api.csrf);
-    if (res.ok) {
-      toast("Workspace settings saved", true);
-      await refreshWorkspaces();
-      await openWorkspace(currentWs.id, "listener", false);
-    } else {
-      toast(errMsg(res.data, "Failed to save settings"), false);
+    if (f.knowledge_dir && !normKdir.startsWith(".")) {
+      openKnowledgeDirWarningModal(normKdir, body);
+      return;
     }
+    await submitWorkspaceSettingsPatch(body);
   });
 
   // Workspace Delete

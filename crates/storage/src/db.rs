@@ -102,6 +102,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "user_profile_skip",
         sql: include_str!("migrations/0018_user_profile_skip.sql"),
     },
+    Migration {
+        version: 19,
+        name: "workspace_knowledge_dir",
+        sql: include_str!("migrations/0019_workspace_knowledge_dir.sql"),
+    },
 ];
 
 pub struct Migration {

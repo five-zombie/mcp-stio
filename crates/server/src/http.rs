@@ -2080,34 +2080,46 @@ fn check_batch_steps_auth(
 }
 
 fn build_active_profile_resource(runtime: &ToolRuntime, workspace_id: &str) -> serde_json::Value {
-    let (user_profile, proj_dir, changes_since_audit, profiling_skipped, user_profile_skipped) = {
+    let (
+        user_profile,
+        proj_dir,
+        knowledge_dir,
+        changes_since_audit,
+        profiling_skipped,
+        user_profile_skipped,
+    ) = {
         let db = mcp_studio_core::lock(&runtime.db);
         let u = mcp_studio_storage::profile::get_user_profile(db.conn())
             .ok()
             .flatten();
-        let dir = mcp_studio_storage::workspaces::get(db.conn(), workspace_id)
+        let ws = mcp_studio_storage::workspaces::get(db.conn(), workspace_id)
             .ok()
-            .flatten()
-            .map(|w| w.project_dir)
+            .flatten();
+        let dir = ws
+            .as_ref()
+            .map(|w| w.project_dir.clone())
             .filter(|d| !d.trim().is_empty());
+        let kdir = ws
+            .as_ref()
+            .map(|w| crate::knowledges::effective_knowledge_dir(&w.knowledge_dir))
+            .unwrap_or_else(|| crate::knowledges::KNOWLEDGES_DIR.to_string());
         let c = mcp_studio_storage::profile::get_workspace_audit_changes(db.conn(), workspace_id)
             .unwrap_or(0);
         let sk =
             mcp_studio_storage::profile::is_workspace_profiling_skipped(db.conn(), workspace_id)
                 .unwrap_or(false);
         let usk = mcp_studio_storage::profile::is_user_profile_skipped(db.conn()).unwrap_or(false);
-        (u, dir, c, sk, usk)
+        (u, dir, kdir, c, sk, usk)
     };
-    let project_mode = if proj_dir
-        .as_deref()
-        .is_some_and(|d| crate::knowledges::is_brownfield_project(std::path::Path::new(d)))
-    {
+    let project_mode = if proj_dir.as_deref().is_some_and(|d| {
+        crate::knowledges::is_brownfield_project_in(std::path::Path::new(d), &knowledge_dir)
+    }) {
         "brownfield"
     } else {
         "greenfield"
     };
     let project_profile = proj_dir.as_deref().and_then(|d| {
-        crate::knowledges::read_project_profile(std::path::Path::new(d))
+        crate::knowledges::read_project_profile_in(std::path::Path::new(d), &knowledge_dir)
             .ok()
             .flatten()
     });
@@ -2121,6 +2133,7 @@ fn build_active_profile_resource(runtime: &ToolRuntime, workspace_id: &str) -> s
     );
     let payload = serde_json::json!({
         "workspace_id": workspace_id,
+        "knowledge_dir": knowledge_dir,
         "project_mode": project_mode,
         "profiling_skipped": profiling_skipped,
         "user_profile_skipped": user_profile_skipped,
@@ -2180,12 +2193,23 @@ fn workspace_identity(
             let changes_since_audit =
                 mcp_studio_storage::profile::get_workspace_audit_changes(db.conn(), workspace_id)
                     .unwrap_or(0);
+            let kdir = crate::knowledges::effective_knowledge_dir(&ws.knowledge_dir);
+            if kdir != crate::knowledges::KNOWLEDGES_DIR {
+                instructions = format!(
+                    "{instructions}
+
+Workspace Knowledge Directory: `{kdir}/` (use `{kdir}/...` instead of `.knowledges/...` for `knowledge.*`, `project-profile.md`, and `knowledge_refs`)."
+                );
+            }
             let project_profile = if ws.project_dir.trim().is_empty() {
                 None
             } else {
-                crate::knowledges::read_project_profile(std::path::Path::new(&ws.project_dir))
-                    .ok()
-                    .flatten()
+                crate::knowledges::read_project_profile_in(
+                    std::path::Path::new(&ws.project_dir),
+                    &kdir,
+                )
+                .ok()
+                .flatten()
             };
             let audit_due = project_profile
                 .as_ref()

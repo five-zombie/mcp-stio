@@ -810,7 +810,7 @@
         <div class="tabs" role="tablist">
           <button type="button" class="tab is-active" data-tab="listener"><span class="ico" data-icon="sliders"></span><span>Listener &amp; Path</span></button>
           <button type="button" class="tab" data-tab="tickets"><span class="ico" data-icon="list"></span><span>Tickets</span></button>
-          <button type="button" class="tab" data-tab="profile"><span class="ico" data-icon="shield"></span><span>Profile &amp; Rules</span></button>
+          <button type="button" class="tab" data-tab="knowledges"><span class="ico" data-icon="folder"></span><span>Knowledges</span></button>
           <button type="button" class="tab" data-tab="network"><span class="ico" data-icon="globe"></span><span>Access &amp; Network</span></button>
           <button type="button" class="tab" data-tab="logs"><span class="ico" data-icon="terminal"></span><span>Live &amp; Sessions</span><span id="ws-tab-sessions-count" class="badge badge-slate">0</span></button>
         </div>
@@ -869,6 +869,12 @@
                 </label>
               </div>
               <label class="field">
+                <span>Knowledge Directory (default <code>.knowledges</code>, dot-prefixed recommended)</span>
+                <input name="knowledge_dir" placeholder=".knowledges" autocomplete="off" spellcheck="false">
+                <span class="muted xs">Default is <code>.knowledges</code>. Dot-prefixed folders (e.g. <code>.specs</code>, <code>.ai-context</code>) are strongly recommended so internal AI specs do not collide with end-user documentation like <code>docs/</code>. Changing this setting does not move existing files on disk.</span>
+              </label>
+              <div id="ws-kdir-warn" class="modal-warn-box" hidden></div>
+              <label class="field">
                 <span>Read Exclusions (one path/glob per line — applied to file.read, file.list, code.grep, &amp; symbol indexing)</span>
                 <textarea name="ignored_paths" rows="4" placeholder="node_modules&#10;dist&#10;build&#10;target&#10;.env*"></textarea>
               </label>
@@ -905,138 +911,57 @@
           </article>
         </div>
 
-        <!-- TAB PROFILE: PROJECT PROFILE & PRINCIPLES CONSTITUTION (F23 / D41) -->
-        <div id="tab-profile" class="tab-panel" hidden>
-          <article class="card">
-            <div class="card-head-row">
-              <div>
-                <h2>Project Profile &amp; Principles Constitution</h2>
-                <p class="muted xs">Stored in <code>.knowledges/project-profile.md</code> (Tier 0) and injected automatically into every AI session.</p>
-              </div>
-              <div class="btn-row">
-                <span id="ws-profile-audit-badge" class="badge badge-slate">Audit: OK</span>
-                <button id="btn-ws-audit-done" type="button" class="btn btn-secondary btn-sm">Mark Audit Done</button>
-              </div>
-            </div>
-
-            <form id="ws-profile-form" class="form-stack">
-              <div class="form-row-3">
-                <label class="field">
-                  <span>Project Type</span>
-                  <input name="project_type" required placeholder="backend_service, cli, game, web_app">
-                </label>
-                <label class="field">
-                  <span>Lifecycle Phase</span>
-                  <select name="phase">
-                    <option value="prototype">prototype</option>
-                    <option value="dev">dev</option>
-                    <option value="production">production</option>
-                  </select>
-                </label>
-                <label class="field">
-                  <span>Stack Familiarity</span>
-                  <input name="stack_familiarity" required placeholder="beginner, intermediate, expert">
-                </label>
-              </div>
-
-              <div class="field">
-                <span>Engineering Principles (Multi-Select Constitution)</span>
-                <div id="ws-profile-principles" class="chip-grid">
-                  <label class="checkbox-inline xs"><input type="checkbox" value="KISS"><span>KISS</span></label>
-                  <label class="checkbox-inline xs"><input type="checkbox" value="YAGNI"><span>YAGNI</span></label>
-                  <label class="checkbox-inline xs"><input type="checkbox" value="SRP"><span>SRP</span></label>
-                  <label class="checkbox-inline xs"><input type="checkbox" value="Zero-Unwrap"><span>Zero-Unwrap</span></label>
-                  <label class="checkbox-inline xs"><input type="checkbox" value="Fail-Fast"><span>Fail-Fast</span></label>
-                  <label class="checkbox-inline xs"><input type="checkbox" value="Data-Oriented"><span>Data-Oriented</span></label>
-                  <label class="checkbox-inline xs"><input type="checkbox" value="Security-First"><span>Security-First</span></label>
-                  <label class="checkbox-inline xs"><input type="checkbox" value="DRY"><span>DRY</span></label>
+        <!-- TAB KNOWLEDGES: READ-ONLY .knowledges/ CONCEPT REVIEWER -->
+        <div id="tab-knowledges" class="tab-panel" hidden>
+          <div class="tickets-layout">
+            <article class="card">
+              <div class="card-head-row">
+                <div>
+                  <h2><code id="knl-dir-heading">.knowledges/</code> Docs</h2>
+                  <p class="muted xs">Read-only viewer for reviewing project profile, PRDs, architecture, and roadmap remotely.</p>
                 </div>
+                <button id="btn-refresh-knowledges" type="button" class="btn btn-ghost btn-sm">
+                  <span class="ico" data-icon="refresh"></span>
+                  <span>Refresh</span>
+                </button>
               </div>
-
+              <div class="meta-row xs">
+                <span id="knl-mode-badge" class="badge badge-slate">greenfield</span>
+                <span id="knl-profile-badge" class="badge badge-slate">Profile: Missing</span>
+                <span id="knl-tier1-badge" class="badge badge-slate">Tier 1: Missing</span>
+              </div>
+              <div id="knl-nondot-warn" class="modal-warn-box" hidden></div>
               <label class="field">
-                <span>Extra / Custom Principles (comma-separated, optional)</span>
-                <input name="extra_principles" placeholder="e.g. Offline-First, Zero-CDN">
+                <span>Filter Files</span>
+                <input id="knl-filter" type="search" placeholder="Search e.g. prd, architecture, profile...">
               </label>
+              <div id="knl-file-list" class="knl-file-list"></div>
+            </article>
 
-              <div class="form-row-3">
-                <label class="field">
-                  <span>Audit Cadence</span>
-                  <select name="audit_cadence">
-                    <option value="every_change">every_change</option>
-                    <option value="every_n_turns">every_n_turns</option>
-                    <option value="per_feature">per_feature</option>
-                    <option value="per_release">per_release</option>
-                  </select>
-                </label>
-                <label class="field">
-                  <span>Every N Changes</span>
-                  <input name="audit_every_n" type="number" min="1" max="100" value="5">
-                </label>
-                <label class="field">
-                  <span>Definition of Done Preset</span>
-                  <select name="dod_preset">
-                    <option value="prototype">prototype</option>
-                    <option value="strict_dev">strict_dev</option>
-                    <option value="custom">custom</option>
-                  </select>
-                </label>
+            <article class="card">
+              <div id="knl-doc-empty" class="empty-state">
+                <p class="muted">Select a document on the left to inspect its contents in read-only mode.</p>
               </div>
-
-              <div class="form-row">
-                <label class="field">
-                  <span>Audit Skills Source</span>
-                  <input name="audit_skills_source" placeholder="https://github.com/rachmanzz/skills">
-                </label>
-                <label class="field">
-                  <span>Selected Audit Skills (comma-separated)</span>
-                  <input name="audit_skills" placeholder="architecture-and-config-hygiene, resilience-and-error-handling">
-                </label>
+              <div id="knl-doc-body" class="form-stack" hidden>
+                <div class="card-head-row">
+                  <div>
+                    <h2 id="knl-doc-path" class="mono">-</h2>
+                    <p id="knl-doc-meta" class="muted xs">Read-only</p>
+                  </div>
+                  <div class="btn-row">
+                    <button id="btn-knl-copy-path" type="button" class="btn btn-ghost btn-sm">
+                      <span class="ico" data-icon="copy"></span>
+                      <span>Copy Path</span>
+                    </button>
+                    <button id="btn-knl-mode-preview" type="button" class="btn btn-primary btn-sm">Preview</button>
+                    <button id="btn-knl-mode-raw" type="button" class="btn btn-ghost btn-sm">Raw</button>
+                  </div>
+                </div>
+                <div id="knl-doc-preview" class="md-preview"></div>
+                <pre id="knl-doc-raw" class="code-box knl-raw" hidden></pre>
               </div>
-
-              <label class="field">
-                <span>Vision &amp; Core Flow</span>
-                <textarea name="vision" rows="2" placeholder="What are you building and how does the core workflow run?"></textarea>
-              </label>
-
-              <div class="form-row">
-                <label class="field">
-                  <span>v1 Target</span>
-                  <input name="v1_target" placeholder="What does a successful v1 look like?">
-                </label>
-                <label class="field">
-                  <span>Future Potential (Keep Door Open)</span>
-                  <input name="future_potential" placeholder="Expansions to keep possible without building yet">
-                </label>
-              </div>
-
-              <div class="form-row">
-                <label class="field">
-                  <span>Hard Constraints (one per line)</span>
-                  <textarea name="hard_constraints" rows="3" placeholder="Single binary&#10;Zero CDN"></textarea>
-                </label>
-                <label class="field">
-                  <span>Non-Goals (one per line)</span>
-                  <textarea name="non_goals" rows="3" placeholder="Cloud SaaS billing"></textarea>
-                </label>
-              </div>
-
-              <label class="field">
-                <span>Definition of Done Checklist (one per line)</span>
-                <textarea name="dod_items" rows="3" placeholder="Formatted cleanly&#10;Lint-clean&#10;Tests pass"></textarea>
-              </label>
-
-              <div class="form-actions">
-                <button type="submit" class="btn btn-primary">Save Project Profile</button>
-              </div>
-            </form>
-
-            <hr class="divider">
-            <div class="card-head">
-              <h3>Active Compact Constitution Digest</h3>
-              <p class="muted xs">Automatically injected into MCP <code>initialize.instructions</code> and <code>mcp-studio://profile/active</code>.</p>
-            </div>
-            <pre id="ws-profile-digest" class="code-box">Not configured yet.</pre>
-          </article>
+            </article>
+          </div>
         </div>
 
         <!-- TAB TICKETS: PLANS, MILESTONES, TASK BOARD & OPERATOR NOTES (D27–D32) -->
@@ -1745,13 +1670,12 @@
         <header class="page-head">
           <div>
             <h1>Global Settings</h1>
-            <p class="muted">Operator account security, AI collaboration profile, and runtime instance info.</p>
+            <p class="muted">Operator account security and runtime instance info.</p>
           </div>
         </header>
 
         <div class="tabs" role="tablist">
           <button type="button" class="tab is-active" data-settings-tab="account"><span class="ico" data-icon="shield"></span><span>Account &amp; Security</span></button>
-          <button type="button" class="tab" data-settings-tab="ai-profile"><span class="ico" data-icon="user"></span><span>AI Collaboration Profile</span></button>
           <button type="button" class="tab" data-settings-tab="instance"><span class="ico" data-icon="cpu"></span><span>Instance &amp; Runtime</span></button>
         </div>
 
@@ -1862,24 +1786,7 @@
           </div>
         </div>
 
-        <!-- SETTINGS TAB 2: GLOBAL USER PROFILE (AI COLLABORATION — READ-ONLY VIEWER) -->
-        <div id="settings-tab-ai-profile" class="tab-panel" hidden>
-          <article class="card">
-            <div class="card-head-row">
-              <div>
-                <h2>Global User Profile (AI Collaboration)</h2>
-                <p class="muted xs">Curated exclusively via a one-by-one AI agent gatekeeper interview (saved in SQLite, never committed to Git). Manual web editing is disabled to prevent ambiguous input; ask your AI agent to update it, or confirm <code>yes, skip user-profiling</code> in chat to opt out.</p>
-              </div>
-              <div class="btn-row">
-                <span id="user-profile-status-badge" class="badge badge-slate">Pending AI Interview</span>
-                <button id="btn-reset-user-profile" type="button" class="btn btn-danger-soft btn-sm">Reset / Clear Profile</button>
-              </div>
-            </div>
-            <dl id="user-profile-view" class="kv-list"></dl>
-          </article>
-        </div>
-
-        <!-- SETTINGS TAB 3: INSTANCE & RUNTIME INFO -->
+        <!-- SETTINGS TAB 2: INSTANCE & RUNTIME INFO -->
         <div id="settings-tab-instance" class="tab-panel" hidden>
           <article class="card">
             <div class="card-head">
@@ -2026,6 +1933,28 @@
           </button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- Modal: Non-Dot Knowledge Directory Warning -->
+  <div id="modal-kdir-warn" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-kdir-warn-title">
+      <div class="modal-head">
+        <div>
+          <h2 id="modal-kdir-warn-title">Non-Dot Knowledge Directory Warning</h2>
+          <p class="muted xs">Recommended default is <code>.knowledges</code> (or another dot-prefixed folder like <code>.specs</code>).</p>
+        </div>
+        <button id="btn-close-kdir-warn" type="button" class="btn btn-ghost btn-icon" aria-label="Close">
+          <span class="ico" data-icon="x"></span>
+        </button>
+      </div>
+      <div id="kdir-warn-modal-body" class="modal-warn-box"></div>
+      <p class="muted xs">AI coding tools (<code>virtual:write</code>) are strictly blocked from editing files inside the configured knowledge directory — only <code>knowledge.*</code> tools can write there.</p>
+      <div class="modal-foot">
+        <button id="btn-kdir-use-default" type="button" class="btn btn-secondary">Use .knowledges Instead</button>
+        <button id="btn-cancel-kdir-warn" type="button" class="btn btn-ghost">Cancel</button>
+        <button id="btn-confirm-kdir-warn" type="button" class="btn btn-primary">Continue Anyway</button>
+      </div>
     </div>
   </div>
 

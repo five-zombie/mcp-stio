@@ -53,6 +53,11 @@ fn map_ws_err(e: WorkspaceError) -> ApiError {
             "invalid_config",
             "symbol_source must be auto, knl-view, lsp, or treesitter",
         ),
+        WorkspaceError::InvalidKnowledgeDir => ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_config",
+            "knowledge_dir must be a safe relative subfolder (default '.knowledges', dot-prefixed recommended) and cannot be root, absolute, or reserved (.git, .github, .vscode, .idea, .venv, node_modules, target, .knl-data)",
+        ),
         WorkspaceError::InvalidJson => ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_config",
@@ -141,6 +146,8 @@ fn workspace_detail_json(ws: &Workspace, rt: Option<&WorkspaceRuntime>) -> Value
         "maintenance": ws.maintenance,
         "symbol_source": ws.symbol_source,
         "require_plan_approval": ws.require_plan_approval,
+        "knowledge_dir": ws.knowledge_dir,
+        "knowledge_dir_warning": workspaces::knowledge_dir_warning(&ws.knowledge_dir),
         "ignored_paths": ignored,
         "runtime": runtime_json(rt),
         "created_at": ws.created_at,
@@ -191,6 +198,8 @@ pub struct CreateWorkspaceBody {
     pub symbol_source: String,
     #[serde(default)]
     pub ignored_paths: Vec<String>,
+    #[serde(default)]
+    pub knowledge_dir: Option<String>,
     /// Optional workspace template preset id (`rust-service`, `web-ts`, `python-uv`, `godot-game`, `proxy-gateway`).
     #[serde(default)]
     pub template: Option<String>,
@@ -207,6 +216,9 @@ fn default_auth_mode() -> String {
 }
 fn default_symbol_source() -> String {
     "auto".into()
+}
+fn default_knowledge_dir() -> String {
+    workspaces::DEFAULT_KNOWLEDGE_DIR.into()
 }
 
 fn resolve_project_dir(state: &SharedState, raw: &str) -> Result<String, ApiError> {
@@ -317,6 +329,10 @@ pub async fn workspaces_create(
 
     // Validate `project_dir` against `trusted_dir_projects` when configured.
     let canonical_dir = resolve_project_dir(&state, &body.project_dir)?;
+    let custom_knowledge_dir = match body.knowledge_dir.as_deref() {
+        Some(raw) => Some(workspaces::normalize_knowledge_dir(raw).map_err(map_ws_err)?),
+        None => None,
+    };
 
     let explicit_slug = body
         .slug
@@ -370,6 +386,20 @@ pub async fn workspaces_create(
                 .unwrap_or_else(|_| "[]".into()),
         };
         let mut ws = workspaces::create(conn.conn(), &spec, now).map_err(map_ws_err)?;
+        if let Some(ref kdir) = custom_knowledge_dir
+            && kdir != &ws.knowledge_dir
+        {
+            ws = workspaces::update(
+                conn.conn(),
+                &ws.id,
+                &workspaces::WorkspacePatch {
+                    knowledge_dir: Some(kdir.clone()),
+                    ..Default::default()
+                },
+                now,
+            )
+            .map_err(map_ws_err)?;
+        }
         if let Some(t) = tpl {
             if t.require_plan_approval {
                 let _ = workspaces::update(
@@ -479,6 +509,7 @@ pub struct PatchWorkspaceBody {
     pub symbol_source: Option<String>,
     pub ignored_paths: Option<Vec<String>>,
     pub require_plan_approval: Option<bool>,
+    pub knowledge_dir: Option<String>,
 }
 
 /// `PATCH /api/v1/workspaces/{id}` — change the safe workspace config.
@@ -514,6 +545,7 @@ pub async fn workspaces_patch(
             .ignored_paths
             .map(|v| serde_json::to_string(&v).unwrap_or_else(|_| "[]".into())),
         require_plan_approval: body.require_plan_approval,
+        knowledge_dir: body.knowledge_dir,
     };
 
     let (ws, rt) = {
@@ -983,6 +1015,8 @@ pub struct WorkspaceConfigFile {
     pub symbol_source: String,
     #[serde(default)]
     pub require_plan_approval: bool,
+    #[serde(default = "default_knowledge_dir")]
+    pub knowledge_dir: String,
     #[serde(default)]
     pub ignored_paths: Vec<String>,
     #[serde(default = "default_ws_config_cors")]
@@ -1018,6 +1052,7 @@ pub fn build_workspace_config_file(
         mcp_instructions: bundle.mcp_instructions,
         symbol_source: bundle.symbol_source,
         require_plan_approval: bundle.require_plan_approval,
+        knowledge_dir: bundle.knowledge_dir,
         ignored_paths: bundle.ignored_paths,
         cors: bundle.cors,
         response_headers: bundle.response_headers,
@@ -1042,6 +1077,7 @@ pub fn compute_config_sync_diff(
         "mcp_instructions",
         "symbol_source",
         "require_plan_approval",
+        "knowledge_dir",
         "ignored_paths",
         "cors",
         "response_headers",
@@ -1300,6 +1336,7 @@ pub fn apply_workspace_config_from_disk(
         symbol_source: Some(incoming.symbol_source.clone()),
         ignored_paths_json: Some(ignored_json),
         require_plan_approval: Some(incoming.require_plan_approval),
+        knowledge_dir: Some(incoming.knowledge_dir.clone()),
         ..Default::default()
     };
     workspaces::update(conn, &ws.id, &patch, now).map_err(map_ws_err)?;

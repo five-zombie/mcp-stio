@@ -176,16 +176,27 @@ fn branch_store_id(ticket_id: &str, rel_path: &str, branch: &str) -> String {
 /// `.knowledges/` is strictly reserved for `knowledge.*` tools (`knowledges:read` / `knowledges:write`)
 /// and must never be opened, patched, or committed via `virtual:write`.
 pub fn is_knowledges_path(rel_path: &str) -> bool {
+    is_knowledges_path_in(rel_path, crate::knowledges::KNOWLEDGES_DIR)
+}
+
+/// Returns `true` when `rel_path` targets `<knowledge_dir>` or any file/subdirectory inside it.
+pub fn is_knowledges_path_in(rel_path: &str, knowledge_dir: &str) -> bool {
+    let kdir = crate::knowledges::effective_knowledge_dir(knowledge_dir);
+    let prefix = format!("{kdir}/");
     let normalized = rel_path.replace('\\', "/");
     let trimmed = normalized
         .trim()
         .trim_start_matches("./")
         .trim_start_matches('/');
-    trimmed == ".knowledges"
-        || trimmed.starts_with(".knowledges/")
-        || std::path::Path::new(trimmed)
+    if trimmed == kdir || trimmed.starts_with(&prefix) {
+        return true;
+    }
+    if !kdir.contains('/') {
+        return std::path::Path::new(trimmed)
             .components()
-            .any(|c| matches!(c, std::path::Component::Normal(seg) if seg == ".knowledges"))
+            .any(|c| matches!(c, std::path::Component::Normal(seg) if seg == kdir.as_str()));
+    }
+    false
 }
 
 /// Check if deleting `rel_path` (e.g. `src/legacy/old_auth.rs`) would leave dangling

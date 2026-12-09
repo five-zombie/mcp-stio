@@ -13,40 +13,59 @@ use serde_json::{Value, json};
 
 use mcp_studio_storage::tickets::Ticket;
 
-const KNOWLEDGES_DIR: &str = ".knowledges";
-const TICKET_HISTORY_REL: &str = ".knowledges/ticket-history.md";
+pub const KNOWLEDGES_DIR: &str = mcp_studio_storage::workspaces::DEFAULT_KNOWLEDGE_DIR;
 const MAX_KNOWLEDGE_READ_BYTES: usize = 512 * 1024;
 const MAX_KNOWLEDGE_WRITE_BYTES: usize = 512 * 1024;
 
-/// Validate a `knowledge_refs` entry on `ticket.create` (D27):
-/// - Must start with `.knowledges/`
-/// - Must be relative, free of `..`, NUL, or backslashes
-/// - Target file must exist on disk and reside strictly inside canonical `<project_dir>/.knowledges/`.
+pub fn effective_knowledge_dir(knowledge_dir: &str) -> String {
+    mcp_studio_storage::workspaces::normalize_knowledge_dir(knowledge_dir)
+        .unwrap_or_else(|_| KNOWLEDGES_DIR.to_string())
+}
+
+/// Validate a `knowledge_refs` entry on `ticket.create` (D27) for the default `.knowledges/` dir.
+#[cfg(test)]
 pub fn validate_ticket_knowledge_ref(
     project_dir: &Path,
     raw_ref: &str,
 ) -> Result<(String, PathBuf), String> {
-    let trimmed = raw_ref.trim();
-    if !trimmed.starts_with(".knowledges/") {
-        return Err(format!(
-            "knowledge_ref '{trimmed}' must be relative and start with '.knowledges/'"
-        ));
-    }
-    resolve_knowledge_path(project_dir, trimmed, true)
+    validate_ticket_knowledge_ref_in(project_dir, KNOWLEDGES_DIR, raw_ref)
 }
 
-/// Resolve a path within `<project_dir>/.knowledges/` (accepts either `.knowledges/foo.md`
-/// or `foo.md`). Rejects traversal, absolute paths, and symlink escapes.
-pub fn resolve_knowledge_path(
+/// Validate a `knowledge_refs` entry on `ticket.create` against a workspace's `knowledge_dir`:
+/// - Must start with `<knowledge_dir>/`
+/// - Must be relative, free of `..`, NUL, or backslashes
+/// - Target file must exist on disk and reside strictly inside canonical `<project_dir>/<knowledge_dir>/`.
+pub fn validate_ticket_knowledge_ref_in(
     project_dir: &Path,
+    knowledge_dir: &str,
+    raw_ref: &str,
+) -> Result<(String, PathBuf), String> {
+    let kdir = effective_knowledge_dir(knowledge_dir);
+    let prefix = format!("{kdir}/");
+    let trimmed = raw_ref.trim();
+    if !trimmed.starts_with(&prefix) {
+        return Err(format!(
+            "knowledge_ref '{trimmed}' must be relative and start with '{prefix}'"
+        ));
+    }
+    resolve_knowledge_path_in(project_dir, &kdir, trimmed, true)
+}
+
+/// Resolve a path within `<project_dir>/<knowledge_dir>/` (accepts either `<knowledge_dir>/foo.md`
+/// or `foo.md`). Rejects traversal, absolute paths, and symlink escapes.
+pub fn resolve_knowledge_path_in(
+    project_dir: &Path,
+    knowledge_dir: &str,
     raw_path: &str,
     must_exist: bool,
 ) -> Result<(String, PathBuf), String> {
+    let kdir = effective_knowledge_dir(knowledge_dir);
+    let prefix = format!("{kdir}/");
     let trimmed = raw_path.trim();
     if trimmed.is_empty() || trimmed.contains('\0') || trimmed.contains('\\') {
         return Err("invalid knowledge path".to_string());
     }
-    let rel_under_knl = trimmed.strip_prefix(".knowledges/").unwrap_or(trimmed);
+    let rel_under_knl = trimmed.strip_prefix(&prefix).unwrap_or(trimmed);
     let p = Path::new(rel_under_knl);
     if p.is_absolute() {
         return Err("knowledge path must be relative".to_string());
@@ -68,29 +87,31 @@ pub fn resolve_knowledge_path(
         }
     }
     if clean_rel.as_os_str().is_empty() {
-        return Err("knowledge path must point to a file inside .knowledges/".to_string());
+        return Err(format!(
+            "knowledge path must point to a file inside {kdir}/"
+        ));
     }
 
     let canon_project =
         fs::canonicalize(project_dir).map_err(|e| format!("project_dir is not accessible: {e}"))?;
-    let knl_dir = canon_project.join(KNOWLEDGES_DIR);
+    let knl_dir = canon_project.join(&kdir);
 
     if must_exist {
         if !knl_dir.exists() {
-            return Err("workspace does not have a .knowledges/ directory".to_string());
+            return Err(format!("workspace does not have a {kdir}/ directory"));
         }
     } else if !knl_dir.exists() {
         fs::create_dir_all(&knl_dir)
-            .map_err(|e| format!("failed to create .knowledges/ directory: {e}"))?;
+            .map_err(|e| format!("failed to create {kdir}/ directory: {e}"))?;
     }
 
-    let canon_knl = fs::canonicalize(&knl_dir)
-        .map_err(|e| format!("failed to canonicalize .knowledges/: {e}"))?;
+    let canon_knl =
+        fs::canonicalize(&knl_dir).map_err(|e| format!("failed to canonicalize {kdir}/: {e}"))?;
     if !canon_knl.starts_with(&canon_project) || !canon_knl.is_dir() {
-        return Err(".knowledges/ escapes project_dir boundary".to_string());
+        return Err(format!("{kdir}/ escapes project_dir boundary"));
     }
 
-    // Walk every existing component to catch symlinks escaping `<project_dir>/.knowledges/`.
+    // Walk every existing component to catch symlinks escaping `<project_dir>/<knowledge_dir>/`.
     let mut cur = canon_knl.clone();
     let mut remaining = Vec::new();
     let mut missing = false;
@@ -107,9 +128,9 @@ pub fn resolve_knowledge_path(
             Ok(md) => {
                 if md.file_type().is_symlink() {
                     let resolved = fs::canonicalize(&next)
-                        .map_err(|_| "symlink escaping .knowledges/ is rejected".to_string())?;
+                        .map_err(|_| format!("symlink escaping {kdir}/ is rejected"))?;
                     if !resolved.starts_with(&canon_knl) {
-                        return Err("symlink escaping .knowledges/ is rejected".to_string());
+                        return Err(format!("symlink escaping {kdir}/ is rejected"));
                     }
                     cur = resolved;
                 } else {
@@ -119,7 +140,7 @@ pub fn resolve_knowledge_path(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if must_exist {
                     return Err(format!(
-                        "knowledge file '.knowledges/{}' does not exist",
+                        "knowledge file '{kdir}/{}' does not exist",
                         clean_rel.to_string_lossy()
                     ));
                 }
@@ -136,55 +157,62 @@ pub fn resolve_knowledge_path(
         cur
     };
     if !final_path.starts_with(&canon_knl) {
-        return Err("target escapes .knowledges/ boundary".to_string());
+        return Err(format!("target escapes {kdir}/ boundary"));
     }
     for seg in remaining {
         final_path.push(seg);
     }
     if must_exist && !final_path.is_file() {
         return Err(format!(
-            "knowledge ref '.knowledges/{}' is not a regular file",
+            "knowledge ref '{kdir}/{}' is not a regular file",
             clean_rel.to_string_lossy()
         ));
     }
 
-    let normalized = format!(
-        "{KNOWLEDGES_DIR}/{}",
-        clean_rel.to_string_lossy().replace('\\', "/")
-    );
+    let normalized = format!("{kdir}/{}", clean_rel.to_string_lossy().replace('\\', "/"));
     Ok((normalized, final_path))
 }
 
-/// Returns `true` when `<project_dir>/.knowledges/` contains at least one `.md` file
+/// Returns `true` when `<project_dir>/<knowledge_dir>/` contains at least one `.md` file
 /// outside internal `.knl-data` (used by the D22 planning-first gate).
-pub fn has_planning_artifacts(project_dir: &Path) -> bool {
-    match list_knowledge_files(project_dir) {
+pub fn has_planning_artifacts_in(project_dir: &Path, knowledge_dir: &str) -> bool {
+    match list_knowledge_files_in(project_dir, knowledge_dir) {
         Ok(files) => files.iter().any(|f| f.ends_with(".md")),
         Err(_) => false,
     }
 }
 
 /// List all files inside `<project_dir>/.knowledges/` (excluding `.knl-data/`).
+#[cfg(test)]
 pub fn list_knowledge_files(project_dir: &Path) -> Result<Vec<String>, String> {
+    list_knowledge_files_in(project_dir, KNOWLEDGES_DIR)
+}
+
+/// List all files inside `<project_dir>/<knowledge_dir>/` (excluding `.knl-data/`).
+pub fn list_knowledge_files_in(
+    project_dir: &Path,
+    knowledge_dir: &str,
+) -> Result<Vec<String>, String> {
+    let kdir = effective_knowledge_dir(knowledge_dir);
     let canon_project =
         fs::canonicalize(project_dir).map_err(|e| format!("project_dir is not accessible: {e}"))?;
-    let knl_dir = canon_project.join(KNOWLEDGES_DIR);
+    let knl_dir = canon_project.join(&kdir);
     if !knl_dir.exists() {
         return Ok(Vec::new());
     }
-    let canon_knl = fs::canonicalize(&knl_dir)
-        .map_err(|e| format!("failed to canonicalize .knowledges/: {e}"))?;
+    let canon_knl =
+        fs::canonicalize(&knl_dir).map_err(|e| format!("failed to canonicalize {kdir}/: {e}"))?;
     if !canon_knl.starts_with(&canon_project) || !canon_knl.is_dir() {
-        return Err(".knowledges/ escapes project_dir boundary".to_string());
+        return Err(format!("{kdir}/ escapes project_dir boundary"));
     }
 
     let mut out = Vec::new();
-    collect_files(&canon_knl, &canon_knl, &mut out)?;
+    collect_files(&canon_knl, &canon_knl, &kdir, &mut out)?;
     out.sort();
     Ok(out)
 }
 
-fn collect_files(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(), String> {
+fn collect_files(root: &Path, dir: &Path, kdir: &str, out: &mut Vec<String>) -> Result<(), String> {
     let entries = fs::read_dir(dir).map_err(|e| format!("failed to read directory: {e}"))?;
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -203,22 +231,22 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(), S
                 continue;
             }
             if resolved.is_dir() {
-                collect_files(root, &resolved, out)?;
+                collect_files(root, &resolved, kdir, out)?;
             } else if resolved.is_file()
                 && let Ok(rel) = path.strip_prefix(root)
             {
                 out.push(format!(
-                    "{KNOWLEDGES_DIR}/{}",
+                    "{kdir}/{}",
                     rel.to_string_lossy().replace('\\', "/")
                 ));
             }
         } else if md.is_dir() {
-            collect_files(root, &path, out)?;
+            collect_files(root, &path, kdir, out)?;
         } else if md.is_file()
             && let Ok(rel) = path.strip_prefix(root)
         {
             out.push(format!(
-                "{KNOWLEDGES_DIR}/{}",
+                "{kdir}/{}",
                 rel.to_string_lossy().replace('\\', "/")
             ));
         }
@@ -227,8 +255,18 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(), S
 }
 
 /// Read a document inside `<project_dir>/.knowledges/`.
+#[cfg(test)]
 pub fn read_knowledge_file(project_dir: &Path, raw_path: &str) -> Result<(String, String), String> {
-    let (norm, path) = resolve_knowledge_path(project_dir, raw_path, true)?;
+    read_knowledge_file_in(project_dir, KNOWLEDGES_DIR, raw_path)
+}
+
+/// Read a document inside `<project_dir>/<knowledge_dir>/`.
+pub fn read_knowledge_file_in(
+    project_dir: &Path,
+    knowledge_dir: &str,
+    raw_path: &str,
+) -> Result<(String, String), String> {
+    let (norm, path) = resolve_knowledge_path_in(project_dir, knowledge_dir, raw_path, true)?;
     let bytes = fs::read(&path).map_err(|e| format!("failed to read {norm}: {e}"))?;
     if bytes.len() > MAX_KNOWLEDGE_READ_BYTES {
         return Err(format!("{norm} exceeds {MAX_KNOWLEDGE_READ_BYTES} bytes"));
@@ -238,17 +276,30 @@ pub fn read_knowledge_file(project_dir: &Path, raw_path: &str) -> Result<(String
 }
 
 /// Write or append a document strictly inside `<project_dir>/.knowledges/` (T-9.5).
-/// Detects whether `knl-view` is available in `PATH` and returns sync guidance.
+#[cfg(test)]
 pub fn write_knowledge_file(
     project_dir: &Path,
     raw_path: &str,
     content: &str,
     append: bool,
 ) -> Result<Value, String> {
+    write_knowledge_file_in(project_dir, KNOWLEDGES_DIR, raw_path, content, append)
+}
+
+/// Write or append a document strictly inside `<project_dir>/<knowledge_dir>/`.
+/// Detects whether `knl-view` is available in `PATH` and returns sync guidance.
+pub fn write_knowledge_file_in(
+    project_dir: &Path,
+    knowledge_dir: &str,
+    raw_path: &str,
+    content: &str,
+    append: bool,
+) -> Result<Value, String> {
+    let kdir = effective_knowledge_dir(knowledge_dir);
     if content.len() > MAX_KNOWLEDGE_WRITE_BYTES {
         return Err(format!("content exceeds {MAX_KNOWLEDGE_WRITE_BYTES} bytes"));
     }
-    let (norm, path) = resolve_knowledge_path(project_dir, raw_path, false)?;
+    let (norm, path) = resolve_knowledge_path_in(project_dir, &kdir, raw_path, false)?;
     let final_content = if append && path.exists() {
         let mut existing =
             fs::read_to_string(&path).map_err(|e| format!("failed to read {norm}: {e}"))?;
@@ -265,19 +316,21 @@ pub fn write_knowledge_file(
     let knl_view = is_knl_view_installed();
     Ok(json!({
         "path": norm,
+        "knowledge_dir": kdir,
         "bytes": final_content.len(),
         "append": append,
         "knl_view_detected": knl_view,
-        "sync_hint": if knl_view {
-            "knl-view detected in PATH; run `knl-view sources sync` after finishing edits."
+        "sync_hint": if knl_view && kdir == KNOWLEDGES_DIR {
+            "knl-view detected in PATH; run `knl-view sources sync` after finishing edits.".to_string()
         } else {
-            "knowledge file written directly under .knowledges/."
+            format!("knowledge file written directly under {kdir}/.")
         }
     }))
 }
 
 /// Auto-write ticket completion/deletion status and reason to every referenced
-/// `.knowledges` document (`## Ticket Log`) plus `.knowledges/ticket-history.md` (D27).
+/// knowledge document (`## Ticket Log`) plus `<knowledge_dir>/ticket-history.md` (D27).
+#[cfg(test)]
 pub fn sync_ticket_delete_to_knowledges(
     project_dir: &Path,
     ticket: &Ticket,
@@ -286,6 +339,27 @@ pub fn sync_ticket_delete_to_knowledges(
     reason: &str,
     now_ms: i64,
 ) -> Result<Vec<String>, String> {
+    sync_ticket_delete_to_knowledges_in(
+        project_dir,
+        KNOWLEDGES_DIR,
+        ticket,
+        actor_label,
+        final_status,
+        reason,
+        now_ms,
+    )
+}
+
+pub fn sync_ticket_delete_to_knowledges_in(
+    project_dir: &Path,
+    knowledge_dir: &str,
+    ticket: &Ticket,
+    actor_label: &str,
+    final_status: &str,
+    reason: &str,
+    now_ms: i64,
+) -> Result<Vec<String>, String> {
+    let kdir = effective_knowledge_dir(knowledge_dir);
     let ts = format_utc_iso(now_ms);
     let safe_reason = reason.replace(['\r', '\n'], " ");
     let safe_title = ticket.title.replace(['\r', '\n'], " ");
@@ -298,7 +372,7 @@ pub fn sync_ticket_delete_to_knowledges(
     let mut updated = Vec::new();
 
     for r in &refs {
-        let (norm, path) = validate_ticket_knowledge_ref(project_dir, r)?;
+        let (norm, path) = validate_ticket_knowledge_ref_in(project_dir, &kdir, r)?;
         let mut doc = fs::read_to_string(&path)
             .map_err(|e| format!("failed to read referenced doc '{norm}': {e}"))?;
         if !doc.ends_with('\n') && !doc.is_empty() {
@@ -315,8 +389,9 @@ pub fn sync_ticket_delete_to_knowledges(
         updated.push(norm);
     }
 
-    // Always append chronological archive entry to `.knowledges/ticket-history.md`.
-    let (hist_norm, hist_path) = resolve_knowledge_path(project_dir, TICKET_HISTORY_REL, false)?;
+    // Always append chronological archive entry to `<knowledge_dir>/ticket-history.md`.
+    let hist_rel = format!("{kdir}/ticket-history.md");
+    let (hist_norm, hist_path) = resolve_knowledge_path_in(project_dir, &kdir, &hist_rel, false)?;
     let mut hist = if hist_path.exists() {
         fs::read_to_string(&hist_path).map_err(|e| format!("failed to read '{hist_norm}': {e}"))?
     } else {
@@ -366,8 +441,6 @@ fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-pub const PROJECT_PROFILE_PATH: &str = ".knowledges/project-profile.md";
-
 /// Summary of `.knowledges/` completeness across Tier 0 (project-profile), Tier 1 (docs), Tier 2 (features), and Tier 3 (roadmap) (D32 / D41).
 #[derive(Debug, Clone)]
 pub struct KnowledgeTierReport {
@@ -390,29 +463,39 @@ const TIER1_RECOMMENDED: &[&str] = &[
 ];
 const TIER3_RECOMMENDED: &[&str] = &[".knowledges/roadmap.md"];
 
-/// Inspect `.knowledges/` directory and classify documents by Tier 1 / Tier 2 / Tier 3 (`D32 / AUD-19`).
-pub fn inspect_knowledge_tiers(project_dir: &Path) -> KnowledgeTierReport {
-    let files = list_knowledge_files(project_dir).unwrap_or_default();
+/// Inspect `<knowledge_dir>/` directory and classify documents by Tier 0 / Tier 1 / Tier 2 / Tier 3.
+pub fn inspect_knowledge_tiers_in(project_dir: &Path, knowledge_dir: &str) -> KnowledgeTierReport {
+    let kdir = effective_knowledge_dir(knowledge_dir);
+    let files = list_knowledge_files_in(project_dir, &kdir).unwrap_or_default();
     let has = |p: &str| files.iter().any(|f| f == p);
+    let docs_prefix = format!("{kdir}/docs/");
+    let feat_prefix = format!("{kdir}/features/");
+    let road_file = format!("{kdir}/roadmap.md");
+    let road_prefix = format!("{kdir}/roadmap/");
+    let profile_path = format!("{kdir}/project-profile.md");
 
     let docs_files: Vec<String> = files
         .iter()
-        .filter(|f| f.starts_with(".knowledges/docs/") && f.ends_with(".md"))
+        .filter(|f| f.starts_with(&docs_prefix) && f.ends_with(".md"))
         .cloned()
         .collect();
 
     let mut tier1_present = docs_files.clone();
     let mut tier1_missing = Vec::new();
     for &req in TIER1_REQUIRED {
-        if !has(req) && docs_files.is_empty() {
-            tier1_missing.push(req.to_string());
+        let rel = req.strip_prefix(".knowledges/").unwrap_or(req);
+        let full = format!("{kdir}/{rel}");
+        if !has(&full) && docs_files.is_empty() {
+            tier1_missing.push(full);
         }
     }
 
     let mut missing_recommended = tier1_missing.clone();
     for &rec in TIER1_RECOMMENDED {
-        if !has(rec) {
-            missing_recommended.push(rec.to_string());
+        let rel = rec.strip_prefix(".knowledges/").unwrap_or(rec);
+        let full = format!("{kdir}/{rel}");
+        if !has(&full) {
+            missing_recommended.push(full);
         }
     }
     tier1_present.sort();
@@ -420,27 +503,28 @@ pub fn inspect_knowledge_tiers(project_dir: &Path) -> KnowledgeTierReport {
 
     let tier2_features: Vec<String> = files
         .iter()
-        .filter(|f| f.starts_with(".knowledges/features/") && f.ends_with(".md"))
+        .filter(|f| f.starts_with(&feat_prefix) && f.ends_with(".md"))
         .cloned()
         .collect();
 
     let tier3_roadmap: Vec<String> = files
         .iter()
         .filter(|f| {
-            f.as_str() == ".knowledges/roadmap.md"
-                || (f.starts_with(".knowledges/roadmap/") && f.ends_with(".md"))
+            f.as_str() == road_file.as_str() || (f.starts_with(&road_prefix) && f.ends_with(".md"))
         })
         .cloned()
         .collect();
     for &rec in TIER3_RECOMMENDED {
-        if !has(rec) && tier3_roadmap.is_empty() {
-            missing_recommended.push(rec.to_string());
+        let rel = rec.strip_prefix(".knowledges/").unwrap_or(rec);
+        let full = format!("{kdir}/{rel}");
+        if !has(&full) && tier3_roadmap.is_empty() {
+            missing_recommended.push(full);
         }
     }
 
-    let project_profile_ready = has(PROJECT_PROFILE_PATH);
+    let project_profile_ready = has(&profile_path);
     if !project_profile_ready {
-        missing_recommended.insert(0, PROJECT_PROFILE_PATH.to_string());
+        missing_recommended.insert(0, profile_path);
     }
 
     KnowledgeTierReport {
@@ -454,8 +538,8 @@ pub fn inspect_knowledge_tiers(project_dir: &Path) -> KnowledgeTierReport {
     }
 }
 
-/// Detect whether `project_dir` is an existing (brownfield) codebase vs greenfield (AUD-18).
-pub fn is_brownfield_project(project_dir: &Path) -> bool {
+/// Detect whether `project_dir` is an existing (brownfield) codebase while ignoring `knowledge_dir`.
+pub fn is_brownfield_project_in(project_dir: &Path, knowledge_dir: &str) -> bool {
     const IGNORED_DIRS: &[&str] = &[
         ".git",
         ".knowledges",
@@ -491,6 +575,8 @@ pub fn is_brownfield_project(project_dir: &Path) -> bool {
         "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "gd", "cs", "java", "kt", "c",
         "h", "cc", "cpp", "hpp", "rb", "php", "swift", "zig", "vue", "svelte",
     ];
+    let kdir = effective_knowledge_dir(knowledge_dir);
+    let knl_abs = project_dir.join(&kdir);
     let is_code = |p: &Path| {
         p.extension()
             .and_then(|e| e.to_str())
@@ -507,6 +593,9 @@ pub fn is_brownfield_project(project_dir: &Path) -> bool {
             continue;
         }
         let path = entry.path();
+        if path == knl_abs {
+            continue;
+        }
         if path.is_file() {
             if MANIFESTS.iter().any(|&m| m == name_s) || is_code(&path) {
                 return true;
@@ -519,6 +608,9 @@ pub fn is_brownfield_project(project_dir: &Path) -> bool {
         if let Ok(sub_entries) = fs::read_dir(&dir) {
             for sub in sub_entries.flatten().take(32) {
                 let p = sub.path();
+                if p == knl_abs {
+                    continue;
+                }
                 if p.is_file() && is_code(&p) {
                     return true;
                 }
@@ -537,11 +629,14 @@ pub fn is_brownfield_project(project_dir: &Path) -> bool {
     false
 }
 
-/// Read and parse `.knowledges/project-profile.md` (Tier 0) if present.
-pub fn read_project_profile(
+/// Read and parse `<knowledge_dir>/project-profile.md` (Tier 0) if present.
+pub fn read_project_profile_in(
     project_dir: &Path,
+    knowledge_dir: &str,
 ) -> Result<Option<mcp_studio_core::profile::ProjectProfile>, String> {
-    let Ok((_, abs)) = resolve_knowledge_path(project_dir, PROJECT_PROFILE_PATH, true) else {
+    let kdir = effective_knowledge_dir(knowledge_dir);
+    let profile_path = format!("{kdir}/project-profile.md");
+    let Ok((_, abs)) = resolve_knowledge_path_in(project_dir, &kdir, &profile_path, true) else {
         return Ok(None);
     };
     let raw =
@@ -549,16 +644,28 @@ pub fn read_project_profile(
     mcp_studio_core::profile::parse_project_profile_markdown(&raw).map(Some)
 }
 
-/// Write `.knowledges/project-profile.md` atomically and keep `.knowledges/map.json`
-/// and `.knowledges/README.md` synchronized (F23 / D41).
-/// Returns `(normalized_path, optional_phase_recalibration_hint, sync_warnings)`.
+/// Write `.knowledges/project-profile.md` atomically and keep `map.json` and `README.md` synchronized.
+#[cfg(test)]
 pub fn write_project_profile(
     project_dir: &Path,
     profile: &mcp_studio_core::profile::ProjectProfile,
     now_ms: i64,
 ) -> Result<(String, Option<String>, Vec<String>), String> {
+    write_project_profile_in(project_dir, KNOWLEDGES_DIR, profile, now_ms)
+}
+
+/// Write `<knowledge_dir>/project-profile.md` atomically and keep `<knowledge_dir>/map.json`
+/// and `<knowledge_dir>/README.md` synchronized (F23 / D41).
+/// Returns `(normalized_path, optional_phase_recalibration_hint, sync_warnings)`.
+pub fn write_project_profile_in(
+    project_dir: &Path,
+    knowledge_dir: &str,
+    profile: &mcp_studio_core::profile::ProjectProfile,
+    now_ms: i64,
+) -> Result<(String, Option<String>, Vec<String>), String> {
+    let kdir = effective_knowledge_dir(knowledge_dir);
     profile.validate()?;
-    let previous = read_project_profile(project_dir).ok().flatten();
+    let previous = read_project_profile_in(project_dir, &kdir).ok().flatten();
     let recalibration_hint = previous.as_ref().and_then(|old| {
         mcp_studio_core::profile::phase_recalibration_hint(old.phase, profile.phase)
     });
@@ -567,13 +674,15 @@ pub fn write_project_profile(
     to_save.updated_at = now_ms;
     let rendered = mcp_studio_core::profile::render_project_profile_markdown(&to_save);
 
-    let (norm, abs) = resolve_knowledge_path(project_dir, PROJECT_PROFILE_PATH, false)?;
+    let profile_rel = format!("{kdir}/project-profile.md");
+    let (norm, abs) = resolve_knowledge_path_in(project_dir, &kdir, &profile_rel, false)?;
     atomic_write(&abs, rendered.as_bytes())?;
 
     let mut warnings: Vec<String> = Vec::new();
 
-    // Sync `.knowledges/map.json`
-    match resolve_knowledge_path(project_dir, ".knowledges/map.json", false) {
+    // Sync `<knowledge_dir>/map.json`
+    let map_rel = format!("{kdir}/map.json");
+    match resolve_knowledge_path_in(project_dir, &kdir, &map_rel, false) {
         Ok((_, map_path)) => {
             let mut map_val: Value = if map_path.exists() {
                 fs::read_to_string(&map_path)
@@ -606,20 +715,19 @@ pub fn write_project_profile(
                 match serde_json::to_string_pretty(&map_val) {
                     Ok(pretty) => {
                         if let Err(e) = atomic_write(&map_path, format!("{pretty}\n").as_bytes()) {
-                            warnings.push(format!("failed to sync .knowledges/map.json: {e}"));
+                            warnings.push(format!("failed to sync {map_rel}: {e}"));
                         }
                     }
-                    Err(e) => {
-                        warnings.push(format!("failed to serialize .knowledges/map.json: {e}"))
-                    }
+                    Err(e) => warnings.push(format!("failed to serialize {map_rel}: {e}")),
                 }
             }
         }
-        Err(e) => warnings.push(format!("failed to resolve .knowledges/map.json: {e}")),
+        Err(e) => warnings.push(format!("failed to resolve {map_rel}: {e}")),
     }
 
-    // Sync `.knowledges/README.md`
-    match resolve_knowledge_path(project_dir, ".knowledges/README.md", false) {
+    // Sync `<knowledge_dir>/README.md`
+    let readme_rel = format!("{kdir}/README.md");
+    match resolve_knowledge_path_in(project_dir, &kdir, &readme_rel, false) {
         Ok((_, readme_path)) => {
             let entry_line =
                 "- `project-profile.md` — Tier 0 Project Profile & Principles Constitution.";
@@ -644,10 +752,10 @@ pub fn write_project_profile(
             if let Some(body) = updated_readme
                 && let Err(e) = atomic_write(&readme_path, body.as_bytes())
             {
-                warnings.push(format!("failed to sync .knowledges/README.md: {e}"));
+                warnings.push(format!("failed to sync {readme_rel}: {e}"));
             }
         }
-        Err(e) => warnings.push(format!("failed to resolve .knowledges/README.md: {e}")),
+        Err(e) => warnings.push(format!("failed to resolve {readme_rel}: {e}")),
     }
 
     Ok((norm, recalibration_hint, warnings))
@@ -780,14 +888,16 @@ fn title_from_slug(slug: &str) -> String {
         .join(" ")
 }
 
-/// Bootstrap `.knowledges/` templates by preset (`minimal`, `full`, `feature`) idempotently (`D32 / T-12.3`).
-pub fn scaffold_knowledge(
+/// Bootstrap `<knowledge_dir>/` templates by preset (`minimal`, `full`, `feature`) idempotently.
+pub fn scaffold_knowledge_in(
     project_dir: &Path,
+    knowledge_dir: &str,
     preset: &str,
     feature_slug: Option<&str>,
     project_name: Option<&str>,
     overwrite: bool,
 ) -> Result<Value, String> {
+    let kdir = effective_knowledge_dir(knowledge_dir);
     let proj = project_name
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -798,19 +908,19 @@ pub fn scaffold_knowledge(
     match preset_norm.as_str() {
         "minimal" => {
             templates.push((
-                ".knowledges/README.md".into(),
+                format!("{kdir}/README.md"),
                 format!(
                     "# {proj} Knowledge Base\n\nCentral technical, feature, and roadmap documentation for `{proj}`.\n\n## Structure Rules\n\n- `docs/` — General & technical documentation (`docs/architecture.md`, etc.).\n- `features/{{feature_name}}_prd.md` — Product Requirements Document per feature.\n- `features/{{feature_name}}_plan.md` — Implementation plan per feature.\n- `roadmap.md` — Global roadmap referencing `features/`.\n"
                 ),
             ));
             templates.push((
-                ".knowledges/docs/architecture.md".into(),
+                format!("{kdir}/docs/architecture.md"),
                 format!(
                     "# Architecture — {proj}\n\n- **Status:** Draft\n\n## 1. Module Structure\n\nList the primary modules/components and their responsibilities.\n\n## 2. Data Flow & Security Boundaries\n\nSummarize primary request flows, data storage, and trust boundaries.\n"
                 ),
             ));
             templates.push((
-                ".knowledges/roadmap.md".into(),
+                format!("{kdir}/roadmap.md"),
                 format!(
                     "# Global Roadmap — {proj}\n\n- **Status:** Draft\n\n## Active Features\n\n| Feature | PRD | Plan | Status |\n| --- | --- | --- | --- |\n| (feature-name) | `features/<feature_name>_prd.md` | `features/<feature_name>_plan.md` | Planned |\n"
                 ),
@@ -818,37 +928,37 @@ pub fn scaffold_knowledge(
         }
         "full" => {
             templates.push((
-                ".knowledges/README.md".into(),
+                format!("{kdir}/README.md"),
                 format!(
                     "# {proj} Knowledge Base\n\nCentral technical, feature, and roadmap documentation for `{proj}`.\n\n## Structure Rules\n\n- `docs/` — General & technical documentation (`docs/architecture.md`, `docs/data-model.md`, `docs/decisions.md`).\n- `features/{{feature_name}}_prd.md` — Product Requirements Document per feature.\n- `features/{{feature_name}}_plan.md` — Implementation plan per feature.\n- `roadmap.md` — Global roadmap referencing `features/`.\n"
                 ),
             ));
             templates.push((
-                ".knowledges/docs/architecture.md".into(),
+                format!("{kdir}/docs/architecture.md"),
                 format!(
                     "# Architecture — {proj}\n\n- **Status:** Draft\n\n## 1. Module Structure\n\nList primary modules and their responsibility boundaries.\n\n## 2. Data Flow & Security\n\nRequest flow, concurrency model, and security boundaries.\n"
                 ),
             ));
             templates.push((
-                ".knowledges/docs/data-model.md".into(),
+                format!("{kdir}/docs/data-model.md"),
                 format!(
                     "# Data Model — {proj}\n\n- **Status:** Draft\n\n## 1. Entities & Schema\n\nList core tables/entities and their relationships.\n\n## 2. Invariants\n\n- (list mandatory data invariants)\n"
                 ),
             ));
             templates.push((
-                ".knowledges/docs/decisions.md".into(),
+                format!("{kdir}/docs/decisions.md"),
                 format!(
                     "# Architecture Decision Records — {proj}\n\n- **Status:** Draft\n\n## D1 — Initial Decision\n\n**Context:** ...\n\n**Decision:** ...\n\n**Consequences:** ...\n"
                 ),
             ));
             templates.push((
-                ".knowledges/roadmap.md".into(),
+                format!("{kdir}/roadmap.md"),
                 format!(
                     "# Global Roadmap — {proj}\n\n- **Status:** Draft\n\n## Active Features\n\n| Feature | PRD | Plan | Status |\n| --- | --- | --- | --- |\n| (feature-name) | `features/<feature_name>_prd.md` | `features/<feature_name>_plan.md` | Planned |\n"
                 ),
             ));
             templates.push((
-                ".knowledges/map.json".into(),
+                format!("{kdir}/map.json"),
                 serde_json::to_string_pretty(&json!({
                     "title": proj,
                     "sections": {
@@ -880,13 +990,13 @@ pub fn scaffold_knowledge(
                 })?)?;
             let title = title_from_slug(&slug);
             templates.push((
-                format!(".knowledges/features/{slug}_prd.md"),
+                format!("{kdir}/features/{slug}_prd.md"),
                 format!(
                     "# {title} — PRD\n\n- **Status:** Draft\n- **Plan:** `features/{slug}_plan.md`\n\n## 1. Problem & Goals\n\nSummary of goals and user outcomes for `{title}`.\n\n## 2. Requirements & Contracts\n\n- (describe inputs, outputs, and primary contracts)\n\n## 3. Edge Cases & Acceptance Criteria\n\n- [ ] (first acceptance criterion)\n"
                 ),
             ));
             templates.push((
-                format!(".knowledges/features/{slug}_plan.md"),
+                format!("{kdir}/features/{slug}_plan.md"),
                 format!(
                     "# {title} — Implementation Plan\n\n- **Status:** Draft\n- **PRD:** `features/{slug}_prd.md`\n\n## Milestones & Tasks\n\n| ID | Task | Target Files | Status |\n| --- | --- | --- | --- |\n| T-1 | Initial implementation | `src/...` | Planned |\n\n## Verification\n\n- [ ] Unit & integration tests pass\n"
                 ),
@@ -902,7 +1012,7 @@ pub fn scaffold_knowledge(
     let mut created = Vec::new();
     let mut skipped = Vec::new();
     for (rel, body) in templates {
-        let (norm, abs) = resolve_knowledge_path(project_dir, &rel, false)?;
+        let (norm, abs) = resolve_knowledge_path_in(project_dir, &kdir, &rel, false)?;
         if abs.exists() && !overwrite {
             skipped.push(norm);
             continue;
@@ -912,10 +1022,11 @@ pub fn scaffold_knowledge(
     }
 
     // For `feature` preset, register the new feature doc in `map.json` if `map.json` exists.
+    let map_rel = format!("{kdir}/map.json");
     if preset_norm == "feature"
         && let Some(raw_slug) = feature_slug
         && let Ok(slug) = validate_kebab_slug(raw_slug)
-        && let Ok((_, map_path)) = resolve_knowledge_path(project_dir, ".knowledges/map.json", true)
+        && let Ok((_, map_path)) = resolve_knowledge_path_in(project_dir, &kdir, &map_rel, true)
         && let Ok(raw_map) = fs::read_to_string(&map_path)
         && let Ok(mut map_val) = serde_json::from_str::<Value>(&raw_map)
         && let Some(root_obj) = map_val.as_object_mut()
@@ -951,13 +1062,14 @@ pub fn scaffold_knowledge(
     let knl_view = is_knl_view_installed();
     Ok(json!({
         "preset": preset_norm,
+        "knowledge_dir": kdir,
         "created": created,
         "skipped": skipped,
         "knl_view_detected": knl_view,
-        "sync_hint": if knl_view {
-            "knl-view detected in PATH; run `knl-view sources sync` after editing .knowledges/."
+        "sync_hint": if knl_view && kdir == KNOWLEDGES_DIR {
+            "knl-view detected in PATH; run `knl-view sources sync` after editing .knowledges/.".to_string()
         } else {
-            "knowledge scaffold written directly under .knowledges/."
+            format!("knowledge scaffold written directly under {kdir}/.")
         }
     }))
 }

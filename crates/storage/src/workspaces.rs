@@ -36,6 +36,7 @@ pub struct Workspace {
     pub require_headers_json: String,
     pub cors_json: String,
     pub require_plan_approval: bool,
+    pub knowledge_dir: String,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -85,6 +86,7 @@ pub struct WorkspacePatch {
     pub symbol_source: Option<String>,
     pub ignored_paths_json: Option<String>,
     pub require_plan_approval: Option<bool>,
+    pub knowledge_dir: Option<String>,
 }
 
 /// Workspace config export representation — WITHOUT tokens/secrets (workspaces.md).
@@ -106,6 +108,7 @@ pub struct WorkspaceExport {
     pub response_headers_json: String,
     pub require_headers_json: String,
     pub cors_json: String,
+    pub knowledge_dir: String,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -117,6 +120,7 @@ pub enum WorkspaceError {
     InvalidAuthMode,
     InsecureAuthNone,
     InvalidSymbolSource,
+    InvalidKnowledgeDir,
     InvalidJson,
     DuplicateSlug,
     NotFound,
@@ -152,6 +156,12 @@ impl std::fmt::Display for WorkspaceError {
                     "symbol_source must be auto, knl-view, lsp, or treesitter"
                 )
             }
+            WorkspaceError::InvalidKnowledgeDir => {
+                write!(
+                    f,
+                    "knowledge_dir must be a safe relative subfolder (default '.knowledges', dot-prefixed recommended e.g. '.specs') and cannot be root, absolute, or a reserved directory (.git, .github, .vscode, .idea, .venv, node_modules, target, .knl-data)"
+                )
+            }
             WorkspaceError::InvalidJson => write!(f, "config JSON format is not valid"),
             WorkspaceError::DuplicateSlug => write!(f, "workspace slug is already in use"),
             WorkspaceError::NotFound => write!(f, "workspace not found"),
@@ -172,6 +182,92 @@ fn map_ws_err(e: rusqlite::Error) -> WorkspaceError {
 }
 
 pub const MIN_WORKSPACE_TITLE_LEN: usize = 5;
+pub const DEFAULT_KNOWLEDGE_DIR: &str = ".knowledges";
+
+const FORBIDDEN_KNOWLEDGE_ROOT_SEGMENTS: &[&str] = &[
+    ".git",
+    ".github",
+    ".vscode",
+    ".idea",
+    ".venv",
+    "venv",
+    "node_modules",
+    "target",
+    "__pycache__",
+    ".knl-data",
+    ".next",
+    ".zig-cache",
+    ".dev-data",
+];
+
+/// Validate and normalize a workspace's custom knowledge directory relative to `project_dir`.
+/// Empty/whitespace input falls back to `DEFAULT_KNOWLEDGE_DIR` (`.knowledges`).
+pub fn normalize_knowledge_dir(raw: &str) -> Result<String, WorkspaceError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(DEFAULT_KNOWLEDGE_DIR.to_string());
+    }
+    if trimmed.contains('\0') || trimmed.contains('\\') || trimmed.contains(':') {
+        return Err(WorkspaceError::InvalidKnowledgeDir);
+    }
+    let mut s = trimmed;
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
+    while let Some(rest) = s.strip_suffix('/') {
+        s = rest;
+    }
+    if s.is_empty() || s == "." || s.starts_with('/') || s.len() > 128 {
+        return Err(WorkspaceError::InvalidKnowledgeDir);
+    }
+    let mut clean_segments = Vec::new();
+    for seg in s.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.len() > 64 {
+            return Err(WorkspaceError::InvalidKnowledgeDir);
+        }
+        if !seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        {
+            return Err(WorkspaceError::InvalidKnowledgeDir);
+        }
+        if seg.bytes().all(|b| b == b'.') {
+            return Err(WorkspaceError::InvalidKnowledgeDir);
+        }
+        clean_segments.push(seg);
+    }
+    if clean_segments.is_empty() {
+        return Err(WorkspaceError::InvalidKnowledgeDir);
+    }
+    let first_lower = clean_segments[0].to_ascii_lowercase();
+    if FORBIDDEN_KNOWLEDGE_ROOT_SEGMENTS
+        .iter()
+        .any(|&f| f == first_lower)
+    {
+        return Err(WorkspaceError::InvalidKnowledgeDir);
+    }
+    Ok(clean_segments.join("/"))
+}
+
+/// Return an advisory warning when a workspace configures a non-dot `knowledge_dir`.
+/// Default is `.knowledges`, and dot-prefixed folders (e.g. `.specs`) are strongly recommended
+/// so internal AI knowledge never collides with end-user/API documentation folders like `docs/`.
+pub fn knowledge_dir_warning(normalized_dir: &str) -> Option<&'static str> {
+    let trimmed = normalized_dir.trim();
+    if trimmed.is_empty() || trimmed.starts_with('.') {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "docs" || lower.starts_with("docs/") {
+        Some(
+            "Using 'docs' as the knowledge directory is not recommended because 'docs/' is commonly used for end-user and API documentation. Consider a dot-prefixed folder like '.knowledges' or '.specs'.",
+        )
+    } else {
+        Some(
+            "Using a non-dot knowledge directory is allowed, but a dot-prefixed folder (default '.knowledges', e.g. '.specs') is recommended to avoid colliding with end-user documentation or project files.",
+        )
+    }
+}
 
 const FORBIDDEN_WORKSPACE_NAMES: &[&str] = &[
     "mcp",
@@ -281,7 +377,8 @@ const SELECT_JOIN: &str =
     COALESCE(p.response_headers_json, '{}'),
     COALESCE(p.require_headers_json, '[]'),
     COALESCE(p.cors_json, '{\"mode\":\"auto\"}'),
-    w.require_plan_approval, w.created_at, w.updated_at
+    w.require_plan_approval, COALESCE(NULLIF(w.knowledge_dir, ''), '.knowledges'),
+    w.created_at, w.updated_at
   FROM workspaces w
   LEFT JOIN workspace_http_policy p ON p.workspace_id = w.id";
 
@@ -307,8 +404,9 @@ fn row_to_workspace(r: &rusqlite::Row<'_>) -> rusqlite::Result<Workspace> {
         require_headers_json: r.get(17)?,
         cors_json: r.get(18)?,
         require_plan_approval: r.get::<_, i64>(19)? != 0,
-        created_at: r.get(20)?,
-        updated_at: r.get(21)?,
+        knowledge_dir: r.get(20)?,
+        created_at: r.get(21)?,
+        updated_at: r.get(22)?,
     })
 }
 
@@ -580,6 +678,10 @@ pub fn update(
     let require_plan_approval = patch
         .require_plan_approval
         .unwrap_or(existing.require_plan_approval);
+    let knowledge_dir = match &patch.knowledge_dir {
+        Some(raw) => normalize_knowledge_dir(raw)?,
+        None => existing.knowledge_dir,
+    };
 
     conn.execute_batch("BEGIN IMMEDIATE;").map_err(map_ws_err)?;
     let res = (|| -> Result<(), WorkspaceError> {
@@ -589,7 +691,7 @@ pub fn update(
                     mcp_name = ?7, mcp_version = ?8, mcp_instructions = ?9,
                     enabled = ?10, auto_start = ?11, maintenance = ?12,
                     symbol_source = ?13, require_plan_approval = ?14,
-                    updated_at = ?15
+                    knowledge_dir = ?15, updated_at = ?16
               WHERE id = ?1",
             params![
                 id,
@@ -606,6 +708,7 @@ pub fn update(
                 i64::from(maintenance),
                 symbol_source,
                 i64::from(require_plan_approval),
+                knowledge_dir,
                 now,
             ],
         )
@@ -1295,6 +1398,8 @@ pub struct PortableWorkspaceBundle {
     pub symbol_source: String,
     #[serde(default)]
     pub require_plan_approval: bool,
+    #[serde(default = "default_portable_knowledge_dir")]
+    pub knowledge_dir: String,
     #[serde(default)]
     pub ignored_paths: Vec<String>,
     #[serde(default = "default_portable_cors")]
@@ -1320,6 +1425,9 @@ fn default_portable_auth_mode() -> String {
 }
 fn default_portable_symbol_source() -> String {
     "auto".to_string()
+}
+fn default_portable_knowledge_dir() -> String {
+    DEFAULT_KNOWLEDGE_DIR.to_string()
 }
 fn default_portable_cors() -> serde_json::Value {
     serde_json::json!({ "mode": "auto" })
@@ -1360,6 +1468,7 @@ pub fn export_portable_bundle(
         auth_mode: ws.auth_mode,
         symbol_source: ws.symbol_source,
         require_plan_approval: ws.require_plan_approval,
+        knowledge_dir: ws.knowledge_dir,
         ignored_paths,
         cors,
         response_headers,
@@ -1384,9 +1493,10 @@ pub fn apply_portable_bundle_policies(
     let policy_json = serde_json::to_string(&bundle.policy_dsl)
         .unwrap_or_else(|_| DEFAULT_POLICY_DSL_JSON.into());
 
+    let kdir = normalize_knowledge_dir(&bundle.knowledge_dir)?;
     conn.execute(
-        "UPDATE workspaces SET require_plan_approval = ?2, updated_at = ?3 WHERE id = ?1",
-        params![workspace_id, i64::from(bundle.require_plan_approval), now],
+        "UPDATE workspaces SET require_plan_approval = ?2, knowledge_dir = ?3, updated_at = ?4 WHERE id = ?1",
+        params![workspace_id, i64::from(bundle.require_plan_approval), kdir, now],
     )
     .map_err(|e| WorkspaceError::Db(map(e).to_string()))?;
 
@@ -1467,6 +1577,17 @@ pub fn clone_workspace(
     };
 
     let created = create(conn, &spec, now)?;
+    if src.knowledge_dir != DEFAULT_KNOWLEDGE_DIR {
+        let _ = update(
+            conn,
+            &created.id,
+            &WorkspacePatch {
+                knowledge_dir: Some(src.knowledge_dir.clone()),
+                ..Default::default()
+            },
+            now,
+        )?;
+    }
     // Copy non-secret headers & CORS (tokens & secrets are NOT copied); returned booleans unused, errors propagate via `?`.
     let _ = set_headers(
         conn,
@@ -1504,6 +1625,7 @@ pub fn export_config(ws: &Workspace) -> WorkspaceExport {
         response_headers_json: ws.response_headers_json.clone(),
         require_headers_json: ws.require_headers_json.clone(),
         cors_json: ws.cors_json.clone(),
+        knowledge_dir: ws.knowledge_dir.clone(),
     }
 }
 
@@ -1721,6 +1843,93 @@ mod tests {
         assert!(get(&c, &ws.id).unwrap().is_none());
         assert!(get_runtime(&c, &ws.id).unwrap().is_none());
         assert!(get(&c, &ws2.id).unwrap().is_some());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn knowledge_dir_normalization_and_persistence() {
+        assert_eq!(normalize_knowledge_dir("").unwrap(), ".knowledges");
+        assert_eq!(normalize_knowledge_dir("   ").unwrap(), ".knowledges");
+        assert_eq!(normalize_knowledge_dir(".specs/").unwrap(), ".specs");
+        assert_eq!(
+            normalize_knowledge_dir("./.ai-context/notes/").unwrap(),
+            ".ai-context/notes"
+        );
+        assert_eq!(normalize_knowledge_dir("docs/").unwrap(), "docs");
+        assert_eq!(normalize_knowledge_dir("specs/ai").unwrap(), "specs/ai");
+        assert!(knowledge_dir_warning(".knowledges").is_none());
+        assert!(knowledge_dir_warning(".specs").is_none());
+        assert!(
+            knowledge_dir_warning("docs")
+                .unwrap()
+                .contains("end-user and API documentation")
+        );
+        assert!(knowledge_dir_warning("specs/ai").is_some());
+        for bad in [
+            ".",
+            "..",
+            "/",
+            "/etc",
+            "../escape",
+            "docs/../x",
+            ".git",
+            ".git/hooks",
+            ".github",
+            ".vscode",
+            ".knl-data",
+            "node_modules",
+            "target",
+            "venv",
+            "a\\b",
+            "a:b",
+            ".a//b",
+            ".a b",
+        ] {
+            assert_eq!(
+                normalize_knowledge_dir(bad).unwrap_err(),
+                WorkspaceError::InvalidKnowledgeDir,
+                "expected invalid for {bad:?}"
+            );
+        }
+
+        let (dir, c) = conn();
+        let ws = create(
+            &c,
+            &NewWorkspace {
+                slug: "kdir-test".into(),
+                title: "Knowledge Dir Test".into(),
+                description: String::new(),
+                project_dir: "/tmp/kdir".into(),
+                host: "127.0.0.1".into(),
+                preferred_port: None,
+                mcp_name: "kdir".into(),
+                mcp_version: "0.1.0".into(),
+                mcp_instructions: String::new(),
+                auth_mode: "bearer".into(),
+                auto_start: false,
+                symbol_source: "auto".into(),
+                ignored_paths_json: "[]".into(),
+            },
+            100,
+        )
+        .unwrap();
+        assert_eq!(ws.knowledge_dir, ".knowledges");
+
+        let updated = update(
+            &c,
+            &ws.id,
+            &WorkspacePatch {
+                knowledge_dir: Some("./.specs/".into()),
+                ..Default::default()
+            },
+            101,
+        )
+        .unwrap();
+        assert_eq!(updated.knowledge_dir, ".specs");
+
+        let cloned = clone_workspace(&c, &ws.id, Some("kdir-clone"), None, 102).unwrap();
+        assert_eq!(cloned.knowledge_dir, ".specs");
 
         std::fs::remove_dir_all(&dir).ok();
     }

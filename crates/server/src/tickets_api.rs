@@ -443,8 +443,9 @@ pub async fn ticket_delete(
 
     let updated_files = if !ws.project_dir.trim().is_empty() {
         let project_dir = PathBuf::from(&ws.project_dir);
-        knowledges::sync_ticket_delete_to_knowledges(
+        knowledges::sync_ticket_delete_to_knowledges_in(
             &project_dir,
+            &ws.knowledge_dir,
             &snapshot,
             &actor_label,
             final_status,
@@ -536,6 +537,7 @@ pub async fn ticket_approve_request(
             serde_json::from_str(&ws.ignored_paths_json).unwrap_or_default();
         crate::tools::validate_bugfix_manifest_targets(
             proj_path,
+            &ws.knowledge_dir,
             &targets,
             &ignored_paths,
             &ws.symbol_source,
@@ -570,8 +572,9 @@ pub async fn ticket_approve_request(
                 "knowledge_refs must contain at least one .knowledges/ path when provided",
             ));
         }
-        let normalized = crate::tools::normalize_ticket_knowledge_refs(proj_path, &cleaned)
-            .map_err(|_| {
+        let normalized =
+            crate::tools::normalize_ticket_knowledge_refs(proj_path, &ws.knowledge_dir, &cleaned)
+                .map_err(|_| {
                 ApiError::new(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     "invalid_knowledge_ref",
