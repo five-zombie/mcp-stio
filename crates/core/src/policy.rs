@@ -11,8 +11,10 @@
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
-/// Limited read-only tools allowed for cross-workspace reads (D21).
+/// Limited read-only tools allowed for cross-workspace reads (D21 / AUD-17).
 pub const CROSS_WORKSPACE_READ_TOOLS: &[&str] = &[
+    "file.read",
+    "file.list",
     "code.grep",
     "code.symbol",
     "code.preview",
@@ -204,6 +206,47 @@ pub fn resolve_safe_path(
     }
 
     Ok(final_path)
+}
+
+/// Load non-comment, non-negated patterns from `<project_root>/.gitignore` (AUD-17).
+pub fn load_gitignore_patterns(project_root: &Path) -> Vec<String> {
+    let gitignore_path = project_root.join(".gitignore");
+    let Ok(raw) = std::fs::read_to_string(gitignore_path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('!') {
+            continue;
+        }
+        let cleaned = trimmed.trim_start_matches("./").trim_matches('/');
+        if !cleaned.is_empty() {
+            out.push(cleaned.to_string());
+        }
+    }
+    out
+}
+
+/// Merge workspace `ignored_paths` with optional `.gitignore` patterns (deduplicated).
+pub fn effective_read_exclusions(
+    project_root: &Path,
+    ignored_paths: &[String],
+    respect_gitignore: bool,
+) -> Vec<String> {
+    let mut out: Vec<String> = ignored_paths
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if respect_gitignore {
+        for p in load_gitignore_patterns(project_root) {
+            if !out.iter().any(|existing| existing == &p) {
+                out.push(p);
+            }
+        }
+    }
+    out
 }
 
 /// Check whether `rel_norm` (`/` separator) matches any `ignored_paths` pattern.

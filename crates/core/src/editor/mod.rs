@@ -5,6 +5,7 @@
 
 pub mod buffer;
 pub mod commit;
+pub mod diff;
 pub mod gate;
 pub mod preflight;
 pub mod stitcher;

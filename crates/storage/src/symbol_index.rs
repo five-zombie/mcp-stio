@@ -9,7 +9,8 @@ use std::fs;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
-use mcp_studio_ast_engine::{AstLanguage, extract_file_index};
+use mcp_studio_ast_engine::{AstLanguage, Reference, Symbol, extract_file_index};
+use mcp_studio_core::policy::{effective_read_exclusions, is_ignored};
 use rusqlite::{Connection, params};
 
 use crate::db::{DbError, map_sql_err};
@@ -193,7 +194,25 @@ pub fn reindex_file(
     Ok((sym_count, ref_count))
 }
 
-fn should_skip_dir(name: &str, ignored_paths: &[String]) -> bool {
+/// Pre-parsed AST symbols and references for a single file (computed outside the DB lock, AUD-17).
+#[derive(Debug, Clone)]
+pub struct PreparedFileIndex {
+    pub rel_path: String,
+    pub language: AstLanguage,
+    pub mtime_ms: i64,
+    pub symbols: Vec<(Symbol, Option<String>)>,
+    pub refs: Vec<Reference>,
+}
+
+/// Pre-computed index delta ready to be committed atomically into SQLite (AUD-17).
+#[derive(Debug, Clone, Default)]
+pub struct WorkspaceIndexDelta {
+    pub files_scanned: usize,
+    pub to_upsert: Vec<PreparedFileIndex>,
+    pub to_remove: Vec<String>,
+}
+
+fn should_skip_dir(name: &str, rel_dir: &str, exclusions: &[String]) -> bool {
     if matches!(
         name,
         ".git"
@@ -201,22 +220,33 @@ fn should_skip_dir(name: &str, ignored_paths: &[String]) -> bool {
             | ".knl-data"
             | "target"
             | "node_modules"
+            | "dist"
+            | "build"
+            | "out"
+            | "coverage"
+            | "vendor"
             | "__pycache__"
             | ".venv"
             | "venv"
+            | ".next"
+            | ".nuxt"
+            | ".svelte-kit"
+            | ".cache"
+            | ".gradle"
+            | "Pods"
     ) {
         return true;
     }
     if name.starts_with('.') {
         return true;
     }
-    ignored_paths.iter().any(|ig| ig.trim_matches('/') == name)
+    is_ignored(rel_dir, exclusions)
 }
 
 fn walk_supported_files(
     root: &Path,
     cur: &Path,
-    ignored_paths: &[String],
+    exclusions: &[String],
     out: &mut Vec<(String, i64)>,
 ) {
     let Ok(entries) = fs::read_dir(cur) else {
@@ -230,22 +260,19 @@ fn walk_supported_files(
         if ft.is_symlink() {
             continue;
         }
+        let Ok(rel) = path.strip_prefix(root) else {
+            continue;
+        };
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         if ft.is_dir() {
-            if should_skip_dir(&name_str, ignored_paths) {
+            if should_skip_dir(&name_str, &rel_str, exclusions) {
                 continue;
             }
-            walk_supported_files(root, &path, ignored_paths, out);
+            walk_supported_files(root, &path, exclusions, out);
         } else if ft.is_file() {
-            let Ok(rel) = path.strip_prefix(root) else {
-                continue;
-            };
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
-            if ignored_paths.iter().any(|ig| {
-                let norm = ig.trim_matches('/');
-                !norm.is_empty() && (rel_str == norm || rel_str.starts_with(&format!("{norm}/")))
-            }) {
+            if is_ignored(&rel_str, exclusions) {
                 continue;
             }
             if !AstLanguage::is_supported_path(&rel_str) {
@@ -268,6 +295,201 @@ fn walk_supported_files(
     }
 }
 
+/// Phase 1 (brief DB read): fetch currently indexed relative paths and their recorded mtimes.
+pub fn list_indexed_mtimes(
+    conn: &Connection,
+    workspace_id: &str,
+) -> Result<HashMap<String, i64>, DbError> {
+    let mut indexed_map: HashMap<String, i64> = HashMap::new();
+    let mut stmt = conn
+        .prepare(
+            "SELECT path, file_mtime_ms FROM workspace_symbol_index_files WHERE workspace_id = ?1",
+        )
+        .map_err(sql_err)?;
+    let rows = stmt
+        .query_map(params![workspace_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })
+        .map_err(sql_err)?;
+    for row in rows {
+        let (p, m) = row.map_err(sql_err)?;
+        indexed_map.insert(p, m);
+    }
+    Ok(indexed_map)
+}
+
+/// Phase 2 (no DB lock): walk `project_dir` honoring `.gitignore` + `ignored_paths`, read changed
+/// files, and parse AST symbols/references completely outside any SQLite mutex (AUD-17).
+pub fn prepare_workspace_index_delta(
+    project_dir: &Path,
+    ignored_paths: &[String],
+    existing_mtimes: &HashMap<String, i64>,
+) -> WorkspaceIndexDelta {
+    let exclusions = effective_read_exclusions(project_dir, ignored_paths, true);
+    let mut disk_files = Vec::new();
+    if project_dir.is_dir() {
+        walk_supported_files(project_dir, project_dir, &exclusions, &mut disk_files);
+    }
+    disk_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut seen_paths = HashSet::with_capacity(disk_files.len());
+    let mut to_upsert = Vec::new();
+
+    for (rel_path, mtime) in &disk_files {
+        seen_paths.insert(rel_path.clone());
+        let needs_reindex = match existing_mtimes.get(rel_path) {
+            Some(&prev_mtime) => prev_mtime != *mtime || *mtime == 0,
+            None => true,
+        };
+        if needs_reindex {
+            let Some(lang) = AstLanguage::from_path(rel_path) else {
+                continue;
+            };
+            let abs = project_dir.join(rel_path);
+            if let Ok(content) = fs::read_to_string(&abs)
+                && let Ok((symbols, refs)) = extract_file_index(&content, lang)
+            {
+                to_upsert.push(PreparedFileIndex {
+                    rel_path: rel_path.clone(),
+                    language: lang,
+                    mtime_ms: *mtime,
+                    symbols,
+                    refs,
+                });
+            }
+        }
+    }
+
+    let mut to_remove: Vec<String> = existing_mtimes
+        .keys()
+        .filter(|p| !seen_paths.contains(*p))
+        .cloned()
+        .collect();
+    to_remove.sort();
+
+    WorkspaceIndexDelta {
+        files_scanned: disk_files.len(),
+        to_upsert,
+        to_remove,
+    }
+}
+
+/// Phase 3 (brief DB write): apply a pre-computed `WorkspaceIndexDelta` into SQLite.
+pub fn apply_workspace_index_delta(
+    conn: &Connection,
+    workspace_id: &str,
+    delta: &WorkspaceIndexDelta,
+    now_ms: i64,
+) -> Result<IndexSyncStats, DbError> {
+    let mut stats = IndexSyncStats {
+        files_scanned: delta.files_scanned,
+        ..Default::default()
+    };
+
+    if !delta.to_upsert.is_empty() || !delta.to_remove.is_empty() {
+        let tx = conn.unchecked_transaction().map_err(sql_err)?;
+        for item in &delta.to_upsert {
+            tx.execute(
+                "DELETE FROM workspace_symbols WHERE workspace_id = ?1 AND path = ?2",
+                params![workspace_id, item.rel_path],
+            )
+            .map_err(sql_err)?;
+            tx.execute(
+                "DELETE FROM workspace_symbol_refs WHERE workspace_id = ?1 AND path = ?2",
+                params![workspace_id, item.rel_path],
+            )
+            .map_err(sql_err)?;
+
+            let lang_str = item.language.as_str();
+            {
+                let mut stmt = tx
+                    .prepare_cached(
+                        "INSERT OR REPLACE INTO workspace_symbols (
+                            workspace_id, path, language, name, kind, is_public,
+                            start_byte, end_byte, start_line, end_line, contract_hash,
+                            file_mtime_ms, updated_at
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                    )
+                    .map_err(sql_err)?;
+                for (sym, contract_hash) in &item.symbols {
+                    stmt.execute(params![
+                        workspace_id,
+                        item.rel_path,
+                        lang_str,
+                        sym.name,
+                        sym.kind.as_str(),
+                        if sym.is_public { 1 } else { 0 },
+                        sym.range.start_byte as i64,
+                        sym.range.end_byte as i64,
+                        (sym.range.start.row + 1) as i64,
+                        (sym.range.end.row + 1) as i64,
+                        contract_hash,
+                        item.mtime_ms,
+                        now_ms,
+                    ])
+                    .map_err(sql_err)?;
+                }
+            }
+            {
+                let mut stmt = tx
+                    .prepare_cached(
+                        "INSERT OR REPLACE INTO workspace_symbol_refs (
+                            workspace_id, path, symbol_name, start_byte, end_byte, line, column, updated_at
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    )
+                    .map_err(sql_err)?;
+                for r in &item.refs {
+                    stmt.execute(params![
+                        workspace_id,
+                        item.rel_path,
+                        r.name,
+                        r.range.start_byte as i64,
+                        r.range.end_byte as i64,
+                        (r.range.start.row + 1) as i64,
+                        (r.range.start.column + 1) as i64,
+                        now_ms,
+                    ])
+                    .map_err(sql_err)?;
+                }
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO workspace_symbol_index_files (
+                    workspace_id, path, language, file_mtime_ms, indexed_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![workspace_id, item.rel_path, lang_str, item.mtime_ms, now_ms],
+            )
+            .map_err(sql_err)?;
+            stats.files_reindexed += 1;
+        }
+
+        for stale_path in &delta.to_remove {
+            tx.execute(
+                "DELETE FROM workspace_symbols WHERE workspace_id = ?1 AND path = ?2",
+                params![workspace_id, stale_path],
+            )
+            .map_err(sql_err)?;
+            tx.execute(
+                "DELETE FROM workspace_symbol_refs WHERE workspace_id = ?1 AND path = ?2",
+                params![workspace_id, stale_path],
+            )
+            .map_err(sql_err)?;
+            tx.execute(
+                "DELETE FROM workspace_symbol_index_files WHERE workspace_id = ?1 AND path = ?2",
+                params![workspace_id, stale_path],
+            )
+            .map_err(sql_err)?;
+            stats.files_removed += 1;
+        }
+        tx.commit().map_err(sql_err)?;
+    }
+
+    let totals = index_stats(conn, workspace_id)?;
+    stats.indexed_files = totals.indexed_files;
+    stats.total_symbols = totals.total_symbols;
+    stats.total_references = totals.total_references;
+    Ok(stats)
+}
+
 /// Synchronize the workspace symbol index with files on disk under `project_dir`,
 /// re-indexing only new or modified files and removing deleted ones.
 pub fn sync_workspace_index(
@@ -277,63 +499,9 @@ pub fn sync_workspace_index(
     ignored_paths: &[String],
     now_ms: i64,
 ) -> Result<IndexSyncStats, DbError> {
-    let mut disk_files = Vec::new();
-    if project_dir.is_dir() {
-        walk_supported_files(project_dir, project_dir, ignored_paths, &mut disk_files);
-    }
-    disk_files.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let mut indexed_map: HashMap<String, i64> = HashMap::new();
-    {
-        let mut stmt = conn
-            .prepare(
-                "SELECT path, file_mtime_ms FROM workspace_symbol_index_files WHERE workspace_id = ?1",
-            )
-            .map_err(sql_err)?;
-        let rows = stmt
-            .query_map(params![workspace_id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-            })
-            .map_err(sql_err)?;
-        for row in rows {
-            let (p, m) = row.map_err(sql_err)?;
-            indexed_map.insert(p, m);
-        }
-    }
-
-    let mut stats = IndexSyncStats {
-        files_scanned: disk_files.len(),
-        ..Default::default()
-    };
-    let mut seen_paths = HashSet::with_capacity(disk_files.len());
-
-    for (rel_path, mtime) in &disk_files {
-        seen_paths.insert(rel_path.clone());
-        let needs_reindex = match indexed_map.get(rel_path) {
-            Some(&prev_mtime) => prev_mtime != *mtime || *mtime == 0,
-            None => true,
-        };
-        if needs_reindex {
-            let abs = project_dir.join(rel_path);
-            if let Ok(content) = fs::read_to_string(&abs) {
-                reindex_file(conn, workspace_id, rel_path, &content, *mtime, now_ms)?;
-                stats.files_reindexed += 1;
-            }
-        }
-    }
-
-    for stale_path in indexed_map.keys() {
-        if !seen_paths.contains(stale_path) {
-            remove_file(conn, workspace_id, stale_path)?;
-            stats.files_removed += 1;
-        }
-    }
-
-    let totals = index_stats(conn, workspace_id)?;
-    stats.indexed_files = totals.indexed_files;
-    stats.total_symbols = totals.total_symbols;
-    stats.total_references = totals.total_references;
-    Ok(stats)
+    let indexed_map = list_indexed_mtimes(conn, workspace_id)?;
+    let delta = prepare_workspace_index_delta(project_dir, ignored_paths, &indexed_map);
+    apply_workspace_index_delta(conn, workspace_id, &delta, now_ms)
 }
 
 /// Summary counts of indexed files, symbols, and references for a workspace.

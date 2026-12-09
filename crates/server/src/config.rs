@@ -69,6 +69,8 @@ impl TlsMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
     Serve,
+    InstallService,
+    UninstallService,
     StatusTui,
     ResetPassword { username: String },
     ResetMfa { username: String },
@@ -101,6 +103,9 @@ pub struct Config {
     pub control_plane_tls_cert_file: Option<PathBuf>,
     /// PEM private key path when `control_plane_tls_mode == TlsMode::File`.
     pub control_plane_tls_key_file: Option<PathBuf>,
+    /// Optional public dashboard origin (`http(s)://host[:port]`) used for OAuth consent redirects
+    /// when behind a reverse proxy or before an operator logs into `/auth/me` (T-26.1).
+    pub control_plane_public_origin: Option<String>,
     /// Optional explicit path to the `cloudflared` binary.
     pub cloudflared_bin: Option<PathBuf>,
     /// Maximum byte/character budget for symbol query responses (`T-10.4`).
@@ -136,8 +141,9 @@ impl Default for Config {
             control_plane_tls_mode: TlsMode::Off,
             control_plane_tls_cert_file: None,
             control_plane_tls_key_file: None,
+            control_plane_public_origin: None,
             cloudflared_bin: None,
-            symbol_info_budget: 8_192,
+            symbol_info_budget: 32_768,
             default_max_tool_answer_chars: 32_768,
             line_ending: mcp_studio_core::editor::commit::LineEnding::Native,
             replay_policy: mcp_studio_core::queue::ReplayPolicy::None,
@@ -232,14 +238,17 @@ Options:
   --tls-mode <mode>    off|file|behind_proxy (default off)
   --tls-cert <path>    PEM certificate chain path (for --tls-mode file)
   --tls-key <path>     PEM private key path (for --tls-mode file)
+  --public-origin <u>  public dashboard origin (http(s)://host[:port]) for OAuth consent redirects
   --data-dir <path>          data directory (default ~/.local/share/mcp-studio)
   --trusted-dir <path>       add a trusted project directory (repeatable)
   --log-level <level>        debug|info|warn|err  (default info)
-  --symbol-info-budget <n>   max symbol payload budget in bytes (default 8192)
+  --symbol-info-budget <n>   max symbol payload budget in bytes (default 32768)
   --max-tool-answer-chars <n> max characters per tool answer (default 32768)
   --line-ending <mode>       native|lf|crlf when writing files (default native)
   --replay-policy <mode>     none|idempotent_only durable queue boot replay (default none)
   --desktop-only             skip binding the Control Plane TCP port (zero-port desktop mode)
+  --install-service          install binary to ~/.local/bin and enable systemd user service
+  --uninstall-service        disable and remove the systemd user service
   --status                   show a headless/SSH TUI status summary
   --reset-password <user>    reset the dashboard account password via the local CLI
   --reset-mfa <user>         disable TOTP MFA and revoke dashboard sessions via the local CLI
@@ -353,6 +362,15 @@ fn apply_file(cfg: &mut Config, path: &Path) -> Result<(), LoadError> {
                 }
             }
         }
+        if let Some(v) = cp.get("public_origin") {
+            let s = v.as_str().ok_or_else(invalid)?.trim();
+            if !s.is_empty() {
+                cfg.control_plane_public_origin =
+                    Some(normalize_public_origin(s).map_err(|msg| {
+                        LoadError::FileParse(path.to_path_buf(), msg.to_string())
+                    })?);
+            }
+        }
     }
     if let Some(t) = obj.get("tunnel").and_then(|v| v.as_object())
         && let Some(v) = t.get("cloudflared_bin")
@@ -437,6 +455,7 @@ fn apply_env(cfg: &mut Config, env: &EnvLookup, diag: &mut Diag) -> Result<(), L
         ("MCP_STUDIO_TLS_MODE", Kind::TlsMode),
         ("MCP_STUDIO_TLS_CERT_FILE", Kind::TlsCert),
         ("MCP_STUDIO_TLS_KEY_FILE", Kind::TlsKey),
+        ("MCP_STUDIO_CONTROL_PLANE_PUBLIC_ORIGIN", Kind::PublicOrigin),
         ("MCP_STUDIO_REPLAY_POLICY", Kind::ReplayPolicy),
     ];
     #[derive(Clone, Copy)]
@@ -456,6 +475,7 @@ fn apply_env(cfg: &mut Config, env: &EnvLookup, diag: &mut Diag) -> Result<(), L
         TlsMode,
         TlsCert,
         TlsKey,
+        PublicOrigin,
         ReplayPolicy,
     }
 
@@ -563,6 +583,18 @@ fn apply_env(cfg: &mut Config, env: &EnvLookup, diag: &mut Diag) -> Result<(), L
                     cfg.control_plane_tls_key_file = Some(PathBuf::from(trimmed));
                 }
             }
+            Kind::PublicOrigin => {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    match normalize_public_origin(trimmed) {
+                        Ok(norm) => cfg.control_plane_public_origin = Some(norm),
+                        Err(msg) => {
+                            diag.set(format!("env {key}: {msg}"));
+                            return Err(LoadError::Invalid);
+                        }
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -630,6 +662,16 @@ fn apply_cli(cfg: &mut Config, args: &[String], diag: &mut Diag) -> Result<(), L
                     cfg.control_plane_tls_key_file = Some(PathBuf::from(v.trim()));
                 }
             }
+            "--public-origin" => {
+                let v = value(&mut i, "--public-origin")?;
+                if !v.trim().is_empty() {
+                    cfg.control_plane_public_origin =
+                        Some(normalize_public_origin(&v).map_err(|msg| {
+                            diag.set(format!("CLI --public-origin: {msg}"));
+                            LoadError::Invalid
+                        })?);
+                }
+            }
             "--log-level" => {
                 let v = value(&mut i, "--log-level")?;
                 cfg.log_level = Level::parse(&v).ok_or_else(|| {
@@ -673,6 +715,12 @@ fn apply_cli(cfg: &mut Config, args: &[String], diag: &mut Diag) -> Result<(), L
             }
             "--desktop-only" => {
                 cfg.desktop_only = true;
+            }
+            "--install-service" => {
+                cfg.command = CliCommand::InstallService;
+            }
+            "--uninstall-service" => {
+                cfg.command = CliCommand::UninstallService;
             }
             "--reset-password" => {
                 let u = value(&mut i, "--reset-password")?;
@@ -809,7 +857,73 @@ fn validate(cfg: &Config, diag: &mut Diag) -> Result<(), LoadError> {
             return Err(LoadError::Invalid);
         }
     }
+    if let Some(ref origin) = cfg.control_plane_public_origin
+        && let Err(msg) = normalize_public_origin(origin)
+    {
+        diag.set(format!("config: control_plane.public_origin: {msg}"));
+        return Err(LoadError::Invalid);
+    }
     Ok(())
+}
+
+/// Normalize and validate an `http(s)://host[:port]` origin string (no path, query, or fragment).
+pub fn normalize_public_origin(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("public_origin must not be empty");
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err("public_origin must not contain whitespace");
+    }
+    if trimmed.contains('#') || trimmed.contains('?') {
+        return Err("public_origin must not contain query or fragment");
+    }
+    let Some((scheme_raw, authority)) = trimmed.split_once("://") else {
+        return Err("public_origin must use http:// or https://");
+    };
+    let scheme = scheme_raw.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err("public_origin must use http:// or https://");
+    }
+    if authority.is_empty() || authority.contains('@') || authority.contains('/') {
+        return Err("public_origin must be an origin without path or userinfo");
+    }
+    let (host, port_opt) = if authority.starts_with('[') {
+        let Some(end) = authority.find(']') else {
+            return Err("public_origin has malformed IPv6 host");
+        };
+        let host = authority[..=end].to_ascii_lowercase();
+        let after = &authority[end + 1..];
+        let port = if after.is_empty() {
+            None
+        } else if let Some(p) = after.strip_prefix(':') {
+            Some(p)
+        } else {
+            return Err("public_origin has invalid port");
+        };
+        (host, port)
+    } else if let Some((h, p)) = authority.split_once(':') {
+        (h.to_ascii_lowercase(), Some(p))
+    } else {
+        (authority.to_ascii_lowercase(), None)
+    };
+    if host.is_empty() || host == "[]" {
+        return Err("public_origin must include a host");
+    }
+    let norm_authority = match port_opt {
+        Some(p) => {
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) || p.parse::<u16>().is_err() {
+                return Err("public_origin has invalid port");
+            }
+            if (scheme == "http" && p == "80") || (scheme == "https" && p == "443") {
+                host
+            } else {
+                format!("{host}:{p}")
+            }
+        }
+        None => host,
+    };
+    Ok(format!("{scheme}://{norm_authority}"))
 }
 
 /// "localhost" is mapped to 127.0.0.1 (loopback); everything else must be an IP literal —
@@ -1042,6 +1156,20 @@ mod tests {
         );
         assert_eq!(cfg3.control_plane_tls_mode, TlsMode::BehindProxy);
 
+        let cfg4 = load_ok(
+            &["--install-service"],
+            &EnvLookup::from_pairs(&[]),
+            &mut diag2,
+        );
+        assert_eq!(cfg4.command, CliCommand::InstallService);
+
+        let cfg5 = load_ok(
+            &["--uninstall-service"],
+            &EnvLookup::from_pairs(&[]),
+            &mut diag2,
+        );
+        assert_eq!(cfg5.command, CliCommand::UninstallService);
+
         std::fs::remove_dir_all(&dir).ok();
 
         std::fs::remove_dir_all(&dir).ok();
@@ -1256,6 +1384,66 @@ mod tests {
             load(
                 &["--replay-policy".into(), "all_mutations".into()],
                 &env,
+                &mut bad_diag
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn public_origin_file_env_cli_and_validation() {
+        assert_eq!(
+            normalize_public_origin("HTTPS://Studio.Example.COM:443/").unwrap(),
+            "https://studio.example.com"
+        );
+        assert_eq!(
+            normalize_public_origin("http://127.0.0.1:8787/").unwrap(),
+            "http://127.0.0.1:8787"
+        );
+        for bad in [
+            "",
+            "studio.example.com",
+            "ftp://studio.example.com",
+            "https://studio.example.com/path",
+            "https://studio.example.com?q=1",
+            "https://studio.example.com#frag",
+            "https://user@studio.example.com",
+        ] {
+            assert!(
+                normalize_public_origin(bad).is_err(),
+                "expected err for {bad}"
+            );
+        }
+
+        let env = EnvLookup::from_pairs(&[(
+            "MCP_STUDIO_CONTROL_PLANE_PUBLIC_ORIGIN",
+            "https://dash.example.com:8443/",
+        )]);
+        let mut diag = Diag::default();
+        let cfg = load_ok(&[], &env, &mut diag);
+        assert_eq!(
+            cfg.control_plane_public_origin.as_deref(),
+            Some("https://dash.example.com:8443")
+        );
+
+        let cli_cfg = load_ok(
+            &["--public-origin", "https://cli.example.com/"],
+            &env,
+            &mut diag,
+        );
+        assert_eq!(
+            cli_cfg.control_plane_public_origin.as_deref(),
+            Some("https://cli.example.com")
+        );
+
+        let mut bad_diag = Diag::default();
+        assert!(
+            load(
+                &[
+                    "--public-origin".into(),
+                    "https://bad.example.com/sub".into()
+                ],
+                &EnvLookup::from_pairs(&[]),
                 &mut bad_diag
             )
             .is_err()

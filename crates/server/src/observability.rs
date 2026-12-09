@@ -1755,6 +1755,20 @@ mod tests {
         // 3. Execute 2 MCP tools/call requests (allowed), 3rd hits 429 quota_exceeded + Retry-After
         let mcp_app = http::mcp_router(state.max_body).with_state(state.clone());
         let sess_id = "11111111-1111-4111-8111-111111111111";
+        {
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            mcp_studio_storage::mcp_sessions::upsert_session(
+                conn.conn(),
+                ws_id,
+                sess_id,
+                mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID,
+                Some("agent-alpha"),
+                crate::mcp::PROTOCOL_VERSION,
+                mcp_studio_storage::mcp_sessions::BODY_UUID_SESSION_IDLE_MS,
+                crate::control::now_ms(),
+            )
+            .unwrap();
+        }
         let make_call = |id: u64| {
             Request::builder()
                 .method(Method::POST)

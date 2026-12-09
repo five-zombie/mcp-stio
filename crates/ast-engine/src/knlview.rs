@@ -316,6 +316,29 @@ impl CompositeSymbolSource {
         }
     }
 
+    /// Run an in-memory LSP overlay diagnostic check when LSP is active (`Lsp` mode, or `Auto`
+    /// with an installed LSP server). Returns `Ok(Vec::new())` when LSP is inactive/absent.
+    pub fn check_overlay_diagnostics(
+        &self,
+        source: &str,
+        wait_budget: std::time::Duration,
+    ) -> Result<Vec<crate::lsp::LspDiagnostic>, AstError> {
+        match self.mode {
+            SymbolSourceMode::TreeSitter | SymbolSourceMode::External => Ok(Vec::new()),
+            SymbolSourceMode::Lsp => self.lsp.check_overlay_diagnostics(source, wait_budget),
+            SymbolSourceMode::Auto => {
+                if !self.lsp.is_installed() {
+                    return Ok(Vec::new());
+                }
+                match self.lsp.check_overlay_diagnostics(source, wait_budget) {
+                    Ok(diags) => Ok(diags),
+                    // Best-effort in `Auto`: LSP timeout falls back cleanly to tree-sitter preflight.
+                    Err(_) => Ok(Vec::new()),
+                }
+            }
+        }
+    }
+
     /// Human-readable label of the resolved backend (`lsp+treesitter`, `knl-view+treesitter`, or `treesitter`).
     pub fn active_backend_label(&self) -> &'static str {
         if self.is_lsp_active() {

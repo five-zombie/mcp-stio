@@ -629,12 +629,22 @@
                     <input name="resource" placeholder="auto (request path)" autocomplete="off" spellcheck="false">
                   </label>
                 </div>
+                <div class="form-row">
+                  <label class="field">
+                    <span>Access Token Expiry (days, blank = 365 days)</span>
+                    <input name="access_token_ttl_days" type="number" min="1" max="3650" placeholder="365 (1 year default)">
+                  </label>
+                </div>
                 <div class="btn-row">
                   <button id="px-btn-save-oauth" type="submit" class="btn btn-primary">Save Custom Overrides</button>
                   <button id="px-btn-delete-oauth" type="button" class="btn btn-danger-soft">Use Built-in Default</button>
                 </div>
               </form>
             </details>
+            <div class="form-stack">
+              <strong class="xs">Active OAuth Refresh Tokens</strong>
+              <ul id="px-oauth-rt-list" class="item-list"></ul>
+            </div>
           </article>
 
           <article id="px-sec-panel-bearer" class="card" hidden>
@@ -646,8 +656,8 @@
             <ul id="px-tokens-list" class="item-list"></ul>
             <form id="px-token-create-form" class="form-row">
               <label class="field">
-                <span>Expiry (days, blank = permanent)</span>
-                <input name="expires_in_days" type="number" min="1" max="3650" placeholder="No expiry">
+                <span>Expiry (days, blank = 365 days)</span>
+                <input name="expires_in_days" type="number" min="1" max="3650" placeholder="365 (1 year)">
               </label>
               <div class="form-actions">
                 <button type="submit" class="btn btn-primary">
@@ -854,6 +864,10 @@
                   </select>
                 </label>
               </div>
+              <label class="field">
+                <span>Read Exclusions (one path/glob per line — applied to file.read, file.list, code.grep, &amp; symbol indexing)</span>
+                <textarea name="ignored_paths" rows="4" placeholder="node_modules&#10;dist&#10;build&#10;target&#10;.env*"></textarea>
+              </label>
               <label class="check-field">
                 <input name="auto_start" type="checkbox">
                 <span>Auto-start the listener when MCP Studio runs</span>
@@ -1253,8 +1267,8 @@
                 </div>
                 <div class="form-row">
                   <label class="field">
-                    <span>Expiry (days, empty = permanent)</span>
-                    <input name="days" type="number" min="1" placeholder="No expiry">
+                    <span>Expiry (days, blank = 365 days)</span>
+                    <input name="days" type="number" min="1" max="3650" placeholder="365 (1 year)">
                   </label>
                 </div>
                 <div class="form-actions">
@@ -1312,6 +1326,12 @@
                     <input name="audience" value="mcp-studio" placeholder="mcp-studio" disabled>
                   </label>
                 </div>
+                <div class="form-row">
+                  <label class="field">
+                    <span>Access Token Expiry (days, blank = 365 days)</span>
+                    <input name="access_token_ttl_days" type="number" min="1" max="3650" placeholder="365 (1 year default)" disabled>
+                  </label>
+                </div>
                 <div class="field">
                   <span>Scopes (click chips to toggle; add dynamic <code>cmd:&lt;name&gt;</code> scopes below)</span>
                   <input type="hidden" name="scopes" value="tools:read virtual:write tickets:read tickets:write">
@@ -1330,6 +1350,10 @@
                   <button id="btn-save-oauth" type="submit" class="btn btn-primary" hidden disabled>Save OAuth</button>
                 </div>
               </form>
+              <div class="form-stack">
+                <strong class="xs">Active OAuth Refresh Tokens</strong>
+                <ul id="ws-oauth-rt-list" class="item-list"></ul>
+              </div>
             </div>
 
             <!-- Panel 3: Loopback Open Access (only shown when mode = none) -->

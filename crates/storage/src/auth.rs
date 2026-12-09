@@ -7,8 +7,19 @@
 
 use rusqlite::{Connection, OptionalExtension, params};
 
+use serde::Serialize;
+
 use crate::db::DbError;
 use crate::tickets::new_id;
+
+/// Default expiry for newly created Bearer API tokens when blank/omitted (AUD-20: 1 year).
+pub const DEFAULT_TOKEN_EXPIRY_DAYS: i64 = 365;
+/// Default built-in OAuth access token TTL in seconds (AUD-20: 1 year / 365 days).
+pub const DEFAULT_OAUTH_ACCESS_TTL_SECS: i64 = 365 * 24 * 3600;
+/// Default built-in OAuth refresh token TTL in milliseconds (AUD-20: 1 year / 365 days).
+pub const DEFAULT_OAUTH_REFRESH_TTL_MS: i64 = 365 * 24 * 60 * 60 * 1000;
+/// Grace window for concurrent refresh requests hitting an already-rotated token without revoking family (AUD-21).
+pub const REFRESH_GRACE_WINDOW_MS: i64 = 30_000;
 
 /// Static scopes allowed for workspace tokens (D28; accounts-auth.md §Bearer).
 /// Legacy scope `tools:write` is removed and migrated to `virtual:write`.
@@ -602,6 +613,7 @@ pub struct OAuthConfig {
     pub pkce_required: bool,
     pub jwks_cache_ttl_ms: i64,
     pub introspection: bool,
+    pub access_token_ttl_secs: Option<i64>,
     pub updated_at: i64,
 }
 
@@ -613,8 +625,8 @@ pub fn upsert_oauth_config(
     conn.execute(
         "INSERT INTO workspace_oauth_config
            (workspace_id, issuer, client_id, scopes_json, audience, resource,
-            pkce_required, jwks_cache_ttl_ms, introspection, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            pkce_required, jwks_cache_ttl_ms, introspection, access_token_ttl_secs, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
          ON CONFLICT(workspace_id) DO UPDATE SET
             issuer = excluded.issuer,
             client_id = excluded.client_id,
@@ -624,6 +636,7 @@ pub fn upsert_oauth_config(
             pkce_required = excluded.pkce_required,
             jwks_cache_ttl_ms = excluded.jwks_cache_ttl_ms,
             introspection = excluded.introspection,
+            access_token_ttl_secs = excluded.access_token_ttl_secs,
             updated_at = excluded.updated_at",
         params![
             cfg.workspace_id,
@@ -635,6 +648,7 @@ pub fn upsert_oauth_config(
             i64::from(cfg.pkce_required),
             cfg.jwks_cache_ttl_ms,
             i64::from(cfg.introspection),
+            cfg.access_token_ttl_secs,
             now
         ],
     )
@@ -648,7 +662,7 @@ pub fn get_oauth_config(
 ) -> Result<Option<OAuthConfig>, AuthError> {
     conn.query_row(
         "SELECT workspace_id, issuer, client_id, scopes_json, audience, resource,
-                pkce_required, jwks_cache_ttl_ms, introspection, updated_at
+                pkce_required, jwks_cache_ttl_ms, introspection, access_token_ttl_secs, updated_at
            FROM workspace_oauth_config WHERE workspace_id = ?1",
         params![workspace_id],
         |r| {
@@ -662,7 +676,8 @@ pub fn get_oauth_config(
                 pkce_required: r.get::<_, i64>(6)? != 0,
                 jwks_cache_ttl_ms: r.get(7)?,
                 introspection: r.get::<_, i64>(8)? != 0,
-                updated_at: r.get(9)?,
+                access_token_ttl_secs: r.get(9)?,
+                updated_at: r.get(10)?,
             })
         },
     )
@@ -840,6 +855,43 @@ pub fn delete_dynamic_client(
     Ok(n > 0)
 }
 
+/// Prune up to `max_delete` idle dynamic OAuth clients that hold no active refresh token.
+pub fn prune_dynamic_clients(
+    conn: &Connection,
+    workspace_id: &str,
+    now: i64,
+    idle_ms: i64,
+    max_delete: usize,
+) -> Result<usize, AuthError> {
+    if max_delete == 0 {
+        return Ok(0);
+    }
+    let cutoff = now.saturating_sub(idle_ms);
+    let n = conn
+        .execute(
+            "DELETE FROM oauth_dynamic_clients
+              WHERE workspace_id = ?1
+                AND client_id IN (
+                    SELECT c.client_id
+                      FROM oauth_dynamic_clients c
+                     WHERE c.workspace_id = ?1
+                       AND COALESCE(c.last_used_at, c.created_at) <= ?2
+                       AND NOT EXISTS (
+                           SELECT 1 FROM oauth_refresh_tokens r
+                            WHERE r.workspace_id = c.workspace_id
+                              AND r.client_id = c.client_id
+                              AND r.revoked_at IS NULL
+                              AND r.expires_at > ?3
+                       )
+                     ORDER BY COALESCE(c.last_used_at, c.created_at) ASC
+                     LIMIT ?4
+                )",
+            params![workspace_id, cutoff, now, max_delete as i64],
+        )
+        .map_err(from_db)?;
+    Ok(n)
+}
+
 pub fn touch_dynamic_client(
     conn: &Connection,
     workspace_id: &str,
@@ -920,6 +972,17 @@ pub struct NewAuthCode<'a> {
     pub pepper: &'a [u8],
 }
 
+#[derive(Debug, Clone)]
+pub enum AuthCodeLookup {
+    Active(AuthCodeRecord),
+    /// Concurrent/retried token exchange hit a recently used code within `REFRESH_GRACE_WINDOW_MS`;
+    /// caller rejects without revoking the client's active refresh tokens.
+    GraceConflict,
+    /// Replayed outside the grace window; family should be revoked.
+    ReplayRevoked,
+    InvalidOrExpired,
+}
+
 pub fn store_auth_code(conn: &Connection, spec: &NewAuthCode<'_>) -> Result<(), AuthError> {
     conn.execute(
         "DELETE FROM oauth_auth_codes WHERE expires_at <= ?1",
@@ -950,8 +1013,83 @@ pub fn store_auth_code(conn: &Connection, spec: &NewAuthCode<'_>) -> Result<(), 
     Ok(())
 }
 
-/// Atomically consume a single-use authorization code. If replayed after use,
-/// revokes refresh tokens issued for that `(workspace_id, client_id)` per OAuth 2.1.
+/// Read-only inspection of an authorization code BEFORE validating resource, client
+/// authentication, redirect_uri, and PKCE so validation failures never burn a valid code.
+pub fn peek_auth_code(
+    conn: &Connection,
+    workspace_id: &str,
+    raw_code: &str,
+    now: i64,
+    pepper: &[u8],
+) -> Result<AuthCodeLookup, AuthError> {
+    let hash = hash_token(raw_code, pepper);
+    let row = conn
+        .query_row(
+            "SELECT workspace_id, client_id, user_id, redirect_uri, code_challenge,
+                    code_challenge_method, scopes_json, resource, expires_at, used_at
+               FROM oauth_auth_codes
+              WHERE code_hash = ?1 AND workspace_id = ?2",
+            params![hash, workspace_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, i64>(8)?,
+                    r.get::<_, Option<i64>>(9)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(from_db)?;
+
+    let Some((
+        ws_id,
+        client_id,
+        user_id,
+        redirect_uri,
+        code_challenge,
+        code_challenge_method,
+        scopes_raw,
+        resource,
+        expires_at,
+        used_at,
+    )) = row
+    else {
+        return Ok(AuthCodeLookup::InvalidOrExpired);
+    };
+
+    if let Some(used) = used_at {
+        if now.saturating_sub(used) <= REFRESH_GRACE_WINDOW_MS {
+            return Ok(AuthCodeLookup::GraceConflict);
+        }
+        return Ok(AuthCodeLookup::ReplayRevoked);
+    }
+
+    if expires_at <= now {
+        return Ok(AuthCodeLookup::InvalidOrExpired);
+    }
+
+    Ok(AuthCodeLookup::Active(AuthCodeRecord {
+        workspace_id: ws_id,
+        client_id,
+        user_id,
+        redirect_uri,
+        code_challenge,
+        code_challenge_method,
+        scopes: scopes_parse(&scopes_raw),
+        resource,
+    }))
+}
+
+/// Atomically consume a single-use authorization code. If replayed outside
+/// `REFRESH_GRACE_WINDOW_MS`, revokes refresh tokens issued for that `(workspace_id, client_id)`
+/// per OAuth 2.1 while avoiding false revocations on fast network retries.
 pub fn consume_auth_code(
     conn: &Connection,
     workspace_id: &str,
@@ -1001,7 +1139,10 @@ pub fn consume_auth_code(
         return Ok(None);
     };
 
-    if used_at.is_some() {
+    if let Some(used) = used_at {
+        if now.saturating_sub(used) <= REFRESH_GRACE_WINDOW_MS {
+            return Ok(None);
+        }
         conn.execute(
             "UPDATE oauth_refresh_tokens SET revoked_at = ?3
               WHERE workspace_id = ?1 AND client_id = ?2 AND revoked_at IS NULL",
@@ -1145,6 +1286,274 @@ pub fn consume_refresh_token(
         scopes: scopes_parse(&scopes_raw),
         resource,
     }))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RefreshTokenSummary {
+    pub token_id: String,
+    pub client_id: String,
+    pub user_id: i64,
+    pub scopes: Vec<String>,
+    pub resource: Option<String>,
+    pub expires_at: i64,
+    pub revoked_at: Option<i64>,
+    pub rotated_at: Option<i64>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub enum RefreshTokenLookup {
+    Active(RefreshTokenRecord),
+    /// Concurrent refresh hit an already-rotated token within `REFRESH_GRACE_WINDOW_MS`;
+    /// caller rejects without revoking the newly issued token family.
+    GraceConflict,
+    /// Token was previously revoked or replayed outside the grace window; family revoked.
+    ReplayRevoked,
+    InvalidOrExpired,
+}
+
+/// Read-only inspection of a refresh token BEFORE validating resource & client authentication
+/// so failed auth/resource checks never burn an active refresh token (AUD-21).
+pub fn peek_refresh_token(
+    conn: &Connection,
+    workspace_id: &str,
+    raw_token: &str,
+    now: i64,
+    pepper: &[u8],
+) -> Result<RefreshTokenLookup, AuthError> {
+    let hash = hash_token(raw_token, pepper);
+    let row = conn
+        .query_row(
+            "SELECT workspace_id, client_id, user_id, scopes_json, resource,
+                    expires_at, revoked_at, rotated_at
+               FROM oauth_refresh_tokens
+              WHERE token_hash = ?1 AND workspace_id = ?2",
+            params![hash, workspace_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, Option<i64>>(6)?,
+                    r.get::<_, Option<i64>>(7)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(from_db)?;
+
+    let Some((ws_id, client_id, user_id, scopes_raw, resource, expires_at, revoked_at, rotated_at)) =
+        row
+    else {
+        return Ok(RefreshTokenLookup::InvalidOrExpired);
+    };
+
+    if let Some(rot) = rotated_at {
+        if now.saturating_sub(rot) <= REFRESH_GRACE_WINDOW_MS {
+            return Ok(RefreshTokenLookup::GraceConflict);
+        }
+        return Ok(RefreshTokenLookup::ReplayRevoked);
+    }
+    if revoked_at.is_some() {
+        return Ok(RefreshTokenLookup::ReplayRevoked);
+    }
+    if expires_at <= now {
+        return Ok(RefreshTokenLookup::InvalidOrExpired);
+    }
+    Ok(RefreshTokenLookup::Active(RefreshTokenRecord {
+        workspace_id: ws_id,
+        client_id,
+        user_id,
+        scopes: scopes_parse(&scopes_raw),
+        resource,
+    }))
+}
+
+/// Atomically rotate `old_raw_token` -> `new_tok` inside a single `BEGIN IMMEDIATE` transaction
+/// with a `REFRESH_GRACE_WINDOW_MS` grace window for concurrent refreshes (AUD-21).
+pub fn rotate_refresh_token_atomic(
+    conn: &Connection,
+    workspace_id: &str,
+    old_raw_token: &str,
+    new_tok: &NewRefreshToken<'_>,
+) -> Result<RefreshTokenLookup, AuthError> {
+    let old_hash = hash_token(old_raw_token, new_tok.pepper);
+    let new_hash = hash_token(new_tok.raw_token, new_tok.pepper);
+    conn.execute_batch("BEGIN IMMEDIATE").map_err(from_db)?;
+
+    let res: Result<RefreshTokenLookup, AuthError> = (|| {
+        let row = conn
+            .query_row(
+                "SELECT workspace_id, client_id, user_id, scopes_json, resource,
+                        expires_at, revoked_at, rotated_at
+                   FROM oauth_refresh_tokens
+                  WHERE token_hash = ?1 AND workspace_id = ?2",
+                params![old_hash, workspace_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, Option<i64>>(6)?,
+                        r.get::<_, Option<i64>>(7)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(from_db)?;
+
+        let Some((
+            ws_id,
+            client_id,
+            user_id,
+            scopes_raw,
+            resource,
+            expires_at,
+            revoked_at,
+            rotated_at,
+        )) = row
+        else {
+            return Ok(RefreshTokenLookup::InvalidOrExpired);
+        };
+
+        if let Some(rot) = rotated_at {
+            if new_tok.now.saturating_sub(rot) <= REFRESH_GRACE_WINDOW_MS {
+                return Ok(RefreshTokenLookup::GraceConflict);
+            }
+            conn.execute(
+                "UPDATE oauth_refresh_tokens SET revoked_at = ?3
+                  WHERE workspace_id = ?1 AND client_id = ?2 AND revoked_at IS NULL",
+                params![ws_id, client_id, new_tok.now],
+            )
+            .map_err(from_db)?;
+            return Ok(RefreshTokenLookup::ReplayRevoked);
+        }
+
+        if revoked_at.is_some() {
+            conn.execute(
+                "UPDATE oauth_refresh_tokens SET revoked_at = ?3
+                  WHERE workspace_id = ?1 AND client_id = ?2 AND revoked_at IS NULL",
+                params![ws_id, client_id, new_tok.now],
+            )
+            .map_err(from_db)?;
+            return Ok(RefreshTokenLookup::ReplayRevoked);
+        }
+
+        if expires_at <= new_tok.now {
+            return Ok(RefreshTokenLookup::InvalidOrExpired);
+        }
+
+        let updated = conn
+            .execute(
+                "UPDATE oauth_refresh_tokens
+                    SET revoked_at = ?2, rotated_at = ?2
+                  WHERE token_hash = ?1 AND revoked_at IS NULL",
+                params![old_hash, new_tok.now],
+            )
+            .map_err(from_db)?;
+        if updated == 0 {
+            return Ok(RefreshTokenLookup::InvalidOrExpired);
+        }
+
+        conn.execute(
+            "INSERT INTO oauth_refresh_tokens
+               (token_hash, workspace_id, client_id, user_id, scopes_json, resource, expires_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                new_hash,
+                new_tok.workspace_id,
+                new_tok.client_id,
+                new_tok.user_id,
+                scopes_json(new_tok.scopes),
+                new_tok.resource,
+                new_tok.expires_at,
+                new_tok.now,
+            ],
+        )
+        .map_err(from_db)?;
+
+        Ok(RefreshTokenLookup::Active(RefreshTokenRecord {
+            workspace_id: ws_id,
+            client_id,
+            user_id,
+            scopes: scopes_parse(&scopes_raw),
+            resource,
+        }))
+    })();
+
+    match res {
+        Ok(outcome) => {
+            conn.execute_batch("COMMIT").map_err(from_db)?;
+            Ok(outcome)
+        }
+        Err(e) => {
+            // Best-effort rollback on already-failed transaction.
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+pub fn list_refresh_tokens(
+    conn: &Connection,
+    workspace_id: &str,
+) -> Result<Vec<RefreshTokenSummary>, AuthError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT lower(hex(token_hash)), client_id, user_id, scopes_json, resource,
+                    expires_at, revoked_at, rotated_at, created_at
+               FROM oauth_refresh_tokens
+              WHERE workspace_id = ?1 AND revoked_at IS NULL
+              ORDER BY created_at DESC
+              LIMIT 100",
+        )
+        .map_err(from_db)?;
+    let rows = stmt
+        .query_map(params![workspace_id], |r| {
+            Ok(RefreshTokenSummary {
+                token_id: r.get(0)?,
+                client_id: r.get(1)?,
+                user_id: r.get(2)?,
+                scopes: scopes_parse(&r.get::<_, String>(3)?),
+                resource: r.get(4)?,
+                expires_at: r.get(5)?,
+                revoked_at: r.get(6)?,
+                rotated_at: r.get(7)?,
+                created_at: r.get(8)?,
+            })
+        })
+        .map_err(from_db)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(from_db)?);
+    }
+    Ok(out)
+}
+
+pub fn revoke_refresh_token_by_id(
+    conn: &Connection,
+    workspace_id: &str,
+    token_id_hex: &str,
+    now: i64,
+) -> Result<bool, AuthError> {
+    let trimmed = token_id_hex.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(false);
+    }
+    let n = conn
+        .execute(
+            "UPDATE oauth_refresh_tokens SET revoked_at = ?3
+              WHERE lower(hex(token_hash)) = lower(?1) AND workspace_id = ?2 AND revoked_at IS NULL",
+            params![trimmed, workspace_id, now],
+        )
+        .map_err(from_db)?;
+    Ok(n > 0)
 }
 
 pub fn revoke_refresh_token(
@@ -1309,6 +1718,7 @@ mod tests {
             pkce_required: true,
             jwks_cache_ttl_ms: 600_000,
             introspection: false,
+            access_token_ttl_secs: None,
             updated_at: 0,
         };
         upsert_oauth_config(&c, &cfg, 5).unwrap();
@@ -1339,6 +1749,300 @@ mod tests {
             Some("none")
         );
         assert!(workspace_auth_mode(&c, "does-not-exist").unwrap().is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn aud21_refresh_token_peek_atomic_rotate_grace_window_and_revoke_by_id() {
+        let (dir, c) = conn();
+        c.execute(
+            "INSERT INTO users (id, username, display_name, password_hash, created_at, updated_at) VALUES (1, 'admin', 'Admin', 'hash', 1, 1)",
+            [],
+        )
+        .unwrap();
+        let scopes = vec!["tools:read".to_string()];
+        let t0 = 1_000_000i64;
+        store_refresh_token(
+            &c,
+            &NewRefreshToken {
+                raw_token: "rt-1",
+                workspace_id: dev_ws(),
+                client_id: "cli-1",
+                user_id: 1,
+                scopes: &scopes,
+                resource: Some("https://mcp.example/mcp"),
+                expires_at: t0 + DEFAULT_OAUTH_REFRESH_TTL_MS,
+                now: t0,
+                pepper: PEPPER,
+            },
+        )
+        .unwrap();
+
+        // Peek is read-only and keeps rt-1 active
+        assert!(matches!(
+            peek_refresh_token(&c, dev_ws(), "rt-1", t0 + 100, PEPPER).unwrap(),
+            RefreshTokenLookup::Active(_)
+        ));
+        assert!(matches!(
+            peek_refresh_token(&c, dev_ws(), "rt-1", t0 + 200, PEPPER).unwrap(),
+            RefreshTokenLookup::Active(_)
+        ));
+
+        // Atomic rotate rt-1 -> rt-2
+        let rot = rotate_refresh_token_atomic(
+            &c,
+            dev_ws(),
+            "rt-1",
+            &NewRefreshToken {
+                raw_token: "rt-2",
+                workspace_id: dev_ws(),
+                client_id: "cli-1",
+                user_id: 1,
+                scopes: &scopes,
+                resource: Some("https://mcp.example/mcp"),
+                expires_at: t0 + 500 + DEFAULT_OAUTH_REFRESH_TTL_MS,
+                now: t0 + 500,
+                pepper: PEPPER,
+            },
+        )
+        .unwrap();
+        assert!(matches!(rot, RefreshTokenLookup::Active(_)));
+
+        // Concurrent request with rt-1 within grace window returns GraceConflict WITHOUT revoking rt-2
+        let grace = rotate_refresh_token_atomic(
+            &c,
+            dev_ws(),
+            "rt-1",
+            &NewRefreshToken {
+                raw_token: "rt-3",
+                workspace_id: dev_ws(),
+                client_id: "cli-1",
+                user_id: 1,
+                scopes: &scopes,
+                resource: Some("https://mcp.example/mcp"),
+                expires_at: t0 + 5_000 + DEFAULT_OAUTH_REFRESH_TTL_MS,
+                now: t0 + 5_000,
+                pepper: PEPPER,
+            },
+        )
+        .unwrap();
+        assert!(matches!(grace, RefreshTokenLookup::GraceConflict));
+        assert!(matches!(
+            peek_refresh_token(&c, dev_ws(), "rt-2", t0 + 6_000, PEPPER).unwrap(),
+            RefreshTokenLookup::Active(_)
+        ));
+
+        // List & revoke by id
+        let active = list_refresh_tokens(&c, dev_ws()).unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].client_id, "cli-1");
+        assert!(revoke_refresh_token_by_id(&c, dev_ws(), &active[0].token_id, t0 + 7_000).unwrap());
+        assert!(list_refresh_tokens(&c, dev_ws()).unwrap().is_empty());
+
+        // Replay of rt-1 outside grace window revokes any newly issued active token in same family
+        store_refresh_token(
+            &c,
+            &NewRefreshToken {
+                raw_token: "rt-4",
+                workspace_id: dev_ws(),
+                client_id: "cli-1",
+                user_id: 1,
+                scopes: &scopes,
+                resource: Some("https://mcp.example/mcp"),
+                expires_at: t0 + 100_000 + DEFAULT_OAUTH_REFRESH_TTL_MS,
+                now: t0 + 10_000,
+                pepper: PEPPER,
+            },
+        )
+        .unwrap();
+        let replay = rotate_refresh_token_atomic(
+            &c,
+            dev_ws(),
+            "rt-1",
+            &NewRefreshToken {
+                raw_token: "rt-5",
+                workspace_id: dev_ws(),
+                client_id: "cli-1",
+                user_id: 1,
+                scopes: &scopes,
+                resource: Some("https://mcp.example/mcp"),
+                expires_at: t0 + 200_000 + DEFAULT_OAUTH_REFRESH_TTL_MS,
+                now: t0 + 500 + REFRESH_GRACE_WINDOW_MS + 1_000,
+                pepper: PEPPER,
+            },
+        )
+        .unwrap();
+        assert!(matches!(replay, RefreshTokenLookup::ReplayRevoked));
+        assert!(list_refresh_tokens(&c, dev_ws()).unwrap().is_empty());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn f26_auth_code_peek_grace_replay_and_dcr_pruning() {
+        let (dir, c) = conn();
+        c.execute(
+            "INSERT INTO users (id, username, display_name, password_hash, created_at, updated_at) VALUES (1, 'admin', 'Admin', 'hash', 1, 1)",
+            [],
+        )
+        .unwrap();
+        let scopes = vec!["tools:read".to_string()];
+        let t0 = 5_000_000i64;
+        let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+
+        // 1. peek_auth_code is read-only and leaves the code active
+        store_auth_code(
+            &c,
+            &NewAuthCode {
+                raw_code: "code-1",
+                workspace_id: dev_ws(),
+                client_id: "cli-a",
+                user_id: 1,
+                redirect_uri: "https://client.example/cb",
+                code_challenge: challenge,
+                code_challenge_method: "S256",
+                scopes: &scopes,
+                resource: Some("https://mcp.example/mcp"),
+                expires_at: t0 + 600_000,
+                now: t0,
+                pepper: PEPPER,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            peek_auth_code(&c, dev_ws(), "code-1", t0 + 100, PEPPER).unwrap(),
+            AuthCodeLookup::Active(_)
+        ));
+        assert!(
+            consume_auth_code(&c, dev_ws(), "code-1", t0 + 200, PEPPER)
+                .unwrap()
+                .is_some()
+        );
+
+        // Store an active refresh token for cli-a
+        store_refresh_token(
+            &c,
+            &NewRefreshToken {
+                raw_token: "rt-cli-a",
+                workspace_id: dev_ws(),
+                client_id: "cli-a",
+                user_id: 1,
+                scopes: &scopes,
+                resource: Some("https://mcp.example/mcp"),
+                expires_at: t0 + DEFAULT_OAUTH_REFRESH_TTL_MS,
+                now: t0 + 200,
+                pepper: PEPPER,
+            },
+        )
+        .unwrap();
+
+        // 2. Replay within REFRESH_GRACE_WINDOW_MS returns GraceConflict and keeps rt-cli-a alive
+        assert!(matches!(
+            peek_auth_code(&c, dev_ws(), "code-1", t0 + 1_000, PEPPER).unwrap(),
+            AuthCodeLookup::GraceConflict
+        ));
+        assert!(
+            consume_auth_code(&c, dev_ws(), "code-1", t0 + 1_000, PEPPER)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(list_refresh_tokens(&c, dev_ws()).unwrap().len(), 1);
+
+        // 3. Replay outside REFRESH_GRACE_WINDOW_MS returns ReplayRevoked and revokes rt-cli-a
+        let after_grace = t0 + 200 + REFRESH_GRACE_WINDOW_MS + 1;
+        assert!(matches!(
+            peek_auth_code(&c, dev_ws(), "code-1", after_grace, PEPPER).unwrap(),
+            AuthCodeLookup::ReplayRevoked
+        ));
+        assert!(
+            consume_auth_code(&c, dev_ws(), "code-1", after_grace, PEPPER)
+                .unwrap()
+                .is_none()
+        );
+        assert!(list_refresh_tokens(&c, dev_ws()).unwrap().is_empty());
+
+        // 4. DCR pruning deletes oldest idle tokenless clients, preserves recent or token-holding ones
+        let idle_ms = 7 * 24 * 60 * 60 * 1000i64;
+        let old_ts = t0 - idle_ms - 1_000;
+        let d1 = create_dynamic_client(
+            &c,
+            &NewDynamicOAuthClient {
+                workspace_id: dev_ws(),
+                client_name: "Old Idle No-Token",
+                redirect_uris: &["https://c1.example/cb".into()],
+                grant_types: &["authorization_code".into()],
+                response_types: &["code".into()],
+                token_endpoint_auth_method: "none",
+                client_secret_hash: None,
+                scopes: &scopes,
+                now: old_ts,
+            },
+        )
+        .unwrap();
+        let d2 = create_dynamic_client(
+            &c,
+            &NewDynamicOAuthClient {
+                workspace_id: dev_ws(),
+                client_name: "Old With Active RT",
+                redirect_uris: &["https://c2.example/cb".into()],
+                grant_types: &["authorization_code".into()],
+                response_types: &["code".into()],
+                token_endpoint_auth_method: "none",
+                client_secret_hash: None,
+                scopes: &scopes,
+                now: old_ts,
+            },
+        )
+        .unwrap();
+        store_refresh_token(
+            &c,
+            &NewRefreshToken {
+                raw_token: "rt-d2",
+                workspace_id: dev_ws(),
+                client_id: &d2.client_id,
+                user_id: 1,
+                scopes: &scopes,
+                resource: None,
+                expires_at: t0 + DEFAULT_OAUTH_REFRESH_TTL_MS,
+                now: t0,
+                pepper: PEPPER,
+            },
+        )
+        .unwrap();
+        let d3 = create_dynamic_client(
+            &c,
+            &NewDynamicOAuthClient {
+                workspace_id: dev_ws(),
+                client_name: "Recent No-Token",
+                redirect_uris: &["https://c3.example/cb".into()],
+                grant_types: &["authorization_code".into()],
+                response_types: &["code".into()],
+                token_endpoint_auth_method: "none",
+                client_secret_hash: None,
+                scopes: &scopes,
+                now: t0 - 1_000,
+            },
+        )
+        .unwrap();
+
+        let pruned = prune_dynamic_clients(&c, dev_ws(), t0, idle_ms, 16).unwrap();
+        assert_eq!(pruned, 1);
+        assert!(
+            get_dynamic_client(&c, dev_ws(), &d1.client_id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            get_dynamic_client(&c, dev_ws(), &d2.client_id)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            get_dynamic_client(&c, dev_ws(), &d3.client_id)
+                .unwrap()
+                .is_some()
+        );
+
         std::fs::remove_dir_all(&dir).ok();
     }
 }

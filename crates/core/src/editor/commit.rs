@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::buffer::{BufferStore, safe_relative};
+use super::diff::format_bytes_in_memory;
 use super::gate::{Begin, BlockedOp, QuiesceGate};
 use super::stitcher::{BlockEdit, StitchError, stitch, stitch_semantic};
 
@@ -139,6 +140,7 @@ pub struct CommitPipeline {
     root: PathBuf,
     gate: QuiesceGate,
     line_ending: LineEnding,
+    auto_format: bool,
 }
 
 impl CommitPipeline {
@@ -147,6 +149,7 @@ impl CommitPipeline {
             root: root.into(),
             gate: QuiesceGate::new(hold_timeout_ms),
             line_ending: LineEnding::Native,
+            auto_format: false,
         }
     }
 
@@ -155,8 +158,17 @@ impl CommitPipeline {
         self
     }
 
+    pub fn with_auto_format(mut self, enabled: bool) -> Self {
+        self.auto_format = enabled;
+        self
+    }
+
     pub fn set_line_ending(&mut self, mode: LineEnding) {
         self.line_ending = mode;
+    }
+
+    pub fn set_auto_format(&mut self, enabled: bool) {
+        self.auto_format = enabled;
     }
 
     pub fn line_ending(&self) -> LineEnding {
@@ -199,15 +211,22 @@ impl CommitPipeline {
         }
 
         let line_ending = self.line_ending;
+        let auto_format = self.auto_format;
         let stitched = (|| -> Result<Vec<u8>, CommitError> {
-            let stitched = match mcp_studio_ast_engine::AstLanguage::from_path(req.path) {
+            let detected_lang = mcp_studio_ast_engine::AstLanguage::from_path(req.path);
+            let stitched = match detected_lang {
                 Some(lang) => {
                     stitch_semantic(req.base_trunk, &req.committed_since_base, &req.edits, lang)?
                 }
                 None => stitch(req.base_trunk, &req.committed_since_base, &req.edits)?,
             };
             preflight(&stitched).map_err(CommitError::Preflight)?;
-            let final_bytes = normalize_line_endings(&stitched, req.base_trunk, line_ending);
+            let formatted = if auto_format {
+                format_bytes_in_memory(&stitched, detected_lang)
+            } else {
+                stitched
+            };
+            let final_bytes = normalize_line_endings(&formatted, req.base_trunk, line_ending);
             publish_atomic(&self.root, req.path, &final_bytes)?;
             Ok(final_bytes)
         })();

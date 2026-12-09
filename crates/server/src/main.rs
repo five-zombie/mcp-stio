@@ -69,6 +69,18 @@ fn main() {
         }
     };
 
+    match cfg.command {
+        config::CliCommand::InstallService => {
+            run_install_service(&cfg, &env);
+            return;
+        }
+        config::CliCommand::UninstallService => {
+            run_uninstall_service(&env);
+            return;
+        }
+        _ => {}
+    }
+
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -270,6 +282,14 @@ async fn run(cfg: config::Config, env: EnvLookup) {
                 started_at,
                 &logger,
             );
+            return;
+        }
+        config::CliCommand::InstallService => {
+            run_install_service(&cfg, &env);
+            return;
+        }
+        config::CliCommand::UninstallService => {
+            run_uninstall_service(&env);
             return;
         }
     }
@@ -1245,6 +1265,230 @@ fn format_setup_token_block(token: &str, color: bool) -> String {
     }
 }
 
+fn systemd_quote_arg(arg: &str) -> String {
+    if arg.is_empty()
+        || arg
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '$'))
+    {
+        let escaped = arg.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{escaped}\"")
+    } else {
+        arg.to_string()
+    }
+}
+
+fn render_systemd_user_unit(
+    bin_path: &std::path::Path,
+    cfg: &config::Config,
+    data_dir: &std::path::Path,
+) -> String {
+    let mut exec_parts = vec![
+        systemd_quote_arg(&bin_path.to_string_lossy()),
+        "--host".to_string(),
+        systemd_quote_arg(&cfg.control_plane_host),
+        "--port".to_string(),
+        cfg.control_plane_port.to_string(),
+        "--data-dir".to_string(),
+        systemd_quote_arg(&data_dir.to_string_lossy()),
+        "--log-level".to_string(),
+        cfg.log_level.label().to_string(),
+    ];
+    if cfg.control_plane_tls_mode != config::TlsMode::Off {
+        exec_parts.push("--tls-mode".to_string());
+        exec_parts.push(cfg.control_plane_tls_mode.label().to_string());
+        if let Some(cert) = &cfg.control_plane_tls_cert_file {
+            exec_parts.push("--tls-cert".to_string());
+            exec_parts.push(systemd_quote_arg(&cert.to_string_lossy()));
+        }
+        if let Some(key) = &cfg.control_plane_tls_key_file {
+            exec_parts.push("--tls-key".to_string());
+            exec_parts.push(systemd_quote_arg(&key.to_string_lossy()));
+        }
+    }
+    for dir in &cfg.trusted_dir_projects {
+        exec_parts.push("--trusted-dir".to_string());
+        exec_parts.push(systemd_quote_arg(&dir.to_string_lossy()));
+    }
+    let exec_start = exec_parts.join(" ");
+    format!(
+        "[Unit]
+         Description=MCP Studio Control Plane & Proxy Hub
+         After=network-online.target
+         Wants=network-online.target
+
+         [Service]
+         Type=simple
+         ExecStart={exec_start}
+         Restart=on-failure
+         RestartSec=2
+         LimitNOFILE=65536
+         NoNewPrivileges=true
+         PrivateTmp=true
+
+         [Install]
+         WantedBy=default.target
+"
+    )
+}
+
+fn resolve_home_dir(env: &EnvLookup) -> PathBuf {
+    match env.get("HOME").filter(|s| !s.trim().is_empty()) {
+        Some(h) => PathBuf::from(h),
+        None => {
+            eprintln!("mcp-studio: HOME environment variable is not set");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn run_install_service(cfg: &config::Config, env: &EnvLookup) {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (cfg, env);
+        eprintln!("mcp-studio: --install-service is only supported on Linux (systemd --user)");
+        std::process::exit(2);
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let home = resolve_home_dir(env);
+        let bin_dir = home.join(".local/bin");
+        let installed_bin = bin_dir.join("mcp-studio");
+        let unit_dir = home.join(".config/systemd/user");
+        let unit_file = unit_dir.join("mcp-studio.service");
+        let data_dir = cfg.resolve_data_dir(env);
+
+        let current_exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("mcp-studio: failed to locate current executable: {e}");
+                std::process::exit(2);
+            }
+        };
+
+        if let Err(e) = std::fs::create_dir_all(&bin_dir) {
+            eprintln!("mcp-studio: failed to create {}: {e}", bin_dir.display());
+            std::process::exit(2);
+        }
+        if let Err(e) = std::fs::create_dir_all(&unit_dir) {
+            eprintln!("mcp-studio: failed to create {}: {e}", unit_dir.display());
+            std::process::exit(2);
+        }
+        if let Err(e) = std::fs::create_dir_all(&data_dir) {
+            eprintln!("mcp-studio: failed to create {}: {e}", data_dir.display());
+            std::process::exit(2);
+        }
+
+        let same_exe = match (
+            std::fs::canonicalize(&current_exe),
+            std::fs::canonicalize(&installed_bin),
+        ) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => current_exe == installed_bin,
+        };
+        if !same_exe {
+            // Copy to a temporary sibling and atomically rename so an active systemd process is replaced cleanly.
+            let staged = bin_dir.join(format!(".mcp-studio.new.{}", std::process::id()));
+            if let Err(e) = std::fs::copy(&current_exe, &staged) {
+                eprintln!(
+                    "mcp-studio: failed to copy {} to {}: {e}",
+                    current_exe.display(),
+                    staged.display()
+                );
+                std::process::exit(2);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Err(e) =
+                    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
+                {
+                    let _ = std::fs::remove_file(&staged);
+                    eprintln!("mcp-studio: failed to set executable permissions: {e}");
+                    std::process::exit(2);
+                }
+            }
+            if let Err(e) = std::fs::rename(&staged, &installed_bin) {
+                let _ = std::fs::remove_file(&staged);
+                eprintln!(
+                    "mcp-studio: failed to install binary to {}: {e}",
+                    installed_bin.display()
+                );
+                std::process::exit(2);
+            }
+        }
+
+        let unit_body = render_systemd_user_unit(&installed_bin, cfg, &data_dir);
+        if let Err(e) = std::fs::write(&unit_file, unit_body) {
+            eprintln!("mcp-studio: failed to write {}: {e}", unit_file.display());
+            std::process::exit(2);
+        }
+
+        for args in [
+            vec!["--user", "daemon-reload"],
+            vec!["--user", "enable", "mcp-studio.service"],
+            vec!["--user", "restart", "mcp-studio.service"],
+        ] {
+            let status = std::process::Command::new("systemctl").args(&args).status();
+            match status {
+                Ok(s) if s.success() => {}
+                Ok(s) => {
+                    eprintln!(
+                        "mcp-studio: systemctl {} exited with status {s}",
+                        args.join(" ")
+                    );
+                    std::process::exit(2);
+                }
+                Err(e) => {
+                    eprintln!("mcp-studio: failed to execute systemctl: {e}");
+                    std::process::exit(2);
+                }
+            }
+        }
+
+        println!(
+            "Installed binary: {}
+Installed unit:   {}
+Data directory:   {}
+Listening on:     http://{}:{}",
+            installed_bin.display(),
+            unit_file.display(),
+            data_dir.display(),
+            cfg.control_plane_host,
+            cfg.control_plane_port,
+        );
+    }
+}
+
+fn run_uninstall_service(env: &EnvLookup) {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = env;
+        eprintln!("mcp-studio: --uninstall-service is only supported on Linux (systemd --user)");
+        std::process::exit(2);
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let home = resolve_home_dir(env);
+        let unit_file = home.join(".config/systemd/user/mcp-studio.service");
+        let _ = std::process::Command::new("systemctl")
+            .args(["--user", "disable", "--now", "mcp-studio.service"])
+            .status();
+        if unit_file.exists()
+            && let Err(e) = std::fs::remove_file(&unit_file)
+        {
+            eprintln!("mcp-studio: failed to remove {}: {e}", unit_file.display());
+            std::process::exit(2);
+        }
+        let _ = std::process::Command::new("systemctl")
+            .args(["--user", "daemon-reload"])
+            .status();
+        println!("Removed systemd user service: {}", unit_file.display());
+    }
+}
+
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1254,7 +1498,32 @@ fn now_ms() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::format_setup_token_block;
+    use super::{format_setup_token_block, render_systemd_user_unit, systemd_quote_arg};
+
+    #[test]
+    fn systemd_unit_renders_exec_start_and_trusted_dirs() {
+        let cfg = crate::config::Config {
+            control_plane_host: "127.0.0.1".into(),
+            control_plane_port: 8787,
+            trusted_dir_projects: vec![
+                std::path::PathBuf::from("/home/user/projects"),
+                std::path::PathBuf::from("/home/user/my projects"),
+            ],
+            ..Default::default()
+        };
+        let unit = render_systemd_user_unit(
+            std::path::Path::new("/home/user/.local/bin/mcp-studio"),
+            &cfg,
+            std::path::Path::new("/home/user/.local/share/mcp-studio"),
+        );
+        assert!(unit.contains("[Service]"));
+        assert!(unit.contains(
+            "ExecStart=/home/user/.local/bin/mcp-studio --host 127.0.0.1 --port 8787 --data-dir /home/user/.local/share/mcp-studio --log-level info --trusted-dir /home/user/projects --trusted-dir \"/home/user/my projects\""
+        ));
+        assert!(unit.contains("WantedBy=default.target"));
+        assert_eq!(systemd_quote_arg("plain"), "plain");
+        assert_eq!(systemd_quote_arg("with space"), "\"with space\"");
+    }
 
     #[test]
     fn setup_token_block_renders_aligned_box_and_token() {

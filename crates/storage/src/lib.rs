@@ -10,6 +10,7 @@
 pub mod accounts;
 pub mod auth;
 pub mod db;
+pub mod edit_provenance;
 pub mod mcp_sessions;
 pub mod memories;
 pub mod operations;

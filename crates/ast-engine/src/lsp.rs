@@ -8,11 +8,13 @@
 //! - Converts LSP 0-based `(line, character)` ranges into exact UTF-8 byte offsets
 //!   under the exact same `SymbolSource` contract as `TreeSitterSource`.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -23,7 +25,29 @@ use crate::symbol::{AstError, AstLanguage, Position, Range, Reference, Symbol, S
 use crate::treesitter::{TreeSitterSource, definition_name_range_in};
 
 const DEFAULT_LSP_TIMEOUT_MS: u64 = 2_500;
+const DEFAULT_LSP_IDLE_TTL_SECS: u64 = 120;
+const MAX_POOLED_LSP_SESSIONS: usize = 4;
 const MAX_LSP_FRAME_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct LspPoolKey {
+    project_dir: PathBuf,
+    lang: AstLanguage,
+    bin: PathBuf,
+    args: Vec<String>,
+}
+
+struct PooledLspEntry {
+    session: LspStdioSession,
+    last_used: Instant,
+    doc_versions: HashMap<String, i64>,
+    next_req_id: i64,
+}
+
+fn lsp_session_pool() -> &'static Mutex<HashMap<LspPoolKey, PooledLspEntry>> {
+    static POOL: OnceLock<Mutex<HashMap<LspPoolKey, PooledLspEntry>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 /// A single diagnostic reported by an LSP server (`textDocument/publishDiagnostics`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,14 +160,16 @@ impl LspSidecarSource {
         path_to_file_uri(&self.project_dir)
     }
 
-    /// Execute a bounded LSP session: `initialize` -> `initialized` -> `didOpen` ->
-    /// `method(params)` -> `shutdown` -> `exit`.
-    fn query_method(
+    /// Execute a bounded LSP request using a warm pooled session (reusing initialized
+    /// sidecar processes across calls and reaping idle sessions past TTL).
+    fn with_warm_session<T, F>(
         &self,
         source: &str,
-        method: &str,
-        params: Value,
-    ) -> Result<(Value, Vec<LspDiagnostic>), AstError> {
+        op: F,
+    ) -> Result<(T, Vec<LspDiagnostic>), AstError>
+    where
+        F: FnOnce(&mut LspStdioSession, i64, &str) -> Result<T, AstError>,
+    {
         let (bin, args) = self.resolve_command().ok_or_else(|| {
             AstError::ExternalUnavailable(format!(
                 "no LSP server binary available for {}",
@@ -151,47 +177,141 @@ impl LspSidecarSource {
             ))
         })?;
 
-        let mut session = LspStdioSession::spawn(&bin, &args, &self.project_dir, self.timeout)?;
-        let root_uri = self.root_uri();
-        let doc_uri = self.document_uri();
+        let key = LspPoolKey {
+            project_dir: self.project_dir.clone(),
+            lang: self.lang,
+            bin: bin.clone(),
+            args: args.clone(),
+        };
+        let idle_ttl = Duration::from_secs(DEFAULT_LSP_IDLE_TTL_SECS);
+        let mut pool = lsp_session_pool()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        let _init_res = session.request(
-            1,
-            "initialize",
-            json!({
-                "processId": std::process::id(),
-                "rootUri": root_uri,
-                "capabilities": {
-                    "textDocument": {
-                        "documentSymbol": {
-                            "hierarchicalDocumentSymbolSupport": true
-                        },
-                        "definition": {},
-                        "references": {},
-                        "publishDiagnostics": {}
+        // Reap any sessions that exceeded the idle TTL before reusing or spawning.
+        pool.retain(|_, entry| entry.last_used.elapsed() < idle_ttl);
+
+        let mut entry = if let Some(existing) = pool.remove(&key) {
+            existing
+        } else {
+            if pool.len() >= MAX_POOLED_LSP_SESSIONS
+                && let Some(oldest_key) = pool
+                    .iter()
+                    .min_by_key(|(_, e)| e.last_used)
+                    .map(|(k, _)| k.clone())
+            {
+                pool.remove(&oldest_key);
+            }
+            let mut session = LspStdioSession::spawn(&bin, &args, &self.project_dir, self.timeout)?;
+            let root_uri = self.root_uri();
+            let _init_res = session.request(
+                1,
+                "initialize",
+                json!({
+                    "processId": std::process::id(),
+                    "rootUri": root_uri,
+                    "capabilities": {
+                        "textDocument": {
+                            "documentSymbol": {
+                                "hierarchicalDocumentSymbolSupport": true
+                            },
+                            "definition": {},
+                            "references": {},
+                            "publishDiagnostics": {}
+                        }
                     }
-                }
-            }),
-        )?;
+                }),
+            )?;
+            session.notify("initialized", json!({}))?;
+            PooledLspEntry {
+                session,
+                last_used: Instant::now(),
+                doc_versions: HashMap::new(),
+                next_req_id: 2,
+            }
+        };
 
-        session.notify("initialized", json!({}))?;
-        session.notify(
-            "textDocument/didOpen",
-            json!({
-                "textDocument": {
-                    "uri": doc_uri,
-                    "languageId": lsp_language_id(self.lang),
-                    "version": 1,
-                    "text": source,
-                }
-            }),
-        )?;
+        entry.session.timeout = self.timeout;
+        entry.session.collected_diagnostics.clear();
+        let doc_uri = self.document_uri();
+        let next_ver = entry.doc_versions.get(&doc_uri).copied().unwrap_or(0) + 1;
+        entry.doc_versions.insert(doc_uri.clone(), next_ver);
 
-        let result = session.request(2, method, params)?;
-        let _ = session.request_best_effort(3, "shutdown", Value::Null);
-        let _ = session.notify("exit", Value::Null);
-        let diags = session.collected_diagnostics;
-        Ok((result, diags))
+        let sync_res = if next_ver == 1 {
+            entry.session.notify(
+                "textDocument/didOpen",
+                json!({
+                    "textDocument": {
+                        "uri": doc_uri,
+                        "languageId": lsp_language_id(self.lang),
+                        "version": next_ver,
+                        "text": source,
+                    }
+                }),
+            )
+        } else {
+            entry.session.notify(
+                "textDocument/didChange",
+                json!({
+                    "textDocument": {
+                        "uri": doc_uri,
+                        "version": next_ver,
+                    },
+                    "contentChanges": [{ "text": source }],
+                }),
+            )
+        };
+        if let Err(e) = sync_res {
+            let _ = entry
+                .session
+                .request_best_effort(entry.next_req_id, "shutdown", Value::Null);
+            let _ = entry.session.notify("exit", Value::Null);
+            return Err(e);
+        }
+
+        let req_id = entry.next_req_id;
+        entry.next_req_id = entry.next_req_id.saturating_add(1);
+        match op(&mut entry.session, req_id, &doc_uri) {
+            Ok(out) => {
+                let diags = std::mem::take(&mut entry.session.collected_diagnostics);
+                entry.last_used = Instant::now();
+                pool.insert(key, entry);
+                Ok((out, diags))
+            }
+            Err(e) => {
+                let _ =
+                    entry
+                        .session
+                        .request_best_effort(entry.next_req_id, "shutdown", Value::Null);
+                let _ = entry.session.notify("exit", Value::Null);
+                Err(e)
+            }
+        }
+    }
+
+    fn query_method(
+        &self,
+        source: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<(Value, Vec<LspDiagnostic>), AstError> {
+        self.with_warm_session(source, |session, req_id, _| {
+            session.request(req_id, method, params)
+        })
+    }
+
+    /// Push `source` as an in-memory document overlay (`didOpen` / `didChange`) and drain
+    /// published diagnostics within a short bounded window (for pre-commit diagnostic gating).
+    pub fn check_overlay_diagnostics(
+        &self,
+        source: &str,
+        wait_budget: Duration,
+    ) -> Result<Vec<LspDiagnostic>, AstError> {
+        let (_, diags) = self.with_warm_session(source, |session, _, doc_uri| {
+            session.drain_diagnostics_until(doc_uri, wait_budget);
+            Ok(())
+        })?;
+        Ok(diags)
     }
 
     /// Query `textDocument/documentSymbol` and also return any published diagnostics.
@@ -539,6 +659,32 @@ impl LspStdioSession {
         let res = self.request(id, method, params).ok();
         self.timeout = prev;
         res
+    }
+
+    fn drain_diagnostics_until(&mut self, target_uri: &str, budget: Duration) {
+        let deadline = Instant::now() + budget;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let Ok(frame) = self.rx.recv_timeout(deadline - now) else {
+                break;
+            };
+            let Ok(msg) = frame else {
+                break;
+            };
+            if msg.get("method").and_then(|m| m.as_str()) == Some("textDocument/publishDiagnostics")
+                && let Some(params) = msg.get("params")
+            {
+                let uri = params.get("uri").and_then(|u| u.as_str()).unwrap_or("");
+                self.collected_diagnostics
+                    .extend(parse_published_diagnostics(params));
+                if uri == target_uri {
+                    break;
+                }
+            }
+        }
     }
 }
 

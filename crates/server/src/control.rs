@@ -63,6 +63,7 @@ pub struct InstanceView {
     pub trusted_dir_projects: Vec<String>,
     pub trusted_proxy_cidrs: Vec<String>,
     pub tls_mode: String,
+    pub control_plane_public_origin: Option<String>,
     pub symbol_info_budget: usize,
     pub default_max_tool_answer_chars: usize,
     pub line_ending: String,
@@ -84,6 +85,10 @@ impl InstanceView {
                 .collect(),
             trusted_proxy_cidrs: cfg.control_plane_trusted_proxy_cidrs.clone(),
             tls_mode: cfg.control_plane_tls_mode.label().to_string(),
+            control_plane_public_origin: cfg
+                .control_plane_public_origin
+                .as_deref()
+                .and_then(|o| crate::config::normalize_public_origin(o).ok()),
             symbol_info_budget: cfg.symbol_info_budget,
             default_max_tool_answer_chars: cfg.default_max_tool_answer_chars,
             line_ending: cfg.line_ending.as_str().to_string(),
@@ -101,6 +106,7 @@ impl InstanceView {
             "trusted_dir_projects": self.trusted_dir_projects,
             "trusted_proxy_cidrs": self.trusted_proxy_cidrs,
             "tls_mode": self.tls_mode,
+            "control_plane_public_origin": self.control_plane_public_origin,
             "symbol_info_budget": self.symbol_info_budget,
             "default_max_tool_answer_chars": self.default_max_tool_answer_chars,
             "line_ending": self.line_ending,
@@ -599,6 +605,14 @@ pub fn router(state: SharedState) -> Router {
                 .delete(crate::proxy_hub_api::proxy_oauth_delete),
         )
         .route(
+            "/api/v1/proxies/{id}/oauth/refresh-tokens",
+            get(crate::proxy_hub_api::proxy_oauth_refresh_tokens_list),
+        )
+        .route(
+            "/api/v1/proxies/{id}/oauth/refresh-tokens/{token_id}",
+            delete(crate::proxy_hub_api::proxy_oauth_refresh_token_revoke),
+        )
+        .route(
             "/api/v1/proxies/{id}/requests",
             get(crate::proxy_hub_api::proxy_requests_list)
                 .delete(crate::proxy_hub_api::proxy_requests_clear),
@@ -640,6 +654,14 @@ pub fn router(state: SharedState) -> Router {
         .route(
             "/api/v1/workspaces/{id}/oauth",
             get(ws_oauth_get).put(ws_oauth_put),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/oauth/refresh-tokens",
+            get(ws_oauth_refresh_tokens_list),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/oauth/refresh-tokens/{token_id}",
+            delete(ws_oauth_refresh_token_revoke),
         )
         .route("/api/v1/workspaces/{id}/diagnostics", post(ws_diagnostics))
         .route("/api/v1/workspaces/{id}/snippets", get(ws_snippets))
@@ -804,12 +826,33 @@ fn request_is_https(
 
 fn host_matches(host: &str, inst: &InstanceView) -> bool {
     let port = inst.control_plane_port;
-    acceptable_hosts(effective_host(inst))
+    if acceptable_hosts(effective_host(inst))
         .into_iter()
         .any(|n| host == n || host == host_bracket(n) || host == host_port(n, port))
+    {
+        return true;
+    }
+    if let Some(ref pub_origin) = inst.control_plane_public_origin
+        && let Some((scheme, authority)) = pub_origin.split_once("://")
+    {
+        return host.eq_ignore_ascii_case(authority)
+            || (!authority.contains(':')
+                && ((scheme == "https"
+                    && host.eq_ignore_ascii_case(&format!("{authority}:443")))
+                    || (scheme == "http"
+                        && host.eq_ignore_ascii_case(&format!("{authority}:80")))));
+    }
+    false
 }
 
 fn origin_matches(origin: &str, inst: &InstanceView, is_https: bool) -> bool {
+    if let Some(ref pub_origin) = inst.control_plane_public_origin
+        && origin
+            .trim_end_matches('/')
+            .eq_ignore_ascii_case(pub_origin)
+    {
+        return true;
+    }
     let port = inst.control_plane_port;
     let scheme = if is_https { "https" } else { "http" };
     acceptable_hosts(effective_host(inst)).into_iter().any(|n| {
@@ -1490,7 +1533,7 @@ async fn ws_profile_get(
 ) -> Result<Response, ApiError> {
     let now = now_ms();
     let (_, _auth) = session_from(&state, &headers, now)?;
-    let (ws, user_profile, changes_since_audit) = {
+    let (ws, user_profile, changes_since_audit, profiling_skipped) = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
         let ws = mcp_studio_storage::workspaces::get(conn.conn(), &id)
             .map_err(|_| {
@@ -1508,7 +1551,16 @@ async fn ws_profile_get(
             .flatten();
         let changes =
             mcp_studio_storage::profile::get_workspace_audit_changes(conn.conn(), &id).unwrap_or(0);
-        (ws, user_profile, changes)
+        let skipped = mcp_studio_storage::profile::is_workspace_profiling_skipped(conn.conn(), &id)
+            .unwrap_or(false);
+        (ws, user_profile, changes, skipped)
+    };
+    let project_mode = if !ws.project_dir.trim().is_empty()
+        && crate::knowledges::is_brownfield_project(std::path::Path::new(&ws.project_dir))
+    {
+        "brownfield"
+    } else {
+        "greenfield"
     };
     let project_profile = if ws.project_dir.trim().is_empty() {
         None
@@ -1539,6 +1591,8 @@ async fn ws_profile_get(
     Ok(Json(json!({
         "data": {
             "workspace_id": id,
+            "project_mode": project_mode,
+            "profiling_skipped": profiling_skipped,
             "project_profile": project_profile,
             "configured": project_profile.is_some(),
             "compact_digest": compact_digest,
@@ -2964,6 +3018,10 @@ fn oauth_config_json(cfg: &token_repo::OAuthConfig) -> Value {
         "pkce_required": cfg.pkce_required,
         "jwks_cache_ttl_ms": cfg.jwks_cache_ttl_ms,
         "introspection": cfg.introspection,
+        "access_token_ttl_secs": cfg.access_token_ttl_secs,
+        "effective_access_token_ttl_secs": cfg
+            .access_token_ttl_secs
+            .unwrap_or(token_repo::DEFAULT_OAUTH_ACCESS_TTL_SECS),
         "updated_at": cfg.updated_at,
     })
 }
@@ -3308,8 +3366,11 @@ struct TokenCreateBody {
 }
 
 fn expires_at_from(now: i64, days: Option<i64>) -> Result<Option<i64>, ApiError> {
+    // AUD-20: blank/omitted expiry defaults to 1 year (365 days), never permanent NULL.
     match days {
-        None => Ok(None),
+        None => Ok(Some(now.saturating_add(
+            token_repo::DEFAULT_TOKEN_EXPIRY_DAYS.saturating_mul(86_400_000),
+        ))),
         Some(d) if d <= 0 => Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_config",
@@ -3476,6 +3537,8 @@ struct OAuthBody {
     jwks_cache_ttl_ms: Option<i64>,
     #[serde(default)]
     introspection: Option<bool>,
+    #[serde(default)]
+    access_token_ttl_secs: Option<i64>,
 }
 
 fn valid_url(u: &str) -> bool {
@@ -3544,6 +3607,15 @@ async fn ws_oauth_put(
             "jwks_cache_ttl_ms minimal 1000",
         ));
     }
+    if let Some(at_ttl) = body.access_token_ttl_secs
+        && at_ttl < 60
+    {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_config",
+            "access_token_ttl_secs must be >= 60",
+        ));
+    }
 
     let cfg = token_repo::OAuthConfig {
         workspace_id: id.clone(),
@@ -3555,6 +3627,7 @@ async fn ws_oauth_put(
         pkce_required: body.pkce_required.unwrap_or(true),
         jwks_cache_ttl_ms: ttl,
         introspection: body.introspection.unwrap_or(false),
+        access_token_ttl_secs: body.access_token_ttl_secs,
         updated_at: now,
     };
     {
@@ -3574,6 +3647,59 @@ async fn ws_oauth_put(
         );
     }
     Ok(Json(json!({ "data": oauth_config_json(&cfg) })).into_response())
+}
+
+async fn ws_oauth_refresh_tokens_list(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    session_from(&state, &headers, now)?;
+    workspace_or_404(&state, &id)?;
+    let list = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        token_repo::list_refresh_tokens(conn.conn(), &id).map_err(|e| map_auth_err(&state, &e))?
+    };
+    Ok(Json(json!({ "data": list })).into_response())
+}
+
+async fn ws_oauth_refresh_token_revoke(
+    State(state): State<SharedState>,
+    Path((id, token_id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+    workspace_or_404(&state, &id)?;
+    let revoked = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let ok = token_repo::revoke_refresh_token_by_id(conn.conn(), &id, &token_id, now)
+            .map_err(|e| map_auth_err(&state, &e))?;
+        if ok {
+            let uid_s = auth.user_id.to_string();
+            audit_conn_target(
+                &state.control.logger,
+                conn.conn(),
+                "user",
+                Some(&uid_s),
+                "workspace.oauth.refresh_token.revoke",
+                Some("workspace"),
+                Some(&id),
+                now,
+            );
+        }
+        ok
+    };
+    if !revoked {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "refresh token not found or already revoked",
+        ));
+    }
+    Ok(Json(json!({ "data": { "revoked": true } })).into_response())
 }
 
 async fn ws_diagnostics(
@@ -6328,5 +6454,64 @@ mod tests {
                 .iter()
                 .any(|m| m["method"] == "none" && m["applies_to"] == "local_only")
         );
+    }
+
+    #[tokio::test]
+    async fn f26_guard_admits_configured_public_origin() {
+        let cfg = crate::config::Config {
+            control_plane_public_origin: Some("https://studio.example.com".into()),
+            ..Default::default()
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "mcp-studio-cp-puborigin-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = mcp_studio_storage::db::Db::open(&dir.join("t.db")).unwrap();
+        mcp_studio_storage::db::migrate(&db, std::path::Path::new(""), std::path::Path::new(""), 1)
+            .unwrap();
+        let runtime = crate::tools::ToolRuntime::new(db, 60_000);
+        let state = crate::http::build_state(
+            &cfg,
+            "/tmp/mcp-studio-cp-puborigin",
+            runtime,
+            Some("tok-pub-1"),
+            Arc::new(Logger::new(crate::config::Level::Error)),
+        );
+        let app = router(state);
+
+        let allowed = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/setup/status")
+            .header("host", "studio.example.com")
+            .header("origin", "https://studio.example.com")
+            .body(Body::empty())
+            .unwrap();
+        let res_ok = app.clone().oneshot(allowed).await.unwrap();
+        assert_eq!(res_ok.status(), StatusCode::OK);
+
+        let foreign_host = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/setup/status")
+            .header("host", "evil.example.com")
+            .body(Body::empty())
+            .unwrap();
+        let res_bad_host = app.clone().oneshot(foreign_host).await.unwrap();
+        assert_eq!(res_bad_host.status(), StatusCode::FORBIDDEN);
+
+        let foreign_origin = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/setup/status")
+            .header("host", "studio.example.com")
+            .header("origin", "https://evil.example.com")
+            .body(Body::empty())
+            .unwrap();
+        let res_bad_orig = app.oneshot(foreign_origin).await.unwrap();
+        assert_eq!(res_bad_orig.status(), StatusCode::FORBIDDEN);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

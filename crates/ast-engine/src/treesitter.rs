@@ -1848,3 +1848,188 @@ fn extract_go_import_items(node: Node<'_>, source: &str) -> Vec<String> {
 fn extract_gdscript_import_items(raw: &str) -> Vec<String> {
     vec![raw.trim().to_string()]
 }
+
+// ------------------------------------------------------------------ skeleton / outline mode
+
+/// Render a Rust file skeleton: preserves imports, structs, enums, traits, impl headers,
+/// doc comments, and function signatures while pruning function bodies to `{ /* ... */ }`.
+pub fn render_skeleton(source: &str) -> Result<String, AstError> {
+    render_skeleton_in(source, AstLanguage::Rust)
+}
+
+/// Render a source file skeleton in `lang` (`Rust`, `TypeScript`, `Tsx`, `JavaScript`,
+/// `Python`, `Go`, `GdScript`) to cut ~70–85% of tokens during codebase exploration.
+pub fn render_skeleton_in(source: &str, lang: AstLanguage) -> Result<String, AstError> {
+    let tree = parse_in(source, lang)?;
+    let mut ranges: Vec<(usize, usize, &'static str)> = Vec::new();
+    collect_skeleton_body_ranges(tree.root_node(), lang, &mut ranges);
+    ranges.sort_by_key(|r| r.0);
+
+    // Merge overlapping/nested ranges (e.g. closures or inner helpers inside a pruned body).
+    let mut merged: Vec<(usize, usize, &'static str)> = Vec::with_capacity(ranges.len());
+    for (start, end, stub) in ranges {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+            continue;
+        }
+        merged.push((start, end, stub));
+    }
+
+    let mut out = String::with_capacity(source.len() / 2 + 64);
+    let mut cursor = 0usize;
+    for (start, end, stub) in merged {
+        if start >= cursor && end <= source.len() {
+            if let Some(slice) = source.get(cursor..start) {
+                out.push_str(slice);
+            }
+            if let Some(body_slice) = source.get(start..end)
+                && body_slice.starts_with('\n')
+            {
+                let indent_end = body_slice
+                    .find(|c: char| c != '\n' && c != '\r' && c != ' ' && c != '\t')
+                    .unwrap_or(body_slice.len());
+                out.push_str(&body_slice[..indent_end]);
+            }
+            out.push_str(stub);
+            cursor = end;
+        }
+    }
+    if let Some(tail) = source.get(cursor..) {
+        out.push_str(tail);
+    }
+    Ok(out)
+}
+
+fn collect_skeleton_body_ranges(
+    node: Node<'_>,
+    lang: AstLanguage,
+    out: &mut Vec<(usize, usize, &'static str)>,
+) {
+    let stub_opt = match lang {
+        AstLanguage::Rust if node.kind() == "function_item" => node
+            .child_by_field_name("body")
+            .map(|b| (b, "{ /* ... */ }")),
+        AstLanguage::Go if matches!(node.kind(), "function_declaration" | "method_declaration") => {
+            node.child_by_field_name("body")
+                .map(|b| (b, "{ /* ... */ }"))
+        }
+        AstLanguage::TypeScript | AstLanguage::Tsx | AstLanguage::JavaScript
+            if matches!(
+                node.kind(),
+                "function_declaration"
+                    | "generator_function_declaration"
+                    | "method_definition"
+                    | "arrow_function"
+                    | "function_expression"
+                    | "generator_function"
+            ) =>
+        {
+            node.child_by_field_name("body")
+                .filter(|b| b.kind() == "statement_block")
+                .map(|b| (b, "{ /* ... */ }"))
+        }
+        AstLanguage::Python if node.kind() == "function_definition" => {
+            node.child_by_field_name("body").map(|b| (b, "..."))
+        }
+        AstLanguage::GdScript
+            if matches!(
+                node.kind(),
+                "function_definition" | "constructor_definition"
+            ) =>
+        {
+            node.child_by_field_name("body").map(|b| (b, "pass"))
+        }
+        _ => None,
+    };
+
+    if let Some((body, stub)) = stub_opt {
+        out.push((body.start_byte(), body.end_byte(), stub));
+        return;
+    }
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_skeleton_body_ranges(child, lang, out);
+    }
+}
+
+#[cfg(test)]
+mod skeleton_tests {
+    use super::*;
+
+    #[test]
+    fn renders_rust_skeleton_preserving_signatures_and_types() {
+        let src = r#"use std::collections::HashMap;
+
+/// Doc comment preserved.
+pub struct Service {
+    pub count: usize,
+}
+
+impl Service {
+    pub fn compute(&self, x: i32) -> i32 {
+        let mut acc = x * 2;
+        for i in 0..10 {
+            acc += i;
+        }
+        acc
+    }
+}
+"#;
+        let skel = render_skeleton_in(src, AstLanguage::Rust).unwrap();
+        assert!(skel.contains("use std::collections::HashMap;"));
+        assert!(skel.contains("/// Doc comment preserved."));
+        assert!(skel.contains("pub struct Service"));
+        assert!(skel.contains("pub fn compute(&self, x: i32) -> i32 { /* ... */ }"));
+        assert!(!skel.contains("let mut acc"));
+    }
+
+    #[test]
+    fn renders_ts_go_python_and_gdscript_skeletons() {
+        let ts = "export class Api {
+  async fetch(id: string): Promise<number> {
+    return id.length;
+  }
+}
+";
+        let ts_skel = render_skeleton_in(ts, AstLanguage::TypeScript).unwrap();
+        assert!(ts_skel.contains("async fetch(id: string): Promise<number> { /* ... */ }"));
+        assert!(!ts_skel.contains("return id.length"));
+
+        let go = "package main
+
+func Add(a, b int) int {
+	return a + b
+}
+";
+        let go_skel = render_skeleton_in(go, AstLanguage::Go).unwrap();
+        assert!(go_skel.contains("func Add(a, b int) int { /* ... */ }"));
+        assert!(!go_skel.contains("return a + b"));
+
+        let py = "class Worker:
+    def run(self, x: int) -> int:
+        y = x + 1
+        return y
+";
+        let py_skel = render_skeleton_in(py, AstLanguage::Python).unwrap();
+        assert!(py_skel.contains(
+            "def run(self, x: int) -> int:
+        ..."
+        ));
+        assert!(!py_skel.contains("y = x + 1"));
+
+        let gd = "class_name Player
+
+func _ready() -> void:
+	print('hi')
+";
+        let gd_skel = render_skeleton_in(gd, AstLanguage::GdScript).unwrap();
+        assert!(gd_skel.contains(
+            "func _ready() -> void:
+	pass"
+        ));
+        assert!(!gd_skel.contains("print('hi')"));
+    }
+}

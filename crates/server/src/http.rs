@@ -334,9 +334,12 @@ pub fn mcp_router_for_workspace(workspace_id: String, max_body: usize) -> Router
     let ws_oidc_meta_mcp = workspace_id.clone();
     let ws_jwks = workspace_id.clone();
     let ws_register = workspace_id.clone();
+    let ws_register_opt = workspace_id.clone();
     let ws_auth_get = workspace_id.clone();
     let ws_token = workspace_id.clone();
+    let ws_token_opt = workspace_id.clone();
     let ws_revoke = workspace_id.clone();
+    let ws_revoke_opt = workspace_id.clone();
     let ws_root = workspace_id.clone();
     let ws_health = workspace_id.clone();
     let ws_healthz = workspace_id.clone();
@@ -406,149 +409,74 @@ pub fn mcp_router_for_workspace(workspace_id: String, max_body: usize) -> Router
         )
         .route(
             "/.well-known/oauth-protected-resource",
-            get(move |state: State<SharedState>| {
-                let ws = ws_meta.clone();
-                async move {
-                    let st = state.0.clone();
-                    let resp = protected_resource_for(state, ws.clone()).await;
-                    log_mcp_route(
-                        &st,
-                        &ws,
-                        "GET",
-                        "/.well-known/oauth-protected-resource",
-                        resp.status(),
-                        "",
-                    );
-                    resp
-                }
-            }),
+            oauth_get_route(
+                ws_meta,
+                "/.well-known/oauth-protected-resource",
+                protected_resource_for,
+            ),
         )
         .route(
             "/.well-known/oauth-protected-resource/mcp",
-            get(move |state: State<SharedState>| {
-                let ws = ws_meta_mcp.clone();
-                async move {
-                    let st = state.0.clone();
-                    let resp = protected_resource_for(state, ws.clone()).await;
-                    log_mcp_route(
-                        &st,
-                        &ws,
-                        "GET",
-                        "/.well-known/oauth-protected-resource/mcp",
-                        resp.status(),
-                        "",
-                    );
-                    resp
-                }
-            }),
+            oauth_get_route(
+                ws_meta_mcp,
+                "/.well-known/oauth-protected-resource/mcp",
+                protected_resource_for,
+            ),
         )
         .route(
             "/.well-known/oauth-authorization-server",
-            get(move |state: State<SharedState>| {
-                let ws = ws_as_meta.clone();
-                async move {
-                    let st = state.0.clone();
-                    let resp =
-                        crate::oauth_provider::authorization_server_metadata(state, ws.clone())
-                            .await;
-                    log_mcp_route(
-                        &st,
-                        &ws,
-                        "GET",
-                        "/.well-known/oauth-authorization-server",
-                        resp.status(),
-                        "",
-                    );
-                    resp
-                }
-            }),
+            oauth_get_route(
+                ws_as_meta,
+                "/.well-known/oauth-authorization-server",
+                crate::oauth_provider::authorization_server_metadata,
+            ),
         )
         .route(
             "/.well-known/oauth-authorization-server/mcp",
-            get(move |state: State<SharedState>| {
-                let ws = ws_as_meta_mcp.clone();
-                async move {
-                    let st = state.0.clone();
-                    let resp =
-                        crate::oauth_provider::authorization_server_metadata(state, ws.clone())
-                            .await;
-                    log_mcp_route(
-                        &st,
-                        &ws,
-                        "GET",
-                        "/.well-known/oauth-authorization-server/mcp",
-                        resp.status(),
-                        "",
-                    );
-                    resp
-                }
-            }),
+            oauth_get_route(
+                ws_as_meta_mcp,
+                "/.well-known/oauth-authorization-server/mcp",
+                crate::oauth_provider::authorization_server_metadata,
+            ),
         )
         .route(
             "/.well-known/openid-configuration",
-            get(move |state: State<SharedState>| {
-                let ws = ws_oidc_meta.clone();
-                async move {
-                    let st = state.0.clone();
-                    let resp =
-                        crate::oauth_provider::authorization_server_metadata(state, ws.clone())
-                            .await;
-                    log_mcp_route(
-                        &st,
-                        &ws,
-                        "GET",
-                        "/.well-known/openid-configuration",
-                        resp.status(),
-                        "",
-                    );
-                    resp
-                }
-            }),
+            oauth_get_route(
+                ws_oidc_meta,
+                "/.well-known/openid-configuration",
+                crate::oauth_provider::authorization_server_metadata,
+            ),
         )
         .route(
             "/.well-known/openid-configuration/mcp",
-            get(move |state: State<SharedState>| {
-                let ws = ws_oidc_meta_mcp.clone();
-                async move {
-                    let st = state.0.clone();
-                    let resp =
-                        crate::oauth_provider::authorization_server_metadata(state, ws.clone())
-                            .await;
-                    log_mcp_route(
-                        &st,
-                        &ws,
-                        "GET",
-                        "/.well-known/openid-configuration/mcp",
-                        resp.status(),
-                        "",
-                    );
-                    resp
-                }
-            }),
+            oauth_get_route(
+                ws_oidc_meta_mcp,
+                "/.well-known/openid-configuration/mcp",
+                crate::oauth_provider::authorization_server_metadata,
+            ),
         )
         .route(
             "/.well-known/jwks.json",
-            get(move |state: State<SharedState>| {
-                let ws = ws_jwks.clone();
-                async move {
-                    let st = state.0.clone();
-                    let resp = crate::oauth_provider::jwks_endpoint(state, ws.clone()).await;
-                    log_mcp_route(&st, &ws, "GET", "/.well-known/jwks.json", resp.status(), "");
-                    resp
-                }
-            }),
+            oauth_get_route(
+                ws_jwks,
+                "/.well-known/jwks.json",
+                crate::oauth_provider::jwks_endpoint,
+            ),
         )
         .route(
             "/oauth/register",
-            post(move |state: State<SharedState>, body| {
+            post(move |state: State<SharedState>, headers: HeaderMap, body| {
                 let ws = ws_register.clone();
                 async move {
-                    let st = state.0.clone();
-                    let resp =
-                        crate::oauth_provider::register_client(state, ws.clone(), body).await;
-                    log_mcp_route(&st, &ws, "POST", "/oauth/register", resp.status(), "");
-                    resp
+                    with_oauth_cors(state, ws, headers, "POST", "/oauth/register", |s, w| {
+                        crate::oauth_provider::register_client(s, w, body)
+                    })
+                    .await
                 }
+            })
+            .options(move |state: State<SharedState>, headers: HeaderMap| {
+                let ws = ws_register_opt.clone();
+                async move { oauth_options_for(state, ws, headers, "/oauth/register").await }
             }),
         )
         .route(
@@ -565,29 +493,35 @@ pub fn mcp_router_for_workspace(workspace_id: String, max_body: usize) -> Router
         )
         .route(
             "/oauth/token",
-            post(move |state: State<SharedState>, headers, body| {
+            post(move |state: State<SharedState>, headers: HeaderMap, body| {
                 let ws = ws_token.clone();
                 async move {
-                    let st = state.0.clone();
-                    let resp =
-                        crate::oauth_provider::token_endpoint(state, ws.clone(), headers, body)
-                            .await;
-                    log_mcp_route(&st, &ws, "POST", "/oauth/token", resp.status(), "");
-                    resp
+                    let h2 = headers.clone();
+                    with_oauth_cors(state, ws, headers, "POST", "/oauth/token", move |s, w| {
+                        crate::oauth_provider::token_endpoint(s, w, h2, body)
+                    })
+                    .await
                 }
+            })
+            .options(move |state: State<SharedState>, headers: HeaderMap| {
+                let ws = ws_token_opt.clone();
+                async move { oauth_options_for(state, ws, headers, "/oauth/token").await }
             }),
         )
         .route(
             "/oauth/revoke",
-            post(move |state: State<SharedState>, body| {
+            post(move |state: State<SharedState>, headers: HeaderMap, body| {
                 let ws = ws_revoke.clone();
                 async move {
-                    let st = state.0.clone();
-                    let resp =
-                        crate::oauth_provider::revoke_endpoint(state, ws.clone(), body).await;
-                    log_mcp_route(&st, &ws, "POST", "/oauth/revoke", resp.status(), "");
-                    resp
+                    with_oauth_cors(state, ws, headers, "POST", "/oauth/revoke", |s, w| {
+                        crate::oauth_provider::revoke_endpoint(s, w, body)
+                    })
+                    .await
                 }
+            })
+            .options(move |state: State<SharedState>, headers: HeaderMap| {
+                let ws = ws_revoke_opt.clone();
+                async move { oauth_options_for(state, ws, headers, "/oauth/revoke").await }
             }),
         )
         // Hard transport cap at max_body + 1 so Axum rejects multi-MiB floods early while
@@ -689,6 +623,77 @@ async fn mcp_options_for(
         .body(Body::empty())
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     apply_response_headers(resp, &decision.headers)
+}
+
+async fn oauth_options_for(
+    state: State<SharedState>,
+    workspace_id: String,
+    headers: HeaderMap,
+    path: &'static str,
+) -> Response {
+    let st = state.0.clone();
+    let resp = mcp_options_for(state, workspace_id.clone(), headers).await;
+    log_mcp_route(&st, &workspace_id, "OPTIONS", path, resp.status(), "");
+    resp
+}
+
+async fn with_oauth_cors<F, Fut>(
+    state: State<SharedState>,
+    workspace_id: String,
+    headers: HeaderMap,
+    method: &str,
+    path: &str,
+    handler: F,
+) -> Response
+where
+    F: FnOnce(State<SharedState>, String) -> Fut,
+    Fut: std::future::Future<Output = Response>,
+{
+    let cors_decision = evaluate_workspace_cors(&state.runtime, &workspace_id, &headers, false);
+    if headers.contains_key("origin") && !cors_decision.allowed {
+        let resp = (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": { "code": "cors_denied", "message": "origin not allowed by the workspace CORS policy" }
+            })),
+        )
+            .into_response();
+        log_mcp_route(
+            &state.0,
+            &workspace_id,
+            method,
+            path,
+            resp.status(),
+            "cors_denied",
+        );
+        return apply_response_headers(resp, &cors_decision.headers);
+    }
+    let st = state.0.clone();
+    let resp = handler(state, workspace_id.clone()).await;
+    log_mcp_route(&st, &workspace_id, method, path, resp.status(), "");
+    apply_response_headers(resp, &cors_decision.headers)
+}
+
+fn oauth_get_route<F, Fut>(
+    ws: String,
+    path: &'static str,
+    handler: F,
+) -> axum::routing::MethodRouter<SharedState>
+where
+    F: Fn(State<SharedState>, String) -> Fut + Clone + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Response> + Send + 'static,
+{
+    let ws_get = ws.clone();
+    let ws_opt = ws;
+    get(move |state: State<SharedState>, headers: HeaderMap| {
+        let ws = ws_get.clone();
+        let h = handler.clone();
+        async move { with_oauth_cors(state, ws, headers, "GET", path, h).await }
+    })
+    .options(move |state: State<SharedState>, headers: HeaderMap| {
+        let ws = ws_opt.clone();
+        async move { oauth_options_for(state, ws, headers, path).await }
+    })
 }
 
 fn evaluate_workspace_cors(
@@ -893,6 +898,25 @@ async fn mcp_post_for(
             });
         let negotiated = mcp::negotiate_protocol_version(requested_protocol.as_deref());
         let (name, title, ver, instr) = workspace_identity(&state.runtime, &principal.workspace_id);
+        if let BodySessionId::Uuid(ref uuid) = body_session {
+            if !is_active_persisted_session(&state, &principal.workspace_id, uuid, now) {
+                return apply_response_headers(
+                    to_response(mcp::HandleResult::error(
+                        400,
+                        parsed.req_id.as_ref(),
+                        -32602,
+                        &format!(
+                            "unknown or expired session_id '{uuid}'; pass session_id: null on your first tools/call to claim a server-issued session"
+                        ),
+                    )),
+                    &response_headers,
+                );
+            }
+            let agent_label = req_agent_id_header
+                .clone()
+                .unwrap_or_else(|| format!("session:{uuid}"));
+            maintain_body_uuid_session(&state, &principal.workspace_id, uuid, &agent_label, now);
+        }
         let init_res = mcp::initialize_with_identity(
             &state.sessions,
             &name,
@@ -904,32 +928,6 @@ async fn mcp_post_for(
             parsed.req_id.unwrap_or(serde_json::Value::Null),
             &binding,
         );
-        if let BodySessionId::Uuid(ref uuid) = body_session {
-            let agent_label = req_agent_id_header
-                .clone()
-                .unwrap_or_else(|| format!("session:{uuid}"));
-            let conn = mcp_studio_core::lock(&state.runtime.db);
-            if let Err(e) = mcp_studio_storage::mcp_sessions::upsert_session(
-                conn.conn(),
-                &principal.workspace_id,
-                uuid,
-                mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID,
-                Some(&agent_label),
-                negotiated,
-                mcp_studio_storage::mcp_sessions::BODY_UUID_SESSION_IDLE_MS,
-                now,
-            ) {
-                state.control.logger.warn(
-                    "upsert_session failed",
-                    &[crate::logging::field("error", &e.to_string())],
-                );
-            }
-            drop(conn);
-            state.control.publish_event(
-                "workspace.session_updated",
-                serde_json::json!({ "workspace_id": principal.workspace_id }).to_string(),
-            );
-        }
         log_mcp_route(
             &state,
             &workspace_id,
@@ -979,6 +977,19 @@ async fn mcp_post_for(
                 );
             }
             BodySessionId::Uuid(ref uuid) => {
+                if !is_active_persisted_session(&state, &principal.workspace_id, uuid, now) {
+                    return apply_response_headers(
+                        to_response(mcp::HandleResult::error(
+                            400,
+                            parsed.req_id.as_ref(),
+                            -32602,
+                            &format!(
+                                "unknown or expired session_id '{uuid}'; pass session_id: null on your first tools/call to claim a server-issued session"
+                            ),
+                        )),
+                        &response_headers,
+                    );
+                }
                 let agent_label = req_agent_id_header
                     .clone()
                     .unwrap_or_else(|| format!("session:{uuid}"));
@@ -1107,10 +1118,18 @@ async fn mcp_post_for(
             }
         }
         "tools/call" => {
-            // Enforce `session_id: string | null` on every tools/call so 1 agent conversation
-            // maps 1:1 to 1 persistent session in `mcp-studio` (even across stateless HTTP reconnects
-            // or multiple accounts sharing the same OAuth subject).
-            let (effective_session_id, newly_claimed) = match body_session {
+            // AUD-22: `session_id` in request body takes strict precedence (ignoring `Mcp-Session-Id`
+            // header when present). When `session_id` is `null`, reuse any persistent session already
+            // bound to the transport `Mcp-Session-Id` header before minting a new UUID so parallel
+            // turn-1 calls do not create duplicate sessions. Reject unknown/expired client-invented
+            // UUIDs, and defer DB upsert until after auth/scope/policy/quota/delegation checks pass.
+            let req_hdr_sid = headers
+                .get(mcp::SESSION_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let (resolved_existing_sid, replace_stale_header_binding) = match body_session {
                 BodySessionId::Missing => {
                     return apply_response_headers(
                         to_response(mcp::HandleResult::error(
@@ -1133,38 +1152,50 @@ async fn mcp_post_for(
                         &response_headers,
                     );
                 }
-                BodySessionId::Null => (mcp_studio_storage::mcp_sessions::new_uuid(), true),
-                BodySessionId::Uuid(uuid) => {
-                    let existed = {
-                        let conn = mcp_studio_core::lock(&state.runtime.db);
-                        mcp_studio_storage::mcp_sessions::get_session(
-                            conn.conn(),
+                BodySessionId::Null => {
+                    if let Some(ref hsid) = req_hdr_sid
+                        && let Some(bound_uuid) =
+                            state.sessions.peek_persistent_id(hsid, &binding, now)
+                    {
+                        if is_active_persisted_session(
+                            &state,
                             &principal.workspace_id,
-                            &uuid,
-                        )
-                        .ok()
-                        .flatten()
-                        .is_some()
-                    };
-                    (uuid, !existed)
+                            &bound_uuid,
+                            now,
+                        ) {
+                            (Some(bound_uuid), false)
+                        } else {
+                            (None, true)
+                        }
+                    } else {
+                        (None, false)
+                    }
+                }
+                BodySessionId::Uuid(uuid) => {
+                    if !is_active_persisted_session(&state, &principal.workspace_id, &uuid, now) {
+                        return apply_response_headers(
+                            to_response(mcp::HandleResult::error(
+                                400,
+                                parsed.req_id.as_ref(),
+                                -32602,
+                                &format!(
+                                    "unknown or expired session_id '{uuid}'; pass session_id: null on your first tools/call to claim a server-issued session"
+                                ),
+                            )),
+                            &response_headers,
+                        );
+                    }
+                    (Some(uuid), false)
                 }
             };
-            let effective_agent_id = req_agent_id_header
-                .clone()
-                .unwrap_or_else(|| format!("session:{effective_session_id}"));
-            maintain_body_uuid_session(
-                &state,
-                &principal.workspace_id,
-                &effective_session_id,
-                &effective_agent_id,
-                now,
-            );
-            if newly_claimed {
-                state.control.publish_event(
-                    "workspace.session_updated",
-                    serde_json::json!({ "workspace_id": principal.workspace_id }).to_string(),
-                );
-            }
+            let pre_auth_session_id = resolved_existing_sid.as_deref().unwrap_or("");
+            let effective_agent_id = req_agent_id_header.clone().unwrap_or_else(|| {
+                if pre_auth_session_id.is_empty() {
+                    "session:pending".to_string()
+                } else {
+                    format!("session:{pre_auth_session_id}")
+                }
+            });
 
             // Scope + tool allowlist/denylist are checked BEFORE queue / proxy.
             let called_name = tool_name(&body);
@@ -1264,12 +1295,14 @@ async fn mcp_post_for(
                         | "memory.delete"
                         | "memory.onboarding"
                 ) {
-                    let delegated = {
+                    let delegated = if pre_auth_session_id.is_empty() {
+                        false
+                    } else {
                         let conn = mcp_studio_core::lock(&state.runtime.db);
                         mcp_studio_storage::mcp_sessions::has_knowledge_write_delegate(
                             conn.conn(),
                             &principal.workspace_id,
-                            &effective_session_id,
+                            pre_auth_session_id,
                             now,
                         )
                         .unwrap_or(false)
@@ -1288,12 +1321,14 @@ async fn mcp_post_for(
                 }
                 // Per-session delegation gate for ticket creation/deletion/freeze & plan promotion.
                 if crate::tools::requires_ticket_create_delegation(name) {
-                    let delegated = {
+                    let delegated = if pre_auth_session_id.is_empty() {
+                        false
+                    } else {
                         let conn = mcp_studio_core::lock(&state.runtime.db);
                         mcp_studio_storage::mcp_sessions::has_ticket_create_delegate(
                             conn.conn(),
                             &principal.workspace_id,
-                            &effective_session_id,
+                            pre_auth_session_id,
                             now,
                         )
                         .unwrap_or(false)
@@ -1316,7 +1351,7 @@ async fn mcp_post_for(
                         &state,
                         &principal,
                         &effective_agent_id,
-                        &effective_session_id,
+                        pre_auth_session_id,
                         now,
                         &body,
                     )
@@ -1348,7 +1383,41 @@ async fn mcp_post_for(
                     }
                 }
             }
-            let agent_id = effective_agent_id.clone();
+            let (effective_session_id, newly_claimed) = match resolved_existing_sid {
+                Some(sid) => (sid, false),
+                None => {
+                    let candidate = mcp_studio_storage::mcp_sessions::new_uuid();
+                    if let Some(ref hsid) = req_hdr_sid
+                        && let Some((bound, newly_bound)) = state.sessions.bind_persistent_id(
+                            hsid,
+                            &binding,
+                            now,
+                            candidate.clone(),
+                            replace_stale_header_binding,
+                        )
+                    {
+                        (bound, newly_bound)
+                    } else {
+                        (candidate, true)
+                    }
+                }
+            };
+            let agent_id = req_agent_id_header
+                .clone()
+                .unwrap_or_else(|| format!("session:{effective_session_id}"));
+            maintain_body_uuid_session(
+                &state,
+                &principal.workspace_id,
+                &effective_session_id,
+                &agent_id,
+                now,
+            );
+            if newly_claimed {
+                state.control.publish_event(
+                    "workspace.session_updated",
+                    serde_json::json!({ "workspace_id": principal.workspace_id }).to_string(),
+                );
+            }
             let call_started = std::time::Instant::now();
             let before_saved = {
                 let m = state.runtime.metrics_for(&principal.workspace_id);
@@ -1422,19 +1491,39 @@ async fn mcp_post_for(
                                     dur_ms,
                                     now_ms(),
                                 );
-                                to_response(mcp::HandleResult::error(
-                                    200,
-                                    parsed.req_id.as_ref(),
-                                    -32000,
-                                    &msg,
-                                ))
+                                to_response(mcp::HandleResult {
+                                    status: 200,
+                                    body: serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": parsed.req_id.clone().unwrap_or(serde_json::Value::Null),
+                                        "error": {
+                                            "code": -32000,
+                                            "message": msg,
+                                            "data": {
+                                                "code": e.code,
+                                                "session_id": effective_session_id,
+                                            }
+                                        }
+                                    }),
+                                    session_id: None,
+                                })
                             }
-                            Err(_) => to_response(mcp::HandleResult::error(
-                                200,
-                                parsed.req_id.as_ref(),
-                                -32603,
-                                "upstream proxy worker failed",
-                            )),
+                            Err(_) => to_response(mcp::HandleResult {
+                                status: 200,
+                                body: serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": parsed.req_id.clone().unwrap_or(serde_json::Value::Null),
+                                    "error": {
+                                        "code": -32603,
+                                        "message": "upstream proxy worker failed",
+                                        "data": {
+                                            "code": "upstream_worker_failed",
+                                            "session_id": effective_session_id,
+                                        }
+                                    }
+                                }),
+                                session_id: None,
+                            }),
                         }
                     } else {
                         let res = tools::call_agent_in_workspace_with_session(
@@ -1535,6 +1624,19 @@ async fn mcp_post_for(
         &format!("rpc={}", parsed.method),
     );
     apply_response_headers(resp, &response_headers)
+}
+
+fn is_active_persisted_session(
+    state: &AppState,
+    workspace_id: &str,
+    session_id: &str,
+    now: i64,
+) -> bool {
+    let conn = mcp_studio_core::lock(&state.runtime.db);
+    mcp_studio_storage::mcp_sessions::get_session(conn.conn(), workspace_id, session_id)
+        .ok()
+        .flatten()
+        .is_some_and(|rec| rec.expires_at > now)
 }
 
 fn maintain_body_uuid_session(
@@ -1908,7 +2010,9 @@ fn check_batch_steps_auth(
                 | "memory.delete"
                 | "memory.onboarding"
         ) {
-            let delegated = {
+            let delegated = if effective_session_id.is_empty() {
+                false
+            } else {
                 let conn = mcp_studio_core::lock(&state.runtime.db);
                 mcp_studio_storage::mcp_sessions::has_knowledge_write_delegate(
                     conn.conn(),
@@ -1928,7 +2032,9 @@ fn check_batch_steps_auth(
             }
         }
         if crate::tools::requires_ticket_create_delegation(step_name) {
-            let delegated = {
+            let delegated = if effective_session_id.is_empty() {
+                false
+            } else {
                 let conn = mcp_studio_core::lock(&state.runtime.db);
                 mcp_studio_storage::mcp_sessions::has_ticket_create_delegate(
                     conn.conn(),
@@ -1974,7 +2080,7 @@ fn check_batch_steps_auth(
 }
 
 fn build_active_profile_resource(runtime: &ToolRuntime, workspace_id: &str) -> serde_json::Value {
-    let (user_profile, proj_dir, changes_since_audit) = {
+    let (user_profile, proj_dir, changes_since_audit, profiling_skipped) = {
         let db = mcp_studio_core::lock(&runtime.db);
         let u = mcp_studio_storage::profile::get_user_profile(db.conn())
             .ok()
@@ -1986,7 +2092,18 @@ fn build_active_profile_resource(runtime: &ToolRuntime, workspace_id: &str) -> s
             .filter(|d| !d.trim().is_empty());
         let c = mcp_studio_storage::profile::get_workspace_audit_changes(db.conn(), workspace_id)
             .unwrap_or(0);
-        (u, dir, c)
+        let sk =
+            mcp_studio_storage::profile::is_workspace_profiling_skipped(db.conn(), workspace_id)
+                .unwrap_or(false);
+        (u, dir, c, sk)
+    };
+    let project_mode = if proj_dir
+        .as_deref()
+        .is_some_and(|d| crate::knowledges::is_brownfield_project(std::path::Path::new(d)))
+    {
+        "brownfield"
+    } else {
+        "greenfield"
     };
     let project_profile = proj_dir.as_deref().and_then(|d| {
         crate::knowledges::read_project_profile(std::path::Path::new(d))
@@ -2003,6 +2120,8 @@ fn build_active_profile_resource(runtime: &ToolRuntime, workspace_id: &str) -> s
     );
     let payload = serde_json::json!({
         "workspace_id": workspace_id,
+        "project_mode": project_mode,
+        "profiling_skipped": profiling_skipped,
         "user_profile": user_profile,
         "project_profile": project_profile,
         "compact_digest": compact_digest,
@@ -2030,8 +2149,8 @@ fn workspace_identity(
     let workflow_hint = "Guided workflow & coding rules (D32/D35/D40):\n\
 1. START HERE: Call `workflow.status` first (with `session_id: null` on your first call, then reuse the returned `session_id` UUID on every subsequent call). It returns your `session_role` (`lead_planner` vs `worker`), `current_stage`, `next_recommended_action` (whether to START or WAIT), `ticket_creation_rules`, and `coding_lifecycle`.\n\
 2. ROLES, WAITING & WORKER BUG REQUESTS: Only sessions with `ticket.create` delegation enabled in Dashboard -> Connected Sessions (`session_role.role == \"lead_planner\"`) may call `ticket.create`, `ticket.delete`, `ticket.freeze`, `ticket.approve_request`, `ticket.reject_request`, `ticket.release_ownership`, `plan.create`, `plan.update`, or `plan.promote`. Lead Planners must review `tickets.requested` before planning new work. If your session is a `worker` (`can_manage_tickets == false`) and `tickets.ready_to_claim` is empty, WAIT and poll `workflow.status` / `ticket.list` (do NOT call `ticket.create` or `plan.create`). If a worker discovers a real bug outside active ticket scope, submit `ticket.request` (`reason`, `knowledge_refs`, `files`, optional `evidence`/`blocked_ticket_id`, `urgency: \"normal\" | \"emergency\"`; `emergency` max 5 active/session with 1-minute Lead review auto-escalation; creator-owned until done unless Lead calls `ticket.release_ownership`).\n\
-3. HOW TO CREATE TICKETS (Lead Planner only): Never create tickets before relevant `.knowledges/` docs exist (`knowledge.scaffold` / `knowledge.write`). Every `ticket.create` requires `title`, `ticket_type` (`feature|refactor|bugfix|cleanup`), `knowledge_refs` (>= 1 existing `.knowledges/...` file), and `files` (`[{\"op\": \"create|update|delete\", \"path\": \"src/...\", \"symbol\": \"optional_rust_symbol\"}]`, never `.knowledges/`). Use `plan.create` -> `plan.validate` -> `plan.promote` for >= 2 tickets.\n\
-4. WHEN CODING STARTS & EXACT CODING LOOP: NEVER edit or create source files before claiming a ticket (`ticket.claim`). Once a ticket is claimed by your session: `ticket.claim(ticket_id)` -> `ticket.update(ticket_id, state=\"in_progress\")` -> `buffer.open(ticket_id, path, expires_in_ms=120000)` (max `180000` ms) -> `symbol.replace`/`symbol.insert`/`symbol.rename`/`symbol.delete` or `buffer.patch` -> `ticket.check()` -> `buffer.commit(ticket_id)` -> `ticket.update(ticket_id, state=\"review\")` -> `ticket.update(ticket_id, state=\"done\")`.\n\
+3. HOW TO CREATE TICKETS & .knowledges/ RULES (Lead Planner only): Automatic profiling applies ONLY to greenfield workspaces (and users can always decline via `profile.skip`). Brownfield workspaces still require tickets: audit the codebase for the user's request, write `.knowledges/` docs (`docs/` for general/technical docs, `features/{feature_name}_prd.md`, `features/{feature_name}_plan.md`, and `.knowledges/roadmap.md`), then create tickets. Every `ticket.create` requires `title`, `ticket_type` (`feature|refactor|bugfix|cleanup`), `knowledge_refs` (>= 1 existing `.knowledges/...` file), and `files` (`[{\"op\": \"create|update|delete\", \"path\": \"src/...\", \"symbol\": \"optional_symbol\"}]`, never `.knowledges/`). Use `plan.create` -> `plan.validate` -> `plan.promote` for >= 2 tickets.\n\
+4. WHEN CODING STARTS & EXACT CODING LOOP: NEVER edit or create source files before claiming a ticket (`ticket.claim`). Once a ticket is claimed by your session: `ticket.claim(ticket_id)` -> `ticket.update(ticket_id, state=\"in_progress\")` -> `buffer.open(ticket_id, path)` (optional `expires_in_ms`, default 10 min, max 30 min, auto-renews) -> `symbol.replace`/`symbol.insert`/`symbol.rename`/`symbol.delete` or `buffer.patch` -> `ticket.check()` -> `buffer.commit(ticket_id)` -> `ticket.update(ticket_id, state=\"review\")` -> `ticket.update(ticket_id, state=\"done\")`.\n\
 5. BUILT-IN SKILLS: Read MCP prompts (`mcp-studio-workflow`, `mcp-studio-ticket-rules`, `mcp-studio-coding-loop`, `mcp-studio-worker-sync`) or resources (`mcp-studio://skills/*`) for full examples.";
     let session_hint = "Session contract: every tool call requires `session_id` (string UUID or null). Pass `session_id: null` ONLY on your first tool call to claim a new session UUID; thereafter ALWAYS pass that exact returned `session_id` UUID on every subsequent tool call.";
     match mcp_studio_storage::workspaces::get(db.conn(), workspace_id) {
@@ -2194,7 +2313,20 @@ fn to_response_with_notices(
                 }
             }
             let raw_text = v.to_string();
-            let (bounded_text, truncated) = tools::truncate_utf8_chars(&raw_text, max_chars);
+            let (mut bounded_text, truncated) = tools::truncate_utf8_chars(&raw_text, max_chars);
+            if truncated && let Some(sid) = session_id {
+                let prefix = format!("[session_id={sid}]\n");
+                let prefix_chars = prefix.chars().count();
+                if max_chars > prefix_chars {
+                    let (body_part, _) =
+                        tools::truncate_utf8_chars(&raw_text, max_chars - prefix_chars);
+                    bounded_text = format!("{prefix}{body_part}");
+                }
+                extra_session_block = Some(serde_json::json!({
+                    "type": "text",
+                    "text": serde_json::json!({ "session_id": sid }).to_string(),
+                }));
+            }
             let mut content = vec![serde_json::json!({ "type": "text", "text": bounded_text })];
             if let Some(block) = extra_session_block {
                 content.push(block);
@@ -2258,6 +2390,21 @@ mod tests {
     use tower::ServiceExt;
 
     const HOST: &str = "127.0.0.1:9845";
+
+    fn seed_test_session(state: &AppState, sid: &str) {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        mcp_studio_storage::mcp_sessions::upsert_session(
+            conn.conn(),
+            auth::default_workspace(),
+            sid,
+            mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID,
+            Some(&format!("session:{sid}")),
+            mcp::PROTOCOL_VERSION,
+            mcp_studio_storage::mcp_sessions::BODY_UUID_SESSION_IDLE_MS,
+            now_ms(),
+        )
+        .unwrap();
+    }
 
     fn bearer_state(scopes: &[&str]) -> (SharedState, String) {
         let dir = std::env::temp_dir().join(format!(
@@ -2838,8 +2985,9 @@ mod tests {
         let tid = created_payload["ticket_id"].as_str().unwrap().to_string();
         assert_eq!(jc["result"]["session_id"], claimed_uuid);
 
-        // Reuse explicit UUID (even across a brand new `initialize` header `h2`) -> stays same session!
+        // Reuse server-issued UUID (even across a brand new `initialize` header `h2`) -> stays same session!
         let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        seed_test_session(&state, uuid);
         let (_, _, jcl) = post_mcp(
             &app,
             &tok,
@@ -3249,6 +3397,7 @@ mod tests {
             .to_string();
 
         let kw_sid = "99999999-2222-4333-8444-555555555555";
+        seed_test_session(&state, kw_sid);
         let kw_payload = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 2,
@@ -3411,6 +3560,8 @@ mod tests {
 
         let lead_sid = "88888888-2222-4333-8444-555555555555";
         let worker_sid = "77777777-2222-4333-8444-555555555555";
+        seed_test_session(&state, lead_sid);
+        seed_test_session(&state, worker_sid);
 
         let call_tool = |id: i64, payload: serde_json::Value| {
             let app = app.clone();
@@ -3854,6 +4005,9 @@ mod tests {
         let lead_sid = "11111111-aaaa-4111-8111-111111111111";
         let worker_sid = "22222222-bbbb-4222-8222-222222222222";
         let worker2_sid = "33333333-cccc-4333-8333-333333333333";
+        seed_test_session(&state, lead_sid);
+        seed_test_session(&state, worker_sid);
+        seed_test_session(&state, worker2_sid);
 
         let call_tool = |id: i64, payload: serde_json::Value| {
             let app = app.clone();
@@ -4497,5 +4651,288 @@ mod tests {
         assert_eq!(md_data["changes_since_audit"], 0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn aud22_session_id_precedence_no_orphan_and_untruncated_output() {
+        let (state, tok) = bearer_state(&["tools:read", "tickets:read", "tickets:write"]);
+        state.runtime.set_output_budgets(8_192, 512);
+        state.runtime.start_queue();
+        let app = mcp_router(state.max_body).with_state(state.clone());
+
+        async fn post_mcp(
+            app: &Router,
+            tok: &str,
+            hdr_sid: Option<&str>,
+            payload: serde_json::Value,
+        ) -> (StatusCode, Option<String>, serde_json::Value) {
+            let mut b = Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .header("host", HOST)
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {tok}"));
+            if let Some(s) = hdr_sid {
+                b = b.header(mcp::SESSION_HEADER, s);
+            }
+            let res = app
+                .clone()
+                .oneshot(b.body(Body::from(payload.to_string())).unwrap())
+                .await
+                .unwrap();
+            let status = res.status();
+            let sid = res
+                .headers()
+                .get(mcp::SESSION_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let bytes = res.into_body().collect().await.unwrap().to_bytes();
+            (
+                status,
+                sid,
+                serde_json::from_slice(&bytes).unwrap_or_default(),
+            )
+        }
+
+        let (s_init, h1_opt, _) = post_mcp(
+            &app,
+            &tok,
+            None,
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+        )
+        .await;
+        assert_eq!(s_init, StatusCode::OK);
+        let h1 = h1_opt.unwrap();
+
+        // 1. Hallucinated/unknown UUID is rejected 400 (-32602) and does NOT create an orphan row
+        let fake_uuid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        let (s_fake, _, j_fake) = post_mcp(
+            &app,
+            &tok,
+            Some(&h1),
+            serde_json::json!({
+                "jsonrpc":"2.0","id":2,"method":"tools/call",
+                "params":{"name":"ticket.list","arguments":{"session_id":fake_uuid}}
+            }),
+        )
+        .await;
+        assert_eq!(s_fake, StatusCode::BAD_REQUEST);
+        assert_eq!(j_fake["error"]["code"], -32602);
+        {
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            assert!(
+                mcp_studio_storage::mcp_sessions::get_session(
+                    conn.conn(),
+                    auth::default_workspace(),
+                    fake_uuid,
+                )
+                .unwrap()
+                .is_none()
+            );
+        }
+
+        // 2. Denied call (missing delegation) with session_id: null does NOT create an orphan session
+        let (s_deny, _, j_deny) = post_mcp(
+            &app,
+            &tok,
+            Some(&h1),
+            serde_json::json!({
+                "jsonrpc":"2.0","id":3,"method":"tools/call",
+                "params":{"name":"ticket.create","arguments":{"session_id":null,"title":"Denied","knowledge_refs":[".knowledges/plan.md"]}}
+            }),
+        )
+        .await;
+        assert_eq!(s_deny, StatusCode::FORBIDDEN);
+        assert_eq!(
+            j_deny["error"]["data"]["code"],
+            "ticket_create_not_delegated"
+        );
+        {
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            assert_eq!(
+                mcp_studio_storage::mcp_sessions::list_active_sessions(
+                    conn.conn(),
+                    auth::default_workspace(),
+                    now_ms(),
+                )
+                .unwrap()
+                .len(),
+                0
+            );
+        }
+
+        // 3. Repeated/parallel turn-1 calls with session_id: null and same Mcp-Session-Id header
+        //    reuse the exact same persistent UUID (no session proliferation).
+        let (s_c1, _, j_c1) = post_mcp(
+            &app,
+            &tok,
+            Some(&h1),
+            serde_json::json!({
+                "jsonrpc":"2.0","id":4,"method":"tools/call",
+                "params":{"name":"ticket.list","arguments":{"session_id":null}}
+            }),
+        )
+        .await;
+        assert_eq!(s_c1, StatusCode::OK);
+        let claimed = j_c1["result"]["session_id"].as_str().unwrap().to_string();
+
+        let (s_c2, _, j_c2) = post_mcp(
+            &app,
+            &tok,
+            Some(&h1),
+            serde_json::json!({
+                "jsonrpc":"2.0","id":5,"method":"tools/call",
+                "params":{"name":"ticket.list","arguments":{"session_id":null}}
+            }),
+        )
+        .await;
+        assert_eq!(s_c2, StatusCode::OK);
+        assert_eq!(j_c2["result"]["session_id"], claimed);
+
+        // 4. Body session_id strictly ignores Mcp-Session-Id header (even invalid/different header)
+        let (s_body, _, j_body) = post_mcp(
+            &app,
+            &tok,
+            Some("invalid-header-that-must-be-ignored"),
+            serde_json::json!({
+                "jsonrpc":"2.0","id":6,"method":"tools/call",
+                "params":{"name":"workflow.status","arguments":{"session_id":claimed}}
+            }),
+        )
+        .await;
+        assert_eq!(s_body, StatusCode::OK);
+        assert_eq!(j_body["result"]["session_id"], claimed);
+
+        // 5. Truncated large response still preserves un-truncated session_id at top & extra block
+        assert_eq!(j_body["result"]["truncated"], true);
+        let text0 = j_body["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text0.chars().count() <= 512);
+        assert!(text0.starts_with(&format!("[session_id={claimed}]\n")));
+        let text1 = j_body["result"]["content"][1]["text"].as_str().unwrap();
+        assert!(text1.contains(&claimed));
+    }
+
+    #[tokio::test]
+    async fn f26_workspace_oauth_routes_enforce_cors_and_options_preflight() {
+        let (state, _) = bearer_state(&["tools:read"]);
+        let ws = auth::default_workspace().to_string();
+        {
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            let cors_json = serde_json::json!({
+                "mode": "custom",
+                "allowed_origins": ["https://inspector.example"]
+            })
+            .to_string();
+            conn.conn()
+                .execute(
+                    "UPDATE workspaces SET auth_mode = 'oauth' WHERE id = ?1",
+                    params![&ws],
+                )
+                .unwrap();
+            mcp_studio_storage::workspaces::set_cors(conn.conn(), &ws, &cors_json, now_ms())
+                .unwrap();
+            mcp_studio_storage::auth::set_workspace_auth_methods(
+                conn.conn(),
+                &ws,
+                &[mcp_studio_storage::auth::AuthMethodConfig {
+                    method: "oauth".into(),
+                    applies_to: "all".into(),
+                    enabled: true,
+                    updated_at: now_ms(),
+                }],
+                now_ms(),
+            )
+            .unwrap();
+        }
+        let app = mcp_router_for_workspace(ws, state.max_body).with_state(state);
+
+        // 1. OPTIONS preflight for discovery, DCR, and token with allowed vs foreign origin
+        for path in [
+            "/.well-known/oauth-protected-resource",
+            "/.well-known/oauth-authorization-server",
+            "/oauth/register",
+            "/oauth/token",
+        ] {
+            let ok_opt = Request::builder()
+                .method(Method::OPTIONS)
+                .uri(path)
+                .header("host", HOST)
+                .header("origin", "https://inspector.example")
+                .body(Body::empty())
+                .unwrap();
+            let res_ok = app.clone().oneshot(ok_opt).await.unwrap();
+            assert_eq!(res_ok.status(), StatusCode::NO_CONTENT, "path={path}");
+            assert_eq!(
+                res_ok
+                    .headers()
+                    .get("access-control-allow-origin")
+                    .and_then(|v| v.to_str().ok()),
+                Some("https://inspector.example")
+            );
+            assert!(
+                res_ok
+                    .headers()
+                    .contains_key("access-control-allow-methods")
+            );
+
+            let bad_opt = Request::builder()
+                .method(Method::OPTIONS)
+                .uri(path)
+                .header("host", HOST)
+                .header("origin", "https://evil.example")
+                .body(Body::empty())
+                .unwrap();
+            let res_bad = app.clone().oneshot(bad_opt).await.unwrap();
+            assert_eq!(res_bad.status(), StatusCode::FORBIDDEN, "path={path}");
+            assert!(
+                !res_bad
+                    .headers()
+                    .contains_key("access-control-allow-origin")
+            );
+        }
+
+        // 2. GET metadata & POST /oauth/register attach ACAO for allowed origin, deny foreign, allow no-origin
+        let meta_ok = Request::builder()
+            .method(Method::GET)
+            .uri("/.well-known/oauth-authorization-server")
+            .header("host", HOST)
+            .header("origin", "https://inspector.example")
+            .body(Body::empty())
+            .unwrap();
+        let res_meta_ok = app.clone().oneshot(meta_ok).await.unwrap();
+        assert_eq!(res_meta_ok.status(), StatusCode::OK);
+        assert_eq!(
+            res_meta_ok
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://inspector.example")
+        );
+
+        let reg_payload = serde_json::json!({
+            "client_name": "Inspector",
+            "redirect_uris": ["https://inspector.example/callback"]
+        })
+        .to_string();
+        let reg_foreign = Request::builder()
+            .method(Method::POST)
+            .uri("/oauth/register")
+            .header("host", HOST)
+            .header("origin", "https://evil.example")
+            .header("content-type", "application/json")
+            .body(Body::from(reg_payload.clone()))
+            .unwrap();
+        let res_reg_bad = app.clone().oneshot(reg_foreign).await.unwrap();
+        assert_eq!(res_reg_bad.status(), StatusCode::FORBIDDEN);
+
+        let reg_no_orig = Request::builder()
+            .method(Method::POST)
+            .uri("/oauth/register")
+            .header("host", HOST)
+            .header("content-type", "application/json")
+            .body(Body::from(reg_payload))
+            .unwrap();
+        let res_reg_ok = app.oneshot(reg_no_orig).await.unwrap();
+        assert_eq!(res_reg_ok.status(), StatusCode::CREATED);
     }
 }

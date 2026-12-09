@@ -81,12 +81,16 @@ pub fn required_scope(tool: &str) -> &'static str {
         | "job.wait"
         | "job.list"
         | "session.alias"
+        | "file.read"
+        | "file.list"
+        | "code.grep"
         | "symbol.list"
         | "symbol.find"
         | "symbol.references"
         | "batch.exec"
         | "profile.get"
         | "profile.set_user"
+        | "profile.skip"
         | "profile.mark_audit_done" => "tools:read",
         "job.start" | "job.cancel" => "tools:job",
         "buffer.open"
@@ -97,6 +101,7 @@ pub fn required_scope(tool: &str) -> &'static str {
         | "buffer.branch"
         | "buffer.branch_drop"
         | "buffer.branch_promote"
+        | "buffer.provenance"
         | "virtual.merge" => "virtual:write",
         t if t.starts_with("symbol.") => "virtual:write",
         "knowledge.list" | "knowledge.read" | "memory.list" | "memory.read" => "knowledges:read",
@@ -835,6 +840,7 @@ LW+sxsD83UbTkMOaquwR5Ec=
             pkce_required: true,
             jwks_cache_ttl_ms: 600_000,
             introspection: false,
+            access_token_ttl_secs: None,
             updated_at: 0,
         }
     }
@@ -1019,6 +1025,7 @@ LW+sxsD83UbTkMOaquwR5Ec=
                 pkce_required: true,
                 jwks_cache_ttl_ms: 600_000,
                 introspection: false,
+                access_token_ttl_secs: None,
                 updated_at: 0,
             },
             1,
@@ -1190,6 +1197,7 @@ LW+sxsD83UbTkMOaquwR5Ec=
                     pkce_required: true,
                     jwks_cache_ttl_ms: 600_000,
                     introspection: false,
+                    access_token_ttl_secs: None,
                     updated_at: 0,
                 },
                 1,
@@ -1290,6 +1298,7 @@ LW+sxsD83UbTkMOaquwR5Ec=
                     pkce_required: true,
                     jwks_cache_ttl_ms: 60_000,
                     introspection: false,
+                    access_token_ttl_secs: None,
                     updated_at: now,
                 },
                 now,

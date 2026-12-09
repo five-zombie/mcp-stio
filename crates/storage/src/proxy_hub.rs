@@ -15,8 +15,9 @@ use mcp_studio_core::proxy::{
 };
 
 use crate::auth::{
-    AuthCodeRecord, DynamicOAuthClient, NewAuthCode, NewDynamicOAuthClient, NewRefreshToken,
-    RefreshTokenRecord, generate_dcr_client_id, generate_token, hash_token,
+    AuthCodeLookup, AuthCodeRecord, DynamicOAuthClient, NewAuthCode, NewDynamicOAuthClient,
+    NewRefreshToken, REFRESH_GRACE_WINDOW_MS, RefreshTokenLookup, RefreshTokenRecord,
+    RefreshTokenSummary, generate_dcr_client_id, generate_token, hash_token,
 };
 use crate::db::{DbError, map_sql_err};
 use crate::secrets::{
@@ -278,6 +279,7 @@ pub struct ProxyOAuthConfig {
     pub resource: Option<String>,
     pub pkce_required: bool,
     pub jwks_cache_ttl_ms: i64,
+    pub access_token_ttl_secs: Option<i64>,
     pub updated_at: i64,
 }
 
@@ -1134,7 +1136,8 @@ pub fn get_oauth_config(
     proxy_id: &str,
 ) -> Result<Option<ProxyOAuthConfig>, ProxyHubError> {
     conn.query_row(
-        "SELECT proxy_id, issuer, client_id, scopes_json, audience, resource, pkce_required, jwks_cache_ttl_ms, updated_at
+        "SELECT proxy_id, issuer, client_id, scopes_json, audience, resource,
+                pkce_required, jwks_cache_ttl_ms, access_token_ttl_secs, updated_at
          FROM proxy_oauth_config WHERE proxy_id = ?1",
         params![proxy_id],
         |r| {
@@ -1149,7 +1152,8 @@ pub fn get_oauth_config(
                 resource: r.get(5)?,
                 pkce_required: r.get::<_, i64>(6)? != 0,
                 jwks_cache_ttl_ms: r.get(7)?,
-                updated_at: r.get(8)?,
+                access_token_ttl_secs: r.get(8)?,
+                updated_at: r.get(9)?,
             })
         },
     )
@@ -1171,8 +1175,8 @@ pub fn upsert_oauth_config(
     conn.execute(
         "INSERT INTO proxy_oauth_config (
             proxy_id, issuer, client_id, scopes_json, audience, resource,
-            pkce_required, jwks_cache_ttl_ms, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            pkce_required, jwks_cache_ttl_ms, access_token_ttl_secs, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          ON CONFLICT(proxy_id) DO UPDATE SET
             issuer = excluded.issuer,
             client_id = excluded.client_id,
@@ -1181,6 +1185,7 @@ pub fn upsert_oauth_config(
             resource = excluded.resource,
             pkce_required = excluded.pkce_required,
             jwks_cache_ttl_ms = excluded.jwks_cache_ttl_ms,
+            access_token_ttl_secs = excluded.access_token_ttl_secs,
             updated_at = excluded.updated_at",
         params![
             cfg.proxy_id,
@@ -1191,6 +1196,7 @@ pub fn upsert_oauth_config(
             cfg.resource.as_deref().map(str::trim),
             i64::from(cfg.pkce_required),
             cfg.jwks_cache_ttl_ms,
+            cfg.access_token_ttl_secs,
             now,
         ],
     )
@@ -1319,6 +1325,43 @@ pub fn list_dynamic_clients(
     Ok(rows)
 }
 
+/// Prune up to `max_delete` idle proxy dynamic OAuth clients without active refresh tokens.
+pub fn prune_dynamic_clients(
+    conn: &Connection,
+    proxy_id: &str,
+    now: i64,
+    idle_ms: i64,
+    max_delete: usize,
+) -> Result<usize, ProxyHubError> {
+    if max_delete == 0 {
+        return Ok(0);
+    }
+    let cutoff = now.saturating_sub(idle_ms);
+    let n = conn
+        .execute(
+            "DELETE FROM proxy_oauth_dynamic_clients
+              WHERE proxy_id = ?1
+                AND client_id IN (
+                    SELECT c.client_id
+                      FROM proxy_oauth_dynamic_clients c
+                     WHERE c.proxy_id = ?1
+                       AND COALESCE(c.last_used_at, c.created_at) <= ?2
+                       AND NOT EXISTS (
+                           SELECT 1 FROM proxy_oauth_refresh_tokens r
+                            WHERE r.proxy_id = c.proxy_id
+                              AND r.client_id = c.client_id
+                              AND r.revoked_at IS NULL
+                              AND r.expires_at > ?3
+                       )
+                     ORDER BY COALESCE(c.last_used_at, c.created_at) ASC
+                     LIMIT ?4
+                )",
+            params![proxy_id, cutoff, now, max_delete as i64],
+        )
+        .map_err(map_db)?;
+    Ok(n)
+}
+
 pub fn touch_dynamic_client(
     conn: &Connection,
     proxy_id: &str,
@@ -1401,6 +1444,72 @@ pub fn store_auth_code(conn: &Connection, spec: &NewAuthCode<'_>) -> Result<(), 
     Ok(())
 }
 
+pub fn peek_auth_code(
+    conn: &Connection,
+    proxy_id: &str,
+    raw_code: &str,
+    now: i64,
+    pepper: &[u8],
+) -> Result<AuthCodeLookup, ProxyHubError> {
+    let hash = hash_token(raw_code, pepper);
+    let row = conn
+        .query_row(
+            "SELECT proxy_id, client_id, user_id, redirect_uri, code_challenge,
+                    code_challenge_method, resource, expires_at, used_at
+               FROM proxy_oauth_auth_codes
+              WHERE code_hash = ?1 AND proxy_id = ?2",
+            params![hash, proxy_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, Option<i64>>(8)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(map_db)?;
+    let Some((
+        pid,
+        client_id,
+        user_id,
+        redirect_uri,
+        code_challenge,
+        code_challenge_method,
+        resource,
+        expires_at,
+        used_at,
+    )) = row
+    else {
+        return Ok(AuthCodeLookup::InvalidOrExpired);
+    };
+    if let Some(used) = used_at {
+        if now.saturating_sub(used) <= REFRESH_GRACE_WINDOW_MS {
+            return Ok(AuthCodeLookup::GraceConflict);
+        }
+        return Ok(AuthCodeLookup::ReplayRevoked);
+    }
+    if expires_at <= now {
+        return Ok(AuthCodeLookup::InvalidOrExpired);
+    }
+    Ok(AuthCodeLookup::Active(AuthCodeRecord {
+        workspace_id: pid,
+        client_id,
+        user_id,
+        redirect_uri,
+        code_challenge,
+        code_challenge_method,
+        scopes: Vec::new(),
+        resource,
+    }))
+}
+
 pub fn consume_auth_code(
     conn: &Connection,
     proxy_id: &str,
@@ -1446,7 +1555,10 @@ pub fn consume_auth_code(
     else {
         return Ok(None);
     };
-    if used_at.is_some() {
+    if let Some(used) = used_at {
+        if now.saturating_sub(used) <= REFRESH_GRACE_WINDOW_MS {
+            return Ok(None);
+        }
         conn.execute(
             "UPDATE proxy_oauth_refresh_tokens SET revoked_at = ?3
               WHERE proxy_id = ?1 AND client_id = ?2 AND revoked_at IS NULL",
@@ -1560,6 +1672,231 @@ pub fn consume_refresh_token(
         scopes: Vec::new(),
         resource,
     }))
+}
+
+/// Read-only inspection of a proxy refresh token BEFORE validating resource & client auth (AUD-21).
+pub fn peek_refresh_token(
+    conn: &Connection,
+    proxy_id: &str,
+    raw_token: &str,
+    now: i64,
+    pepper: &[u8],
+) -> Result<RefreshTokenLookup, ProxyHubError> {
+    let hash = hash_token(raw_token, pepper);
+    let row = conn
+        .query_row(
+            "SELECT proxy_id, client_id, user_id, resource, expires_at, revoked_at, rotated_at
+               FROM proxy_oauth_refresh_tokens
+              WHERE token_hash = ?1 AND proxy_id = ?2",
+            params![hash, proxy_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, Option<i64>>(5)?,
+                    r.get::<_, Option<i64>>(6)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(map_db)?;
+    let Some((pid, client_id, user_id, resource, expires_at, revoked_at, rotated_at)) = row else {
+        return Ok(RefreshTokenLookup::InvalidOrExpired);
+    };
+    if let Some(rot) = rotated_at {
+        if now.saturating_sub(rot) <= REFRESH_GRACE_WINDOW_MS {
+            return Ok(RefreshTokenLookup::GraceConflict);
+        }
+        return Ok(RefreshTokenLookup::ReplayRevoked);
+    }
+    if revoked_at.is_some() {
+        return Ok(RefreshTokenLookup::ReplayRevoked);
+    }
+    if expires_at <= now {
+        return Ok(RefreshTokenLookup::InvalidOrExpired);
+    }
+    Ok(RefreshTokenLookup::Active(RefreshTokenRecord {
+        workspace_id: pid,
+        client_id,
+        user_id,
+        scopes: Vec::new(),
+        resource,
+    }))
+}
+
+/// Atomically rotate `old_raw_token` -> `new_tok` in one `BEGIN IMMEDIATE` transaction
+/// with a `REFRESH_GRACE_WINDOW_MS` grace window for concurrent refreshes (AUD-21).
+pub fn rotate_refresh_token_atomic(
+    conn: &Connection,
+    proxy_id: &str,
+    old_raw_token: &str,
+    new_tok: &NewRefreshToken<'_>,
+) -> Result<RefreshTokenLookup, ProxyHubError> {
+    let old_hash = hash_token(old_raw_token, new_tok.pepper);
+    let new_hash = hash_token(new_tok.raw_token, new_tok.pepper);
+    conn.execute_batch("BEGIN IMMEDIATE").map_err(map_db)?;
+
+    let res: Result<RefreshTokenLookup, ProxyHubError> = (|| {
+        let row = conn
+            .query_row(
+                "SELECT proxy_id, client_id, user_id, resource, expires_at, revoked_at, rotated_at
+                   FROM proxy_oauth_refresh_tokens
+                  WHERE token_hash = ?1 AND proxy_id = ?2",
+                params![old_hash, proxy_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, Option<i64>>(5)?,
+                        r.get::<_, Option<i64>>(6)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(map_db)?;
+
+        let Some((pid, client_id, user_id, resource, expires_at, revoked_at, rotated_at)) = row
+        else {
+            return Ok(RefreshTokenLookup::InvalidOrExpired);
+        };
+
+        if let Some(rot) = rotated_at {
+            if new_tok.now.saturating_sub(rot) <= REFRESH_GRACE_WINDOW_MS {
+                return Ok(RefreshTokenLookup::GraceConflict);
+            }
+            conn.execute(
+                "UPDATE proxy_oauth_refresh_tokens SET revoked_at = ?3
+                  WHERE proxy_id = ?1 AND client_id = ?2 AND revoked_at IS NULL",
+                params![pid, client_id, new_tok.now],
+            )
+            .map_err(map_db)?;
+            return Ok(RefreshTokenLookup::ReplayRevoked);
+        }
+
+        if revoked_at.is_some() {
+            conn.execute(
+                "UPDATE proxy_oauth_refresh_tokens SET revoked_at = ?3
+                  WHERE proxy_id = ?1 AND client_id = ?2 AND revoked_at IS NULL",
+                params![pid, client_id, new_tok.now],
+            )
+            .map_err(map_db)?;
+            return Ok(RefreshTokenLookup::ReplayRevoked);
+        }
+
+        if expires_at <= new_tok.now {
+            return Ok(RefreshTokenLookup::InvalidOrExpired);
+        }
+
+        let updated = conn
+            .execute(
+                "UPDATE proxy_oauth_refresh_tokens
+                    SET revoked_at = ?2, rotated_at = ?2
+                  WHERE token_hash = ?1 AND revoked_at IS NULL",
+                params![old_hash, new_tok.now],
+            )
+            .map_err(map_db)?;
+        if updated == 0 {
+            return Ok(RefreshTokenLookup::InvalidOrExpired);
+        }
+
+        conn.execute(
+            "INSERT INTO proxy_oauth_refresh_tokens
+               (token_hash, proxy_id, client_id, user_id, resource, expires_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                new_hash,
+                new_tok.workspace_id,
+                new_tok.client_id,
+                new_tok.user_id,
+                new_tok.resource,
+                new_tok.expires_at,
+                new_tok.now,
+            ],
+        )
+        .map_err(map_db)?;
+
+        Ok(RefreshTokenLookup::Active(RefreshTokenRecord {
+            workspace_id: pid,
+            client_id,
+            user_id,
+            scopes: Vec::new(),
+            resource,
+        }))
+    })();
+
+    match res {
+        Ok(outcome) => {
+            conn.execute_batch("COMMIT").map_err(map_db)?;
+            Ok(outcome)
+        }
+        Err(e) => {
+            // Best-effort rollback on already-failed transaction.
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+pub fn list_refresh_tokens(
+    conn: &Connection,
+    proxy_id: &str,
+) -> Result<Vec<RefreshTokenSummary>, ProxyHubError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT lower(hex(token_hash)), client_id, user_id, resource,
+                    expires_at, revoked_at, rotated_at, created_at
+               FROM proxy_oauth_refresh_tokens
+              WHERE proxy_id = ?1 AND revoked_at IS NULL
+              ORDER BY created_at DESC
+              LIMIT 100",
+        )
+        .map_err(map_db)?;
+    let rows = stmt
+        .query_map(params![proxy_id], |r| {
+            Ok(RefreshTokenSummary {
+                token_id: r.get(0)?,
+                client_id: r.get(1)?,
+                user_id: r.get(2)?,
+                scopes: Vec::new(),
+                resource: r.get(3)?,
+                expires_at: r.get(4)?,
+                revoked_at: r.get(5)?,
+                rotated_at: r.get(6)?,
+                created_at: r.get(7)?,
+            })
+        })
+        .map_err(map_db)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(map_db)?);
+    }
+    Ok(out)
+}
+
+pub fn revoke_refresh_token_by_id(
+    conn: &Connection,
+    proxy_id: &str,
+    token_id_hex: &str,
+    now: i64,
+) -> Result<bool, ProxyHubError> {
+    let trimmed = token_id_hex.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(false);
+    }
+    let n = conn
+        .execute(
+            "UPDATE proxy_oauth_refresh_tokens SET revoked_at = ?3
+              WHERE lower(hex(token_hash)) = lower(?1) AND proxy_id = ?2 AND revoked_at IS NULL",
+            params![trimmed, proxy_id, now],
+        )
+        .map_err(map_db)?;
+    Ok(n > 0)
 }
 
 pub fn revoke_refresh_token(
@@ -1852,6 +2189,263 @@ mod tests {
             list_secret_header_names(db.conn(), &px.id)
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn aud21_proxy_refresh_token_atomic_rotate_grace_window_and_revoke_by_id() {
+        let db = test_db();
+        db.conn()
+            .execute(
+                "INSERT INTO users (id, username, display_name, password_hash, created_at, updated_at) VALUES (1, 'admin', 'Admin', 'hash', 1, 1)",
+                [],
+            )
+            .unwrap();
+        let px = create_proxy(
+            db.conn(),
+            &NewProxyInstance {
+                slug: Some("px-rt-test".into()),
+                title: "PX RT".into(),
+                description: String::new(),
+                host: "127.0.0.1".into(),
+                preferred_port: Some(19911),
+                target_url: "https://upstream.example/mcp".into(),
+                transport: "streamable".into(),
+                timeout_ms: DEFAULT_TIMEOUT_MS,
+                allow_localhost_target: false,
+                auto_start: false,
+            },
+            1000,
+        )
+        .unwrap();
+        let pepper = b"px-pepper";
+        let t0 = 2_000_000i64;
+        store_refresh_token(
+            db.conn(),
+            &NewRefreshToken {
+                raw_token: "prt-1",
+                workspace_id: &px.id,
+                client_id: "pcli-1",
+                user_id: 1,
+                scopes: &[],
+                resource: Some("https://px.example"),
+                expires_at: t0 + crate::auth::DEFAULT_OAUTH_REFRESH_TTL_MS,
+                now: t0,
+                pepper,
+            },
+        )
+        .unwrap();
+
+        assert!(matches!(
+            peek_refresh_token(db.conn(), &px.id, "prt-1", t0 + 100, pepper).unwrap(),
+            RefreshTokenLookup::Active(_)
+        ));
+
+        let rot = rotate_refresh_token_atomic(
+            db.conn(),
+            &px.id,
+            "prt-1",
+            &NewRefreshToken {
+                raw_token: "prt-2",
+                workspace_id: &px.id,
+                client_id: "pcli-1",
+                user_id: 1,
+                scopes: &[],
+                resource: Some("https://px.example"),
+                expires_at: t0 + 500 + crate::auth::DEFAULT_OAUTH_REFRESH_TTL_MS,
+                now: t0 + 500,
+                pepper,
+            },
+        )
+        .unwrap();
+        assert!(matches!(rot, RefreshTokenLookup::Active(_)));
+
+        // Concurrent request within grace window does NOT revoke prt-2
+        let grace = rotate_refresh_token_atomic(
+            db.conn(),
+            &px.id,
+            "prt-1",
+            &NewRefreshToken {
+                raw_token: "prt-3",
+                workspace_id: &px.id,
+                client_id: "pcli-1",
+                user_id: 1,
+                scopes: &[],
+                resource: Some("https://px.example"),
+                expires_at: t0 + 5_000 + crate::auth::DEFAULT_OAUTH_REFRESH_TTL_MS,
+                now: t0 + 5_000,
+                pepper,
+            },
+        )
+        .unwrap();
+        assert!(matches!(grace, RefreshTokenLookup::GraceConflict));
+
+        let active = list_refresh_tokens(db.conn(), &px.id).unwrap();
+        assert_eq!(active.len(), 1);
+        assert!(
+            revoke_refresh_token_by_id(db.conn(), &px.id, &active[0].token_id, t0 + 6_000).unwrap()
+        );
+        assert!(list_refresh_tokens(db.conn(), &px.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn f26_proxy_auth_code_peek_grace_replay_and_dcr_pruning() {
+        let db = test_db();
+        db.conn()
+            .execute(
+                "INSERT INTO users (id, username, display_name, password_hash, created_at, updated_at) VALUES (1, 'admin', 'Admin', 'hash', 1, 1)",
+                [],
+            )
+            .unwrap();
+        let px = create_proxy(
+            db.conn(),
+            &NewProxyInstance {
+                slug: Some("px-f26-test".into()),
+                title: "PX F26".into(),
+                description: String::new(),
+                host: "127.0.0.1".into(),
+                preferred_port: Some(19912),
+                target_url: "https://upstream.example/mcp".into(),
+                transport: "streamable".into(),
+                timeout_ms: DEFAULT_TIMEOUT_MS,
+                allow_localhost_target: false,
+                auto_start: false,
+            },
+            1000,
+        )
+        .unwrap();
+        let pepper = b"px-pepper";
+        let t0 = 5_000_000i64;
+        let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+
+        store_auth_code(
+            db.conn(),
+            &NewAuthCode {
+                raw_code: "px-code-1",
+                workspace_id: &px.id,
+                client_id: "pcli-a",
+                user_id: 1,
+                redirect_uri: "https://client.example/cb",
+                code_challenge: challenge,
+                code_challenge_method: "S256",
+                scopes: &[],
+                resource: Some("https://px.example"),
+                expires_at: t0 + 600_000,
+                now: t0,
+                pepper,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            peek_auth_code(db.conn(), &px.id, "px-code-1", t0 + 100, pepper).unwrap(),
+            AuthCodeLookup::Active(_)
+        ));
+        assert!(
+            consume_auth_code(db.conn(), &px.id, "px-code-1", t0 + 200, pepper)
+                .unwrap()
+                .is_some()
+        );
+        store_refresh_token(
+            db.conn(),
+            &NewRefreshToken {
+                raw_token: "prt-cli-a",
+                workspace_id: &px.id,
+                client_id: "pcli-a",
+                user_id: 1,
+                scopes: &[],
+                resource: Some("https://px.example"),
+                expires_at: t0 + crate::auth::DEFAULT_OAUTH_REFRESH_TTL_MS,
+                now: t0 + 200,
+                pepper,
+            },
+        )
+        .unwrap();
+
+        // Grace window replay preserves active refresh token
+        assert!(matches!(
+            peek_auth_code(db.conn(), &px.id, "px-code-1", t0 + 1_000, pepper).unwrap(),
+            AuthCodeLookup::GraceConflict
+        ));
+        assert!(
+            consume_auth_code(db.conn(), &px.id, "px-code-1", t0 + 1_000, pepper)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(list_refresh_tokens(db.conn(), &px.id).unwrap().len(), 1);
+
+        // Post-grace replay revokes refresh token family
+        let after_grace = t0 + 200 + REFRESH_GRACE_WINDOW_MS + 1;
+        assert!(matches!(
+            peek_auth_code(db.conn(), &px.id, "px-code-1", after_grace, pepper).unwrap(),
+            AuthCodeLookup::ReplayRevoked
+        ));
+        assert!(
+            consume_auth_code(db.conn(), &px.id, "px-code-1", after_grace, pepper)
+                .unwrap()
+                .is_none()
+        );
+        assert!(list_refresh_tokens(db.conn(), &px.id).unwrap().is_empty());
+
+        // DCR pruning deletes oldest idle tokenless clients only
+        let idle_ms = 7 * 24 * 60 * 60 * 1000i64;
+        let old_ts = t0 - idle_ms - 1_000;
+        let d1 = create_dynamic_client(
+            db.conn(),
+            &NewDynamicOAuthClient {
+                workspace_id: &px.id,
+                client_name: "Idle Proxy Client",
+                redirect_uris: &["https://c1.example/cb".into()],
+                grant_types: &["authorization_code".into()],
+                response_types: &["code".into()],
+                token_endpoint_auth_method: "none",
+                client_secret_hash: None,
+                scopes: &[],
+                now: old_ts,
+            },
+        )
+        .unwrap();
+        let d2 = create_dynamic_client(
+            db.conn(),
+            &NewDynamicOAuthClient {
+                workspace_id: &px.id,
+                client_name: "Active Proxy Client",
+                redirect_uris: &["https://c2.example/cb".into()],
+                grant_types: &["authorization_code".into()],
+                response_types: &["code".into()],
+                token_endpoint_auth_method: "none",
+                client_secret_hash: None,
+                scopes: &[],
+                now: old_ts,
+            },
+        )
+        .unwrap();
+        store_refresh_token(
+            db.conn(),
+            &NewRefreshToken {
+                raw_token: "prt-d2",
+                workspace_id: &px.id,
+                client_id: &d2.client_id,
+                user_id: 1,
+                scopes: &[],
+                resource: None,
+                expires_at: t0 + crate::auth::DEFAULT_OAUTH_REFRESH_TTL_MS,
+                now: t0,
+                pepper,
+            },
+        )
+        .unwrap();
+
+        let pruned = prune_dynamic_clients(db.conn(), &px.id, t0, idle_ms, 16).unwrap();
+        assert_eq!(pruned, 1);
+        assert!(
+            get_dynamic_client(db.conn(), &px.id, &d1.client_id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            get_dynamic_client(db.conn(), &px.id, &d2.client_id)
+                .unwrap()
+                .is_some()
         );
     }
 }

@@ -13,6 +13,9 @@ use std::sync::Mutex;
 struct Entry {
     last_seen: i64,
     binding: String,
+    /// Persistent body UUID claimed via `session_id: null` on this transport session.
+    /// Prevents parallel turn-1 calls from minting duplicate persistent sessions.
+    persistent_id: Option<String>,
 }
 
 /// Upper bound on in-memory active MCP sessions to prevent unbounded memory growth.
@@ -55,6 +58,7 @@ impl Sessions {
             Entry {
                 last_seen: now_ms,
                 binding: binding.to_string(),
+                persistent_id: None,
             },
         );
         id
@@ -64,21 +68,54 @@ impl Sessions {
     /// binding does not match (different workspace/token).
     pub fn touch_bound(&self, id: &str, binding: &str, now_ms: i64) -> bool {
         let mut map = crate::lock(&self.map);
-        match map.get(id) {
+        match map.get_mut(id) {
             Some(e) if e.binding == binding && now_ms - e.last_seen <= self.ttl_ms => {
-                map.insert(
-                    id.to_string(),
-                    Entry {
-                        last_seen: now_ms,
-                        binding: binding.to_string(),
-                    },
-                );
+                e.last_seen = now_ms;
                 true
             }
             _ => {
                 map.remove(id);
                 false
             }
+        }
+    }
+
+    /// Peek the persistent session UUID previously claimed by this transport `Mcp-Session-Id`
+    /// header (if the transport session is still valid for `binding` and not expired).
+    pub fn peek_persistent_id(&self, id: &str, binding: &str, now_ms: i64) -> Option<String> {
+        let mut map = crate::lock(&self.map);
+        match map.get_mut(id) {
+            Some(e) if e.binding == binding && now_ms - e.last_seen <= self.ttl_ms => {
+                e.last_seen = now_ms;
+                e.persistent_id.clone()
+            }
+            _ => None,
+        }
+    }
+
+    /// Atomically return the persistent UUID already bound to this transport `Mcp-Session-Id`,
+    /// or bind `candidate` if none is bound yet (or if `replace_existing` is true, e.g. when the
+    /// previously bound DB session expired). Returns `Some((uuid, newly_bound))` if the transport
+    /// session is valid, or `None` if missing/expired/wrong binding.
+    pub fn bind_persistent_id(
+        &self,
+        id: &str,
+        binding: &str,
+        now_ms: i64,
+        candidate: String,
+        replace_existing: bool,
+    ) -> Option<(String, bool)> {
+        let mut map = crate::lock(&self.map);
+        match map.get_mut(id) {
+            Some(e) if e.binding == binding && now_ms - e.last_seen <= self.ttl_ms => {
+                e.last_seen = now_ms;
+                if !replace_existing && let Some(existing) = e.persistent_id.clone() {
+                    return Some((existing, false));
+                }
+                e.persistent_id = Some(candidate.clone());
+                Some((candidate, true))
+            }
+            _ => None,
         }
     }
 
@@ -127,5 +164,34 @@ mod tests {
         let b = s.create_bound(1, "x");
         assert_ne!(a, b);
         assert_eq!(s.count(), 2);
+    }
+
+    #[test]
+    fn persistent_id_binds_atomically_and_survives_touch() {
+        let s = Sessions::new(60_000);
+        let sid = s.create_bound(1000, "ws:tok");
+        assert_eq!(s.peek_persistent_id(&sid, "ws:tok", 1100), None);
+        assert_eq!(
+            s.bind_persistent_id(&sid, "ws:tok", 1200, "uuid-1".to_string(), false),
+            Some(("uuid-1".to_string(), true))
+        );
+        // Second concurrent bind without replace_existing returns existing uuid-1
+        assert_eq!(
+            s.bind_persistent_id(&sid, "ws:tok", 1300, "uuid-2".to_string(), false),
+            Some(("uuid-1".to_string(), false))
+        );
+        // touch_bound preserves persistent_id
+        assert!(s.touch_bound(&sid, "ws:tok", 1400));
+        assert_eq!(
+            s.peek_persistent_id(&sid, "ws:tok", 1500),
+            Some("uuid-1".to_string())
+        );
+        // replace_existing swaps to fresh UUID
+        assert_eq!(
+            s.bind_persistent_id(&sid, "ws:tok", 1600, "uuid-3".to_string(), true),
+            Some(("uuid-3".to_string(), true))
+        );
+        // Wrong binding rejected
+        assert_eq!(s.peek_persistent_id(&sid, "ws:other", 1700), None);
     }
 }

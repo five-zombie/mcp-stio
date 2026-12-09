@@ -1503,7 +1503,7 @@ fn expire_virtual_session_to_pending_inner(
     Ok(cascaded)
 }
 
-/// Resume a `pending` ticket with a new validity `ttl_ms <= MAX_VIRTUAL_SESSION_TTL_MS` (180_000 ms),
+/// Resume a `pending` ticket with a new validity `ttl_ms <= MAX_VIRTUAL_SESSION_TTL_MS` (1_800_000 ms),
 /// and automatically restore downstream `reference pending` tickets that are no longer blocked (D28).
 pub fn resume_pending_ticket(
     conn: &Connection,
@@ -1528,7 +1528,7 @@ pub fn resume_pending_ticket_with_session(
 ) -> Result<(Ticket, Vec<String>), TicketError> {
     if ttl_ms <= 0 || ttl_ms > MAX_VIRTUAL_SESSION_TTL_MS {
         return Err(TicketError::Duplicate(format!(
-            "expires_in_ms must be in 1..={MAX_VIRTUAL_SESSION_TTL_MS} ms (max 3 minutes)"
+            "expires_in_ms must be in 1..={MAX_VIRTUAL_SESSION_TTL_MS} ms (max 30 minutes)"
         )));
     }
     conn.execute_batch("BEGIN IMMEDIATE;")

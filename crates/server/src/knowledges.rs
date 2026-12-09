@@ -380,42 +380,43 @@ pub struct KnowledgeTierReport {
     pub missing_recommended: Vec<String>,
 }
 
-const TIER1_REQUIRED: &[&str] = &[
-    ".knowledges/docs/prd.md",
-    ".knowledges/docs/architecture.md",
-];
+/// AUD-19 `.knowledges/` structure rules:
+/// `docs/` (general/technical docs), `features/{feature_name}_prd.md`,
+/// `features/{feature_name}_plan.md`, and `.knowledges/roadmap.md`.
+const TIER1_REQUIRED: &[&str] = &[".knowledges/docs/architecture.md"];
 const TIER1_RECOMMENDED: &[&str] = &[
     ".knowledges/docs/data-model.md",
     ".knowledges/docs/decisions.md",
 ];
-const TIER3_RECOMMENDED: &[&str] = &[
-    ".knowledges/roadmap/roadmap.md",
-    ".knowledges/roadmap/execution-plan.md",
-];
+const TIER3_RECOMMENDED: &[&str] = &[".knowledges/roadmap.md"];
 
-/// Inspect `.knowledges/` directory and classify documents by Tier 1 / Tier 2 / Tier 3 (`D32 / T-12.2`).
+/// Inspect `.knowledges/` directory and classify documents by Tier 1 / Tier 2 / Tier 3 (`D32 / AUD-19`).
 pub fn inspect_knowledge_tiers(project_dir: &Path) -> KnowledgeTierReport {
     let files = list_knowledge_files(project_dir).unwrap_or_default();
     let has = |p: &str| files.iter().any(|f| f == p);
 
-    let mut tier1_present = Vec::new();
+    let docs_files: Vec<String> = files
+        .iter()
+        .filter(|f| f.starts_with(".knowledges/docs/") && f.ends_with(".md"))
+        .cloned()
+        .collect();
+
+    let mut tier1_present = docs_files.clone();
     let mut tier1_missing = Vec::new();
     for &req in TIER1_REQUIRED {
-        if has(req) {
-            tier1_present.push(req.to_string());
-        } else {
+        if !has(req) && docs_files.is_empty() {
             tier1_missing.push(req.to_string());
         }
     }
 
     let mut missing_recommended = tier1_missing.clone();
     for &rec in TIER1_RECOMMENDED {
-        if has(rec) {
-            tier1_present.push(rec.to_string());
-        } else {
+        if !has(rec) {
             missing_recommended.push(rec.to_string());
         }
     }
+    tier1_present.sort();
+    tier1_present.dedup();
 
     let tier2_features: Vec<String> = files
         .iter()
@@ -425,11 +426,14 @@ pub fn inspect_knowledge_tiers(project_dir: &Path) -> KnowledgeTierReport {
 
     let tier3_roadmap: Vec<String> = files
         .iter()
-        .filter(|f| f.starts_with(".knowledges/roadmap/") && f.ends_with(".md"))
+        .filter(|f| {
+            f.as_str() == ".knowledges/roadmap.md"
+                || (f.starts_with(".knowledges/roadmap/") && f.ends_with(".md"))
+        })
         .cloned()
         .collect();
     for &rec in TIER3_RECOMMENDED {
-        if !has(rec) {
+        if !has(rec) && tier3_roadmap.is_empty() {
             missing_recommended.push(rec.to_string());
         }
     }
@@ -441,13 +445,96 @@ pub fn inspect_knowledge_tiers(project_dir: &Path) -> KnowledgeTierReport {
 
     KnowledgeTierReport {
         project_profile_ready,
-        tier1_ready: tier1_missing.is_empty(),
+        tier1_ready: !docs_files.is_empty() || !tier2_features.is_empty(),
         tier1_present,
         tier1_missing,
         tier2_features,
         tier3_roadmap,
         missing_recommended,
     }
+}
+
+/// Detect whether `project_dir` is an existing (brownfield) codebase vs greenfield (AUD-18).
+pub fn is_brownfield_project(project_dir: &Path) -> bool {
+    const IGNORED_DIRS: &[&str] = &[
+        ".git",
+        ".knowledges",
+        ".serena",
+        ".agents",
+        ".vscode",
+        ".idea",
+        ".github",
+        "target",
+        "node_modules",
+        "dist",
+        "build",
+        ".next",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".zig-cache",
+        ".dev-data",
+    ];
+    const MANIFESTS: &[&str] = &[
+        "Cargo.toml",
+        "package.json",
+        "go.mod",
+        "pyproject.toml",
+        "requirements.txt",
+        "project.godot",
+        "pom.xml",
+        "build.gradle",
+        "Makefile",
+        "CMakeLists.txt",
+    ];
+    const CODE_EXTS: &[&str] = &[
+        "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "gd", "cs", "java", "kt", "c",
+        "h", "cc", "cpp", "hpp", "rb", "php", "swift", "zig", "vue", "svelte",
+    ];
+    let is_code = |p: &Path| {
+        p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| CODE_EXTS.iter().any(|&ce| ce.eq_ignore_ascii_case(ext)))
+    };
+    let Ok(entries) = fs::read_dir(project_dir) else {
+        return false;
+    };
+    let mut subdirs = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_s = name.to_string_lossy();
+        if IGNORED_DIRS.iter().any(|&ig| ig == name_s) || name_s.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_file() {
+            if MANIFESTS.iter().any(|&m| m == name_s) || is_code(&path) {
+                return true;
+            }
+        } else if path.is_dir() {
+            subdirs.push(path);
+        }
+    }
+    for dir in subdirs.into_iter().take(16) {
+        if let Ok(sub_entries) = fs::read_dir(&dir) {
+            for sub in sub_entries.flatten().take(32) {
+                let p = sub.path();
+                if p.is_file() && is_code(&p) {
+                    return true;
+                }
+                if p.is_dir()
+                    && let Ok(deep) = fs::read_dir(&p)
+                {
+                    for d in deep.flatten().take(16) {
+                        if d.path().is_file() && is_code(&d.path()) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Read and parse `.knowledges/project-profile.md` (Tier 0) if present.
@@ -713,13 +800,7 @@ pub fn scaffold_knowledge(
             templates.push((
                 ".knowledges/README.md".into(),
                 format!(
-                    "# {proj} Knowledge Base\n\nCentral product, architecture, feature, and roadmap documentation for `{proj}`.\n\n## Reading Map\n\n- `docs/prd.md` — Product Requirements Document (`FR-*`, `NFR-*`).\n- `docs/architecture.md` — System architecture, modules, and security boundaries.\n"
-                ),
-            ));
-            templates.push((
-                ".knowledges/docs/prd.md".into(),
-                format!(
-                    "# Product Requirements Document — {proj}\n\n- **Status:** Draft\n\n## 1. Problem & Goals\n\nDescribe the core problem this project solves and its target outcomes.\n\n## 2. Functional Requirements (`FR-*`)\n\n- **FR-1:** (describe the first functional requirement)\n\n## 3. Non-Functional Requirements (`NFR-*`)\n\n- **NFR-1:** (specify performance, security, or reliability bounds)\n"
+                    "# {proj} Knowledge Base\n\nCentral technical, feature, and roadmap documentation for `{proj}`.\n\n## Structure Rules\n\n- `docs/` — General & technical documentation (`docs/architecture.md`, etc.).\n- `features/{{feature_name}}_prd.md` — Product Requirements Document per feature.\n- `features/{{feature_name}}_plan.md` — Implementation plan per feature.\n- `roadmap.md` — Global roadmap referencing `features/`.\n"
                 ),
             ));
             templates.push((
@@ -728,18 +809,18 @@ pub fn scaffold_knowledge(
                     "# Architecture — {proj}\n\n- **Status:** Draft\n\n## 1. Module Structure\n\nList the primary modules/components and their responsibilities.\n\n## 2. Data Flow & Security Boundaries\n\nSummarize primary request flows, data storage, and trust boundaries.\n"
                 ),
             ));
+            templates.push((
+                ".knowledges/roadmap.md".into(),
+                format!(
+                    "# Global Roadmap — {proj}\n\n- **Status:** Draft\n\n## Active Features\n\n| Feature | PRD | Plan | Status |\n| --- | --- | --- | --- |\n| (feature-name) | `features/<feature_name>_prd.md` | `features/<feature_name>_plan.md` | Planned |\n"
+                ),
+            ));
         }
         "full" => {
             templates.push((
                 ".knowledges/README.md".into(),
                 format!(
-                    "# {proj} Knowledge Base\n\nCentral product, architecture, feature, and roadmap documentation for `{proj}`.\n\n## Reading Map\n\n- `docs/prd.md` — Product Requirements Document (`FR-*`, `NFR-*`).\n- `docs/architecture.md` — System architecture and module boundaries.\n- `docs/data-model.md` — Data storage schema and invariants.\n- `docs/decisions.md` — Architecture Decision Records (ADR).\n- `roadmap/roadmap.md` — Phases, deliverables, and exit criteria.\n- `roadmap/execution-plan.md` — Task breakdown and decision gates.\n- `features/` — Detailed per-feature specifications.\n"
-                ),
-            ));
-            templates.push((
-                ".knowledges/docs/prd.md".into(),
-                format!(
-                    "# Product Requirements Document — {proj}\n\n- **Status:** Draft\n\n## 1. Problem & Goals\n\nDescribe the core problem this project solves.\n\n## 2. Functional Requirements (`FR-*`)\n\n- **FR-1:** (describe functional requirement)\n\n## 3. Non-Functional Requirements (`NFR-*`)\n\n- **NFR-1:** (describe non-functional requirement)\n"
+                    "# {proj} Knowledge Base\n\nCentral technical, feature, and roadmap documentation for `{proj}`.\n\n## Structure Rules\n\n- `docs/` — General & technical documentation (`docs/architecture.md`, `docs/data-model.md`, `docs/decisions.md`).\n- `features/{{feature_name}}_prd.md` — Product Requirements Document per feature.\n- `features/{{feature_name}}_plan.md` — Implementation plan per feature.\n- `roadmap.md` — Global roadmap referencing `features/`.\n"
                 ),
             ));
             templates.push((
@@ -761,15 +842,9 @@ pub fn scaffold_knowledge(
                 ),
             ));
             templates.push((
-                ".knowledges/roadmap/roadmap.md".into(),
+                ".knowledges/roadmap.md".into(),
                 format!(
-                    "# Roadmap — {proj}\n\n- **Status:** Draft\n\n## Phase 1 — Foundation\n\n**Goal:** ...\n\n**Exit criteria:**\n- ...\n"
-                ),
-            ));
-            templates.push((
-                ".knowledges/roadmap/execution-plan.md".into(),
-                format!(
-                    "# Execution Plan — {proj}\n\n- **Status:** Draft\n\n## Phase 1\n\n| ID | Task | Output |\n| --- | --- | --- |\n| T-1.1 | Initialization | Core skeleton |\n"
+                    "# Global Roadmap — {proj}\n\n- **Status:** Draft\n\n## Active Features\n\n| Feature | PRD | Plan | Status |\n| --- | --- | --- | --- |\n| (feature-name) | `features/<feature_name>_prd.md` | `features/<feature_name>_plan.md` | Planned |\n"
                 ),
             ));
             templates.push((
@@ -781,26 +856,18 @@ pub fn scaffold_knowledge(
                             "title": "Docs",
                             "order": 1,
                             "docs": {
-                                "prd.md": { "title": "PRD", "order": 1 },
-                                "architecture.md": { "title": "Architecture", "order": 2 },
-                                "data-model.md": { "title": "Data Model", "order": 3 },
-                                "decisions.md": { "title": "Decisions", "order": 4 }
-                            }
-                        },
-                        "roadmap": {
-                            "title": "Roadmap",
-                            "order": 2,
-                            "docs": {
-                                "roadmap.md": { "title": "Roadmap", "order": 1 },
-                                "execution-plan.md": { "title": "Execution Plan", "order": 2 }
+                                "architecture.md": { "title": "Architecture", "order": 1 },
+                                "data-model.md": { "title": "Data Model", "order": 2 },
+                                "decisions.md": { "title": "Decisions", "order": 3 }
                             }
                         },
                         "features": {
                             "title": "Features",
-                            "order": 3,
+                            "order": 2,
                             "docs": {}
                         }
-                    }
+                    },
+                    "roadmap": "roadmap.md"
                 }))
                 .unwrap_or_else(|_| "{}".to_string())
                     + "\n",
@@ -813,9 +880,15 @@ pub fn scaffold_knowledge(
                 })?)?;
             let title = title_from_slug(&slug);
             templates.push((
-                format!(".knowledges/features/{slug}.md"),
+                format!(".knowledges/features/{slug}_prd.md"),
                 format!(
-                    "# {title}\n\n- **Status:** Draft\n- **PRD:** FR-1\n\nSummary of goals and scope for the `{title}` feature.\n\n## Behavior & Contracts\n\n- (describe inputs, outputs, and primary contracts)\n\n## Edge Cases\n\n- (list important edge cases)\n\n## Acceptance Criteria\n\n- [ ] (first acceptance criterion)\n"
+                    "# {title} — PRD\n\n- **Status:** Draft\n- **Plan:** `features/{slug}_plan.md`\n\n## 1. Problem & Goals\n\nSummary of goals and user outcomes for `{title}`.\n\n## 2. Requirements & Contracts\n\n- (describe inputs, outputs, and primary contracts)\n\n## 3. Edge Cases & Acceptance Criteria\n\n- [ ] (first acceptance criterion)\n"
+                ),
+            ));
+            templates.push((
+                format!(".knowledges/features/{slug}_plan.md"),
+                format!(
+                    "# {title} — Implementation Plan\n\n- **Status:** Draft\n- **PRD:** `features/{slug}_prd.md`\n\n## Milestones & Tasks\n\n| ID | Task | Target Files | Status |\n| --- | --- | --- | --- |\n| T-1 | Initial implementation | `src/...` | Planned |\n\n## Verification\n\n- [ ] Unit & integration tests pass\n"
                 ),
             ));
         }
@@ -856,16 +929,20 @@ pub fn scaffold_knowledge(
                 .as_object_mut()
                 .and_then(|f| f.entry("docs").or_insert_with(|| json!({})).as_object_mut())
             {
-                let fname = format!("{slug}.md");
-                if !features_docs.contains_key(&fname) {
-                    let next_order = features_docs.len() + 1;
-                    features_docs.insert(
-                        fname,
-                        json!({ "title": title_from_slug(&slug), "order": next_order }),
-                    );
-                    if let Ok(pretty) = serde_json::to_string_pretty(&map_val) {
-                        atomic_write(&map_path, format!("{pretty}\n").as_bytes())?;
+                let mut changed = false;
+                for (suffix, label) in [("_prd.md", "PRD"), ("_plan.md", "Plan")] {
+                    let fname = format!("{slug}{suffix}");
+                    if !features_docs.contains_key(&fname) {
+                        let next_order = features_docs.len() + 1;
+                        features_docs.insert(
+                            fname,
+                            json!({ "title": format!("{} ({label})", title_from_slug(&slug)), "order": next_order }),
+                        );
+                        changed = true;
                     }
+                }
+                if changed && let Ok(pretty) = serde_json::to_string_pretty(&map_val) {
+                    atomic_write(&map_path, format!("{pretty}\n").as_bytes())?;
                 }
             }
         }

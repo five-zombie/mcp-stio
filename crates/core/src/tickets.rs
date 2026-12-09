@@ -8,7 +8,10 @@ use serde_json::{Value, json};
 // ---------------------------------------------------------------- state
 
 /// Hard lifetime limit for a `virtual:write` session (`buffer.open`): max 3 minutes (D28).
-pub const MAX_VIRTUAL_SESSION_TTL_MS: i64 = 180_000;
+/// Default virtual editor session lease TTL: 10 minutes (AUD-17).
+pub const DEFAULT_VIRTUAL_SESSION_TTL_MS: i64 = 600_000;
+/// Maximum virtual editor session lease TTL: 30 minutes (AUD-17).
+pub const MAX_VIRTUAL_SESSION_TTL_MS: i64 = 1_800_000;
 
 /// Lead Planner review window before an `emergency`-urgency request auto-escalates: 1 minute (D40).
 pub const EMERGENCY_REVIEW_WINDOW_MS: i64 = 60_000;
@@ -893,7 +896,8 @@ mod tests {
         assert!(TicketState::Unfinished.allows_work());
 
         // pending is only set by the system, rejects direct work, and can be resumed/opened/cancelled
-        assert_eq!(MAX_VIRTUAL_SESSION_TTL_MS, 180_000);
+        assert_eq!(DEFAULT_VIRTUAL_SESSION_TTL_MS, 600_000);
+        assert_eq!(MAX_VIRTUAL_SESSION_TTL_MS, 1_800_000);
         assert_eq!(TicketState::parse("pending"), Some(TicketState::Pending));
         assert_eq!(TicketState::Pending.as_str(), "pending");
         assert!(!TicketState::Pending.allows_work());

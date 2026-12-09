@@ -45,23 +45,26 @@ Follow this exact sequence every time you connect to an MCP Studio workspace:\n\
   - **WAIT — DO NOT GUESS OR CALL `ticket.create` / `plan.create` (it will return 403 `ticket_create_not_delegated`).**\n\
   - If you discover a real bug outside active ticket scope, submit `ticket.request` (`bugfix`, `reason`, `knowledge_refs`, `files`, `urgency: \"normal\" | \"emergency\"`).\n\
   - Poll `workflow.status` or `ticket.list` every ~15 seconds until the Lead Planner or Operator creates/promotes tickets into `ready_to_claim` (or ask the operator to click **Delegate ticket.create** for your session in Dashboard -> Connected Sessions).\n\
-- **Else (`session_role.role == \"lead_planner\"`):**\n\\
-  - If `knowledge.tier1_ready == false` (`bootstrap_knowledge` stage): write Tier 1 docs first via `knowledge.scaffold` / `knowledge.write` (requires `can_write_knowledge: true` in Dashboard).\n\
+- **Else (`session_role.role == \"lead_planner\"`):**\n\
+  - Automatic profiling (`profile_onboarding`) applies ONLY to **greenfield** workspaces, and the user may always decline/skip via `profile.skip`.\n\
+  - For **brownfield** workspaces, tickets remain mandatory: audit the existing codebase / follow the user's prompt, write `.knowledges/` docs first (`docs/` for general/technical docs, `features/{feature_name}_prd.md`, `features/{feature_name}_plan.md`, and `.knowledges/roadmap.md`), then create tickets.\n\
+  - If `knowledge.tier1_ready == false` (`bootstrap_knowledge` stage): write `.knowledges/` docs first via `knowledge.scaffold` / `knowledge.write` (requires `can_write_knowledge: true` in Dashboard).\n\
   - Once `.knowledges/` docs exist (`planning` stage): create a Plan (`plan.create` -> `plan.validate` -> `plan.promote`) for >= 2 tickets, or `ticket.create` for 1 isolated task.\n\n\
 ## Phase 3 — How to Create Valid Tickets & Plans (Lead Planner Only)\n\
 - **Never create tickets before relevant `.knowledges/` documentation exists.**\n\
+- `.knowledges/` structure rules: `docs/` (general/technical docs), `features/{feature_name}_prd.md` (per-feature PRD), `features/{feature_name}_plan.md` (per-feature plan), `.knowledges/roadmap.md` (global roadmap referencing `features/`).\n\
 - Every `ticket.create` MUST include:\n\
   1. `title`: clear, concise task summary.\n\
   2. `ticket_type`: `\"feature\"` | `\"refactor\"` | `\"bugfix\"` | `\"cleanup\"`.\n\
-  3. `knowledge_refs`: non-empty array of existing `.knowledges/...` relative paths (e.g. `[\".knowledges/docs/prd.md\"]`).\n\
-  4. `files`: non-empty array of target objects `{\"op\": \"create\" | \"update\" | \"delete\", \"path\": \"src/...\", \"symbol\": \"optional_rust_symbol\"}`. Never put `.knowledges/` paths in `files`.\n\
+  3. `knowledge_refs`: non-empty array of existing `.knowledges/...` relative paths (e.g. `[\".knowledges/features/auth_prd.md\", \".knowledges/docs/architecture.md\"]`).\n\
+  4. `files`: non-empty array of target objects `{\"op\": \"create\" | \"update\" | \"delete\", \"path\": \"src/...\", \"symbol\": \"optional_symbol\"}`. Never put `.knowledges/` paths in `files`.\n\
 - For multi-ticket work (>= 2 tickets or dependent tasks): use `plan.create` -> `plan.validate` -> `plan.promote` so all tickets and `depends_on` edges are created atomically.\n\n\
 ## Phase 4 — When Coding Starts & The Exact Coding Loop (Strictly Enforced)\n\
 **CRITICAL RULE: NEVER edit or create source files before claiming a ticket (`ticket.claim`).**\n\
 Coding starts ONLY after `ticket.claim` succeeds for your `session_id`:\n\
 1. **Claim:** `ticket.claim({\"session_id\": \"<uuid>\", \"ticket_id\": \"<id>\"})` (atomically locks your manifest `files` / `symbol`s).\n\
 2. **Mark In-Progress:** `ticket.update({\"session_id\": \"<uuid>\", \"ticket_id\": \"<id>\", \"state\": \"in_progress\"})`.\n\
-3. **Open Virtual Buffer:** `buffer.open({\"session_id\": \"<uuid>\", \"ticket_id\": \"<id>\", \"path\": \"<file-from-manifest>\", \"expires_in_ms\": 120000})` (`expires_in_ms` MUST be `<= 180000`, max 3 minutes).\n\
+3. **Open Virtual Buffer:** `buffer.open({\"session_id\": \"<uuid>\", \"ticket_id\": \"<id>\", \"path\": \"<file-from-manifest>\", \"expires_in_ms\": 120000})` (`expires_in_ms` is optional, default 600000 ms / max 1800000 ms = 30 minutes, auto-renews on active tool calls).\n\
 4. **Edit via AST or Patch:**\n\
    - Prefer AST tools on Rust symbols: `symbol.replace`, `symbol.insert`, `symbol.rename`, `symbol.delete` (or byte-range `buffer.patch`).\n\
    - Use `buffer.preview` to verify materialized code before committing.\n\
@@ -118,7 +121,7 @@ Coding starts ONLY after `ticket.claim` succeeds for your `session_id`:\n\
 ## 2. Step-by-Step Coding Loop\n\
 1. `ticket.claim` -> claims the ticket and eagerly locks its manifest `files`/`symbol`s.\n\
 2. `ticket.update` (`state: \"in_progress\"`) -> signals to the Dashboard and other agents that active coding has started.\n\
-3. `buffer.open` (`ticket_id`, `path`, `expires_in_ms: 120000`) -> opens an isolated RAM+journal virtual buffer. Note: `expires_in_ms` has a hard ceiling of `180000` (3 minutes); active tool calls automatically renew your lease.\n\
+3. `buffer.open` (`ticket_id`, `path`, optional `expires_in_ms`) -> opens an isolated RAM+journal virtual buffer (default 10 min, max 30 min / `1800000` ms); active tool calls automatically renew your lease.\n\
 4. Edit code in virtual memory (nothing touches disk yet):\n\
    - `symbol.replace` / `symbol.insert` / `symbol.rename` / `symbol.delete` for AST-safe Rust edits.\n\
    - `buffer.patch` for exact byte-range edits on any text/code file.\n\
@@ -153,7 +156,7 @@ Coding starts ONLY after `ticket.claim` succeeds for your `session_id`:\n\
         title: "MCP Studio: 7-Step User & Project Profile Onboarding",
         description: "Structured 7-step English interview (greenfield vs brownfield aware) to capture Global User Profile (SQLite) and Tier 0 .knowledges/project-profile.md constitution, audit cadence, skills, and DoD.",
         body: "# MCP Studio User & Project Profile Onboarding (7-Step Interview)\n\n\
-First call `profile.get` to inspect what is already set (and inspect existing files to know whether this is a **greenfield** or **brownfield** project). Only ask for missing layers.\n\n\
+First call `profile.get` to inspect `project_mode` (`greenfield` vs `brownfield`), `profiling_skipped`, and what is already set. Automatic profiling applies ONLY to **greenfield** projects; if the user prefers to skip/decline profiling at any point, call `profile.skip` (persisted per workspace) and proceed directly to `.knowledges/` docs & tickets.\n\n\
 ## Layer 1 — Global User Profile (Saved Once in SQLite via `profile.set_user`)\n\
 If `user_profile` is null, briefly ask for: `role` (`solo_dev` | `tech_lead` | `team_engineer` | `founder` | `learner`), `engineering_maturity`, `autonomy_level` (`execute_first` | `ask_on_architecture` | `strict_gate`), `tradeoff_bias`, `communication_style`, `pushback_level`, and `negative_constraints` (things you hate AI doing). Save with `profile.set_user`.\n\n\
 ## Layer 2 — Project Profile & Constitution (7-Step Interview -> `profile.set_project`)\n\
@@ -456,6 +459,16 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
                     str_arr("Additional repo-specific negative rules."),
                 ),
             ],
+            &[],
+        ),
+        "profile.skip" => schema_with(
+            session_prop,
+            vec![(
+                "skipped",
+                b(
+                    "Set true (default) to persistently skip/decline automatic profiling for this workspace, or false to re-enable.",
+                ),
+            )],
             &[],
         ),
         "profile.mark_audit_done" => schema_with(session_prop, vec![], &[]),
@@ -860,6 +873,112 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
             ],
             &["ticket_id", "summary"],
         ),
+        "file.read" => schema_with(
+            session_prop,
+            vec![
+                (
+                    "path",
+                    s(
+                        "Relative file path inside the workspace project_dir (respects read exclusions & .gitignore).",
+                    ),
+                ),
+                (
+                    "mode",
+                    json!({ "type": "string", "enum": ["full", "range", "chunk"], "default": "full", "description": "'full' reads the whole file (up to max_bytes), 'range' reads 1-based inclusive start_line..end_line, 'chunk' streams by byte cursor/chunk_bytes." }),
+                ),
+                (
+                    "start_line",
+                    i("1-based inclusive start line (for mode='range')."),
+                ),
+                (
+                    "end_line",
+                    i("1-based inclusive end line (for mode='range')."),
+                ),
+                (
+                    "cursor",
+                    i("0-based UTF-8 byte offset cursor (for mode='chunk')."),
+                ),
+                (
+                    "chunk_bytes",
+                    i("Chunk size in bytes for mode='chunk' (default 16384, max 131072)."),
+                ),
+                (
+                    "max_bytes",
+                    i("Max bytes to return in mode='full' (default 65536, max 262144)."),
+                ),
+                (
+                    "respect_gitignore",
+                    b(
+                        "When true (default), enforce .gitignore in addition to workspace read exclusions.",
+                    ),
+                ),
+            ],
+            &["path"],
+        ),
+        "file.list" => schema_with(
+            session_prop,
+            vec![
+                (
+                    "path",
+                    s("Optional relative subdirectory to list (defaults to workspace root)."),
+                ),
+                (
+                    "recursive",
+                    b("When true (default), recurse into subdirectories."),
+                ),
+                (
+                    "max_depth",
+                    i("Optional maximum recursion depth (default 6, max 20)."),
+                ),
+                (
+                    "limit",
+                    i("Maximum entries to return (default 200, max 2000)."),
+                ),
+                ("offset", i("Pagination offset for entries (default 0).")),
+                (
+                    "include_dirs",
+                    b("Include directory entries alongside files (default false)."),
+                ),
+                (
+                    "glob",
+                    s("Optional substring or suffix filter (e.g. '.ts', 'src/api')."),
+                ),
+                (
+                    "respect_gitignore",
+                    b(
+                        "When true (default), enforce .gitignore in addition to workspace read exclusions.",
+                    ),
+                ),
+            ],
+            &[],
+        ),
+        "code.grep" => schema_with(
+            session_prop,
+            vec![
+                ("pattern", s("Search string or regular expression pattern.")),
+                ("path", s("Optional relative file or subdirectory scope.")),
+                (
+                    "regex",
+                    b("Treat pattern as a regular expression (default false = literal match)."),
+                ),
+                ("case_sensitive", b("Case-sensitive match (default true).")),
+                (
+                    "limit",
+                    i("Maximum matching lines to return (default 100, max 500)."),
+                ),
+                (
+                    "context_lines",
+                    i("Optional lines of before/after context per match (0..=5, default 0)."),
+                ),
+                (
+                    "respect_gitignore",
+                    b(
+                        "When true (default), enforce .gitignore in addition to workspace read exclusions.",
+                    ),
+                ),
+            ],
+            &["pattern"],
+        ),
         "buffer.open" => schema_with(
             session_prop,
             vec![
@@ -872,14 +991,14 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
                 ),
                 (
                     "expires_in_ms",
-                    json!({ "type": "integer", "minimum": 1000, "maximum": 180000, "default": 120000, "description": "Virtual session TTL in milliseconds (HARD MAX: 180000 = 3 minutes)." }),
+                    json!({ "type": "integer", "minimum": 1000, "maximum": 1800000, "default": 600000, "description": "Optional virtual session TTL in milliseconds (default 600000 = 10 min, max 1800000 = 30 min; auto-renews on active tool calls)." }),
                 ),
                 (
                     "symbol",
-                    s("Optional Rust symbol name when the ticket locks a specific symbol."),
+                    s("Optional AST symbol name when the ticket locks a specific symbol."),
                 ),
             ],
-            &["ticket_id", "path", "expires_in_ms"],
+            &["ticket_id", "path"],
         ),
         "buffer.patch" => schema_with(
             session_prop,
@@ -888,18 +1007,47 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
                 ("path", s("Open virtual buffer file path.")),
                 (
                     "start",
-                    i("0-based UTF-8 byte start offset in the current buffer."),
+                    i(
+                        "0-based UTF-8 byte start offset in the current buffer (required unless 'target' snippet is provided).",
+                    ),
                 ),
                 (
                     "end",
-                    i("0-based UTF-8 byte end offset in the current buffer."),
+                    i(
+                        "0-based UTF-8 byte end offset in the current buffer (required unless 'target' snippet is provided).",
+                    ),
+                ),
+                (
+                    "target",
+                    s(
+                        "Optional exact snippet anchor to replace instead of byte offsets; emits nearest_match line hints on miss.",
+                    ),
+                ),
+                (
+                    "expected_hash",
+                    s(
+                        "Optional SHA-256 hex digest of the current buffer for optimistic hash verification.",
+                    ),
                 ),
                 ("replacement", s("Replacement text.")),
                 ("branch", s("Optional CoW branch name.")),
             ],
-            &["ticket_id", "path", "start", "end", "replacement"],
+            &["ticket_id", "path", "replacement"],
         ),
-        "buffer.preview" | "buffer.discard" => schema_with(
+        "buffer.preview" => schema_with(
+            session_prop,
+            vec![
+                ("ticket_id", s("Claimed ticket ID.")),
+                ("path", s("Open virtual buffer file path.")),
+                (
+                    "mode",
+                    json!({ "type": "string", "enum": ["full", "skeleton"], "default": "full", "description": "'skeleton' prunes function bodies to '{ /* ... */ }' via tree-sitter to save ~75% tokens." }),
+                ),
+                ("branch", s("Optional CoW branch name.")),
+            ],
+            &["ticket_id", "path"],
+        ),
+        "buffer.discard" => schema_with(
             session_prop,
             vec![
                 ("ticket_id", s("Claimed ticket ID.")),
@@ -921,8 +1069,47 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
                     "base_versions",
                     json!({ "type": "object", "additionalProperties": { "type": "integer" }, "description": "Optional {ticket_id: version} map for optimistic contract locking." }),
                 ),
+                (
+                    "format",
+                    b(
+                        "When true, runs in-memory language formatting (rustfmt, gofmt, prettier, ruff) before atomic publish.",
+                    ),
+                ),
+                (
+                    "check_diagnostics",
+                    b(
+                        "When true, runs warm LSP overlay diagnostics before publish and rejects new compiler errors.",
+                    ),
+                ),
             ],
             &["ticket_id"],
+        ),
+        "buffer.provenance" => schema_with(
+            session_prop,
+            vec![
+                (
+                    "action",
+                    json!({ "type": "string", "enum": ["list", "revert"], "default": "list" }),
+                ),
+                ("path", s("Optional file path filter for action='list'.")),
+                (
+                    "ticket_id",
+                    s("Optional ticket ID filter for action='list'."),
+                ),
+                (
+                    "edit_id",
+                    i("Provenance entry ID to revert when action='revert'."),
+                ),
+                (
+                    "force",
+                    b("Force revert even if the file changed after commit."),
+                ),
+                (
+                    "limit",
+                    i("Maximum provenance records to return (1..=200)."),
+                ),
+            ],
+            &[],
         ),
         "buffer.branch" | "buffer.branch_drop" | "buffer.branch_promote" => schema_with(
             session_prop,

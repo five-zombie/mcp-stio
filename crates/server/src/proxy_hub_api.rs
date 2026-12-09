@@ -1236,6 +1236,7 @@ pub async fn proxy_auth_put(
                     resource: None,
                     pkce_required: true,
                     jwks_cache_ttl_ms: 600_000,
+                    access_token_ttl_secs: None,
                     updated_at: now,
                 };
                 let _ = repo::upsert_oauth_config(db.conn(), &auto_cfg, now);
@@ -1361,10 +1362,20 @@ pub async fn proxy_tokens_create(
     let (_, sess) = session_from(&state, &headers, now)?;
     require_csrf(&headers, &sess)?;
     let req: CreateProxyTokenReq = parse_optional_json(&body)?;
-    let expires_at = req
-        .expires_in_days
-        .filter(|d| *d > 0)
-        .map(|d| now.saturating_add(d.saturating_mul(86_400_000)));
+    // AUD-20: blank/omitted expiry defaults to 1 year (365 days), never permanent NULL.
+    let expires_at = match req.expires_in_days {
+        None => Some(now.saturating_add(
+            mcp_studio_storage::auth::DEFAULT_TOKEN_EXPIRY_DAYS.saturating_mul(86_400_000),
+        )),
+        Some(d) if d <= 0 => {
+            return Ok(err_resp(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_config",
+                "expires_in_days must be > 0",
+            ));
+        }
+        Some(d) => Some(now.saturating_add(d.saturating_mul(86_400_000))),
+    };
 
     let res = {
         let db = mcp_studio_core::lock(&state.runtime.db);
@@ -1507,6 +1518,8 @@ pub struct PutProxyOAuthReq {
     pub pkce_required: bool,
     #[serde(default = "default_jwks_ttl")]
     pub jwks_cache_ttl_ms: i64,
+    #[serde(default)]
+    pub access_token_ttl_secs: Option<i64>,
 }
 
 fn default_jwks_ttl() -> i64 {
@@ -1549,6 +1562,16 @@ pub async fn proxy_oauth_put(
         ));
     }
 
+    if let Some(at_ttl) = body.access_token_ttl_secs
+        && at_ttl < 60
+    {
+        return Ok(err_resp(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_config",
+            "access_token_ttl_secs must be >= 60",
+        ));
+    }
+
     let cfg = ProxyOAuthConfig {
         proxy_id: id.clone(),
         issuer: issuer_val,
@@ -1558,6 +1581,7 @@ pub async fn proxy_oauth_put(
         resource: body.resource.filter(|s| !s.trim().is_empty()),
         pkce_required: body.pkce_required,
         jwks_cache_ttl_ms: body.jwks_cache_ttl_ms.max(10_000),
+        access_token_ttl_secs: body.access_token_ttl_secs,
         updated_at: now,
     };
 
@@ -1592,6 +1616,72 @@ pub async fn proxy_oauth_put(
     };
     match res {
         Ok(()) => Ok((StatusCode::OK, Json(json!({ "oauth": cfg }))).into_response()),
+        Err(e) => Ok(map_repo_err(e)),
+    }
+}
+
+pub async fn proxy_oauth_refresh_tokens_list(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let _ = session_from(&state, &headers, now_ms())?;
+    let res = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        if repo::get_proxy(db.conn(), &id).ok().flatten().is_none() {
+            return Ok(err_resp(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "proxy instance not found",
+            ));
+        }
+        repo::list_refresh_tokens(db.conn(), &id)
+    };
+    match res {
+        Ok(tokens) => {
+            Ok((StatusCode::OK, Json(json!({ "refresh_tokens": tokens }))).into_response())
+        }
+        Err(e) => Ok(map_repo_err(e)),
+    }
+}
+
+pub async fn proxy_oauth_refresh_token_revoke(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path((id, token_id)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, sess) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &sess)?;
+    let res = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        if repo::get_proxy(db.conn(), &id).ok().flatten().is_none() {
+            return Ok(err_resp(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "proxy instance not found",
+            ));
+        }
+        let r = repo::revoke_refresh_token_by_id(db.conn(), &id, &token_id, now);
+        if matches!(r, Ok(true)) {
+            audit_proxy(
+                &state,
+                db.conn(),
+                sess.user_id,
+                "proxy.oauth.refresh_token.revoke",
+                &id,
+                now,
+            );
+        }
+        r
+    };
+    match res {
+        Ok(true) => Ok((StatusCode::OK, Json(json!({ "revoked": true }))).into_response()),
+        Ok(false) => Ok(err_resp(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "refresh token not found or already revoked",
+        )),
         Err(e) => Ok(map_repo_err(e)),
     }
 }

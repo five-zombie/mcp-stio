@@ -178,6 +178,45 @@ pub fn get_workspace_audit_changes(conn: &Connection, workspace_id: &str) -> Res
     Ok(val.unwrap_or(0).max(0) as u32)
 }
 
+/// Read whether the user persistently declined/skipped automatic profiling for a workspace (AUD-18).
+pub fn is_workspace_profiling_skipped(
+    conn: &Connection,
+    workspace_id: &str,
+) -> Result<bool, DbError> {
+    let val: Option<i64> = conn
+        .query_row(
+            "SELECT profiling_skipped FROM workspace_audit_state WHERE workspace_id = ?1",
+            params![workspace_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| DbError::Sql(e.to_string()))?;
+    Ok(val.unwrap_or(0) != 0)
+}
+
+/// Persistently mark profiling as skipped/declined (or re-enabled when `skipped = false`) for a workspace (AUD-18).
+pub fn set_workspace_profiling_skipped(
+    conn: &Connection,
+    workspace_id: &str,
+    skipped: bool,
+    now: i64,
+) -> Result<bool, DbError> {
+    let skipped_int = i64::from(skipped);
+    let skipped_at = if skipped { Some(now) } else { None };
+    conn.execute(
+        "INSERT INTO workspace_audit_state
+            (workspace_id, changes_since_audit, last_audit_at, updated_at, profiling_skipped, profiling_skipped_at)
+         VALUES (?1, 0, NULL, ?2, ?3, ?4)
+         ON CONFLICT(workspace_id) DO UPDATE SET
+            profiling_skipped = excluded.profiling_skipped,
+            profiling_skipped_at = excluded.profiling_skipped_at,
+            updated_at = excluded.updated_at",
+        params![workspace_id, now, skipped_int, skipped_at],
+    )
+    .map_err(|e| DbError::Sql(e.to_string()))?;
+    Ok(skipped)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,5 +294,12 @@ mod tests {
         );
         reset_workspace_audit_counter(db.conn(), &ws.id, 2_400).unwrap();
         assert_eq!(get_workspace_audit_changes(db.conn(), &ws.id).unwrap(), 0);
+
+        // AUD-18: persistent per-workspace profiling opt-out
+        assert!(!is_workspace_profiling_skipped(db.conn(), &ws.id).unwrap());
+        assert!(set_workspace_profiling_skipped(db.conn(), &ws.id, true, 2_500).unwrap());
+        assert!(is_workspace_profiling_skipped(db.conn(), &ws.id).unwrap());
+        assert!(!set_workspace_profiling_skipped(db.conn(), &ws.id, false, 2_600).unwrap());
+        assert!(!is_workspace_profiling_skipped(db.conn(), &ws.id).unwrap());
     }
 }

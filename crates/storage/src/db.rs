@@ -82,6 +82,21 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "proxy_oauth_provider",
         sql: include_str!("migrations/0014_proxy_oauth_provider.sql"),
     },
+    Migration {
+        version: 15,
+        name: "edit_provenance",
+        sql: include_str!("migrations/0015_edit_provenance.sql"),
+    },
+    Migration {
+        version: 16,
+        name: "oauth_expiry_and_rt_grace",
+        sql: include_str!("migrations/0016_oauth_expiry_and_rt_grace.sql"),
+    },
+    Migration {
+        version: 17,
+        name: "workspace_profiling_skip",
+        sql: include_str!("migrations/0017_workspace_profiling_skip.sql"),
+    },
 ];
 
 pub struct Migration {

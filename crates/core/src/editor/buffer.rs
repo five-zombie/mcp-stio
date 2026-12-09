@@ -145,7 +145,7 @@ impl TrunkSource for DirTrunk {
     }
 }
 
-pub(crate) fn safe_relative(path: &str) -> Option<PathBuf> {
+pub fn safe_relative(path: &str) -> Option<PathBuf> {
     let p = Path::new(path);
     let mut out = PathBuf::new();
     for c in p.components() {

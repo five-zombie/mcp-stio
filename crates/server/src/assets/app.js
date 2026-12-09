@@ -218,6 +218,7 @@ let savedOAuthConfigured = false;
 let savedOAuthIssuer = "";
 let savedOAuthClientId = "";
 let savedOAuthAudience = "mcp-studio";
+let savedOAuthTtlDays = "";
 const OFFICIAL_SCOPES = [
   "tools:read",
   "tools:job",
@@ -701,6 +702,9 @@ function switchProxyTab(tab) {
     if (currentProxyAuthMethods.some((m) => m.enabled && m.method === "bearer")) {
       loadProxyTokens(currentProxy.id);
     }
+    if (currentProxyAuthMethods.some((m) => m.enabled && m.method === "oauth")) {
+      loadProxyOAuthRefreshTokens(currentProxy.id);
+    }
   }
 }
 
@@ -950,6 +954,9 @@ function renderProxyDetail(px) {
     of.client_id.value = oauth ? (oauth.client_id || "") : "";
     of.audience.value = oauth ? (oauth.audience || "") : "";
     of.resource.value = oauth ? (oauth.resource || "") : "";
+    of.access_token_ttl_days.value = (oauth && oauth.access_token_ttl_secs)
+      ? String(Math.max(1, Math.round(oauth.access_token_ttl_secs / 86400)))
+      : "";
   }
   renderProxyAuthMethods();
 
@@ -1484,6 +1491,53 @@ async function loadProxyTokens(proxyId) {
   }
 }
 
+async function loadProxyOAuthRefreshTokens(proxyId) {
+  const list = $("px-oauth-rt-list");
+  if (!list) return;
+  const res = await api.get(`/api/v1/proxies/${encodeURIComponent(proxyId)}/oauth/refresh-tokens`);
+  list.textContent = "";
+  if (!res.ok || !res.data) return;
+  const tokens = res.data.refresh_tokens || [];
+  if (!tokens.length) {
+    const li = document.createElement("li");
+    li.className = "muted xs";
+    li.textContent = "No active OAuth refresh tokens.";
+    list.appendChild(li);
+    return;
+  }
+  for (const rt of tokens) {
+    const li = document.createElement("li");
+    li.className = "item-row";
+    const main = document.createElement("div");
+    main.className = "item-row-main";
+    const title = document.createElement("strong");
+    title.textContent = `${rt.client_id} (${String(rt.token_id || "").slice(0, 10)}…)`;
+    const meta = document.createElement("span");
+    meta.className = "muted xs";
+    meta.textContent = `expires ${new Date(rt.expires_at).toLocaleDateString()}`;
+    main.append(title, meta);
+    li.appendChild(main);
+
+    const acts = document.createElement("div");
+    acts.className = "item-row-actions";
+    const revBtn = document.createElement("button");
+    revBtn.type = "button";
+    revBtn.className = "btn btn-danger-soft btn-sm";
+    revBtn.textContent = "Revoke";
+    revBtn.addEventListener("click", async () => {
+      const r = await api.del(
+        `/api/v1/proxies/${encodeURIComponent(proxyId)}/oauth/refresh-tokens/${encodeURIComponent(rt.token_id)}`,
+        api.csrf,
+      );
+      toast(r.ok ? "Refresh token revoked" : errMsg(r.data, "Failed to revoke refresh token"), r.ok);
+      loadProxyOAuthRefreshTokens(proxyId);
+    });
+    acts.appendChild(revBtn);
+    li.appendChild(acts);
+    list.appendChild(li);
+  }
+}
+
 async function loadProxyTraces(proxyId) {
   const res = await api.get(`/api/v1/proxies/${encodeURIComponent(proxyId)}/requests`);
   const list = $("px-traces-list");
@@ -1738,6 +1792,9 @@ function fillGeneralForm(d) {
   f.host.value = d.host || "127.0.0.1";
   f.preferred_port.value = d.preferred_port || "";
   f.symbol_source.value = d.symbol_source || "auto";
+  if (f.ignored_paths) {
+    f.ignored_paths.value = Array.isArray(d.ignored_paths) ? d.ignored_paths.join("\n") : "";
+  }
   f.auto_start.checked = Boolean(d.auto_start);
 }
 
@@ -1878,11 +1935,13 @@ function isOAuthDirty() {
   const curIssuer = `https://${savedHostname}${normalizeIssuerPath(f.issuer_path.value)}`;
   const curClientId = f.client_id.value.trim();
   const curAudience = f.audience.value.trim();
+  const curTtlDays = f.access_token_ttl_days ? f.access_token_ttl_days.value.trim() : "";
   const curScopes = normalizeScopesStr(f.scopes.value);
   return (
     curIssuer !== savedOAuthIssuer ||
     curClientId !== savedOAuthClientId ||
     curAudience !== savedOAuthAudience ||
+    curTtlDays !== savedOAuthTtlDays ||
     curScopes !== savedOAuthScopes
   );
 }
@@ -1946,6 +2005,7 @@ function syncOAuthAccessUI() {
   f.issuer_path.disabled = !canEdit;
   f.client_id.disabled = !canEdit;
   f.audience.disabled = !canEdit;
+  if (f.access_token_ttl_days) f.access_token_ttl_days.disabled = !canEdit;
   if (oauthScopeBuilder) oauthScopeBuilder.setDisabled(!canEdit);
   $("btn-toggle-client-id").disabled = !canEdit;
   syncOAuthClientIdUI();
@@ -1976,14 +2036,17 @@ async function loadOAuth() {
     savedOAuthIssuer = "";
     savedOAuthClientId = "";
     savedOAuthAudience = "mcp-studio";
+    savedOAuthTtlDays = "";
     savedOAuthScopes = DEFAULT_SCOPES.join(" ");
     f.issuer_path.value = "";
     f.client_id.value = generateClientId();
     f.audience.value = savedOAuthAudience;
+    if (f.access_token_ttl_days) f.access_token_ttl_days.value = "";
     if (oauthScopeBuilder) oauthScopeBuilder.setValues(DEFAULT_SCOPES);
     else f.scopes.value = savedOAuthScopes;
     syncOAuthIssuerUI();
     syncOAuthAccessUI();
+    loadWsOAuthRefreshTokens();
     return;
   }
   const c = res.data.data;
@@ -1991,6 +2054,9 @@ async function loadOAuth() {
   savedOAuthIssuer = (c.issuer || "").trim();
   savedOAuthClientId = (c.client_id || "").trim();
   savedOAuthAudience = (c.audience || "mcp-studio").trim();
+  savedOAuthTtlDays = c.access_token_ttl_secs
+    ? String(Math.max(1, Math.round(c.access_token_ttl_secs / 86400)))
+    : "";
   const loadedScopes = (c.scopes && c.scopes.length ? c.scopes : DEFAULT_SCOPES)
     .map((s) => (s === "tools:write" ? "virtual:write" : s));
   savedOAuthScopes = loadedScopes.join(" ");
@@ -1998,10 +2064,59 @@ async function loadOAuth() {
   f.issuer_path.value = extractIssuerPath(savedOAuthIssuer, savedHostname);
   f.client_id.value = savedOAuthClientId || generateClientId();
   f.audience.value = savedOAuthAudience;
+  if (f.access_token_ttl_days) f.access_token_ttl_days.value = savedOAuthTtlDays;
   if (oauthScopeBuilder) oauthScopeBuilder.setValues(loadedScopes);
   else f.scopes.value = savedOAuthScopes;
   syncOAuthIssuerUI();
   syncOAuthAccessUI();
+  loadWsOAuthRefreshTokens();
+}
+
+async function loadWsOAuthRefreshTokens() {
+  const list = $("ws-oauth-rt-list");
+  if (!list || !currentWs) return;
+  const res = await api.get(`/api/v1/workspaces/${encodeURIComponent(currentWs.id)}/oauth/refresh-tokens`);
+  list.textContent = "";
+  if (!res.ok || !res.data) return;
+  const tokens = res.data.data || [];
+  if (!tokens.length) {
+    const li = document.createElement("li");
+    li.className = "muted xs";
+    li.textContent = "No active OAuth refresh tokens.";
+    list.appendChild(li);
+    return;
+  }
+  for (const rt of tokens) {
+    const li = document.createElement("li");
+    li.className = "item-row";
+    const main = document.createElement("div");
+    main.className = "item-row-main";
+    const title = document.createElement("strong");
+    title.textContent = `${rt.client_id} (${String(rt.token_id || "").slice(0, 10)}…)`;
+    const meta = document.createElement("span");
+    meta.className = "muted xs";
+    meta.textContent = `expires ${new Date(rt.expires_at).toLocaleDateString()}`;
+    main.append(title, meta);
+    li.appendChild(main);
+
+    const acts = document.createElement("div");
+    acts.className = "item-row-actions";
+    const revBtn = document.createElement("button");
+    revBtn.type = "button";
+    revBtn.className = "btn btn-danger-soft btn-sm";
+    revBtn.textContent = "Revoke";
+    revBtn.addEventListener("click", async () => {
+      const r = await api.del(
+        `/api/v1/workspaces/${encodeURIComponent(currentWs.id)}/oauth/refresh-tokens/${encodeURIComponent(rt.token_id)}`,
+        api.csrf,
+      );
+      toast(r.ok ? "Refresh token revoked" : errMsg(r.data, "Failed to revoke refresh token"), r.ok);
+      loadWsOAuthRefreshTokens();
+    });
+    acts.appendChild(revBtn);
+    li.appendChild(acts);
+    list.appendChild(li);
+  }
 }
 
 async function loadHeaders() {
@@ -4593,11 +4708,14 @@ function bind() {
     e.preventDefault();
     if (!currentProxy) return;
     const f = e.target;
+    const ttlDaysRaw = f.access_token_ttl_days ? f.access_token_ttl_days.value.trim() : "";
+    const ttlDays = ttlDaysRaw ? parseInt(ttlDaysRaw, 10) : 0;
     const body = {
       issuer: f.issuer.value.trim(),
       client_id: f.client_id.value.trim() || null,
       audience: f.audience.value.trim() || null,
       resource: f.resource.value.trim() || null,
+      access_token_ttl_secs: ttlDays > 0 ? ttlDays * 86400 : null,
     };
     const res = await api.put(
       `/api/v1/proxies/${encodeURIComponent(currentProxy.id)}/oauth`,
@@ -4792,6 +4910,9 @@ function bind() {
       host: f.host.value.trim(),
       preferred_port: portVal ? parseInt(portVal, 10) : null,
       symbol_source: f.symbol_source.value,
+      ignored_paths: f.ignored_paths
+        ? f.ignored_paths.value.split(/\r?\n|,/).map((s) => s.trim()).filter(Boolean)
+        : undefined,
       auto_start: f.auto_start.checked,
     };
     const res = await api.patch(`/api/v1/workspaces/${currentWs.id}`, body, api.csrf);
@@ -4870,6 +4991,9 @@ function bind() {
   $("oauth-form").audience.addEventListener("input", () => {
     syncOAuthAccessUI();
   });
+  $("oauth-form").access_token_ttl_days?.addEventListener("input", () => {
+    syncOAuthAccessUI();
+  });
   // Scope builders trigger syncOAuthAccessUI via onChange callback.
 
   $("btn-toggle-client-id").addEventListener("click", () => {
@@ -4910,6 +5034,8 @@ function bind() {
     const clientId = f.client_id.value.trim() || generateClientId();
     f.client_id.value = clientId;
     const audience = f.audience.value.trim();
+    const ttlDaysRaw = f.access_token_ttl_days ? f.access_token_ttl_days.value.trim() : "";
+    const ttlDays = ttlDaysRaw ? parseInt(ttlDaysRaw, 10) : 0;
     const scopes = normalizeScopesStr(f.scopes.value)
       .split(" ")
       .filter(Boolean);
@@ -4918,12 +5044,14 @@ function bind() {
       client_id: clientId,
       audience: audience || null,
       scopes,
+      access_token_ttl_secs: ttlDays > 0 ? ttlDays * 86400 : null,
     }, api.csrf);
     if (res.ok) {
       savedOAuthConfigured = true;
       savedOAuthIssuer = fullIssuer;
       savedOAuthClientId = clientId;
       savedOAuthAudience = audience;
+      savedOAuthTtlDays = ttlDays > 0 ? String(ttlDays) : "";
       savedOAuthScopes = scopes.join(" ");
       clientIdCustomMode = false;
       syncOAuthIssuerUI();

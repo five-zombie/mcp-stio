@@ -30,4 +30,5 @@ pub use treesitter::{
     find_definition, find_definition_in, find_references, find_references_in, list_imports_in,
     list_symbols, list_symbols_in, public_contract_hash, public_contract_hash_detail,
     public_contract_hash_detail_in, public_contract_hash_in, render_capture_template,
+    render_skeleton, render_skeleton_in,
 };

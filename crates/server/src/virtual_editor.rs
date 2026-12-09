@@ -13,18 +13,26 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use mcp_studio_ast_engine::{
-    AstLanguage, AstTransformMatch, ast_transform_in, enclosing_symbol_in,
+    AstLanguage, AstTransformMatch, CompositeSymbolSource, ast_transform_in, enclosing_symbol_in,
+    extract_file_index, render_skeleton_in,
 };
-use mcp_studio_core::editor::buffer::{BufferConfig, BufferStore, DirTrunk};
-use mcp_studio_core::editor::commit::{CommitOutcome, CommitPipeline, CommitRequest, LineEnding};
+use mcp_studio_core::editor::buffer::{BufferConfig, BufferStore, DirTrunk, safe_relative};
+use mcp_studio_core::editor::commit::{
+    CommitOutcome, CommitPipeline, CommitRequest, LineEnding, publish_atomic,
+};
+use mcp_studio_core::editor::diff::{
+    CompactDiff, SnippetPatchOutcome, apply_snippet_patch, build_unified_diff, sha256_bytes,
+};
 use mcp_studio_core::editor::preflight::syntax_preflight_in;
 use mcp_studio_core::editor::stitcher::BlockEdit;
 use mcp_studio_core::editor::symbol::{
     InsertPosition, plan_delete_in, plan_insert_in, plan_rename_in, plan_replace_in,
 };
 use mcp_studio_core::tickets::{FileOp, FileTarget};
+use mcp_studio_storage::edit_provenance::ProvenanceEntry;
 
 const DEFAULT_HOLD_TIMEOUT_MS: i64 = 5_000;
 
@@ -40,8 +48,28 @@ pub struct VirtualSessionInfo {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommittedFileEntry {
-    Published { path: String, bytes: usize },
-    Deleted { path: String },
+    Published {
+        path: String,
+        bytes: usize,
+        before_hash: String,
+        after_hash: String,
+        before_content: String,
+        unified_diff: String,
+    },
+    Deleted {
+        path: String,
+        before_hash: String,
+        before_content: String,
+        unified_diff: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct PatchBufferOutput {
+    pub edit_count: usize,
+    pub patch_bytes: usize,
+    pub target_bytes: usize,
+    pub diff: CompactDiff,
 }
 
 #[derive(Debug, Clone)]
@@ -604,8 +632,9 @@ impl VirtualEditorManager {
         start: usize,
         end: usize,
         replacement: &str,
+        expected_hash: Option<&str>,
         now_ms: i64,
-    ) -> Result<(usize, usize, usize), String> {
+    ) -> Result<PatchBufferOutput, String> {
         let branch_name = match branch {
             Some(b) if !b.trim().is_empty() => Some(validate_branch_name(b)?),
             _ => None,
@@ -640,9 +669,36 @@ impl VirtualEditorManager {
                 "file '{rel_path}' is marked for deletion (op: 'delete') and cannot be patched"
             ));
         }
-        if !sess.has_whole_file_write() {
+        ws.store.tick(now_ms);
+        let before_bytes = ws
+            .store
+            .preview(&store_id, rel_path)
+            .map_err(|e| format!("buffer read failed: {e}"))?;
+        if let Some(exp) = expected_hash
+            && !exp.trim().is_empty()
+        {
+            let actual = sha256_bytes(&before_bytes);
+            if exp.trim() != actual {
+                return Err(serde_json::json!({
+                    "error": "hash_mismatch",
+                    "expected_hash": exp.trim(),
+                    "actual_hash": actual,
+                })
+                .to_string());
+            }
+        }
+        let before_str = String::from_utf8_lossy(&before_bytes).into_owned();
+        if !sess.has_whole_file_write()
+            && !is_patch_allowed_for_symbol_scoped_targets(
+                rel_path,
+                &before_str,
+                start,
+                end,
+                &sess.targets,
+            )
+        {
             return Err(format!(
-                "file '{rel_path}' is scoped to specific AST symbol(s) {:?}; use symbol.replace / symbol.insert / symbol.rename / symbol.delete instead of buffer.patch",
+                "file '{rel_path}' is scoped to AST symbol(s) {:?}; buffer.patch is only permitted for top imports/preamble, within those symbol ranges, or non-AST files (otherwise use symbol.replace / symbol.insert / symbol.rename / symbol.delete)",
                 sess.targets
                     .iter()
                     .filter_map(|t| t.symbol.as_deref())
@@ -650,10 +706,16 @@ impl VirtualEditorManager {
             ));
         }
 
-        ws.store.tick(now_ms);
         ws.store
             .patch(&store_id, rel_path, start, end, replacement)
             .map_err(|e| format!("buffer patch failed: {e}"))?;
+
+        let after_bytes = ws
+            .store
+            .preview(&store_id, rel_path)
+            .map_err(|e| format!("buffer read failed: {e}"))?;
+        let after_str = String::from_utf8_lossy(&after_bytes).into_owned();
+        let diff = build_unified_diff(rel_path, &before_str, &after_str, 3);
 
         let block_key = if !unit.is_empty() {
             unit.to_string()
@@ -671,7 +733,140 @@ impl VirtualEditorManager {
             end,
             replacement: replacement.to_string(),
         });
-        Ok((sess.edits.len(), patch_bytes, target_bytes))
+        Ok(PatchBufferOutput {
+            edit_count: sess.edits.len(),
+            patch_bytes,
+            target_bytes,
+            diff,
+        })
+    }
+
+    /// Self-healing snippet-anchored patch (`target` -> `replacement`) with optional
+    /// `expected_hash` verification and nearest-block line hint when the anchor misses.
+    #[allow(clippy::too_many_arguments)]
+    pub fn patch_buffer_snippet(
+        &mut self,
+        workspace_id: &str,
+        ticket_id: &str,
+        branch: Option<&str>,
+        rel_path: &str,
+        unit: &str,
+        target: &str,
+        replacement: &str,
+        expected_hash: Option<&str>,
+        now_ms: i64,
+    ) -> Result<PatchBufferOutput, String> {
+        let branch_name = match branch {
+            Some(b) if !b.trim().is_empty() => Some(validate_branch_name(b)?),
+            _ => None,
+        };
+        let ws = self
+            .workspaces
+            .get_mut(workspace_id)
+            .ok_or_else(|| "no open buffer for this workspace".to_string())?;
+        let (store_id, sess) = match &branch_name {
+            Some(b) => (
+                branch_store_id(ticket_id, rel_path, b),
+                ws.branches
+                    .get_mut(&(ticket_id.to_string(), rel_path.to_string(), b.clone()))
+                    .ok_or_else(|| {
+                        format!("branch '{b}' not found for ticket '{ticket_id}' on '{rel_path}'")
+                    })?,
+            ),
+            None => (
+                session_store_id(ticket_id, rel_path),
+                ws.sessions
+                    .get_mut(&(ticket_id.to_string(), rel_path.to_string()))
+                    .ok_or_else(|| {
+                        format!("no open buffer for ticket '{ticket_id}' on '{rel_path}'")
+                    })?,
+            ),
+        };
+        if sess.frozen {
+            return Err("buffer is frozen because ticket is pending".to_string());
+        }
+        if sess.staged_delete {
+            return Err(format!(
+                "file '{rel_path}' is marked for deletion (op: 'delete') and cannot be patched"
+            ));
+        }
+        ws.store.tick(now_ms);
+        let before_bytes = ws
+            .store
+            .preview(&store_id, rel_path)
+            .map_err(|e| format!("buffer read failed: {e}"))?;
+        let before_str = String::from_utf8(before_bytes)
+            .map_err(|_| "buffer content is not valid UTF-8 for snippet patch".to_string())?;
+
+        match apply_snippet_patch(rel_path, &before_str, target, replacement, expected_hash) {
+            SnippetPatchOutcome::Applied {
+                start_byte,
+                end_byte,
+                diff,
+                ..
+            } => {
+                if !sess.has_whole_file_write()
+                    && !is_patch_allowed_for_symbol_scoped_targets(
+                        rel_path,
+                        &before_str,
+                        start_byte,
+                        end_byte,
+                        &sess.targets,
+                    )
+                {
+                    return Err(format!(
+                        "file '{rel_path}' is scoped to AST symbol(s) {:?}; buffer.patch is only permitted for top imports/preamble, within those symbol ranges, or non-AST files (otherwise use symbol.replace / symbol.insert / symbol.rename / symbol.delete)",
+                        sess.targets
+                            .iter()
+                            .filter_map(|t| t.symbol.as_deref())
+                            .collect::<Vec<_>>()
+                    ));
+                }
+                ws.store
+                    .patch(&store_id, rel_path, start_byte, end_byte, replacement)
+                    .map_err(|e| format!("buffer patch failed: {e}"))?;
+                let block_key = if !unit.is_empty() {
+                    unit.to_string()
+                } else if sess.is_new_file {
+                    "__file__".to_string()
+                } else {
+                    format!("range:{start_byte}:{end_byte}")
+                };
+                let patch_bytes = replacement.len();
+                let target_bytes = sess.base_trunk.len();
+                sess.edits.push(BlockEdit {
+                    ticket_id: ticket_id.to_string(),
+                    block: block_key,
+                    start: start_byte,
+                    end: end_byte,
+                    replacement: replacement.to_string(),
+                });
+                Ok(PatchBufferOutput {
+                    edit_count: sess.edits.len(),
+                    patch_bytes,
+                    target_bytes,
+                    diff,
+                })
+            }
+            SnippetPatchOutcome::HashMismatch { expected, actual } => Err(serde_json::json!({
+                "error": "hash_mismatch",
+                "expected_hash": expected,
+                "actual_hash": actual,
+            })
+            .to_string()),
+            SnippetPatchOutcome::AnchorNotFound { hint } => Err(serde_json::json!({
+                "error": "anchor_not_found",
+                "message": "target snippet was not found in current buffer; inspect nearest_match to self-heal",
+                "nearest_match": hint,
+            })
+            .to_string()),
+            SnippetPatchOutcome::AmbiguousAnchor { occurrences } => Err(serde_json::json!({
+                "error": "ambiguous_anchor",
+                "message": "target snippet matched multiple locations; include surrounding lines",
+                "occurrences": occurrences,
+            })
+            .to_string()),
+        }
     }
 
     /// Apply an AST symbol edit (`replace`, `insert`, `rename`, `delete`) to an open ticket file buffer.
@@ -684,7 +879,7 @@ impl VirtualEditorManager {
         rel_path: &str,
         op: SymbolOp,
         now_ms: i64,
-    ) -> Result<(usize, usize, usize), String> {
+    ) -> Result<PatchBufferOutput, String> {
         let branch_name = match branch {
             Some(b) if !b.trim().is_empty() => Some(validate_branch_name(b)?),
             _ => None,
@@ -783,6 +978,11 @@ impl VirtualEditorManager {
         };
 
         ws.store.tick(now_ms);
+        let before_bytes = ws
+            .store
+            .preview(&store_id, rel_path)
+            .map_err(|e| format!("buffer read failed: {e}"))?;
+        let before_str = String::from_utf8_lossy(&before_bytes).into_owned();
         let mut sorted = planned.clone();
         sorted.sort_by_key(|a| std::cmp::Reverse(a.start));
         let mut patch_bytes = 0usize;
@@ -792,9 +992,20 @@ impl VirtualEditorManager {
                 .patch(&store_id, rel_path, e.start, e.end, &e.replacement)
                 .map_err(|err| format!("buffer patch failed: {err}"))?;
         }
+        let after_bytes = ws
+            .store
+            .preview(&store_id, rel_path)
+            .map_err(|e| format!("buffer read failed: {e}"))?;
+        let after_str = String::from_utf8_lossy(&after_bytes).into_owned();
+        let diff = build_unified_diff(rel_path, &before_str, &after_str, 3);
         let target_bytes = sess.base_trunk.len();
         sess.edits.extend(planned);
-        Ok((sess.edits.len(), patch_bytes, target_bytes))
+        Ok(PatchBufferOutput {
+            edit_count: sess.edits.len(),
+            patch_bytes,
+            target_bytes,
+            diff,
+        })
     }
 
     /// Apply a declarative tree-sitter AST query transform (`symbol.transform`, `AUD-16`)
@@ -978,6 +1189,21 @@ impl VirtualEditorManager {
         String::from_utf8(bytes).map_err(|_| "buffer content is not valid UTF-8".to_string())
     }
 
+    /// Materialize a token-saving AST skeleton (`{ /* ... */ }`) of the current buffer.
+    pub fn preview_buffer_skeleton(
+        &mut self,
+        workspace_id: &str,
+        ticket_id: &str,
+        branch: Option<&str>,
+        rel_path: &str,
+    ) -> Result<String, String> {
+        let content = self.preview_buffer(workspace_id, ticket_id, branch, rel_path)?;
+        let Some(lang) = AstLanguage::from_path(rel_path) else {
+            return Ok(content);
+        };
+        render_skeleton_in(&content, lang).map_err(|e| format!("skeleton render failed: {e}"))
+    }
+
     pub fn open_ticket_ids(&self, workspace_id: &str) -> Vec<String> {
         self.workspaces
             .get(workspace_id)
@@ -1051,13 +1277,16 @@ impl VirtualEditorManager {
     }
 
     /// Commit all active file buffers (and any manifest whole-file `delete` targets) for `ticket_id`
-    /// via `CommitPipeline` (`QuiesceGate` + preflight + stitch + atomic publish / atomic delete).
+    /// via `CommitPipeline` (`QuiesceGate` + preflight + optional LSP overlay + formatter + atomic publish).
+    #[allow(clippy::too_many_arguments)]
     pub fn commit_ticket(
         &mut self,
         workspace_id: &str,
         project_dir: &Path,
         ticket_id: &str,
         manifest: &[FileTarget],
+        auto_format: bool,
+        diagnostic_resolver: Option<&CompositeSymbolSource>,
         now_ms: i64,
     ) -> Result<Vec<CommittedFileEntry>, String> {
         let ws = self.ensure_workspace(workspace_id, project_dir)?;
@@ -1148,23 +1377,44 @@ impl VirtualEditorManager {
                 committed_since_base,
             };
 
-            let outcome = ws
-                .pipeline
-                .commit(
-                    &mut ws.store,
-                    &req,
-                    |bytes| {
-                        if let Some(lang) = detected_lang {
-                            syntax_preflight_in(bytes, lang)
-                        } else {
-                            std::str::from_utf8(bytes)
-                                .map(|_| ())
-                                .map_err(|_| "file is not valid UTF-8".to_string())
+            let before_disk_bytes =
+                std::fs::read(project_dir.join(path)).unwrap_or_else(|_| base_trunk.clone());
+            let before_hash = sha256_bytes(&before_disk_bytes);
+            let before_content = String::from_utf8_lossy(&before_disk_bytes).into_owned();
+
+            ws.pipeline.set_auto_format(auto_format);
+            let commit_res = ws.pipeline.commit(
+                &mut ws.store,
+                &req,
+                |bytes| {
+                    let text = std::str::from_utf8(bytes)
+                        .map_err(|_| "file is not valid UTF-8".to_string())?;
+                    if let Some(lang) = detected_lang {
+                        syntax_preflight_in(bytes, lang)?;
+                    }
+                    if let Some(resolver) = diagnostic_resolver {
+                        let file_resolver = resolver.clone().with_file_path(path);
+                        let diags = file_resolver
+                            .check_overlay_diagnostics(text, Duration::from_millis(800))
+                            .map_err(|e| e.to_string())?;
+                        let errors: Vec<String> = diags
+                            .into_iter()
+                            .filter(|d| d.severity == "error")
+                            .map(|d| format!("{}:{}: {}", d.line, d.column, d.message))
+                            .collect();
+                        if !errors.is_empty() {
+                            return Err(format!(
+                                "LSP diagnostic gate failed:\n{}",
+                                errors.join("\n")
+                            ));
                         }
-                    },
-                    now_ms,
-                )
-                .map_err(|e| format!("commit failed on '{path}': {e}"))?;
+                    }
+                    Ok(())
+                },
+                now_ms,
+            );
+            ws.pipeline.set_auto_format(false);
+            let outcome = commit_res.map_err(|e| format!("commit failed on '{path}': {e}"))?;
 
             match outcome {
                 CommitOutcome::Published {
@@ -1172,6 +1422,11 @@ impl VirtualEditorManager {
                     bytes,
                     ..
                 } => {
+                    let after_bytes =
+                        std::fs::read(project_dir.join(&pub_path)).unwrap_or_default();
+                    let after_hash = sha256_bytes(&after_bytes);
+                    let after_content = String::from_utf8_lossy(&after_bytes).into_owned();
+                    let diff = build_unified_diff(&pub_path, &before_content, &after_content, 3);
                     ws.committed_log
                         .entry(pub_path.clone())
                         .or_default()
@@ -1181,6 +1436,10 @@ impl VirtualEditorManager {
                     committed_entries.push(CommittedFileEntry::Published {
                         path: pub_path,
                         bytes,
+                        before_hash,
+                        after_hash,
+                        before_content,
+                        unified_diff: diff.unified_diff,
                     });
                 }
                 CommitOutcome::Deleted { .. } => {}
@@ -1192,6 +1451,11 @@ impl VirtualEditorManager {
 
         // 2. Execute atomic file deletions (`op: "delete"`, `symbol: None`) through `QuiesceGate`.
         for del_path in &whole_file_deletes {
+            let before_disk_bytes = std::fs::read(project_dir.join(del_path)).unwrap_or_default();
+            let before_hash = sha256_bytes(&before_disk_bytes);
+            let before_content = String::from_utf8_lossy(&before_disk_bytes).into_owned();
+            let diff = build_unified_diff(del_path, &before_content, "", 3);
+
             let store_id = session_store_id(ticket_id, del_path);
             let outcome = ws
                 .pipeline
@@ -1202,7 +1466,12 @@ impl VirtualEditorManager {
                     ws.sessions
                         .remove(&(ticket_id.to_string(), rm_path.clone()));
                     ws.committed_log.remove(&rm_path);
-                    committed_entries.push(CommittedFileEntry::Deleted { path: rm_path });
+                    committed_entries.push(CommittedFileEntry::Deleted {
+                        path: rm_path,
+                        before_hash,
+                        before_content,
+                        unified_diff: diff.unified_diff,
+                    });
                 }
                 CommitOutcome::Deferred => {
                     return Err(format!(
@@ -1229,4 +1498,80 @@ impl VirtualEditorManager {
 
         Ok(committed_entries)
     }
+}
+
+/// Selectively revert a previously recorded `ProvenanceEntry` on disk atomically.
+pub fn revert_provenance_entry(
+    project_dir: &Path,
+    entry: &ProvenanceEntry,
+    force: bool,
+) -> Result<(String, String, &'static str), String> {
+    if is_knowledges_path(&entry.path) {
+        return Err("cannot revert .knowledges/ files via virtual:write".to_string());
+    }
+    let rel = safe_relative(&entry.path)
+        .ok_or_else(|| format!("invalid path in provenance entry: '{}'", entry.path))?;
+    let abs = project_dir.join(&rel);
+    let current_bytes = std::fs::read(&abs).unwrap_or_default();
+    let current_hash = sha256_bytes(&current_bytes);
+    if !force && current_hash != entry.after_hash {
+        return Err(format!(
+            "file '{}' changed since commit (expected hash {}, actual {}); pass force=true to override",
+            entry.path, entry.after_hash, current_hash
+        ));
+    }
+
+    let current_str = String::from_utf8_lossy(&current_bytes).into_owned();
+    let empty_hash = sha256_bytes(&[]);
+    if entry.before_content.is_empty() && entry.before_hash == empty_hash {
+        if abs.exists() {
+            std::fs::remove_file(&abs)
+                .map_err(|e| format!("failed removing reverted file '{}': {e}", entry.path))?;
+        }
+        let diff = build_unified_diff(&entry.path, &current_str, "", 3);
+        Ok((empty_hash, diff.unified_diff, "deleted"))
+    } else {
+        publish_atomic(project_dir, &entry.path, entry.before_content.as_bytes())
+            .map_err(|e| format!("failed restoring '{}': {e}", entry.path))?;
+        let new_hash = sha256_bytes(entry.before_content.as_bytes());
+        let diff = build_unified_diff(&entry.path, &current_str, &entry.before_content, 3);
+        Ok((new_hash, diff.unified_diff, "restored"))
+    }
+}
+
+/// AUD-17: Allow `buffer.patch` on a symbol-scoped ticket when:
+/// 1. The file is not a tree-sitter supported AST language (fallback to patch),
+/// 2. The patch byte range lies strictly before the first AST symbol (imports/preamble), or
+/// 3. The patch byte range lies inside one of the ticket's declared target symbols.
+fn is_patch_allowed_for_symbol_scoped_targets(
+    rel_path: &str,
+    source: &str,
+    start: usize,
+    end: usize,
+    targets: &[FileTarget],
+) -> bool {
+    let Some(lang) = AstLanguage::from_path(rel_path) else {
+        return true;
+    };
+    let Ok((symbols, _)) = extract_file_index(source, lang) else {
+        return true;
+    };
+    if symbols.is_empty() {
+        return true;
+    }
+    let first_sym_start = symbols
+        .iter()
+        .map(|(s, _)| s.range.start_byte)
+        .min()
+        .unwrap_or(usize::MAX);
+    // Allow patching top-of-file imports/preamble before the first symbol.
+    if end <= first_sym_start {
+        return true;
+    }
+    let allowed_names: Vec<&str> = targets.iter().filter_map(|t| t.symbol.as_deref()).collect();
+    symbols.iter().any(|(sym, _)| {
+        allowed_names.contains(&sym.name.as_str())
+            && start >= sym.range.start_byte
+            && end <= sym.range.end_byte
+    })
 }

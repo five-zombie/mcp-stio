@@ -38,12 +38,15 @@ use mcp_studio_storage::proxy_hub as proxy_repo;
 use mcp_studio_storage::secrets::{self, SecretOwnerType};
 
 const SIGNING_KEY_SECRET_NAME: &str = "oauth_es256_pkcs8_v1";
-/// Non-expiring (10-year) lifetime for built-in OAuth tokens so cloud MCP clients
-/// without automatic background refresh (e.g. Gemini Web) never hit mid-session 401s.
-const ACCESS_TOKEN_TTL_SECS: i64 = 10 * 365 * 24 * 3600;
-const REFRESH_TOKEN_TTL_MS: i64 = 10 * 365 * 24 * 60 * 60 * 1000;
+/// Default 1-year (365-day) lifetime for built-in OAuth tokens so cloud MCP clients
+/// without automatic background refresh (e.g. Gemini Web) stay connected without
+/// hitting 32-bit JS `setTimeout` overflow or premature client-side expiry caps (AUD-20).
+const DEFAULT_ACCESS_TOKEN_TTL_SECS: i64 = repo::DEFAULT_OAUTH_ACCESS_TTL_SECS;
+const DEFAULT_REFRESH_TOKEN_TTL_MS: i64 = repo::DEFAULT_OAUTH_REFRESH_TTL_MS;
 const AUTH_CODE_TTL_MS: i64 = 10 * 60 * 1000;
 const MAX_DCR_PER_WORKSPACE: usize = 64;
+const DCR_IDLE_PRUNE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+const DCR_PRUNE_BATCH: usize = 16;
 
 struct Es256SigningMaterial {
     kid: String,
@@ -74,6 +77,95 @@ fn base64url_nopad(input: &[u8]) -> String {
 fn pkce_s256(verifier: &str) -> String {
     let digest = Sha256::digest(verifier.as_bytes());
     base64url_nopad(&digest)
+}
+
+fn valid_pkce_param(raw: &str) -> bool {
+    (43..=128).contains(&raw.len())
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+}
+
+fn is_loopback_origin(url: &str) -> bool {
+    let Some(orig) = origin_of(url) else {
+        return false;
+    };
+    let Some((_, authority)) = orig.split_once("://") else {
+        return false;
+    };
+    let host = if let Some(inner) = authority.strip_prefix('[') {
+        inner.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
+fn resolve_dashboard_origin(state: &AppState) -> Option<String> {
+    mcp_studio_core::lock(&state.control.dashboard_origin)
+        .clone()
+        .or_else(|| state.control.instance.control_plane_public_origin.clone())
+        .or_else(|| {
+            let inst = &state.control.instance;
+            let host = inst.control_plane_host.as_str();
+            (matches!(host, "localhost" | "::1" | "127.0.0.1") && inst.control_plane_port != 0)
+                .then(|| {
+                    format!(
+                        "http://{}:{}",
+                        crate::control::host_bracket(host),
+                        inst.control_plane_port
+                    )
+                })
+        })
+}
+
+fn consent_redirect_response(origin: &str, id: &str) -> Response {
+    let url = format!("{origin}/?consent={id}");
+    (
+        StatusCode::SEE_OTHER,
+        [("location", url.as_str()), ("cache-control", "no-store")],
+    )
+        .into_response()
+}
+
+fn missing_dashboard_origin_response() -> Response {
+    html_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Dashboard Origin Unavailable",
+        "Configure control_plane.public_origin or sign into the MCP Studio dashboard before authorizing this client.",
+    )
+}
+
+fn validate_auth_code_redirect_and_pkce(
+    record: &repo::AuthCodeRecord,
+    form: &TokenRequestForm,
+    verifier: &str,
+) -> Result<(), Response> {
+    if let Some(ru) = form
+        .redirect_uri
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && ru != record.redirect_uri
+    {
+        return Err(oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "redirect_uri mismatch",
+        ));
+    }
+
+    if record.code_challenge_method != "S256"
+        || !constant_eq_str(&pkce_s256(verifier), &record.code_challenge)
+    {
+        return Err(oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "PKCE code_verifier verification failed",
+        ));
+    }
+
+    Ok(())
 }
 
 fn constant_eq_str(a: &str, b: &str) -> bool {
@@ -212,6 +304,7 @@ pub fn resolved_config(
         pkce_required: true,
         jwks_cache_ttl_ms: 0,
         introspection: false,
+        access_token_ttl_secs: None,
         updated_at: 0,
     });
     let issuer = cfg.issuer.trim_end_matches('/');
@@ -284,6 +377,15 @@ pub async fn authorization_server_metadata(
             .into_response();
     }
     let issuer = resource_base(&state, &workspace_id);
+    if is_loopback_origin(&issuer) {
+        state.control.logger.warn(
+            "OAuth metadata advertised with loopback issuer; external clients require an active tunnel",
+            &[
+                crate::logging::field("workspace_id", &workspace_id),
+                crate::logging::field("issuer", &issuer),
+            ],
+        );
+    }
     let scopes = supported_scopes(&state, &workspace_id);
 
     (
@@ -492,11 +594,21 @@ pub async fn register_client(
         let conn = mcp_studio_core::lock(&state.runtime.db);
         let existing = repo::list_dynamic_clients(conn.conn(), &workspace_id).unwrap_or_default();
         if existing.len() >= MAX_DCR_PER_WORKSPACE {
-            return oauth_error(
-                StatusCode::TOO_MANY_REQUESTS,
-                "invalid_client_metadata",
-                "maximum dynamic OAuth clients reached for this workspace",
-            );
+            let pruned = repo::prune_dynamic_clients(
+                conn.conn(),
+                &workspace_id,
+                now,
+                DCR_IDLE_PRUNE_MS,
+                DCR_PRUNE_BATCH,
+            )
+            .unwrap_or(0);
+            if pruned == 0 || existing.len().saturating_sub(pruned) >= MAX_DCR_PER_WORKSPACE {
+                return oauth_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "invalid_client_metadata",
+                    "maximum dynamic OAuth clients reached for this workspace",
+                );
+            }
         }
         match repo::create_dynamic_client(
             conn.conn(),
@@ -669,6 +781,13 @@ pub async fn authorize_get(
             "code_challenge with code_challenge_method=S256 is required by OAuth 2.1.",
         );
     }
+    if !valid_pkce_param(code_challenge) {
+        return html_error(
+            StatusCode::BAD_REQUEST,
+            "Invalid PKCE Challenge",
+            "code_challenge must be 43..=128 unreserved characters (RFC 7636).",
+        );
+    }
 
     let (client_label, client_scopes) =
         match validate_authorize_client(&state, &workspace_id, client_id, redirect_uri) {
@@ -709,7 +828,9 @@ pub async fn authorize_get(
         },
         None => expected_resource,
     };
-    let inst = &state.control.instance;
+    let Some(origin) = resolve_dashboard_origin(&state) else {
+        return missing_dashboard_origin_response();
+    };
     let now = now_ms();
     let id = accounts::new_token();
     {
@@ -739,33 +860,7 @@ pub async fn authorize_get(
             },
         );
     }
-    let path = format!("/?consent={id}");
-    let origin = mcp_studio_core::lock(&state.control.dashboard_origin)
-        .clone()
-        .or_else(|| {
-            let host = inst.control_plane_host.as_str();
-            (matches!(host, "localhost" | "::1" | "127.0.0.1") && inst.control_plane_port != 0)
-                .then(|| {
-                    format!(
-                        "http://{}:{}",
-                        crate::control::host_bracket(host),
-                        inst.control_plane_port
-                    )
-                })
-        });
-    let Some(origin) = origin else {
-        // A bind address behind a proxy is not a trusted browser login origin.
-        let html = format!(
-            "<p>Open <code>{path}</code> on your MCP Studio dashboard to review this request.</p>"
-        );
-        return ([("cache-control", "no-store")], Html(html)).into_response();
-    };
-    let url = format!("{origin}{path}");
-    (
-        StatusCode::SEE_OTHER,
-        [("location", url.as_str()), ("cache-control", "no-store")],
-    )
-        .into_response()
+    consent_redirect_response(&origin, &id)
 }
 
 fn expired_consent() -> ApiError {
@@ -1334,18 +1429,47 @@ pub async fn token_endpoint(
                     "code_verifier is required",
                 );
             };
+            if !valid_pkce_param(verifier) {
+                return oauth_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "code_verifier must be 43..=128 unreserved characters (RFC 7636)",
+                );
+            }
 
+            // Peek read-only first so failed resource/client/PKCE checks never burn an active code.
             let record = {
                 let conn = mcp_studio_core::lock(&state.runtime.db);
-                match repo::consume_auth_code(
+                match repo::peek_auth_code(
                     conn.conn(),
                     &workspace_id,
                     code,
                     now,
                     &state.runtime.token_pepper,
                 ) {
-                    Ok(Some(r)) => r,
-                    Ok(None) => {
+                    Ok(repo::AuthCodeLookup::Active(r)) => r,
+                    Ok(repo::AuthCodeLookup::GraceConflict) => {
+                        return oauth_error(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_grant",
+                            "authorization code was recently used by a concurrent request",
+                        );
+                    }
+                    Ok(repo::AuthCodeLookup::ReplayRevoked) => {
+                        let _ = repo::consume_auth_code(
+                            conn.conn(),
+                            &workspace_id,
+                            code,
+                            now,
+                            &state.runtime.token_pepper,
+                        );
+                        return oauth_error(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_grant",
+                            "authorization code is invalid, expired, or already used",
+                        );
+                    }
+                    Ok(repo::AuthCodeLookup::InvalidOrExpired) => {
                         return oauth_error(
                             StatusCode::BAD_REQUEST,
                             "invalid_grant",
@@ -1374,39 +1498,46 @@ pub async fn token_endpoint(
             {
                 return resp;
             }
-
-            if let Some(ru) = form
-                .redirect_uri
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                && ru != record.redirect_uri
-            {
-                return oauth_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_grant",
-                    "redirect_uri mismatch",
-                );
+            if let Err(resp) = validate_auth_code_redirect_and_pkce(&record, &form, verifier) {
+                return resp;
             }
 
-            if record.code_challenge_method != "S256"
-                || !constant_eq_str(&pkce_s256(verifier), &record.code_challenge)
-            {
-                return oauth_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_grant",
-                    "PKCE code_verifier verification failed",
-                );
-            }
+            let consumed = {
+                let conn = mcp_studio_core::lock(&state.runtime.db);
+                match repo::consume_auth_code(
+                    conn.conn(),
+                    &workspace_id,
+                    code,
+                    now,
+                    &state.runtime.token_pepper,
+                ) {
+                    Ok(Some(r)) => r,
+                    Ok(None) => {
+                        return oauth_error(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_grant",
+                            "authorization code is invalid, expired, or already used",
+                        );
+                    }
+                    Err(e) => {
+                        return oauth_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "server_error",
+                            &e.to_string(),
+                        );
+                    }
+                }
+            };
 
             issue_token_pair(
                 &state,
                 &workspace_id,
                 &issuer,
-                &record.client_id,
-                record.user_id,
-                &record.scopes,
+                &consumed.client_id,
+                consumed.user_id,
+                &consumed.scopes,
                 &audience,
+                None,
                 now,
             )
         }
@@ -1424,17 +1555,40 @@ pub async fn token_endpoint(
                 );
             };
 
+            // AUD-21: peek read-only first so failed resource/client auth never burns an active refresh token.
             let record = {
                 let conn = mcp_studio_core::lock(&state.runtime.db);
-                match repo::consume_refresh_token(
+                match repo::peek_refresh_token(
                     conn.conn(),
                     &workspace_id,
                     raw_rt,
                     now,
                     &state.runtime.token_pepper,
                 ) {
-                    Ok(Some(r)) => r,
-                    Ok(None) => {
+                    Ok(repo::RefreshTokenLookup::Active(r)) => r,
+                    Ok(repo::RefreshTokenLookup::GraceConflict) => {
+                        return oauth_error(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_grant",
+                            "refresh_token was recently rotated by a concurrent request",
+                        );
+                    }
+                    Ok(repo::RefreshTokenLookup::ReplayRevoked) => {
+                        // Replay outside grace window: revoke remaining active tokens in the client family.
+                        let _ = repo::consume_refresh_token(
+                            conn.conn(),
+                            &workspace_id,
+                            raw_rt,
+                            now,
+                            &state.runtime.token_pepper,
+                        );
+                        return oauth_error(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_grant",
+                            "refresh_token is invalid, expired, or revoked",
+                        );
+                    }
+                    Ok(repo::RefreshTokenLookup::InvalidOrExpired) => {
                         return oauth_error(
                             StatusCode::BAD_REQUEST,
                             "invalid_grant",
@@ -1488,6 +1642,7 @@ pub async fn token_endpoint(
                 record.user_id,
                 &scopes,
                 &audience,
+                Some(raw_rt),
                 now,
             )
         }
@@ -1511,6 +1666,16 @@ fn grant_targets_workspace(saved: Option<&str>, issuer: &str, resource: &str) ->
     })
 }
 
+fn workspace_access_ttl_secs(rt: &ToolRuntime, workspace_id: &str) -> i64 {
+    let conn = mcp_studio_core::lock(&rt.db);
+    repo::get_oauth_config(conn.conn(), workspace_id)
+        .ok()
+        .flatten()
+        .and_then(|c| c.access_token_ttl_secs)
+        .filter(|&s| s >= 60)
+        .unwrap_or(DEFAULT_ACCESS_TOKEN_TTL_SECS)
+}
+
 #[allow(clippy::too_many_arguments)] // maps directly to RFC 6749 token issuance claims & DB columns
 fn issue_token_pair(
     state: &Arc<AppState>,
@@ -1520,6 +1685,7 @@ fn issue_token_pair(
     user_id: i64,
     scopes: &[String],
     audience: &str,
+    rotate_from: Option<&str>,
     now: i64,
 ) -> Response {
     let mat = match load_or_create_signing_material(&state.runtime, workspace_id, now) {
@@ -1527,8 +1693,10 @@ fn issue_token_pair(
         Err(e) => return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", &e),
     };
 
+    let access_ttl_secs = workspace_access_ttl_secs(&state.runtime, workspace_id);
+    let refresh_ttl_ms = (access_ttl_secs.saturating_mul(1000)).max(DEFAULT_REFRESH_TOKEN_TTL_MS);
     let now_secs = now / 1000;
-    let exp_secs = now_secs + ACCESS_TOKEN_TTL_SECS;
+    let exp_secs = now_secs.saturating_add(access_ttl_secs);
     let scope_str = scopes.join(" ");
     let jti = accounts::new_id();
 
@@ -1559,22 +1727,48 @@ fn issue_token_pair(
     };
 
     let refresh_token = accounts::new_token();
+    let new_rt = repo::NewRefreshToken {
+        raw_token: &refresh_token,
+        workspace_id,
+        client_id,
+        user_id,
+        scopes,
+        resource: Some(audience),
+        expires_at: now.saturating_add(refresh_ttl_ms),
+        now,
+        pepper: &state.runtime.token_pepper,
+    };
     {
         let conn = mcp_studio_core::lock(&state.runtime.db);
-        if let Err(e) = repo::store_refresh_token(
-            conn.conn(),
-            &repo::NewRefreshToken {
-                raw_token: &refresh_token,
-                workspace_id,
-                client_id,
-                user_id,
-                scopes,
-                resource: Some(audience),
-                expires_at: now.saturating_add(REFRESH_TOKEN_TTL_MS),
-                now,
-                pepper: &state.runtime.token_pepper,
-            },
-        ) {
+        if let Some(old_rt) = rotate_from {
+            match repo::rotate_refresh_token_atomic(conn.conn(), workspace_id, old_rt, &new_rt) {
+                Ok(repo::RefreshTokenLookup::Active(_)) => {}
+                Ok(repo::RefreshTokenLookup::GraceConflict) => {
+                    return oauth_error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_grant",
+                        "refresh_token was recently rotated by a concurrent request",
+                    );
+                }
+                Ok(
+                    repo::RefreshTokenLookup::ReplayRevoked
+                    | repo::RefreshTokenLookup::InvalidOrExpired,
+                ) => {
+                    return oauth_error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_grant",
+                        "refresh_token is invalid, expired, or revoked",
+                    );
+                }
+                Err(e) => {
+                    return oauth_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "server_error",
+                        &e.to_string(),
+                    );
+                }
+            }
+        } else if let Err(e) = repo::store_refresh_token(conn.conn(), &new_rt) {
             return oauth_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "server_error",
@@ -1589,7 +1783,7 @@ fn issue_token_pair(
         Json(json!({
             "access_token": access_token,
             "token_type": "Bearer",
-            "expires_in": ACCESS_TOKEN_TTL_SECS,
+            "expires_in": access_ttl_secs,
             "refresh_token": refresh_token,
             "scope": scope_str,
         })),
@@ -1658,6 +1852,7 @@ pub fn proxy_resolved_config(
             pkce_required: p.pkce_required,
             jwks_cache_ttl_ms: p.jwks_cache_ttl_ms,
             introspection: false,
+            access_token_ttl_secs: p.access_token_ttl_secs,
             updated_at: p.updated_at,
         },
         None => repo::OAuthConfig {
@@ -1670,6 +1865,7 @@ pub fn proxy_resolved_config(
             pkce_required: true,
             jwks_cache_ttl_ms: 600_000,
             introspection: false,
+            access_token_ttl_secs: None,
             updated_at: 0,
         },
     };
@@ -1677,16 +1873,10 @@ pub fn proxy_resolved_config(
     let mcp_resource = format!("{base_clean}/mcp");
     let builtin = issuer.is_empty() || issuer == base_clean || issuer == mcp_resource;
     if builtin {
+        // AUD-21: always align built-in Proxy OAuth `iss` & `resource` with the active proxy base
+        // so `verify_oauth_jwt` accepts tokens whose `aud` includes `issuer`.
         cfg.issuer = base_clean.clone();
-        if cfg
-            .resource
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or("")
-            .is_empty()
-        {
-            cfg.resource = Some(base_clean);
-        }
+        cfg.resource = Some(base_clean);
     }
     Ok((cfg, builtin))
 }
@@ -1828,6 +2018,15 @@ pub async fn proxy_authorization_server_metadata(
             .into_response();
     }
     let issuer = crate::proxy_hub::proxy_resource_base(&state, &proxy_id);
+    if is_loopback_origin(&issuer) {
+        state.control.logger.warn(
+            "Proxy OAuth metadata advertised with loopback issuer; external clients require an active tunnel",
+            &[
+                crate::logging::field("proxy_id", &proxy_id),
+                crate::logging::field("issuer", &issuer),
+            ],
+        );
+    }
     (
         StatusCode::OK,
         Json(json!({
@@ -1967,11 +2166,21 @@ pub async fn proxy_register_client(
         let conn = mcp_studio_core::lock(&state.runtime.db);
         let existing = proxy_repo::list_dynamic_clients(conn.conn(), &proxy_id).unwrap_or_default();
         if existing.len() >= MAX_DCR_PER_WORKSPACE {
-            return oauth_error(
-                StatusCode::TOO_MANY_REQUESTS,
-                "invalid_client_metadata",
-                "maximum dynamic OAuth clients reached for this proxy",
-            );
+            let pruned = proxy_repo::prune_dynamic_clients(
+                conn.conn(),
+                &proxy_id,
+                now,
+                DCR_IDLE_PRUNE_MS,
+                DCR_PRUNE_BATCH,
+            )
+            .unwrap_or(0);
+            if pruned == 0 || existing.len().saturating_sub(pruned) >= MAX_DCR_PER_WORKSPACE {
+                return oauth_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "invalid_client_metadata",
+                    "maximum dynamic OAuth clients reached for this proxy",
+                );
+            }
         }
         match proxy_repo::create_dynamic_client(
             conn.conn(),
@@ -2072,6 +2281,13 @@ pub async fn proxy_authorize_get(
             "code_challenge with code_challenge_method=S256 is required by OAuth 2.1.",
         );
     }
+    if !valid_pkce_param(code_challenge) {
+        return html_error(
+            StatusCode::BAD_REQUEST,
+            "Invalid PKCE Challenge",
+            "code_challenge must be 43..=128 unreserved characters (RFC 7636).",
+        );
+    }
     let client_label =
         match validate_proxy_authorize_client(&state, &proxy_id, client_id, redirect_uri) {
             Ok(v) => v,
@@ -2094,7 +2310,9 @@ pub async fn proxy_authorize_get(
         _ => base,
     };
 
-    let inst = &state.control.instance;
+    let Some(origin) = resolve_dashboard_origin(&state) else {
+        return missing_dashboard_origin_response();
+    };
     let now = now_ms();
     let id = accounts::new_token();
     {
@@ -2124,32 +2342,7 @@ pub async fn proxy_authorize_get(
             },
         );
     }
-    let path = format!("/?consent={id}");
-    let origin = mcp_studio_core::lock(&state.control.dashboard_origin)
-        .clone()
-        .or_else(|| {
-            let host = inst.control_plane_host.as_str();
-            (matches!(host, "localhost" | "::1" | "127.0.0.1") && inst.control_plane_port != 0)
-                .then(|| {
-                    format!(
-                        "http://{}:{}",
-                        crate::control::host_bracket(host),
-                        inst.control_plane_port
-                    )
-                })
-        });
-    let Some(origin) = origin else {
-        let html = format!(
-            "<p>Open <code>{path}</code> on your MCP Studio dashboard to review this request.</p>"
-        );
-        return ([("cache-control", "no-store")], Html(html)).into_response();
-    };
-    let url = format!("{origin}{path}");
-    (
-        StatusCode::SEE_OTHER,
-        [("location", url.as_str()), ("cache-control", "no-store")],
-    )
-        .into_response()
+    consent_redirect_response(&origin, &id)
 }
 
 pub async fn proxy_token_endpoint(
@@ -2205,6 +2398,15 @@ pub async fn proxy_token_endpoint(
     };
     let now = now_ms();
     let issuer = crate::proxy_hub::proxy_resource_base(&state, &proxy_id);
+    if is_loopback_origin(&issuer) {
+        state.control.logger.warn(
+            "Proxy OAuth metadata advertised with loopback issuer; external clients require an active tunnel",
+            &[
+                crate::logging::field("proxy_id", &proxy_id),
+                crate::logging::field("issuer", &issuer),
+            ],
+        );
+    }
     let requested_resource = match form.resource.as_deref().filter(|s| !s.trim().is_empty()) {
         Some(raw_res) => match validate_proxy_resource(raw_res, &issuer) {
             Ok(c) => Some(c),
@@ -2239,17 +2441,45 @@ pub async fn proxy_token_endpoint(
                     "code_verifier is required",
                 );
             };
+            if !valid_pkce_param(verifier) {
+                return oauth_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "code_verifier must be 43..=128 unreserved characters (RFC 7636)",
+                );
+            }
             let record = {
                 let conn = mcp_studio_core::lock(&state.runtime.db);
-                match proxy_repo::consume_auth_code(
+                match proxy_repo::peek_auth_code(
                     conn.conn(),
                     &proxy_id,
                     code,
                     now,
                     &state.runtime.token_pepper,
                 ) {
-                    Ok(Some(r)) => r,
-                    Ok(None) => {
+                    Ok(repo::AuthCodeLookup::Active(r)) => r,
+                    Ok(repo::AuthCodeLookup::GraceConflict) => {
+                        return oauth_error(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_grant",
+                            "authorization code was recently used by a concurrent request",
+                        );
+                    }
+                    Ok(repo::AuthCodeLookup::ReplayRevoked) => {
+                        let _ = proxy_repo::consume_auth_code(
+                            conn.conn(),
+                            &proxy_id,
+                            code,
+                            now,
+                            &state.runtime.token_pepper,
+                        );
+                        return oauth_error(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_grant",
+                            "authorization code is invalid, expired, or already used",
+                        );
+                    }
+                    Ok(repo::AuthCodeLookup::InvalidOrExpired) => {
                         return oauth_error(
                             StatusCode::BAD_REQUEST,
                             "invalid_grant",
@@ -2277,38 +2507,46 @@ pub async fn proxy_token_endpoint(
             {
                 return resp;
             }
-            if let Some(ru) = form
-                .redirect_uri
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                && ru != record.redirect_uri
-            {
-                return oauth_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_grant",
-                    "redirect_uri mismatch",
-                );
+            if let Err(resp) = validate_auth_code_redirect_and_pkce(&record, &form, verifier) {
+                return resp;
             }
-            if record.code_challenge_method != "S256"
-                || !constant_eq_str(&pkce_s256(verifier), &record.code_challenge)
-            {
-                return oauth_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_grant",
-                    "PKCE code_verifier verification failed",
-                );
-            }
+            let consumed = {
+                let conn = mcp_studio_core::lock(&state.runtime.db);
+                match proxy_repo::consume_auth_code(
+                    conn.conn(),
+                    &proxy_id,
+                    code,
+                    now,
+                    &state.runtime.token_pepper,
+                ) {
+                    Ok(Some(r)) => r,
+                    Ok(None) => {
+                        return oauth_error(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_grant",
+                            "authorization code is invalid, expired, or already used",
+                        );
+                    }
+                    Err(e) => {
+                        return oauth_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "server_error",
+                            &e.to_string(),
+                        );
+                    }
+                }
+            };
             let audience = requested_resource
-                .or(record.resource)
+                .or(consumed.resource)
                 .unwrap_or_else(|| issuer.clone());
             issue_proxy_token_pair(
                 &state,
                 &proxy_id,
                 &issuer,
-                &record.client_id,
-                record.user_id,
+                &consumed.client_id,
+                consumed.user_id,
                 &audience,
+                None,
                 now,
             )
         }
@@ -2325,17 +2563,39 @@ pub async fn proxy_token_endpoint(
                     "refresh_token is required",
                 );
             };
+            // AUD-21: peek read-only first so failed resource/client auth never burns an active refresh token.
             let record = {
                 let conn = mcp_studio_core::lock(&state.runtime.db);
-                match proxy_repo::consume_refresh_token(
+                match proxy_repo::peek_refresh_token(
                     conn.conn(),
                     &proxy_id,
                     raw_rt,
                     now,
                     &state.runtime.token_pepper,
                 ) {
-                    Ok(Some(r)) => r,
-                    Ok(None) => {
+                    Ok(repo::RefreshTokenLookup::Active(r)) => r,
+                    Ok(repo::RefreshTokenLookup::GraceConflict) => {
+                        return oauth_error(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_grant",
+                            "refresh_token was recently rotated by a concurrent request",
+                        );
+                    }
+                    Ok(repo::RefreshTokenLookup::ReplayRevoked) => {
+                        let _ = proxy_repo::consume_refresh_token(
+                            conn.conn(),
+                            &proxy_id,
+                            raw_rt,
+                            now,
+                            &state.runtime.token_pepper,
+                        );
+                        return oauth_error(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_grant",
+                            "refresh_token is invalid, expired, or revoked",
+                        );
+                    }
+                    Ok(repo::RefreshTokenLookup::InvalidOrExpired) => {
                         return oauth_error(
                             StatusCode::BAD_REQUEST,
                             "invalid_grant",
@@ -2373,6 +2633,7 @@ pub async fn proxy_token_endpoint(
                 &record.client_id,
                 record.user_id,
                 &audience,
+                Some(raw_rt),
                 now,
             )
         }
@@ -2384,6 +2645,17 @@ pub async fn proxy_token_endpoint(
     }
 }
 
+fn proxy_access_ttl_secs(rt: &ToolRuntime, proxy_id: &str) -> i64 {
+    let conn = mcp_studio_core::lock(&rt.db);
+    proxy_repo::get_oauth_config(conn.conn(), proxy_id)
+        .ok()
+        .flatten()
+        .and_then(|c| c.access_token_ttl_secs)
+        .filter(|&s| s >= 60)
+        .unwrap_or(DEFAULT_ACCESS_TOKEN_TTL_SECS)
+}
+
+#[allow(clippy::too_many_arguments)] // maps directly to RFC 6749 proxy token issuance claims & DB columns
 fn issue_proxy_token_pair(
     state: &Arc<AppState>,
     proxy_id: &str,
@@ -2391,6 +2663,7 @@ fn issue_proxy_token_pair(
     client_id: &str,
     user_id: i64,
     audience: &str,
+    rotate_from: Option<&str>,
     now: i64,
 ) -> Response {
     let mat = match load_or_create_signing_material_for(
@@ -2402,8 +2675,10 @@ fn issue_proxy_token_pair(
         Ok(m) => m,
         Err(e) => return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", &e),
     };
+    let access_ttl_secs = proxy_access_ttl_secs(&state.runtime, proxy_id);
+    let refresh_ttl_ms = (access_ttl_secs.saturating_mul(1000)).max(DEFAULT_REFRESH_TOKEN_TTL_MS);
     let now_secs = now / 1000;
-    let exp_secs = now_secs + ACCESS_TOKEN_TTL_SECS;
+    let exp_secs = now_secs.saturating_add(access_ttl_secs);
     let jti = accounts::new_id();
     let aud_claim = if audience == issuer {
         json!(issuer)
@@ -2434,22 +2709,48 @@ fn issue_proxy_token_pair(
         }
     };
     let refresh_token = accounts::new_token();
+    let new_rt = repo::NewRefreshToken {
+        raw_token: &refresh_token,
+        workspace_id: proxy_id,
+        client_id,
+        user_id,
+        scopes: &[],
+        resource: Some(audience),
+        expires_at: now.saturating_add(refresh_ttl_ms),
+        now,
+        pepper: &state.runtime.token_pepper,
+    };
     {
         let conn = mcp_studio_core::lock(&state.runtime.db);
-        if let Err(e) = proxy_repo::store_refresh_token(
-            conn.conn(),
-            &repo::NewRefreshToken {
-                raw_token: &refresh_token,
-                workspace_id: proxy_id,
-                client_id,
-                user_id,
-                scopes: &[],
-                resource: Some(audience),
-                expires_at: now.saturating_add(REFRESH_TOKEN_TTL_MS),
-                now,
-                pepper: &state.runtime.token_pepper,
-            },
-        ) {
+        if let Some(old_rt) = rotate_from {
+            match proxy_repo::rotate_refresh_token_atomic(conn.conn(), proxy_id, old_rt, &new_rt) {
+                Ok(repo::RefreshTokenLookup::Active(_)) => {}
+                Ok(repo::RefreshTokenLookup::GraceConflict) => {
+                    return oauth_error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_grant",
+                        "refresh_token was recently rotated by a concurrent request",
+                    );
+                }
+                Ok(
+                    repo::RefreshTokenLookup::ReplayRevoked
+                    | repo::RefreshTokenLookup::InvalidOrExpired,
+                ) => {
+                    return oauth_error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_grant",
+                        "refresh_token is invalid, expired, or revoked",
+                    );
+                }
+                Err(e) => {
+                    return oauth_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "server_error",
+                        &e.to_string(),
+                    );
+                }
+            }
+        } else if let Err(e) = proxy_repo::store_refresh_token(conn.conn(), &new_rt) {
             return oauth_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "server_error",
@@ -2463,7 +2764,7 @@ fn issue_proxy_token_pair(
         Json(json!({
             "access_token": access_token,
             "token_type": "Bearer",
-            "expires_in": ACCESS_TOKEN_TTL_SECS,
+            "expires_in": access_ttl_secs,
             "refresh_token": refresh_token,
         })),
     )
@@ -2995,5 +3296,638 @@ mod tests {
             hdrs.get(WWW_AUTHENTICATE).and_then(|v| v.to_str().ok()),
             Some(r#"Basic realm="mcp-studio""#)
         );
+    }
+
+    #[tokio::test]
+    async fn aud20_aud21_default_one_year_custom_ttl_and_refresh_auth_before_consume() {
+        let (state, ws, user_id) = oauth_test_state();
+        let (cid, code, ver) = register_dcr_and_code(
+            &state,
+            &ws,
+            user_id,
+            "client_secret_post",
+            Some("secret-xyz"),
+        );
+
+        // 1. Default OAuth access token TTL is 1 year (31_536_000 secs)
+        let res = token_endpoint(
+            State(state.clone()),
+            ws.clone(),
+            HeaderMap::new(),
+            Bytes::from(format!(
+                "grant_type=authorization_code&code={code}&code_verifier={ver}&client_id={cid}&client_secret=secret-xyz"
+            )),
+        )
+        .await;
+        let (status, _, j) = resp_json(res).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(j["expires_in"], repo::DEFAULT_OAUTH_ACCESS_TTL_SECS);
+        let rt1 = j["refresh_token"].as_str().unwrap().to_string();
+
+        // 2. AUD-21: failed client auth during refresh_token grant MUST NOT consume rt1
+        let bad_auth = token_endpoint(
+            State(state.clone()),
+            ws.clone(),
+            HeaderMap::new(),
+            Bytes::from(format!(
+                "grant_type=refresh_token&refresh_token={rt1}&client_id={cid}&client_secret=wrong-secret"
+            )),
+        )
+        .await;
+        let (s_bad, _, j_bad) = resp_json(bad_auth).await;
+        assert_eq!(s_bad, StatusCode::UNAUTHORIZED);
+        assert_eq!(j_bad["error"], "invalid_client");
+
+        // 3. Configure custom access_token_ttl_secs = 7200 and retry refresh with valid secret -> succeeds!
+        {
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            repo::upsert_oauth_config(
+                conn.conn(),
+                &repo::OAuthConfig {
+                    workspace_id: ws.clone(),
+                    issuer: String::new(),
+                    client_id: None,
+                    scopes: vec!["tools:read".to_string()],
+                    audience: None,
+                    resource: None,
+                    pkce_required: true,
+                    jwks_cache_ttl_ms: 600_000,
+                    introspection: false,
+                    access_token_ttl_secs: Some(7200),
+                    updated_at: now_ms(),
+                },
+                now_ms(),
+            )
+            .unwrap();
+        }
+        let ok_refresh = token_endpoint(
+            State(state.clone()),
+            ws.clone(),
+            HeaderMap::new(),
+            Bytes::from(format!(
+                "grant_type=refresh_token&refresh_token={rt1}&client_id={cid}&client_secret=secret-xyz"
+            )),
+        )
+        .await;
+        let (s_ok, _, j_ok) = resp_json(ok_refresh).await;
+        assert_eq!(s_ok, StatusCode::OK);
+        assert_eq!(j_ok["expires_in"], 7200);
+        let rt2 = j_ok["refresh_token"].as_str().unwrap().to_string();
+        assert_ne!(rt1, rt2);
+
+        // 4. Concurrent refresh with rt1 inside grace window fails cleanly WITHOUT revoking rt2
+        let grace_res = token_endpoint(
+            State(state.clone()),
+            ws.clone(),
+            HeaderMap::new(),
+            Bytes::from(format!(
+                "grant_type=refresh_token&refresh_token={rt1}&client_id={cid}&client_secret=secret-xyz"
+            )),
+        )
+        .await;
+        let (s_grace, _, _) = resp_json(grace_res).await;
+        assert_eq!(s_grace, StatusCode::BAD_REQUEST);
+
+        // rt2 is still valid and rotates cleanly to rt3
+        let ok_rt2 = token_endpoint(
+            State(state.clone()),
+            ws.clone(),
+            HeaderMap::new(),
+            Bytes::from(format!(
+                "grant_type=refresh_token&refresh_token={rt2}&client_id={cid}&client_secret=secret-xyz"
+            )),
+        )
+        .await;
+        let (s_rt2, _, _) = resp_json(ok_rt2).await;
+        assert_eq!(s_rt2, StatusCode::OK);
+    }
+
+    fn oauth_state_with_config(cfg: crate::config::Config) -> (SharedState, String, i64, String) {
+        let dir = std::env::temp_dir().join(format!(
+            "mcp-studio-oauth-cfg-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("t.db");
+        let db = mcp_studio_storage::db::Db::open(&db_path).unwrap();
+        mcp_studio_storage::db::migrate(&db, &db_path, &dir.join("b"), 1).unwrap();
+        mcp_studio_storage::db::seed_dev_workspace(db.conn()).unwrap();
+        let ws = crate::auth::default_workspace().to_string();
+        let runtime = crate::tools::ToolRuntime::new(db, 60_000);
+        let state = crate::http::build_state(
+            &cfg,
+            "/tmp/mcp-studio-oauth-cfg-test",
+            runtime.clone(),
+            None,
+            Arc::new(crate::logging::Logger::new(crate::config::Level::Error)),
+        );
+        let now = now_ms();
+        let (user_id, proxy_id) = {
+            let conn = mcp_studio_core::lock(&runtime.db);
+            conn.conn()
+                .execute(
+                    "UPDATE workspaces SET auth_mode = 'oauth' WHERE id = ?1",
+                    rusqlite::params![&ws],
+                )
+                .unwrap();
+            let uid = accounts::create_user(conn.conn(), "tester", "Tester", "hash", now)
+                .unwrap()
+                .id;
+            let px = proxy_repo::create_proxy(
+                conn.conn(),
+                &proxy_repo::NewProxyInstance {
+                    slug: Some("px-f26".into()),
+                    title: "Proxy F26".into(),
+                    description: String::new(),
+                    host: "127.0.0.1".into(),
+                    preferred_port: Some(19920),
+                    target_url: "https://upstream.example/mcp".into(),
+                    transport: "streamable".into(),
+                    timeout_ms: proxy_repo::DEFAULT_TIMEOUT_MS,
+                    allow_localhost_target: false,
+                    auto_start: false,
+                },
+                now,
+            )
+            .unwrap();
+            proxy_repo::set_auth_methods(
+                conn.conn(),
+                &px.id,
+                &[proxy_repo::ProxyAuthMethod {
+                    method: "oauth".into(),
+                    applies_to: "all".into(),
+                    enabled: true,
+                    updated_at: now,
+                }],
+                now,
+            )
+            .unwrap();
+            (uid, px.id)
+        };
+        (state, ws, user_id, proxy_id)
+    }
+
+    fn register_proxy_dcr_and_code(
+        state: &SharedState,
+        proxy_id: &str,
+        user_id: i64,
+        auth_method: &str,
+        secret: Option<&str>,
+    ) -> (String, String, String) {
+        let now = now_ms();
+        let secret_hash = secret.map(|s| repo::hash_token(s, &state.runtime.token_pepper));
+        let verifier = "proxy-pkce-verifier-0123456789abcdefghijklmnopqrstuvwxyz";
+        let challenge = pkce_s256(verifier);
+        let code = accounts::new_token();
+        let base = crate::proxy_hub::proxy_resource_base(state, proxy_id);
+        let cb_uri = format!("{}://127.0.0.1:4321/cb", "http");
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let client = proxy_repo::create_dynamic_client(
+            conn.conn(),
+            &repo::NewDynamicOAuthClient {
+                workspace_id: proxy_id,
+                client_name: "Test Proxy Client",
+                redirect_uris: std::slice::from_ref(&cb_uri),
+                grant_types: &[
+                    "authorization_code".to_string(),
+                    "refresh_token".to_string(),
+                ],
+                response_types: &["code".to_string()],
+                token_endpoint_auth_method: auth_method,
+                client_secret_hash: secret_hash.as_deref(),
+                scopes: &[],
+                now,
+            },
+        )
+        .unwrap();
+        proxy_repo::store_auth_code(
+            conn.conn(),
+            &repo::NewAuthCode {
+                raw_code: &code,
+                workspace_id: proxy_id,
+                client_id: &client.client_id,
+                user_id,
+                redirect_uri: &cb_uri,
+                code_challenge: &challenge,
+                code_challenge_method: "S256",
+                scopes: &[],
+                resource: Some(&base),
+                expires_at: now + AUTH_CODE_TTL_MS,
+                now,
+                pepper: &state.runtime.token_pepper,
+            },
+        )
+        .unwrap();
+        (client.client_id, code, verifier.to_string())
+    }
+
+    #[tokio::test]
+    async fn f26_consent_redirect_public_origin_and_missing_error() {
+        let no_origin_cfg = crate::config::Config {
+            control_plane_host: "0.0.0.0".into(),
+            control_plane_public_origin: None,
+            ..Default::default()
+        };
+        let (st_no, ws_no, uid_no, px_no) = oauth_state_with_config(no_origin_cfg);
+        let (cid_ws, _, ver_ws) = register_dcr_and_code(&st_no, &ws_no, uid_no, "none", None);
+        let (cid_px, _, ver_px) = register_proxy_dcr_and_code(&st_no, &px_no, uid_no, "none", None);
+
+        let q_ws = AuthorizeQuery {
+            response_type: Some("code".into()),
+            client_id: Some(cid_ws),
+            redirect_uri: Some(format!("{}://127.0.0.1:4321/cb", "http")),
+            code_challenge: Some(pkce_s256(&ver_ws)),
+            code_challenge_method: Some("S256".into()),
+            ..Default::default()
+        };
+        let res_ws = authorize_get(State(st_no.clone()), ws_no.clone(), Query(q_ws)).await;
+        assert_eq!(res_ws.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(mcp_studio_core::lock(&st_no.control.oauth_consents).is_empty());
+
+        let q_px = AuthorizeQuery {
+            response_type: Some("code".into()),
+            client_id: Some(cid_px),
+            redirect_uri: Some(format!("{}://127.0.0.1:4321/cb", "http")),
+            code_challenge: Some(pkce_s256(&ver_px)),
+            code_challenge_method: Some("S256".into()),
+            ..Default::default()
+        };
+        let res_px = proxy_authorize_get(State(st_no.clone()), px_no.clone(), Query(q_px)).await;
+        assert_eq!(res_px.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(mcp_studio_core::lock(&st_no.control.oauth_consents).is_empty());
+
+        let pub_cfg = crate::config::Config {
+            control_plane_host: "0.0.0.0".into(),
+            control_plane_public_origin: Some("https://dash.example.com".into()),
+            ..Default::default()
+        };
+        let (st_pub, ws_pub, uid_pub, px_pub) = oauth_state_with_config(pub_cfg);
+        let (cid_ws2, _, ver_ws2) = register_dcr_and_code(&st_pub, &ws_pub, uid_pub, "none", None);
+        let (cid_px2, _, ver_px2) =
+            register_proxy_dcr_and_code(&st_pub, &px_pub, uid_pub, "none", None);
+
+        let r_ws = authorize_get(
+            State(st_pub.clone()),
+            ws_pub,
+            Query(AuthorizeQuery {
+                response_type: Some("code".into()),
+                client_id: Some(cid_ws2),
+                redirect_uri: Some(format!("{}://127.0.0.1:4321/cb", "http")),
+                code_challenge: Some(pkce_s256(&ver_ws2)),
+                code_challenge_method: Some("S256".into()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(r_ws.status(), StatusCode::SEE_OTHER);
+        assert!(
+            r_ws.headers()
+                .get("location")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("https://dash.example.com/?consent=")
+        );
+
+        let r_px = proxy_authorize_get(
+            State(st_pub.clone()),
+            px_pub,
+            Query(AuthorizeQuery {
+                response_type: Some("code".into()),
+                client_id: Some(cid_px2),
+                redirect_uri: Some(format!("{}://127.0.0.1:4321/cb", "http")),
+                code_challenge: Some(pkce_s256(&ver_px2)),
+                code_challenge_method: Some("S256".into()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(r_px.status(), StatusCode::SEE_OTHER);
+        assert!(
+            r_px.headers()
+                .get("location")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("https://dash.example.com/?consent=")
+        );
+    }
+
+    #[tokio::test]
+    async fn f26_token_peek_preserves_code_and_grace_window_protects_refresh_token() {
+        let (state, ws, uid, px) = oauth_state_with_config(crate::config::Config::default());
+
+        // Workspace flow
+        let (cid, code, ver) =
+            register_dcr_and_code(&state, &ws, uid, "client_secret_post", Some("sec-1"));
+        let wrong_secret = token_endpoint(
+            State(state.clone()),
+            ws.clone(),
+            HeaderMap::new(),
+            Bytes::from(format!(
+                "grant_type=authorization_code&code={code}&code_verifier={ver}&client_id={cid}&client_secret=wrong"
+            )),
+        )
+        .await;
+        assert_eq!(wrong_secret.status(), StatusCode::UNAUTHORIZED);
+
+        let wrong_pkce = token_endpoint(
+            State(state.clone()),
+            ws.clone(),
+            HeaderMap::new(),
+            Bytes::from(format!(
+                "grant_type=authorization_code&code={code}&code_verifier=wrong-pkce-verifier-0123456789abcdefghijklmnop&client_id={cid}&client_secret=sec-1"
+            )),
+        )
+        .await;
+        let (s_pkce, _, j_pkce) = resp_json(wrong_pkce).await;
+        assert_eq!(s_pkce, StatusCode::BAD_REQUEST);
+        assert_eq!(j_pkce["error"], "invalid_grant");
+        assert_eq!(
+            j_pkce["error_description"],
+            "PKCE code_verifier verification failed"
+        );
+
+        let ok_res = token_endpoint(
+            State(state.clone()),
+            ws.clone(),
+            HeaderMap::new(),
+            Bytes::from(format!(
+                "grant_type=authorization_code&code={code}&code_verifier={ver}&client_id={cid}&client_secret=sec-1"
+            )),
+        )
+        .await;
+        let (s_ok, _, j_ok) = resp_json(ok_res).await;
+        assert_eq!(s_ok, StatusCode::OK);
+        let rt = j_ok["refresh_token"].as_str().unwrap().to_string();
+
+        // Retry within 30s grace window fails cleanly without revoking rt
+        let grace_retry = token_endpoint(
+            State(state.clone()),
+            ws.clone(),
+            HeaderMap::new(),
+            Bytes::from(format!(
+                "grant_type=authorization_code&code={code}&code_verifier={ver}&client_id={cid}&client_secret=sec-1"
+            )),
+        )
+        .await;
+        assert_eq!(grace_retry.status(), StatusCode::BAD_REQUEST);
+
+        let rt_ok = token_endpoint(
+            State(state.clone()),
+            ws.clone(),
+            HeaderMap::new(),
+            Bytes::from(format!(
+                "grant_type=refresh_token&refresh_token={rt}&client_id={cid}&client_secret=sec-1"
+            )),
+        )
+        .await;
+        let (s_rt, _, j_rt) = resp_json(rt_ok).await;
+        assert_eq!(s_rt, StatusCode::OK);
+        let rt2 = j_rt["refresh_token"].as_str().unwrap().to_string();
+
+        // Backdate code used_at past grace window -> replay revokes rt2
+        {
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            let old_used = now_ms() - repo::REFRESH_GRACE_WINDOW_MS - 5_000;
+            conn.conn()
+                .execute(
+                    "UPDATE oauth_auth_codes SET used_at = ?1 WHERE workspace_id = ?2 AND client_id = ?3",
+                    rusqlite::params![old_used, &ws, &cid],
+                )
+                .unwrap();
+        }
+        let late_replay = token_endpoint(
+            State(state.clone()),
+            ws.clone(),
+            HeaderMap::new(),
+            Bytes::from(format!(
+                "grant_type=authorization_code&code={code}&code_verifier={ver}&client_id={cid}&client_secret=sec-1"
+            )),
+        )
+        .await;
+        assert_eq!(late_replay.status(), StatusCode::BAD_REQUEST);
+        let rt2_after = token_endpoint(
+            State(state.clone()),
+            ws.clone(),
+            HeaderMap::new(),
+            Bytes::from(format!(
+                "grant_type=refresh_token&refresh_token={rt2}&client_id={cid}&client_secret=sec-1"
+            )),
+        )
+        .await;
+        assert_eq!(rt2_after.status(), StatusCode::BAD_REQUEST);
+
+        // Proxy flow
+        let (pcid, pcode, pver) =
+            register_proxy_dcr_and_code(&state, &px, uid, "client_secret_post", Some("psec-1"));
+        let p_wrong = proxy_token_endpoint(
+            State(state.clone()),
+            px.clone(),
+            HeaderMap::new(),
+            Bytes::from(format!(
+                "grant_type=authorization_code&code={pcode}&code_verifier={pver}&client_id={pcid}&client_secret=bad"
+            )),
+        )
+        .await;
+        assert_eq!(p_wrong.status(), StatusCode::UNAUTHORIZED);
+
+        let p_ok = proxy_token_endpoint(
+            State(state.clone()),
+            px.clone(),
+            HeaderMap::new(),
+            Bytes::from(format!(
+                "grant_type=authorization_code&code={pcode}&code_verifier={pver}&client_id={pcid}&client_secret=psec-1"
+            )),
+        )
+        .await;
+        let (ps_ok, _, pj_ok) = resp_json(p_ok).await;
+        assert_eq!(ps_ok, StatusCode::OK);
+        let prt = pj_ok["refresh_token"].as_str().unwrap().to_string();
+
+        let p_grace = proxy_token_endpoint(
+            State(state.clone()),
+            px.clone(),
+            HeaderMap::new(),
+            Bytes::from(format!(
+                "grant_type=authorization_code&code={pcode}&code_verifier={pver}&client_id={pcid}&client_secret=psec-1"
+            )),
+        )
+        .await;
+        assert_eq!(p_grace.status(), StatusCode::BAD_REQUEST);
+
+        let prt_ok = proxy_token_endpoint(
+            State(state.clone()),
+            px.clone(),
+            HeaderMap::new(),
+            Bytes::from(format!(
+                "grant_type=refresh_token&refresh_token={prt}&client_id={pcid}&client_secret=psec-1"
+            )),
+        )
+        .await;
+        assert_eq!(prt_ok.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn f26_dcr_prunes_idle_clients_past_cap_and_rejects_active() {
+        let (state, ws, uid, px) = oauth_state_with_config(crate::config::Config::default());
+        let now = now_ms();
+        let old_ts = now - DCR_IDLE_PRUNE_MS - 10_000;
+        let cb = format!("{}://127.0.0.1:4321/cb", "http");
+        {
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            for i in 0..MAX_DCR_PER_WORKSPACE {
+                let c = repo::create_dynamic_client(
+                    conn.conn(),
+                    &repo::NewDynamicOAuthClient {
+                        workspace_id: &ws,
+                        client_name: &format!("WS-{i}"),
+                        redirect_uris: std::slice::from_ref(&cb),
+                        grant_types: &["authorization_code".into()],
+                        response_types: &["code".into()],
+                        token_endpoint_auth_method: "none",
+                        client_secret_hash: None,
+                        scopes: &["tools:read".into()],
+                        now: old_ts + i as i64,
+                    },
+                )
+                .unwrap();
+                if i > 0 {
+                    repo::store_refresh_token(
+                        conn.conn(),
+                        &repo::NewRefreshToken {
+                            raw_token: &format!("ws-rt-{i}"),
+                            workspace_id: &ws,
+                            client_id: &c.client_id,
+                            user_id: uid,
+                            scopes: &["tools:read".into()],
+                            resource: None,
+                            expires_at: now + 3_600_000,
+                            now,
+                            pepper: &state.runtime.token_pepper,
+                        },
+                    )
+                    .unwrap();
+                }
+
+                let pc = proxy_repo::create_dynamic_client(
+                    conn.conn(),
+                    &repo::NewDynamicOAuthClient {
+                        workspace_id: &px,
+                        client_name: &format!("PX-{i}"),
+                        redirect_uris: std::slice::from_ref(&cb),
+                        grant_types: &["authorization_code".into()],
+                        response_types: &["code".into()],
+                        token_endpoint_auth_method: "none",
+                        client_secret_hash: None,
+                        scopes: &[],
+                        now: old_ts + i as i64,
+                    },
+                )
+                .unwrap();
+                if i > 0 {
+                    proxy_repo::store_refresh_token(
+                        conn.conn(),
+                        &repo::NewRefreshToken {
+                            raw_token: &format!("px-rt-{i}"),
+                            workspace_id: &px,
+                            client_id: &pc.client_id,
+                            user_id: uid,
+                            scopes: &[],
+                            resource: None,
+                            expires_at: now + 3_600_000,
+                            now,
+                            pepper: &state.runtime.token_pepper,
+                        },
+                    )
+                    .unwrap();
+                }
+            }
+        }
+
+        let payload =
+            Bytes::from(json!({ "client_name": "New Client", "redirect_uris": [cb] }).to_string());
+        let ws_reg = register_client(State(state.clone()), ws.clone(), payload.clone()).await;
+        assert_eq!(ws_reg.status(), StatusCode::CREATED);
+        let ws_full = register_client(State(state.clone()), ws.clone(), payload.clone()).await;
+        assert_eq!(ws_full.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        let px_reg = proxy_register_client(State(state.clone()), px.clone(), payload.clone()).await;
+        assert_eq!(px_reg.status(), StatusCode::CREATED);
+        let px_full = proxy_register_client(State(state.clone()), px.clone(), payload).await;
+        assert_eq!(px_full.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn f26_pkce_format_validation_enforced() {
+        let (state, ws, uid, px) = oauth_state_with_config(crate::config::Config::default());
+        let (cid, code, _) = register_dcr_and_code(&state, &ws, uid, "none", None);
+        let (pcid, pcode, _) = register_proxy_dcr_and_code(&state, &px, uid, "none", None);
+
+        for bad_challenge in [
+            "short",
+            &"a".repeat(129),
+            "invalid+char/with=padding-012345678901234567",
+        ] {
+            let r_ws = authorize_get(
+                State(state.clone()),
+                ws.clone(),
+                Query(AuthorizeQuery {
+                    response_type: Some("code".into()),
+                    client_id: Some(cid.clone()),
+                    redirect_uri: Some(format!("{}://127.0.0.1:4321/cb", "http")),
+                    code_challenge: Some(bad_challenge.into()),
+                    code_challenge_method: Some("S256".into()),
+                    ..Default::default()
+                }),
+            )
+            .await;
+            assert_eq!(r_ws.status(), StatusCode::BAD_REQUEST);
+
+            let r_px = proxy_authorize_get(
+                State(state.clone()),
+                px.clone(),
+                Query(AuthorizeQuery {
+                    response_type: Some("code".into()),
+                    client_id: Some(pcid.clone()),
+                    redirect_uri: Some(format!("{}://127.0.0.1:4321/cb", "http")),
+                    code_challenge: Some(bad_challenge.into()),
+                    code_challenge_method: Some("S256".into()),
+                    ..Default::default()
+                }),
+            )
+            .await;
+            assert_eq!(r_px.status(), StatusCode::BAD_REQUEST);
+        }
+
+        let bad_ver = token_endpoint(
+            State(state.clone()),
+            ws,
+            HeaderMap::new(),
+            Bytes::from(format!(
+                "grant_type=authorization_code&code={code}&code_verifier=too_short&client_id={cid}"
+            )),
+        )
+        .await;
+        let (s_ver, _, j_ver) = resp_json(bad_ver).await;
+        assert_eq!(s_ver, StatusCode::BAD_REQUEST);
+        assert_eq!(j_ver["error"], "invalid_request");
+
+        let bad_pver = proxy_token_endpoint(
+            State(state),
+            px,
+            HeaderMap::new(),
+            Bytes::from(format!(
+                "grant_type=authorization_code&code={pcode}&code_verifier=too_short&client_id={pcid}"
+            )),
+        )
+        .await;
+        let (s_pver, _, j_pver) = resp_json(bad_pver).await;
+        assert_eq!(s_pver, StatusCode::BAD_REQUEST);
+        assert_eq!(j_pver["error"], "invalid_request");
     }
 }

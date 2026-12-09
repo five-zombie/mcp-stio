@@ -57,6 +57,10 @@ pub const TOOLS: &[ToolDef] = &[
         description: "Create or update Tier 0 .knowledges/project-profile.md with structured YAML frontmatter, auto-sync map.json & README.md, optionally record offline-safe audit skills, and return phase recalibration hints (D41).",
     },
     ToolDef {
+        name: "profile.skip",
+        description: "Persistently decline/skip (or re-enable with skipped=false) automatic profile onboarding for this workspace so workflow.status does not block work (AUD-18).",
+    },
+    ToolDef {
         name: "profile.mark_audit_done",
         description: "Reset the server-side workspace audit change counter after completing an audit pass (D41).",
     },
@@ -161,8 +165,20 @@ pub const TOOLS: &[ToolDef] = &[
         description: "Escalate a contract conflict to the planner/parent ticket.",
     },
     ToolDef {
+        name: "file.read",
+        description: "Read a workspace file (read-only, tools:read) in full, line-range ('range'), or streamable byte-cursor ('chunk') mode; respects workspace read exclusions and .gitignore (AUD-17).",
+    },
+    ToolDef {
+        name: "file.list",
+        description: "List files and directories inside the workspace project_dir (read-only, tools:read) with recursion, depth/glob filters, pagination, and read exclusions (AUD-17).",
+    },
+    ToolDef {
+        name: "code.grep",
+        description: "Search text or regex across workspace source files (read-only, tools:read) with context lines and read exclusions (AUD-17).",
+    },
+    ToolDef {
         name: "buffer.open",
-        description: "Open a virtual editor buffer for an existing or new project source file under virtual:write (requires expires_in_ms <= 180000 and non-empty scope; .knowledges/ is forbidden — use knowledge.* tools instead, D28).",
+        description: "Open a virtual editor buffer for an existing or new project source file under virtual:write (optional expires_in_ms, default 10 min / max 30 min, auto-renews; .knowledges/ is forbidden — use knowledge.* tools instead, D28/AUD-17).",
     },
     ToolDef {
         name: "buffer.patch",
@@ -179,6 +195,10 @@ pub const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "buffer.discard",
         description: "Discard an open virtual buffer and release its ticket locks.",
+    },
+    ToolDef {
+        name: "buffer.provenance",
+        description: "Inspect per-file edit provenance history (diffs & hashes) or selectively revert a committed change.",
     },
     ToolDef {
         name: "buffer.branch",
@@ -210,19 +230,19 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "symbol.replace",
-        description: "Replace a Rust AST symbol in an open virtual buffer (virtual:write).",
+        description: "Replace an AST symbol in an open virtual buffer (virtual:write).",
     },
     ToolDef {
         name: "symbol.insert",
-        description: "Insert code before or after a Rust AST symbol in an open virtual buffer (virtual:write).",
+        description: "Insert code before or after an AST symbol in an open virtual buffer (virtual:write).",
     },
     ToolDef {
         name: "symbol.rename",
-        description: "Rename a Rust AST symbol and all references in an open virtual buffer (virtual:write).",
+        description: "Rename an AST symbol and all references in an open virtual buffer (virtual:write).",
     },
     ToolDef {
         name: "symbol.delete",
-        description: "Delete an unreferenced Rust AST symbol in an open virtual buffer (virtual:write).",
+        description: "Delete an unreferenced AST symbol in an open virtual buffer (virtual:write).",
     },
     ToolDef {
         name: "symbol.transform",
@@ -413,7 +433,7 @@ pub fn tools_list_json_filtered(rt: &ToolRuntime, workspace_id: &str, scopes: &[
 pub(crate) fn session_id_property_schema() -> Value {
     json!({
         "type": ["string", "null"],
-        "description": "Persistent MCP session UUID. Pass null ONLY on your first tool call to claim a new session UUID; thereafter ALWAYS pass the exact session_id UUID returned by the server."
+        "description": "Recommended persistent MCP session UUID in request body (strictly takes precedence over Mcp-Session-Id header). Pass null ONLY on your first tool call to claim a server-issued UUID; thereafter ALWAYS pass the exact session_id returned by the server (never invent random UUIDs)."
     })
 }
 
@@ -576,7 +596,7 @@ impl ToolRuntime {
             virtual_editor: Mutex::new(crate::virtual_editor::VirtualEditorManager::new(
                 std::env::temp_dir().join(format!("mcp-studio-buffers-{}", std::process::id())),
             )),
-            symbol_info_budget: AtomicUsize::new(8_192),
+            symbol_info_budget: AtomicUsize::new(32_768),
             default_max_tool_answer_chars: AtomicUsize::new(32_768),
             ssrf_policy: Mutex::new(mcp_studio_core::proxy::SsrfPolicy::default()),
             replay_policy: Mutex::new(mcp_studio_core::queue::ReplayPolicy::None),
@@ -1265,6 +1285,15 @@ impl ToolRuntime {
             "buffer.discard" => {
                 return self.handle_buffer_discard(workspace_id, agent_id, args, now);
             }
+            "buffer.provenance" => {
+                return self.handle_buffer_provenance(
+                    workspace_id,
+                    agent_id,
+                    session_id,
+                    args,
+                    now,
+                );
+            }
             "buffer.branch" | "buffer.branch_drop" | "buffer.branch_promote" => {
                 return self.handle_buffer_branch(
                     workspace_id,
@@ -1276,6 +1305,15 @@ impl ToolRuntime {
                 );
             }
             "virtual.merge" => return self.handle_virtual_merge(workspace_id, agent_id, args, now),
+            "file.read" => {
+                return self.handle_file_read(workspace_id, args);
+            }
+            "file.list" => {
+                return self.handle_file_list(workspace_id, args);
+            }
+            "code.grep" => {
+                return self.handle_code_grep(workspace_id, args);
+            }
             "symbol.list" | "symbol.find" | "symbol.references" => {
                 return self.handle_symbol_query(workspace_id, tool, args);
             }
@@ -1294,6 +1332,7 @@ impl ToolRuntime {
             "profile.get"
             | "profile.set_user"
             | "profile.set_project"
+            | "profile.skip"
             | "profile.mark_audit_done" => {
                 return self.handle_profile_tool(workspace_id, tool, session_id, args, now);
             }
@@ -2837,20 +2876,12 @@ impl ToolRuntime {
         let expires_in_ms = args
             .get("expires_in_ms")
             .and_then(|v| v.as_i64())
-            .ok_or_else(|| {
-                ToolFailure::new(
-                    "invalid_params",
-                    format!(
-                        "expires_in_ms is required and must be in 1..={} ms (max 3 minutes)",
-                        domain::MAX_VIRTUAL_SESSION_TTL_MS
-                    ),
-                )
-            })?;
+            .unwrap_or(domain::DEFAULT_VIRTUAL_SESSION_TTL_MS);
         if expires_in_ms <= 0 || expires_in_ms > domain::MAX_VIRTUAL_SESSION_TTL_MS {
             return Err(ToolFailure::new(
                 "invalid_params",
                 format!(
-                    "expires_in_ms must be in 1..={} ms (max 3 minutes)",
+                    "expires_in_ms must be in 1..={} ms (max 30 minutes)",
                     domain::MAX_VIRTUAL_SESSION_TTL_MS
                 ),
             ));
@@ -3087,6 +3118,16 @@ impl ToolRuntime {
                     rel_path,
                     lock_symbol,
                 )?;
+                // AUD-17: auto-renew active virtual session lease so long edits don't auto-freeze.
+                if let Some(exp) = ticket.claim_expires_at {
+                    let target_exp = now.saturating_add(domain::DEFAULT_VIRTUAL_SESSION_TTL_MS);
+                    if target_exp > exp {
+                        let _ = conn.conn().execute(
+                            "UPDATE tickets SET claim_expires_at = ?1, updated_at = ?2 WHERE workspace_id = ?3 AND id = ?4",
+                            params![target_exp, now, workspace_id, ticket_id],
+                        );
+                    }
+                }
                 false
             }
         };
@@ -3119,20 +3160,13 @@ impl ToolRuntime {
             .and_then(|v| v.as_str())
             .ok_or_else(|| ToolFailure::new("invalid_params", "path is required"))?;
         let unit = args.get("unit").and_then(|v| v.as_str()).unwrap_or("");
-        let start =
-            args.get("start").and_then(|v| v.as_u64()).ok_or_else(|| {
-                ToolFailure::new("invalid_params", "start byte offset is required")
-            })? as usize;
-        let end = args
-            .get("end")
-            .and_then(|v| v.as_u64())
-            .ok_or_else(|| ToolFailure::new("invalid_params", "end byte offset is required"))?
-            as usize;
         let replacement = args
             .get("replacement")
             .and_then(|v| v.as_str())
             .ok_or_else(|| ToolFailure::new("invalid_params", "replacement is required"))?;
         let branch = args.get("branch").and_then(|v| v.as_str());
+        let expected_hash = args.get("expected_hash").and_then(|v| v.as_str());
+        let target_snippet = args.get("target").and_then(|v| v.as_str());
 
         self.verify_active_virtual_ticket(
             workspace_id,
@@ -3144,7 +3178,31 @@ impl ToolRuntime {
             now,
         )?;
 
-        let (edit_count, patch_bytes, target_bytes) = {
+        let out = if let Some(target) = target_snippet {
+            let mut ve = mcp_studio_core::lock(&self.virtual_editor);
+            ve.patch_buffer_snippet(
+                workspace_id,
+                tid,
+                branch,
+                rel_path,
+                unit,
+                target,
+                replacement,
+                expected_hash,
+                now,
+            )
+            .map_err(|e| ToolFailure::new("buffer_error", e))?
+        } else {
+            let start = args.get("start").and_then(|v| v.as_u64()).ok_or_else(|| {
+                ToolFailure::new(
+                    "invalid_params",
+                    "either 'target' snippet or 'start'+'end' byte offsets are required",
+                )
+            })? as usize;
+            let end =
+                args.get("end").and_then(|v| v.as_u64()).ok_or_else(|| {
+                    ToolFailure::new("invalid_params", "end byte offset is required")
+                })? as usize;
             let mut ve = mcp_studio_core::lock(&self.virtual_editor);
             ve.patch_buffer(
                 workspace_id,
@@ -3155,22 +3213,27 @@ impl ToolRuntime {
                 start,
                 end,
                 replacement,
+                expected_hash,
                 now,
             )
             .map_err(|e| ToolFailure::new("buffer_error", e))?
         };
         self.record_ws_metric(workspace_id, |m| {
             m.patch_ops = m.patch_ops.saturating_add(1);
-            m.total_patch_bytes = m.total_patch_bytes.saturating_add(patch_bytes as u64);
+            m.total_patch_bytes = m.total_patch_bytes.saturating_add(out.patch_bytes as u64);
             m.total_target_file_bytes = m
                 .total_target_file_bytes
-                .saturating_add(target_bytes as u64);
+                .saturating_add(out.target_bytes as u64);
         });
         let mut resp = json!({
             "ticket_id": tid,
             "path": rel_path,
-            "edit_count": edit_count,
-            "patch_bytes": patch_bytes,
+            "edit_count": out.edit_count,
+            "patch_bytes": out.patch_bytes,
+            "buffer_hash": out.diff.after_hash,
+            "lines_added": out.diff.lines_added,
+            "lines_removed": out.diff.lines_removed,
+            "unified_diff": out.diff.unified_diff,
         });
         if let Some(b) = branch
             && !b.trim().is_empty()
@@ -3197,12 +3260,27 @@ impl ToolRuntime {
             .and_then(|v| v.as_str())
             .ok_or_else(|| ToolFailure::new("invalid_params", "path is required"))?;
         let branch = args.get("branch").and_then(|v| v.as_str());
+        let mode = args
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("full");
         let content = {
             let mut ve = mcp_studio_core::lock(&self.virtual_editor);
-            ve.preview_buffer(workspace_id, tid, branch, rel_path)
-                .map_err(|e| ToolFailure::new("buffer_error", e))?
+            if mode.eq_ignore_ascii_case("skeleton") {
+                ve.preview_buffer_skeleton(workspace_id, tid, branch, rel_path)
+                    .map_err(|e| ToolFailure::new("buffer_error", e))?
+            } else {
+                ve.preview_buffer(workspace_id, tid, branch, rel_path)
+                    .map_err(|e| ToolFailure::new("buffer_error", e))?
+            }
         };
-        let mut resp = json!({ "ticket_id": tid, "path": rel_path, "content": content });
+        let mut resp = json!({
+            "ticket_id": tid,
+            "path": rel_path,
+            "mode": mode,
+            "content": content,
+        });
         if let Some(b) = branch
             && !b.trim().is_empty()
             && let Some(obj) = resp.as_object_mut()
@@ -3313,6 +3391,163 @@ impl ToolRuntime {
         }
     }
 
+    fn handle_buffer_provenance(
+        &self,
+        workspace_id: &str,
+        agent_id: &str,
+        _session_id: Option<&str>,
+        args: &Value,
+        now: i64,
+    ) -> Result<Value, ToolFailure> {
+        let action = args
+            .get("action")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("list");
+
+        if action.eq_ignore_ascii_case("revert") {
+            let edit_id = args
+                .get("edit_id")
+                .or_else(|| args.get("id"))
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| {
+                    ToolFailure::new("invalid_params", "edit_id is required for revert")
+                })?;
+            let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+
+            let (proj_dir, entry) = {
+                let conn = mcp_studio_core::lock(&self.db);
+                let dir = workspace_project_dir(conn.conn(), workspace_id).ok_or_else(|| {
+                    ToolFailure::new("invalid_params", "workspace project_dir is not configured")
+                })?;
+                let rec = mcp_studio_storage::edit_provenance::get_entry(
+                    conn.conn(),
+                    workspace_id,
+                    edit_id,
+                )
+                .map_err(|e| ToolFailure::new("db_error", e.to_string()))?
+                .ok_or_else(|| ToolFailure::new("not_found", "provenance entry not found"))?;
+                if rec.reverted_at.is_some() {
+                    return Err(ToolFailure::new(
+                        "invalid_state",
+                        format!("provenance entry {edit_id} was already reverted"),
+                    ));
+                }
+                (dir, rec)
+            };
+
+            let (new_hash, unified_diff, revert_op) =
+                crate::virtual_editor::revert_provenance_entry(&proj_dir, &entry, force)
+                    .map_err(|e| ToolFailure::new("revert_failed", e))?;
+
+            let revert_prov_id = {
+                let conn = mcp_studio_core::lock(&self.db);
+                let _ = mcp_studio_storage::edit_provenance::mark_reverted(
+                    conn.conn(),
+                    workspace_id,
+                    edit_id,
+                    now,
+                );
+                let rev_id = mcp_studio_storage::edit_provenance::record_entry(
+                    conn.conn(),
+                    workspace_id,
+                    &entry.ticket_id,
+                    agent_id,
+                    &entry.path,
+                    "reverted",
+                    &entry.after_hash,
+                    &new_hash,
+                    "",
+                    &unified_diff,
+                    now,
+                )
+                .ok();
+                let abs = proj_dir.join(&entry.path);
+                if abs.exists() {
+                    if let Ok(content) = std::fs::read_to_string(&abs) {
+                        let mtime = mcp_studio_storage::symbol_index::file_mtime_ms(&abs);
+                        let _ = mcp_studio_storage::symbol_index::reindex_file(
+                            conn.conn(),
+                            workspace_id,
+                            &entry.path,
+                            &content,
+                            mtime,
+                            now,
+                        );
+                    }
+                } else {
+                    let _ = mcp_studio_storage::symbol_index::remove_file(
+                        conn.conn(),
+                        workspace_id,
+                        &entry.path,
+                    );
+                }
+                rev_id
+            };
+
+            return Ok(json!({
+                "reverted": true,
+                "edit_id": edit_id,
+                "revert_provenance_id": revert_prov_id,
+                "path": entry.path,
+                "ticket_id": entry.ticket_id,
+                "op": revert_op,
+                "new_hash": new_hash,
+                "unified_diff": unified_diff,
+            }));
+        }
+
+        let path_filter = args
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let ticket_filter = args
+            .get("ticket_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let limit = args
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize)
+            .unwrap_or(25);
+
+        let entries = {
+            let conn = mcp_studio_core::lock(&self.db);
+            mcp_studio_storage::edit_provenance::list_provenance(
+                conn.conn(),
+                workspace_id,
+                path_filter,
+                ticket_filter,
+                limit,
+            )
+            .map_err(|e| ToolFailure::new("db_error", e.to_string()))?
+        };
+        let items: Vec<Value> = entries
+            .into_iter()
+            .map(|e| {
+                json!({
+                    "id": e.id,
+                    "ticket_id": e.ticket_id,
+                    "agent_id": e.agent_id,
+                    "path": e.path,
+                    "op": e.op,
+                    "before_hash": e.before_hash,
+                    "after_hash": e.after_hash,
+                    "unified_diff": e.unified_diff,
+                    "created_at": e.created_at,
+                    "reverted_at": e.reverted_at,
+                })
+            })
+            .collect();
+
+        Ok(json!({
+            "entries": items,
+            "total": items.len(),
+        }))
+    }
+
     fn handle_buffer_discard(
         &self,
         workspace_id: &str,
@@ -3367,7 +3602,7 @@ impl ToolRuntime {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        let (defs, refs, manifest_paths) = {
+        let (proj_dir, ignored) = {
             let conn = mcp_studio_core::lock(&self.db);
             let ws = mcp_studio_storage::workspaces::get(conn.conn(), workspace_id)
                 .map_err(|e| ToolFailure::new("db_error", e.to_string()))?
@@ -3380,16 +3615,12 @@ impl ToolRuntime {
             }
             let ignored: Vec<String> =
                 serde_json::from_str(&ws.ignored_paths_json).unwrap_or_default();
-            let proj_dir = PathBuf::from(&ws.project_dir);
-            mcp_studio_storage::symbol_index::sync_workspace_index(
-                conn.conn(),
-                workspace_id,
-                &proj_dir,
-                &ignored,
-                now,
-            )
-            .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
+            (PathBuf::from(&ws.project_dir), ignored)
+        };
+        self.sync_workspace_index_nonblocking(workspace_id, &proj_dir, &ignored, now)?;
 
+        let (defs, refs, manifest_paths) = {
+            let conn = mcp_studio_core::lock(&self.db);
             let defs = mcp_studio_storage::symbol_index::find_definitions(
                 conn.conn(),
                 workspace_id,
@@ -3618,42 +3849,48 @@ impl ToolRuntime {
             now,
         )?;
 
-        let (edit_count, patch_bytes, target_bytes) = {
+        let out = {
             let mut ve = mcp_studio_core::lock(&self.virtual_editor);
             ve.apply_symbol_op(workspace_id, tid, branch, rel_path, op, now)
                 .map_err(|e| ToolFailure::new("symbol_edit_error", e))?
         };
         self.record_ws_metric(workspace_id, |m| {
             m.patch_ops = m.patch_ops.saturating_add(1);
-            m.total_patch_bytes = m.total_patch_bytes.saturating_add(patch_bytes as u64);
+            m.total_patch_bytes = m.total_patch_bytes.saturating_add(out.patch_bytes as u64);
             m.total_target_file_bytes = m
                 .total_target_file_bytes
-                .saturating_add(target_bytes as u64);
+                .saturating_add(out.target_bytes as u64);
         });
         let mut resp = json!({
             "ticket_id": tid,
             "path": rel_path,
             "symbol": lock_sym,
-            "edit_count": edit_count,
-            "patch_bytes": patch_bytes,
+            "edit_count": out.edit_count,
+            "patch_bytes": out.patch_bytes,
+            "buffer_hash": out.diff.after_hash,
+            "lines_added": out.diff.lines_added,
+            "lines_removed": out.diff.lines_removed,
+            "unified_diff": out.diff.unified_diff,
         });
         if tool == "symbol.rename" {
-            let conn = mcp_studio_core::lock(&self.db);
-            if let (Ok(Some(ws)), Ok(Some(ticket))) = (
-                mcp_studio_storage::workspaces::get(conn.conn(), workspace_id),
-                repo::get_ticket(conn.conn(), workspace_id, tid),
-            ) && !ws.project_dir.trim().is_empty()
-            {
-                let ignored: Vec<String> =
-                    serde_json::from_str(&ws.ignored_paths_json).unwrap_or_default();
-                let proj_dir = PathBuf::from(&ws.project_dir);
-                let _ = mcp_studio_storage::symbol_index::sync_workspace_index(
-                    conn.conn(),
-                    workspace_id,
-                    &proj_dir,
-                    &ignored,
-                    now,
-                );
+            let sync_target = {
+                let conn = mcp_studio_core::lock(&self.db);
+                if let (Ok(Some(ws)), Ok(Some(ticket))) = (
+                    mcp_studio_storage::workspaces::get(conn.conn(), workspace_id),
+                    repo::get_ticket(conn.conn(), workspace_id, tid),
+                ) && !ws.project_dir.trim().is_empty()
+                {
+                    let ignored: Vec<String> =
+                        serde_json::from_str(&ws.ignored_paths_json).unwrap_or_default();
+                    Some((PathBuf::from(&ws.project_dir), ignored, ticket))
+                } else {
+                    None
+                }
+            };
+            if let Some((proj_dir, ignored, ticket)) = sync_target {
+                let _ =
+                    self.sync_workspace_index_nonblocking(workspace_id, &proj_dir, &ignored, now);
+                let conn = mcp_studio_core::lock(&self.db);
                 let manifest_paths: std::collections::BTreeSet<String> =
                     repo::parse_ticket_files(&ticket.files_json)
                         .into_iter()
@@ -3905,14 +4142,9 @@ impl ToolRuntime {
                     .map_err(|e| ToolFailure::new("scope_denied", e.to_string()))?;
                 vec![p.to_string()]
             } else {
-                mcp_studio_storage::symbol_index::sync_workspace_index(
-                    conn.conn(),
-                    workspace_id,
-                    &proj_dir,
-                    &ignored,
-                    now,
-                )
-                .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
+                drop(conn);
+                self.sync_workspace_index_nonblocking(workspace_id, &proj_dir, &ignored, now)?;
+                let conn = mcp_studio_core::lock(&self.db);
                 let mut stmt = conn
                     .conn()
                     .prepare(
@@ -4056,6 +4288,529 @@ impl ToolRuntime {
         }))
     }
 
+    /// Non-blocking 3-phase workspace symbol index sync (AUD-17):
+    /// 1. Brief DB read of indexed mtimes,
+    /// 2. Disk walk + tree-sitter parsing completely outside the global DB mutex,
+    /// 3. Brief atomic DB write of the computed delta.
+    fn sync_workspace_index_nonblocking(
+        &self,
+        workspace_id: &str,
+        proj_dir: &std::path::Path,
+        ignored: &[String],
+        now: i64,
+    ) -> Result<mcp_studio_storage::symbol_index::IndexSyncStats, ToolFailure> {
+        let existing_mtimes = {
+            let conn = mcp_studio_core::lock(&self.db);
+            mcp_studio_storage::symbol_index::list_indexed_mtimes(conn.conn(), workspace_id)
+                .map_err(|e| ToolFailure::new("db_error", e.to_string()))?
+        };
+        let delta = mcp_studio_storage::symbol_index::prepare_workspace_index_delta(
+            proj_dir,
+            ignored,
+            &existing_mtimes,
+        );
+        let conn = mcp_studio_core::lock(&self.db);
+        mcp_studio_storage::symbol_index::apply_workspace_index_delta(
+            conn.conn(),
+            workspace_id,
+            &delta,
+            now,
+        )
+        .map_err(|e| ToolFailure::new("db_error", e.to_string()))
+    }
+
+    fn workspace_project_dir_and_exclusions(
+        &self,
+        workspace_id: &str,
+        respect_gitignore: bool,
+    ) -> Result<(PathBuf, Vec<String>), ToolFailure> {
+        let (proj_dir, ignored) = {
+            let conn = mcp_studio_core::lock(&self.db);
+            let ws = mcp_studio_storage::workspaces::get(conn.conn(), workspace_id)
+                .map_err(|e| ToolFailure::new("db_error", e.to_string()))?
+                .ok_or_else(|| ToolFailure::new("not_found", "workspace not found"))?;
+            if ws.project_dir.trim().is_empty() {
+                return Err(ToolFailure::new(
+                    "invalid_params",
+                    "workspace project_dir is not configured",
+                ));
+            }
+            let ignored: Vec<String> =
+                serde_json::from_str(&ws.ignored_paths_json).unwrap_or_default();
+            (PathBuf::from(&ws.project_dir), ignored)
+        };
+        let exclusions = mcp_studio_core::policy::effective_read_exclusions(
+            &proj_dir,
+            &ignored,
+            respect_gitignore,
+        );
+        Ok((proj_dir, exclusions))
+    }
+
+    /// Read-only workspace file reader supporting `full`, `range` (1-based lines), and
+    /// `chunk` (streamable UTF-8 byte cursor) modes with read exclusions (AUD-17).
+    fn handle_file_read(&self, workspace_id: &str, args: &Value) -> Result<Value, ToolFailure> {
+        const DEFAULT_MAX_BYTES: usize = 65_536;
+        const HARD_MAX_BYTES: usize = 262_144;
+        const DEFAULT_CHUNK_BYTES: usize = 16_384;
+        const HARD_MAX_CHUNK_BYTES: usize = 131_072;
+
+        let rel_path = args
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ToolFailure::new("invalid_params", "path is required"))?;
+        let respect_gitignore = args
+            .get("respect_gitignore")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let mode = args
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if args.get("start_line").is_some() || args.get("end_line").is_some() {
+                    "range"
+                } else if args.get("cursor").is_some() || args.get("chunk_bytes").is_some() {
+                    "chunk"
+                } else {
+                    "full"
+                }
+            });
+
+        let (proj_dir, exclusions) =
+            self.workspace_project_dir_and_exclusions(workspace_id, respect_gitignore)?;
+        let abs = mcp_studio_core::policy::resolve_safe_path(
+            &proj_dir,
+            rel_path,
+            &exclusions,
+            false,
+            &[],
+        )
+        .map_err(|e| ToolFailure::new("scope_denied", e.to_string()))?;
+
+        if !abs.is_file() {
+            return Err(ToolFailure::new(
+                "not_found",
+                format!("file '{rel_path}' not found"),
+            ));
+        }
+        let bytes = std::fs::read(&abs).map_err(|e| {
+            ToolFailure::new("io_error", format!("failed reading '{rel_path}': {e}"))
+        })?;
+        if bytes.iter().take(8192).any(|&b| b == 0) {
+            return Err(ToolFailure::new(
+                "invalid_params",
+                format!("file '{rel_path}' appears to be binary"),
+            ));
+        }
+        let text = String::from_utf8(bytes).map_err(|_| {
+            ToolFailure::new(
+                "invalid_params",
+                format!("file '{rel_path}' is not valid UTF-8"),
+            )
+        })?;
+        let total_bytes = text.len();
+        let total_lines = text.lines().count();
+
+        match mode {
+            "full" => {
+                let max_bytes = args
+                    .get("max_bytes")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| (n as usize).clamp(256, HARD_MAX_BYTES))
+                    .unwrap_or(DEFAULT_MAX_BYTES);
+                if total_bytes <= max_bytes {
+                    Ok(json!({
+                        "path": rel_path,
+                        "mode": "full",
+                        "total_bytes": total_bytes,
+                        "total_lines": total_lines,
+                        "truncated": false,
+                        "content": text,
+                    }))
+                } else {
+                    let mut end = max_bytes.min(total_bytes);
+                    while end > 0 && !text.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    Ok(json!({
+                        "path": rel_path,
+                        "mode": "full",
+                        "total_bytes": total_bytes,
+                        "total_lines": total_lines,
+                        "truncated": true,
+                        "next_cursor": end,
+                        "content": &text[..end],
+                    }))
+                }
+            }
+            "range" => {
+                let start_line = args
+                    .get("start_line")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(1)
+                    .max(1) as usize;
+                let end_line = args
+                    .get("end_line")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| (n as usize).max(start_line))
+                    .unwrap_or(start_line.saturating_add(199));
+                let lines: Vec<&str> = text.lines().collect();
+                let start_idx = start_line.saturating_sub(1).min(lines.len());
+                let end_idx = end_line.min(lines.len());
+                let slice = if start_idx < end_idx {
+                    lines[start_idx..end_idx].join(
+                        "
+",
+                    )
+                } else {
+                    String::new()
+                };
+                Ok(json!({
+                    "path": rel_path,
+                    "mode": "range",
+                    "start_line": start_line,
+                    "end_line": end_idx,
+                    "total_lines": total_lines,
+                    "total_bytes": total_bytes,
+                    "has_more": end_idx < lines.len(),
+                    "content": slice,
+                }))
+            }
+            "chunk" => {
+                let raw_cursor = args.get("cursor").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let chunk_bytes = args
+                    .get("chunk_bytes")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| (n as usize).clamp(256, HARD_MAX_CHUNK_BYTES))
+                    .unwrap_or(DEFAULT_CHUNK_BYTES);
+                let mut start = raw_cursor.min(total_bytes);
+                while start < total_bytes && !text.is_char_boundary(start) {
+                    start += 1;
+                }
+                let mut end = start.saturating_add(chunk_bytes).min(total_bytes);
+                while end > start && !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let has_more = end < total_bytes;
+                Ok(json!({
+                    "path": rel_path,
+                    "mode": "chunk",
+                    "cursor": start,
+                    "next_cursor": if has_more { json!(end) } else { Value::Null },
+                    "chunk_bytes": end.saturating_sub(start),
+                    "total_bytes": total_bytes,
+                    "total_lines": total_lines,
+                    "has_more": has_more,
+                    "content": &text[start..end],
+                }))
+            }
+            other => Err(ToolFailure::new(
+                "invalid_params",
+                format!("unsupported mode '{other}'; expected 'full', 'range', or 'chunk'"),
+            )),
+        }
+    }
+
+    /// Read-only workspace directory lister enforcing read exclusions & `.gitignore` (AUD-17).
+    fn handle_file_list(&self, workspace_id: &str, args: &Value) -> Result<Value, ToolFailure> {
+        let rel_dir_opt = args
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != ".");
+        let recursive = args
+            .get("recursive")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let max_depth = args
+            .get("max_depth")
+            .and_then(|v| v.as_u64())
+            .map(|n| (n as usize).clamp(1, 20))
+            .unwrap_or(6);
+        let limit = args
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .map(|n| (n as usize).clamp(1, 2_000))
+            .unwrap_or(200);
+        let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let include_dirs = args
+            .get("include_dirs")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let glob_filter = args
+            .get("glob")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let respect_gitignore = args
+            .get("respect_gitignore")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+
+        let (proj_dir, exclusions) =
+            self.workspace_project_dir_and_exclusions(workspace_id, respect_gitignore)?;
+        let start_dir = if let Some(rel) = rel_dir_opt {
+            mcp_studio_core::policy::resolve_safe_path(&proj_dir, rel, &exclusions, false, &[])
+                .map_err(|e| ToolFailure::new("scope_denied", e.to_string()))?
+        } else {
+            proj_dir.clone()
+        };
+        if !start_dir.is_dir() {
+            return Err(ToolFailure::new("not_found", "target directory not found"));
+        }
+
+        let canon_root = std::fs::canonicalize(&proj_dir).unwrap_or_else(|_| proj_dir.clone());
+        let mut collected: Vec<(String, &'static str, u64)> = Vec::new();
+        let mut stack: Vec<(PathBuf, usize)> = vec![(start_dir, 0)];
+        const HARD_SCAN_CAP: usize = 20_000;
+
+        while let Some((cur, depth)) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&cur) else {
+                continue;
+            };
+            let mut entries: Vec<_> = rd.flatten().collect();
+            entries.sort_by_key(|e| e.file_name());
+            for entry in entries {
+                if collected.len() >= HARD_SCAN_CAP {
+                    break;
+                }
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name == ".git" {
+                    continue;
+                }
+                let rel = path
+                    .strip_prefix(&canon_root)
+                    .or_else(|_| path.strip_prefix(&proj_dir))
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+                if rel.is_empty() || mcp_studio_core::policy::is_ignored(&rel, &exclusions) {
+                    continue;
+                }
+                let matches_glob = match glob_filter {
+                    Some(g) => {
+                        let g_clean = g.trim_start_matches('*');
+                        rel.contains(g_clean) || rel.ends_with(g_clean)
+                    }
+                    None => true,
+                };
+                if ft.is_dir() {
+                    if include_dirs && matches_glob {
+                        collected.push((rel, "dir", 0));
+                    }
+                    if recursive && depth + 1 < max_depth {
+                        stack.push((path, depth + 1));
+                    }
+                } else if ft.is_file() && matches_glob {
+                    let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    collected.push((rel, "file", size));
+                }
+            }
+        }
+        collected.sort_by(|a, b| a.0.cmp(&b.0));
+        let total = collected.len();
+        let items: Vec<Value> = collected
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|(path, kind, size)| json!({ "path": path, "kind": kind, "size_bytes": size }))
+            .collect();
+        let has_more = offset.saturating_add(items.len()) < total;
+
+        Ok(json!({
+            "root": rel_dir_opt.unwrap_or("."),
+            "total": total,
+            "offset": offset,
+            "limit": limit,
+            "has_more": has_more,
+            "exclusions_applied": exclusions,
+            "entries": items,
+        }))
+    }
+
+    /// Read-only workspace text/regex search enforcing read exclusions & `.gitignore` (AUD-17).
+    fn handle_code_grep(&self, workspace_id: &str, args: &Value) -> Result<Value, ToolFailure> {
+        const MAX_GREP_FILE_BYTES: u64 = 1024 * 1024;
+        const HARD_FILES_SCANNED: usize = 5_000;
+
+        let pattern = args
+            .get("pattern")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ToolFailure::new("invalid_params", "pattern is required"))?;
+        let rel_scope = args
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != ".");
+        let is_regex = args.get("regex").and_then(|v| v.as_bool()).unwrap_or(false);
+        let case_sensitive = args
+            .get("case_sensitive")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let limit = args
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .map(|n| (n as usize).clamp(1, 500))
+            .unwrap_or(100);
+        let context_lines = args
+            .get("context_lines")
+            .and_then(|v| v.as_u64())
+            .map(|n| (n as usize).min(5))
+            .unwrap_or(0);
+        let respect_gitignore = args
+            .get("respect_gitignore")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+
+        let compiled_regex = if is_regex {
+            let re = regex::RegexBuilder::new(pattern)
+                .case_insensitive(!case_sensitive)
+                .size_limit(1 << 20)
+                .build()
+                .map_err(|e| ToolFailure::new("invalid_params", format!("invalid regex: {e}")))?;
+            Some(re)
+        } else {
+            None
+        };
+        let needle_lower = if !is_regex && !case_sensitive {
+            Some(pattern.to_ascii_lowercase())
+        } else {
+            None
+        };
+
+        let (proj_dir, exclusions) =
+            self.workspace_project_dir_and_exclusions(workspace_id, respect_gitignore)?;
+        let start_path = if let Some(rel) = rel_scope {
+            mcp_studio_core::policy::resolve_safe_path(&proj_dir, rel, &exclusions, false, &[])
+                .map_err(|e| ToolFailure::new("scope_denied", e.to_string()))?
+        } else {
+            proj_dir.clone()
+        };
+
+        let canon_root = std::fs::canonicalize(&proj_dir).unwrap_or_else(|_| proj_dir.clone());
+        let mut files: Vec<(String, PathBuf)> = Vec::new();
+        if start_path.is_file() {
+            let rel = start_path
+                .strip_prefix(&canon_root)
+                .or_else(|_| start_path.strip_prefix(&proj_dir))
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| rel_scope.unwrap_or("").to_string());
+            files.push((rel, start_path));
+        } else if start_path.is_dir() {
+            let mut stack = vec![start_path];
+            while let Some(cur) = stack.pop() {
+                if files.len() >= HARD_FILES_SCANNED {
+                    break;
+                }
+                let Ok(rd) = std::fs::read_dir(&cur) else {
+                    continue;
+                };
+                let mut entries: Vec<_> = rd.flatten().collect();
+                entries.sort_by_key(|e| e.file_name());
+                for entry in entries {
+                    let Ok(ft) = entry.file_type() else {
+                        continue;
+                    };
+                    if ft.is_symlink() {
+                        continue;
+                    }
+                    let path = entry.path();
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name == ".git" {
+                        continue;
+                    }
+                    let rel = path
+                        .strip_prefix(&canon_root)
+                        .or_else(|_| path.strip_prefix(&proj_dir))
+                        .map(|p| p.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or_default();
+                    if rel.is_empty() || mcp_studio_core::policy::is_ignored(&rel, &exclusions) {
+                        continue;
+                    }
+                    if ft.is_dir() {
+                        stack.push(path);
+                    } else if ft.is_file() {
+                        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                        if size <= MAX_GREP_FILE_BYTES {
+                            files.push((rel, path));
+                        }
+                    }
+                }
+            }
+        } else {
+            return Err(ToolFailure::new("not_found", "target path not found"));
+        }
+
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut matches = Vec::new();
+        let mut truncated = false;
+        let mut files_scanned = 0usize;
+
+        'outer: for (rel, abs) in &files {
+            files_scanned += 1;
+            let Ok(bytes) = std::fs::read(abs) else {
+                continue;
+            };
+            if bytes.iter().take(4096).any(|&b| b == 0) {
+                continue;
+            }
+            let Ok(text) = String::from_utf8(bytes) else {
+                continue;
+            };
+            let lines: Vec<&str> = text.lines().collect();
+            for (idx, line) in lines.iter().enumerate() {
+                let matched = if let Some(ref re) = compiled_regex {
+                    re.is_match(line)
+                } else if let Some(ref lower) = needle_lower {
+                    line.to_ascii_lowercase().contains(lower)
+                } else {
+                    line.contains(pattern)
+                };
+                if matched {
+                    if matches.len() >= limit {
+                        truncated = true;
+                        break 'outer;
+                    }
+                    let mut entry = json!({
+                        "path": rel,
+                        "line": idx + 1,
+                        "text": line,
+                    });
+                    if context_lines > 0
+                        && let Some(obj) = entry.as_object_mut()
+                    {
+                        let before_start = idx.saturating_sub(context_lines);
+                        let after_end = (idx + 1 + context_lines).min(lines.len());
+                        obj.insert("before".into(), json!(&lines[before_start..idx]));
+                        obj.insert("after".into(), json!(&lines[(idx + 1)..after_end]));
+                    }
+                    matches.push(entry);
+                }
+            }
+        }
+
+        Ok(json!({
+            "pattern": pattern,
+            "regex": is_regex,
+            "case_sensitive": case_sensitive,
+            "files_scanned": files_scanned,
+            "total_matches": matches.len(),
+            "truncated": truncated,
+            "matches": matches,
+        }))
+    }
+
     /// Read-only symbol queries (`symbol.list`, `symbol.find`, `symbol.references`) using
     /// `knl-view`-first (`CompositeSymbolSource`) and incremental SQLite `symbol_index`
     /// with `symbol_info_budget` truncation (`T-10.1`, `T-10.4`, `T-15.2`).
@@ -4112,16 +4867,10 @@ impl ToolRuntime {
                     .map_err(|e| ToolFailure::new("scope_denied", e.to_string()))?;
             }
 
+            let sync_stats =
+                self.sync_workspace_index_nonblocking(workspace_id, &proj_dir, &ignored, now)?;
             let (sync_stats, defs, refs) = {
                 let conn = mcp_studio_core::lock(&self.db);
-                let sync_stats = mcp_studio_storage::symbol_index::sync_workspace_index(
-                    conn.conn(),
-                    workspace_id,
-                    &proj_dir,
-                    &ignored,
-                    now,
-                )
-                .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
                 let defs = mcp_studio_storage::symbol_index::find_definitions(
                     conn.conn(),
                     workspace_id,
@@ -4779,15 +5528,21 @@ impl ToolRuntime {
 
         let excluded_pending = self.collect_pending_tickets_json(workspace_id);
 
-        let (ticket, proj_dir) = {
+        let (ticket, proj_dir, symbol_source_mode) = {
             let conn = mcp_studio_core::lock(&self.db);
             let t = repo::get_ticket(conn.conn(), workspace_id, tid)
                 .map_err(fail)?
                 .ok_or_else(|| ToolFailure::new("not_found", "ticket not found"))?;
-            let dir = workspace_project_dir(conn.conn(), workspace_id).ok_or_else(|| {
-                ToolFailure::new("invalid_params", "workspace project_dir is not configured")
-            })?;
-            (t, dir)
+            let ws = mcp_studio_storage::workspaces::get(conn.conn(), workspace_id)
+                .map_err(|e| ToolFailure::new("db_error", e.to_string()))?
+                .ok_or_else(|| ToolFailure::new("not_found", "workspace not found"))?;
+            if ws.project_dir.trim().is_empty() {
+                return Err(ToolFailure::new(
+                    "invalid_params",
+                    "workspace project_dir is not configured",
+                ));
+            }
+            (t, PathBuf::from(&ws.project_dir), ws.symbol_source)
         };
         if ticket.state == "pending" {
             let mut ve = mcp_studio_core::lock(&self.virtual_editor);
@@ -4831,22 +5586,87 @@ impl ToolRuntime {
             }
         }
 
+        let auto_format = args
+            .get("format")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let run_diag_gate = args
+            .get("check_diagnostics")
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| symbol_source_mode.eq_ignore_ascii_case("lsp"));
+        let diag_resolver = if run_diag_gate {
+            let mode = mcp_studio_ast_engine::SymbolSourceMode::parse(&symbol_source_mode)
+                .unwrap_or(mcp_studio_ast_engine::SymbolSourceMode::Auto);
+            Some(mcp_studio_ast_engine::CompositeSymbolSource::new(
+                mode, &proj_dir,
+            ))
+        } else {
+            None
+        };
+
         let manifest = repo::parse_ticket_files(&ticket.files_json);
         let committed_entries = {
             let mut ve = mcp_studio_core::lock(&self.virtual_editor);
-            ve.commit_ticket(workspace_id, &proj_dir, tid, &manifest, now)
-                .map_err(|e| ToolFailure::new("commit_failed", e))?
+            ve.commit_ticket(
+                workspace_id,
+                &proj_dir,
+                tid,
+                &manifest,
+                auto_format,
+                diag_resolver.as_ref(),
+                now,
+            )
+            .map_err(|e| ToolFailure::new("commit_failed", e))?
         };
 
+        let mut provenance_ids: Vec<i64> = Vec::with_capacity(committed_entries.len());
         {
             let conn = mcp_studio_core::lock(&self.db);
+            // Best-effort lock cleanup after atomic publish; ticket completion also releases locks.
             let _ = repo::release_ticket_locks(conn.conn(), workspace_id, tid);
             for entry in &committed_entries {
                 match entry {
-                    crate::virtual_editor::CommittedFileEntry::Published { path, .. } => {
+                    crate::virtual_editor::CommittedFileEntry::Published {
+                        path,
+                        before_hash,
+                        after_hash,
+                        before_content,
+                        unified_diff,
+                        ..
+                    } => {
+                        match mcp_studio_storage::edit_provenance::record_entry(
+                            conn.conn(),
+                            workspace_id,
+                            tid,
+                            agent_id,
+                            path,
+                            "published",
+                            before_hash,
+                            after_hash,
+                            before_content,
+                            unified_diff,
+                            now,
+                        ) {
+                            Ok(prov_id) => provenance_ids.push(prov_id),
+                            Err(e) => {
+                                self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                                eprintln!(
+                                    "{}",
+                                    json!({
+                                        "level": "warn",
+                                        "msg": "failed to record edit_provenance on buffer.commit",
+                                        "workspace_id": workspace_id,
+                                        "ticket_id": tid,
+                                        "path": path,
+                                        "error": e.to_string(),
+                                    })
+                                );
+                            }
+                        }
                         let abs = proj_dir.join(path);
                         if let Ok(content) = std::fs::read_to_string(&abs) {
                             let mtime = mcp_studio_storage::symbol_index::file_mtime_ms(&abs);
+                            // Best-effort incremental symbol reindex after commit.
                             let _ = mcp_studio_storage::symbol_index::reindex_file(
                                 conn.conn(),
                                 workspace_id,
@@ -4857,7 +5677,43 @@ impl ToolRuntime {
                             );
                         }
                     }
-                    crate::virtual_editor::CommittedFileEntry::Deleted { path } => {
+                    crate::virtual_editor::CommittedFileEntry::Deleted {
+                        path,
+                        before_hash,
+                        before_content,
+                        unified_diff,
+                    } => {
+                        let empty_hash = mcp_studio_core::editor::diff::sha256_bytes(&[]);
+                        match mcp_studio_storage::edit_provenance::record_entry(
+                            conn.conn(),
+                            workspace_id,
+                            tid,
+                            agent_id,
+                            path,
+                            "deleted",
+                            before_hash,
+                            &empty_hash,
+                            before_content,
+                            unified_diff,
+                            now,
+                        ) {
+                            Ok(prov_id) => provenance_ids.push(prov_id),
+                            Err(e) => {
+                                self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                                eprintln!(
+                                    "{}",
+                                    json!({
+                                        "level": "warn",
+                                        "msg": "failed to record delete edit_provenance on buffer.commit",
+                                        "workspace_id": workspace_id,
+                                        "ticket_id": tid,
+                                        "path": path,
+                                        "error": e.to_string(),
+                                    })
+                                );
+                            }
+                        }
+                        // Best-effort removal of deleted file from symbol index.
                         let _ = mcp_studio_storage::symbol_index::remove_file(
                             conn.conn(),
                             workspace_id,
@@ -4871,24 +5727,49 @@ impl ToolRuntime {
         let (first_path, first_bytes) = committed_entries
             .first()
             .map(|e| match e {
-                crate::virtual_editor::CommittedFileEntry::Published { path, bytes } => {
+                crate::virtual_editor::CommittedFileEntry::Published { path, bytes, .. } => {
                     (path.clone(), *bytes)
                 }
-                crate::virtual_editor::CommittedFileEntry::Deleted { path } => (path.clone(), 0),
+                crate::virtual_editor::CommittedFileEntry::Deleted { path, .. } => {
+                    (path.clone(), 0)
+                }
             })
             .unwrap_or_default();
         let committed_files: Vec<Value> = committed_entries
             .iter()
-            .map(|e| match e {
-                crate::virtual_editor::CommittedFileEntry::Published { path, bytes } => json!({
-                    "op": "published",
-                    "path": path,
-                    "bytes": bytes,
-                }),
-                crate::virtual_editor::CommittedFileEntry::Deleted { path } => json!({
-                    "op": "deleted",
-                    "path": path,
-                }),
+            .enumerate()
+            .map(|(idx, e)| {
+                let prov_id = provenance_ids.get(idx).copied();
+                match e {
+                    crate::virtual_editor::CommittedFileEntry::Published {
+                        path,
+                        bytes,
+                        before_hash,
+                        after_hash,
+                        unified_diff,
+                        ..
+                    } => json!({
+                        "op": "published",
+                        "path": path,
+                        "bytes": bytes,
+                        "provenance_id": prov_id,
+                        "before_hash": before_hash,
+                        "after_hash": after_hash,
+                        "unified_diff": unified_diff,
+                    }),
+                    crate::virtual_editor::CommittedFileEntry::Deleted {
+                        path,
+                        before_hash,
+                        unified_diff,
+                        ..
+                    } => json!({
+                        "op": "deleted",
+                        "path": path,
+                        "provenance_id": prov_id,
+                        "before_hash": before_hash,
+                        "unified_diff": unified_diff,
+                    }),
+                }
             })
             .collect();
 
@@ -4989,30 +5870,73 @@ impl ToolRuntime {
             let manifest = repo::parse_ticket_files(&t.files_json);
             let commit_res = {
                 let mut ve = mcp_studio_core::lock(&self.virtual_editor);
-                ve.commit_ticket(workspace_id, &proj_dir, &tid, &manifest, now)
+                ve.commit_ticket(workspace_id, &proj_dir, &tid, &manifest, false, None, now)
             };
             match commit_res {
                 Ok(entries) => {
                     let conn = mcp_studio_core::lock(&self.db);
+                    // Best-effort lock cleanup after atomic merge.
                     let _ = repo::release_ticket_locks(conn.conn(), workspace_id, &tid);
                     for entry in entries {
                         match entry {
                             crate::virtual_editor::CommittedFileEntry::Published {
                                 path,
                                 bytes,
+                                before_hash,
+                                after_hash,
+                                before_content,
+                                unified_diff,
                             } => {
+                                let prov_id = mcp_studio_storage::edit_provenance::record_entry(
+                                    conn.conn(),
+                                    workspace_id,
+                                    &tid,
+                                    t.owner_agent.as_deref().unwrap_or(""),
+                                    &path,
+                                    "published",
+                                    &before_hash,
+                                    &after_hash,
+                                    &before_content,
+                                    &unified_diff,
+                                    now,
+                                )
+                                .ok();
                                 merged.push(json!({
                                     "ticket_id": tid,
                                     "op": "published",
                                     "path": path,
                                     "bytes": bytes,
+                                    "provenance_id": prov_id,
+                                    "unified_diff": unified_diff,
                                 }));
                             }
-                            crate::virtual_editor::CommittedFileEntry::Deleted { path } => {
+                            crate::virtual_editor::CommittedFileEntry::Deleted {
+                                path,
+                                before_hash,
+                                before_content,
+                                unified_diff,
+                            } => {
+                                let empty_hash = mcp_studio_core::editor::diff::sha256_bytes(&[]);
+                                let prov_id = mcp_studio_storage::edit_provenance::record_entry(
+                                    conn.conn(),
+                                    workspace_id,
+                                    &tid,
+                                    t.owner_agent.as_deref().unwrap_or(""),
+                                    &path,
+                                    "deleted",
+                                    &before_hash,
+                                    &empty_hash,
+                                    &before_content,
+                                    &unified_diff,
+                                    now,
+                                )
+                                .ok();
                                 merged.push(json!({
                                     "ticket_id": tid,
                                     "op": "deleted",
                                     "path": path,
+                                    "provenance_id": prov_id,
+                                    "unified_diff": unified_diff,
                                 }));
                             }
                         }
@@ -5078,6 +6002,7 @@ impl ToolRuntime {
             sess_rec,
             user_profile,
             changes_since_audit,
+            profiling_skipped,
         ) = {
             let conn = mcp_studio_core::lock(&self.db);
             let ws = mcp_studio_storage::workspaces::get(conn.conn(), workspace_id)
@@ -5115,6 +6040,11 @@ impl ToolRuntime {
             let changes_since_audit =
                 mcp_studio_storage::profile::get_workspace_audit_changes(conn.conn(), workspace_id)
                     .unwrap_or(0);
+            let profiling_skipped = mcp_studio_storage::profile::is_workspace_profiling_skipped(
+                conn.conn(),
+                workspace_id,
+            )
+            .unwrap_or(false);
             (
                 dir,
                 ws.require_plan_approval,
@@ -5124,6 +6054,7 @@ impl ToolRuntime {
                 sess_rec,
                 user_profile,
                 changes_since_audit,
+                profiling_skipped,
             )
         };
 
@@ -5154,6 +6085,17 @@ impl ToolRuntime {
             .and_then(|d| crate::knowledges::read_project_profile(d).ok().flatten());
         let user_profile_ready = user_profile.is_some();
         let project_profile_ready = project_profile.is_some();
+        let is_brownfield = proj_dir
+            .as_deref()
+            .is_some_and(crate::knowledges::is_brownfield_project);
+        let project_mode = if is_brownfield {
+            "brownfield"
+        } else {
+            "greenfield"
+        };
+        // AUD-18: automatic profiling gate applies ONLY to greenfield projects unless skipped.
+        let profiling_required =
+            !is_brownfield && !profiling_skipped && (!user_profile_ready || !project_profile_ready);
         let audit_due = project_profile
             .as_ref()
             .is_some_and(|p| p.audit_cadence.is_due(changes_since_audit, p.audit_every_n));
@@ -5313,27 +6255,27 @@ impl ToolRuntime {
                 )
             } else if !can_manage_tickets {
                 (
-                if !user_profile_ready || !project_profile_ready { "profile_onboarding" } else if !tier1_ready { "bootstrap_knowledge" } else if !in_progress.is_empty() || !pending.is_empty() { "execution" } else { "planning" },
+                if profiling_required { "profile_onboarding" } else if !tier1_ready { "bootstrap_knowledge" } else if !in_progress.is_empty() || !pending.is_empty() { "execution" } else { "planning" },
                 "wait",
                 "workflow.status",
                 "Your session is a 'worker' (ticket.create delegation is OFF in Dashboard -> Connected Sessions) and no open tickets are ready to claim yet. WAIT and poll workflow.status (or ticket.list) every ~15s until the Lead Planner or Operator creates/promotes tickets — do NOT call ticket.create or plan.create (will return 403 ticket_create_not_delegated).".to_string(),
                 json!(15_000),
             )
-            } else if !user_profile_ready || !project_profile_ready {
+            } else if profiling_required {
                 let (tool_name, reason) = if !user_profile_ready && !project_profile_ready {
                     (
                         "profile.set_user",
-                        "Global User Profile and Tier 0 .knowledges/project-profile.md are missing. Run the 7-step onboarding interview (prompt 'mcp-studio-profile-onboarding'), then save both via profile.set_user and profile.set_project before scaffolding docs or creating plans.".to_string(),
+                        "Greenfield workspace: Global User Profile and Tier 0 .knowledges/project-profile.md are missing. Run the 7-step onboarding interview (prompt 'mcp-studio-profile-onboarding') and save via profile.set_user + profile.set_project — or call profile.skip if the user prefers to decline profiling.".to_string(),
                     )
                 } else if !user_profile_ready {
                     (
                         "profile.set_user",
-                        "Global User Profile is missing in SQLite. Collect the user's role, engineering_maturity, autonomy_level, tradeoff_bias, communication_style, pushback_level, and negative_constraints, then call profile.set_user.".to_string(),
+                        "Greenfield workspace: Global User Profile is missing in SQLite. Collect user preferences and call profile.set_user — or call profile.skip to decline profiling.".to_string(),
                     )
                 } else {
                     (
                         "profile.set_project",
-                        "Tier 0 .knowledges/project-profile.md is missing. Run the 7-step project onboarding interview (prompt 'mcp-studio-profile-onboarding') and save via profile.set_project before scaffolding docs or creating plans.".to_string(),
+                        "Greenfield workspace: Tier 0 .knowledges/project-profile.md is missing. Run the 7-step project interview and call profile.set_project — or call profile.skip to decline profiling.".to_string(),
                     )
                 };
                 (
@@ -5349,9 +6291,13 @@ impl ToolRuntime {
                     "bootstrap",
                     "knowledge.scaffold",
                     if can_write_knowledge {
-                        "Tier 1 .knowledges/ foundation docs (docs/prd.md, docs/architecture.md) are missing. Run knowledge.scaffold (or knowledge.write) before creating plans or tickets.".to_string()
+                        if is_brownfield {
+                            "Brownfield workspace: audit the existing codebase for the requested feature/task and write .knowledges/ docs first (docs/ for technical docs, features/{feature_name}_prd.md, features/{feature_name}_plan.md, and .knowledges/roadmap.md) via knowledge.scaffold / knowledge.write before creating tickets.".to_string()
+                        } else {
+                            ".knowledges/ foundation docs are missing. Run knowledge.scaffold (creates docs/architecture.md, .knowledges/roadmap.md, and features/{feature_name}_{prd,plan}.md) or knowledge.write before creating plans or tickets.".to_string()
+                        }
                     } else {
-                        "Tier 1 .knowledges/ foundation docs are missing, and your session lacks knowledge.write delegation. Ask the operator to enable Delegate knowledge.write in Dashboard -> Connected Sessions, then run knowledge.scaffold.".to_string()
+                        ".knowledges/ foundation docs are missing, and your session lacks knowledge.write delegation. Ask the operator to enable Delegate knowledge.write in Dashboard -> Connected Sessions, then write .knowledges/ docs before creating tickets.".to_string()
                     },
                     Value::Null,
                 )
@@ -5422,7 +6368,7 @@ impl ToolRuntime {
                 "project_profile_ready": false,
                 "tier1_ready": false,
                 "tier1_present": [],
-                "tier1_missing": [".knowledges/docs/prd.md", ".knowledges/docs/architecture.md"],
+                "tier1_missing": [".knowledges/docs/architecture.md"],
                 "tier2_features": [],
                 "tier3_roadmap": [],
                 "missing_recommended": ["workspace project_dir is not configured"],
@@ -5430,6 +6376,9 @@ impl ToolRuntime {
         };
 
         let active_profile_json = json!({
+            "project_mode": project_mode,
+            "profiling_skipped": profiling_skipped,
+            "profiling_required": profiling_required,
             "user_profile_ready": user_profile_ready,
             "project_profile_ready": project_profile_ready,
             "user_profile": user_profile,
@@ -5496,18 +6445,19 @@ impl ToolRuntime {
                 "files_item_schema": {
                     "op": "create | update | delete",
                     "path": "relative/path (never .knowledges/)",
-                    "symbol": "optional_rust_symbol"
+                    "symbol": "optional_symbol"
                 },
                 "batch_vs_single": "Use plan.create -> plan.validate -> plan.promote for >= 2 tickets; use ticket.create only for 1 isolated task."
             },
             "coding_lifecycle": {
                 "coding_allowed_now": !my_active_tickets.is_empty(),
-                "hard_gate": "NEVER edit or create source files before ticket.claim succeeds for your session_id.",
-                "virtual_buffer_max_ttl_ms": 180_000,
+                "hard_gate": "NEVER edit or create source files before ticket.claim succeeds for your session_id. Read-only exploration (file.list, file.read, code.grep, symbol.*) is always allowed.",
+                "virtual_buffer_default_ttl_ms": domain::DEFAULT_VIRTUAL_SESSION_TTL_MS,
+                "virtual_buffer_max_ttl_ms": domain::MAX_VIRTUAL_SESSION_TTL_MS,
                 "steps": [
                     "1. ticket.claim(ticket_id)",
                     "2. ticket.update(ticket_id, state='in_progress')",
-                    "3. buffer.open(ticket_id, path, expires_in_ms<=180000)",
+                    "3. buffer.open(ticket_id, path) // optional expires_in_ms (default 10m, max 30m, auto-renews)",
                     "4. symbol.replace/insert/rename/delete or buffer.patch",
                     "5. ticket.check()",
                     "6. buffer.commit(ticket_id)",
@@ -6280,7 +7230,7 @@ impl ToolRuntime {
 
         match tool {
             "profile.get" => {
-                let (user_profile, changes_since_audit) = {
+                let (user_profile, changes_since_audit, profiling_skipped) = {
                     let conn = mcp_studio_core::lock(&self.db);
                     let u = mcp_studio_storage::profile::get_user_profile(conn.conn())
                         .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
@@ -6289,7 +7239,20 @@ impl ToolRuntime {
                         workspace_id,
                     )
                     .unwrap_or(0);
-                    (u, c)
+                    let sk = mcp_studio_storage::profile::is_workspace_profiling_skipped(
+                        conn.conn(),
+                        workspace_id,
+                    )
+                    .unwrap_or(false);
+                    (u, c, sk)
+                };
+                let project_mode = if proj_dir
+                    .as_deref()
+                    .is_some_and(crate::knowledges::is_brownfield_project)
+                {
+                    "brownfield"
+                } else {
+                    "greenfield"
                 };
                 let project_profile = proj_dir
                     .as_deref()
@@ -6320,6 +7283,8 @@ impl ToolRuntime {
 
                 Ok(json!({
                     "workspace_id": workspace_id,
+                    "project_mode": project_mode,
+                    "profiling_skipped": profiling_skipped,
                     "user_profile": user_profile,
                     "project_profile": project_profile,
                     "compact_digest": compact_digest,
@@ -6490,6 +7455,27 @@ impl ToolRuntime {
                     "phase_recalibration_hint": recalibration_hint,
                     "audit_skills_sync": skills_sync,
                     "warnings": warnings,
+                }))
+            }
+            "profile.skip" => {
+                let skipped = args
+                    .get("skipped")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                {
+                    let conn = mcp_studio_core::lock(&self.db);
+                    mcp_studio_storage::profile::set_workspace_profiling_skipped(
+                        conn.conn(),
+                        workspace_id,
+                        skipped,
+                        now,
+                    )
+                    .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
+                }
+                Ok(json!({
+                    "workspace_id": workspace_id,
+                    "profiling_skipped": skipped,
+                    "updated_at": now,
                 }))
             }
             "profile.mark_audit_done" => {
@@ -9201,7 +10187,7 @@ mod tests {
         .await
         .unwrap();
 
-        // 4. buffer.open rejects expires_in_ms > 180_000 and scope: []
+        // 4. buffer.open rejects expires_in_ms > MAX_VIRTUAL_SESSION_TTL_MS and scope: []
         let bad_ttl = rt
             .call_in_workspace(
                 &ws_id,
@@ -9212,7 +10198,7 @@ mod tests {
                         "ticket_id": t1,
                         "path": "src/lib.rs",
                         "symbol": "alpha",
-                        "expires_in_ms": 200_000
+                        "expires_in_ms": domain::MAX_VIRTUAL_SESSION_TTL_MS + 1
                     }
                 }),
             )
@@ -9958,7 +10944,7 @@ pub fn caller() -> i32 { compute(5) }
         .await
         .unwrap();
 
-        // Symbol-scoped manifest rejects whole-file buffer.patch AND edits on non-owned symbol `health`
+        // Symbol-scoped manifest rejects buffer.patch outside owned symbol (e.g. `health`) AND symbol.replace on non-owned symbol `health`
         let err_whole_patch = rt
             .call_in_workspace(
                 &ws_id,
@@ -9968,9 +10954,8 @@ pub fn caller() -> i32 { compute(5) }
                     "arguments": {
                         "ticket_id": tid_main,
                         "path": "src/router.rs",
-                        "start": 0,
-                        "end": 1,
-                        "replacement": "x"
+                        "target": "pub fn health() -> bool { true }",
+                        "replacement": "pub fn health() -> bool { false }"
                     }
                 }),
             )
@@ -10145,12 +11130,7 @@ pub fn caller() -> i32 { compute(5) }
                 .unwrap()
                 .as_nanos()
         ));
-        std::fs::create_dir_all(proj.join("src")).unwrap();
-        std::fs::write(
-            proj.join("src/router.rs"),
-            "pub fn register_routes() -> usize { 1 }\n",
-        )
-        .unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
 
         let ws_id = {
             let conn = mcp_studio_core::lock(&rt.db);
@@ -10294,7 +11274,14 @@ pub fn caller() -> i32 { compute(5) }
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|v| v == ".knowledges/docs/prd.md")
+                .any(|v| v == ".knowledges/docs/architecture.md")
+        );
+        assert!(
+            scaf_full["created"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == ".knowledges/roadmap.md")
         );
         let scaf_feat = rt
             .call_in_workspace_with_session(
@@ -10313,10 +11300,26 @@ pub fn caller() -> i32 { compute(5) }
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|v| v == ".knowledges/features/jwt-auth.md")
+                .any(|v| v == ".knowledges/features/jwt-auth_prd.md")
+        );
+        assert!(
+            scaf_feat["created"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == ".knowledges/features/jwt-auth_plan.md")
         );
         let map_text = std::fs::read_to_string(proj.join(".knowledges/map.json")).unwrap();
-        assert!(map_text.contains("jwt-auth.md"));
+        assert!(map_text.contains("jwt-auth_prd.md"));
+        assert!(map_text.contains("jwt-auth_plan.md"));
+
+        // Seed existing source file for the subsequent multi-ticket plan validation.
+        std::fs::create_dir_all(proj.join("src")).unwrap();
+        std::fs::write(
+            proj.join("src/router.rs"),
+            "pub fn register_routes() -> usize { 1 }\n",
+        )
+        .unwrap();
 
         // 3. After scaffolding Tier 1-3 -> workflow.status transitions to `planning`.
         let st1 = rt
@@ -10373,7 +11376,7 @@ pub fn caller() -> i32 { compute(5) }
                         "title": "Sprint 1 - Auth",
                         "goal": "Implement JWT auth module and mount routes",
                         "kind": "sprint",
-                        "knowledge_refs": [".knowledges/features/jwt-auth.md"],
+                        "knowledge_refs": [".knowledges/features/jwt-auth_prd.md"],
                         "milestones": [
                             { "id": "M1", "title": "Core Auth", "exit_criteria": ["JWT helper & router tests pass"] }
                         ],
@@ -11993,5 +12996,757 @@ pub fn api_pong() -> i32 { 3 }
                 .unwrap();
             assert_eq!(j.state, "abandoned_on_restart");
         }
+    }
+
+    #[tokio::test]
+    async fn skeleton_preview_self_healing_patch_and_provenance_revert() {
+        let rt = runtime();
+        let dir = std::env::temp_dir().join(format!("mcp-e2e-prov-{}", short_id()));
+        std::fs::create_dir_all(dir.join(".knowledges/docs")).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join(".knowledges/docs/spec.md"), "# Spec\n").unwrap();
+        let orig_code =
+            "pub fn compute(x: i32) -> i32 {\n    let doubled = x * 2;\n    doubled + 1\n}\n";
+        std::fs::write(dir.join("src/math.rs"), orig_code).unwrap();
+
+        let ws_id = {
+            let conn = mcp_studio_core::lock(&rt.db);
+            mcp_studio_storage::workspaces::create(
+                conn.conn(),
+                &mcp_studio_storage::workspaces::NewWorkspace {
+                    slug: format!("prov-e2e-{}", short_id()),
+                    title: "Provenance E2E".into(),
+                    description: String::new(),
+                    project_dir: dir.to_string_lossy().into_owned(),
+                    host: "127.0.0.1".into(),
+                    preferred_port: None,
+                    mcp_name: "mcp-prov-e2e".into(),
+                    mcp_version: "0.1.0".into(),
+                    mcp_instructions: String::new(),
+                    auth_mode: "bearer".into(),
+                    auto_start: false,
+                    symbol_source: "treesitter".into(),
+                    ignored_paths_json: "[]".into(),
+                },
+                now_ms(),
+            )
+            .unwrap()
+            .id
+        };
+
+        let sid = delegate_test_ticket_session(&rt, &ws_id);
+        let created = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "agent-1",
+                Some(&sid),
+                &json!({
+                    "name": "ticket.create",
+                    "arguments": {
+                        "title": "Update compute formula",
+                        "knowledge_refs": [".knowledges/docs/spec.md"],
+                        "files": [{ "op": "update", "path": "src/math.rs" }]
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        let tid = created["ticket_id"].as_str().unwrap().to_string();
+
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "agent-1",
+            Some(&sid),
+            &json!({ "name": "ticket.claim", "arguments": { "ticket_id": tid } }),
+        )
+        .await
+        .unwrap();
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "agent-1",
+            Some(&sid),
+            &json!({ "name": "ticket.update", "arguments": { "ticket_id": tid, "state": "in_progress" } }),
+        )
+        .await
+        .unwrap();
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "agent-1",
+            Some(&sid),
+            &json!({ "name": "buffer.open", "arguments": { "ticket_id": tid, "path": "src/math.rs", "expires_in_ms": 120_000 } }),
+        )
+        .await
+        .unwrap();
+
+        // 1. Skeleton preview prunes function body
+        let skel = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "agent-1",
+                Some(&sid),
+                &json!({
+                    "name": "buffer.preview",
+                    "arguments": { "ticket_id": tid, "path": "src/math.rs", "mode": "skeleton" }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(skel["mode"], "skeleton");
+        assert!(
+            skel["content"]
+                .as_str()
+                .unwrap()
+                .contains("pub fn compute(x: i32) -> i32 { /* ... */ }")
+        );
+
+        // 2. Stale snippet emits self-healing nearest_match hint
+        let miss = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "agent-1",
+                Some(&sid),
+                &json!({
+                    "name": "buffer.patch",
+                    "arguments": {
+                        "ticket_id": tid,
+                        "path": "src/math.rs",
+                        "target": "pub fn compute(x: i32) -> i32 {\n    let doubled = x * 3;\n    doubled + 1\n}",
+                        "replacement": "pub fn compute(x: i32) -> i32 {\n    x * 10\n}"
+                    }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(miss.message.contains("nearest_match"));
+        assert!(miss.message.contains("x * 2"));
+
+        // 3. Exact snippet patch succeeds and returns compact unified diff
+        let patched = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "agent-1",
+                Some(&sid),
+                &json!({
+                    "name": "buffer.patch",
+                    "arguments": {
+                        "ticket_id": tid,
+                        "path": "src/math.rs",
+                        "target": "    let doubled = x * 2;\n    doubled + 1",
+                        "replacement": "    x * 10"
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(patched["lines_added"], 1);
+        assert_eq!(patched["lines_removed"], 2);
+        assert!(
+            patched["unified_diff"]
+                .as_str()
+                .unwrap()
+                .contains("+    x * 10")
+        );
+
+        // 4. Commit records SQLite provenance entry
+        let committed = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "agent-1",
+                Some(&sid),
+                &json!({ "name": "buffer.commit", "arguments": { "ticket_id": tid } }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(committed["committed"], true);
+        let prov_id = committed["committed_files"][0]["provenance_id"]
+            .as_i64()
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("src/math.rs")).unwrap(),
+            "pub fn compute(x: i32) -> i32 {\n    x * 10\n}\n"
+        );
+
+        // 5. Selective revert restores original file content on disk
+        let reverted = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "agent-1",
+                Some(&sid),
+                &json!({
+                    "name": "buffer.provenance",
+                    "arguments": { "action": "revert", "edit_id": prov_id }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reverted["reverted"], true);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("src/math.rs")).unwrap(),
+            orig_code
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn aud18_greenfield_skip_and_brownfield_workflow_gates() {
+        let rt = runtime();
+        rt.start_queue();
+
+        let base = std::env::temp_dir().join(format!(
+            "mcp-studio-aud18-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let green_dir = base.join("greenfield");
+        let brown_dir = base.join("brownfield");
+        std::fs::create_dir_all(&green_dir).unwrap();
+        std::fs::create_dir_all(brown_dir.join("src")).unwrap();
+        std::fs::write(brown_dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        std::fs::write(brown_dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+        let (green_ws, brown_ws) = {
+            let conn = mcp_studio_core::lock(&rt.db);
+            let g = mcp_studio_storage::workspaces::create(
+                conn.conn(),
+                &mcp_studio_storage::workspaces::NewWorkspace {
+                    slug: "aud18-green".into(),
+                    title: "AUD18 Greenfield".into(),
+                    description: String::new(),
+                    project_dir: green_dir.to_string_lossy().into_owned(),
+                    host: "127.0.0.1".into(),
+                    preferred_port: None,
+                    mcp_name: "aud18-green".into(),
+                    mcp_version: "0.1.0".into(),
+                    mcp_instructions: String::new(),
+                    auth_mode: "bearer".into(),
+                    auto_start: false,
+                    symbol_source: "auto".into(),
+                    ignored_paths_json: "[]".into(),
+                },
+                100,
+            )
+            .unwrap()
+            .id;
+            let b = mcp_studio_storage::workspaces::create(
+                conn.conn(),
+                &mcp_studio_storage::workspaces::NewWorkspace {
+                    slug: "aud18-brown".into(),
+                    title: "AUD18 Brownfield".into(),
+                    description: String::new(),
+                    project_dir: brown_dir.to_string_lossy().into_owned(),
+                    host: "127.0.0.1".into(),
+                    preferred_port: None,
+                    mcp_name: "aud18-brown".into(),
+                    mcp_version: "0.1.0".into(),
+                    mcp_instructions: String::new(),
+                    auth_mode: "bearer".into(),
+                    auto_start: false,
+                    symbol_source: "auto".into(),
+                    ignored_paths_json: "[]".into(),
+                },
+                101,
+            )
+            .unwrap()
+            .id;
+            (g, b)
+        };
+
+        // 1. Greenfield workspace requires profiling until completed or skipped.
+        let wf_green_0 = rt
+            .call_in_workspace(
+                &green_ws,
+                "agent-1",
+                &json!({ "name": "workflow.status", "arguments": {} }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wf_green_0["current_stage"], "profile_onboarding");
+        assert_eq!(wf_green_0["active_profile"]["project_mode"], "greenfield");
+        assert_eq!(wf_green_0["active_profile"]["profiling_required"], true);
+        assert_eq!(wf_green_0["active_profile"]["profiling_skipped"], false);
+
+        // 2. User declines/skips profiling persistently via `profile.skip`.
+        let skip_res = rt
+            .call_in_workspace(
+                &green_ws,
+                "agent-1",
+                &json!({ "name": "profile.skip", "arguments": { "skipped": true } }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(skip_res["profiling_skipped"], true);
+
+        let wf_green_1 = rt
+            .call_in_workspace(
+                &green_ws,
+                "agent-1",
+                &json!({ "name": "workflow.status", "arguments": {} }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wf_green_1["current_stage"], "bootstrap_knowledge");
+        assert_eq!(wf_green_1["active_profile"]["profiling_skipped"], true);
+        assert_eq!(wf_green_1["active_profile"]["profiling_required"], false);
+
+        // Re-enabling profiling restores profile_onboarding on greenfield.
+        rt.call_in_workspace(
+            &green_ws,
+            "agent-1",
+            &json!({ "name": "profile.skip", "arguments": { "skipped": false } }),
+        )
+        .await
+        .unwrap();
+        let wf_green_2 = rt
+            .call_in_workspace(
+                &green_ws,
+                "agent-1",
+                &json!({ "name": "workflow.status", "arguments": {} }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wf_green_2["current_stage"], "profile_onboarding");
+
+        // 3. Brownfield workspace skips automatic profiling, still requires .knowledges/ & tickets.
+        let wf_brown_0 = rt
+            .call_in_workspace(
+                &brown_ws,
+                "agent-1",
+                &json!({ "name": "workflow.status", "arguments": {} }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wf_brown_0["current_stage"], "bootstrap_knowledge");
+        assert_eq!(wf_brown_0["active_profile"]["project_mode"], "brownfield");
+        assert_eq!(wf_brown_0["active_profile"]["profiling_required"], false);
+        assert_eq!(
+            wf_brown_0["next_recommended_action"]["tool"],
+            "knowledge.scaffold"
+        );
+
+        // Writing a feature PRD in .knowledges/features/ satisfies tier1_ready -> transitions to planning.
+        std::fs::create_dir_all(brown_dir.join(".knowledges/features")).unwrap();
+        std::fs::write(
+            brown_dir.join(".knowledges/features/billing_prd.md"),
+            "# Billing — PRD\n",
+        )
+        .unwrap();
+        let wf_brown_1 = rt
+            .call_in_workspace(
+                &brown_ws,
+                "agent-1",
+                &json!({ "name": "workflow.status", "arguments": {} }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wf_brown_1["current_stage"], "planning");
+        assert_eq!(wf_brown_1["knowledge"]["tier1_ready"], true);
+        assert_eq!(wf_brown_1["next_recommended_action"]["tool"], "plan.create");
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn aud17_readonly_tools_exclusions_nonblocking_index_and_buffer_rules() {
+        let rt = runtime();
+        rt.start_queue();
+
+        let proj = std::env::temp_dir().join(format!(
+            "mcp-studio-aud17-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(proj.join("src")).unwrap();
+        std::fs::create_dir_all(proj.join("dist")).unwrap();
+        std::fs::create_dir_all(proj.join("secrets")).unwrap();
+        std::fs::create_dir_all(proj.join(".knowledges/docs")).unwrap();
+
+        std::fs::write(
+            proj.join(".gitignore"),
+            "ignored_by_git/
+*.bak
+",
+        )
+        .unwrap();
+        std::fs::create_dir_all(proj.join("ignored_by_git")).unwrap();
+        std::fs::write(
+            proj.join("ignored_by_git/hidden.rs"),
+            "pub fn hidden_git() {}
+",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("src/backup.bak"),
+            "old backup
+",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("dist/bundle.js"),
+            "function distBundle() {}
+",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("secrets/token.txt"),
+            "SUPER_SECRET_TOKEN
+",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join(".knowledges/docs/arch.md"),
+            "# Arch
+",
+        )
+        .unwrap();
+
+        let lib_src = concat!(
+            "use std::fmt;
+",
+            "
+",
+            "pub fn alpha(x: i32) -> i32 {
+",
+            "    x + 1
+",
+            "}
+",
+            "
+",
+            "pub fn beta(y: i32) -> i32 {
+",
+            "    y * 2
+",
+            "}
+",
+        );
+        std::fs::write(proj.join("src/lib.rs"), lib_src).unwrap();
+
+        // Large text file to test chunk/streaming reads (> 600 bytes)
+        let mut big_text = String::new();
+        for i in 1..=30 {
+            big_text.push_str(&format!(
+                "line-{i:02}: the quick brown fox jumps over lazy dog
+"
+            ));
+        }
+        std::fs::write(proj.join("src/notes.txt"), &big_text).unwrap();
+
+        let ws_id = {
+            let conn = mcp_studio_core::lock(&rt.db);
+            mcp_studio_storage::workspaces::create(
+                conn.conn(),
+                &mcp_studio_storage::workspaces::NewWorkspace {
+                    slug: "aud17-ws".into(),
+                    title: "AUD17 Brownfield WS".into(),
+                    description: String::new(),
+                    project_dir: proj.to_string_lossy().into_owned(),
+                    host: "127.0.0.1".into(),
+                    preferred_port: None,
+                    mcp_name: "aud17-ws".into(),
+                    mcp_version: "0.1.0".into(),
+                    mcp_instructions: String::new(),
+                    auth_mode: "bearer".into(),
+                    auto_start: false,
+                    symbol_source: "auto".into(),
+                    ignored_paths_json: r#"["secrets/","dist"]"#.into(),
+                },
+                100,
+            )
+            .unwrap()
+            .id
+        };
+
+        // 1. file.list respects workspace read exclusions & .gitignore
+        let listed = rt
+            .call_in_workspace(
+                &ws_id,
+                "worker-1",
+                &json!({ "name": "file.list", "arguments": { "recursive": true } }),
+            )
+            .await
+            .unwrap();
+        let entry_paths: Vec<&str> = listed["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["path"].as_str())
+            .collect();
+        assert!(entry_paths.contains(&"src/lib.rs"));
+        assert!(entry_paths.contains(&"src/notes.txt"));
+        assert!(!entry_paths.iter().any(|p| p.contains("secrets/")));
+        assert!(!entry_paths.iter().any(|p| p.contains("dist/")));
+        assert!(!entry_paths.iter().any(|p| p.contains("ignored_by_git")));
+        assert!(!entry_paths.iter().any(|p| p.ends_with(".bak")));
+
+        // 2. file.read supports full, range, and streamable chunk modes
+        let read_full = rt
+            .call_in_workspace(
+                &ws_id,
+                "worker-1",
+                &json!({ "name": "file.read", "arguments": { "path": "src/lib.rs", "mode": "full" } }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read_full["mode"], "full");
+        assert_eq!(read_full["truncated"], false);
+        assert_eq!(read_full["content"], lib_src);
+
+        let read_range = rt
+            .call_in_workspace(
+                &ws_id,
+                "worker-1",
+                &json!({
+                    "name": "file.read",
+                    "arguments": { "path": "src/lib.rs", "mode": "range", "start_line": 3, "end_line": 5 }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read_range["mode"], "range");
+        assert_eq!(read_range["start_line"], 3);
+        assert_eq!(read_range["end_line"], 5);
+        assert!(
+            read_range["content"]
+                .as_str()
+                .unwrap()
+                .contains("pub fn alpha")
+        );
+        assert!(
+            !read_range["content"]
+                .as_str()
+                .unwrap()
+                .contains("pub fn beta")
+        );
+
+        let mut reassembled = String::new();
+        let mut cursor = 0u64;
+        loop {
+            let chunk = rt
+                .call_in_workspace(
+                    &ws_id,
+                    "worker-1",
+                    &json!({
+                        "name": "file.read",
+                        "arguments": { "path": "src/notes.txt", "mode": "chunk", "cursor": cursor, "chunk_bytes": 256 }
+                    }),
+                )
+                .await
+                .unwrap();
+            assert_eq!(chunk["mode"], "chunk");
+            reassembled.push_str(chunk["content"].as_str().unwrap());
+            if chunk["has_more"] == json!(true) {
+                cursor = chunk["next_cursor"].as_u64().unwrap();
+            } else {
+                break;
+            }
+        }
+        assert_eq!(reassembled, big_text);
+
+        // Read exclusions block direct file.read
+        let denied_secret = rt
+            .call_in_workspace(
+                &ws_id,
+                "worker-1",
+                &json!({ "name": "file.read", "arguments": { "path": "secrets/token.txt" } }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(denied_secret.code, "scope_denied");
+
+        let denied_git = rt
+            .call_in_workspace(
+                &ws_id,
+                "worker-1",
+                &json!({ "name": "file.read", "arguments": { "path": "ignored_by_git/hidden.rs" } }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(denied_git.code, "scope_denied");
+
+        // 3. code.grep finds matches with context while honoring read exclusions
+        let grep_ok = rt
+            .call_in_workspace(
+                &ws_id,
+                "worker-1",
+                &json!({
+                    "name": "code.grep",
+                    "arguments": { "pattern": "pub fn (alpha|beta)", "regex": true, "context_lines": 1 }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(grep_ok["total_matches"], 2);
+        assert!(grep_ok["matches"][0]["after"].as_array().is_some());
+
+        let grep_secret = rt
+            .call_in_workspace(
+                &ws_id,
+                "worker-1",
+                &json!({ "name": "code.grep", "arguments": { "pattern": "SUPER_SECRET_TOKEN" } }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(grep_secret["total_matches"], 0);
+
+        // 4. Non-blocking workspace symbol index skips .gitignore & build/vendor dirs
+        let sym_ok = rt
+            .call_in_workspace(
+                &ws_id,
+                "worker-1",
+                &json!({ "name": "symbol.find", "arguments": { "name": "alpha" } }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sym_ok["found"], true);
+
+        let sym_hidden = rt
+            .call_in_workspace(
+                &ws_id,
+                "worker-1",
+                &json!({ "name": "symbol.find", "arguments": { "name": "hidden_git" } }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sym_hidden["found"], false);
+
+        // 5. buffer.open optional expires_in_ms (default 10m) & symbol-scoped buffer.patch rules
+        let sid = "17171717-1111-4222-8333-444444444444";
+        {
+            let conn = mcp_studio_core::lock(&rt.db);
+            let now = now_ms();
+            mcp_studio_storage::mcp_sessions::upsert_session(
+                conn.conn(),
+                &ws_id,
+                sid,
+                mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID,
+                Some("lead-1"),
+                "2025-06-18",
+                mcp_studio_storage::mcp_sessions::BODY_UUID_SESSION_IDLE_MS,
+                now,
+            )
+            .unwrap();
+            mcp_studio_storage::mcp_sessions::set_ticket_create_delegate(
+                conn.conn(),
+                &ws_id,
+                sid,
+                true,
+                "user",
+                Some("operator"),
+                now,
+            )
+            .unwrap()
+            .unwrap();
+        }
+        let created = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "lead-1",
+                Some(sid),
+                &json!({
+                    "name": "ticket.create",
+                    "arguments": {
+                        "title": "Update alpha symbol",
+                        "files": [{ "op": "update", "path": "src/lib.rs", "symbol": "alpha" }],
+                        "knowledge_refs": [".knowledges/docs/arch.md"]
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        let tid = created["ticket_id"].as_str().unwrap().to_string();
+
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "lead-1",
+            Some(sid),
+            &json!({ "name": "ticket.claim", "arguments": { "ticket_id": tid } }),
+        )
+        .await
+        .unwrap();
+
+        // Open without expires_in_ms -> uses DEFAULT_VIRTUAL_SESSION_TTL_MS (600_000 ms)
+        let opened = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "lead-1",
+                Some(sid),
+                &json!({
+                    "name": "buffer.open",
+                    "arguments": { "ticket_id": tid, "path": "src/lib.rs" }
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(opened["expires_at_ms"].as_i64().unwrap() > now_ms() + 300_000);
+
+        // Patch top import/preamble on a symbol-scoped ticket -> ALLOWED
+        let patch_import = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "lead-1",
+                Some(sid),
+                &json!({
+                    "name": "buffer.patch",
+                    "arguments": {
+                        "ticket_id": tid,
+                        "path": "src/lib.rs",
+                        "target": "use std::fmt;",
+                        "replacement": "use std::fmt;
+                use std::io;"
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(patch_import["edit_count"], 1);
+
+        // Patch inside target symbol `alpha` -> ALLOWED
+        let patch_alpha = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "lead-1",
+                Some(sid),
+                &json!({
+                    "name": "buffer.patch",
+                    "arguments": {
+                        "ticket_id": tid,
+                        "path": "src/lib.rs",
+                        "target": "x + 1",
+                        "replacement": "x + 10"
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(patch_alpha["edit_count"], 2);
+
+        // Patch outside target symbol (`beta`) -> REJECTED
+        let patch_beta = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "lead-1",
+                Some(sid),
+                &json!({
+                    "name": "buffer.patch",
+                    "arguments": {
+                        "ticket_id": tid,
+                        "path": "src/lib.rs",
+                        "target": "y * 2",
+                        "replacement": "y * 3"
+                    }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(patch_beta.code, "buffer_error");
+
+        std::fs::remove_dir_all(&proj).ok();
     }
 }
