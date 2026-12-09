@@ -1862,54 +1862,20 @@
           </div>
         </div>
 
-        <!-- SETTINGS TAB 2: GLOBAL USER PROFILE (AI COLLABORATION) -->
+        <!-- SETTINGS TAB 2: GLOBAL USER PROFILE (AI COLLABORATION — READ-ONLY VIEWER) -->
         <div id="settings-tab-ai-profile" class="tab-panel" hidden>
           <article class="card">
-            <div class="card-head">
-              <h2>Global User Profile (AI Collaboration)</h2>
-              <p class="muted xs">Stored once in SQLite across all workspaces (never committed to Git repos).</p>
+            <div class="card-head-row">
+              <div>
+                <h2>Global User Profile (AI Collaboration)</h2>
+                <p class="muted xs">Curated exclusively via a one-by-one AI agent gatekeeper interview (saved in SQLite, never committed to Git). Manual web editing is disabled to prevent ambiguous input; ask your AI agent to update it, or confirm <code>yes, skip user-profiling</code> in chat to opt out.</p>
+              </div>
+              <div class="btn-row">
+                <span id="user-profile-status-badge" class="badge badge-slate">Pending AI Interview</span>
+                <button id="btn-reset-user-profile" type="button" class="btn btn-danger-soft btn-sm">Reset / Clear Profile</button>
+              </div>
             </div>
-            <form id="user-profile-form" class="form-stack">
-              <div class="form-row">
-                <label class="field">
-                  <span>Role</span>
-                  <input name="role" required placeholder="solo_dev, tech_lead, team_engineer">
-                </label>
-                <label class="field">
-                  <span>Engineering Maturity</span>
-                  <input name="engineering_maturity" placeholder="e.g. senior_systems">
-                </label>
-              </div>
-              <div class="form-row-3">
-                <label class="field">
-                  <span>Autonomy Level</span>
-                  <select name="autonomy_level">
-                    <option value="execute_first">execute_first</option>
-                    <option value="ask_on_architecture">ask_on_architecture</option>
-                    <option value="strict_gate">strict_gate</option>
-                  </select>
-                </label>
-                <label class="field">
-                  <span>Trade-off Bias</span>
-                  <input name="tradeoff_bias" placeholder="pragmatic_value_first">
-                </label>
-                <label class="field">
-                  <span>Pushback Level</span>
-                  <input name="pushback_level" placeholder="sparring_partner">
-                </label>
-              </div>
-              <label class="field">
-                <span>Communication Style</span>
-                <input name="communication_style" placeholder="concise_direct">
-              </label>
-              <label class="field">
-                <span>Negative Constraints (one per line)</span>
-                <textarea name="negative_constraints" rows="3" placeholder="Do not add abstractions for single use&#10;Do not keep legacy backward-compat in dev"></textarea>
-              </label>
-              <div class="form-actions">
-                <button type="submit" class="btn btn-primary">Save User Profile</button>
-              </div>
-            </form>
+            <dl id="user-profile-view" class="kv-list"></dl>
           </article>
         </div>
 

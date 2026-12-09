@@ -156,18 +156,38 @@ Coding starts ONLY after `ticket.claim` succeeds for your `session_id`:\n\
         title: "MCP Studio: 7-Step User & Project Profile Onboarding",
         description: "Structured 7-step English interview (greenfield vs brownfield aware) to capture Global User Profile (SQLite) and Tier 0 .knowledges/project-profile.md constitution, audit cadence, skills, and DoD.",
         body: "# MCP Studio User & Project Profile Onboarding (7-Step Interview)\n\n\
-First call `profile.get` to inspect `project_mode` (`greenfield` vs `brownfield`), `profiling_skipped`, and what is already set. Automatic profiling applies ONLY to **greenfield** projects; if the user prefers to skip/decline profiling at any point, call `profile.skip` (persisted per workspace) and proceed directly to `.knowledges/` docs & tickets.\n\n\
-## Layer 1 — Global User Profile (Saved Once in SQLite via `profile.set_user`)\n\
-If `user_profile` is null, briefly ask for: `role` (`solo_dev` | `tech_lead` | `team_engineer` | `founder` | `learner`), `engineering_maturity`, `autonomy_level` (`execute_first` | `ask_on_architecture` | `strict_gate`), `tradeoff_bias`, `communication_style`, `pushback_level`, and `negative_constraints` (things you hate AI doing). Save with `profile.set_user`.\n\n\
-## Layer 2 — Project Profile & Constitution (7-Step Interview -> `profile.set_project`)\n\
-1. **Vision & Core Flow:** \"What are you building, and how do you picture the core workflow working from start to finish? (Give me the rough idea—I'll help shape it into a clean PRD.)\"\n\
-2. **Value Now vs. Future Potential:** \"What does a successful v1 look like, and what future features or expansions do you want to keep the door open for—without building them yet?\"\n\
-3. **Hard Constraints & Non-Goals:** \"Are there any hard constraints or things explicitly out of scope (e.g., single binary, offline-first, no heavy runtime, specific stack)?\"\n\
-4. **Idea Optimization & Structure Proposal (AI-led checkpoint):** \"Before we lock the PRD, would you like me to challenge the scope (suggest cuts or simpler alternatives) and propose a project directory structure—or stick strictly to your initial spec?\" *(For brownfield repos, inspect the existing layout first and only propose changes if asked.)*\n\
-5. **Stack Familiarity & Principles Constitution:** \"How familiar are you with this project's stack? Based on what you're building, here are the engineering principles I recommend (`KISS`, `YAGNI`, `SRP`, etc.)—pick the ones you want as our project constitution in priority order.\"\n\
-6. **Audit Cadence & Audit Skills (`https://github.com/rachmanzz/skills`):** \"When should I run audits: `every_change`, `every_n_turns`, `per_feature`, or `per_release`? Based on your project, these audit skills from `https://github.com/rachmanzz/skills` fit well [list with 1-line reason each from `profile.get.recommended_audit_skills`]—want `mcp-studio` to record/sync any of them (offline-safe), use custom skills, or skip audit skills?\"\n\
-7. **Definition of Done (DoD):** \"What does 'done' mean for this project? Pick a baseline and tweak it: (A) `prototype` (runs & proves the idea); (B) `strict_dev` (formatted, lint-clean, tested, docs synced); or (C) `custom` checklist.\"\n\n\
-Save Layer 2 with `profile.set_project` (writes `.knowledges/project-profile.md` + updates `map.json` & `README.md`).\n",
+First call `profile.get` to inspect `project_mode` (`greenfield` vs `brownfield`), `user_profile_skipped`, `profiling_skipped`, and what is already set. Automatic profiling applies ONLY to **greenfield** projects, and planning/knowledge tools are **hard-blocked** until profiling is completed OR the user explicitly confirms skipping.\n\n\
+## Mandatory Gatekeeper Rules (Do NOT Skip Silently & Do NOT Bulk-Dump Questions)\n\
+1. **Ask ONE question at a time.** Never dump all profile fields into a single form-like message.\n\
+2. **Act as a critical gatekeeper.** If an answer is vague, generic, or contradicts an earlier preference (e.g. wanting fast shipping while demanding heavy abstractions, or choosing `execute_first` while asking to approve every file edit), challenge it with a concrete scenario and clarify the trade-off BEFORE moving to the next question.\n\
+3. **Summarize & confirm before saving.** Present the distilled profile in plain language + structured values, ask the user to confirm, and only then call `profile.set_user` / `profile.set_project`.\n\
+4. **Explicit confirmation is REQUIRED to skip.** Never call `profile.skip` on your own. If the user asks to skip (e.g. \"Could we skip user profiling?\"), reply explicitly:\n\
+   > \"Yes, you can. Please press **'yes, skip user-profiling'** or type `yes, skip user-profiling` to confirm skipping your profiling.\"\n\
+   Only AFTER the user confirms with that exact phrase, call `profile.skip(scope=\"user\", confirmation=\"yes, skip user-profiling\")` (or `\"yes, skip project-profiling\"` for `scope=\"project\"`, `\"yes, skip profiling\"` for `scope=\"all\"`).\n\n\
+## Layer 1 — Global User Profile (AI-Led Interview -> SQLite via `profile.set_user`)\n\
+If `user_profile` is null and `user_profile_skipped` is false, interview the user **one question per turn** to establish:\n\
+- **Q1 (Role & Context):** What is your day-to-day role (`solo_dev` | `tech_lead` | `team_engineer` | `founder` | `learner`) and engineering depth (`engineering_maturity`)?\n\
+- **Q2 (Autonomy & Decision Boundaries):** How should AI collaborate (`execute_first` | `ask_on_architecture` | `strict_gate`)? Probe with a real trade-off example if ambiguous.\n\
+- **Q3 (Trade-off Bias & Pushback):** When speed vs. purity collide (`tradeoff_bias`), which wins, and how strongly should AI push back (`pushback_level`, `communication_style`)?\n\
+- **Q4 (Hard Pet Peeves / Negative Constraints):** What AI habits do you hate and want strictly forbidden (`negative_constraints`)?\n\
+Confirm the summary with the user, then save via `profile.set_user`.\n\n\
+## Layer 2 — Project Profile & Constitution (80% Alignment Gate -> `profile.set_project`)\n\
+**Hard Gate:** `profile.set_project` REQUIRES `user_confirmed: true` AND `confidence_score >= 80` (at least 80% shared definition alignment between AI and user). Do NOT call `profile.set_project` until the user explicitly confirms the draft.\n\n\
+### Mode A — Fresh Project (`project_mode == \"greenfield\"`): MANDATORY Initial Profiling\n\
+Initial project profiling CANNOT be skipped on fresh projects. Interview the user **one question at a time** as a gatekeeper:\n\
+1. **Vision & Core Flow:** \"What are you building, and how do you picture the core workflow working from start to finish?\"\n\
+2. **Value Now vs. Future Potential:** \"What does a successful v1 look like, and what future expansions do you want to keep the door open for—without building them yet?\"\n\
+3. **Hard Constraints & Non-Goals:** \"Are there any hard constraints or things explicitly out of scope (e.g., single binary, offline-first, specific stack)?\"\n\
+4. **Idea Optimization & Structure Proposal (AI-led checkpoint):** Challenge vague scope or over-engineering and propose simpler alternatives before locking.\n\
+5. **Stack Familiarity & Principles Constitution:** Confirm stack familiarity and priority-ordered engineering principles (`KISS`, `YAGNI`, `SRP`, etc.).\n\
+6. **Audit Cadence & Audit Skills (`https://github.com/rachmanzz/skills`):** Pick cadence (`every_change` | `every_n_turns` | `per_feature` | `per_release`) and optional audit skills.\n\
+7. **Definition of Done (DoD):** Pick `prototype`, `strict_dev`, or `custom` checklist.\n\
+Present the complete draft, ask the user to confirm accuracy and fill any gaps, then call `profile.set_project(..., user_confirmed=true, confidence_score=<80..100>)`.\n\n\
+### Mode B — Existing Project (`project_mode == \"brownfield\"`): Study -> Ask Permission -> Verify & Confirm\n\
+1. **Study `.knowledges/` first (if present):** Call `knowledge.list` and `knowledge.read` to extract existing architecture, conventions, and goals.\n\
+2. **Ask explicit permission to study source code:** Before deep-scanning source files, ask the user for permission to inspect the codebase (`file.list`, `file.read`, `code.grep`, `symbol.*`) to ensure the project profile is accurate.\n\
+3. **Draft + Gap Check BEFORE writing:** Present the inferred draft project profile to the user, explicitly ask **whether the profiling is accurate**, AND **ask about every item that is missing or unclear** (e.g. lifecycle phase, stack familiarity, principles, audit cadence, DoD, non-goals).\n\
+4. **80% Alignment Gate:** Clarify gaps one question at a time until shared definition confidence is `>= 80%` and the user confirms, then call `profile.set_project(..., user_confirmed=true, confidence_score=<80..100>)`.\n",
     },
 ];
 
@@ -458,17 +478,39 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
                     "project_constraints",
                     str_arr("Additional repo-specific negative rules."),
                 ),
+                (
+                    "user_confirmed",
+                    b(
+                        "REQUIRED (must be true): confirms the user reviewed the draft project profile and missing items and approved saving.",
+                    ),
+                ),
+                (
+                    "confidence_score",
+                    json!({ "type": "integer", "minimum": 80, "maximum": 100, "description": "REQUIRED (0..=100, minimum 80): shared definition alignment confidence score between AI and user before saving." }),
+                ),
             ],
-            &[],
+            &["user_confirmed", "confidence_score"],
         ),
         "profile.skip" => schema_with(
             session_prop,
-            vec![(
-                "skipped",
-                b(
-                    "Set true (default) to persistently skip/decline automatic profiling for this workspace, or false to re-enable.",
+            vec![
+                (
+                    "scope",
+                    json!({ "type": "string", "enum": ["user", "project", "all"], "default": "all", "description": "'user' skips Global User Profile globally, 'project' skips workspace Project Profile, 'all' skips both." }),
                 ),
-            )],
+                (
+                    "skipped",
+                    b(
+                        "Set true (default) to persistently skip/decline profiling (requires exact confirmation phrase), or false to re-enable.",
+                    ),
+                ),
+                (
+                    "confirmation",
+                    s(
+                        "REQUIRED when skipped=true. Exact phrase confirmed by the user: 'yes, skip user-profiling' (scope='user'), 'yes, skip project-profiling' (scope='project'), or 'yes, skip profiling' (scope='all').",
+                    ),
+                ),
+            ],
             &[],
         ),
         "profile.mark_audit_done" => schema_with(session_prop, vec![], &[]),

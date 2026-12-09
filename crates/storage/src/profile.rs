@@ -117,6 +117,18 @@ pub fn upsert_user_profile(
     )
     .map_err(|e| DbError::Sql(e.to_string()))?;
 
+    // Saving a user profile automatically clears any previous global opt-out.
+    conn.execute(
+        "INSERT INTO user_profile_state (id, skipped, skipped_at, updated_at)
+         VALUES (1, 0, NULL, ?1)
+         ON CONFLICT(id) DO UPDATE SET
+            skipped = 0,
+            skipped_at = NULL,
+            updated_at = excluded.updated_at",
+        params![now],
+    )
+    .map_err(|e| DbError::Sql(e.to_string()))?;
+
     let mut saved = profile.clone();
     saved.role = profile.role.trim().to_string();
     saved.engineering_maturity = profile.engineering_maturity.trim().to_string();
@@ -125,6 +137,48 @@ pub fn upsert_user_profile(
     saved.pushback_level = profile.pushback_level.trim().to_string();
     saved.updated_at = now;
     Ok(saved)
+}
+
+/// Read whether the user explicitly confirmed skipping Global User Profiling.
+pub fn is_user_profile_skipped(conn: &Connection) -> Result<bool, DbError> {
+    let val: Option<i64> = conn
+        .query_row(
+            "SELECT skipped FROM user_profile_state WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| DbError::Sql(e.to_string()))?;
+    Ok(val.unwrap_or(0) != 0)
+}
+
+/// Persistently record (or clear) the user's explicit opt-out for Global User Profiling.
+pub fn set_user_profile_skipped(
+    conn: &Connection,
+    skipped: bool,
+    now: i64,
+) -> Result<bool, DbError> {
+    let skipped_int = i64::from(skipped);
+    let skipped_at = if skipped { Some(now) } else { None };
+    conn.execute(
+        "INSERT INTO user_profile_state (id, skipped, skipped_at, updated_at)
+         VALUES (1, ?1, ?2, ?3)
+         ON CONFLICT(id) DO UPDATE SET
+            skipped = excluded.skipped,
+            skipped_at = excluded.skipped_at,
+            updated_at = excluded.updated_at",
+        params![skipped_int, skipped_at, now],
+    )
+    .map_err(|e| DbError::Sql(e.to_string()))?;
+    Ok(skipped)
+}
+
+/// Clear the saved Global User Profile and reset any opt-out state so an AI agent can re-interview.
+pub fn clear_user_profile(conn: &Connection, now: i64) -> Result<(), DbError> {
+    conn.execute("DELETE FROM user_profile WHERE id = 1", [])
+        .map_err(|e| DbError::Sql(e.to_string()))?;
+    set_user_profile_skipped(conn, false, now)?;
+    Ok(())
 }
 
 /// Increment server-side change counter for audit cadence tracking (called on commit / ticket done).
@@ -301,5 +355,13 @@ mod tests {
         assert!(is_workspace_profiling_skipped(db.conn(), &ws.id).unwrap());
         assert!(!set_workspace_profiling_skipped(db.conn(), &ws.id, false, 2_600).unwrap());
         assert!(!is_workspace_profiling_skipped(db.conn(), &ws.id).unwrap());
+
+        // Global user-profiling skip & clear
+        assert!(!is_user_profile_skipped(db.conn()).unwrap());
+        assert!(set_user_profile_skipped(db.conn(), true, 2_700).unwrap());
+        assert!(is_user_profile_skipped(db.conn()).unwrap());
+        clear_user_profile(db.conn(), 2_800).unwrap();
+        assert!(get_user_profile(db.conn()).unwrap().is_none());
+        assert!(!is_user_profile_skipped(db.conn()).unwrap());
     }
 }

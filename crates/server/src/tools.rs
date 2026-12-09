@@ -58,7 +58,7 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "profile.skip",
-        description: "Persistently decline/skip (or re-enable with skipped=false) automatic profile onboarding for this workspace so workflow.status does not block work (AUD-18).",
+        description: "Persistently decline/skip (or re-enable with skipped=false) user and/or project profiling. When skipped=true, requires exact user confirmation phrase ('yes, skip user-profiling', 'yes, skip project-profiling', or 'yes, skip profiling') — never skip without asking the user first.",
     },
     ToolDef {
         name: "profile.mark_audit_done",
@@ -1264,6 +1264,13 @@ impl ToolRuntime {
 
         if requires_ticket_create_delegation(tool) {
             self.require_ticket_create_delegation(workspace_id, session_id, now)?;
+        }
+
+        if matches!(
+            tool,
+            "knowledge.scaffold" | "knowledge.write" | "plan.create" | "ticket.create"
+        ) {
+            self.require_profiling_gate(workspace_id)?;
         }
 
         // Tools that touch VirtualEditorManager or filesystem outside DB lock are handled
@@ -6003,6 +6010,7 @@ impl ToolRuntime {
             user_profile,
             changes_since_audit,
             profiling_skipped,
+            user_profile_skipped,
         ) = {
             let conn = mcp_studio_core::lock(&self.db);
             let ws = mcp_studio_storage::workspaces::get(conn.conn(), workspace_id)
@@ -6045,6 +6053,8 @@ impl ToolRuntime {
                 workspace_id,
             )
             .unwrap_or(false);
+            let user_profile_skipped =
+                mcp_studio_storage::profile::is_user_profile_skipped(conn.conn()).unwrap_or(false);
             (
                 dir,
                 ws.require_plan_approval,
@@ -6055,6 +6065,7 @@ impl ToolRuntime {
                 user_profile,
                 changes_since_audit,
                 profiling_skipped,
+                user_profile_skipped,
             )
         };
 
@@ -6093,9 +6104,16 @@ impl ToolRuntime {
         } else {
             "greenfield"
         };
-        // AUD-18: automatic profiling gate applies ONLY to greenfield projects unless skipped.
-        let profiling_required =
-            !is_brownfield && !profiling_skipped && (!user_profile_ready || !project_profile_ready);
+        // Fresh (greenfield): project profiling is MANDATORY; user profiling is optional with explicit confirmation.
+        // Existing (brownfield): project profiling is required (study .knowledges/ -> ask permission to read sources -> confirm draft >= 80% confidence) unless explicitly skipped.
+        let user_profiling_required =
+            !is_brownfield && !user_profile_ready && !user_profile_skipped;
+        let project_profiling_required = if is_brownfield {
+            !project_profile_ready && !profiling_skipped
+        } else {
+            !project_profile_ready
+        };
+        let profiling_required = user_profiling_required || project_profiling_required;
         let audit_due = project_profile
             .as_ref()
             .is_some_and(|p| p.audit_cadence.is_due(changes_since_audit, p.audit_every_n));
@@ -6262,20 +6280,25 @@ impl ToolRuntime {
                 json!(15_000),
             )
             } else if profiling_required {
-                let (tool_name, reason) = if !user_profile_ready && !project_profile_ready {
+                let (tool_name, reason) = if user_profiling_required && project_profiling_required {
                     (
                         "profile.set_user",
-                        "Greenfield workspace: Global User Profile and Tier 0 .knowledges/project-profile.md are missing. Run the 7-step onboarding interview (prompt 'mcp-studio-profile-onboarding') and save via profile.set_user + profile.set_project — or call profile.skip if the user prefers to decline profiling.".to_string(),
+                        "Fresh (greenfield) workspace: Global User Profile and Tier 0 .knowledges/project-profile.md are missing (planning/knowledge tools are hard-blocked). Project profiling is MANDATORY for fresh projects (must reach >= 80% shared definition confidence and explicit user_confirmed=true). Global User Profile is optional only if the user confirms 'yes, skip user-profiling'. Act as a gatekeeper: interview ONE question at a time (prompt 'mcp-studio-profile-onboarding'), clarify vague/contradictory answers, confirm the summary, then save via profile.set_user + profile.set_project.".to_string(),
                     )
-                } else if !user_profile_ready {
+                } else if user_profiling_required {
                     (
                         "profile.set_user",
-                        "Greenfield workspace: Global User Profile is missing in SQLite. Collect user preferences and call profile.set_user — or call profile.skip to decline profiling.".to_string(),
+                        "Fresh (greenfield) workspace: Global User Profile is missing (blocked until completed or explicitly confirmed skipped). Interview the user ONE question at a time as a gatekeeper, clarify vague or contradictory preferences, confirm the summary, then call profile.set_user. If the user asks to skip, ask them to press or type 'yes, skip user-profiling' BEFORE calling profile.skip(scope='user', confirmation='yes, skip user-profiling').".to_string(),
+                    )
+                } else if is_brownfield {
+                    (
+                        "profile.set_project",
+                        "Existing (brownfield) workspace: Tier 0 .knowledges/project-profile.md is missing (planning/knowledge tools are blocked until aligned). Follow the brownfield profiling protocol: (1) inspect .knowledges/ if present via knowledge.list/knowledge.read; (2) ask the user's permission to inspect source files (file.list, file.read, code.grep, symbol.*) to verify project profiling accurately; (3) present the draft project profile AND ask the user about any missing/unclear items; (4) save via profile.set_project(user_confirmed=true, confidence_score>=80) ONLY once shared definition confidence is >= 80% and the user confirms.".to_string(),
                     )
                 } else {
                     (
                         "profile.set_project",
-                        "Greenfield workspace: Tier 0 .knowledges/project-profile.md is missing. Run the 7-step project interview and call profile.set_project — or call profile.skip to decline profiling.".to_string(),
+                        "Fresh (greenfield) workspace: Tier 0 .knowledges/project-profile.md is MANDATORY and cannot be skipped. Run the project onboarding interview ONE question at a time as a gatekeeper, challenge ambiguities, present the summary for confirmation, and call profile.set_project(user_confirmed=true, confidence_score>=80) once shared definition confidence is >= 80%.".to_string(),
                     )
                 };
                 (
@@ -6378,7 +6401,10 @@ impl ToolRuntime {
         let active_profile_json = json!({
             "project_mode": project_mode,
             "profiling_skipped": profiling_skipped,
+            "user_profile_skipped": user_profile_skipped,
             "profiling_required": profiling_required,
+            "user_profiling_required": user_profiling_required,
+            "project_profiling_required": project_profiling_required,
             "user_profile_ready": user_profile_ready,
             "project_profile_ready": project_profile_ready,
             "user_profile": user_profile,
@@ -7205,6 +7231,66 @@ impl ToolRuntime {
 
     /// Profile & Constitution tools (`profile.get`, `profile.set_user`, `profile.set_project`,
     /// `profile.mark_audit_done` — F23 / D41).
+    /// Hard gate: block greenfield planning/knowledge mutations until profiling is completed
+    /// or explicitly confirmed skipped by the user.
+    fn require_profiling_gate(&self, workspace_id: &str) -> Result<(), ToolFailure> {
+        let (proj_dir, user_profile_ready, user_profile_skipped, ws_skipped) = {
+            let conn = mcp_studio_core::lock(&self.db);
+            let dir = mcp_studio_storage::workspaces::get(conn.conn(), workspace_id)
+                .ok()
+                .flatten()
+                .map(|w| w.project_dir)
+                .filter(|p| !p.trim().is_empty())
+                .map(PathBuf::from);
+            let u_ready = mcp_studio_storage::profile::get_user_profile(conn.conn())
+                .ok()
+                .flatten()
+                .is_some();
+            let u_skip =
+                mcp_studio_storage::profile::is_user_profile_skipped(conn.conn()).unwrap_or(false);
+            let w_skip = mcp_studio_storage::profile::is_workspace_profiling_skipped(
+                conn.conn(),
+                workspace_id,
+            )
+            .unwrap_or(false);
+            (dir, u_ready, u_skip, w_skip)
+        };
+
+        let Some(dir) = proj_dir else {
+            return Ok(());
+        };
+        let is_brownfield = crate::knowledges::is_brownfield_project(&dir);
+        let project_profile_ready = crate::knowledges::read_project_profile(&dir)
+            .ok()
+            .flatten()
+            .is_some();
+        let user_required = !is_brownfield && !user_profile_ready && !user_profile_skipped;
+        let project_required = if is_brownfield {
+            !project_profile_ready && !ws_skipped
+        } else {
+            !project_profile_ready
+        };
+        if user_required {
+            return Err(ToolFailure::new(
+                "profiling_required",
+                "Global User Profile is required before creating docs, plans, or tickets in a fresh (greenfield) workspace. Interview the user ONE question at a time as a gatekeeper and save via profile.set_user — or if the user wants to skip, ask them to press or type 'yes, skip user-profiling' and then call profile.skip(scope='user', confirmation='yes, skip user-profiling').",
+            ));
+        }
+        if project_required {
+            if is_brownfield {
+                return Err(ToolFailure::new(
+                    "profiling_required",
+                    "Project Profile (.knowledges/project-profile.md) is required for this existing (brownfield) workspace before creating docs, plans, or tickets. First inspect .knowledges/ if present, ask the user's permission to study source files to verify profiling, present the draft + missing items to the user, and save via profile.set_project(user_confirmed=true, confidence_score>=80) once shared definition confidence is >= 80%.",
+                ));
+            }
+            return Err(ToolFailure::new(
+                "profiling_required",
+                "Initial Project Profile (.knowledges/project-profile.md) is MANDATORY for fresh (greenfield) workspaces and cannot be skipped. Interview the user ONE question at a time as a gatekeeper, confirm the draft, and call profile.set_project(user_confirmed=true, confidence_score>=80) once shared definition confidence is >= 80%.",
+            ));
+        }
+        Ok(())
+    }
+
     fn handle_profile_tool(
         &self,
         workspace_id: &str,
@@ -7230,7 +7316,7 @@ impl ToolRuntime {
 
         match tool {
             "profile.get" => {
-                let (user_profile, changes_since_audit, profiling_skipped) = {
+                let (user_profile, changes_since_audit, profiling_skipped, user_profile_skipped) = {
                     let conn = mcp_studio_core::lock(&self.db);
                     let u = mcp_studio_storage::profile::get_user_profile(conn.conn())
                         .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
@@ -7244,7 +7330,9 @@ impl ToolRuntime {
                         workspace_id,
                     )
                     .unwrap_or(false);
-                    (u, c, sk)
+                    let usk = mcp_studio_storage::profile::is_user_profile_skipped(conn.conn())
+                        .unwrap_or(false);
+                    (u, c, sk, usk)
                 };
                 let project_mode = if proj_dir
                     .as_deref()
@@ -7285,6 +7373,7 @@ impl ToolRuntime {
                     "workspace_id": workspace_id,
                     "project_mode": project_mode,
                     "profiling_skipped": profiling_skipped,
+                    "user_profile_skipped": user_profile_skipped,
                     "user_profile": user_profile,
                     "project_profile": project_profile,
                     "compact_digest": compact_digest,
@@ -7363,6 +7452,45 @@ impl ToolRuntime {
                     return Err(ToolFailure::new(
                         "knowledge_write_not_delegated",
                         "profile.set_project requires active session delegation; enable Delegate knowledge.write in Dashboard -> Connected Sessions",
+                    ));
+                }
+
+                const MIN_PROFILING_CONFIDENCE: u64 = 80;
+                let is_brownfield = crate::knowledges::is_brownfield_project(&dir);
+                let user_confirmed = args
+                    .get("user_confirmed")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if !user_confirmed {
+                    let msg = if is_brownfield {
+                        "Explicit user confirmation is required before writing .knowledges/project-profile.md. For this existing (brownfield) project: (1) study .knowledges/ if present, (2) ask permission to study source files to verify profiling, (3) present the draft project profile AND ask the user about any missing/unclear items, then call profile.set_project(..., user_confirmed=true, confidence_score>=80) ONLY after the user confirms."
+                    } else {
+                        "Explicit user confirmation is required before writing .knowledges/project-profile.md. Present the distilled project profile draft and any missing/unclear items to the user, ask if it is accurate, and call profile.set_project(..., user_confirmed=true, confidence_score>=80) ONLY after the user confirms."
+                    };
+                    return Err(ToolFailure::new("confirmation_required", msg));
+                }
+
+                let confidence_score = args
+                    .get("confidence_score")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| {
+                        ToolFailure::new(
+                            "alignment_gate_failed",
+                            "confidence_score (0..=100, minimum 80) is required to prove >= 80% shared definition alignment with the user before writing .knowledges/project-profile.md.",
+                        )
+                    })?;
+                if confidence_score > 100 {
+                    return Err(ToolFailure::new(
+                        "invalid_params",
+                        "confidence_score must be in 0..=100",
+                    ));
+                }
+                if confidence_score < MIN_PROFILING_CONFIDENCE {
+                    return Err(ToolFailure::new(
+                        "alignment_gate_failed",
+                        format!(
+                            "Shared definition confidence ({confidence_score}%) is below the required {MIN_PROFILING_CONFIDENCE}% minimum gate. Continue clarifying missing or ambiguous items with the user one question at a time until confidence_score >= {MIN_PROFILING_CONFIDENCE} and the user confirms."
+                        ),
                     ));
                 }
 
@@ -7451,6 +7579,9 @@ impl ToolRuntime {
                 Ok(json!({
                     "saved": true,
                     "path": path,
+                    "project_mode": if is_brownfield { "brownfield" } else { "greenfield" },
+                    "user_confirmed": true,
+                    "confidence_score": confidence_score,
                     "project_profile": profile,
                     "phase_recalibration_hint": recalibration_hint,
                     "audit_skills_sync": skills_sync,
@@ -7458,23 +7589,109 @@ impl ToolRuntime {
                 }))
             }
             "profile.skip" => {
+                const CONFIRM_SKIP_USER: &str = "yes, skip user-profiling";
+                const CONFIRM_SKIP_PROJECT: &str = "yes, skip project-profiling";
+                const CONFIRM_SKIP_ALL: &str = "yes, skip profiling";
+
                 let skipped = args
                     .get("skipped")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
-                {
+                let scope = args
+                    .get("scope")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("all")
+                    .to_ascii_lowercase();
+                let expected_phrase = match scope.as_str() {
+                    "user" => CONFIRM_SKIP_USER,
+                    "project" => CONFIRM_SKIP_PROJECT,
+                    "all" => CONFIRM_SKIP_ALL,
+                    other => {
+                        return Err(ToolFailure::new(
+                            "invalid_params",
+                            format!(
+                                "invalid scope '{other}'; expected 'user', 'project', or 'all'"
+                            ),
+                        ));
+                    }
+                };
+                let is_brownfield = proj_dir
+                    .as_deref()
+                    .is_some_and(crate::knowledges::is_brownfield_project);
+                if skipped && !is_brownfield && matches!(scope.as_str(), "project" | "all") {
+                    return Err(ToolFailure::new(
+                        "profiling_mandatory",
+                        "Initial project profiling is MANDATORY for fresh (greenfield) projects and cannot be skipped. Complete the gatekeeper interview and call profile.set_project(user_confirmed=true, confidence_score>=80). Only Global User Profiling can be skipped via profile.skip(scope='user', confirmation='yes, skip user-profiling').",
+                    ));
+                }
+                if skipped {
+                    let provided = args
+                        .get("confirmation")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if !provided.eq_ignore_ascii_case(expected_phrase) {
+                        return Err(ToolFailure::new(
+                            "confirmation_required",
+                            format!(
+                                "Explicit user confirmation is required before skipping {scope} profiling. Ask the user to press or type the exact phrase '{expected_phrase}', and only call profile.skip(scope='{scope}', confirmation='{expected_phrase}') AFTER the user confirms."
+                            ),
+                        ));
+                    }
+                }
+                let (ws_skipped, user_skipped) = {
                     let conn = mcp_studio_core::lock(&self.db);
-                    mcp_studio_storage::profile::set_workspace_profiling_skipped(
+                    match scope.as_str() {
+                        "user" => {
+                            mcp_studio_storage::profile::set_user_profile_skipped(
+                                conn.conn(),
+                                skipped,
+                                now,
+                            )
+                            .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
+                        }
+                        "project" => {
+                            mcp_studio_storage::profile::set_workspace_profiling_skipped(
+                                conn.conn(),
+                                workspace_id,
+                                skipped,
+                                now,
+                            )
+                            .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
+                        }
+                        _ => {
+                            mcp_studio_storage::profile::set_workspace_profiling_skipped(
+                                conn.conn(),
+                                workspace_id,
+                                skipped,
+                                now,
+                            )
+                            .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
+                            mcp_studio_storage::profile::set_user_profile_skipped(
+                                conn.conn(),
+                                skipped,
+                                now,
+                            )
+                            .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
+                        }
+                    }
+                    let ws_sk = mcp_studio_storage::profile::is_workspace_profiling_skipped(
                         conn.conn(),
                         workspace_id,
-                        skipped,
-                        now,
                     )
-                    .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
-                }
+                    .unwrap_or(false);
+                    let u_sk = mcp_studio_storage::profile::is_user_profile_skipped(conn.conn())
+                        .unwrap_or(false);
+                    (ws_sk, u_sk)
+                };
                 Ok(json!({
                     "workspace_id": workspace_id,
-                    "profiling_skipped": skipped,
+                    "scope": scope,
+                    "skipped": skipped,
+                    "profiling_skipped": ws_skipped,
+                    "user_profile_skipped": user_skipped,
                     "updated_at": now,
                 }))
             }
@@ -9477,6 +9694,10 @@ mod tests {
         .expect_err("tool call must fail")
     }
 
+    fn seed_test_project_profile(dir: &std::path::Path) {
+        crate::knowledges::write_project_profile(dir, &Default::default(), now_ms()).unwrap();
+    }
+
     fn delegate_test_ticket_session(rt: &Arc<ToolRuntime>, workspace_id: &str) -> String {
         let sid = mcp_studio_storage::mcp_sessions::new_uuid();
         let conn = mcp_studio_core::lock(&rt.db);
@@ -9638,6 +9859,16 @@ mod tests {
             let b =
                 mcp_studio_storage::workspaces::create(db.conn(), &spec("ws-beta", &dir_b), 101)
                     .unwrap();
+            mcp_studio_storage::profile::set_workspace_profiling_skipped(
+                db.conn(),
+                &a.id,
+                true,
+                100,
+            )
+            .unwrap();
+            seed_test_project_profile(&dir_a);
+            seed_test_project_profile(&dir_b);
+            mcp_studio_storage::profile::set_user_profile_skipped(db.conn(), true, 100).unwrap();
             (a.id, b.id)
         };
 
@@ -9951,6 +10182,8 @@ mod tests {
             .unwrap()
             .id
         };
+
+        seed_test_project_profile(&proj);
 
         // 1. knowledge.write MUST be rejected without an explicitly delegated session
         let denied_wr = rt
@@ -10574,6 +10807,8 @@ pub fn caller() -> i32 { compute(5) }
         assert_eq!(capped["omitted_count"], 1);
         rt.set_output_budgets(8_192, 32_768);
 
+        seed_test_project_profile(&proj);
+
         // 2. T-10.2 & T-10.3: Create + claim ticket, open buffer, CoW branch experiment (drop + promote) via batch.exec
         let f10_sid = delegate_test_ticket_session(&rt, &ws_id);
         let created = rt
@@ -10711,6 +10946,7 @@ pub fn caller() -> i32 { compute(5) }
             .id
         };
 
+        seed_test_project_profile(&proj);
         let f11_sid = delegate_test_ticket_session(&rt, &ws_id);
 
         // 1. Validation rejections on ticket.create:
@@ -11192,7 +11428,9 @@ pub fn caller() -> i32 { compute(5) }
                     "project_type": "backend_service",
                     "phase": "dev",
                     "stack_familiarity": "intermediate",
-                    "principles": ["KISS", "YAGNI", "SRP"]
+                    "principles": ["KISS", "YAGNI", "SRP"],
+                    "user_confirmed": true,
+                    "confidence_score": 90
                 }
             }),
         )
@@ -11984,6 +12222,8 @@ func heal(amount: int) -> int:
             json!(["src/checkout.ts", "src/pricing.ts"])
         );
 
+        seed_test_project_profile(&proj);
+
         // 3. Ticket covering only `src/pricing.ts` -> `symbol.rename(preview=true)` detects `src/checkout.ts` as out_of_manifest_files
         let sid = "15151515-1111-4222-8333-444444444444";
         {
@@ -12284,6 +12524,8 @@ func move_unit(delta: float) -> void:
             .unwrap();
         assert_eq!(gd_syms["symbols"][0]["name"], "Player");
         assert_eq!(gd_syms["symbols"][1]["name"], "move_unit");
+
+        seed_test_project_profile(&proj);
 
         // 2. T-15.4: `ticket.check` parses structured diagnostics and maps `(file, line, symbol)`
         let sid = "15151515-2222-4333-8444-555555555555";
@@ -12684,6 +12926,7 @@ pub fn api_pong() -> i32 { 3 }
             .id
         };
 
+        seed_test_project_profile(&dir);
         let sid = delegate_test_ticket_session(&rt, &ws_id);
         let created = rt
             .call_in_workspace_with_session(
@@ -13034,6 +13277,7 @@ pub fn api_pong() -> i32 { 3 }
             .id
         };
 
+        seed_test_project_profile(&dir);
         let sid = delegate_test_ticket_session(&rt, &ws_id);
         let created = rt
             .call_in_workspace_with_session(
@@ -13269,16 +13513,173 @@ pub fn api_pong() -> i32 { 3 }
         assert_eq!(wf_green_0["active_profile"]["profiling_required"], true);
         assert_eq!(wf_green_0["active_profile"]["profiling_skipped"], false);
 
-        // 2. User declines/skips profiling persistently via `profile.skip`.
-        let skip_res = rt
+        // 1b. Hard gate blocks knowledge.scaffold & plan.create before profiling or confirmed skip.
+        let blocked_scaf = rt
             .call_in_workspace(
                 &green_ws,
                 "agent-1",
-                &json!({ "name": "profile.skip", "arguments": { "skipped": true } }),
+                &json!({ "name": "knowledge.scaffold", "arguments": { "preset": "minimal" } }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(blocked_scaf.code, "profiling_required");
+        assert!(blocked_scaf.message.contains("yes, skip user-profiling"));
+
+        let green_lead = delegate_test_ticket_session(&rt, &green_ws);
+        let blocked_plan = rt
+            .call_in_workspace_with_session(
+                &green_ws,
+                "agent-1",
+                Some(&green_lead),
+                &json!({ "name": "plan.create", "arguments": { "title": "Blocked Plan" } }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(blocked_plan.code, "profiling_required");
+
+        // 2a. Calling profile.skip without exact confirmation phrase is rejected (`confirmation_required`).
+        let unconfirmed = rt
+            .call_in_workspace(
+                &green_ws,
+                "agent-1",
+                &json!({ "name": "profile.skip", "arguments": { "scope": "user", "skipped": true } }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(unconfirmed.code, "confirmation_required");
+        assert!(unconfirmed.message.contains("yes, skip user-profiling"));
+
+        let wrong_phrase = rt
+            .call_in_workspace(
+                &green_ws,
+                "agent-1",
+                &json!({
+                    "name": "profile.skip",
+                    "arguments": { "scope": "user", "skipped": true, "confirmation": "sure skip it" }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(wrong_phrase.code, "confirmation_required");
+
+        // 2b. Confirmed user-profiling skip unlocks user profiling, while project profiling still blocks.
+        let skip_user = rt
+            .call_in_workspace(
+                &green_ws,
+                "agent-1",
+                &json!({
+                    "name": "profile.skip",
+                    "arguments": {
+                        "scope": "user",
+                        "skipped": true,
+                        "confirmation": "yes, skip user-profiling"
+                    }
+                }),
             )
             .await
             .unwrap();
-        assert_eq!(skip_res["profiling_skipped"], true);
+        assert_eq!(skip_user["user_profile_skipped"], true);
+        assert_eq!(skip_user["profiling_skipped"], false);
+
+        let wf_after_user_skip = rt
+            .call_in_workspace(
+                &green_ws,
+                "agent-1",
+                &json!({ "name": "workflow.status", "arguments": {} }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wf_after_user_skip["current_stage"], "profile_onboarding");
+        assert_eq!(
+            wf_after_user_skip["active_profile"]["user_profiling_required"],
+            false
+        );
+        assert_eq!(
+            wf_after_user_skip["active_profile"]["project_profiling_required"],
+            true
+        );
+        assert_eq!(
+            wf_after_user_skip["next_recommended_action"]["tool"],
+            "profile.set_project"
+        );
+
+        // 2c. Fresh (greenfield) project profiling is MANDATORY and CANNOT be skipped.
+        let skip_green_proj = rt
+            .call_in_workspace(
+                &green_ws,
+                "agent-1",
+                &json!({
+                    "name": "profile.skip",
+                    "arguments": {
+                        "scope": "project",
+                        "skipped": true,
+                        "confirmation": "yes, skip project-profiling"
+                    }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(skip_green_proj.code, "profiling_mandatory");
+
+        // 2d. profile.set_project enforces user_confirmed=true and confidence_score >= 80.
+        let unconfirmed_proj = rt
+            .call_in_workspace(
+                &green_ws,
+                "agent-1",
+                &json!({
+                    "name": "profile.set_project",
+                    "arguments": {
+                        "project_type": "backend_service",
+                        "phase": "dev",
+                        "stack_familiarity": "intermediate",
+                        "confidence_score": 90
+                    }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(unconfirmed_proj.code, "confirmation_required");
+
+        let low_conf_proj = rt
+            .call_in_workspace(
+                &green_ws,
+                "agent-1",
+                &json!({
+                    "name": "profile.set_project",
+                    "arguments": {
+                        "project_type": "backend_service",
+                        "phase": "dev",
+                        "stack_familiarity": "intermediate",
+                        "user_confirmed": true,
+                        "confidence_score": 75
+                    }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(low_conf_proj.code, "alignment_gate_failed");
+
+        // 2e. Saving project profile with user_confirmed=true & confidence_score>=80 unlocks bootstrap_knowledge.
+        let saved_green_proj = rt
+            .call_in_workspace(
+                &green_ws,
+                "agent-1",
+                &json!({
+                    "name": "profile.set_project",
+                    "arguments": {
+                        "project_type": "backend_service",
+                        "phase": "dev",
+                        "stack_familiarity": "intermediate",
+                        "principles": ["KISS", "YAGNI"],
+                        "user_confirmed": true,
+                        "confidence_score": 85
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(saved_green_proj["saved"], true);
+        assert_eq!(saved_green_proj["confidence_score"], 85);
 
         let wf_green_1 = rt
             .call_in_workspace(
@@ -13289,14 +13690,13 @@ pub fn api_pong() -> i32 { 3 }
             .await
             .unwrap();
         assert_eq!(wf_green_1["current_stage"], "bootstrap_knowledge");
-        assert_eq!(wf_green_1["active_profile"]["profiling_skipped"], true);
         assert_eq!(wf_green_1["active_profile"]["profiling_required"], false);
 
-        // Re-enabling profiling restores profile_onboarding on greenfield.
+        // Re-enabling user profiling restores profile_onboarding on greenfield.
         rt.call_in_workspace(
             &green_ws,
             "agent-1",
-            &json!({ "name": "profile.skip", "arguments": { "skipped": false } }),
+            &json!({ "name": "profile.skip", "arguments": { "scope": "user", "skipped": false } }),
         )
         .await
         .unwrap();
@@ -13309,8 +13709,13 @@ pub fn api_pong() -> i32 { 3 }
             .await
             .unwrap();
         assert_eq!(wf_green_2["current_stage"], "profile_onboarding");
+        assert_eq!(
+            wf_green_2["active_profile"]["user_profiling_required"],
+            true
+        );
 
-        // 3. Brownfield workspace skips automatic profiling, still requires .knowledges/ & tickets.
+        // 3. Existing (brownfield) workspace requires project profiling alignment (>= 80% & user_confirmed)
+        //    after studying .knowledges/ and asking permission to study sources, before planning/tickets.
         let wf_brown_0 = rt
             .call_in_workspace(
                 &brown_ws,
@@ -13319,11 +13724,92 @@ pub fn api_pong() -> i32 { 3 }
             )
             .await
             .unwrap();
-        assert_eq!(wf_brown_0["current_stage"], "bootstrap_knowledge");
+        assert_eq!(wf_brown_0["current_stage"], "profile_onboarding");
         assert_eq!(wf_brown_0["active_profile"]["project_mode"], "brownfield");
-        assert_eq!(wf_brown_0["active_profile"]["profiling_required"], false);
+        assert_eq!(
+            wf_brown_0["active_profile"]["user_profiling_required"],
+            false
+        );
+        assert_eq!(
+            wf_brown_0["active_profile"]["project_profiling_required"],
+            true
+        );
         assert_eq!(
             wf_brown_0["next_recommended_action"]["tool"],
+            "profile.set_project"
+        );
+        assert!(
+            wf_brown_0["next_recommended_action"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("permission")
+        );
+
+        // Brownfield blocks plan.create until project profiling is saved (or explicitly skipped).
+        let brown_lead = delegate_test_ticket_session(&rt, &brown_ws);
+        let blocked_brown_plan = rt
+            .call_in_workspace_with_session(
+                &brown_ws,
+                "agent-1",
+                Some(&brown_lead),
+                &json!({ "name": "plan.create", "arguments": { "title": "Brownfield Blocked Plan" } }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(blocked_brown_plan.code, "profiling_required");
+
+        // Brownfield profile.set_project also enforces user_confirmed & >= 80% confidence.
+        let brown_low = rt
+            .call_in_workspace(
+                &brown_ws,
+                "agent-1",
+                &json!({
+                    "name": "profile.set_project",
+                    "arguments": {
+                        "project_type": "backend_service",
+                        "phase": "dev",
+                        "stack_familiarity": "intermediate",
+                        "user_confirmed": true,
+                        "confidence_score": 79
+                    }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(brown_low.code, "alignment_gate_failed");
+
+        let brown_saved = rt
+            .call_in_workspace(
+                &brown_ws,
+                "agent-1",
+                &json!({
+                    "name": "profile.set_project",
+                    "arguments": {
+                        "project_type": "backend_service",
+                        "phase": "dev",
+                        "stack_familiarity": "intermediate",
+                        "principles": ["KISS", "SRP"],
+                        "user_confirmed": true,
+                        "confidence_score": 80
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(brown_saved["saved"], true);
+        assert_eq!(brown_saved["project_mode"], "brownfield");
+
+        let wf_brown_1 = rt
+            .call_in_workspace(
+                &brown_ws,
+                "agent-1",
+                &json!({ "name": "workflow.status", "arguments": {} }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wf_brown_1["current_stage"], "bootstrap_knowledge");
+        assert_eq!(
+            wf_brown_1["next_recommended_action"]["tool"],
             "knowledge.scaffold"
         );
 
@@ -13334,7 +13820,7 @@ pub fn api_pong() -> i32 { 3 }
             "# Billing — PRD\n",
         )
         .unwrap();
-        let wf_brown_1 = rt
+        let wf_brown_2 = rt
             .call_in_workspace(
                 &brown_ws,
                 "agent-1",
@@ -13342,9 +13828,9 @@ pub fn api_pong() -> i32 { 3 }
             )
             .await
             .unwrap();
-        assert_eq!(wf_brown_1["current_stage"], "planning");
-        assert_eq!(wf_brown_1["knowledge"]["tier1_ready"], true);
-        assert_eq!(wf_brown_1["next_recommended_action"]["tool"], "plan.create");
+        assert_eq!(wf_brown_2["current_stage"], "planning");
+        assert_eq!(wf_brown_2["knowledge"]["tier1_ready"], true);
+        assert_eq!(wf_brown_2["next_recommended_action"]["tool"], "plan.create");
 
         std::fs::remove_dir_all(&base).ok();
     }
@@ -13615,6 +14101,8 @@ pub fn api_pong() -> i32 { 3 }
             .await
             .unwrap();
         assert_eq!(sym_hidden["found"], false);
+
+        seed_test_project_profile(&proj);
 
         // 5. buffer.open optional expires_in_ms (default 10m) & symbol-scoped buffer.patch rules
         let sid = "17171717-1111-4222-8333-444444444444";

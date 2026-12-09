@@ -2080,7 +2080,7 @@ fn check_batch_steps_auth(
 }
 
 fn build_active_profile_resource(runtime: &ToolRuntime, workspace_id: &str) -> serde_json::Value {
-    let (user_profile, proj_dir, changes_since_audit, profiling_skipped) = {
+    let (user_profile, proj_dir, changes_since_audit, profiling_skipped, user_profile_skipped) = {
         let db = mcp_studio_core::lock(&runtime.db);
         let u = mcp_studio_storage::profile::get_user_profile(db.conn())
             .ok()
@@ -2095,7 +2095,8 @@ fn build_active_profile_resource(runtime: &ToolRuntime, workspace_id: &str) -> s
         let sk =
             mcp_studio_storage::profile::is_workspace_profiling_skipped(db.conn(), workspace_id)
                 .unwrap_or(false);
-        (u, dir, c, sk)
+        let usk = mcp_studio_storage::profile::is_user_profile_skipped(db.conn()).unwrap_or(false);
+        (u, dir, c, sk, usk)
     };
     let project_mode = if proj_dir
         .as_deref()
@@ -2122,6 +2123,7 @@ fn build_active_profile_resource(runtime: &ToolRuntime, workspace_id: &str) -> s
         "workspace_id": workspace_id,
         "project_mode": project_mode,
         "profiling_skipped": profiling_skipped,
+        "user_profile_skipped": user_profile_skipped,
         "user_profile": user_profile,
         "project_profile": project_profile,
         "compact_digest": compact_digest,
@@ -2149,7 +2151,7 @@ fn workspace_identity(
     let workflow_hint = "Guided workflow & coding rules (D32/D35/D40):\n\
 1. START HERE: Call `workflow.status` first (with `session_id: null` on your first call, then reuse the returned `session_id` UUID on every subsequent call). It returns your `session_role` (`lead_planner` vs `worker`), `current_stage`, `next_recommended_action` (whether to START or WAIT), `ticket_creation_rules`, and `coding_lifecycle`.\n\
 2. ROLES, WAITING & WORKER BUG REQUESTS: Only sessions with `ticket.create` delegation enabled in Dashboard -> Connected Sessions (`session_role.role == \"lead_planner\"`) may call `ticket.create`, `ticket.delete`, `ticket.freeze`, `ticket.approve_request`, `ticket.reject_request`, `ticket.release_ownership`, `plan.create`, `plan.update`, or `plan.promote`. Lead Planners must review `tickets.requested` before planning new work. If your session is a `worker` (`can_manage_tickets == false`) and `tickets.ready_to_claim` is empty, WAIT and poll `workflow.status` / `ticket.list` (do NOT call `ticket.create` or `plan.create`). If a worker discovers a real bug outside active ticket scope, submit `ticket.request` (`reason`, `knowledge_refs`, `files`, optional `evidence`/`blocked_ticket_id`, `urgency: \"normal\" | \"emergency\"`; `emergency` max 5 active/session with 1-minute Lead review auto-escalation; creator-owned until done unless Lead calls `ticket.release_ownership`).\n\
-3. HOW TO CREATE TICKETS & .knowledges/ RULES (Lead Planner only): Automatic profiling applies ONLY to greenfield workspaces (and users can always decline via `profile.skip`). Brownfield workspaces still require tickets: audit the codebase for the user's request, write `.knowledges/` docs (`docs/` for general/technical docs, `features/{feature_name}_prd.md`, `features/{feature_name}_plan.md`, and `.knowledges/roadmap.md`), then create tickets. Every `ticket.create` requires `title`, `ticket_type` (`feature|refactor|bugfix|cleanup`), `knowledge_refs` (>= 1 existing `.knowledges/...` file), and `files` (`[{\"op\": \"create|update|delete\", \"path\": \"src/...\", \"symbol\": \"optional_symbol\"}]`, never `.knowledges/`). Use `plan.create` -> `plan.validate` -> `plan.promote` for >= 2 tickets.\n\
+3. HOW TO CREATE TICKETS & .knowledges/ RULES (Lead Planner only): Project profiling is MANDATORY for fresh (greenfield) workspaces (cannot be skipped) and required for existing (brownfield) workspaces (study `.knowledges/` if present -> ask user permission to study sources -> present draft & ask about missing items before writing); `profile.set_project` enforces `user_confirmed=true` and `confidence_score>=80`. Global User Profiling is optional only if the user explicitly confirms `yes, skip user-profiling` before calling `profile.skip(scope='user')`. Brownfield workspaces still require tickets: audit the codebase for the user's request, write `.knowledges/` docs (`docs/` for general/technical docs, `features/{feature_name}_prd.md`, `features/{feature_name}_plan.md`, and `.knowledges/roadmap.md`), then create tickets. Every `ticket.create` requires `title`, `ticket_type` (`feature|refactor|bugfix|cleanup`), `knowledge_refs` (>= 1 existing `.knowledges/...` file), and `files` (`[{\"op\": \"create|update|delete\", \"path\": \"src/...\", \"symbol\": \"optional_symbol\"}]`, never `.knowledges/`). Use `plan.create` -> `plan.validate` -> `plan.promote` for >= 2 tickets.\n\
 4. WHEN CODING STARTS & EXACT CODING LOOP: NEVER edit or create source files before claiming a ticket (`ticket.claim`). Once a ticket is claimed by your session: `ticket.claim(ticket_id)` -> `ticket.update(ticket_id, state=\"in_progress\")` -> `buffer.open(ticket_id, path)` (optional `expires_in_ms`, default 10 min, max 30 min, auto-renews) -> `symbol.replace`/`symbol.insert`/`symbol.rename`/`symbol.delete` or `buffer.patch` -> `ticket.check()` -> `buffer.commit(ticket_id)` -> `ticket.update(ticket_id, state=\"review\")` -> `ticket.update(ticket_id, state=\"done\")`.\n\
 5. BUILT-IN SKILLS: Read MCP prompts (`mcp-studio-workflow`, `mcp-studio-ticket-rules`, `mcp-studio-coding-loop`, `mcp-studio-worker-sync`) or resources (`mcp-studio://skills/*`) for full examples.";
     let session_hint = "Session contract: every tool call requires `session_id` (string UUID or null). Pass `session_id: null` ONLY on your first tool call to claim a new session UUID; thereafter ALWAYS pass that exact returned `session_id` UUID on every subsequent tool call.";
@@ -3467,9 +3469,12 @@ mod tests {
             "knowledge_write_not_delegated"
         );
 
-        // 3. Grant per-session delegation -> knowledge.write succeeds (200 OK)
+        // 3. Grant per-session delegation (and satisfy greenfield profiling gate) -> knowledge.write succeeds (200 OK)
+        crate::knowledges::write_project_profile(&proj, &Default::default(), now_ms()).unwrap();
         {
             let conn = mcp_studio_core::lock(&state.runtime.db);
+            mcp_studio_storage::profile::set_user_profile_skipped(conn.conn(), true, now_ms())
+                .unwrap();
             mcp_studio_storage::mcp_sessions::set_knowledge_write_delegate(
                 conn.conn(),
                 &ws_id,
@@ -4536,7 +4541,9 @@ mod tests {
                         "audit_cadence": "every_change",
                         "audit_skills": ["architecture-and-config-hygiene"],
                         "dod_preset": "prototype",
-                        "vision": "Fast Rust MCP server"
+                        "vision": "Fast Rust MCP server",
+                        "user_confirmed": true,
+                        "confidence_score": 90
                     }
                 }
             }),
@@ -4559,7 +4566,9 @@ mod tests {
                     "name": "profile.set_project",
                     "arguments": {
                         "session_id": body_sid,
-                        "phase": "production"
+                        "phase": "production",
+                        "user_confirmed": true,
+                        "confidence_score": 95
                     }
                 }
             }),

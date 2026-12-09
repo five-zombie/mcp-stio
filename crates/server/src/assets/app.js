@@ -1774,20 +1774,66 @@ async function openWorkspace(id, initialTab = "listener", updateHash = true) {
 }
 
 async function loadUserProfile() {
-  const f = $("user-profile-form");
-  if (!f) return;
+  const view = $("user-profile-view");
+  if (!view) return;
+  const badge = $("user-profile-status-badge");
+  const resetBtn = $("btn-reset-user-profile");
   const res = await api.get("/api/v1/account/profile");
   if (!res.ok) return;
-  const p = res.data?.data?.user_profile;
-  f.role.value = p?.role || "solo_dev";
-  f.engineering_maturity.value = p?.engineering_maturity || "";
-  f.autonomy_level.value = p?.autonomy_level || "ask_on_architecture";
-  f.tradeoff_bias.value = p?.tradeoff_bias || "pragmatic_value_first";
-  f.communication_style.value = p?.communication_style || "concise_direct";
-  f.pushback_level.value = p?.pushback_level || "sparring_partner";
-  f.negative_constraints.value = Array.isArray(p?.negative_constraints)
-    ? p.negative_constraints.join("\n")
-    : "";
+  const d = res.data?.data || {};
+  const p = d.user_profile;
+  const skipped = Boolean(d.user_profile_skipped);
+
+  view.textContent = "";
+  const addRow = (k, v) => {
+    const dt = document.createElement("dt");
+    dt.textContent = k;
+    const dd = document.createElement("dd");
+    dd.textContent = v;
+    view.append(dt, dd);
+  };
+
+  if (badge) {
+    if (p) {
+      badge.textContent = "Configured via AI";
+      badge.className = "badge badge-emerald";
+    } else if (skipped) {
+      badge.textContent = "Skipped (Confirmed)";
+      badge.className = "badge badge-amber";
+    } else {
+      badge.textContent = "Pending AI Interview";
+      badge.className = "badge badge-slate";
+    }
+  }
+  if (resetBtn) {
+    resetBtn.disabled = !p && !skipped;
+  }
+
+  if (!p) {
+    addRow(
+      "Status",
+      skipped
+        ? "User explicitly confirmed skipping Global User Profiling ('yes, skip user-profiling'). Click Reset / Clear Profile to re-enable AI onboarding."
+        : "Not configured yet. Connect an AI agent to a greenfield workspace to run the one-by-one gatekeeper interview (or confirm 'yes, skip user-profiling' in chat).",
+    );
+    return;
+  }
+
+  addRow("Role", p.role || "—");
+  addRow("Engineering Maturity", p.engineering_maturity || "—");
+  addRow("Autonomy Level", p.autonomy_level || "—");
+  addRow("Trade-off Bias", p.tradeoff_bias || "—");
+  addRow("Communication Style", p.communication_style || "—");
+  addRow("Pushback Level", p.pushback_level || "—");
+  addRow(
+    "Negative Constraints",
+    Array.isArray(p.negative_constraints) && p.negative_constraints.length
+      ? p.negative_constraints.join(" · ")
+      : "—",
+  );
+  if (p.updated_at) {
+    addRow("Last Updated", new Date(p.updated_at).toLocaleString());
+  }
 }
 
 async function loadWorkspaceProfile() {
@@ -4366,31 +4412,21 @@ function bind() {
     toast(res.ok ? "Profile updated" : errMsg(res.data, "Failed to update profile"), res.ok);
   });
 
-  // F23 Global User Profile
-  const userProfForm = $("user-profile-form");
-  if (userProfForm) {
-    userProfForm.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const f = e.target;
-      const negs = (f.negative_constraints.value || "")
-        .split(/\r?\n/)
-        .map((s) => s.trim())
-        .filter(Boolean);
-      const res = await api.put(
-        "/api/v1/account/profile",
-        {
-          role: f.role.value.trim(),
-          engineering_maturity: f.engineering_maturity.value.trim(),
-          autonomy_level: f.autonomy_level.value,
-          tradeoff_bias: f.tradeoff_bias.value.trim(),
-          communication_style: f.communication_style.value.trim(),
-          pushback_level: f.pushback_level.value.trim(),
-          negative_constraints: negs,
-        },
-        api.csrf,
+  // F23 Global User Profile (Read-Only Viewer + Reset)
+  const resetUserProfBtn = $("btn-reset-user-profile");
+  if (resetUserProfBtn) {
+    resetUserProfBtn.addEventListener("click", async () => {
+      const res = await api.del("/api/v1/account/profile", api.csrf);
+      toast(
+        res.ok
+          ? "Global User Profile cleared; AI agent will re-interview on next greenfield session"
+          : errMsg(res.data, "Failed to clear user profile"),
+        res.ok,
       );
-      toast(res.ok ? "Global User Profile saved" : errMsg(res.data, "Failed to save user profile"), res.ok);
-      if (res.ok && currentWs) loadWorkspaceProfile();
+      if (res.ok) {
+        await loadUserProfile();
+        if (currentWs) loadWorkspaceProfile();
+      }
     });
   }
 

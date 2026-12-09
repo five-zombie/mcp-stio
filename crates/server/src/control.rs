@@ -287,7 +287,9 @@ pub fn router(state: SharedState) -> Router {
         // F23 (T-23.4 / D41) — Global User Profile singleton (SQLite, never in git repos)
         .route(
             "/api/v1/account/profile",
-            get(account_profile_get).put(account_profile_put),
+            get(account_profile_get)
+                .put(account_profile_put)
+                .delete(account_profile_delete),
         )
         .route(
             "/api/v1/account/password",
@@ -1398,20 +1400,59 @@ async fn account_profile_get(
 ) -> Result<Response, ApiError> {
     let now = now_ms();
     let (_, _auth) = session_from(&state, &headers, now)?;
-    let profile = {
+    let (profile, skipped) = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
-        mcp_studio_storage::profile::get_user_profile(conn.conn()).map_err(|_| {
+        let p = mcp_studio_storage::profile::get_user_profile(conn.conn()).map_err(|_| {
             ApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "db_error",
                 "failed to load user profile",
             )
-        })?
+        })?;
+        let sk = mcp_studio_storage::profile::is_user_profile_skipped(conn.conn()).unwrap_or(false);
+        (p, sk)
     };
     Ok(Json(json!({
         "data": {
             "user_profile": profile,
             "configured": profile.is_some(),
+            "user_profile_skipped": skipped,
+        }
+    }))
+    .into_response())
+}
+
+async fn account_profile_delete(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        mcp_studio_storage::profile::clear_user_profile(conn.conn(), now).map_err(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "db_error",
+                "failed to clear user profile",
+            )
+        })?;
+        let uid_s = auth.user_id.to_string();
+        audit_conn(
+            &state.control.logger,
+            conn.conn(),
+            "user",
+            Some(&uid_s),
+            "account.profile.clear",
+            now,
+        );
+    }
+    Ok(Json(json!({
+        "data": {
+            "user_profile": Value::Null,
+            "configured": false,
+            "user_profile_skipped": false,
         }
     }))
     .into_response())
@@ -6405,6 +6446,7 @@ mod tests {
         );
 
         let done_res = app
+            .clone()
             .oneshot(req(
                 Method::POST,
                 &format!("/api/v1/workspaces/{ws_id}/profile/audit-done"),
@@ -6418,6 +6460,51 @@ mod tests {
         let (_, done_j) = cookie_and_json(done_res).await;
         assert_eq!(done_j["data"]["audit_due"], false);
         assert_eq!(done_j["data"]["changes_since_audit"], 0);
+
+        // 4. DELETE /api/v1/account/profile clears user profile and skip state (requires CSRF)
+        let del_nocsrf = app
+            .clone()
+            .oneshot(req(
+                Method::DELETE,
+                "/api/v1/account/profile",
+                Some(&cookie),
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(del_nocsrf.status(), StatusCode::FORBIDDEN);
+
+        let del_ok = app
+            .clone()
+            .oneshot(req(
+                Method::DELETE,
+                "/api/v1/account/profile",
+                Some(&cookie),
+                Some(&csrf),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(del_ok.status(), StatusCode::OK);
+        let (_, del_j) = cookie_and_json(del_ok).await;
+        assert_eq!(del_j["data"]["configured"], false);
+        assert_eq!(del_j["data"]["user_profile_skipped"], false);
+
+        let get_u = app
+            .oneshot(req(
+                Method::GET,
+                "/api/v1/account/profile",
+                Some(&cookie),
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(get_u.status(), StatusCode::OK);
+        let (_, get_u_j) = cookie_and_json(get_u).await;
+        assert!(get_u_j["data"]["user_profile"].is_null());
+        assert_eq!(get_u_j["data"]["user_profile_skipped"], false);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
