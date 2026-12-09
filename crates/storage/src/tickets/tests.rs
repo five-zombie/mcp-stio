@@ -1,0 +1,1770 @@
+use super::*;
+use crate::db::{Db, migrate};
+use mcp_studio_core::tickets::plan_propagation;
+use std::sync::Arc;
+use std::sync::Mutex;
+
+fn setup() -> (String, Arc<Mutex<Db>>, i64) {
+    let dir = std::env::temp_dir().join(format!(
+        "mcp-studio-tk-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("t.db");
+    let db = Db::open(&db_path).unwrap();
+    migrate(&db, &db_path, &dir.join("backups"), 1_796_342_400_000).unwrap();
+    crate::db::seed_dev_workspace(db.conn()).unwrap();
+    (
+        dir.to_string_lossy().into_owned(),
+        Arc::new(Mutex::new(db)),
+        1_796_342_400_000,
+    )
+}
+
+fn with_conn<F, T>(db: &Mutex<Db>, f: F) -> T
+where
+    F: FnOnce(&Connection) -> T,
+{
+    let guard = db.lock().unwrap();
+    f(guard.conn())
+}
+
+#[test]
+fn atomic_claim_two_connections_one_winner() {
+    let (_dir, db, now) = setup();
+    let t = with_conn(&db, |c| {
+        create_ticket(c, DEFAULT_WORKSPACE, "T1", "", "[]", None, now)
+    })
+    .unwrap();
+
+    // Two different connections to the same DB (two agents).
+    let dir_path = std::path::PathBuf::from(&_dir);
+    let db2 = Db::open(&dir_path.join("t.db")).unwrap();
+    let g1 = db.lock().unwrap();
+    let claimed1 = try_claim(g1.conn(), DEFAULT_WORKSPACE, &t.id, "agent-A", now, 30_000).unwrap();
+    assert!(claimed1.is_some(), "first claim wins");
+    drop(g1);
+    let claimed2 = try_claim(
+        db2.conn(),
+        DEFAULT_WORKSPACE,
+        &t.id,
+        "agent-B",
+        now + 1,
+        30_000,
+    )
+    .unwrap();
+    assert!(
+        claimed2.is_none(),
+        "double claim rejected (lost, not a false success)"
+    );
+
+    // final state: claimed by agent-A
+    let final_t = with_conn(&db, |c| get_ticket(c, DEFAULT_WORKSPACE, &t.id).unwrap()).unwrap();
+    assert_eq!(final_t.state, "claimed");
+    assert_eq!(final_t.owner_agent.as_deref(), Some("agent-A"));
+    std::fs::remove_dir_all(&dir_path).ok();
+}
+
+#[test]
+fn dependency_not_done_blocks_claim() {
+    let (_dir, db, now) = setup();
+    let a = with_conn(&db, |c| {
+        create_ticket(c, DEFAULT_WORKSPACE, "A", "", "[]", None, now)
+    })
+    .unwrap();
+    let b = with_conn(&db, |c| {
+        create_ticket(c, DEFAULT_WORKSPACE, "B", "", "[]", None, now)
+    })
+    .unwrap();
+    with_conn(&db, |c| add_dependency(c, DEFAULT_WORKSPACE, &b.id, &a.id)).unwrap();
+
+    let claimed = with_conn(&db, |c| {
+        try_claim(c, DEFAULT_WORKSPACE, &b.id, "agent-1", now, 30_000)
+    });
+    let err = claimed.unwrap_err();
+    assert!(matches!(err, TicketError::ClaimBlocked { .. }));
+
+    // after A is done → B can be claimed
+    with_conn(&db, |c| {
+        transition(
+            c,
+            DEFAULT_WORKSPACE,
+            &a.id,
+            TicketState::Claimed,
+            Actor::Agent,
+            Some("x"),
+            "",
+            now,
+        )
+        .unwrap();
+        transition(
+            c,
+            DEFAULT_WORKSPACE,
+            &a.id,
+            TicketState::InProgress,
+            Actor::Agent,
+            Some("x"),
+            "",
+            now,
+        )
+        .unwrap();
+        transition(
+            c,
+            DEFAULT_WORKSPACE,
+            &a.id,
+            TicketState::Review,
+            Actor::Agent,
+            Some("x"),
+            "",
+            now,
+        )
+        .unwrap();
+        transition(
+            c,
+            DEFAULT_WORKSPACE,
+            &a.id,
+            TicketState::Done,
+            Actor::Agent,
+            Some("x"),
+            "",
+            now,
+        )
+    })
+    .unwrap();
+    let claimed = with_conn(&db, |c| {
+        try_claim(c, DEFAULT_WORKSPACE, &b.id, "agent-1", now + 1, 30_000)
+    })
+    .unwrap();
+    assert!(claimed.is_some());
+}
+
+#[test]
+fn dependency_cycle_rejected() {
+    let (_dir, db, now) = setup();
+    let a = with_conn(&db, |c| {
+        create_ticket(c, DEFAULT_WORKSPACE, "A", "", "[]", None, now)
+    })
+    .unwrap();
+    let b = with_conn(&db, |c| {
+        create_ticket(c, DEFAULT_WORKSPACE, "B", "", "[]", None, now)
+    })
+    .unwrap();
+    with_conn(&db, |c| add_dependency(c, DEFAULT_WORKSPACE, &a.id, &b.id)).unwrap();
+    let err = with_conn(&db, |c| add_dependency(c, DEFAULT_WORKSPACE, &b.id, &a.id)).unwrap_err();
+    assert!(matches!(err, TicketError::Duplicate(m) if m.contains("cycle")));
+}
+
+#[test]
+fn invalid_transition_rejected_and_audited() {
+    let (_dir, db, now) = setup();
+    let t = with_conn(&db, |c| {
+        create_ticket(c, DEFAULT_WORKSPACE, "T", "", "[]", None, now)
+    })
+    .unwrap();
+    // open → done directly: not valid
+    let err = with_conn(&db, |c| {
+        transition(
+            c,
+            DEFAULT_WORKSPACE,
+            &t.id,
+            TicketState::Done,
+            Actor::Agent,
+            Some("x"),
+            "",
+            now,
+        )
+    })
+    .unwrap_err();
+    assert!(matches!(err, TicketError::InvalidTransition { .. }));
+    // open → cancelled valid
+    with_conn(&db, |c| {
+        transition(
+            c,
+            DEFAULT_WORKSPACE,
+            &t.id,
+            TicketState::Cancelled,
+            Actor::Agent,
+            Some("x"),
+            "no longer needed",
+            now,
+        )
+    })
+    .unwrap();
+    let hist = with_conn(&db, |c| {
+        c.query_row(
+            "SELECT COUNT(*) FROM audit_log WHERE action = 'ticket.transition' AND target_id = ?1",
+            params![t.id],
+            |r| r.get::<_, i64>(0),
+        )
+    })
+    .unwrap();
+    assert_eq!(hist, 1);
+}
+
+#[test]
+fn contract_propagation_notice_and_unfinished() {
+    let (_dir, db, now) = setup();
+    let a = with_conn(&db, |c| {
+        create_ticket(c, DEFAULT_WORKSPACE, "A", "", "[]", None, now)
+    })
+    .unwrap();
+    let b = with_conn(&db, |c| {
+        create_ticket(c, DEFAULT_WORKSPACE, "B", "", "[]", None, now)
+    })
+    .unwrap();
+
+    // B references contract foo() from A
+    with_conn(&db, |c| {
+        upsert_contract(
+            c,
+            DEFAULT_WORKSPACE,
+            &a.id,
+            "foo",
+            "function",
+            r#"{"return":"string"}"#,
+            now,
+        )
+    })
+    .unwrap();
+    with_conn(&db, |c| {
+        add_ref(c, DEFAULT_WORKSPACE, &b.id, &a.id, "foo", "", now)
+    })
+    .unwrap();
+
+    // A moves to in_progress then changes contract foo → v2
+    with_conn(&db, |c| {
+        transition(
+            c,
+            DEFAULT_WORKSPACE,
+            &a.id,
+            TicketState::Claimed,
+            Actor::Agent,
+            Some("planner"),
+            "",
+            now,
+        )
+        .unwrap();
+        transition(
+            c,
+            DEFAULT_WORKSPACE,
+            &a.id,
+            TicketState::InProgress,
+            Actor::Agent,
+            Some("planner"),
+            "",
+            now,
+        )
+    })
+    .unwrap();
+
+    // Agent A becomes aware mid-work: plan changes → contract v2 / plan v3 (D23)
+    with_conn(&db, |c| {
+        upsert_contract(
+            c,
+            DEFAULT_WORKSPACE,
+            &a.id,
+            "foo",
+            "function",
+            r#"{"return":"struct"}"#,
+            now + 1,
+        )
+        .unwrap();
+    });
+    let plan_v = with_conn(&db, |c| {
+        get_ticket(c, DEFAULT_WORKSPACE, &a.id)
+            .unwrap()
+            .unwrap()
+            .plan_version
+    });
+    assert_eq!(plan_v, 3);
+
+    // Propagation: A plan v3, B is being worked on (ref baseline = plan v2) → notice
+    let actions = with_conn(&db, |c| {
+        let refs = refs_to(c, DEFAULT_WORKSPACE, &a.id).unwrap();
+        let readers = readers_of(c, DEFAULT_WORKSPACE, &a.id).unwrap();
+        plan_propagation(&a.id, "foo", plan_v as u32, &refs, &readers)
+    });
+    assert_eq!(actions.len(), 1);
+    with_conn(&db, |c| {
+        apply_propagation(
+            c,
+            DEFAULT_WORKSPACE,
+            &a.id,
+            "foo",
+            plan_v,
+            &actions,
+            now + 1,
+        )
+    })
+    .unwrap();
+
+    let notices = with_conn(&db, |c| {
+        pending_notices(c, DEFAULT_WORKSPACE, std::slice::from_ref(&b.id))
+    })
+    .unwrap();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].kind, "plan_changed");
+
+    // B re-reads A's plan → ack + baseline increases
+    let acked = with_conn(&db, |c| {
+        ack_by_reading(c, DEFAULT_WORKSPACE, &b.id, &a.id, now + 2)
+    })
+    .unwrap();
+    assert_eq!(acked, 1);
+    let remaining = with_conn(&db, |c| {
+        pending_notices(c, DEFAULT_WORKSPACE, std::slice::from_ref(&b.id))
+    })
+    .unwrap();
+    assert!(remaining.is_empty());
+}
+
+#[test]
+fn referenced_done_ticket_becomes_unfinished() {
+    let (_dir, db, now) = setup();
+    let a = with_conn(&db, |c| {
+        create_ticket(c, DEFAULT_WORKSPACE, "A", "", "[]", None, now)
+    })
+    .unwrap();
+    let b = with_conn(&db, |c| {
+        create_ticket(c, DEFAULT_WORKSPACE, "B", "", "[]", None, now)
+    })
+    .unwrap();
+
+    with_conn(&db, |c| {
+        upsert_contract(c, DEFAULT_WORKSPACE, &a.id, "foo", "function", "{}", now)
+    })
+    .unwrap();
+    with_conn(&db, |c| {
+        add_ref(c, DEFAULT_WORKSPACE, &b.id, &a.id, "foo", "", now)
+    })
+    .unwrap();
+
+    // B finished (done) before A changed the contract
+    with_conn(&db, |c| {
+        transition(
+            c,
+            DEFAULT_WORKSPACE,
+            &b.id,
+            TicketState::Claimed,
+            Actor::Agent,
+            Some("x"),
+            "",
+            now,
+        )
+        .unwrap();
+        transition(
+            c,
+            DEFAULT_WORKSPACE,
+            &b.id,
+            TicketState::InProgress,
+            Actor::Agent,
+            Some("x"),
+            "",
+            now,
+        )
+        .unwrap();
+        transition(
+            c,
+            DEFAULT_WORKSPACE,
+            &b.id,
+            TicketState::Review,
+            Actor::Agent,
+            Some("x"),
+            "",
+            now,
+        )
+        .unwrap();
+        transition(
+            c,
+            DEFAULT_WORKSPACE,
+            &b.id,
+            TicketState::Done,
+            Actor::Agent,
+            Some("x"),
+            "",
+            now,
+        )
+    })
+    .unwrap();
+
+    // A changes contract foo → contract v2 / plan v3 (explicit propose, D23)
+    with_conn(&db, |c| {
+        upsert_contract(
+            c,
+            DEFAULT_WORKSPACE,
+            &a.id,
+            "foo",
+            "function",
+            r#"{"return":"struct"}"#,
+            now,
+        )
+    })
+    .unwrap();
+    let plan_v = with_conn(&db, |c| {
+        get_ticket(c, DEFAULT_WORKSPACE, &a.id)
+            .unwrap()
+            .unwrap()
+            .plan_version
+    });
+    let actions = with_conn(&db, |c| {
+        let refs = refs_to(c, DEFAULT_WORKSPACE, &a.id).unwrap();
+        let readers = readers_of(c, DEFAULT_WORKSPACE, &a.id).unwrap();
+        plan_propagation(&a.id, "foo", plan_v as u32, &refs, &readers)
+    });
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, PropagationAction::MarkUnfinished { .. }))
+    );
+    with_conn(&db, |c| {
+        apply_propagation(
+            c,
+            DEFAULT_WORKSPACE,
+            &a.id,
+            "foo",
+            plan_v,
+            &actions,
+            now + 1,
+        )
+    })
+    .unwrap();
+
+    let b_state = with_conn(&db, |c| get_ticket(c, DEFAULT_WORKSPACE, &b.id).unwrap()).unwrap();
+    assert_eq!(b_state.state, "unfinished");
+}
+
+#[test]
+fn contract_budget_exhausted_frozen_and_escalate() {
+    let (_dir, db, now) = setup();
+    let t = with_conn(&db, |c| {
+        create_ticket(c, DEFAULT_WORKSPACE, "T", "", "[]", None, now)
+    })
+    .unwrap();
+
+    for i in 0..2 {
+        with_conn(&db, |c| {
+            check_contract_budget(c, DEFAULT_WORKSPACE, &t.id, 2)
+        })
+        .expect("budget available");
+        with_conn(&db, |c| {
+            upsert_contract(
+                c,
+                DEFAULT_WORKSPACE,
+                &t.id,
+                &format!("fn{i}"),
+                "function",
+                "{}",
+                now + i,
+            )
+        })
+        .unwrap();
+    }
+
+    // budget exhausted -> frozen
+    let err = with_conn(&db, |c| {
+        check_contract_budget(c, DEFAULT_WORKSPACE, &t.id, 2)
+    })
+    .unwrap_err();
+    assert!(matches!(err, TicketError::Frozen(m) if m.contains("ERR_CONTRACT_FROZEN")));
+    let t2 = with_conn(&db, |c| get_ticket(c, DEFAULT_WORKSPACE, &t.id).unwrap()).unwrap();
+    assert!(t2.plan_frozen);
+}
+
+#[test]
+fn commit_stale_check_rejects_stale_version() {
+    let (_dir, db, now) = setup();
+    let a = with_conn(&db, |c| {
+        create_ticket(c, DEFAULT_WORKSPACE, "A", "", "[]", None, now)
+    })
+    .unwrap();
+    let b = with_conn(&db, |c| {
+        create_ticket(c, DEFAULT_WORKSPACE, "B", "", "[]", None, now)
+    })
+    .unwrap();
+
+    with_conn(&db, |c| {
+        upsert_contract(c, DEFAULT_WORKSPACE, &a.id, "foo", "function", "{}", now)
+    })
+    .unwrap();
+    with_conn(&db, |c| {
+        add_ref(c, DEFAULT_WORKSPACE, &b.id, &a.id, "foo", "", now)
+    })
+    .unwrap();
+
+    // B commits with base A v1 — matches → not stale
+    let stale = with_conn(&db, |c| {
+        commit_stale_check(c, DEFAULT_WORKSPACE, &b.id, &[(a.id.clone(), 1)])
+    })
+    .unwrap();
+    assert!(stale.is_empty());
+
+    // A moves to v2; B still claims v1 → stale
+    with_conn(&db, |c| {
+        upsert_contract(
+            c,
+            DEFAULT_WORKSPACE,
+            &a.id,
+            "foo",
+            "function",
+            r#"{"return":"struct"}"#,
+            now + 1,
+        )
+    })
+    .unwrap();
+    let stale = with_conn(&db, |c| {
+        commit_stale_check(c, DEFAULT_WORKSPACE, &b.id, &[(a.id.clone(), 1)])
+    })
+    .unwrap();
+    assert_eq!(stale.len(), 1);
+    assert_eq!(stale[0]["current_version"], 2);
+}
+
+#[test]
+fn ping_pong_two_tickets_frozen() {
+    let (_dir, db, now) = setup();
+    let a = with_conn(&db, |c| {
+        create_ticket(c, DEFAULT_WORKSPACE, "A", "", "[]", None, now)
+    })
+    .unwrap();
+    let b = with_conn(&db, |c| {
+        create_ticket(c, DEFAULT_WORKSPACE, "B", "", "[]", None, now)
+    })
+    .unwrap();
+
+    // 4 alternating mutations within window (audit)
+    for i in 0..4 {
+        let (target, trigger) = if i % 2 == 0 {
+            (&a.id, &b.id)
+        } else {
+            (&b.id, &a.id)
+        };
+        with_conn(&db, |c| {
+            audit(
+                c,
+                "system",
+                None,
+                "ticket.contract_changed",
+                Some(DEFAULT_WORKSPACE),
+                Some("ticket"),
+                Some(target),
+                &serde_json::json!({ "triggered_by": trigger }).to_string(),
+                now + i,
+            )
+        })
+        .unwrap();
+    }
+    let events = with_conn(&db, |c| {
+        recent_contract_mutations(c, DEFAULT_WORKSPACE, 10_000, now + 4)
+    })
+    .unwrap();
+    let pair = mcp_studio_core::tickets::detect_ping_pong(&events, 10_000, 3);
+    let mut expect = [a.id.clone(), b.id.clone()];
+    expect.sort();
+    let mut got = pair.expect("ping-pong must be detected");
+    got.0 = got.0.clone();
+    let mut gotv = [got.0, got.1];
+    gotv.sort();
+    assert_eq!(gotv, expect);
+
+    with_conn(&db, |c| {
+        freeze_ping_pong(c, DEFAULT_WORKSPACE, &a.id, &b.id, now + 5)
+    })
+    .unwrap();
+    let ta = with_conn(&db, |c| get_ticket(c, DEFAULT_WORKSPACE, &a.id).unwrap()).unwrap();
+    let tb = with_conn(&db, |c| get_ticket(c, DEFAULT_WORKSPACE, &b.id).unwrap()).unwrap();
+    assert!(ta.plan_frozen && tb.plan_frozen);
+}
+
+#[test]
+fn ping_pong_detected_from_production_commit_contract_change_path() {
+    let (_dir, db, now) = setup();
+    let a = with_conn(&db, |c| {
+        create_ticket(c, DEFAULT_WORKSPACE, "A", "", "[]", None, now)
+    })
+    .unwrap();
+    let b = with_conn(&db, |c| {
+        create_ticket(c, DEFAULT_WORKSPACE, "B", "", "[]", None, now)
+    })
+    .unwrap();
+
+    // 5 alternating mutations A,B,A,B,A through the production path (not fabricated audit).
+    let order = [&a.id, &b.id, &a.id, &b.id, &a.id];
+    for (i, tid) in order.iter().enumerate() {
+        let write = ContractWrite {
+            symbol: "s",
+            kind: "function",
+            signature_json: "{}",
+            public_hash: "",
+        };
+        with_conn(&db, |c| {
+            commit_contract_change(c, DEFAULT_WORKSPACE, tid, &write, now + i as i64)
+        })
+        .unwrap();
+    }
+
+    let events = with_conn(&db, |c| {
+        recent_contract_mutations(c, DEFAULT_WORKSPACE, 10_000, now + 5)
+    })
+    .unwrap();
+    assert!(
+        events.iter().any(|e| e.triggered_by.is_some()),
+        "triggered_by must be recorded from the production path: {events:?}"
+    );
+    let pair = mcp_studio_core::tickets::detect_ping_pong(&events, 10_000, 3);
+    assert!(
+        pair.is_some(),
+        "ping-pong must be detected from the production path"
+    );
+}
+
+#[test]
+fn janitor_releases_expired_claim() {
+    let (_dir, db, now) = setup();
+    let t = with_conn(&db, |c| {
+        create_ticket(c, DEFAULT_WORKSPACE, "T", "", "[]", None, now)
+    })
+    .unwrap();
+    with_conn(&db, |c| {
+        try_claim(c, DEFAULT_WORKSPACE, &t.id, "agent-1", now, 100)
+    })
+    .unwrap();
+
+    let (released, _deleted) = with_conn(&db, |c| janitor_run(c, now + 200)).unwrap();
+    assert_eq!(released, 1);
+    let t2 = with_conn(&db, |c| get_ticket(c, DEFAULT_WORKSPACE, &t.id).unwrap()).unwrap();
+    assert_eq!(t2.state, "open");
+    assert!(t2.owner_agent.is_none());
+}
+
+#[test]
+fn idempotency_key_unique() {
+    let (_dir, db, now) = setup();
+    let call = ToolCall {
+        id: new_id("c"),
+        workspace_id: DEFAULT_WORKSPACE.into(),
+        ticket_id: None,
+        agent_id: Some("agent-1".into()),
+        tool_name: "ticket.list".into(),
+        state: "queued".into(),
+        idempotency_key: Some("key-1".into()),
+        deadline_at: Some(now + 60_000),
+        created_at: now,
+        started_at: None,
+        finished_at: None,
+        error_code: None,
+    };
+    with_conn(&db, |c| insert_tool_call(c, &call)).unwrap();
+    let err = with_conn(&db, |c| insert_tool_call(c, &call)).unwrap_err();
+    assert!(matches!(err, TicketError::Duplicate(_)));
+    let found = with_conn(&db, |c| {
+        find_by_idempotency(c, DEFAULT_WORKSPACE, "key-1").unwrap()
+    })
+    .unwrap();
+    assert_eq!(found.id, call.id);
+    with_conn(&db, |c| {
+        mark_tool_call(c, &call.id, "running", None, now + 1)
+    })
+    .unwrap();
+    with_conn(&db, |c| {
+        mark_tool_call(c, &call.id, "succeeded", None, now + 2)
+    })
+    .unwrap();
+    let done = with_conn(&db, |c| {
+        find_by_idempotency(c, DEFAULT_WORKSPACE, "key-1").unwrap()
+    })
+    .unwrap();
+    assert_eq!(done.state, "succeeded");
+}
+
+#[test]
+fn cross_workspace_rejected_fk() {
+    let (_dir, db, now) = setup();
+    let t = with_conn(&db, |c| {
+        create_ticket(c, DEFAULT_WORKSPACE, "T", "", "[]", None, now)
+    })
+    .unwrap();
+    // create second workspace directly via SQL
+    with_conn(&db, |c| {
+        c.execute(
+            "INSERT INTO workspaces (id, slug, title, project_dir, mcp_name, mcp_version, auth_mode, created_at, updated_at)
+             VALUES ('ws-x', 'x', 'X', '', 'm', '0', 'none', ?1, ?1)",
+            params![now],
+        )
+    })
+    .unwrap();
+    // cross-workspace dependency is rejected by FK
+    let err = with_conn(&db, |c| {
+        c.execute(
+            "INSERT INTO ticket_dependencies (workspace_id, ticket_id, depends_on_id)
+             VALUES ('ws-x', 't-other', ?1)",
+            params![t.id],
+        )
+    })
+    .unwrap_err();
+    // composite FK requires the ticket in ws-x; fails → constraint
+    assert!(matches!(err, rusqlite::Error::SqliteFailure(..)));
+}
+
+#[test]
+fn semantic_gate_public_hash_preserves_version_on_internal_refactor() {
+    let (_dir, db, now) = setup();
+    let t = with_conn(&db, |c| {
+        create_ticket(c, DEFAULT_WORKSPACE, "T", "", "[]", None, now)
+    })
+    .unwrap();
+
+    let v1 = with_conn(&db, |c| {
+        upsert_contract_hashed(
+            c,
+            DEFAULT_WORKSPACE,
+            &t.id,
+            &ContractWrite {
+                symbol: "add",
+                kind: "function",
+                signature_json: "{}",
+                public_hash: "HASH_A",
+            },
+            now,
+        )
+    })
+    .unwrap();
+    assert_eq!(v1.version, 1);
+    assert_eq!(v1.public_hash, "HASH_A");
+
+    // same hash → gate detects no change; different hash → changed.
+    assert!(
+        with_conn(&db, |c| {
+            contract_hash_unchanged(c, DEFAULT_WORKSPACE, &t.id, "add", "HASH_A")
+        })
+        .unwrap()
+    );
+    assert!(
+        !with_conn(&db, |c| {
+            contract_hash_unchanged(c, DEFAULT_WORKSPACE, &t.id, "add", "HASH_B")
+        })
+        .unwrap()
+    );
+
+    let v2 = with_conn(&db, |c| {
+        upsert_contract_hashed(
+            c,
+            DEFAULT_WORKSPACE,
+            &t.id,
+            &ContractWrite {
+                symbol: "add",
+                kind: "function",
+                signature_json: "{}",
+                public_hash: "HASH_B",
+            },
+            now + 1,
+        )
+    })
+    .unwrap();
+    assert_eq!(v2.version, 2);
+    assert_eq!(v2.public_hash, "HASH_B");
+
+    // Upsert without a hash (plan without source) resets the gate → bump becomes possible again.
+    let v3 = with_conn(&db, |c| {
+        upsert_contract(
+            c,
+            DEFAULT_WORKSPACE,
+            &t.id,
+            "add",
+            "function",
+            "{}",
+            now + 2,
+        )
+    })
+    .unwrap();
+    assert_eq!(v3.version, 3);
+    assert_eq!(v3.public_hash, "");
+    assert!(
+        !with_conn(&db, |c| {
+            contract_hash_unchanged(c, DEFAULT_WORKSPACE, &t.id, "add", "HASH_B")
+        })
+        .unwrap()
+    );
+}
+
+#[test]
+fn upsert_contract_atomic_rollback_when_audit_fails() {
+    let (_dir, db, now) = setup();
+    let t = with_conn(&db, |c| {
+        create_ticket(c, DEFAULT_WORKSPACE, "T", "", "[]", None, now)
+    })
+    .unwrap();
+
+    // Break `audit_log` so the audit write fails mid-transaction.
+    with_conn(&db, |c| c.execute_batch("DROP TABLE audit_log;")).unwrap();
+
+    let err = with_conn(&db, |c| {
+        upsert_contract(c, DEFAULT_WORKSPACE, &t.id, "add", "function", "{}", now)
+    })
+    .unwrap_err();
+    assert!(
+        matches!(&err, TicketError::Db(_)),
+        "must be a DB error: {err}"
+    );
+
+    // Rollback: contract not stored, version/mutations unchanged.
+    assert!(
+        with_conn(&db, |c| get_contract(c, DEFAULT_WORKSPACE, &t.id, "add"))
+            .unwrap()
+            .is_none()
+    );
+    let tk = with_conn(&db, |c| get_ticket(c, DEFAULT_WORKSPACE, &t.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(tk.plan_version, 1, "plan_version did not increase");
+    assert_eq!(tk.contract_mutations, 0, "mutation not recorded");
+}
+
+#[test]
+fn commit_contract_change_single_transaction_and_propagation() {
+    let (_dir, db, now) = setup();
+    let a = with_conn(&db, |c| {
+        create_ticket(c, DEFAULT_WORKSPACE, "A", "", "[]", None, now)
+    })
+    .unwrap();
+    let b = with_conn(&db, |c| {
+        create_ticket(c, DEFAULT_WORKSPACE, "B", "", "[]", None, now)
+    })
+    .unwrap();
+
+    // B references foo() owned by A.
+    with_conn(&db, |c| {
+        upsert_contract(c, DEFAULT_WORKSPACE, &a.id, "foo", "function", "{}", now)
+    })
+    .unwrap();
+    with_conn(&db, |c| {
+        add_ref(c, DEFAULT_WORKSPACE, &b.id, &a.id, "foo", "", now)
+    })
+    .unwrap();
+
+    let write = ContractWrite {
+        symbol: "foo",
+        kind: "function",
+        signature_json: r#"{"return":"i64"}"#,
+        public_hash: "",
+    };
+    let (contract, notified) = with_conn(&db, |c| {
+        commit_contract_change(c, DEFAULT_WORKSPACE, &a.id, &write, now + 1)
+    })
+    .unwrap();
+    assert_eq!(contract.version, 2, "contract version increases");
+    assert!(notified >= 1, "user B is notified");
+
+    let notices = with_conn(&db, |c| {
+        pending_notices(c, DEFAULT_WORKSPACE, std::slice::from_ref(&b.id))
+    })
+    .unwrap();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].kind, "plan_changed");
+}
+
+#[test]
+fn commit_contract_change_rollback_atomic_when_audit_fails() {
+    let (_dir, db, now) = setup();
+    let a = with_conn(&db, |c| {
+        create_ticket(c, DEFAULT_WORKSPACE, "A", "", "[]", None, now)
+    })
+    .unwrap();
+
+    // Break audit_log so the audit write fails mid-combined-transaction.
+    with_conn(&db, |c| c.execute_batch("DROP TABLE audit_log;")).unwrap();
+
+    let write = ContractWrite {
+        symbol: "foo",
+        kind: "function",
+        signature_json: "{}",
+        public_hash: "",
+    };
+    let err = with_conn(&db, |c| {
+        commit_contract_change(c, DEFAULT_WORKSPACE, &a.id, &write, now)
+    })
+    .unwrap_err();
+    assert!(
+        matches!(err, TicketError::Db(_)),
+        "must be a DB error: {err}"
+    );
+
+    // Rollback: contract not stored, version/mutations unchanged.
+    assert!(
+        with_conn(&db, |c| get_contract(c, DEFAULT_WORKSPACE, &a.id, "foo"))
+            .unwrap()
+            .is_none()
+    );
+    let tk = with_conn(&db, |c| get_ticket(c, DEFAULT_WORKSPACE, &a.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(tk.plan_version, 1);
+    assert_eq!(tk.contract_mutations, 0);
+}
+
+#[test]
+fn knowledge_refs_and_delete_ticket_with_audit() {
+    let (_dir, db, now) = setup();
+    let t = with_conn(&db, |c| {
+        create_ticket_with_refs(
+            c,
+            DEFAULT_WORKSPACE,
+            "Auth Feature",
+            "desc",
+            r#"["crates/server/src/auth.rs"]"#,
+            r#"[".knowledges/features/accounts-auth.md"]"#,
+            None,
+            now,
+        )
+    })
+    .unwrap();
+    assert_eq!(
+        t.knowledge_refs_json,
+        r#"[".knowledges/features/accounts-auth.md"]"#
+    );
+
+    let snap = with_conn(&db, |c| {
+        delete_ticket_with_audit(
+            c,
+            DEFAULT_WORKSPACE,
+            &t.id,
+            "user",
+            Some("admin"),
+            "done and merged",
+            now + 10,
+        )
+    })
+    .unwrap();
+    assert_eq!(snap.id, t.id);
+    assert!(with_conn(&db, |c| get_ticket(c, DEFAULT_WORKSPACE, &t.id).unwrap()).is_none());
+    let audit_count: i64 = with_conn(&db, |c| {
+        Ok::<i64, TicketError>(
+            c.query_row(
+                "SELECT COUNT(*) FROM audit_log WHERE workspace_id = ?1 AND action = 'ticket.delete' AND target_id = ?2",
+                params![DEFAULT_WORKSPACE, t.id],
+                |r| r.get(0),
+            )
+            .unwrap(),
+        )
+    })
+    .unwrap();
+    assert_eq!(audit_count, 1);
+}
+
+#[test]
+fn operator_note_piggyback_and_auto_ack() {
+    let (_dir, db, now) = setup();
+    let t = with_conn(&db, |c| {
+        create_ticket(c, DEFAULT_WORKSPACE, "T", "", "[]", None, now)
+    })
+    .unwrap();
+
+    let (note, _nid) = with_conn(&db, |c| {
+        add_ticket_note(
+            c,
+            DEFAULT_WORKSPACE,
+            &t.id,
+            "operator",
+            NoteCategory::ScopeWrong,
+            "Do not modify db.rs",
+            now + 1,
+        )
+    })
+    .unwrap();
+    assert_eq!(note.category, "scope_wrong");
+
+    let pending = with_conn(&db, |c| {
+        pending_ticket_notes(c, DEFAULT_WORKSPACE, std::slice::from_ref(&t.id))
+    })
+    .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].note, "Do not modify db.rs");
+
+    let notices = with_conn(&db, |c| {
+        pending_notices(c, DEFAULT_WORKSPACE, std::slice::from_ref(&t.id))
+    })
+    .unwrap();
+    assert!(notices.iter().any(|n| n.kind == "operator_note"));
+
+    let acked = with_conn(&db, |c| {
+        ack_ticket_notes(c, DEFAULT_WORKSPACE, &t.id, "agent-1", now + 2)
+    })
+    .unwrap();
+    assert_eq!(acked, 1);
+    assert!(
+        with_conn(&db, |c| {
+            pending_ticket_notes(c, DEFAULT_WORKSPACE, std::slice::from_ref(&t.id))
+        })
+        .unwrap()
+        .is_empty()
+    );
+}
+
+#[test]
+fn virtual_session_expired_to_pending_and_reference_cascade() {
+    let (_dir, db, now) = setup();
+    let parent = with_conn(&db, |c| {
+        create_ticket(
+            c,
+            DEFAULT_WORKSPACE,
+            "Parent",
+            "",
+            r#"["src/lib.rs"]"#,
+            None,
+            now,
+        )
+    })
+    .unwrap();
+    let child_ref = with_conn(&db, |c| {
+        create_ticket(
+            c,
+            DEFAULT_WORKSPACE,
+            "ChildRef",
+            "",
+            r#"["src/app.rs"]"#,
+            None,
+            now,
+        )
+    })
+    .unwrap();
+    let child_dep = with_conn(&db, |c| {
+        create_ticket(
+            c,
+            DEFAULT_WORKSPACE,
+            "ChildDep",
+            "",
+            r#"["src/cli.rs"]"#,
+            None,
+            now,
+        )
+    })
+    .unwrap();
+
+    with_conn(&db, |c| {
+        upsert_contract(
+            c,
+            DEFAULT_WORKSPACE,
+            &parent.id,
+            "init",
+            "function",
+            "{}",
+            now,
+        )?;
+        add_ref(
+            c,
+            DEFAULT_WORKSPACE,
+            &child_ref.id,
+            &parent.id,
+            "init",
+            "",
+            now,
+        )?;
+        add_dependency(c, DEFAULT_WORKSPACE, &child_dep.id, &parent.id)?;
+        try_claim(c, DEFAULT_WORKSPACE, &parent.id, "agent-1", now, 60_000)?;
+        add_lock(c, DEFAULT_WORKSPACE, &parent.id, "src/lib.rs", "init")
+    })
+    .unwrap();
+
+    // Janitor detects an expired virtual session (has active ticket_locks) -> pending + cascade.
+    let (moved, _del) = with_conn(&db, |c| janitor_run(c, now + 70_000)).unwrap();
+    assert_eq!(moved, 3);
+
+    let p_after = with_conn(&db, |c| {
+        get_ticket(c, DEFAULT_WORKSPACE, &parent.id).unwrap()
+    })
+    .unwrap();
+    assert_eq!(p_after.state, "pending");
+    assert_eq!(p_after.pending_reason, "expired");
+
+    let cr_after = with_conn(&db, |c| {
+        get_ticket(c, DEFAULT_WORKSPACE, &child_ref.id).unwrap()
+    })
+    .unwrap();
+    assert_eq!(cr_after.state, "pending");
+    assert_eq!(cr_after.pending_reason, "reference pending");
+
+    let cd_after = with_conn(&db, |c| {
+        get_ticket(c, DEFAULT_WORKSPACE, &child_dep.id).unwrap()
+    })
+    .unwrap();
+    assert_eq!(cd_after.state, "pending");
+    assert_eq!(cd_after.pending_reason, "reference pending");
+
+    // Resume > 180_000 ms is rejected.
+    assert!(
+        with_conn(&db, |c| {
+            resume_pending_ticket(
+                c,
+                DEFAULT_WORKSPACE,
+                &parent.id,
+                "agent-1",
+                MAX_VIRTUAL_SESSION_TTL_MS + 1,
+                now + 71_000,
+            )
+        })
+        .is_err()
+    );
+
+    // Resume <= 180_000 ms restores the parent ticket & all descendants.
+    let (resumed, restored) = with_conn(&db, |c| {
+        resume_pending_ticket(
+            c,
+            DEFAULT_WORKSPACE,
+            &parent.id,
+            "agent-1",
+            120_000,
+            now + 72_000,
+        )
+    })
+    .unwrap();
+    assert_eq!(resumed.state, "claimed");
+    assert_eq!(restored.len(), 2);
+}
+
+#[test]
+fn f11_eager_granular_locks_on_claim_and_cleanup() {
+    let (_dir, db, now) = setup();
+    let t_alpha = with_conn(&db, |c| {
+        create_ticket_with_manifest(
+            c,
+            DEFAULT_WORKSPACE,
+            "Update alpha",
+            "",
+            Some(TicketCategory::Feature),
+            r#"[{"op":"update","path":"src/lib.rs","symbol":"alpha"}]"#,
+            r#"[".knowledges/plan.md"]"#,
+            None,
+            now,
+        )
+    })
+    .unwrap();
+    let t_alpha_conflict = with_conn(&db, |c| {
+        create_ticket_with_manifest(
+            c,
+            DEFAULT_WORKSPACE,
+            "Also update alpha",
+            "",
+            Some(TicketCategory::Bugfix),
+            r#"[{"op":"update","path":"src/lib.rs","symbol":"alpha"}]"#,
+            r#"[".knowledges/plan.md"]"#,
+            None,
+            now,
+        )
+    })
+    .unwrap();
+    let t_beta_parallel = with_conn(&db, |c| {
+        create_ticket_with_manifest(
+            c,
+            DEFAULT_WORKSPACE,
+            "Update beta in parallel",
+            "",
+            Some(TicketCategory::Refactor),
+            r#"[{"op":"update","path":"src/lib.rs","symbol":"beta"}]"#,
+            r#"[".knowledges/plan.md"]"#,
+            None,
+            now,
+        )
+    })
+    .unwrap();
+    let t_whole_file = with_conn(&db, |c| {
+        create_ticket_with_manifest(
+            c,
+            DEFAULT_WORKSPACE,
+            "Whole file rewrite",
+            "",
+            Some(TicketCategory::Cleanup),
+            r#"[{"op":"update","path":"src/lib.rs"}]"#,
+            r#"[".knowledges/plan.md"]"#,
+            None,
+            now,
+        )
+    })
+    .unwrap();
+
+    // 1. Agent 1 claims t_alpha -> eagerly acquires lock `(src/lib.rs, alpha)`.
+    let c1 = with_conn(&db, |c| {
+        try_claim_with_session(
+            c,
+            DEFAULT_WORKSPACE,
+            &t_alpha.id,
+            "agent-1",
+            Some("sess-1"),
+            now + 1,
+            30_000,
+        )
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(c1.ticket_type.as_deref(), Some("feature"));
+
+    // 2. Agent 2 claiming t_alpha_conflict fails fast before opening any buffer!
+    let err_same = with_conn(&db, |c| {
+        try_claim_with_session(
+            c,
+            DEFAULT_WORKSPACE,
+            &t_alpha_conflict.id,
+            "agent-2",
+            Some("sess-2"),
+            now + 2,
+            30_000,
+        )
+    })
+    .unwrap_err();
+    assert!(matches!(err_same, TicketError::Duplicate(_)));
+    let st_conflict = with_conn(&db, |c| {
+        get_ticket(c, DEFAULT_WORKSPACE, &t_alpha_conflict.id).unwrap()
+    })
+    .unwrap();
+    assert_eq!(
+        st_conflict.state, "open",
+        "failed claim must roll back cleanly"
+    );
+
+    // 3. Agent 3 claiming whole-file lock on src/lib.rs also fails fast while alpha is locked.
+    let err_whole = with_conn(&db, |c| {
+        try_claim_with_session(
+            c,
+            DEFAULT_WORKSPACE,
+            &t_whole_file.id,
+            "agent-3",
+            Some("sess-3"),
+            now + 3,
+            30_000,
+        )
+    })
+    .unwrap_err();
+    assert!(matches!(err_whole, TicketError::Duplicate(_)));
+
+    // 4. Agent 2 claiming t_beta_parallel (different symbol on same file) succeeds!
+    let c2 = with_conn(&db, |c| {
+        try_claim_with_session(
+            c,
+            DEFAULT_WORKSPACE,
+            &t_beta_parallel.id,
+            "agent-2",
+            Some("sess-2"),
+            now + 4,
+            30_000,
+        )
+    })
+    .unwrap();
+    assert!(c2.is_some());
+
+    // 5. Releasing t_alpha & t_beta_parallel frees all locks so t_whole_file can now be claimed.
+    with_conn(&db, |c| {
+        transition(
+            c,
+            DEFAULT_WORKSPACE,
+            &t_alpha.id,
+            TicketState::Open,
+            Actor::Agent,
+            Some("agent-1"),
+            "released",
+            now + 5,
+        )?;
+        transition(
+            c,
+            DEFAULT_WORKSPACE,
+            &t_beta_parallel.id,
+            TicketState::Open,
+            Actor::Agent,
+            Some("agent-2"),
+            "released",
+            now + 5,
+        )
+    })
+    .unwrap();
+
+    let c_whole = with_conn(&db, |c| {
+        try_claim_with_session(
+            c,
+            DEFAULT_WORKSPACE,
+            &t_whole_file.id,
+            "agent-3",
+            Some("sess-3"),
+            now + 6,
+            30_000,
+        )
+    })
+    .unwrap();
+    assert!(c_whole.is_some());
+}
+
+#[test]
+fn f22_bug_request_quota_escalation_ownership_and_anti_self_lock() {
+    let (_dir, db, now) = setup();
+    let sess1 = "sess-worker-1";
+    let sess2 = "sess-worker-2";
+
+    // 1. Normal urgency requests are unlimited (> 6 allowed), stay `requested` past 60s.
+    for i in 0..7 {
+        let files = format!(r#"[{{"op":"update","path":"src/normal_{i}.rs"}}]"#);
+        let req = with_conn(&db, |c| {
+            create_ticket_request(
+                c,
+                DEFAULT_WORKSPACE,
+                &TicketRequestInput {
+                    title: &format!("Normal bug {i}"),
+                    description: "",
+                    reason: "normal bug report",
+                    evidence: "unit fail",
+                    urgency: RequestUrgency::Normal,
+                    creator_session_id: sess1,
+                    blocked_ticket_id: None,
+                    files_json: &files,
+                    knowledge_refs_json: r#"[".knowledges/plan.md"]"#,
+                },
+                now,
+            )
+        })
+        .unwrap();
+        assert_eq!(req.state, "requested");
+        assert_eq!(req.request_urgency, "normal");
+        assert_eq!(req.emergency_at, None);
+    }
+
+    // 2. Deduplication rejects another active bugfix touching the same (path, symbol)
+    let dup_err = with_conn(&db, |c| {
+        create_ticket_request(
+            c,
+            DEFAULT_WORKSPACE,
+            &TicketRequestInput {
+                title: "Dup bug",
+                description: "",
+                reason: "duplicate target",
+                evidence: "",
+                urgency: RequestUrgency::Normal,
+                creator_session_id: sess2,
+                blocked_ticket_id: None,
+                files_json: r#"[{"op":"update","path":"src/normal_0.rs"}]"#,
+                knowledge_refs_json: r#"[".knowledges/plan.md"]"#,
+            },
+            now + 1,
+        )
+    })
+    .unwrap_err();
+    assert!(matches!(dup_err, TicketError::DuplicateActiveBugfix { .. }));
+
+    // 3. Emergency urgency is capped at MAX_ACTIVE_EMERGENCY_PER_SESSION = 5 per session
+    let mut emg_ids = Vec::new();
+    for i in 0..5 {
+        let files = format!(r#"[{{"op":"update","path":"src/emg_{i}.rs","symbol":"fn_{i}"}}]"#);
+        let req = with_conn(&db, |c| {
+            create_ticket_request(
+                c,
+                DEFAULT_WORKSPACE,
+                &TicketRequestInput {
+                    title: &format!("Emergency bug {i}"),
+                    description: "",
+                    reason: "critical panic",
+                    evidence: "stacktrace",
+                    urgency: RequestUrgency::Emergency,
+                    creator_session_id: sess1,
+                    blocked_ticket_id: None,
+                    files_json: &files,
+                    knowledge_refs_json: r#"[".knowledges/plan.md"]"#,
+                },
+                now,
+            )
+        })
+        .unwrap();
+        assert_eq!(req.emergency_at, Some(now + EMERGENCY_REVIEW_WINDOW_MS));
+        emg_ids.push(req.id);
+    }
+    // 6th emergency request for sess1 fails with EmergencyQuotaExceeded
+    let quota_err = with_conn(&db, |c| {
+        create_ticket_request(
+            c,
+            DEFAULT_WORKSPACE,
+            &TicketRequestInput {
+                title: "Emergency 6",
+                description: "",
+                reason: "too many",
+                evidence: "",
+                urgency: RequestUrgency::Emergency,
+                creator_session_id: sess1,
+                blocked_ticket_id: None,
+                files_json: r#"[{"op":"update","path":"src/emg_5.rs"}]"#,
+                knowledge_refs_json: r#"[".knowledges/plan.md"]"#,
+            },
+            now + 2,
+        )
+    })
+    .unwrap_err();
+    assert!(matches!(
+        quota_err,
+        TicketError::EmergencyQuotaExceeded { active: 5, max: 5 }
+    ));
+
+    // Different session (sess2) still has its own 5-ticket emergency quota
+    let s2_emg = with_conn(&db, |c| {
+        create_ticket_request(
+            c,
+            DEFAULT_WORKSPACE,
+            &TicketRequestInput {
+                title: "Sess2 Emergency",
+                description: "",
+                reason: "isolated quota",
+                evidence: "",
+                urgency: RequestUrgency::Emergency,
+                creator_session_id: sess2,
+                blocked_ticket_id: None,
+                files_json: r#"[{"op":"update","path":"src/emg_0.rs","symbol":"other_sym"}]"#,
+                knowledge_refs_json: r#"[".knowledges/plan.md"]"#,
+            },
+            now + 3,
+        )
+    })
+    .unwrap();
+    assert_eq!(s2_emg.state, "requested");
+
+    // 4. Requested ticket cannot be claimed before review / escalation
+    let pending_err = with_conn(&db, |c| {
+        try_claim_with_session(
+            c,
+            DEFAULT_WORKSPACE,
+            &emg_ids[0],
+            "agent-1",
+            Some(sess1),
+            now + 10,
+            30_000,
+        )
+    })
+    .unwrap_err();
+    assert!(matches!(
+        pending_err,
+        TicketError::RequestReviewPending { .. }
+    ));
+
+    // 5. Before 60s, janitor does NOT escalate emergency requests
+    let (rel_early, _, esc_early) = with_conn(&db, |c| {
+        janitor_run_with_events(c, now + EMERGENCY_REVIEW_WINDOW_MS - 1)
+    })
+    .unwrap();
+    assert_eq!(rel_early, 0);
+    assert!(esc_early.is_empty());
+
+    // At 60s, the 5 `now`-created emergency requests escalate while `now+3` waits 3ms more;
+    // at 60s+3ms, the 6th emergency request escalates too while normal requests stay `requested`.
+    let (_, _, esc_due) = with_conn(&db, |c| {
+        janitor_run_with_events(c, now + EMERGENCY_REVIEW_WINDOW_MS)
+    })
+    .unwrap();
+    assert_eq!(esc_due.len(), 5);
+    let (_, _, esc_due_2) = with_conn(&db, |c| {
+        janitor_run_with_events(c, now + EMERGENCY_REVIEW_WINDOW_MS + 3)
+    })
+    .unwrap();
+    assert_eq!(esc_due_2.len(), 1);
+    assert_eq!(esc_due_2[0].1, s2_emg.id);
+    let escalated_t = with_conn(&db, |c| {
+        get_ticket(c, DEFAULT_WORKSPACE, &emg_ids[0]).unwrap()
+    })
+    .unwrap();
+    assert_eq!(escalated_t.state, "emergency");
+
+    // 6. Another worker (sess2) is blocked from claiming sess1's emergency ticket
+    let locked_err = with_conn(&db, |c| {
+        try_claim_with_session(
+            c,
+            DEFAULT_WORKSPACE,
+            &emg_ids[0],
+            "agent-2",
+            Some(sess2),
+            now + 70_000,
+            30_000,
+        )
+    })
+    .unwrap_err();
+    assert!(matches!(locked_err, TicketError::CreatorOwnershipLocked(_)));
+
+    // Releasing ownership lets sess2 claim it
+    let released_own = with_conn(&db, |c| {
+        release_ticket_ownership(
+            c,
+            DEFAULT_WORKSPACE,
+            &emg_ids[0],
+            "handoff to sess2",
+            "user",
+            Some("lead"),
+            now + 71_000,
+        )
+    })
+    .unwrap();
+    assert_eq!(released_own.state, "open");
+    assert!(released_own.created_by_session_id.is_none());
+    let claimed_by_s2 = with_conn(&db, |c| {
+        try_claim_with_session(
+            c,
+            DEFAULT_WORKSPACE,
+            &emg_ids[0],
+            "agent-2",
+            Some(sess2),
+            now + 72_000,
+            30_000,
+        )
+    })
+    .unwrap();
+    assert!(claimed_by_s2.is_some());
+
+    // 7. Anti-self-locking (`blocked_ticket_id`): claiming bugfix pauses blocked ticket and resumes it on `Done`
+    let feature_t = with_conn(&db, |c| {
+        create_ticket_with_manifest(
+            c,
+            DEFAULT_WORKSPACE,
+            "Feature work",
+            "",
+            Some(TicketCategory::Feature),
+            r#"[{"op":"update","path":"src/shared.rs","symbol":"shared_fn"}]"#,
+            r#"[".knowledges/plan.md"]"#,
+            None,
+            now + 73_000,
+        )
+    })
+    .unwrap();
+    with_conn(&db, |c| {
+        try_claim_with_session(
+            c,
+            DEFAULT_WORKSPACE,
+            &feature_t.id,
+            "agent-1",
+            Some(sess1),
+            now + 74_000,
+            30_000,
+        )
+    })
+    .unwrap()
+    .unwrap();
+
+    let blocking_bug = with_conn(&db, |c| {
+        create_ticket_request(
+            c,
+            DEFAULT_WORKSPACE,
+            &TicketRequestInput {
+                title: "Bug blocking feature",
+                description: "",
+                reason: "shared_fn has bug",
+                evidence: "",
+                urgency: RequestUrgency::Normal,
+                creator_session_id: sess1,
+                blocked_ticket_id: Some(&feature_t.id),
+                files_json: r#"[{"op":"update","path":"src/shared.rs","symbol":"shared_fn"}]"#,
+                knowledge_refs_json: r#"[".knowledges/plan.md"]"#,
+            },
+            now + 75_000,
+        )
+    })
+    .unwrap();
+    with_conn(&db, |c| {
+        approve_ticket_request(
+            c,
+            DEFAULT_WORKSPACE,
+            &blocking_bug.id,
+            false,
+            None,
+            None,
+            "user",
+            Some("lead"),
+            now + 76_000,
+        )
+    })
+    .unwrap();
+
+    // Claiming blocking_bug automatically pauses feature_t (`blocked`) & moves its lock
+    with_conn(&db, |c| {
+        try_claim_with_session(
+            c,
+            DEFAULT_WORKSPACE,
+            &blocking_bug.id,
+            "agent-1",
+            Some(sess1),
+            now + 77_000,
+            30_000,
+        )
+    })
+    .unwrap()
+    .unwrap();
+    let paused_feature = with_conn(&db, |c| {
+        get_ticket(c, DEFAULT_WORKSPACE, &feature_t.id).unwrap()
+    })
+    .unwrap();
+    assert_eq!(paused_feature.state, "blocked");
+    assert_eq!(
+        paused_feature.pending_reason,
+        format!("paused for bugfix {}", blocking_bug.id)
+    );
+
+    // Complete blocking_bug -> feature_t automatically resumes to `claimed` with lock restored
+    with_conn(&db, |c| {
+        transition(
+            c,
+            DEFAULT_WORKSPACE,
+            &blocking_bug.id,
+            TicketState::InProgress,
+            Actor::Agent,
+            Some("agent-1"),
+            "fixing",
+            now + 78_000,
+        )?;
+        transition(
+            c,
+            DEFAULT_WORKSPACE,
+            &blocking_bug.id,
+            TicketState::Review,
+            Actor::Agent,
+            Some("agent-1"),
+            "ready",
+            now + 79_000,
+        )?;
+        transition(
+            c,
+            DEFAULT_WORKSPACE,
+            &blocking_bug.id,
+            TicketState::Done,
+            Actor::Agent,
+            Some("agent-1"),
+            "done",
+            now + 80_000,
+        )
+    })
+    .unwrap();
+    let resumed_feature = with_conn(&db, |c| {
+        get_ticket(c, DEFAULT_WORKSPACE, &feature_t.id).unwrap()
+    })
+    .unwrap();
+    assert_eq!(resumed_feature.state, "claimed");
+    assert!(resumed_feature.pending_reason.is_empty());
+
+    // 8. Reject request cancels it and emits `ticket_request_rejected` notice
+    let to_reject = with_conn(&db, |c| {
+        create_ticket_request(
+            c,
+            DEFAULT_WORKSPACE,
+            &TicketRequestInput {
+                title: "Reject me",
+                description: "",
+                reason: "not needed",
+                evidence: "",
+                urgency: RequestUrgency::Normal,
+                creator_session_id: sess2,
+                blocked_ticket_id: None,
+                files_json: r#"[{"op":"update","path":"src/rej.rs"}]"#,
+                knowledge_refs_json: r#"[".knowledges/plan.md"]"#,
+            },
+            now + 81_000,
+        )
+    })
+    .unwrap();
+    let rejected = with_conn(&db, |c| {
+        reject_ticket_request(
+            c,
+            DEFAULT_WORKSPACE,
+            &to_reject.id,
+            "out of scope",
+            "user",
+            Some("lead"),
+            now + 82_000,
+        )
+    })
+    .unwrap();
+    assert_eq!(rejected.state, "cancelled");
+    let notices = with_conn(&db, |c| {
+        pending_notices(c, DEFAULT_WORKSPACE, std::slice::from_ref(&to_reject.id)).unwrap()
+    });
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.kind == "ticket_request_rejected" && n.message.contains("out of scope"))
+    );
+
+    // 9. release_ticket_ownership rejects terminal `done`/`cancelled` tickets
+    let rel_term_err = with_conn(&db, |c| {
+        release_ticket_ownership(
+            c,
+            DEFAULT_WORKSPACE,
+            &to_reject.id,
+            "cannot reopen cancelled",
+            "user",
+            Some("lead"),
+            now + 83_000,
+        )
+    })
+    .unwrap_err();
+    assert!(matches!(
+        rel_term_err,
+        TicketError::InvalidTransition { .. }
+    ));
+
+    // 10. Deleting a claimed bugfix ticket unpauses its `blocked_ticket_id`
+    let bug_del = with_conn(&db, |c| {
+        create_ticket_request(
+            c,
+            DEFAULT_WORKSPACE,
+            &TicketRequestInput {
+                title: "Delete me while blocking feature",
+                description: "",
+                reason: "duplicate of upstream",
+                evidence: "",
+                urgency: RequestUrgency::Normal,
+                creator_session_id: sess1,
+                blocked_ticket_id: Some(&feature_t.id),
+                files_json: r#"[{"op":"update","path":"src/shared.rs","symbol":"shared_fn"}]"#,
+                knowledge_refs_json: r#"[".knowledges/plan.md"]"#,
+            },
+            now + 84_000,
+        )
+    })
+    .unwrap();
+    with_conn(&db, |c| {
+        approve_ticket_request(
+            c,
+            DEFAULT_WORKSPACE,
+            &bug_del.id,
+            false,
+            None,
+            None,
+            "user",
+            Some("lead"),
+            now + 85_000,
+        )?;
+        try_claim_with_session(
+            c,
+            DEFAULT_WORKSPACE,
+            &bug_del.id,
+            "agent-1",
+            Some(sess1),
+            now + 86_000,
+            30_000,
+        )
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        with_conn(&db, |c| get_ticket(c, DEFAULT_WORKSPACE, &feature_t.id)
+            .unwrap())
+        .unwrap()
+        .state,
+        "blocked"
+    );
+    with_conn(&db, |c| {
+        delete_ticket_with_audit(
+            c,
+            DEFAULT_WORKSPACE,
+            &bug_del.id,
+            "user",
+            Some("lead"),
+            "superseded",
+            now + 87_000,
+        )
+    })
+    .unwrap();
+    let resumed_after_del = with_conn(&db, |c| {
+        get_ticket(c, DEFAULT_WORKSPACE, &feature_t.id).unwrap()
+    })
+    .unwrap();
+    assert_eq!(resumed_after_del.state, "claimed");
+    assert!(resumed_after_del.pending_reason.is_empty());
+}
