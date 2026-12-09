@@ -6,10 +6,15 @@ This guide covers installation, configuration, operations, upgrades, and trouble
 
 MCP Studio is compiled as a native Rust **single binary** with no Node.js runtime, no CDN, and with embedded SQLite (`rusqlite` bundled).
 
-### Prebuilt Release Archive (GitHub Releases)
+### Prebuilt Ubuntu/Debian `.deb` & Release Archive (GitHub Releases)
 
-1. Download the binary or archive matching your OS/architecture (`mcp-studio-x86_64-unknown-linux-gnu.tar.gz`, `mcp-studio-aarch64-unknown-linux-gnu.tar.gz`, `mcp-studio-aarch64-apple-darwin.tar.gz`, `mcp-studio-x86_64-apple-darwin.tar.gz`, `mcp-studio-x86_64-pc-windows-msvc.exe`, or `mcp-studio-x86_64-pc-windows-msvc.zip`).
-2. Verify checksums with `sha256sum -c SHA256SUMS.txt`, extract, and run:
+1. **Ubuntu / Debian (`.deb` recommended):** download the `.deb` matching your architecture (`mcp-studio_<ver>_amd64.deb` / `mcp-studio_<ver>_arm64.deb` for CLI/server, atau `mcp-studio-desktop_<ver>_amd64.deb` untuk desktop) dan pasang lewat `apt`:
+   ```sh
+   sudo apt install ./mcp-studio_<ver>_amd64.deb
+   # atau untuk versi desktop:
+   sudo apt install ./mcp-studio-desktop_<ver>_amd64.deb
+   ```
+2. **Archive lintas OS:** unduh arsip sesuai OS/arsitektur (`mcp-studio-linux-amd64.tar.gz`, `mcp-studio-linux-arm64.tar.gz`, `mcp-studio-macos-arm64.tar.gz`, `mcp-studio-macos-amd64.tar.gz`, `mcp-studio-windows-amd64.exe`, atau `mcp-studio-windows-amd64.zip`), verifikasi checksum dengan `sha256sum -c SHA256SUMS.txt`, ekstrak, lalu jalankan:
 
 ```sh
 ./mcp-studio --trusted-dir /path/to/projects
@@ -182,9 +187,9 @@ server {
   ```
 - **Per-OS Packaging (`.github/workflows/cd-prerelease.yml` & `.github/workflows/cd-release.yml`):**
   - **Triggers:** `cd-prerelease.yml` runs on prerelease tags (`v*-pre*`, `v*-prerelease*`, `v*-alpha*`, `v*-beta*`, `v*-rc*`, `prerelease*`) and publishes a GitHub Prerelease; `cd-release.yml` runs on stable tags (`v*` excluding prerelease suffixes, `release*`) and publishes a GitHub Release with `SHA256SUMS.txt`.
-  - **Linux (`.deb` / AppDir / CLI `tar.gz`):** installs `libgtk-3-dev`, `libwebkit2gtk-4.1-dev`, `libxdo-dev`, and `libayatana-appindicator3-dev`, packages `mcp-studio-desktop-x86_64-unknown-linux-gnu.deb` via `dpkg-deb`, emits a portable `MCPStudio.AppDir` tarball (`mcp-studio-desktop-x86_64-unknown-linux-gnu-AppDir.tar.gz`), and builds CLI archives for both `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`.
-  - **macOS (`.dmg` / `.app` / CLI `tar.gz`):** builds `x86_64-apple-darwin` and `aarch64-apple-darwin` bundles (`MCP Studio.app` with `Info.plist`) packaged as `mcp-studio-desktop-<target>.dmg` (via `hdiutil`), `mcp-studio-desktop-<target>-app.tar.gz`, and `mcp-studio-<target>.tar.gz`.
-  - **Windows (`.exe` / `.zip`):** builds standalone `mcp-studio-desktop-x86_64-pc-windows-msvc.exe` and `mcp-studio-x86_64-pc-windows-msvc.exe` binaries alongside portable `.zip` bundles (`mcp-studio-desktop-x86_64-pc-windows-msvc.zip` and `mcp-studio-x86_64-pc-windows-msvc.zip`).
+  - **Ubuntu / Debian (`.deb` / AppDir / CLI `tar.gz`):** installs `libgtk-3-dev`, `libwebkit2gtk-4.1-dev`, `libxdo-dev`, and `libayatana-appindicator3-dev`, packages standard Debian archives `mcp-studio_<ver>_amd64.deb`, `mcp-studio_<ver>_arm64.deb`, and `mcp-studio-desktop_<ver>_amd64.deb` via `dpkg-deb`, emits `mcp-studio-desktop-linux-amd64-AppDir.tar.gz`, and builds CLI archives `mcp-studio-linux-amd64.tar.gz` and `mcp-studio-linux-arm64.tar.gz`.
+  - **macOS (`.dmg` / `.app` / CLI `tar.gz`):** builds `macos-arm64` and `macos-amd64` bundles (`MCP Studio.app` with `Info.plist`) packaged as `mcp-studio-desktop-<platform>.dmg` (via `hdiutil`), `mcp-studio-desktop-<platform>-app.tar.gz`, and `mcp-studio-<platform>.tar.gz`.
+  - **Windows (`.exe` / `.zip`):** builds standalone `mcp-studio-desktop-windows-amd64.exe` and `mcp-studio-windows-amd64.exe` binaries alongside portable `.zip` bundles (`mcp-studio-desktop-windows-amd64.zip` and `mcp-studio-windows-amd64.zip`).
 
 ### Encrypted Cross-Machine State Replication (`T-21.2`)
 - Synchronize non-secret workspace configurations, built-in template metadata, and project/global Markdown memories (`FR-10`) across machines using an AEAD-encrypted (`XChaCha20-Poly1305` + `Argon2id` KDF) `ReplicationEnvelope`. Local `master.key`, workspace secrets/tokens, and machine-local `project_dir` paths are **never** included.
