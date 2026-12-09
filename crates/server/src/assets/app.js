@@ -703,6 +703,7 @@ function switchProxyTab(tab) {
       loadProxyTokens(currentProxy.id);
     }
     if (currentProxyAuthMethods.some((m) => m.enabled && m.method === "oauth")) {
+      loadProxyOAuthClients(currentProxy.id);
       loadProxyOAuthRefreshTokens(currentProxy.id);
     }
   }
@@ -1491,6 +1492,55 @@ async function loadProxyTokens(proxyId) {
   }
 }
 
+async function loadProxyOAuthClients(proxyId) {
+  const list = $("px-oauth-client-list");
+  if (!list) return;
+  const res = await api.get(`/api/v1/proxies/${encodeURIComponent(proxyId)}/oauth/clients`);
+  list.textContent = "";
+  if (!res.ok || !res.data) return;
+  const clients = res.data.clients || [];
+  if (!clients.length) {
+    const li = document.createElement("li");
+    li.className = "muted xs";
+    li.textContent = "No dynamic OAuth clients registered.";
+    list.appendChild(li);
+    return;
+  }
+  for (const c of clients) {
+    const li = document.createElement("li");
+    li.className = "item-row";
+    const main = document.createElement("div");
+    main.className = "item-row-main";
+    const title = document.createElement("strong");
+    title.textContent = c.client_name ? `${c.client_name} (${c.client_id})` : c.client_id;
+    const meta = document.createElement("span");
+    meta.className = "muted xs";
+    const lastTs = c.last_used_at || c.created_at;
+    meta.textContent = `${c.token_endpoint_auth_method || "none"} · ${c.last_used_at ? "used" : "created"} ${new Date(lastTs).toLocaleDateString()}`;
+    main.append(title, meta);
+    li.appendChild(main);
+
+    const acts = document.createElement("div");
+    acts.className = "item-row-actions";
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "btn btn-danger-soft btn-sm";
+    delBtn.textContent = "Delete";
+    delBtn.addEventListener("click", async () => {
+      const r = await api.del(
+        `/api/v1/proxies/${encodeURIComponent(proxyId)}/oauth/clients/${encodeURIComponent(c.client_id)}`,
+        api.csrf,
+      );
+      toast(r.ok ? "OAuth client deleted" : errMsg(r.data, "Failed to delete OAuth client"), r.ok);
+      loadProxyOAuthClients(proxyId);
+      loadProxyOAuthRefreshTokens(proxyId);
+    });
+    acts.appendChild(delBtn);
+    li.appendChild(acts);
+    list.appendChild(li);
+  }
+}
+
 async function loadProxyOAuthRefreshTokens(proxyId) {
   const list = $("px-oauth-rt-list");
   if (!list) return;
@@ -2046,6 +2096,7 @@ async function loadOAuth() {
     else f.scopes.value = savedOAuthScopes;
     syncOAuthIssuerUI();
     syncOAuthAccessUI();
+    loadWsOAuthClients();
     loadWsOAuthRefreshTokens();
     return;
   }
@@ -2069,7 +2120,57 @@ async function loadOAuth() {
   else f.scopes.value = savedOAuthScopes;
   syncOAuthIssuerUI();
   syncOAuthAccessUI();
+  loadWsOAuthClients();
   loadWsOAuthRefreshTokens();
+}
+
+async function loadWsOAuthClients() {
+  const list = $("ws-oauth-client-list");
+  if (!list || !currentWs) return;
+  const res = await api.get(`/api/v1/workspaces/${encodeURIComponent(currentWs.id)}/oauth/clients`);
+  list.textContent = "";
+  if (!res.ok || !res.data) return;
+  const clients = res.data.data || [];
+  if (!clients.length) {
+    const li = document.createElement("li");
+    li.className = "muted xs";
+    li.textContent = "No dynamic OAuth clients registered.";
+    list.appendChild(li);
+    return;
+  }
+  for (const c of clients) {
+    const li = document.createElement("li");
+    li.className = "item-row";
+    const main = document.createElement("div");
+    main.className = "item-row-main";
+    const title = document.createElement("strong");
+    title.textContent = c.client_name ? `${c.client_name} (${c.client_id})` : c.client_id;
+    const meta = document.createElement("span");
+    meta.className = "muted xs";
+    const lastTs = c.last_used_at || c.created_at;
+    meta.textContent = `${c.token_endpoint_auth_method || "none"} · ${c.last_used_at ? "used" : "created"} ${new Date(lastTs).toLocaleDateString()}`;
+    main.append(title, meta);
+    li.appendChild(main);
+
+    const acts = document.createElement("div");
+    acts.className = "item-row-actions";
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "btn btn-danger-soft btn-sm";
+    delBtn.textContent = "Delete";
+    delBtn.addEventListener("click", async () => {
+      const r = await api.del(
+        `/api/v1/workspaces/${encodeURIComponent(currentWs.id)}/oauth/clients/${encodeURIComponent(c.client_id)}`,
+        api.csrf,
+      );
+      toast(r.ok ? "OAuth client deleted" : errMsg(r.data, "Failed to delete OAuth client"), r.ok);
+      loadWsOAuthClients();
+      loadWsOAuthRefreshTokens();
+    });
+    acts.appendChild(delBtn);
+    li.appendChild(acts);
+    list.appendChild(li);
+  }
 }
 
 async function loadWsOAuthRefreshTokens() {

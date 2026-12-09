@@ -2416,4 +2416,125 @@ mod tests {
         state.control.proxy_hub.stop_all(&state, now + 1);
         let _ = sse_tx.send(());
     }
+
+    #[tokio::test]
+    async fn f26_proxy_oauth_routes_enforce_cors_and_options_preflight() {
+        let state = test_state();
+        let now = 1_700_000_020_000i64;
+        let px = {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            let px = repo::create_proxy(
+                db.conn(),
+                &NewProxyInstance {
+                    slug: Some("f26-cors-px".into()),
+                    title: "F26 CORS Proxy".into(),
+                    description: String::new(),
+                    host: LOOPBACK.into(),
+                    preferred_port: None,
+                    target_url: format!("{LOOPBACK}:19998"),
+                    transport: "streamable".into(),
+                    timeout_ms: 5_000,
+                    allow_localhost_target: true,
+                    auto_start: false,
+                },
+                now,
+            )
+            .unwrap();
+            let cors_json = json!({
+                "mode": "custom",
+                "allowed_origins": ["https://inspector.example"]
+            })
+            .to_string();
+            repo::update_proxy(
+                db.conn(),
+                &px.id,
+                &mcp_studio_storage::proxy_hub::ProxyInstancePatch {
+                    cors_json: Some(cors_json),
+                    ..Default::default()
+                },
+                now,
+            )
+            .unwrap();
+            repo::set_auth_methods(
+                db.conn(),
+                &px.id,
+                &[mcp_studio_storage::proxy_hub::ProxyAuthMethod {
+                    method: "oauth".into(),
+                    applies_to: "all".into(),
+                    enabled: true,
+                    updated_at: now,
+                }],
+                now,
+            )
+            .unwrap();
+            px
+        };
+
+        let started = state
+            .control
+            .proxy_hub
+            .start(&state, &px.id, true, now)
+            .await
+            .unwrap();
+        let port = started.actual_port;
+
+        // 1. OPTIONS preflight for allowed vs foreign origin on OAuth discovery & DCR routes
+        for path in [
+            "/.well-known/oauth-protected-resource",
+            "/.well-known/oauth-authorization-server",
+            "/oauth/register",
+            "/oauth/token",
+        ] {
+            let url_ok = local_url(port, path);
+            let (status_ok, acao_ok) = tokio::task::spawn_blocking(move || {
+                let r = ureq::request("OPTIONS", &url_ok)
+                    .set("origin", "https://inspector.example")
+                    .call()
+                    .unwrap();
+                (
+                    r.status(),
+                    r.header("access-control-allow-origin").map(str::to_string),
+                )
+            })
+            .await
+            .unwrap();
+            assert_eq!(status_ok, 204, "path={path}");
+            assert_eq!(acao_ok.as_deref(), Some("https://inspector.example"));
+
+            let url_bad = local_url(port, path);
+            let status_bad = tokio::task::spawn_blocking(move || {
+                match ureq::request("OPTIONS", &url_bad)
+                    .set("origin", "https://evil.example")
+                    .call()
+                {
+                    Ok(r) => r.status(),
+                    Err(ureq::Error::Status(code, _)) => code,
+                    Err(e) => panic!("unexpected error: {e}"),
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(status_bad, 403, "path={path}");
+        }
+
+        // 2. GET /.well-known/oauth-authorization-server returns 200 with CORS header
+        let url_as = local_url(port, "/.well-known/oauth-authorization-server");
+        let (status_as, acao_as, body_as) = tokio::task::spawn_blocking(move || {
+            let r = ureq::get(&url_as)
+                .set("origin", "https://inspector.example")
+                .call()
+                .unwrap();
+            let status = r.status();
+            let acao = r.header("access-control-allow-origin").map(str::to_string);
+            let body: Value = serde_json::from_str(&r.into_string().unwrap()).unwrap();
+            (status, acao, body)
+        })
+        .await
+        .unwrap();
+        assert_eq!(status_as, 200);
+        assert_eq!(acao_as.as_deref(), Some("https://inspector.example"));
+        assert!(body_as["registration_endpoint"].as_str().is_some());
+
+        state.control.proxy_hub.stop_all(&state, now + 1);
+    }
 }

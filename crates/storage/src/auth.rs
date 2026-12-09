@@ -697,7 +697,7 @@ pub fn delete_oauth_config(conn: &Connection, workspace_id: &str) -> Result<bool
 
 // ---------------------------------------------------------------- OAuth 2.1 DCR & Authorization Server store
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct DynamicOAuthClient {
     pub client_id: String,
     pub workspace_id: String,

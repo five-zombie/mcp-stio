@@ -1686,6 +1686,70 @@ pub async fn proxy_oauth_refresh_token_revoke(
     }
 }
 
+pub async fn proxy_oauth_clients_list(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let _ = session_from(&state, &headers, now_ms())?;
+    let res = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        if repo::get_proxy(db.conn(), &id).ok().flatten().is_none() {
+            return Ok(err_resp(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "proxy instance not found",
+            ));
+        }
+        repo::list_dynamic_clients(db.conn(), &id)
+    };
+    match res {
+        Ok(clients) => Ok((StatusCode::OK, Json(json!({ "clients": clients }))).into_response()),
+        Err(e) => Ok(map_repo_err(e)),
+    }
+}
+
+pub async fn proxy_oauth_client_delete(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path((id, client_id)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, sess) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &sess)?;
+    let res = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        if repo::get_proxy(db.conn(), &id).ok().flatten().is_none() {
+            return Ok(err_resp(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "proxy instance not found",
+            ));
+        }
+        let r = repo::delete_dynamic_client(db.conn(), &id, &client_id);
+        if matches!(r, Ok(true)) {
+            audit_proxy(
+                &state,
+                db.conn(),
+                sess.user_id,
+                "proxy.oauth.client.delete",
+                &id,
+                now,
+            );
+        }
+        r
+    };
+    match res {
+        Ok(true) => Ok((StatusCode::OK, Json(json!({ "deleted": true }))).into_response()),
+        Ok(false) => Ok(err_resp(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "oauth dynamic client not found",
+        )),
+        Err(e) => Ok(map_repo_err(e)),
+    }
+}
+
 pub async fn proxy_oauth_delete(
     State(state): State<SharedState>,
     headers: HeaderMap,

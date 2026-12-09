@@ -613,6 +613,14 @@ pub fn router(state: SharedState) -> Router {
             delete(crate::proxy_hub_api::proxy_oauth_refresh_token_revoke),
         )
         .route(
+            "/api/v1/proxies/{id}/oauth/clients",
+            get(crate::proxy_hub_api::proxy_oauth_clients_list),
+        )
+        .route(
+            "/api/v1/proxies/{id}/oauth/clients/{client_id}",
+            delete(crate::proxy_hub_api::proxy_oauth_client_delete),
+        )
+        .route(
             "/api/v1/proxies/{id}/requests",
             get(crate::proxy_hub_api::proxy_requests_list)
                 .delete(crate::proxy_hub_api::proxy_requests_clear),
@@ -662,6 +670,14 @@ pub fn router(state: SharedState) -> Router {
         .route(
             "/api/v1/workspaces/{id}/oauth/refresh-tokens/{token_id}",
             delete(ws_oauth_refresh_token_revoke),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/oauth/clients",
+            get(ws_oauth_clients_list),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/oauth/clients/{client_id}",
+            delete(ws_oauth_client_delete),
         )
         .route("/api/v1/workspaces/{id}/diagnostics", post(ws_diagnostics))
         .route("/api/v1/workspaces/{id}/snippets", get(ws_snippets))
@@ -3702,6 +3718,59 @@ async fn ws_oauth_refresh_token_revoke(
     Ok(Json(json!({ "data": { "revoked": true } })).into_response())
 }
 
+async fn ws_oauth_clients_list(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    session_from(&state, &headers, now)?;
+    workspace_or_404(&state, &id)?;
+    let list = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        token_repo::list_dynamic_clients(conn.conn(), &id).map_err(|e| map_auth_err(&state, &e))?
+    };
+    Ok(Json(json!({ "data": list })).into_response())
+}
+
+async fn ws_oauth_client_delete(
+    State(state): State<SharedState>,
+    Path((id, client_id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+    workspace_or_404(&state, &id)?;
+    let deleted = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let ok = token_repo::delete_dynamic_client(conn.conn(), &id, &client_id)
+            .map_err(|e| map_auth_err(&state, &e))?;
+        if ok {
+            let uid_s = auth.user_id.to_string();
+            audit_conn_target(
+                &state.control.logger,
+                conn.conn(),
+                "user",
+                Some(&uid_s),
+                "workspace.oauth.client.delete",
+                Some("workspace"),
+                Some(&id),
+                now,
+            );
+        }
+        ok
+    };
+    if !deleted {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "oauth dynamic client not found",
+        ));
+    }
+    Ok(Json(json!({ "data": { "deleted": true } })).into_response())
+}
+
 async fn ws_diagnostics(
     State(state): State<SharedState>,
     Path(id): Path<String>,
@@ -6513,5 +6582,210 @@ mod tests {
         let res_bad_orig = app.oneshot(foreign_origin).await.unwrap();
         assert_eq!(res_bad_orig.status(), StatusCode::FORBIDDEN);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn f26_oauth_dcr_clients_list_and_delete_workspace_and_proxy() {
+        let st = test_state(Some("tok-f26-dcr"));
+        let app = router(st.clone());
+        let (cookie, csrf) = setup_operator(&app, "tok-f26-dcr").await;
+        let ws_id = crate::auth::default_workspace().to_string();
+        let now = now_ms();
+
+        // Seed 1 workspace DCR client + active refresh token, and 1 proxy DCR client + active refresh token.
+        let (ws_cid, px_id, px_cid) = {
+            let conn = mcp_studio_core::lock(&st.runtime.db);
+            let wc = token_repo::create_dynamic_client(
+                conn.conn(),
+                &token_repo::NewDynamicOAuthClient {
+                    workspace_id: &ws_id,
+                    client_name: "Test Inspector WS",
+                    redirect_uris: &["https://inspector.example/cb".into()],
+                    grant_types: &["authorization_code".into(), "refresh_token".into()],
+                    response_types: &["code".into()],
+                    token_endpoint_auth_method: "none",
+                    client_secret_hash: None,
+                    scopes: &["tools:read".into()],
+                    now,
+                },
+            )
+            .unwrap();
+            token_repo::store_refresh_token(
+                conn.conn(),
+                &token_repo::NewRefreshToken {
+                    raw_token: "rt-ws-del-1",
+                    workspace_id: &ws_id,
+                    client_id: &wc.client_id,
+                    user_id: 1,
+                    scopes: &["tools:read".into()],
+                    resource: None,
+                    expires_at: now + token_repo::DEFAULT_OAUTH_REFRESH_TTL_MS,
+                    now,
+                    pepper: &st.runtime.master_key.key[..],
+                },
+            )
+            .unwrap();
+
+            let px = mcp_studio_storage::proxy_hub::create_proxy(
+                conn.conn(),
+                &mcp_studio_storage::proxy_hub::NewProxyInstance {
+                    slug: Some("f26-dcr-px".into()),
+                    title: "F26 DCR Proxy".into(),
+                    description: String::new(),
+                    host: "127.0.0.1".into(),
+                    preferred_port: None,
+                    target_url: "127.0.0.1:19999".into(),
+                    transport: "streamable".into(),
+                    timeout_ms: 5_000,
+                    allow_localhost_target: true,
+                    auto_start: false,
+                },
+                now,
+            )
+            .unwrap();
+            let pc = mcp_studio_storage::proxy_hub::create_dynamic_client(
+                conn.conn(),
+                &token_repo::NewDynamicOAuthClient {
+                    workspace_id: &px.id,
+                    client_name: "Test Inspector PX",
+                    redirect_uris: &["https://inspector.example/cb".into()],
+                    grant_types: &["authorization_code".into(), "refresh_token".into()],
+                    response_types: &["code".into()],
+                    token_endpoint_auth_method: "none",
+                    client_secret_hash: None,
+                    scopes: &[],
+                    now,
+                },
+            )
+            .unwrap();
+            mcp_studio_storage::proxy_hub::store_refresh_token(
+                conn.conn(),
+                &token_repo::NewRefreshToken {
+                    raw_token: "rt-px-del-1",
+                    workspace_id: &px.id,
+                    client_id: &pc.client_id,
+                    user_id: 1,
+                    scopes: &[],
+                    resource: None,
+                    expires_at: now + token_repo::DEFAULT_OAUTH_REFRESH_TTL_MS,
+                    now,
+                    pepper: &st.runtime.master_key.key[..],
+                },
+            )
+            .unwrap();
+            (wc.client_id, px.id, pc.client_id)
+        };
+
+        // 1. Workspace DCR clients list -> contains seeded client
+        let ws_list = app
+            .clone()
+            .oneshot(req(
+                Method::GET,
+                &format!("/api/v1/workspaces/{ws_id}/oauth/clients"),
+                Some(&cookie),
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(ws_list.status(), StatusCode::OK);
+        let (_, ws_list_j) = cookie_and_json(ws_list).await;
+        assert_eq!(ws_list_j["data"].as_array().unwrap().len(), 1);
+        assert_eq!(ws_list_j["data"][0]["client_id"], ws_cid);
+
+        // Delete without CSRF -> 403
+        let ws_del_nocsrf = app
+            .clone()
+            .oneshot(req(
+                Method::DELETE,
+                &format!("/api/v1/workspaces/{ws_id}/oauth/clients/{ws_cid}"),
+                Some(&cookie),
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(ws_del_nocsrf.status(), StatusCode::FORBIDDEN);
+
+        // Delete with CSRF -> 200 & revokes active refresh tokens
+        let ws_del = app
+            .clone()
+            .oneshot(req(
+                Method::DELETE,
+                &format!("/api/v1/workspaces/{ws_id}/oauth/clients/{ws_cid}"),
+                Some(&cookie),
+                Some(&csrf),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(ws_del.status(), StatusCode::OK);
+        let ws_del_again = app
+            .clone()
+            .oneshot(req(
+                Method::DELETE,
+                &format!("/api/v1/workspaces/{ws_id}/oauth/clients/{ws_cid}"),
+                Some(&cookie),
+                Some(&csrf),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(ws_del_again.status(), StatusCode::NOT_FOUND);
+
+        // 2. Proxy DCR clients list & delete -> 200, second delete -> 404
+        let px_list = app
+            .clone()
+            .oneshot(req(
+                Method::GET,
+                &format!("/api/v1/proxies/{px_id}/oauth/clients"),
+                Some(&cookie),
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(px_list.status(), StatusCode::OK);
+        let (_, px_list_j) = cookie_and_json(px_list).await;
+        assert_eq!(px_list_j["clients"].as_array().unwrap().len(), 1);
+        assert_eq!(px_list_j["clients"][0]["client_id"], px_cid);
+
+        let px_del = app
+            .clone()
+            .oneshot(req(
+                Method::DELETE,
+                &format!("/api/v1/proxies/{px_id}/oauth/clients/{px_cid}"),
+                Some(&cookie),
+                Some(&csrf),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(px_del.status(), StatusCode::OK);
+
+        let px_del_again = app
+            .oneshot(req(
+                Method::DELETE,
+                &format!("/api/v1/proxies/{px_id}/oauth/clients/{px_cid}"),
+                Some(&cookie),
+                Some(&csrf),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(px_del_again.status(), StatusCode::NOT_FOUND);
+
+        // Verify refresh tokens for both deleted clients were revoked
+        let conn = mcp_studio_core::lock(&st.runtime.db);
+        assert!(
+            token_repo::list_refresh_tokens(conn.conn(), &ws_id)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            mcp_studio_storage::proxy_hub::list_refresh_tokens(conn.conn(), &px_id)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

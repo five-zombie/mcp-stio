@@ -1325,6 +1325,27 @@ pub fn list_dynamic_clients(
     Ok(rows)
 }
 
+/// Delete a dynamic OAuth client for a proxy instance and revoke any active refresh tokens (T-26.3).
+pub fn delete_dynamic_client(
+    conn: &Connection,
+    proxy_id: &str,
+    client_id: &str,
+) -> Result<bool, ProxyHubError> {
+    conn.execute(
+        "UPDATE proxy_oauth_refresh_tokens SET revoked_at = 1
+          WHERE proxy_id = ?1 AND client_id = ?2 AND revoked_at IS NULL",
+        params![proxy_id, client_id],
+    )
+    .map_err(map_db)?;
+    let n = conn
+        .execute(
+            "DELETE FROM proxy_oauth_dynamic_clients WHERE proxy_id = ?1 AND client_id = ?2",
+            params![proxy_id, client_id],
+        )
+        .map_err(map_db)?;
+    Ok(n > 0)
+}
+
 /// Prune up to `max_delete` idle proxy dynamic OAuth clients without active refresh tokens.
 pub fn prune_dynamic_clients(
     conn: &Connection,
@@ -2447,5 +2468,15 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+
+        // Explicit delete revokes active refresh tokens and removes the DCR client (T-26.3).
+        assert!(delete_dynamic_client(db.conn(), &px.id, &d2.client_id).unwrap());
+        assert!(!delete_dynamic_client(db.conn(), &px.id, &d2.client_id).unwrap());
+        assert!(
+            get_dynamic_client(db.conn(), &px.id, &d2.client_id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(list_refresh_tokens(db.conn(), &px.id).unwrap().is_empty());
     }
 }
