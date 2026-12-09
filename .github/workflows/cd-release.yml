@@ -75,6 +75,7 @@ jobs:
             libgtk-3-dev \
             libwebkit2gtk-4.1-dev \
             libayatana-appindicator3-dev \
+            libxdo-dev \
             librsvg2-dev \
             dpkg-dev
 
@@ -166,7 +167,7 @@ jobs:
           Section: devel
           Priority: optional
           Architecture: amd64
-          Depends: libgtk-3-0, libwebkit2gtk-4.1-0
+          Depends: libgtk-3-0, libwebkit2gtk-4.1-0, libxdo3
           Maintainer: MCP Studio Team <ops@mcp-studio.local>
           Description: Lightweight zero-port in-process desktop wrapper for MCP Studio
           EOF
