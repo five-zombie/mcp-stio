@@ -56,6 +56,11 @@ const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-
 const INDEX_HTML: &str = include_str!("../assets/index.html");
 const APP_CSS: &str = include_str!("../assets/app.css");
 const APP_JS: &str = include_str!("../assets/app.js");
+const JS_CORE: &str = include_str!("../assets/js/core.js");
+const JS_PROXY_HUB: &str = include_str!("../assets/js/proxy-hub.js");
+const JS_WORKSPACE: &str = include_str!("../assets/js/workspace.js");
+const JS_TICKETS: &str = include_str!("../assets/js/tickets.js");
+const JS_BINDINGS: &str = include_str!("../assets/js/bindings.js");
 const FAVICON_SVG: &str = include_str!("../../../../logo.svg");
 
 /// Snapshot of instance settings (read-only; no sensitive values here).
@@ -278,6 +283,11 @@ pub fn router(state: SharedState) -> Router {
         .route("/", get(index))
         .route("/assets/app.css", get(asset_css))
         .route("/assets/app.js", get(asset_js))
+        .route("/assets/js/core.js", get(asset_js_core))
+        .route("/assets/js/proxy-hub.js", get(asset_js_proxy_hub))
+        .route("/assets/js/workspace.js", get(asset_js_workspace))
+        .route("/assets/js/tickets.js", get(asset_js_tickets))
+        .route("/assets/js/bindings.js", get(asset_js_bindings))
         .route("/favicon.ico", get(asset_favicon))
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
@@ -965,14 +975,38 @@ async fn asset_css() -> impl IntoResponse {
     ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], APP_CSS)
 }
 
-async fn asset_js() -> impl IntoResponse {
+fn js_asset(body: &'static str) -> impl IntoResponse {
     (
         [(
             header::CONTENT_TYPE,
             "application/javascript; charset=utf-8",
         )],
-        APP_JS,
+        body,
     )
+}
+
+async fn asset_js() -> impl IntoResponse {
+    js_asset(APP_JS)
+}
+
+async fn asset_js_core() -> impl IntoResponse {
+    js_asset(JS_CORE)
+}
+
+async fn asset_js_proxy_hub() -> impl IntoResponse {
+    js_asset(JS_PROXY_HUB)
+}
+
+async fn asset_js_workspace() -> impl IntoResponse {
+    js_asset(JS_WORKSPACE)
+}
+
+async fn asset_js_tickets() -> impl IntoResponse {
+    js_asset(JS_TICKETS)
+}
+
+async fn asset_js_bindings() -> impl IntoResponse {
+    js_asset(JS_BINDINGS)
 }
 
 async fn asset_favicon() -> impl IntoResponse {
