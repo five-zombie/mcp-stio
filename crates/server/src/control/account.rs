@@ -14,10 +14,10 @@ use crate::logging::field;
 use mcp_studio_storage::accounts;
 
 use super::{
-    ApiError, ApiJson, LOGIN_MAX, LOGIN_WINDOW_MS, RequestHttps, SETUP_MAX, SETUP_WINDOW_MS, audit,
-    audit_conn, check_setup_token, clear_cookie, create_session, invalid_credentials,
-    json_with_cookie, load_user, map_err, now_ms, rate_limited, record_login_fail, require_csrf,
-    session_from, setup_pending, unauthorized, user_json,
+    ApiError, ApiJson, LOGIN_MAX, LOGIN_WINDOW_MS, LOOPBACK_IP, RequestHttps, SETUP_MAX,
+    SETUP_WINDOW_MS, audit, audit_conn, check_setup_token, clear_cookie, create_session,
+    invalid_credentials, json_with_cookie, load_user, map_err, now_ms, rate_limited,
+    record_login_fail, require_csrf, session_cookie, session_from, user_json,
 };
 
 // ---------------------------------------------------------------- setup & auth
@@ -35,7 +35,7 @@ pub(super) async fn setup_status(
 }
 
 #[derive(Deserialize)]
-struct SetupBody {
+pub(super) struct SetupBody {
     username: String,
     #[serde(default)]
     display_name: String,
@@ -157,7 +157,7 @@ pub(super) async fn setup(
 }
 
 #[derive(Deserialize)]
-struct LoginBody {
+pub(super) struct LoginBody {
     username: String,
     password: String,
     #[serde(default)]
@@ -404,7 +404,7 @@ pub(super) async fn account_get(
 }
 
 #[derive(Deserialize)]
-struct AccountPatch {
+pub(super) struct AccountPatch {
     display_name: String,
 }
 
@@ -442,7 +442,7 @@ pub(super) async fn account_patch(
 }
 
 #[derive(Deserialize)]
-struct PasswordBody {
+pub(super) struct PasswordBody {
     current_password: String,
     new_password: String,
 }
@@ -572,7 +572,7 @@ pub(super) async fn account_mfa_enroll_start(
 }
 
 #[derive(Deserialize)]
-struct MfaConfirmBody {
+pub(super) struct MfaConfirmBody {
     code: String,
 }
 
@@ -606,7 +606,7 @@ pub(super) async fn account_mfa_enroll_confirm(
 }
 
 #[derive(Deserialize)]
-struct MfaRegenerateBody {
+pub(super) struct MfaRegenerateBody {
     otp: String,
 }
 
@@ -640,7 +640,7 @@ pub(super) async fn account_mfa_recovery_regenerate(
 }
 
 #[derive(Deserialize)]
-struct MfaDisableBody {
+pub(super) struct MfaDisableBody {
     current_password: String,
     #[serde(default)]
     otp: Option<String>,

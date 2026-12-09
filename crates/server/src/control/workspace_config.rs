@@ -1,6 +1,8 @@
 //! Control plane workspace configuration endpoints: headers, CORS, quotas,
 //! policy DSL, auth modes, API tokens, OAuth config/clients/tokens, diagnostics, and snippets.
 
+use std::collections::HashMap;
+
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -13,9 +15,7 @@ use crate::logging::field;
 use mcp_studio_storage::auth as token_repo;
 use mcp_studio_storage::workspaces as ws_repo;
 
-use super::{
-    ApiError, ApiJson, audit_conn_target, host_bracket, now_ms, require_csrf, session_from,
-};
+use super::{ApiError, ApiJson, audit_conn_target, now_ms, require_csrf, session_from};
 
 // ---------------------------------------------------------------- F4c workspaces
 
@@ -111,7 +111,7 @@ pub(super) async fn ws_headers_get(
 }
 
 #[derive(Deserialize)]
-struct HeadersBody {
+pub(super) struct HeadersBody {
     #[serde(default)]
     response_headers: Option<Value>,
     #[serde(default)]
@@ -347,7 +347,7 @@ pub(super) async fn ws_policy_put(
 }
 
 #[derive(Deserialize)]
-struct PolicyTestBody {
+pub(super) struct PolicyTestBody {
     tool: String,
     #[serde(default)]
     agent_id: Option<String>,
@@ -620,7 +620,7 @@ pub(super) async fn ws_auth_get(
 }
 
 #[derive(Deserialize)]
-struct AuthMethodInput {
+pub(super) struct AuthMethodInput {
     method: String,
     #[serde(default = "default_applies_to")]
     applies_to: String,
@@ -637,7 +637,7 @@ fn default_enabled_true() -> bool {
 }
 
 #[derive(Deserialize)]
-struct AuthModeBody {
+pub(super) struct AuthModeBody {
     #[serde(default)]
     mode: Option<String>,
     #[serde(default)]
@@ -805,7 +805,7 @@ pub(super) async fn tokens_list(
 }
 
 #[derive(Deserialize)]
-struct TokenCreateBody {
+pub(super) struct TokenCreateBody {
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
@@ -970,7 +970,7 @@ pub(super) async fn ws_oauth_get(
 }
 
 #[derive(Deserialize)]
-struct OAuthBody {
+pub(super) struct OAuthBody {
     issuer: String,
     #[serde(default)]
     client_id: Option<String>,

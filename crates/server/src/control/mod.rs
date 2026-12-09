@@ -13,13 +13,12 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
-use axum::extract::{ConnectInfo, Extension, FromRequest, Path, Query, Request, State};
+use axum::extract::{ConnectInfo, FromRequest, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::VERSION;
@@ -28,8 +27,6 @@ use crate::http::{AppState, SharedState};
 use crate::logging::{Logger, field};
 use crate::tools::ToolRuntime;
 use mcp_studio_storage::accounts;
-use mcp_studio_storage::auth as token_repo;
-use mcp_studio_storage::workspaces as ws_repo;
 
 mod account;
 mod profile_knowledges;
@@ -1428,6 +1425,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::{Method, Request};
     use http_body_util::BodyExt;
+    use mcp_studio_storage::auth as token_repo;
     use tower::ServiceExt;
 
     const HOST: &str = "127.0.0.1:8787";

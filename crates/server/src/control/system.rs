@@ -6,13 +6,12 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::VERSION;
 use crate::http::SharedState;
-use crate::logging::field;
 
-use super::{ApiError, ApiJson, audit_conn, now_ms, require_csrf, session_from};
+use super::{ApiError, ApiJson, audit_conn_target, now_ms, require_csrf, session_from};
 
 // ---------------------------------------------------------------- system info
 
@@ -112,7 +111,7 @@ fn map_backup_err(e: &mcp_studio_storage::db::BackupError) -> ApiError {
 }
 
 #[derive(Deserialize, Default)]
-struct SystemBackupBody {
+pub(super) struct SystemBackupBody {
     #[serde(default)]
     name: Option<String>,
 }
@@ -174,7 +173,7 @@ pub(super) async fn system_backup(
 }
 
 #[derive(Deserialize)]
-struct SystemRestoreBody {
+pub(super) struct SystemRestoreBody {
     name: String,
 }
 
@@ -274,7 +273,7 @@ fn map_replication_err(e: &mcp_studio_storage::replication::ReplicationError) ->
 }
 
 #[derive(Deserialize)]
-struct ReplicationExportBody {
+pub(super) struct ReplicationExportBody {
     sync_key: String,
     #[serde(default)]
     source_machine_id: Option<String>,
@@ -333,7 +332,7 @@ pub(super) async fn system_replication_export(
 }
 
 #[derive(Deserialize)]
-struct ReplicationPreviewBody {
+pub(super) struct ReplicationPreviewBody {
     sync_key: String,
     envelope: mcp_studio_storage::replication::ReplicationEnvelope,
 }
@@ -361,7 +360,7 @@ pub(super) async fn system_replication_preview(
 }
 
 #[derive(Deserialize)]
-struct ReplicationApplyBody {
+pub(super) struct ReplicationApplyBody {
     sync_key: String,
     envelope: mcp_studio_storage::replication::ReplicationEnvelope,
     #[serde(default)]

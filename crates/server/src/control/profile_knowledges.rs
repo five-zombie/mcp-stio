@@ -18,7 +18,7 @@ use super::{
 // ---------------------------------------------------------------- F23 User & Project Profile
 
 #[derive(Deserialize)]
-struct UserProfileBody {
+pub(super) struct UserProfileBody {
     #[serde(default)]
     role: Option<String>,
     #[serde(default)]
@@ -187,7 +187,7 @@ pub(super) async fn account_profile_put(
 }
 
 #[derive(Deserialize)]
-struct ProjectProfileBody {
+pub(super) struct ProjectProfileBody {
     #[serde(default)]
     project_type: Option<String>,
     #[serde(default)]
@@ -525,7 +525,7 @@ pub(super) async fn ws_profile_mark_audit_done(
 }
 
 #[derive(Deserialize)]
-struct KnowledgeFileQuery {
+pub(super) struct KnowledgeFileQuery {
     path: String,
 }
 
