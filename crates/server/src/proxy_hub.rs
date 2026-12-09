@@ -786,10 +786,10 @@ pub fn proxy_app(proxy_id: String, state: SharedState) -> Router {
 async fn proxy_health(State(state): State<SharedState>, proxy_id: String) -> Response {
     let px = {
         let db = mcp_studio_core::lock(&state.runtime.db);
-        repo::get_proxy(db.conn(), &proxy_id).ok().flatten()
+        repo::get_proxy(db.conn(), &proxy_id)
     };
     match px {
-        Some(p) => (
+        Ok(Some(p)) => (
             StatusCode::OK,
             Json(json!({
                 "status": "ok",
@@ -798,11 +798,24 @@ async fn proxy_health(State(state): State<SharedState>, proxy_id: String) -> Res
             })),
         )
             .into_response(),
-        None => (
+        Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": { "code": "not_found", "message": "proxy not found" } })),
         )
             .into_response(),
+        Err(e) => {
+            state.control.logger.error(
+                "proxy health lookup failed",
+                &[field("proxy_id", &proxy_id), field("error", &e.to_string())],
+            );
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "error": { "code": "internal_error", "message": "failed to load proxy state" }
+                })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -1364,14 +1377,30 @@ async fn handle_proxy_request(
 
     let px = {
         let db = mcp_studio_core::lock(&state.runtime.db);
-        repo::get_proxy(db.conn(), &proxy_id).ok().flatten()
+        repo::get_proxy(db.conn(), &proxy_id)
     };
-    let Some(px) = px else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": { "code": "not_found", "message": "proxy not found" } })),
-        )
-            .into_response();
+    let px = match px {
+        Ok(Some(px)) => px,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": { "code": "not_found", "message": "proxy not found" } })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            state.control.logger.error(
+                "proxy lookup failed",
+                &[field("proxy_id", &proxy_id), field("error", &e.to_string())],
+            );
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "error": { "code": "internal_error", "message": "failed to load proxy configuration" }
+                })),
+            )
+                .into_response();
+        }
     };
 
     // 1. CORS preflight (no auth required)

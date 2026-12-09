@@ -101,13 +101,19 @@ fn split_headers(raw: &BTreeMap<String, String>) -> Result<SplitHeaders, ApiErro
     Ok((plain, secret_hdrs))
 }
 
-fn connection_view(state: &SharedState, conn: &UpstreamConnection) -> Value {
+fn connection_view(state: &SharedState, conn: &UpstreamConnection) -> Result<Value, ApiError> {
     let (rt, secret_names) = {
         let db = mcp_studio_core::lock(&state.runtime.db);
-        let rt = upstreams::get_runtime(db.conn(), &conn.id).ok().flatten();
+        let rt = upstreams::get_runtime(db.conn(), &conn.id).map_err(map_upstream_err)?;
         let meta =
             secrets::list_secret_meta(db.conn(), SecretOwnerType::UpstreamConnection, &conn.id)
-                .unwrap_or_default();
+                .map_err(|_| {
+                    ApiError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal_error",
+                        "failed to load upstream secret metadata",
+                    )
+                })?;
         let names: Vec<String> = meta
             .into_iter()
             .filter_map(|m| {
@@ -128,7 +134,7 @@ fn connection_view(state: &SharedState, conn: &UpstreamConnection) -> Value {
     }
 
     let metrics = state.control.proxy.snapshot_upstream(&conn.id);
-    json!({
+    Ok(json!({
         "id": conn.id,
         "workspace_id": conn.workspace_id,
         "name": conn.name,
@@ -149,7 +155,7 @@ fn connection_view(state: &SharedState, conn: &UpstreamConnection) -> Value {
         "metrics": metrics,
         "created_at": conn.created_at,
         "updated_at": conn.updated_at,
-    })
+    }))
 }
 
 /// `GET /api/v1/workspaces/{id}/connections`
@@ -165,7 +171,10 @@ pub async fn connections_list(
         let db = mcp_studio_core::lock(&state.runtime.db);
         upstreams::list_by_workspace(db.conn(), &ws_id).map_err(map_upstream_err)?
     };
-    let items: Vec<Value> = conns.iter().map(|c| connection_view(&state, c)).collect();
+    let items: Vec<Value> = conns
+        .iter()
+        .map(|c| connection_view(&state, c))
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(Json(json!({ "data": { "connections": items } })).into_response())
 }
 
@@ -291,11 +300,8 @@ pub async fn connections_create(
         conn
     };
 
-    Ok((
-        StatusCode::CREATED,
-        Json(json!({ "data": connection_view(&state, &created) })),
-    )
-        .into_response())
+    let data = connection_view(&state, &created)?;
+    Ok((StatusCode::CREATED, Json(json!({ "data": data }))).into_response())
 }
 
 /// `GET /api/v1/connections/{id}`
@@ -314,7 +320,8 @@ pub async fn connections_get(
                 ApiError::new(StatusCode::NOT_FOUND, "not_found", "connection not found")
             })?
     };
-    Ok(Json(json!({ "data": connection_view(&state, &conn) })).into_response())
+    let data = connection_view(&state, &conn)?;
+    Ok(Json(json!({ "data": data })).into_response())
 }
 
 #[derive(Deserialize)]
@@ -430,7 +437,8 @@ pub async fn connections_patch(
         saved
     };
     state.control.proxy.invalidate_upstream(&updated.id);
-    Ok(Json(json!({ "data": connection_view(&state, &updated) })).into_response())
+    let data = connection_view(&state, &updated)?;
+    Ok(Json(json!({ "data": data })).into_response())
 }
 
 /// `DELETE /api/v1/connections/{id}`

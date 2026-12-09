@@ -640,7 +640,7 @@ fn transition_inner(
     }
     if to == TicketState::Done {
         // Count of restored children is not needed by transition_inner; errors propagate via `?`.
-        let _ = restore_unblocked_pending_children(conn, ws, ticket_id, now)?;
+        let _restored = restore_unblocked_pending_children(conn, ws, ticket_id, now)?;
         // D40: close any remaining overlapping `requested`/`emergency` bugfix requests as `duplicate_resolved`.
         if t.ticket_type.as_deref() == Some("bugfix") {
             let done_targets = parse_ticket_files(&t.files_json);

@@ -28,13 +28,29 @@ cargo test --workspace
 
 ```sh
 # a. unwrap/expect in production code — MUST BE EMPTY (the lint also rejects it)
-for f in $(find crates -type f -path '*/src/*.rs' | sort); do
-  awk '/#\[cfg\(test\)\]/{exit} /(\.unwrap\(\)|\.expect\()/{print FILENAME":"NR}' "$f"
+for f in $(find crates -type f -path '*/src/*.rs' ! -name 'tests.rs' | sort); do
+  awk '
+    /#\[cfg\(test\)\]/ { pending=1; next }
+    pending {
+      if (/^[[:space:]]*($|#|\/\/)/) next
+      if (/mod[[:space:]]+[A-Za-z0-9_]+[[:space:]]*;/) { pending=0; next }
+      exit
+    }
+    /(\.unwrap\(\)|\.expect\()/ { print FILENAME":"NR }
+  ' "$f"
 done | grep -v unwrap_or
 
 # b. panic!/todo!/unimplemented! in production — MUST BE EMPTY
-for f in $(find crates -type f -path '*/src/*.rs' | sort); do
-  awk '/#\[cfg\(test\)\]/{exit} /(panic!|todo!|unimplemented!)/{print FILENAME":"NR}' "$f"
+for f in $(find crates -type f -path '*/src/*.rs' ! -name 'tests.rs' | sort); do
+  awk '
+    /#\[cfg\(test\)\]/ { pending=1; next }
+    pending {
+      if (/^[[:space:]]*($|#|\/\/)/) next
+      if (/mod[[:space:]]+[A-Za-z0-9_]+[[:space:]]*;/) { pending=0; next }
+      exit
+    }
+    /(panic!|todo!|unimplemented!)/ { print FILENAME":"NR }
+  ' "$f"
 done
 
 # c. unsafe — MUST BE EMPTY unless there is a written decision (decisions.md)
