@@ -6,19 +6,16 @@ on:
       - "v*-pre"
       - "v*-pre.*"
       - "v*-pre-*"
-      - "v*-prerilis*"
       - "v*-prerelease*"
       - "v*-alpha*"
       - "v*-beta*"
       - "v*-rc*"
-      - "prerilis"
-      - "prerilis-*"
       - "prerelease"
       - "prerelease-*"
   workflow_dispatch:
     inputs:
       tag:
-        description: "Prerelease tag name (e.g. v0.1.0-pre or prerilis)"
+        description: "Prerelease tag name (e.g. v0.1.0-pre)"
         required: false
         type: string
 
@@ -133,8 +130,6 @@ jobs:
           set -euo pipefail
           RAW_TAG="${{ inputs.tag || github.ref_name }}"
           RAW_VER="${RAW_TAG#v}"
-          RAW_VER="${RAW_VER#rilis-}"
-          RAW_VER="${RAW_VER#prerilis-}"
           RAW_VER="${RAW_VER#release-}"
           RAW_VER="${RAW_VER#prerelease-}"
           RAW_VER="${RAW_VER#v}"
@@ -212,8 +207,6 @@ jobs:
           set -euo pipefail
           RAW_TAG="${{ inputs.tag || github.ref_name }}"
           RAW_VER="${RAW_TAG#v}"
-          RAW_VER="${RAW_VER#rilis-}"
-          RAW_VER="${RAW_VER#prerilis-}"
           RAW_VER="${RAW_VER#release-}"
           RAW_VER="${RAW_VER#prerelease-}"
           RAW_VER="${RAW_VER#v}"

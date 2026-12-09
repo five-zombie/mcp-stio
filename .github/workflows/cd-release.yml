@@ -5,16 +5,13 @@ on:
     tags:
       - "v*"
       - "!v*-*"
-      - "!*prerilis*"
       - "!*prerelease*"
-      - "rilis"
-      - "rilis-*"
       - "release"
       - "release-*"
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag name (e.g. v0.1.0 or rilis)"
+        description: "Release tag name (e.g. v0.1.0)"
         required: false
         type: string
 
@@ -129,8 +126,6 @@ jobs:
           set -euo pipefail
           RAW_TAG="${{ inputs.tag || github.ref_name }}"
           RAW_VER="${RAW_TAG#v}"
-          RAW_VER="${RAW_VER#rilis-}"
-          RAW_VER="${RAW_VER#prerilis-}"
           RAW_VER="${RAW_VER#release-}"
           RAW_VER="${RAW_VER#prerelease-}"
           RAW_VER="${RAW_VER#v}"
@@ -208,8 +203,6 @@ jobs:
           set -euo pipefail
           RAW_TAG="${{ inputs.tag || github.ref_name }}"
           RAW_VER="${RAW_TAG#v}"
-          RAW_VER="${RAW_VER#rilis-}"
-          RAW_VER="${RAW_VER#prerilis-}"
           RAW_VER="${RAW_VER#release-}"
           RAW_VER="${RAW_VER#prerelease-}"
           RAW_VER="${RAW_VER#v}"
