@@ -1,0 +1,323 @@
+name: CD Prerelease
+
+on:
+  push:
+    tags:
+      - "v*-pre"
+      - "v*-pre.*"
+      - "v*-pre-*"
+      - "v*-prerilis*"
+      - "v*-prerelease*"
+      - "v*-alpha*"
+      - "v*-beta*"
+      - "v*-rc*"
+      - "prerilis"
+      - "prerilis-*"
+      - "prerelease"
+      - "prerelease-*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Prerelease tag name (e.g. v0.1.0-pre or prerilis)"
+        required: false
+        type: string
+
+concurrency:
+  group: prerelease-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-package:
+    name: Build (${{ matrix.id }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: linux-x86_64
+            target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            kind: linux
+            desktop: true
+          - id: linux-aarch64
+            target: aarch64-unknown-linux-gnu
+            os: ubuntu-latest
+            kind: linux-arm64
+            desktop: false
+          - id: macos-aarch64
+            target: aarch64-apple-darwin
+            os: macos-latest
+            kind: macos
+            desktop: true
+          - id: macos-x86_64
+            target: x86_64-apple-darwin
+            os: macos-latest
+            kind: macos
+            desktop: true
+          - id: windows-x86_64
+            target: x86_64-pc-windows-msvc
+            os: windows-latest
+            kind: windows
+            desktop: true
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.id }}
+
+      - name: Install Linux x86_64 desktop & packaging dependencies
+        if: matrix.kind == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgtk-3-dev \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            dpkg-dev
+
+      - name: Install Linux ARM64 cross-compilation toolchain
+        if: matrix.kind == 'linux-arm64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+
+      - name: Build CLI/Server & Desktop (Unix)
+        if: matrix.kind != 'windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
+          RUSTUP_HOME_DIR="${RUSTUP_HOME:-$HOME/.rustup}"
+          export RUSTFLAGS="--remap-path-prefix=${GITHUB_WORKSPACE}=/src --remap-path-prefix=${CARGO_HOME_DIR}=/cargo --remap-path-prefix=${RUSTUP_HOME_DIR}=/rustup"
+          export CFLAGS="-ffile-prefix-map=${CARGO_HOME_DIR}=/cargo -ffile-prefix-map=${GITHUB_WORKSPACE}=/src"
+
+          if [[ "${{ matrix.kind }}" == "linux-arm64" ]]; then
+            export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
+            export CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++
+            export AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar
+            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+          fi
+
+          cargo build --release --locked --target ${{ matrix.target }} --bin mcp-studio
+
+          if [[ "${{ matrix.desktop }}" == "true" ]]; then
+            cargo build --release --locked --target ${{ matrix.target }} -p mcp-studio-desktop --features native-webview
+          fi
+
+      - name: Build CLI/Server & Desktop (Windows)
+        if: matrix.kind == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+          $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE ".rustup" }
+          $env:RUSTFLAGS = "--remap-path-prefix=$($env:GITHUB_WORKSPACE)=/src --remap-path-prefix=$cargoHome=/cargo --remap-path-prefix=$rustupHome=/rustup"
+
+          cargo build --release --locked --target ${{ matrix.target }} --bin mcp-studio
+          cargo build --release --locked --target ${{ matrix.target }} -p mcp-studio-desktop --features native-webview
+
+      - name: Package Linux x86_64 (.deb + AppDir + CLI tar.gz)
+        if: matrix.kind == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          RAW_TAG="${{ inputs.tag || github.ref_name }}"
+          RAW_VER="${RAW_TAG#v}"
+          RAW_VER="${RAW_VER#rilis-}"
+          RAW_VER="${RAW_VER#prerilis-}"
+          RAW_VER="${RAW_VER#release-}"
+          RAW_VER="${RAW_VER#prerelease-}"
+          RAW_VER="${RAW_VER#v}"
+          if [[ ! "$RAW_VER" =~ ^[0-9] ]]; then
+            RAW_VER="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
+          fi
+          DEB_VERSION="${RAW_VER//-/\~}"
+
+          mkdir -p out
+
+          # 1. CLI/Server tarball
+          mkdir -p dist-cli
+          cp "target/${{ matrix.target }}/release/mcp-studio" dist-cli/
+          cp README.md docs/operator-guide.md dist-cli/
+          tar -czf "out/mcp-studio-${{ matrix.target }}.tar.gz" -C dist-cli .
+
+          # 2. Debian package (.deb)
+          DESKTOP_BIN="target/${{ matrix.target }}/release/mcp-studio-desktop"
+          PKG_ROOT="pkg-deb"
+          rm -rf "${PKG_ROOT}"
+          mkdir -p "${PKG_ROOT}/DEBIAN" "${PKG_ROOT}/usr/bin" "${PKG_ROOT}/usr/share/applications" "${PKG_ROOT}/usr/share/icons/hicolor/scalable/apps"
+          cp "${DESKTOP_BIN}" "${PKG_ROOT}/usr/bin/mcp-studio-desktop"
+          chmod 0755 "${PKG_ROOT}/usr/bin/mcp-studio-desktop"
+          cp logo.svg "${PKG_ROOT}/usr/share/icons/hicolor/scalable/apps/mcp-studio.svg"
+          cat > "${PKG_ROOT}/usr/share/applications/mcp-studio-desktop.desktop" <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=MCP Studio
+          Comment=Lightweight zero-port native desktop control plane for MCP Studio
+          Exec=/usr/bin/mcp-studio-desktop
+          Icon=mcp-studio
+          Categories=Development;Utility;
+          Terminal=false
+          EOF
+          cat > "${PKG_ROOT}/DEBIAN/control" <<EOF
+          Package: mcp-studio-desktop
+          Version: ${DEB_VERSION}
+          Section: devel
+          Priority: optional
+          Architecture: amd64
+          Depends: libgtk-3-0, libwebkit2gtk-4.1-0
+          Maintainer: MCP Studio Team <ops@mcp-studio.local>
+          Description: Lightweight zero-port in-process desktop wrapper for MCP Studio
+          EOF
+          dpkg-deb --build "${PKG_ROOT}" "out/mcp-studio-desktop-${{ matrix.target }}.deb"
+
+          # 3. Portable AppDir tarball
+          APPDIR="MCPStudio.AppDir"
+          rm -rf "${APPDIR}"
+          mkdir -p "${APPDIR}/usr/bin"
+          cp "${DESKTOP_BIN}" "${APPDIR}/usr/bin/mcp-studio-desktop"
+          cp "${PKG_ROOT}/usr/share/applications/mcp-studio-desktop.desktop" "${APPDIR}/mcp-studio-desktop.desktop"
+          cp logo.svg "${APPDIR}/mcp-studio.svg"
+          cat > "${APPDIR}/AppRun" <<'EOF'
+          #!/bin/sh
+          exec "$(dirname "$0")/usr/bin/mcp-studio-desktop" "$@"
+          EOF
+          chmod 0755 "${APPDIR}/AppRun"
+          tar -czf "out/mcp-studio-desktop-${{ matrix.target }}-AppDir.tar.gz" "${APPDIR}"
+
+      - name: Package Linux ARM64 (CLI tar.gz)
+        if: matrix.kind == 'linux-arm64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out dist-cli
+          cp "target/${{ matrix.target }}/release/mcp-studio" dist-cli/
+          cp README.md docs/operator-guide.md dist-cli/
+          tar -czf "out/mcp-studio-${{ matrix.target }}.tar.gz" -C dist-cli .
+
+      - name: Package macOS (.dmg + .app.tar.gz + CLI tar.gz)
+        if: matrix.kind == 'macos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          RAW_TAG="${{ inputs.tag || github.ref_name }}"
+          RAW_VER="${RAW_TAG#v}"
+          RAW_VER="${RAW_VER#rilis-}"
+          RAW_VER="${RAW_VER#prerilis-}"
+          RAW_VER="${RAW_VER#release-}"
+          RAW_VER="${RAW_VER#prerelease-}"
+          RAW_VER="${RAW_VER#v}"
+          if [[ ! "$RAW_VER" =~ ^[0-9] ]]; then
+            RAW_VER="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
+          fi
+
+          mkdir -p out
+
+          # 1. CLI/Server tarball
+          mkdir -p dist-cli
+          cp "target/${{ matrix.target }}/release/mcp-studio" dist-cli/
+          cp README.md docs/operator-guide.md dist-cli/
+          tar -czf "out/mcp-studio-${{ matrix.target }}.tar.gz" -C dist-cli .
+
+          # 2. macOS .app bundle
+          APP="MCP Studio.app"
+          rm -rf "${APP}"
+          mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Resources"
+          cp "target/${{ matrix.target }}/release/mcp-studio-desktop" "${APP}/Contents/MacOS/mcp-studio-desktop"
+          chmod 0755 "${APP}/Contents/MacOS/mcp-studio-desktop"
+          cp logo.svg "${APP}/Contents/Resources/mcp-studio.svg"
+          cat > "${APP}/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>MCP Studio</string>
+            <key>CFBundleDisplayName</key><string>MCP Studio</string>
+            <key>CFBundleIdentifier</key><string>dev.mcpstudio.desktop</string>
+            <key>CFBundleVersion</key><string>${RAW_VER}</string>
+            <key>CFBundleShortVersionString</key><string>${RAW_VER}</string>
+            <key>CFBundleExecutable</key><string>mcp-studio-desktop</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          EOF
+          tar -czf "out/mcp-studio-desktop-${{ matrix.target }}-app.tar.gz" "${APP}"
+
+          # 3. macOS .dmg disk image
+          DMG_STAGING="dmg-staging"
+          rm -rf "${DMG_STAGING}"
+          mkdir -p "${DMG_STAGING}"
+          cp -R "${APP}" "${DMG_STAGING}/"
+          ln -s /Applications "${DMG_STAGING}/Applications"
+          hdiutil create \
+            -volname "MCP Studio ${RAW_VER}" \
+            -srcfolder "${DMG_STAGING}" \
+            -ov \
+            -format UDZO \
+            "out/mcp-studio-desktop-${{ matrix.target }}.dmg"
+
+      - name: Package Windows (.exe + .zip)
+        if: matrix.kind == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+
+          # 1. Standalone .exe binaries
+          Copy-Item "target/${{ matrix.target }}/release/mcp-studio-desktop.exe" "out/mcp-studio-desktop-${{ matrix.target }}.exe"
+          Copy-Item "target/${{ matrix.target }}/release/mcp-studio.exe" "out/mcp-studio-${{ matrix.target }}.exe"
+
+          # 2. Portable .zip bundles
+          New-Item -ItemType Directory -Force -Path dist-desktop | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/mcp-studio-desktop.exe" dist-desktop/
+          Copy-Item README.md, docs/operator-guide.md, logo.svg dist-desktop/
+          Compress-Archive -Path dist-desktop/* -DestinationPath "out/mcp-studio-desktop-${{ matrix.target }}.zip"
+
+          New-Item -ItemType Directory -Force -Path dist-cli | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/mcp-studio.exe" dist-cli/
+          Copy-Item README.md, docs/operator-guide.md dist-cli/
+          Compress-Archive -Path dist-cli/* -DestinationPath "out/mcp-studio-${{ matrix.target }}.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prerelease-${{ matrix.id }}
+          path: out/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub CD Prerelease
+    needs: build-and-package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd artifacts
+          sha256sum mcp-studio-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/') || inputs.tag != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: "MCP Studio ${{ inputs.tag || github.ref_name }} (Prerelease)"
+          prerelease: true
+          generate_release_notes: true
+          files: artifacts/*

@@ -8,7 +8,7 @@ MCP Studio is compiled as a native Rust **single binary** with no Node.js runtim
 
 ### Prebuilt Release Archive (GitHub Releases)
 
-1. Download the archive matching your OS/architecture (`mcp-studio-x86_64-unknown-linux-gnu.tar.gz`, `mcp-studio-aarch64-apple-darwin.tar.gz`, `mcp-studio-x86_64-apple-darwin.tar.gz`, or `mcp-studio-x86_64-pc-windows-msvc.zip`).
+1. Download the binary or archive matching your OS/architecture (`mcp-studio-x86_64-unknown-linux-gnu.tar.gz`, `mcp-studio-aarch64-unknown-linux-gnu.tar.gz`, `mcp-studio-aarch64-apple-darwin.tar.gz`, `mcp-studio-x86_64-apple-darwin.tar.gz`, `mcp-studio-x86_64-pc-windows-msvc.exe`, or `mcp-studio-x86_64-pc-windows-msvc.zip`).
 2. Verify checksums with `sha256sum -c SHA256SUMS.txt`, extract, and run:
 
 ```sh
@@ -180,10 +180,11 @@ server {
   cargo build --release --locked -p mcp-studio-desktop --features native-webview
   ./target/release/mcp-studio-desktop --data-dir ~/.local/share/mcp-studio --trusted-dir ~/projects
   ```
-- **Per-OS Packaging (`.github/workflows/desktop-release.yml`):**
-  - **Linux (`.deb` / AppImage):** installs `libgtk-3-dev`, `libwebkit2gtk-4.1-dev`, and `libayatana-appindicator3-dev`, packages `mcp-studio-desktop-<target>.deb` via `dpkg-deb`, and emits a portable `MCPStudio.AppDir` tarball ready for `appimagetool`.
-  - **macOS (`.app`):** builds `x86_64-apple-darwin` and `aarch64-apple-darwin` bundles (`MCP Studio.app` with `Info.plist`) archived as `mcp-studio-desktop-<target>-app.tar.gz`.
-  - **Windows (`.exe` / `.msi`):** builds `mcp-studio-desktop.exe` (uses the built-in Edge WebView2 runtime, packaged as `mcp-studio-desktop-x86_64-pc-windows-msvc.zip`; wrap with WiX `candle`/`light` or `cargo-wix` when producing an `.msi` installer).
+- **Per-OS Packaging (`.github/workflows/cd-prerelease.yml` & `.github/workflows/cd-release.yml`):**
+  - **Triggers:** `cd-prerelease.yml` runs on prerelease tags (`v*-pre*`, `v*-prerilis*`, `v*-alpha*`, `v*-beta*`, `v*-rc*`, `prerilis*`, `prerelease*`) and publishes a GitHub Prerelease; `cd-release.yml` runs on stable tags (`v*` excluding prerelease suffixes, `rilis*`, `release*`) and publishes a GitHub Release with `SHA256SUMS.txt`.
+  - **Linux (`.deb` / AppDir / CLI `tar.gz`):** installs `libgtk-3-dev`, `libwebkit2gtk-4.1-dev`, and `libayatana-appindicator3-dev`, packages `mcp-studio-desktop-x86_64-unknown-linux-gnu.deb` via `dpkg-deb`, emits a portable `MCPStudio.AppDir` tarball (`mcp-studio-desktop-x86_64-unknown-linux-gnu-AppDir.tar.gz`), and builds CLI archives for both `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`.
+  - **macOS (`.dmg` / `.app` / CLI `tar.gz`):** builds `x86_64-apple-darwin` and `aarch64-apple-darwin` bundles (`MCP Studio.app` with `Info.plist`) packaged as `mcp-studio-desktop-<target>.dmg` (via `hdiutil`), `mcp-studio-desktop-<target>-app.tar.gz`, and `mcp-studio-<target>.tar.gz`.
+  - **Windows (`.exe` / `.zip`):** builds standalone `mcp-studio-desktop-x86_64-pc-windows-msvc.exe` and `mcp-studio-x86_64-pc-windows-msvc.exe` binaries alongside portable `.zip` bundles (`mcp-studio-desktop-x86_64-pc-windows-msvc.zip` and `mcp-studio-x86_64-pc-windows-msvc.zip`).
 
 ### Encrypted Cross-Machine State Replication (`T-21.2`)
 - Synchronize non-secret workspace configurations, built-in template metadata, and project/global Markdown memories (`FR-10`) across machines using an AEAD-encrypted (`XChaCha20-Poly1305` + `Argon2id` KDF) `ReplicationEnvelope`. Local `master.key`, workspace secrets/tokens, and machine-local `project_dir` paths are **never** included.
