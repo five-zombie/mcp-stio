@@ -1,0 +1,559 @@
+//! Guided workflow orientation (`workflow.status`, D32 / D35 / D41)
+//! and pending-ticket inspection helpers.
+
+use std::path::PathBuf;
+
+use rusqlite::params;
+use serde_json::{Value, json};
+
+use mcp_studio_core::queue::ToolFailure;
+use mcp_studio_core::tickets as domain;
+use mcp_studio_storage::tickets as repo;
+
+use super::ToolRuntime;
+
+impl ToolRuntime {
+    pub(super) fn collect_pending_tickets_json(&self, workspace_id: &str) -> Vec<Value> {
+        let conn = mcp_studio_core::lock(&self.db);
+        repo::list_tickets(conn.conn(), workspace_id, Some("pending"))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|t| {
+                json!({
+                    "ticket_id": t.id,
+                    "reason": if t.pending_reason.is_empty() { "pending" } else { t.pending_reason.as_str() },
+                })
+            })
+            .collect()
+    }
+
+    /// Read-only guided workflow orientation (`workflow.status`, D32 / D35):
+    /// inspects `.knowledges/` Tier 1-3 completeness, active Plans, Tickets, and the calling
+    /// session's Dashboard delegations (`lead_planner` vs `worker`) so agents know whether
+    /// to plan, claim, code, or wait.
+    pub(super) fn handle_workflow_status(
+        &self,
+        workspace_id: &str,
+        session_id: Option<&str>,
+    ) -> Result<Value, ToolFailure> {
+        let (
+            proj_dir,
+            knowledge_dir,
+            require_approval,
+            plans,
+            tickets,
+            deps_not_done,
+            sess_rec,
+            user_profile,
+            changes_since_audit,
+            profiling_skipped,
+            user_profile_skipped,
+        ) = {
+            let conn = mcp_studio_core::lock(&self.db);
+            let ws = mcp_studio_storage::workspaces::get(conn.conn(), workspace_id)
+                .map_err(|e| ToolFailure::new("db_error", e.to_string()))?
+                .ok_or_else(|| ToolFailure::new("not_found", "workspace not found"))?;
+            let dir = if ws.project_dir.trim().is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(&ws.project_dir))
+            };
+            let kdir = crate::knowledges::effective_knowledge_dir(&ws.knowledge_dir);
+            let plans =
+                mcp_studio_storage::plans::list_plans(conn.conn(), workspace_id, None, None)
+                    .unwrap_or_default();
+            let tickets = repo::list_tickets(conn.conn(), workspace_id, None).unwrap_or_default();
+            let mut blocked_by_dep = std::collections::HashSet::new();
+            if let Ok(mut stmt) = conn.conn().prepare(
+                "SELECT d.ticket_id
+                 FROM ticket_dependencies d
+                 JOIN tickets t2 ON t2.workspace_id = d.workspace_id AND t2.id = d.depends_on_id
+                 WHERE d.workspace_id = ?1 AND t2.state != 'done'",
+            ) && let Ok(rows) = stmt.query_map(params![workspace_id], |r| r.get::<_, String>(0))
+            {
+                for tid in rows.flatten() {
+                    blocked_by_dep.insert(tid);
+                }
+            }
+            let sess_rec = session_id.and_then(|sid| {
+                mcp_studio_storage::mcp_sessions::get_session(conn.conn(), workspace_id, sid)
+                    .ok()
+                    .flatten()
+            });
+            let user_profile = mcp_studio_storage::profile::get_user_profile(conn.conn())
+                .ok()
+                .flatten();
+            let changes_since_audit =
+                mcp_studio_storage::profile::get_workspace_audit_changes(conn.conn(), workspace_id)
+                    .unwrap_or(0);
+            let profiling_skipped = mcp_studio_storage::profile::is_workspace_profiling_skipped(
+                conn.conn(),
+                workspace_id,
+            )
+            .unwrap_or(false);
+            let user_profile_skipped =
+                mcp_studio_storage::profile::is_user_profile_skipped(conn.conn()).unwrap_or(false);
+            (
+                dir,
+                kdir,
+                ws.require_plan_approval,
+                plans,
+                tickets,
+                blocked_by_dep,
+                sess_rec,
+                user_profile,
+                changes_since_audit,
+                profiling_skipped,
+                user_profile_skipped,
+            )
+        };
+
+        let can_write_knowledge = if session_id.is_some() {
+            sess_rec
+                .as_ref()
+                .is_some_and(|s| s.knowledge_write_delegated)
+        } else {
+            true
+        };
+        let can_manage_tickets = if session_id.is_some() {
+            sess_rec.as_ref().is_some_and(|s| s.ticket_create_delegated)
+        } else {
+            true
+        };
+        let role_name = if can_manage_tickets {
+            "lead_planner"
+        } else {
+            "worker"
+        };
+
+        let tier_report = proj_dir
+            .as_deref()
+            .map(|d| crate::knowledges::inspect_knowledge_tiers_in(d, &knowledge_dir));
+        let tier1_ready = tier_report.as_ref().is_some_and(|r| r.tier1_ready);
+        let project_profile = proj_dir.as_deref().and_then(|d| {
+            crate::knowledges::read_project_profile_in(d, &knowledge_dir)
+                .ok()
+                .flatten()
+        });
+        let user_profile_ready = user_profile.is_some();
+        let project_profile_ready = project_profile.is_some();
+        let is_brownfield = proj_dir
+            .as_deref()
+            .is_some_and(|d| crate::knowledges::is_brownfield_project_in(d, &knowledge_dir));
+        let project_mode = if is_brownfield {
+            "brownfield"
+        } else {
+            "greenfield"
+        };
+        // Fresh (greenfield): project profiling is MANDATORY; user profiling is optional with explicit confirmation.
+        // Existing (brownfield): project profiling is required (study .knowledges/ -> ask permission to read sources -> confirm draft >= 80% confidence) unless explicitly skipped.
+        let user_profiling_required =
+            !is_brownfield && !user_profile_ready && !user_profile_skipped;
+        let project_profiling_required = if is_brownfield {
+            !project_profile_ready && !profiling_skipped
+        } else {
+            !project_profile_ready
+        };
+        let profiling_required = user_profiling_required || project_profiling_required;
+        let audit_due = project_profile
+            .as_ref()
+            .is_some_and(|p| p.audit_cadence.is_due(changes_since_audit, p.audit_every_n));
+        let compact_digest = mcp_studio_core::profile::build_compact_constitution_digest(
+            user_profile.as_ref(),
+            project_profile.as_ref(),
+            audit_due,
+        );
+
+        let mut ready_to_claim = Vec::new();
+        let mut my_priority_tickets = Vec::new();
+        let mut requested_tickets = Vec::new();
+        let mut emergency_tickets = Vec::new();
+        let mut in_progress = Vec::new();
+        let mut blocked = Vec::new();
+        let mut pending = Vec::new();
+        let mut my_active_tickets = Vec::new();
+        let mut review_or_done_count = 0usize;
+
+        for t in &tickets {
+            let summary = json!({
+                "id": t.id,
+                "plan_id": t.plan_id,
+                "milestone": if t.milestone.is_empty() { None } else { Some(t.milestone.as_str()) },
+                "title": t.title,
+                "ticket_type": t.ticket_type,
+                "state": t.state,
+                "request_urgency": t.request_urgency,
+                "created_by_session_id": t.created_by_session_id,
+                "emergency_at": t.emergency_at,
+                "files": repo::parse_ticket_files(&t.files_json),
+            });
+            if let Some(sid) = session_id
+                && t.mcp_session_id.as_deref() == Some(sid)
+                && matches!(t.state.as_str(), "claimed" | "in_progress" | "unfinished")
+            {
+                my_active_tickets.push(summary.clone());
+            }
+            match t.state.as_str() {
+                "requested" => {
+                    requested_tickets.push(summary);
+                }
+                "emergency" => {
+                    emergency_tickets.push(summary.clone());
+                    if session_id.is_some() && t.created_by_session_id.as_deref() == session_id {
+                        my_priority_tickets.push(summary);
+                    }
+                }
+                "open" => {
+                    if deps_not_done.contains(&t.id) {
+                        blocked.push(summary);
+                    } else if let Some(ref creator_sid) = t.created_by_session_id {
+                        if session_id == Some(creator_sid.as_str()) {
+                            my_priority_tickets.push(summary.clone());
+                            ready_to_claim.push(summary);
+                        }
+                    } else {
+                        ready_to_claim.push(summary);
+                    }
+                }
+                "claimed" | "in_progress" | "unfinished" => in_progress.push(summary),
+                "blocked" => blocked.push(summary),
+                "pending" => pending.push(summary),
+                "review" | "done" => review_or_done_count += 1,
+                _ => {}
+            }
+        }
+        // Sort requested tickets so `emergency` urgency appears first for Lead Planner review.
+        requested_tickets.sort_by_key(|v| {
+            if v["request_urgency"].as_str() == Some("emergency") {
+                0
+            } else {
+                1
+            }
+        });
+
+        let draft_plans = plans.iter().filter(|p| p.status == "draft").count();
+        let ready_plans = plans.iter().filter(|p| p.status == "ready").count();
+        let promoted_plans = plans.iter().filter(|p| p.status == "promoted").count();
+        let active_plans_json: Vec<Value> = plans
+            .iter()
+            .filter(|p| matches!(p.status.as_str(), "draft" | "ready" | "promoted"))
+            .map(|p| {
+                let drafts = mcp_studio_storage::plans::parse_draft_tickets(&p.draft_tickets_json);
+                json!({
+                    "plan_id": p.id,
+                    "title": p.title,
+                    "kind": p.kind,
+                    "status": p.status,
+                    "draft_ticket_count": drafts.len(),
+                    "approved": p.approved_at.is_some(),
+                })
+            })
+            .collect();
+
+        let (current_stage, action_mode, next_tool, next_reason, poll_after_ms) =
+            if can_manage_tickets && !requested_tickets.is_empty() {
+                let first_id = requested_tickets[0]["id"].as_str().unwrap_or("");
+                let urg = requested_tickets[0]["request_urgency"]
+                    .as_str()
+                    .unwrap_or("normal");
+                (
+                    "execution",
+                    "review_request",
+                    "ticket.approve_request",
+                    format!(
+                        "Worker bugfix request '{first_id}' (urgency='{urg}') awaits Lead Planner review. Inspect via ticket.read and call ticket.approve_request or ticket.reject_request before creating new plans/tickets."
+                    ),
+                    Value::Null,
+                )
+            } else if !my_priority_tickets.is_empty() {
+                let first_id = my_priority_tickets[0]["id"].as_str().unwrap_or("");
+                let first_state = my_priority_tickets[0]["state"].as_str().unwrap_or("");
+                (
+                    "execution",
+                    "claim",
+                    "ticket.claim",
+                    format!(
+                        "Your requested/emergency bugfix ticket '{first_id}' (state='{first_state}') is ready for you to claim and must be completed by your session. Call ticket.claim immediately."
+                    ),
+                    Value::Null,
+                )
+            } else if !my_active_tickets.is_empty() {
+                let first_id = my_active_tickets[0]["id"].as_str().unwrap_or("");
+                let first_state = my_active_tickets[0]["state"].as_str().unwrap_or("");
+                if first_state == "claimed" {
+                    (
+                        "execution",
+                        "code",
+                        "ticket.update",
+                        format!(
+                            "You already hold claimed ticket '{first_id}'. Coding is unlocked: call ticket.update(ticket_id='{first_id}', state='in_progress'), then open its manifest files with buffer.open(expires_in_ms<=180000), edit via symbol.*/buffer.patch, check with ticket.check, commit with buffer.commit, and finish review -> done."
+                        ),
+                        Value::Null,
+                    )
+                } else {
+                    (
+                        "execution",
+                        "code",
+                        "buffer.open",
+                        format!(
+                            "You already hold active ticket '{first_id}' (state='{first_state}'). Continue editing its manifest files via buffer.open -> symbol.*/buffer.patch -> ticket.check -> buffer.commit -> ticket.update(review -> done)."
+                        ),
+                        Value::Null,
+                    )
+                }
+            } else if !ready_to_claim.is_empty() {
+                let first_id = ready_to_claim[0]["id"].as_str().unwrap_or("");
+                (
+                    "execution",
+                    "claim",
+                    "ticket.claim",
+                    format!(
+                        "Ticket '{first_id}' is open and unblocked; call ticket.claim immediately instead of creating duplicate tickets, then start coding."
+                    ),
+                    Value::Null,
+                )
+            } else if !can_manage_tickets {
+                (
+                if profiling_required { "profile_onboarding" } else if !tier1_ready { "bootstrap_knowledge" } else if !in_progress.is_empty() || !pending.is_empty() { "execution" } else { "planning" },
+                "wait",
+                "workflow.status",
+                "Your session is a 'worker' (ticket.create delegation is OFF in Dashboard -> Connected Sessions) and no open tickets are ready to claim yet. WAIT and poll workflow.status (or ticket.list) every ~15s until the Lead Planner or Operator creates/promotes tickets — do NOT call ticket.create or plan.create (will return 403 ticket_create_not_delegated).".to_string(),
+                json!(15_000),
+            )
+            } else if profiling_required {
+                let (tool_name, reason) = if user_profiling_required && project_profiling_required {
+                    (
+                        "profile.set_user",
+                        format!(
+                            "Fresh (greenfield) workspace: Global User Profile and Tier 0 {knowledge_dir}/project-profile.md are missing (planning/knowledge tools are hard-blocked). Project profiling is MANDATORY for fresh projects (must reach >= 80% shared definition confidence and explicit user_confirmed=true). Global User Profile is optional only if the user confirms 'yes, skip user-profiling'. Act as a gatekeeper: interview ONE question at a time (prompt 'mcp-studio-profile-onboarding'), clarify vague/contradictory answers, confirm the summary, then save via profile.set_user + profile.set_project."
+                        ),
+                    )
+                } else if user_profiling_required {
+                    (
+                        "profile.set_user",
+                        "Fresh (greenfield) workspace: Global User Profile is missing (blocked until completed or explicitly confirmed skipped). Interview the user ONE question at a time as a gatekeeper, clarify vague or contradictory preferences, confirm the summary, then call profile.set_user. If the user asks to skip, ask them to press or type 'yes, skip user-profiling' BEFORE calling profile.skip(scope='user', confirmation='yes, skip user-profiling').".to_string(),
+                    )
+                } else if is_brownfield {
+                    (
+                        "profile.set_project",
+                        format!(
+                            "Existing (brownfield) workspace: Tier 0 {knowledge_dir}/project-profile.md is missing (planning/knowledge tools are blocked until aligned). Follow the brownfield profiling protocol: (1) inspect {knowledge_dir}/ if present via knowledge.list/knowledge.read; (2) ask the user's permission to inspect source files (file.list, file.read, code.grep, symbol.*) to verify project profiling accurately; (3) present the draft project profile AND ask the user about any missing/unclear items; (4) save via profile.set_project(user_confirmed=true, confidence_score>=80) ONLY once shared definition confidence is >= 80% and the user confirms."
+                        ),
+                    )
+                } else {
+                    (
+                        "profile.set_project",
+                        format!(
+                            "Fresh (greenfield) workspace: Tier 0 {knowledge_dir}/project-profile.md is MANDATORY and cannot be skipped. Run the project onboarding interview ONE question at a time as a gatekeeper, challenge ambiguities, present the summary for confirmation, and call profile.set_project(user_confirmed=true, confidence_score>=80) once shared definition confidence is >= 80%."
+                        ),
+                    )
+                };
+                (
+                    "profile_onboarding",
+                    "onboard_profile",
+                    tool_name,
+                    reason,
+                    Value::Null,
+                )
+            } else if !tier1_ready {
+                (
+                    "bootstrap_knowledge",
+                    "bootstrap",
+                    "knowledge.scaffold",
+                    if can_write_knowledge {
+                        if is_brownfield {
+                            format!(
+                                "Brownfield workspace: audit the existing codebase for the requested feature/task and write {knowledge_dir}/ docs first (docs/ for technical docs, features/{{feature_name}}_prd.md, features/{{feature_name}}_plan.md, and {knowledge_dir}/roadmap.md) via knowledge.scaffold / knowledge.write before creating tickets."
+                            )
+                        } else {
+                            format!(
+                                "{knowledge_dir}/ foundation docs are missing. Run knowledge.scaffold (creates docs/architecture.md, {knowledge_dir}/roadmap.md, and features/{{feature_name}}_{{prd,plan}}.md) or knowledge.write before creating plans or tickets."
+                            )
+                        }
+                    } else {
+                        format!(
+                            "{knowledge_dir}/ foundation docs are missing, and your session lacks knowledge.write delegation. Ask the operator to enable Delegate knowledge.write in Dashboard -> Connected Sessions, then write {knowledge_dir}/ docs before creating tickets."
+                        )
+                    },
+                    Value::Null,
+                )
+            } else if let Some(p) = plans.iter().find(|p| p.status == "ready") {
+                if require_approval && p.approved_at.is_none() {
+                    (
+                        "planning",
+                        "wait",
+                        "plan.read",
+                        format!(
+                            "Plan '{}' is ready but awaiting operator approval in the Dashboard before plan.promote.",
+                            p.id
+                        ),
+                        json!(15_000),
+                    )
+                } else {
+                    (
+                        "planning",
+                        "promote",
+                        "plan.promote",
+                        format!(
+                            "Plan '{}' is ready; call plan.promote to materialize all draft_tickets atomically.",
+                            p.id
+                        ),
+                        Value::Null,
+                    )
+                }
+            } else if let Some(p) = plans.iter().find(|p| p.status == "draft") {
+                (
+                    "planning",
+                    "validate",
+                    "plan.validate",
+                    format!(
+                        "Plan '{}' is in draft; run plan.validate to verify manifest & dependencies before promoting.",
+                        p.id
+                    ),
+                    Value::Null,
+                )
+            } else if review_or_done_count > 0 && blocked.is_empty() {
+                (
+                    "review_and_sync",
+                    "plan",
+                    "plan.create",
+                    format!(
+                        "All active tickets are in review/done. Verify with job.start, archive completed tickets via ticket.delete (auto-syncs {knowledge_dir}/), or start the next Plan."
+                    ),
+                    Value::Null,
+                )
+            } else {
+                (
+                    "planning",
+                    "plan",
+                    "plan.create",
+                    format!(
+                        "Foundation {knowledge_dir}/ docs exist and no active tickets/plans are queued. Create a Plan (plan.create) for multi-ticket sprints/milestones, or ticket.create for a single isolated task."
+                    ),
+                    Value::Null,
+                )
+            };
+
+        let knowledge_json = match tier_report {
+            Some(r) => json!({
+                "project_profile_ready": r.project_profile_ready,
+                "tier1_ready": r.tier1_ready,
+                "tier1_present": r.tier1_present,
+                "tier1_missing": r.tier1_missing,
+                "tier2_features": r.tier2_features,
+                "tier3_roadmap": r.tier3_roadmap,
+                "missing_recommended": r.missing_recommended,
+            }),
+            None => json!({
+                "project_profile_ready": false,
+                "tier1_ready": false,
+                "tier1_present": [],
+                "tier1_missing": [format!("{knowledge_dir}/docs/architecture.md")],
+                "tier2_features": [],
+                "tier3_roadmap": [],
+                "missing_recommended": ["workspace project_dir is not configured"],
+            }),
+        };
+
+        let active_profile_json = json!({
+            "project_mode": project_mode,
+            "profiling_skipped": profiling_skipped,
+            "user_profile_skipped": user_profile_skipped,
+            "profiling_required": profiling_required,
+            "user_profiling_required": user_profiling_required,
+            "project_profiling_required": project_profiling_required,
+            "user_profile_ready": user_profile_ready,
+            "project_profile_ready": project_profile_ready,
+            "user_profile": user_profile,
+            "project_profile": project_profile,
+            "compact_digest": compact_digest,
+            "audit_cadence": project_profile.as_ref().map(|p| p.audit_cadence.as_str()),
+            "changes_since_audit": changes_since_audit,
+            "audit_due": audit_due,
+            "audit_skills": project_profile.as_ref().map(|p| p.audit_skills.clone()).unwrap_or_default(),
+            "dod": project_profile.as_ref().map(|p| json!({
+                "preset": p.dod_preset.as_str(),
+                "items": p.dod_items,
+            })),
+        });
+
+        Ok(json!({
+            "workspace_id": workspace_id,
+            "knowledge_dir": knowledge_dir,
+            "current_stage": current_stage,
+            "knl_view_detected": crate::knowledges::is_knl_view_installed(),
+            "require_plan_approval": require_approval,
+            "active_profile": active_profile_json,
+            "session_role": {
+                "session_id": session_id,
+                "alias": sess_rec.as_ref().map(|s| s.alias.as_str()).filter(|a| !a.is_empty()),
+                "role": role_name,
+                "can_manage_tickets": can_manage_tickets,
+                "can_write_knowledge": can_write_knowledge,
+                "my_active_tickets": my_active_tickets,
+            },
+            "knowledge": knowledge_json,
+            "plans": {
+                "draft": draft_plans,
+                "ready": ready_plans,
+                "promoted": promoted_plans,
+                "active": active_plans_json,
+            },
+            "tickets": {
+                "ready_to_claim": ready_to_claim,
+                "requested": requested_tickets,
+                "emergency": emergency_tickets,
+                "my_priority": my_priority_tickets,
+                "in_progress": in_progress,
+                "blocked": blocked,
+                "pending": pending,
+            },
+            "next_recommended_action": {
+                "mode": action_mode,
+                "tool": next_tool,
+                "reason": next_reason,
+                "poll_after_ms": poll_after_ms,
+                "rules": [
+                    "Call workflow.status first to inspect session_role and active stage.",
+                    "Worker sessions (can_manage_tickets=false) MUST wait and poll workflow.status when ready_to_claim is empty; never call ticket.create or plan.create without Dashboard delegation.",
+                    "If a worker discovers a concrete bug outside active ticket scope, submit ticket.request (bugfix, reason, knowledge_refs, files, urgency='normal'|'emergency'; emergency max 5 active/session, 1-minute auto-escalation).",
+                    format!("Do not create tickets before relevant {knowledge_dir}/ docs exist (Tier 1 -> Tier 2 -> Tier 3)."),
+                    "Use plan.create -> plan.validate -> plan.promote for multi-ticket sprints or milestones (>= 2 tickets); use ticket.create only for 1 isolated task.",
+                    "If ready_to_claim or my_priority is non-empty, call ticket.claim instead of creating duplicate tickets."
+                ]
+            },
+            "ticket_creation_rules": {
+                "requires_session_delegation": true,
+                "requires_knowledges_first": true,
+                "required_fields": ["session_id", "title", "ticket_type", "knowledge_refs", "files"],
+                "files_item_schema": {
+                    "op": "create | update | delete",
+                    "path": format!("relative/path (never {knowledge_dir}/)"),
+                    "symbol": "optional_symbol"
+                },
+                "batch_vs_single": "Use plan.create -> plan.validate -> plan.promote for >= 2 tickets; use ticket.create only for 1 isolated task."
+            },
+            "coding_lifecycle": {
+                "coding_allowed_now": !my_active_tickets.is_empty(),
+                "hard_gate": "NEVER edit or create source files before ticket.claim succeeds for your session_id. Read-only exploration (file.list, file.read, code.grep, symbol.*) is always allowed.",
+                "virtual_buffer_default_ttl_ms": domain::DEFAULT_VIRTUAL_SESSION_TTL_MS,
+                "virtual_buffer_max_ttl_ms": domain::MAX_VIRTUAL_SESSION_TTL_MS,
+                "steps": [
+                    "1. ticket.claim(ticket_id)",
+                    "2. ticket.update(ticket_id, state='in_progress')",
+                    "3. buffer.open(ticket_id, path) // optional expires_in_ms (default 10m, max 30m, auto-renews)",
+                    "4. symbol.replace/insert/rename/delete or buffer.patch",
+                    "5. ticket.check()",
+                    "6. buffer.commit(ticket_id)",
+                    "7. ticket.update(ticket_id, state='review') -> ticket.update(ticket_id, state='done')"
+                ],
+                "builtin_skills": [
+                    "mcp-studio-workflow",
+                    "mcp-studio-ticket-rules",
+                    "mcp-studio-coding-loop",
+                    "mcp-studio-worker-sync"
+                ]
+            }
+        }))
+    }
+}
