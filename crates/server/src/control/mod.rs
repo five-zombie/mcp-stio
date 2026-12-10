@@ -781,6 +781,10 @@ pub fn router(state: SharedState) -> Router {
             "/api/v1/workspaces/{id}/sessions/{session_id}/ticket-create",
             axum::routing::patch(crate::tickets_api::workspace_session_set_ticket_create_delegate),
         )
+        .route(
+            "/api/v1/workspaces/{id}/sessions/{session_id}/lsp-exec",
+            axum::routing::patch(crate::tickets_api::workspace_session_set_lsp_exec_delegate),
+        )
         // F20 (T-20.2 / FR-10) — Project & Global Markdown Memories
         .route(
             "/api/v1/workspaces/{id}/memories",

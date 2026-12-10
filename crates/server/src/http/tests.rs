@@ -2548,3 +2548,284 @@ async fn f26_workspace_oauth_routes_enforce_cors_and_options_preflight() {
     let res_reg_ok = app.oneshot(reg_no_orig).await.unwrap();
     assert_eq!(res_reg_ok.status(), StatusCode::CREATED);
 }
+
+#[tokio::test]
+async fn mcp_lsp_exec_requires_session_delegation_across_direct_batch_revoke_and_fallback() {
+    let (state, token) = bearer_state(&["tools:read", "tickets:read"]);
+    state.runtime.start_queue();
+    let ws_id = auth::default_workspace().to_string();
+
+    let proj = std::env::temp_dir().join(format!(
+        "mcp-studio-f27-lsp-http-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(proj.join("scripts")).unwrap();
+    std::fs::write(
+        proj.join("scripts/player.gd"),
+        "class_name Player\nfunc move_unit(delta: float) -> void:\n\tpass\n",
+    )
+    .unwrap();
+
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        mcp_studio_storage::workspaces::update(
+            conn.conn(),
+            &ws_id,
+            &mcp_studio_storage::workspaces::WorkspacePatch {
+                project_dir: Some(proj.to_string_lossy().into_owned()),
+                symbol_source: Some("lsp".into()),
+                ..Default::default()
+            },
+            now_ms(),
+        )
+        .unwrap();
+    }
+
+    let app = mcp_router(state.max_body).with_state(state.clone());
+    let init_res = app
+        .clone()
+        .oneshot(request(Method::POST, "/mcp", Some(&token), None))
+        .await
+        .unwrap();
+    assert_eq!(init_res.status(), StatusCode::OK);
+    let hdr_sid = init_res
+        .headers()
+        .get(mcp::SESSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .to_string();
+
+    let agent_sid = "99999999-2222-4333-8444-555555555555";
+    seed_test_session(&state, agent_sid);
+
+    let call_tool = |id: i64, payload: serde_json::Value| {
+        let app = app.clone();
+        let token = token.clone();
+        let hdr_sid = hdr_sid.clone();
+        async move {
+            app.oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/mcp")
+                    .header("host", HOST)
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header(mcp::SESSION_HEADER, &hdr_sid)
+                    .body(Body::from(
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "method": "tools/call",
+                            "params": payload
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        }
+    };
+
+    // 1. workflow.status reports `lsp_exec_delegated == false` and `can_exec_lsp == false`
+    let wf_before = call_tool(
+        10,
+        serde_json::json!({
+            "name": "workflow.status",
+            "arguments": { "session_id": agent_sid }
+        }),
+    )
+    .await;
+    assert_eq!(wf_before.status(), StatusCode::OK);
+    let wf_before_json: serde_json::Value = serde_json::from_str(
+        json_body(wf_before).await["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(wf_before_json["session_role"]["lsp_exec_delegated"], false);
+    assert_eq!(wf_before_json["session_role"]["can_exec_lsp"], false);
+
+    // 2. Undelegated session rejected 403 `lsp_not_delegated` for direct call and `batch.exec`
+    for (idx, payload) in [
+        serde_json::json!({
+            "name": "symbol.list",
+            "arguments": { "session_id": agent_sid, "path": "scripts/player.gd" }
+        }),
+        serde_json::json!({
+            "name": "batch.exec",
+            "arguments": {
+                "session_id": agent_sid,
+                "steps": [
+                    { "name": "symbol.list", "arguments": { "path": "scripts/player.gd" } }
+                ]
+            }
+        }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let res = call_tool((20 + idx) as i64, payload).await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            json_body(res).await["error"]["data"]["code"],
+            "lsp_not_delegated"
+        );
+    }
+
+    // 3. Grant `lsp_exec` delegation -> workflow.status flips true and calls pass HTTP delegation gate
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        mcp_studio_storage::mcp_sessions::set_lsp_exec_delegate(
+            conn.conn(),
+            &ws_id,
+            agent_sid,
+            true,
+            "user",
+            Some("operator"),
+            now_ms(),
+        )
+        .unwrap()
+        .unwrap();
+    }
+
+    let wf_granted = call_tool(
+        30,
+        serde_json::json!({
+            "name": "workflow.status",
+            "arguments": { "session_id": agent_sid }
+        }),
+    )
+    .await;
+    assert_eq!(wf_granted.status(), StatusCode::OK);
+    let wf_granted_json: serde_json::Value = serde_json::from_str(
+        json_body(wf_granted).await["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(wf_granted_json["session_role"]["lsp_exec_delegated"], true);
+    assert_eq!(wf_granted_json["session_role"]["can_exec_lsp"], true);
+
+    // Delegated session passes the delegation gate; since no GDScript LSP binary is installed,
+    // runtime returns JSON-RPC tool error `ast_error` (not 403 `lsp_not_delegated`).
+    let res_direct_del = call_tool(
+        31,
+        serde_json::json!({
+            "name": "symbol.list",
+            "arguments": { "session_id": agent_sid, "path": "scripts/player.gd" }
+        }),
+    )
+    .await;
+    assert_ne!(res_direct_del.status(), StatusCode::FORBIDDEN);
+    let body_direct_del = json_body(res_direct_del).await;
+    assert_ne!(
+        body_direct_del["error"]["data"]["code"],
+        "lsp_not_delegated"
+    );
+
+    let res_batch_del = call_tool(
+        32,
+        serde_json::json!({
+            "name": "batch.exec",
+            "arguments": {
+                "session_id": agent_sid,
+                "steps": [
+                    { "name": "symbol.list", "arguments": { "path": "scripts/player.gd" } }
+                ]
+            }
+        }),
+    )
+    .await;
+    assert_ne!(res_batch_del.status(), StatusCode::FORBIDDEN);
+    let body_batch_del = json_body(res_batch_del).await;
+    assert_ne!(body_batch_del["error"]["data"]["code"], "lsp_not_delegated");
+
+    // 4. Revoke `lsp_exec` delegation on active session -> immediately blocked again (403)
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        mcp_studio_storage::mcp_sessions::set_lsp_exec_delegate(
+            conn.conn(),
+            &ws_id,
+            agent_sid,
+            false,
+            "user",
+            Some("operator"),
+            now_ms(),
+        )
+        .unwrap()
+        .unwrap();
+    }
+    let res_revoked = call_tool(
+        40,
+        serde_json::json!({
+            "name": "symbol.list",
+            "arguments": { "session_id": agent_sid, "path": "scripts/player.gd" }
+        }),
+    )
+    .await;
+    assert_eq!(res_revoked.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        json_body(res_revoked).await["error"]["data"]["code"],
+        "lsp_not_delegated"
+    );
+
+    let res_batch_revoked = call_tool(
+        41,
+        serde_json::json!({
+            "name": "batch.exec",
+            "arguments": {
+                "session_id": agent_sid,
+                "steps": [
+                    { "name": "symbol.list", "arguments": { "path": "scripts/player.gd" } }
+                ]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(res_batch_revoked.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        json_body(res_batch_revoked).await["error"]["data"]["code"],
+        "lsp_not_delegated"
+    );
+
+    // 5. Switching workspace to `symbol_source = "auto"` allows clean tree-sitter/knl-view fallback
+    //    for undelegated sessions without spawning LSP
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        mcp_studio_storage::workspaces::update(
+            conn.conn(),
+            &ws_id,
+            &mcp_studio_storage::workspaces::WorkspacePatch {
+                symbol_source: Some("auto".into()),
+                ..Default::default()
+            },
+            now_ms(),
+        )
+        .unwrap();
+    }
+    let res_auto = call_tool(
+        50,
+        serde_json::json!({
+            "name": "symbol.list",
+            "arguments": { "session_id": agent_sid, "path": "scripts/player.gd" }
+        }),
+    )
+    .await;
+    assert_eq!(res_auto.status(), StatusCode::OK);
+    let auto_payload: serde_json::Value = serde_json::from_str(
+        json_body(res_auto).await["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(auto_payload["symbols"][0]["name"], "Player");
+    assert_eq!(auto_payload["symbols"][1]["name"], "move_unit");
+    assert_ne!(auto_payload["backend"], "lsp+treesitter");
+
+    std::fs::remove_dir_all(&proj).ok();
+}

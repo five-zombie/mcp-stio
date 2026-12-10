@@ -244,6 +244,7 @@ impl SymbolSource for KnlViewSource {
 #[derive(Debug, Clone)]
 pub struct CompositeSymbolSource {
     mode: SymbolSourceMode,
+    lsp_allowed: bool,
     knl_view: KnlViewSource,
     lsp: LspSidecarSource,
     tree_sitter: TreeSitterSource,
@@ -254,6 +255,7 @@ impl CompositeSymbolSource {
         let dir = project_dir.into();
         Self {
             mode,
+            lsp_allowed: true,
             knl_view: KnlViewSource::new(dir.clone()),
             lsp: LspSidecarSource::new(dir),
             tree_sitter: TreeSitterSource::new(),
@@ -300,8 +302,21 @@ impl CompositeSymbolSource {
         self.mode
     }
 
-    /// True when an LSP sidecar binary is available and active for this resolver.
+    /// Control whether executing external LSP sidecar processes is permitted for the caller/session.
+    pub fn with_lsp_allowed(mut self, allowed: bool) -> Self {
+        self.lsp_allowed = allowed;
+        self
+    }
+
+    pub fn is_lsp_allowed(&self) -> bool {
+        self.lsp_allowed
+    }
+
+    /// True when an LSP sidecar binary is permitted for this session, available, and active.
     pub fn is_lsp_active(&self) -> bool {
+        if !self.lsp_allowed {
+            return false;
+        }
         match self.mode {
             SymbolSourceMode::TreeSitter | SymbolSourceMode::External => false,
             SymbolSourceMode::Auto | SymbolSourceMode::Lsp => self.lsp.is_installed(),
@@ -323,6 +338,14 @@ impl CompositeSymbolSource {
         source: &str,
         wait_budget: std::time::Duration,
     ) -> Result<Vec<crate::lsp::LspDiagnostic>, AstError> {
+        if !self.lsp_allowed {
+            return match self.mode {
+                SymbolSourceMode::Lsp => Err(AstError::ExternalUnavailable(
+                    "LSP execution is not delegated for this session".to_string(),
+                )),
+                _ => Ok(Vec::new()),
+            };
+        }
         match self.mode {
             SymbolSourceMode::TreeSitter | SymbolSourceMode::External => Ok(Vec::new()),
             SymbolSourceMode::Lsp => self.lsp.check_overlay_diagnostics(source, wait_budget),
@@ -376,7 +399,8 @@ impl CompositeSymbolSource {
     where
         F: Fn(&dyn SymbolSource) -> Result<T, AstError>,
     {
-        if self.lsp.is_installed()
+        if self.lsp_allowed
+            && self.lsp.is_installed()
             && let Ok(res) = op(&self.lsp)
         {
             return Ok(res);
@@ -392,6 +416,11 @@ impl CompositeSymbolSource {
 
 impl SymbolSource for CompositeSymbolSource {
     fn list_symbols(&self, source: &str) -> Result<Vec<Symbol>, AstError> {
+        if !self.lsp_allowed && matches!(self.mode, SymbolSourceMode::Lsp) {
+            return Err(AstError::ExternalUnavailable(
+                "LSP execution is not delegated for this session".to_string(),
+            ));
+        }
         match self.mode {
             SymbolSourceMode::TreeSitter => self.tree_sitter.list_symbols(source),
             SymbolSourceMode::External => self.knl_view.list_symbols(source),
@@ -401,6 +430,11 @@ impl SymbolSource for CompositeSymbolSource {
     }
 
     fn find_definition(&self, source: &str, name: &str) -> Result<Option<Symbol>, AstError> {
+        if !self.lsp_allowed && matches!(self.mode, SymbolSourceMode::Lsp) {
+            return Err(AstError::ExternalUnavailable(
+                "LSP execution is not delegated for this session".to_string(),
+            ));
+        }
         match self.mode {
             SymbolSourceMode::TreeSitter => self.tree_sitter.find_definition(source, name),
             SymbolSourceMode::External => self.knl_view.find_definition(source, name),
@@ -410,6 +444,11 @@ impl SymbolSource for CompositeSymbolSource {
     }
 
     fn find_references(&self, source: &str, name: &str) -> Result<Vec<Reference>, AstError> {
+        if !self.lsp_allowed && matches!(self.mode, SymbolSourceMode::Lsp) {
+            return Err(AstError::ExternalUnavailable(
+                "LSP execution is not delegated for this session".to_string(),
+            ));
+        }
         match self.mode {
             SymbolSourceMode::TreeSitter => self.tree_sitter.find_references(source, name),
             SymbolSourceMode::External => self.knl_view.find_references(source, name),
@@ -419,6 +458,11 @@ impl SymbolSource for CompositeSymbolSource {
     }
 
     fn enclosing_symbol(&self, source: &str, offset: usize) -> Result<Option<Symbol>, AstError> {
+        if !self.lsp_allowed && matches!(self.mode, SymbolSourceMode::Lsp) {
+            return Err(AstError::ExternalUnavailable(
+                "LSP execution is not delegated for this session".to_string(),
+            ));
+        }
         match self.mode {
             SymbolSourceMode::TreeSitter => self.tree_sitter.enclosing_symbol(source, offset),
             SymbolSourceMode::External => self.knl_view.enclosing_symbol(source, offset),
@@ -428,6 +472,11 @@ impl SymbolSource for CompositeSymbolSource {
     }
 
     fn ast_boundaries(&self, source: &str) -> Result<Vec<Range>, AstError> {
+        if !self.lsp_allowed && matches!(self.mode, SymbolSourceMode::Lsp) {
+            return Err(AstError::ExternalUnavailable(
+                "LSP execution is not delegated for this session".to_string(),
+            ));
+        }
         match self.mode {
             SymbolSourceMode::TreeSitter => self.tree_sitter.ast_boundaries(source),
             SymbolSourceMode::External => self.knl_view.ast_boundaries(source),
@@ -562,5 +611,55 @@ mod tests {
         assert_eq!(parsed.inbound.len(), 1);
         assert_eq!(parsed.inbound[0].id, "crates/server/src/http.rs");
         assert_eq!(parsed.outbound.len(), 1);
+    }
+
+    #[test]
+    fn lsp_disallowed_blocks_strict_lsp_mode_and_falls_back_in_auto_mode() {
+        let strict = CompositeSymbolSource::new(SymbolSourceMode::Lsp, ".")
+            .with_lsp_allowed(false)
+            .with_file_path("src/lib.rs");
+        assert!(!strict.is_lsp_allowed());
+        assert!(!strict.is_lsp_active());
+        assert_eq!(strict.active_backend_label(), "treesitter");
+
+        let err = strict.list_symbols(SAMPLE_RUST).unwrap_err();
+        assert!(matches!(err, AstError::ExternalUnavailable(ref m) if m.contains("not delegated")));
+        let err_def = strict.find_definition(SAMPLE_RUST, "greet").unwrap_err();
+        assert!(
+            matches!(err_def, AstError::ExternalUnavailable(ref m) if m.contains("not delegated"))
+        );
+        let err_refs = strict.find_references(SAMPLE_RUST, "greet").unwrap_err();
+        assert!(
+            matches!(err_refs, AstError::ExternalUnavailable(ref m) if m.contains("not delegated"))
+        );
+        let err_enc = strict.enclosing_symbol(SAMPLE_RUST, 0).unwrap_err();
+        assert!(
+            matches!(err_enc, AstError::ExternalUnavailable(ref m) if m.contains("not delegated"))
+        );
+        let err_bounds = strict.ast_boundaries(SAMPLE_RUST).unwrap_err();
+        assert!(
+            matches!(err_bounds, AstError::ExternalUnavailable(ref m) if m.contains("not delegated"))
+        );
+        let err_diag = strict
+            .check_overlay_diagnostics(SAMPLE_RUST, std::time::Duration::from_millis(10))
+            .unwrap_err();
+        assert!(
+            matches!(err_diag, AstError::ExternalUnavailable(ref m) if m.contains("not delegated"))
+        );
+
+        let auto = CompositeSymbolSource::new(SymbolSourceMode::Auto, ".")
+            .with_lsp_allowed(false)
+            .with_knl_view_binary("/nonexistent-bin-dir/knl-view-missing")
+            .with_file_path("src/lib.rs");
+        assert!(!auto.is_lsp_active());
+        assert_eq!(auto.active_backend_label(), "treesitter");
+        let syms = auto.list_symbols(SAMPLE_RUST).unwrap();
+        assert_eq!(syms.len(), 2);
+        assert_eq!(syms[0].name, "greet");
+        assert!(
+            auto.check_overlay_diagnostics(SAMPLE_RUST, std::time::Duration::from_millis(10))
+                .unwrap()
+                .is_empty()
+        );
     }
 }

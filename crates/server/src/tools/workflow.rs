@@ -120,6 +120,11 @@ impl ToolRuntime {
         } else {
             true
         };
+        let lsp_exec_delegated = if session_id.is_some() {
+            sess_rec.as_ref().is_some_and(|s| s.lsp_exec_delegated)
+        } else {
+            false
+        };
         let role_name = if can_manage_tickets {
             "lead_planner"
         } else {
@@ -490,6 +495,8 @@ impl ToolRuntime {
                 "role": role_name,
                 "can_manage_tickets": can_manage_tickets,
                 "can_write_knowledge": can_write_knowledge,
+                "lsp_exec_delegated": lsp_exec_delegated,
+                "can_exec_lsp": lsp_exec_delegated,
                 "my_active_tickets": my_active_tickets,
             },
             "knowledge": knowledge_json,

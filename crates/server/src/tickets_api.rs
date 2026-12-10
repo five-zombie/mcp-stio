@@ -550,6 +550,7 @@ pub async fn ticket_approve_request(
             &targets,
             &ignored_paths,
             &ws.symbol_source,
+            false,
             &state.runtime.trusted_dir_projects,
             "approve_request",
         )
@@ -827,6 +828,7 @@ fn session_record_json(s: &mcp_studio_storage::mcp_sessions::McpSessionRecord) -
         "expires_at": s.expires_at,
         "knowledge_write_delegated": s.knowledge_write_delegated,
         "ticket_create_delegated": s.ticket_create_delegated,
+        "lsp_exec_delegated": s.lsp_exec_delegated,
         "active_tickets": s.active_tickets,
     })
 }
@@ -915,6 +917,83 @@ pub async fn workspace_session_rename_alias(
         })?
     };
 
+    state.control.publish_event(
+        "workspace.session_updated",
+        json!({ "workspace_id": ws.id }).to_string(),
+    );
+
+    Ok((
+        StatusCode::OK,
+        Json(json!({ "data": { "session": session_record_json(&updated) } })),
+    )
+        .into_response())
+}
+
+#[derive(Deserialize)]
+pub struct DelegateLspExecBody {
+    pub delegated: bool,
+}
+
+/// `PATCH /api/v1/workspaces/{id}/sessions/{session_id}/lsp-exec` — grant or revoke
+/// per-session LSP execution delegation from Dashboard (CSRF-protected + audited).
+pub async fn workspace_session_set_lsp_exec_delegate(
+    State(state): State<SharedState>,
+    Path((id, session_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<DelegateLspExecBody>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+    let ws = ensure_workspace(&state, &id)?;
+
+    let updated = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let username = mcp_studio_storage::accounts::get_user(conn.conn())
+            .ok()
+            .flatten()
+            .map(|u| u.username)
+            .unwrap_or_else(|| format!("user:{}", auth.user_id));
+        mcp_studio_storage::mcp_sessions::set_lsp_exec_delegate(
+            conn.conn(),
+            &ws.id,
+            &session_id,
+            body.delegated,
+            "user",
+            Some(&username),
+            now,
+        )
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "db_error",
+                "database error",
+            )
+        })?
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "session_not_found",
+                "active agent session not found or expired",
+            )
+        })?
+    };
+
+    state.control.logger.info(
+        "session lsp_exec delegation updated",
+        &[
+            crate::logging::field("workspace_id", &ws.id),
+            crate::logging::field("session_id", &updated.session_key),
+            crate::logging::field(
+                "delegated",
+                if updated.lsp_exec_delegated {
+                    "true"
+                } else {
+                    "false"
+                },
+            ),
+        ],
+    );
     state.control.publish_event(
         "workspace.session_updated",
         json!({ "workspace_id": ws.id }).to_string(),
@@ -1939,6 +2018,7 @@ mod tests {
         );
 
         let revoke_res = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method(Method::PATCH)
@@ -1959,6 +2039,56 @@ mod tests {
         let revoke_body = read_json(revoke_res).await;
         assert_eq!(
             revoke_body["data"]["session"]["ticket_create_delegated"],
+            false
+        );
+
+        // 5. PATCH /sessions/{session_id}/lsp-exec -> grants & revokes LSP delegation + SSE
+        let lsp_grant_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri(format!(
+                        "/api/v1/workspaces/{}/sessions/{}/lsp-exec",
+                        ws.id, sess_key
+                    ))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("{SESSION_COOKIE}={cookie}"))
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::from(json!({ "delegated": true }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(lsp_grant_res.status(), StatusCode::OK);
+        let lsp_grant_body = read_json(lsp_grant_res).await;
+        assert_eq!(
+            lsp_grant_body["data"]["session"]["lsp_exec_delegated"],
+            true
+        );
+
+        let lsp_revoke_res = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri(format!(
+                        "/api/v1/workspaces/{}/sessions/{}/lsp-exec",
+                        ws.id, sess_key
+                    ))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("{SESSION_COOKIE}={cookie}"))
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::from(json!({ "delegated": false }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(lsp_revoke_res.status(), StatusCode::OK);
+        let lsp_revoke_body = read_json(lsp_revoke_res).await;
+        assert_eq!(
+            lsp_revoke_body["data"]["session"]["lsp_exec_delegated"],
             false
         );
 

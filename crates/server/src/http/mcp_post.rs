@@ -618,6 +618,39 @@ pub(super) async fn mcp_post_for(
                         );
                     }
                 }
+                // Per-session delegation gate for LSP execution when workspace uses strict `lsp` mode.
+                let ws_sym_mode = {
+                    let conn = mcp_studio_core::lock(&state.runtime.db);
+                    mcp_studio_storage::workspaces::get(conn.conn(), &principal.workspace_id)
+                        .ok()
+                        .flatten()
+                        .map(|w| w.symbol_source)
+                };
+                if crate::tools::requires_lsp_exec_delegation(name, ws_sym_mode.as_deref()) {
+                    let delegated = if pre_auth_session_id.is_empty() {
+                        false
+                    } else {
+                        let conn = mcp_studio_core::lock(&state.runtime.db);
+                        mcp_studio_storage::mcp_sessions::has_lsp_exec_delegate(
+                            conn.conn(),
+                            &principal.workspace_id,
+                            pre_auth_session_id,
+                            now,
+                        )
+                        .unwrap_or(false)
+                    };
+                    if !delegated {
+                        return apply_response_headers(
+                            auth_denied(AuthDenied {
+                                status: 403,
+                                code: "lsp_not_delegated",
+                                message: "session does not have lsp_exec delegation (required for LSP execution); grant it from the workspace Connected Sessions panel in the dashboard".into(),
+                                challenge: None,
+                            }),
+                            &response_headers,
+                        );
+                    }
+                }
                 // Phase 10 (T-10.3): enforce per-step scope, Policy DSL, knowledge.write delegation & job binary policy on `batch.exec`.
                 if name == "batch.exec"
                     && let Err(d) = check_batch_steps_auth(

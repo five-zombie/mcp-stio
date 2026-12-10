@@ -611,7 +611,8 @@ pub async fn workspaces_delete(
         ));
     }
 
-    // Stop the listener if it is running.
+    // Stop any supervised workspace commands and the listener if running.
+    state.runtime.commands.stop_workspace(&ws.id).await;
     state.control.supervisor.stop(&state, &ws.id, now).await;
 
     {

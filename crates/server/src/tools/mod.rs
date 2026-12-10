@@ -1288,6 +1288,16 @@ impl ToolRuntime {
         if requires_ticket_create_delegation(tool) {
             self.require_ticket_create_delegation(workspace_id, session_id, now)?;
         }
+        let ws_sym_mode = {
+            let conn = mcp_studio_core::lock(&self.db);
+            mcp_studio_storage::workspaces::get(conn.conn(), workspace_id)
+                .ok()
+                .flatten()
+                .map(|w| w.symbol_source)
+        };
+        if requires_lsp_exec_delegation(tool, ws_sym_mode.as_deref()) {
+            self.require_lsp_exec_delegation(workspace_id, session_id, now)?;
+        }
 
         if matches!(
             tool,
@@ -1345,7 +1355,7 @@ impl ToolRuntime {
                 return self.handle_code_grep(workspace_id, args);
             }
             "symbol.list" | "symbol.find" | "symbol.references" => {
-                return self.handle_symbol_query(workspace_id, tool, args);
+                return self.handle_symbol_query(workspace_id, tool, session_id, args);
             }
             "symbol.replace" | "symbol.insert" | "symbol.rename" | "symbol.delete" => {
                 return self.handle_symbol_op(workspace_id, tool, agent_id, session_id, args, now);
@@ -1368,7 +1378,7 @@ impl ToolRuntime {
             }
             "plan.create" | "plan.update" | "plan.list" | "plan.read" | "plan.validate"
             | "plan.promote" => {
-                return self.handle_plan_tool(workspace_id, tool, agent_id, args, now);
+                return self.handle_plan_tool(workspace_id, tool, agent_id, session_id, args, now);
             }
             "knowledge.list" | "knowledge.read" | "knowledge.write" | "knowledge.scaffold" => {
                 return self.handle_knowledge_tool(workspace_id, tool, session_id, args, now);
@@ -1531,6 +1541,7 @@ impl ToolRuntime {
                     let manifest_paths = domain::scope_paths_from_manifest(&targets);
                     let mode = mcp_studio_ast_engine::SymbolSourceMode::parse(&symbol_source_mode)
                         .unwrap_or_default();
+                    let lsp_allowed = can_exec_lsp_conn(conn, workspace_id, session_id, now);
                     use mcp_studio_ast_engine::SymbolSource;
 
                     for target in &targets {
@@ -1581,6 +1592,7 @@ impl ToolRuntime {
                                         mcp_studio_ast_engine::CompositeSymbolSource::new(
                                             mode, dir,
                                         )
+                                        .with_lsp_allowed(lsp_allowed)
                                         .with_file_path(&target.path);
                                     let found =
                                         resolver.find_definition(&src, sym).map_err(|e| {
@@ -2791,7 +2803,74 @@ fn job_snapshot_json(s: &mcp_studio_core::jobs::JobSnapshot, heartbeat: bool) ->
     })
 }
 
+/// True when the tool or workspace mode triggers external LSP sidecar execution.
+pub fn requires_lsp_exec_delegation(tool: &str, symbol_source_mode: Option<&str>) -> bool {
+    symbol_source_mode.is_some_and(|m| m.eq_ignore_ascii_case("lsp"))
+        && matches!(
+            tool,
+            "ticket.create"
+                | "ticket.request"
+                | "ticket.approve_request"
+                | "plan.validate"
+                | "plan.promote"
+                | "buffer.commit"
+                | "symbol.list"
+                | "symbol.find"
+                | "symbol.references"
+                | "symbol.replace"
+                | "symbol.insert_before"
+                | "symbol.insert_after"
+                | "symbol.rename"
+                | "symbol.delete"
+        )
+}
+
+pub(crate) fn can_exec_lsp_conn(
+    conn: &rusqlite::Connection,
+    workspace_id: &str,
+    session_id: Option<&str>,
+    now: i64,
+) -> bool {
+    match session_id {
+        Some(sid) if !sid.trim().is_empty() => {
+            mcp_studio_storage::mcp_sessions::has_lsp_exec_delegate(
+                conn,
+                workspace_id,
+                sid.trim(),
+                now,
+            )
+            .unwrap_or(false)
+        }
+        _ => false,
+    }
+}
+
 impl ToolRuntime {
+    pub fn can_exec_lsp(&self, workspace_id: &str, session_id: Option<&str>, now: i64) -> bool {
+        match session_id {
+            Some(sid) if !sid.trim().is_empty() => {
+                let conn = mcp_studio_core::lock(&self.db);
+                can_exec_lsp_conn(conn.conn(), workspace_id, Some(sid), now)
+            }
+            _ => false,
+        }
+    }
+
+    pub fn require_lsp_exec_delegation(
+        &self,
+        workspace_id: &str,
+        session_id: Option<&str>,
+        now: i64,
+    ) -> Result<(), ToolFailure> {
+        if !self.can_exec_lsp(workspace_id, session_id, now) {
+            return Err(ToolFailure::new(
+                "lsp_not_delegated",
+                "session does not have lsp_exec delegation (required for LSP execution); grant it from the workspace Connected Sessions panel in the dashboard",
+            ));
+        }
+        Ok(())
+    }
+
     fn require_ticket_create_delegation(
         &self,
         workspace_id: &str,
@@ -3225,12 +3304,14 @@ fn fail(e: TicketError) -> ToolFailure {
     }
 }
 
+#[allow(clippy::too_many_arguments)] // manifest validator receives workspace policy + AST context directly
 pub(crate) fn validate_bugfix_manifest_targets(
     proj_dir: Option<&std::path::Path>,
     knowledge_dir: &str,
     targets: &[domain::FileTarget],
     ignored_paths: &[String],
     symbol_source_mode: &str,
+    lsp_allowed: bool,
     trusted_dir_projects: &[PathBuf],
     tool_label: &str,
 ) -> Result<(), ToolFailure> {
@@ -3288,6 +3369,7 @@ pub(crate) fn validate_bugfix_manifest_targets(
                         )
                     })?;
                     let resolver = mcp_studio_ast_engine::CompositeSymbolSource::new(mode, dir)
+                        .with_lsp_allowed(lsp_allowed)
                         .with_file_path(&target.path);
                     let found = resolver
                         .find_definition(&src, sym)
@@ -6205,11 +6287,50 @@ func move_unit(delta: float) -> void:
             .id
         };
 
-        // Strict `symbol_source = "lsp"` returns an explicit error when no GDScript LSP binary is installed
-        let strict_lsp_err = rt
+        // Phase 27 (D44): Strict `symbol_source = "lsp"` rejects undelegated sessions with `lsp_not_delegated`
+        let undelegated_lsp_err = rt
             .call_in_workspace(
                 &ws_id,
                 "agent-1",
+                &json!({ "name": "symbol.list", "arguments": { "path": "scripts/player.gd" } }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(undelegated_lsp_err.code, "lsp_not_delegated");
+
+        // Once a session is explicitly delegated for LSP execution, strict `symbol_source = "lsp"`
+        // reaches the LSP sidecar layer and returns `ast_error` when no GDScript LSP binary is installed
+        let lsp_sid = "15151515-aaaa-4333-8444-555555555555";
+        {
+            let conn = mcp_studio_core::lock(&rt.db);
+            let now = now_ms();
+            mcp_studio_storage::mcp_sessions::upsert_session(
+                conn.conn(),
+                &ws_id,
+                lsp_sid,
+                mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID,
+                Some("agent-1"),
+                "2025-06-18",
+                mcp_studio_storage::mcp_sessions::BODY_UUID_SESSION_IDLE_MS,
+                now,
+            )
+            .unwrap();
+            mcp_studio_storage::mcp_sessions::set_lsp_exec_delegate(
+                conn.conn(),
+                &ws_id,
+                lsp_sid,
+                true,
+                "user",
+                Some("operator"),
+                now,
+            )
+            .unwrap();
+        }
+        let strict_lsp_err = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "agent-1",
+                Some(lsp_sid),
                 &json!({ "name": "symbol.list", "arguments": { "path": "scripts/player.gd" } }),
             )
             .await

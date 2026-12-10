@@ -554,6 +554,7 @@ impl ToolRuntime {
         &self,
         workspace_id: &str,
         tool: &str,
+        session_id: Option<&str>,
         args: &Value,
     ) -> Result<Value, ToolFailure> {
         let rel_path_opt = args
@@ -774,7 +775,9 @@ impl ToolRuntime {
         }
 
         let mode = mcp_studio_ast_engine::SymbolSourceMode::parse(&mode_str).unwrap_or_default();
+        let lsp_allowed = self.can_exec_lsp(workspace_id, session_id, now);
         let resolver = mcp_studio_ast_engine::CompositeSymbolSource::new(mode, &proj_dir)
+            .with_lsp_allowed(lsp_allowed)
             .with_file_path(rel_path);
         let backend = resolver.active_backend_label();
 

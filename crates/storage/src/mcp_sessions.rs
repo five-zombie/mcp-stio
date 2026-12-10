@@ -39,6 +39,7 @@ pub struct McpSessionRecord {
     pub expires_at: i64,
     pub knowledge_write_delegated: bool,
     pub ticket_create_delegated: bool,
+    pub lsp_exec_delegated: bool,
     pub active_tickets: u32,
 }
 
@@ -227,6 +228,12 @@ pub fn get_session(
                       AND d.session_id_hash = s.id_hash
                       AND d.capability = 'ticket_create'
                 ) AS ticket_create_delegated,
+                EXISTS (
+                    SELECT 1 FROM mcp_session_delegations d
+                    WHERE d.workspace_id = s.workspace_id
+                      AND d.session_id_hash = s.id_hash
+                      AND d.capability = 'lsp_exec'
+                ) AS lsp_exec_delegated,
                 (SELECT COUNT(*) FROM tickets t
                  WHERE t.workspace_id = s.workspace_id
                    AND t.mcp_session_id = s.session_key
@@ -305,6 +312,12 @@ pub fn list_active_sessions(
                           AND d.session_id_hash = s.id_hash
                           AND d.capability = 'ticket_create'
                     ) AS ticket_create_delegated,
+                    EXISTS (
+                        SELECT 1 FROM mcp_session_delegations d
+                        WHERE d.workspace_id = s.workspace_id
+                          AND d.session_id_hash = s.id_hash
+                          AND d.capability = 'lsp_exec'
+                    ) AS lsp_exec_delegated,
                     (SELECT COUNT(*) FROM tickets t
                      WHERE t.workspace_id = s.workspace_id
                        AND t.mcp_session_id = s.session_key
@@ -473,6 +486,40 @@ pub fn has_ticket_create_delegate(
     now: i64,
 ) -> Result<bool, DbError> {
     has_capability_delegation(conn, workspace_id, session_key, "ticket_create", now)
+}
+
+/// Grant or revoke per-session LSP execution delegation (`LspSidecarSource` / `LspStdioSession`)
+/// for an active session and write an audit entry.
+pub fn set_lsp_exec_delegate(
+    conn: &Connection,
+    workspace_id: &str,
+    session_key: &str,
+    delegated: bool,
+    actor_type: &str,
+    actor_id: Option<&str>,
+    now: i64,
+) -> Result<Option<McpSessionRecord>, DbError> {
+    set_capability_delegation(
+        conn,
+        workspace_id,
+        session_key,
+        "lsp_exec",
+        "session.lsp_exec_delegate",
+        delegated,
+        actor_type,
+        actor_id,
+        now,
+    )
+}
+
+/// Check whether `(workspace_id, session_key)` is an active session with `lsp_exec` delegation.
+pub fn has_lsp_exec_delegate(
+    conn: &Connection,
+    workspace_id: &str,
+    session_key: &str,
+    now: i64,
+) -> Result<bool, DbError> {
+    has_capability_delegation(conn, workspace_id, session_key, "lsp_exec", now)
 }
 
 /// Count non-expired sessions grouped by `workspace_id` (used in workspace list & detail views).
@@ -700,7 +747,8 @@ fn row_to_session(row: &rusqlite::Row) -> rusqlite::Result<McpSessionRecord> {
         expires_at: row.get(9)?,
         knowledge_write_delegated: row.get::<_, i64>(10)? != 0,
         ticket_create_delegated: row.get::<_, i64>(11)? != 0,
-        active_tickets: row.get::<_, i64>(12)? as u32,
+        lsp_exec_delegated: row.get::<_, i64>(12)? != 0,
+        active_tickets: row.get::<_, i64>(13)? as u32,
     })
 }
 
@@ -879,6 +927,68 @@ mod tests {
         .unwrap();
         assert!(!revoked.ticket_create_delegated);
         assert!(!has_ticket_create_delegate(c, DEFAULT_WORKSPACE, sid, now + 21).unwrap());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn session_lsp_exec_delegation_grant_and_revoke() {
+        let (dir, db) = test_db();
+        let c = db.conn();
+        let now = 60_000;
+        let sid = "880e8400-e29b-41d4-a716-446655440000";
+
+        let s = upsert_session(
+            c,
+            DEFAULT_WORKSPACE,
+            sid,
+            SOURCE_BODY_UUID,
+            Some("agent-lsp"),
+            "2025-06-18",
+            BODY_UUID_SESSION_IDLE_MS,
+            now,
+        )
+        .unwrap();
+        assert!(!s.lsp_exec_delegated);
+        assert!(!has_lsp_exec_delegate(c, DEFAULT_WORKSPACE, sid, now + 1).unwrap());
+
+        let granted = set_lsp_exec_delegate(
+            c,
+            DEFAULT_WORKSPACE,
+            sid,
+            true,
+            "user",
+            Some("operator"),
+            now + 10,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(granted.lsp_exec_delegated);
+        assert!(has_lsp_exec_delegate(c, DEFAULT_WORKSPACE, sid, now + 11).unwrap());
+
+        assert!(
+            !has_lsp_exec_delegate(
+                c,
+                DEFAULT_WORKSPACE,
+                sid,
+                now + BODY_UUID_SESSION_IDLE_MS + 1
+            )
+            .unwrap()
+        );
+
+        let revoked = set_lsp_exec_delegate(
+            c,
+            DEFAULT_WORKSPACE,
+            sid,
+            false,
+            "user",
+            Some("operator"),
+            now + 20,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!revoked.lsp_exec_delegated);
+        assert!(!has_lsp_exec_delegate(c, DEFAULT_WORKSPACE, sid, now + 21).unwrap());
 
         std::fs::remove_dir_all(&dir).ok();
     }

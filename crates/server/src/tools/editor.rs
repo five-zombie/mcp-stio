@@ -1633,9 +1633,11 @@ impl ToolRuntime {
         let diag_resolver = if run_diag_gate {
             let mode = mcp_studio_ast_engine::SymbolSourceMode::parse(&symbol_source_mode)
                 .unwrap_or(mcp_studio_ast_engine::SymbolSourceMode::Auto);
-            Some(mcp_studio_ast_engine::CompositeSymbolSource::new(
-                mode, &proj_dir,
-            ))
+            let lsp_allowed = self.can_exec_lsp(workspace_id, session_id, now);
+            Some(
+                mcp_studio_ast_engine::CompositeSymbolSource::new(mode, &proj_dir)
+                    .with_lsp_allowed(lsp_allowed),
+            )
         } else {
             None
         };

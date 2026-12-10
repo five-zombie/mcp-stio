@@ -35,7 +35,8 @@ Follow this exact sequence every time you connect to an MCP Studio workspace:\n\
 1. **Claim/reuse your session:** Pass `\"session_id\": null` ONLY on your very first `tools/call`. Save the returned `session_id` UUID and pass that exact UUID on every subsequent tool call. Optionally call `session.alias` (e.g. `{\"alias\": \"Planner\"}` or `{\"alias\": \"Coder-1\"}`) so the operator sees your name in the Dashboard.\n\
 2. **Call `workflow.status` immediately:** Inspect `session_role`, `current_stage`, `tickets.ready_to_claim`, and `next_recommended_action`.\n\
    - **`session_role.role == \"lead_planner\"` (`can_manage_tickets: true`):** You are delegated in the Dashboard to create/validate/promote Plans (`plan.*`) and create/freeze/delete Tickets (`ticket.create`, `ticket.freeze`, `ticket.delete`).\n\
-   - **`session_role.role == \"worker\"` (`can_manage_tickets: false`):** You are a coding/execution worker. You CANNOT create, delete, or freeze tickets/plans.\n\n\
+   - **`session_role.role == \"worker\"` (`can_manage_tickets: false`):** You are a coding/execution worker. You CANNOT create, delete, or freeze tickets/plans.\n\
+   - **LSP sidecar execution (`session_role.can_exec_lsp`):** Only sessions delegated with **Delegate LSP** in Dashboard -> Connected Sessions may execute LSP (`lsp_exec_delegated == true`); otherwise LSP execution is denied (`lsp_not_delegated`).\n\n\
 ## Phase 2 — Decide: Start Immediately vs Wait\n\
 - **If `tickets.requested` is non-empty and `session_role.role == \"lead_planner\"`:** Inspect via `ticket.read` and review with `ticket.approve_request` or `ticket.reject_request` first.\n\
 - **Else if `tickets.my_priority` is non-empty:** Call `ticket.claim` on your approved/emergency bugfix ticket immediately.\n\
@@ -1617,6 +1618,51 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
                 json!({ "type": "string", "enum": ["running", "succeeded", "failed", "cancelled", "timed_out"] }),
             )],
             &[],
+        ),
+        "cmd.list" => schema_with(session_prop, vec![], &[]),
+        "cmd.status" => schema_with(
+            session_prop,
+            vec![(
+                "alias",
+                s(
+                    "Registered workspace command alias configured in the Dashboard (e.g. 'dev', 'air', 'build').",
+                ),
+            )],
+            &["alias"],
+        ),
+        "cmd.exec" => schema_with(
+            session_prop,
+            vec![
+                (
+                    "alias",
+                    s(
+                        "Registered workspace command alias configured in the Dashboard (e.g. 'dev', 'air', 'build').",
+                    ),
+                ),
+                (
+                    "restart",
+                    b(
+                        "If true and the alias is already running, cleanly kill its process group and start it again (default false).",
+                    ),
+                ),
+                (
+                    "wait_ms",
+                    i(
+                        "Optional wait window in milliseconds (50..30000) to wait for completion before returning status + output_tail.",
+                    ),
+                ),
+            ],
+            &["alias"],
+        ),
+        "cmd.kill" => schema_with(
+            session_prop,
+            vec![(
+                "alias",
+                s(
+                    "Registered workspace command alias to cleanly stop (terminates entire process group).",
+                ),
+            )],
+            &["alias"],
         ),
         "session.alias" => schema_with(
             session_prop,

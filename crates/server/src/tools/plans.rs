@@ -19,7 +19,9 @@ impl ToolRuntime {
         &self,
         conn: &rusqlite::Connection,
         workspace_id: &str,
+        session_id: Option<&str>,
         plan: &mcp_studio_storage::plans::Plan,
+        now: i64,
     ) -> Result<
         (
             Vec<mcp_studio_core::plans::DraftTicketSpec>,
@@ -102,6 +104,7 @@ impl ToolRuntime {
         let enforce_trusted = !self.trusted_dir_projects.is_empty();
         let mode =
             mcp_studio_ast_engine::SymbolSourceMode::parse(&symbol_source_mode).unwrap_or_default();
+        let lsp_allowed = super::can_exec_lsp_conn(conn, workspace_id, session_id, now);
         use mcp_studio_ast_engine::SymbolSource;
 
         for idx in topo_order {
@@ -233,6 +236,7 @@ impl ToolRuntime {
                                             mcp_studio_ast_engine::CompositeSymbolSource::new(
                                                 mode, dir,
                                             )
+                                            .with_lsp_allowed(lsp_allowed)
                                             .with_file_path(&target.path);
                                         match resolver.find_definition(&src, sym) {
                                             Ok(Some(_)) => {}
@@ -296,6 +300,7 @@ impl ToolRuntime {
         workspace_id: &str,
         tool: &str,
         agent_id: &str,
+        session_id: Option<&str>,
         args: &Value,
         now: i64,
     ) -> Result<Value, ToolFailure> {
@@ -564,7 +569,7 @@ impl ToolRuntime {
                     .map_err(|e| ToolFailure::new("db_error", e.to_string()))?
                     .ok_or_else(|| ToolFailure::new("not_found", "plan not found"))?;
                 let (ordered, _krefs, issues) =
-                    self.validate_plan_readiness(conn, workspace_id, &p)?;
+                    self.validate_plan_readiness(conn, workspace_id, session_id, &p, now)?;
                 let valid = issues.is_empty();
                 let mut status = p.status.clone();
                 if valid && p.status == "draft" {
@@ -597,7 +602,7 @@ impl ToolRuntime {
                     .map_err(|e| ToolFailure::new("db_error", e.to_string()))?
                     .ok_or_else(|| ToolFailure::new("not_found", "plan not found"))?;
                 let (ordered, norm_krefs, issues) =
-                    self.validate_plan_readiness(conn, workspace_id, &p)?;
+                    self.validate_plan_readiness(conn, workspace_id, session_id, &p, now)?;
                 if !issues.is_empty() {
                     return Err(ToolFailure::new(
                         "plan_not_ready",

@@ -439,6 +439,35 @@ pub(super) fn check_batch_steps_auth(
                 });
             }
         }
+        let ws_sym_mode = {
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            mcp_studio_storage::workspaces::get(conn.conn(), &principal.workspace_id)
+                .ok()
+                .flatten()
+                .map(|w| w.symbol_source)
+        };
+        if crate::tools::requires_lsp_exec_delegation(step_name, ws_sym_mode.as_deref()) {
+            let delegated = if effective_session_id.is_empty() {
+                false
+            } else {
+                let conn = mcp_studio_core::lock(&state.runtime.db);
+                mcp_studio_storage::mcp_sessions::has_lsp_exec_delegate(
+                    conn.conn(),
+                    &principal.workspace_id,
+                    effective_session_id,
+                    now,
+                )
+                .unwrap_or(false)
+            };
+            if !delegated {
+                return Err(AuthDenied {
+                    status: 403,
+                    code: "lsp_not_delegated",
+                    message: "session does not have lsp_exec delegation (required for LSP execution); grant it from the workspace Connected Sessions panel in the dashboard".into(),
+                    challenge: None,
+                });
+            }
+        }
         if step_name == "job.start"
             && let Some(prog) = step
                 .get("arguments")

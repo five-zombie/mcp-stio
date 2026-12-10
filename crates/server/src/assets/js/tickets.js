@@ -504,6 +504,12 @@ function renderWsSessions(sessions) {
     ticketBadge.textContent = ticketDelegated ? "ticket.create: Delegated" : "ticket.create: Blocked";
     top.appendChild(ticketBadge);
 
+    const lspDelegated = Boolean(s.lsp_exec_delegated);
+    const lspBadge = document.createElement("span");
+    lspBadge.className = lspDelegated ? "badge badge-emerald" : "badge badge-amber";
+    lspBadge.textContent = lspDelegated ? "lsp.exec: Delegated" : "lsp.exec: Blocked";
+    top.appendChild(lspBadge);
+
     const sub = document.createElement("span");
     sub.className = "muted xs";
     const agent = s.agent_id || "-";
@@ -565,6 +571,31 @@ function renderWsSessions(sessions) {
       }
     });
 
+    const lspDelegateBtn = document.createElement("button");
+    lspDelegateBtn.type = "button";
+    lspDelegateBtn.className = lspDelegated ? "btn btn-danger-soft btn-sm" : "btn btn-emerald btn-sm";
+    lspDelegateBtn.textContent = lspDelegated ? "Revoke LSP" : "Delegate LSP";
+    lspDelegateBtn.addEventListener("click", async () => {
+      if (!currentWs) return;
+      const nextState = !lspDelegated;
+      const res = await api.patch(
+        `/api/v1/workspaces/${currentWs.id}/sessions/${encodeURIComponent(s.session_id)}/lsp-exec`,
+        { delegated: nextState },
+        api.csrf
+      );
+      if (res.ok) {
+        toast(
+          nextState
+            ? `Delegated LSP execution to session ${s.alias || s.session_id}`
+            : `Revoked LSP execution from session ${s.alias || s.session_id}`,
+          true
+        );
+        await loadWsSessions();
+      } else {
+        toast(errMsg(res.data, "Failed to update LSP delegation"), false);
+      }
+    });
+
     const renameForm = document.createElement("form");
     renameForm.className = "scope-cmd-row";
     const input = document.createElement("input");
@@ -594,7 +625,7 @@ function renderWsSessions(sessions) {
       }
     });
 
-    actions.append(delegateBtn, ticketDelegateBtn, renameForm);
+    actions.append(delegateBtn, ticketDelegateBtn, lspDelegateBtn, renameForm);
     li.append(main, actions);
     list.appendChild(li);
   }
