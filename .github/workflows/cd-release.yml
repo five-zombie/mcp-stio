@@ -225,8 +225,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p prebuilt/linux/amd64 prebuilt/linux/arm64
-          tar -xzf artifacts/mcp-studio-linux-amd64.tar.gz -C prebuilt/linux/amd64 mcp-studio
-          tar -xzf artifacts/mcp-studio-linux-arm64.tar.gz -C prebuilt/linux/arm64 mcp-studio
+          tar -xzf artifacts/mcp-studio-linux-amd64.tar.gz -C prebuilt/linux/amd64
+          tar -xzf artifacts/mcp-studio-linux-arm64.tar.gz -C prebuilt/linux/arm64
+          rm -f prebuilt/linux/*/README.md prebuilt/linux/*/operator-guide.md
           chmod 0755 prebuilt/linux/amd64/mcp-studio prebuilt/linux/arm64/mcp-studio
 
       - uses: docker/setup-buildx-action@v3
