@@ -12,10 +12,10 @@ use mcp_studio_core::queue::ToolFailure;
 use super::{ToolRuntime, now_ms, truncate_utf8_chars};
 
 impl ToolRuntime {
-    /// Non-blocking 3-phase workspace symbol index sync (AUD-17):
-    /// 1. Brief DB read of indexed mtimes,
-    /// 2. Disk walk + tree-sitter parsing completely outside the global DB mutex,
-    /// 3. Brief atomic DB write of the computed delta.
+    /// Non-blocking 3-phase workspace symbol index sync governed by `ResourceGovernor` (`AUD-17` + `D48` / `T-29.4`):
+    /// - `L0 Normal`: full directory walk + incremental parse outside DB mutex.
+    /// - `L1 Tight`: skips full directory walk (`allow_full_scan = false`), refreshes only tracked files + cooperative yields.
+    /// - `L2 Contention` / `L3 Critical`: pauses background disk/AST scan and returns current SQLite index stats.
     pub(super) fn sync_workspace_index_nonblocking(
         &self,
         workspace_id: &str,
@@ -23,16 +23,91 @@ impl ToolRuntime {
         ignored: &[String],
         now: i64,
     ) -> Result<mcp_studio_storage::symbol_index::IndexSyncStats, ToolFailure> {
+        if !self.governor.allow_background_work() {
+            let conn = mcp_studio_core::lock(&self.db);
+            let st = mcp_studio_storage::symbol_index::index_stats(conn.conn(), workspace_id)
+                .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
+            return Ok(mcp_studio_storage::symbol_index::IndexSyncStats {
+                files_scanned: 0,
+                files_reindexed: 0,
+                files_removed: 0,
+                indexed_files: st.indexed_files,
+                total_symbols: st.total_symbols,
+                total_references: st.total_references,
+            });
+        }
+        let allow_full_scan = self.governor.allow_full_index_scan();
+        let yield_between_files =
+            self.governor.level() >= mcp_studio_core::resources::PressureLevel::Tight;
         let existing_mtimes = {
             let conn = mcp_studio_core::lock(&self.db);
             mcp_studio_storage::symbol_index::list_indexed_mtimes(conn.conn(), workspace_id)
                 .map_err(|e| ToolFailure::new("db_error", e.to_string()))?
         };
-        let delta = mcp_studio_storage::symbol_index::prepare_workspace_index_delta(
+        let delta = mcp_studio_storage::symbol_index::prepare_workspace_index_delta_cooperative(
             proj_dir,
             ignored,
             &existing_mtimes,
+            allow_full_scan,
+            yield_between_files,
         );
+        let conn = mcp_studio_core::lock(&self.db);
+        mcp_studio_storage::symbol_index::apply_workspace_index_delta(
+            conn.conn(),
+            workspace_id,
+            &delta,
+            now,
+        )
+        .map_err(|e| ToolFailure::new("db_error", e.to_string()))
+    }
+
+    /// Async background symbol index sync gated by `MemoryClaimGuard` (`ClaimPriority::Background`).
+    /// Sheds cleanly with `memory_pressure` + `retry_after_ms` under `Contention` / `Critical`
+    /// or when past the 80% hard ceiling, and yields cooperatively on `Tight` (`D48` / `T-29.4`).
+    pub async fn sync_workspace_index_background(
+        &self,
+        workspace_id: &str,
+        proj_dir: &std::path::Path,
+        ignored: &[String],
+        now: i64,
+    ) -> Result<mcp_studio_storage::symbol_index::IndexSyncStats, ToolFailure> {
+        const ESTIMATED_INDEX_DELTA_BYTES: u64 = 256 * 1024;
+        let _claim = self
+            .claim_memory(
+                ESTIMATED_INDEX_DELTA_BYTES,
+                mcp_studio_core::resources::ClaimPriority::Background,
+            )
+            .await?;
+
+        let allow_full_scan = self.governor.allow_full_index_scan();
+        let yield_between_files =
+            self.governor.level() >= mcp_studio_core::resources::PressureLevel::Tight;
+        let existing_mtimes = {
+            let conn = mcp_studio_core::lock(&self.db);
+            mcp_studio_storage::symbol_index::list_indexed_mtimes(conn.conn(), workspace_id)
+                .map_err(|e| ToolFailure::new("db_error", e.to_string()))?
+        };
+
+        let dir_owned = proj_dir.to_path_buf();
+        let ignored_owned = ignored.to_vec();
+        let delta = tokio::task::spawn_blocking(move || {
+            mcp_studio_storage::symbol_index::prepare_workspace_index_delta_cooperative(
+                &dir_owned,
+                &ignored_owned,
+                &existing_mtimes,
+                allow_full_scan,
+                yield_between_files,
+            )
+        })
+        .await
+        .map_err(|e| {
+            ToolFailure::new("internal_error", format!("symbol index task failed: {e}"))
+        })?;
+
+        if yield_between_files {
+            tokio::task::yield_now().await;
+        }
+
         let conn = mcp_studio_core::lock(&self.db);
         mcp_studio_storage::symbol_index::apply_workspace_index_delta(
             conn.conn(),

@@ -202,6 +202,62 @@ impl HttpTraceStore {
         let mut map = mcp_studio_core::lock(&self.by_workspace);
         map.remove(workspace_id);
     }
+
+    /// Cooperatively reclaim buffered HTTP traces under memory pressure (`D48`):
+    /// - `Normal`: no-op
+    /// - `Tight`: cap each workspace ring to half (`10`), dropping oldest deferred entries first
+    /// - `Contention`: cap each workspace ring to `4`, dropping oldest deferred entries first
+    /// - `Critical`: clear all trace buffers across every workspace
+    pub fn reclaim(
+        &self,
+        level: mcp_studio_core::resources::PressureLevel,
+        allow_shrink: bool,
+    ) -> usize {
+        use mcp_studio_core::resources::PressureLevel;
+        if level == PressureLevel::Normal {
+            return 0;
+        }
+        let mut map = mcp_studio_core::lock(&self.by_workspace);
+        let mut removed = 0usize;
+        if level == PressureLevel::Critical {
+            for ring in map.values() {
+                removed = removed.saturating_add(ring.len());
+            }
+            map.clear();
+            if allow_shrink && removed > 0 {
+                map.shrink_to_fit();
+            }
+            return removed;
+        }
+
+        let target_cap = match level {
+            PressureLevel::Tight => (MAX_WORKSPACE_REQUEST_TRACES / 2).max(1),
+            PressureLevel::Contention => 4,
+            PressureLevel::Normal | PressureLevel::Critical => MAX_WORKSPACE_REQUEST_TRACES,
+        };
+        for ring in map.values_mut() {
+            // Prefer dropping oldest unmaterialized deferred closures first before ready entries.
+            while ring.len() > target_cap {
+                if let Some(pos) = ring
+                    .iter()
+                    .position(|t| matches!(t, StoredTrace::Deferred(_)))
+                {
+                    ring.remove(pos);
+                } else {
+                    ring.pop_front();
+                }
+                removed = removed.saturating_add(1);
+            }
+            if allow_shrink {
+                ring.shrink_to_fit();
+            }
+        }
+        map.retain(|_, ring| !ring.is_empty());
+        if allow_shrink && removed > 0 {
+            map.shrink_to_fit();
+        }
+        removed
+    }
 }
 
 type WorkspaceLogHook = Arc<dyn Fn(&str, &LogEntry) + Send + Sync>;
@@ -392,6 +448,80 @@ impl Logger {
 
     pub fn error(&self, msg: &str, fields: &[Field]) {
         self.log(Level::Error, msg, fields);
+    }
+
+    /// Cooperatively reclaim in-memory log ring buffers under memory pressure (`D48`):
+    /// - `Normal`: no-op
+    /// - `Tight`: cap global & per-workspace rings to half (`250`)
+    /// - `Contention`: cap global & per-workspace rings to `100`
+    /// - `Critical`: retain only `Warn`/`Error` entries up to `64` newest per ring
+    pub fn reclaim(
+        &self,
+        level: mcp_studio_core::resources::PressureLevel,
+        allow_shrink: bool,
+    ) -> usize {
+        use mcp_studio_core::resources::PressureLevel;
+        if level == PressureLevel::Normal {
+            return 0;
+        }
+        let mut removed = 0usize;
+        let trim_ring =
+            |ring: &mut VecDeque<LogEntry>, lvl: PressureLevel, shrink: bool| -> usize {
+                let before = ring.len();
+                match lvl {
+                    PressureLevel::Normal => 0,
+                    PressureLevel::Tight => {
+                        let cap = (MAX_LOG_RING / 2).max(1);
+                        while ring.len() > cap {
+                            ring.pop_front();
+                        }
+                        let delta = before.saturating_sub(ring.len());
+                        if shrink && delta > 0 {
+                            ring.shrink_to_fit();
+                        }
+                        delta
+                    }
+                    PressureLevel::Contention => {
+                        const CAP: usize = 100;
+                        while ring.len() > CAP {
+                            ring.pop_front();
+                        }
+                        let delta = before.saturating_sub(ring.len());
+                        if shrink && delta > 0 {
+                            ring.shrink_to_fit();
+                        }
+                        delta
+                    }
+                    PressureLevel::Critical => {
+                        const CRIT_CAP: usize = 64;
+                        ring.retain(|e| e.level >= Level::Warn);
+                        while ring.len() > CRIT_CAP {
+                            ring.pop_front();
+                        }
+                        let delta = before.saturating_sub(ring.len());
+                        if shrink && delta > 0 {
+                            ring.shrink_to_fit();
+                        }
+                        delta
+                    }
+                }
+            };
+
+        {
+            let mut global = mcp_studio_core::lock(&self.ring);
+            removed = removed.saturating_add(trim_ring(&mut global, level, allow_shrink));
+        }
+        {
+            let mut ws_rings = mcp_studio_core::lock(&self.workspace_rings);
+            for ring in ws_rings.values_mut() {
+                removed = removed.saturating_add(trim_ring(ring, level, allow_shrink));
+            }
+            ws_rings.retain(|_, r| !r.is_empty());
+            if allow_shrink && removed > 0 {
+                ws_rings.shrink_to_fit();
+            }
+        }
+        removed
     }
 }
 
@@ -717,5 +847,73 @@ mod tests {
             ring.iter()
                 .any(|(k, v)| k == "api_key" && v == "[REDACTED]")
         );
+    }
+
+    #[test]
+    fn http_trace_store_and_logger_reclaim_progressively_by_pressure() {
+        use mcp_studio_core::resources::PressureLevel;
+
+        let store = HttpTraceStore::default();
+        for seq in 0..MAX_WORKSPACE_REQUEST_TRACES {
+            let id = store.next_id();
+            store.record_deferred("ws-reclaim".to_string(), move || HttpTraceEntry {
+                id,
+                ts: "2026-12-10T00:00:00.000Z".into(),
+                ts_ms: seq as i64,
+                workspace_id: "ws-reclaim".into(),
+                method: "POST".into(),
+                path: "/mcp".into(),
+                query: None,
+                rpc_method: Some("ping".into()),
+                status: 200,
+                duration_ms: 1,
+                request_headers: Vec::new(),
+                request_body: "{}".into(),
+                request_body_bytes: 2,
+                request_body_truncated: false,
+                response_headers: Vec::new(),
+                response_body: "{}".into(),
+                response_body_bytes: 2,
+                response_body_truncated: false,
+            });
+        }
+        assert_eq!(store.reclaim(PressureLevel::Normal, false), 0);
+        assert_eq!(store.reclaim(PressureLevel::Tight, false), 10);
+        assert_eq!(store.recent("ws-reclaim").len(), 10);
+        assert_eq!(store.reclaim(PressureLevel::Contention, false), 6);
+        assert_eq!(store.recent("ws-reclaim").len(), 4);
+        assert_eq!(store.reclaim(PressureLevel::Critical, true), 4);
+        assert!(store.recent("ws-reclaim").is_empty());
+
+        let logger = Logger::new(Level::Debug);
+        for i in 0..300 {
+            let lvl = if i % 50 == 0 {
+                Level::Error
+            } else {
+                Level::Info
+            };
+            logger.log(lvl, "msg", &[field("workspace_id", "ws-log-reclaim")]);
+        }
+        assert_eq!(logger.reclaim(PressureLevel::Normal, false), 0);
+        assert!(logger.reclaim(PressureLevel::Tight, false) > 0);
+        assert_eq!(
+            logger
+                .recent_for_workspace("ws-log-reclaim", None, 500)
+                .len(),
+            250
+        );
+
+        assert!(logger.reclaim(PressureLevel::Contention, false) > 0);
+        assert_eq!(
+            logger
+                .recent_for_workspace("ws-log-reclaim", None, 500)
+                .len(),
+            100
+        );
+
+        assert!(logger.reclaim(PressureLevel::Critical, true) > 0);
+        let surviving = logger.recent_for_workspace("ws-log-reclaim", None, 500);
+        assert!(!surviving.is_empty());
+        assert!(surviving.iter().all(|e| e.level >= Level::Warn));
     }
 }

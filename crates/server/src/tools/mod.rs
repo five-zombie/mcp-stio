@@ -28,6 +28,8 @@ mod readonly;
 mod workflow;
 
 pub type EscalatedEmergency = mcp_studio_storage::tickets::EscalatedEmergency;
+pub type ControlReclaimHook =
+    Arc<dyn Fn(mcp_studio_core::resources::PressureLevel, i64, bool) -> u64 + Send + Sync>;
 pub type JanitorTickEvents = (u32, u32, Vec<EscalatedEmergency>);
 
 /// Returns true when the tool mutates ticket lifecycle (`ticket.create`, `ticket.delete`,
@@ -553,6 +555,10 @@ pub struct ToolRuntime {
     pub commands: Arc<mcp_studio_core::commands::CommandSupervisor>,
     /// Virtual editor runtime (BufferStore + CommitPipeline + AST symbols, D28 / T-9.5).
     pub virtual_editor: Mutex<crate::virtual_editor::VirtualEditorManager>,
+    /// Adaptive resource governor enforcing 75%-80% RAM ceilings & cooperative reclaim (F29 / D48).
+    pub governor: Arc<mcp_studio_core::resources::ResourceGovernor>,
+    /// Optional callback registered by `http::build_state` to reclaim ControlState non-critical caches (`L1`).
+    control_reclaim_hook: Mutex<Option<ControlReclaimHook>>,
     /// Maximum byte budget for symbol query payloads (`T-10.4`).
     pub symbol_info_budget: AtomicUsize,
     /// Maximum character budget for MCP tool text responses (`T-10.4`).
@@ -605,6 +611,24 @@ impl ToolRuntime {
         master_key: mcp_studio_storage::secrets::MasterKey,
         trusted_dir_projects: Vec<PathBuf>,
     ) -> Arc<ToolRuntime> {
+        Self::new_with_governor(
+            db,
+            timeout_ms,
+            token_pepper,
+            master_key,
+            trusted_dir_projects,
+            Arc::new(mcp_studio_core::resources::ResourceGovernor::default()),
+        )
+    }
+
+    pub fn new_with_governor(
+        db: mcp_studio_storage::db::Db,
+        timeout_ms: i64,
+        token_pepper: Vec<u8>,
+        master_key: mcp_studio_storage::secrets::MasterKey,
+        trusted_dir_projects: Vec<PathBuf>,
+        governor: Arc<mcp_studio_core::resources::ResourceGovernor>,
+    ) -> Arc<ToolRuntime> {
         Arc::new(ToolRuntime {
             db: Mutex::new(db),
             metrics: Metrics::default(),
@@ -625,6 +649,8 @@ impl ToolRuntime {
             virtual_editor: Mutex::new(crate::virtual_editor::VirtualEditorManager::new(
                 std::env::temp_dir().join(format!("mcp-studio-buffers-{}", std::process::id())),
             )),
+            governor,
+            control_reclaim_hook: Mutex::new(None),
             symbol_info_budget: AtomicUsize::new(32_768),
             default_max_tool_answer_chars: AtomicUsize::new(32_768),
             ssrf_policy: Mutex::new(mcp_studio_core::proxy::SsrfPolicy::default()),
@@ -632,6 +658,118 @@ impl ToolRuntime {
             boot_replay: Mutex::new(None),
             queue: OnceLock::new(),
         })
+    }
+
+    /// Register a weak-referenced ControlState reclaim callback (`HttpTraceStore`, `ReadCache`,
+    /// `Logger` rings, `live_workspaces_cache`) invoked by [`Self::reclaim_for_pressure`] (`D48`).
+    pub fn set_control_reclaim_hook(&self, hook: ControlReclaimHook) {
+        let mut slot = mcp_studio_core::lock(&self.control_reclaim_hook);
+        *slot = Some(hook);
+    }
+
+    /// Single-flight cooperative reclaim coordinator (`D48` / `T-29.4`) executed in strict cost order
+    /// without ever nesting `self.db` and `self.virtual_editor` locks:
+    /// 1. L1 non-critical caches (`jwks_cache`, `HttpTraceStore`, `ReadCache`, `Logger` rings, `live_workspaces_cache`)
+    /// 2. L2 cold non-pinned virtual buffers + orphan `committed_log` pruning (`VirtualEditorManager::reclaim`)
+    /// 3. SQLite `Db::shrink_memory` (preserving >= 2 MiB floor, gated by 15s heavy-reclaim cooldown)
+    pub fn reclaim_for_pressure(&self, requested_bytes: u64, now: i64) -> u64 {
+        use mcp_studio_core::resources::PressureLevel;
+
+        let snap = self.governor.snapshot();
+        // When invoked on-demand for a failed claim during Normal pressure, escalate reclaim scope
+        // to at least Tight for caches and Contention for cold buffers so memory is genuinely freed.
+        let cache_level = if requested_bytes > 0 {
+            snap.pressure_level.max(PressureLevel::Tight)
+        } else {
+            snap.pressure_level
+        };
+        let allow_heavy = self.governor.try_acquire_heavy_reclaim_slot(now);
+        let mut freed_bytes = 0u64;
+
+        // Stage 1: L1 non-critical in-memory caches.
+        let jwks_evicted = crate::auth::reclaim_jwks_cache(cache_level, now, allow_heavy);
+        freed_bytes = freed_bytes.saturating_add((jwks_evicted as u64).saturating_mul(2_048));
+
+        let hook = mcp_studio_core::lock(&self.control_reclaim_hook).clone();
+        if let Some(cb) = hook {
+            freed_bytes = freed_bytes.saturating_add(cb(cache_level, now, allow_heavy));
+        }
+
+        // Stage 2: L2 cold non-pinned virtual buffers + orphan committed_log pruning.
+        let ve_level = if requested_bytes > 0 {
+            snap.pressure_level.max(PressureLevel::Contention)
+        } else {
+            snap.pressure_level
+        };
+        let ve_target = snap.effective_budget_bytes.saturating_sub(requested_bytes);
+        let ve_stats = {
+            let mut ve = mcp_studio_core::lock(&self.virtual_editor);
+            ve.reclaim(ve_level, ve_target, now, allow_heavy)
+        };
+        freed_bytes = freed_bytes.saturating_add(ve_stats.freed_bytes);
+
+        // Stage 3: SQLite page cache shrink (cooldown-gated, preserves >= 2 MiB working floor).
+        if allow_heavy && (ve_level >= PressureLevel::Contention || requested_bytes > 0) {
+            let target_kb = ve_level.sqlite_target_cache_kb();
+            let conn = mcp_studio_core::lock(&self.db);
+            if let Ok(applied_kb) = conn.shrink_memory(target_kb) {
+                let reduced_kb = mcp_studio_storage::db::DEFAULT_SQLITE_CACHE_KB
+                    .saturating_sub(applied_kb)
+                    .max(0) as u64;
+                freed_bytes = freed_bytes.saturating_add(reduced_kb.saturating_mul(1024));
+            }
+        }
+
+        freed_bytes
+    }
+
+    /// Reserve `bytes` against [`ResourceGovernor`] via `try_claim -> reclaim_for_pressure -> bounded retry (<= 3x)`.
+    pub async fn claim_memory(
+        &self,
+        bytes: u64,
+        priority: mcp_studio_core::resources::ClaimPriority,
+    ) -> Result<mcp_studio_core::resources::MemoryClaimGuard, ToolFailure> {
+        self.governor
+            .claim_with_reclaim(bytes, priority, |needed| {
+                self.reclaim_for_pressure(needed, now_ms())
+            })
+            .await
+            .map_err(|e| {
+                ToolFailure::new(e.code(), e.to_string()).with_retry_after_ms(e.retry_after_ms())
+            })
+    }
+
+    /// Estimate file size on disk before opening/reading so `MemoryClaimGuard` can reserve upfront.
+    fn estimate_workspace_file_bytes(&self, workspace_id: &str, args: &Value) -> u64 {
+        const MIN_FILE_CLAIM_BYTES: u64 = 4_096;
+        let Some(rel_path) = args
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return MIN_FILE_CLAIM_BYTES;
+        };
+        let proj_dir = {
+            let conn = mcp_studio_core::lock(&self.db);
+            mcp_studio_storage::workspaces::get(conn.conn(), workspace_id)
+                .ok()
+                .flatten()
+                .map(|w| w.project_dir)
+                .filter(|p| !p.trim().is_empty())
+                .map(PathBuf::from)
+        };
+        let Some(dir) = proj_dir else {
+            return MIN_FILE_CLAIM_BYTES;
+        };
+        let Some(safe_rel) = mcp_studio_core::editor::buffer::safe_relative(rel_path) else {
+            return MIN_FILE_CLAIM_BYTES;
+        };
+        std::fs::metadata(dir.join(safe_rel))
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| m.len().max(MIN_FILE_CLAIM_BYTES))
+            .unwrap_or(MIN_FILE_CLAIM_BYTES)
     }
 
     /// Configure the persistent SSD journal directory for virtual buffers (called once at boot).
@@ -719,7 +857,7 @@ impl ToolRuntime {
                 pairs,
             )
         };
-        if !reopened_pairs.is_empty() || !pending_pairs.is_empty() {
+        {
             let mut ve = mcp_studio_core::lock(&self.virtual_editor);
             for (ws_id, tid) in reopened_pairs {
                 // Best-effort buffer discard when idle session expires and ticket reopens.
@@ -732,6 +870,23 @@ impl ToolRuntime {
             }
             for (ws_id, tid) in pending_pairs {
                 ve.freeze_ticket(&ws_id, &tid);
+            }
+            // Cooperative idle + budget reclaim driven by ResourceGovernor on every janitor tick (D48 / T-29.3).
+            let gov_snap = self.governor.snapshot();
+            let allow_shrink = gov_snap.pressure_level
+                >= mcp_studio_core::resources::PressureLevel::Contention
+                && self.governor.try_acquire_heavy_reclaim_slot(now);
+            let reclaim_stats = ve.reclaim(
+                gov_snap.pressure_level,
+                gov_snap.effective_budget_bytes,
+                now,
+                allow_shrink,
+            );
+            if reclaim_stats.idle_evicted > 0
+                || reclaim_stats.budget_evicted > 0
+                || reclaim_stats.committed_logs_pruned > 0
+            {
+                self.governor.budget().record_reclaim_event();
             }
         }
         Ok((stats.0, stats.1, escalated))
@@ -940,7 +1095,11 @@ impl ToolRuntime {
         if self.queue.get().is_some() {
             return;
         }
-        let q = Queue::start(QueueConfig::default(), executor);
+        let q = Queue::start_with_governor(
+            QueueConfig::default(),
+            executor,
+            Some(Arc::clone(&self.governor)),
+        );
         if self.queue.set(q).is_err() {
             eprintln!(
                 "{}",
@@ -957,6 +1116,17 @@ impl ToolRuntime {
     /// Queue depth for telemetry.
     pub fn queue_depth(&self) -> usize {
         self.queue.get().map(|q| q.depth()).unwrap_or(0)
+    }
+
+    /// Current effective worker concurrency limit after governor CPU/RAM degradation (`D48`).
+    pub fn effective_worker_limit(&self) -> usize {
+        self.queue
+            .get()
+            .map(|q| q.effective_worker_limit())
+            .unwrap_or_else(|| {
+                self.governor
+                    .effective_worker_limit(QueueConfig::default().workers)
+            })
     }
 
     /// Active durable queue replay policy (`none` | `idempotent_only`, F20: T-20.1).
@@ -1070,41 +1240,72 @@ impl ToolRuntime {
             }
         }
 
-        let result = if job.tool == "job.wait" {
-            self.handle_job_wait(&job.workspace_id, &job.args).await
-        } else if job.tool == "cmd.exec" {
-            self.handle_cmd_exec(&job.workspace_id, &job.agent_id, &job.args)
+        // Acquire RAII MemoryClaimGuard before heavy allocation paths (`F29` / `D48` / `T-29.4`).
+        // Release-priority tools (`buffer.commit`, `buffer.discard`, `ticket.release`, etc.) use
+        // `ClaimPriority::ReleaseOnly` so they are never blocked even under `L3 Critical`.
+        const ESTIMATED_JOB_RING_BYTES: u64 =
+            (mcp_studio_core::jobs::MAX_OUTPUT_TAIL_BYTES as u64) * 2 + 8_192;
+        let mem_claim: Result<Option<mcp_studio_core::resources::MemoryClaimGuard>, ToolFailure> =
+            if mcp_studio_core::queue::is_release_priority_tool(&job.tool) {
+                self.claim_memory(0, mcp_studio_core::resources::ClaimPriority::ReleaseOnly)
+                    .await
+                    .map(Some)
+            } else if matches!(job.tool.as_str(), "buffer.open" | "file.read") {
+                let est = self.estimate_workspace_file_bytes(&job.workspace_id, &job.args);
+                self.claim_memory(est, mcp_studio_core::resources::ClaimPriority::Interactive)
+                    .await
+                    .map(Some)
+            } else if job.tool == "job.start" {
+                self.claim_memory(
+                    ESTIMATED_JOB_RING_BYTES,
+                    mcp_studio_core::resources::ClaimPriority::Background,
+                )
                 .await
-        } else if job.tool == "cmd.kill" {
-            self.handle_cmd_kill(&job.workspace_id, &job.args).await
-        } else if job.tool.starts_with("git.") || job.tool.starts_with("gh.") {
-            let rt = self.clone();
-            let ws_id = job.workspace_id.clone();
-            let tool = job.tool.clone();
-            let agent_id = job.agent_id.clone();
-            let sid = job.session_id.clone();
-            let args = job.args.clone();
-            let call_id = job.call_id.clone();
-            match tokio::task::spawn_blocking(move || {
-                rt.dispatch_args(&ws_id, &tool, &agent_id, sid.as_deref(), &args, &call_id)
-            })
-            .await
-            {
-                Ok(r) => r,
-                Err(e) => Err(ToolFailure::new(
-                    "internal_error",
-                    format!("blocking git/gh worker failed: {e}"),
-                )),
+                .map(Some)
+            } else {
+                Ok(None)
+            };
+
+        let result = match mem_claim {
+            Err(e) => Err(e),
+            Ok(_mem_guard) => {
+                if job.tool == "job.wait" {
+                    self.handle_job_wait(&job.workspace_id, &job.args).await
+                } else if job.tool == "cmd.exec" {
+                    self.handle_cmd_exec(&job.workspace_id, &job.agent_id, &job.args)
+                        .await
+                } else if job.tool == "cmd.kill" {
+                    self.handle_cmd_kill(&job.workspace_id, &job.args).await
+                } else if job.tool.starts_with("git.") || job.tool.starts_with("gh.") {
+                    let rt = self.clone();
+                    let ws_id = job.workspace_id.clone();
+                    let tool = job.tool.clone();
+                    let agent_id = job.agent_id.clone();
+                    let sid = job.session_id.clone();
+                    let args = job.args.clone();
+                    let call_id = job.call_id.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        rt.dispatch_args(&ws_id, &tool, &agent_id, sid.as_deref(), &args, &call_id)
+                    })
+                    .await
+                    {
+                        Ok(r) => r,
+                        Err(e) => Err(ToolFailure::new(
+                            "internal_error",
+                            format!("blocking git/gh worker failed: {e}"),
+                        )),
+                    }
+                } else {
+                    self.dispatch_args(
+                        &job.workspace_id,
+                        &job.tool,
+                        &job.agent_id,
+                        job.session_id.as_deref(),
+                        &job.args,
+                        &job.call_id,
+                    )
+                }
             }
-        } else {
-            self.dispatch_args(
-                &job.workspace_id,
-                &job.tool,
-                &job.agent_id,
-                job.session_id.as_deref(),
-                &job.args,
-                &job.call_id,
-            )
         };
 
         let now2 = now_ms();
@@ -8402,5 +8603,279 @@ pub fn api_pong() -> i32 { 3 }
                 "'{expected_non_idem}' must not be marked idempotent"
             );
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn t29_4_claim_reclaim_retry_80_pct_cap_and_l3_release_priority() {
+        use mcp_studio_core::resources::{ClaimPriority, HostMetricsSnapshot, PressureLevel};
+
+        const MIB: u64 = 1024 * 1024;
+        let rt = runtime();
+
+        // Set up workspace project_dir with source files for buffer.open / commit / symbol_index.
+        let proj = std::env::temp_dir().join(format!(
+            "mcp-studio-t29-4-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(proj.join("src")).unwrap();
+        std::fs::create_dir_all(proj.join(".knowledges/docs")).unwrap();
+        std::fs::write(
+            proj.join(".knowledges/docs/spec.md"),
+            "# Spec\n\nT-29.4 test fixture.\n",
+        )
+        .unwrap();
+        std::fs::write(proj.join("src/lib.rs"), "pub fn ping() -> i32 { 1 }\n").unwrap();
+        std::fs::write(proj.join("src/big.txt"), "x".repeat(16_384)).unwrap();
+
+        let ws_id = DEFAULT_WORKSPACE.to_string();
+        let sid = "sess-t29-4";
+        {
+            let conn = mcp_studio_core::lock(&rt.db);
+            conn.conn()
+                .execute(
+                    "UPDATE workspaces SET project_dir = ?1 WHERE id = ?2",
+                    params![proj.to_string_lossy().as_ref(), ws_id],
+                )
+                .unwrap();
+            mcp_studio_storage::mcp_sessions::upsert_session(
+                conn.conn(),
+                &ws_id,
+                sid,
+                mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID,
+                Some("t29-4"),
+                "2025-06-18",
+                3_600_000,
+                now_ms(),
+            )
+            .unwrap();
+            mcp_studio_storage::mcp_sessions::set_ticket_create_delegate(
+                conn.conn(),
+                &ws_id,
+                sid,
+                true,
+                "user",
+                Some("operator"),
+                now_ms(),
+            )
+            .unwrap();
+            mcp_studio_storage::profile::set_workspace_profiling_skipped(
+                conn.conn(),
+                &ws_id,
+                true,
+                now_ms(),
+            )
+            .unwrap();
+        }
+        rt.set_job_command_policy(
+            &ws_id,
+            mcp_studio_core::policy::JobCommandPolicy::with_allowlist(["echo"]),
+        );
+
+        // Configure 100 MiB effective pool (75 MiB soft, 80 MiB hard, 20 MiB self_rss -> 60 MiB claimable).
+        rt.governor.update_host_metrics(
+            HostMetricsSnapshot {
+                mem_total_bytes: 1_000 * MIB,
+                mem_available_bytes: 80 * MIB,
+                self_rss_bytes: 20 * MIB,
+                cgroup_limit_bytes: None,
+                psi_mem_some10: Some(0.0),
+                psi_mem_full10: Some(0.0),
+                psi_cpu_some10: Some(0.0),
+                cpu_cores: 8,
+            },
+            1_000,
+        );
+        assert_eq!(rt.governor.level(), PressureLevel::Normal);
+
+        // (a) Claim exceeding 80% triggers single-flight reclaim_for_pressure and succeeds on retry.
+        let held_guard = Arc::new(Mutex::new(Some(
+            rt.governor
+                .try_claim(58 * MIB, ClaimPriority::Interactive)
+                .unwrap(),
+        )));
+        let held_for_hook = Arc::clone(&held_guard);
+        let hook_hits = Arc::new(AtomicUsize::new(0));
+        let hook_hits_ref = Arc::clone(&hook_hits);
+        rt.set_control_reclaim_hook(Arc::new(move |_lvl, _now, _shrink| {
+            hook_hits_ref.fetch_add(1, Ordering::SeqCst);
+            if let Some(g) = mcp_studio_core::lock(&held_for_hook).take() {
+                let freed = g.bytes();
+                drop(g);
+                freed
+            } else {
+                0
+            }
+        }));
+
+        let recovered_guard = rt
+            .claim_memory(8 * MIB, ClaimPriority::Interactive)
+            .await
+            .expect("claim must succeed once single-flight reclaim frees 58 MiB");
+        assert_eq!(recovered_guard.bytes(), 8 * MIB);
+        assert_eq!(hook_hits.load(Ordering::SeqCst), 1);
+        assert!(rt.governor.snapshot().reclaim_events_total >= 1);
+        drop(recovered_guard);
+
+        // (b) Claim that still exceeds the 80% hard ceiling fails cleanly with memory_pressure + retry_after_ms.
+        let over_err = rt
+            .claim_memory(70 * MIB, ClaimPriority::Interactive)
+            .await
+            .unwrap_err();
+        assert_eq!(over_err.code, "memory_pressure");
+        assert!(over_err.retry_after_ms.unwrap_or(0) > 0);
+        assert!(rt.governor.snapshot().claim_rejected_total >= 1);
+
+        // Create & open a ticket while healthy so we can commit/release it under L3 Critical.
+        let ticket = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "agent-1",
+                Some(sid),
+                &json!({
+                    "name": "ticket.create",
+                    "arguments": {
+                        "title": "Commit under critical pressure",
+                        "files": [{ "op": "update", "path": "src/lib.rs" }],
+                        "knowledge_refs": [".knowledges/docs/spec.md"]
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        let tid = ticket["ticket_id"].as_str().unwrap().to_string();
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "agent-1",
+            Some(sid),
+            &json!({
+                "name": "ticket.claim",
+                "arguments": { "ticket_id": tid }
+            }),
+        )
+        .await
+        .unwrap();
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "agent-1",
+            Some(sid),
+            &json!({
+                "name": "buffer.open",
+                "arguments": { "ticket_id": tid, "path": "src/lib.rs" }
+            }),
+        )
+        .await
+        .unwrap();
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "agent-1",
+            Some(sid),
+            &json!({
+                "name": "buffer.patch",
+                "arguments": {
+                    "ticket_id": tid,
+                    "path": "src/lib.rs",
+                    "target": "{ 1 }",
+                    "replacement": "{ 42 }"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+        // (c) Escalate to L3 Critical (extreme survival_freeze + PSI full10 = 20.0).
+        rt.governor.update_host_metrics(
+            HostMetricsSnapshot {
+                mem_total_bytes: 1_000 * MIB,
+                mem_available_bytes: 10 * MIB,
+                self_rss_bytes: 15 * MIB,
+                cgroup_limit_bytes: None,
+                psi_mem_some10: Some(35.0),
+                psi_mem_full10: Some(20.0),
+                psi_cpu_some10: Some(60.0),
+                cpu_cores: 8,
+            },
+            2_000,
+        );
+        assert_eq!(rt.governor.level(), PressureLevel::Critical);
+        assert!(rt.governor.snapshot().survival_freeze);
+        assert_eq!(rt.effective_worker_limit(), 2);
+
+        // Background symbol_index sync & job.start are shed cleanly with memory_pressure.
+        let bg_idx_err = rt
+            .sync_workspace_index_background(&ws_id, &proj, &[], now_ms())
+            .await
+            .unwrap_err();
+        assert_eq!(bg_idx_err.code, "memory_pressure");
+        assert!(bg_idx_err.retry_after_ms.unwrap_or(0) > 0);
+
+        let bg_job_err = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "agent-1",
+                Some(sid),
+                &json!({
+                    "name": "job.start",
+                    "arguments": { "program": "echo", "args": ["shed"] }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(bg_job_err.code, "memory_pressure");
+        assert!(bg_job_err.retry_after_ms.unwrap_or(0) > 0);
+
+        // New interactive file.read under survival_freeze is rejected cleanly with memory_pressure.
+        let read_err = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "agent-1",
+                Some(sid),
+                &json!({
+                    "name": "file.read",
+                    "arguments": { "path": "src/big.txt" }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(read_err.code, "memory_pressure");
+        assert!(read_err.retry_after_ms.unwrap_or(0) > 0);
+
+        // Release-priority `buffer.commit` and `ticket.release` MUST STILL SUCCEED under L3 Critical!
+        let commit_ok = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "agent-1",
+                Some(sid),
+                &json!({
+                    "name": "buffer.commit",
+                    "arguments": { "ticket_id": tid }
+                }),
+            )
+            .await
+            .expect("buffer.commit must succeed under L3 Critical");
+        assert_eq!(commit_ok["committed"], true);
+        assert_eq!(
+            std::fs::read_to_string(proj.join("src/lib.rs")).unwrap(),
+            "pub fn ping() -> i32 { 42 }\n"
+        );
+
+        let rel_ok = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "agent-1",
+                Some(sid),
+                &json!({
+                    "name": "ticket.release",
+                    "arguments": { "ticket_id": tid }
+                }),
+            )
+            .await
+            .expect("ticket.release must succeed under L3 Critical");
+        assert_eq!(rel_ok["state"], "open");
+
+        std::fs::remove_dir_all(&proj).ok();
     }
 }

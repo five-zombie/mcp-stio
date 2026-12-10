@@ -3256,3 +3256,84 @@ fn trace_large_json_preview_redacts_sensitive_keys() {
         );
     }
 }
+
+#[tokio::test]
+async fn t29_4_mcp_memory_pressure_returns_http_503_with_retry_after_header() {
+    use mcp_studio_core::resources::{HostMetricsSnapshot, PressureLevel};
+
+    let (state, token) = bearer_state(&["tools:read", "tools:job", "cmd:echo"]);
+    state.runtime.start_queue();
+    state.runtime.set_job_command_policy(
+        auth::default_workspace(),
+        mcp_studio_core::policy::JobCommandPolicy::with_allowlist(["echo"]),
+    );
+
+    let app = mcp_router(state.max_body).with_state(state.clone());
+
+    // Initialize MCP transport session.
+    let init_res = app
+        .clone()
+        .oneshot(request(Method::POST, "/mcp", Some(&token), None))
+        .await
+        .unwrap();
+    assert_eq!(init_res.status(), StatusCode::OK);
+    let sid = init_res
+        .headers()
+        .get(mcp::SESSION_HEADER)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    // Push governor to L3 Critical so background `job.start` is shed with `memory_pressure`.
+    state.runtime.governor.update_host_metrics(
+        HostMetricsSnapshot {
+            mem_total_bytes: 16 * 1024 * 1024 * 1024,
+            mem_available_bytes: 256 * 1024 * 1024,
+            self_rss_bytes: 64 * 1024 * 1024,
+            cgroup_limit_bytes: None,
+            psi_mem_some10: Some(30.0),
+            psi_mem_full10: Some(20.0),
+            psi_cpu_some10: Some(50.0),
+            cpu_cores: 8,
+        },
+        1_000,
+    );
+    assert_eq!(state.runtime.governor.level(), PressureLevel::Critical);
+
+    let req_body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 99,
+        "method": "tools/call",
+        "params": {
+            "name": "job.start",
+            "arguments": { "session_id": null, "program": "echo", "args": ["hi"] }
+        }
+    })
+    .to_string();
+    let call_req = Request::builder()
+        .method(Method::POST)
+        .uri("/mcp")
+        .header("host", HOST)
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {token}"))
+        .header(mcp::SESSION_HEADER, &sid)
+        .body(Body::from(req_body))
+        .unwrap();
+    let res = app.clone().oneshot(call_req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let retry_hdr = res
+        .headers()
+        .get(axum::http::header::RETRY_AFTER)
+        .expect("503 memory_pressure response must include Retry-After header")
+        .to_str()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    assert!(retry_hdr >= 1);
+
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(v["error"]["data"]["code"], "memory_pressure");
+    assert!(v["error"]["data"]["retry_after_ms"].as_u64().unwrap() > 0);
+}

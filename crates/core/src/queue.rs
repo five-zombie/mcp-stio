@@ -8,11 +8,14 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::Value;
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
+
+use crate::resources::ResourceGovernor;
 
 /// Boot-time recovery policy for unfinished durable queue checkpoints (F20: T-20.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -86,6 +89,20 @@ pub fn is_tool_idempotent(tool_name: &str) -> bool {
     )
 }
 
+/// Completion & resource-release operations that must remain admitted and prioritized even
+/// under `PressureLevel::Critical` so active sessions can finish and free memory without hanging (`D48`).
+pub fn is_release_priority_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "buffer.commit"
+            | "buffer.discard"
+            | "ticket.release"
+            | "ticket.release_ownership"
+            | "job.cancel"
+            | "cmd.kill"
+    )
+}
+
 #[derive(Debug, Clone)]
 pub struct QueueConfig {
     /// Total job limit in the queue (admission; explicit backpressure).
@@ -138,6 +155,7 @@ impl EnqueueError {
 pub struct ToolFailure {
     pub code: String,
     pub message: String,
+    pub retry_after_ms: Option<u64>,
 }
 
 impl ToolFailure {
@@ -145,7 +163,13 @@ impl ToolFailure {
         ToolFailure {
             code: code.into(),
             message: message.into(),
+            retry_after_ms: None,
         }
+    }
+
+    pub fn with_retry_after_ms(mut self, retry_after_ms: u64) -> ToolFailure {
+        self.retry_after_ms = Some(retry_after_ms);
+        self
     }
 }
 
@@ -198,90 +222,220 @@ impl Drop for AgentSlotGuard {
     }
 }
 
-/// In-memory queue with explicit admission.
+/// Extra admission headroom reserved exclusively for release-priority tools (`buffer.commit`,
+/// `buffer.discard`, `ticket.release`, etc.) so they cannot be starved by a full normal queue.
+const RELEASE_QUEUE_EXTRA_CAPACITY: usize = 16;
+
+/// Dynamic worker concurrency gate driven by [`ResourceGovernor`] (`F29` / `D48` / `T-29.4`).
+/// Smoothly scales active workers (`100% -> 75% -> 50% -> min_interactive_workers`, never 0)
+/// without killing already-running workers, while always allowing release-priority ops up to `base_workers`.
+struct DynamicConcurrencyGate {
+    base_workers: usize,
+    in_flight: AtomicUsize,
+    notify: Notify,
+    governor: Option<Arc<ResourceGovernor>>,
+}
+
+struct WorkerSlotGuard {
+    gate: Arc<DynamicConcurrencyGate>,
+}
+
+impl Drop for WorkerSlotGuard {
+    fn drop(&mut self) {
+        self.gate.in_flight.fetch_sub(1, Ordering::AcqRel);
+        self.gate.notify.notify_waiters();
+    }
+}
+
+impl DynamicConcurrencyGate {
+    fn new(base_workers: usize, governor: Option<Arc<ResourceGovernor>>) -> Arc<Self> {
+        Arc::new(Self {
+            base_workers: base_workers.max(1),
+            in_flight: AtomicUsize::new(0),
+            notify: Notify::new(),
+            governor,
+        })
+    }
+
+    fn effective_limit(&self) -> usize {
+        match &self.governor {
+            Some(gov) => gov.effective_worker_limit(self.base_workers),
+            None => self.base_workers,
+        }
+    }
+
+    fn in_flight(&self) -> usize {
+        self.in_flight.load(Ordering::Acquire)
+    }
+
+    fn try_acquire(self: &Arc<Self>, is_release_priority: bool) -> Option<WorkerSlotGuard> {
+        let limit = if is_release_priority {
+            // Release ops (`buffer.commit`, `buffer.discard`, `ticket.release`) bypass degraded cap
+            // and keep 1 emergency slot above `base_workers` so cleanup can never deadlock.
+            self.base_workers.saturating_add(1)
+        } else {
+            self.effective_limit()
+        };
+        let mut cur = self.in_flight.load(Ordering::Acquire);
+        loop {
+            if cur >= limit {
+                return None;
+            }
+            match self.in_flight.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(WorkerSlotGuard {
+                        gate: Arc::clone(self),
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    async fn acquire(self: &Arc<Self>, is_release_priority: bool) -> WorkerSlotGuard {
+        loop {
+            if let Some(guard) = self.try_acquire(is_release_priority) {
+                return guard;
+            }
+            let wait = self.notify.notified();
+            tokio::pin!(wait);
+            wait.as_mut().enable();
+            if let Some(guard) = self.try_acquire(is_release_priority) {
+                return guard;
+            }
+            // Wake immediately when a worker finishes, or re-check periodically in case
+            // governor pressure recovered and raised `effective_limit()`.
+            match tokio::time::timeout(Duration::from_millis(50), wait).await {
+                Ok(()) | Err(_) => {}
+            }
+        }
+    }
+}
+
+type QueueItem = (String, oneshot::Sender<Result<Value, ToolFailure>>);
+
+/// In-memory queue with explicit admission and governor-aware dynamic worker concurrency.
 pub struct Queue {
-    tx: mpsc::Sender<(String, oneshot::Sender<Result<Value, ToolFailure>>)>,
+    tx: mpsc::Sender<QueueItem>,
+    release_tx: mpsc::Sender<QueueItem>,
     inner: Arc<Mutex<Inner>>,
+    gate: Arc<DynamicConcurrencyGate>,
     cfg: QueueConfig,
 }
 
 impl Queue {
-    /// Start the queue + dispatcher. `workers` = parallel execution limit;
-    /// `tool_calls` status persistence (queued → running → final) is the
-    /// responsibility of the executor.
+    /// Start the queue + dispatcher without an attached [`ResourceGovernor`].
     pub fn start(cfg: QueueConfig, executor: Executor) -> Arc<Queue> {
-        let (tx, mut rx) = mpsc::channel::<(String, oneshot::Sender<Result<Value, ToolFailure>>)>(
-            cfg.max_depth.max(1),
+        Self::start_with_governor(cfg, executor, None)
+    }
+
+    /// Start the queue + dispatcher bound to an optional [`ResourceGovernor`] (`F29` / `T-29.4`).
+    /// `workers` = peak parallel execution limit; `tool_calls` status persistence
+    /// (queued → running → final) is the responsibility of the executor.
+    pub fn start_with_governor(
+        cfg: QueueConfig,
+        executor: Executor,
+        governor: Option<Arc<ResourceGovernor>>,
+    ) -> Arc<Queue> {
+        let (tx, normal_rx) = mpsc::channel::<QueueItem>(cfg.max_depth.max(1));
+        let (release_tx, release_rx) = mpsc::channel::<QueueItem>(
+            cfg.max_depth
+                .max(1)
+                .saturating_add(RELEASE_QUEUE_EXTRA_CAPACITY),
         );
         let inner: Arc<Mutex<Inner>> = Arc::new(Mutex::new(Inner {
             depth: 0,
             per_agent: HashMap::new(),
             pending: HashMap::new(),
         }));
-        let permits = Arc::new(Semaphore::new(cfg.workers.max(1)));
+        let gate = DynamicConcurrencyGate::new(cfg.workers, governor);
 
-        // Single dispatcher: FIFO by submit order; parallel execution
-        // is bounded by the semaphore (worker pool).
-        let inner_for_dispatcher = inner.clone();
-        tokio::spawn(async move {
-            let inner = inner_for_dispatcher;
-            while let Some((call_id, done)) = rx.recv().await {
-                let permit = match permits.clone().acquire_owned().await {
-                    Ok(p) => p,
-                    Err(_) => break, // semaphore closed
-                };
-                let inner = inner.clone();
-                let executor = executor.clone();
-                tokio::spawn(async move {
-                    let _permit = permit;
+        // Dedicated normal and release-priority dispatchers prevent head-of-line blocking:
+        // when normal jobs wait behind a degraded worker cap, release ops (`buffer.commit`,
+        // `buffer.discard`, `ticket.release`) still dispatch immediately (`F29` / `T-29.4`).
+        let spawn_lane = |mut lane_rx: mpsc::Receiver<QueueItem>,
+                          is_release_priority: bool,
+                          lane_inner: Arc<Mutex<Inner>>,
+                          lane_gate: Arc<DynamicConcurrencyGate>,
+                          lane_exec: Executor| {
+            tokio::spawn(async move {
+                while let Some((call_id, done)) = lane_rx.recv().await {
+                    let worker_guard = lane_gate.acquire(is_release_priority).await;
+                    let inner = lane_inner.clone();
+                    let executor = lane_exec.clone();
+                    tokio::spawn(async move {
+                        let _worker_guard = worker_guard;
 
-                    // Take job. None = canceled while still queued (pending
-                    // was already removed by cancel(); depth was corrected there)
-                    // → receiver gets Err because the channel is closed here.
-                    let Some(job) = ({
-                        let mut g = crate::lock(&inner);
-                        let job = g.pending.remove(&call_id);
-                        if job.is_some() {
-                            g.depth = g.depth.saturating_sub(1);
-                        }
-                        job
-                    }) else {
-                        drop(done);
-                        return;
-                    };
-
-                    let mut slot_guard = AgentSlotGuard::new(inner.clone(), job.agent_id.clone());
-                    let now = now_ms();
-                    let result = if now >= job.deadline_at {
-                        // Deadline passed before execution → `expired` (not timed_out).
-                        Err(ToolFailure::new(
-                            "expired",
-                            "deadline passed before execution",
-                        ))
-                    } else {
-                        let remaining = Duration::from_millis(
-                            (job.deadline_at - now).clamp(1, u32::MAX as i64) as u64,
-                        );
-                        match tokio::time::timeout(remaining, executor(job)).await {
-                            Ok(r) => r,
-                            Err(_) => {
-                                Err(ToolFailure::new("timed_out", "execution exceeded deadline"))
+                        // Take job. None = canceled while still queued (pending
+                        // was already removed by cancel(); depth was corrected there)
+                        // → receiver gets Err because the channel is closed here.
+                        let Some(job) = ({
+                            let mut g = crate::lock(&inner);
+                            let job = g.pending.remove(&call_id);
+                            if job.is_some() {
+                                g.depth = g.depth.saturating_sub(1);
                             }
+                            job
+                        }) else {
+                            drop(done);
+                            return;
+                        };
+
+                        let mut slot_guard =
+                            AgentSlotGuard::new(inner.clone(), job.agent_id.clone());
+                        let now = now_ms();
+                        let result = if now >= job.deadline_at {
+                            // Deadline passed before execution → `expired` (not timed_out).
+                            Err(ToolFailure::new(
+                                "expired",
+                                "deadline passed before execution",
+                            ))
+                        } else {
+                            let remaining = Duration::from_millis(
+                                (job.deadline_at - now).clamp(1, u32::MAX as i64) as u64,
+                            );
+                            match tokio::time::timeout(remaining, executor(job)).await {
+                                Ok(r) => r,
+                                Err(_) => Err(ToolFailure::new(
+                                    "timed_out",
+                                    "execution exceeded deadline",
+                                )),
+                            }
+                        };
+
+                        // Done: release the per-agent in-flight limit immediately before notifying caller.
+                        slot_guard.release_now();
+                        // The receiver may already be gone (agent disconnect):
+                        // the result is still recorded by the executor (tool_calls) —
+                        // a send failure only means there is no receiver.
+                        if done.send(result).is_err() { /* receiver dropped (agent disconnected); result already persisted in tool_calls */
                         }
-                    };
+                    });
+                }
+            });
+        };
 
-                    // Done: release the per-agent in-flight limit immediately before notifying caller.
-                    slot_guard.release_now();
-                    // The receiver may already be gone (agent disconnect):
-                    // the result is still recorded by the executor (tool_calls) —
-                    // a send failure only means there is no receiver.
-                    if done.send(result).is_err() { /* receiver dropped (agent disconnected); result already persisted in tool_calls */
-                    }
-                });
-            }
-        });
+        spawn_lane(
+            release_rx,
+            true,
+            inner.clone(),
+            Arc::clone(&gate),
+            executor.clone(),
+        );
+        spawn_lane(normal_rx, false, inner.clone(), Arc::clone(&gate), executor);
 
-        Arc::new(Queue { tx, inner, cfg })
+        Arc::new(Queue {
+            tx,
+            release_tx,
+            inner,
+            gate,
+            cfg,
+        })
     }
 
     /// Admission + enqueue. Returns a result receiver; `tool_calls` status
@@ -292,22 +446,37 @@ impl Queue {
     ) -> Result<oneshot::Receiver<Result<Value, ToolFailure>>, EnqueueError> {
         let call_id = job.call_id.clone();
         let agent_id = job.agent_id.clone();
+        let is_release = is_release_priority_tool(&job.tool);
         let (done_tx, done_rx) = oneshot::channel();
         {
             let mut g = crate::lock(&self.inner);
-            if g.depth >= self.cfg.max_depth {
+            let depth_cap = if is_release {
+                self.cfg
+                    .max_depth
+                    .saturating_add(RELEASE_QUEUE_EXTRA_CAPACITY)
+            } else {
+                self.cfg.max_depth
+            };
+            if g.depth >= depth_cap {
                 return Err(EnqueueError::QueueFull);
             }
-            let inflight = g.per_agent.get(&agent_id).copied().unwrap_or(0);
-            if inflight >= self.cfg.per_agent_inflight {
-                return Err(EnqueueError::QueueFull);
+            if !is_release {
+                let inflight = g.per_agent.get(&agent_id).copied().unwrap_or(0);
+                if inflight >= self.cfg.per_agent_inflight {
+                    return Err(EnqueueError::QueueFull);
+                }
             }
 
             g.depth += 1;
             *g.per_agent.entry(agent_id.clone()).or_insert(0) += 1;
             g.pending.insert(call_id.clone(), job);
         }
-        if self.tx.try_send((call_id.clone(), done_tx)).is_err() {
+        let send_res = if is_release {
+            self.release_tx.try_send((call_id.clone(), done_tx))
+        } else {
+            self.tx.try_send((call_id.clone(), done_tx))
+        };
+        if send_res.is_err() {
             // Roll back admission accounting so canceled tombstones / closed channels never leak capacity (AUD-T5-01).
             let mut g = crate::lock(&self.inner);
             if g.pending.remove(&call_id).is_some() {
@@ -331,9 +500,19 @@ impl Queue {
         }
     }
 
-    /// Current depth (T-1.7 telemetry).
+    /// Current queued depth (T-1.7 telemetry).
     pub fn depth(&self) -> usize {
         crate::lock(&self.inner).depth
+    }
+
+    /// Current effective worker concurrency limit after governor CPU/RAM degradation (`D48`).
+    pub fn effective_worker_limit(&self) -> usize {
+        self.gate.effective_limit()
+    }
+
+    /// Currently executing worker count.
+    pub fn in_flight(&self) -> usize {
+        self.gate.in_flight()
     }
 }
 
@@ -549,5 +728,90 @@ mod tests {
         let out = rx2.await.unwrap().unwrap();
         assert_eq!(out["ok"], true);
         assert_eq!(out["id"], "after-panic");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn t29_4_dynamic_worker_degradation_and_release_priority_under_critical() {
+        use crate::resources::{GovernorConfig, HostMetricsSnapshot, PressureLevel};
+        use std::sync::atomic::AtomicUsize;
+
+        let gov = Arc::new(ResourceGovernor::new(GovernorConfig::default()).unwrap());
+        // Push governor into L3 Critical immediately (PSI mem full10 = 20.0 -> effective_worker_limit(6) = 2).
+        let crit_snap = HostMetricsSnapshot {
+            mem_total_bytes: 16 * 1024 * 1024 * 1024,
+            mem_available_bytes: 512 * 1024 * 1024,
+            self_rss_bytes: 64 * 1024 * 1024,
+            cgroup_limit_bytes: None,
+            psi_mem_some10: Some(30.0),
+            psi_mem_full10: Some(20.0),
+            psi_cpu_some10: Some(50.0),
+            cpu_cores: 8,
+        };
+        gov.update_host_metrics(crit_snap, 1_000);
+        assert_eq!(gov.level(), PressureLevel::Critical);
+
+        let active_normal = Arc::new(AtomicUsize::new(0));
+        let max_observed_normal = Arc::new(AtomicUsize::new(0));
+        let (hold_tx, hold_rx) = tokio::sync::watch::channel(false);
+
+        let active_c = Arc::clone(&active_normal);
+        let max_c = Arc::clone(&max_observed_normal);
+        let executor: Executor = Arc::new(move |j: Job| {
+            let active_c = Arc::clone(&active_c);
+            let max_c = Arc::clone(&max_c);
+            let mut rx = hold_rx.clone();
+            Box::pin(async move {
+                if is_release_priority_tool(&j.tool) {
+                    return Ok(serde_json::json!({ "released": true, "id": j.call_id }));
+                }
+                let cur = active_c.fetch_add(1, Ordering::SeqCst) + 1;
+                max_c.fetch_max(cur, Ordering::SeqCst);
+                let _ = rx.wait_for(|done| *done).await;
+                active_c.fetch_sub(1, Ordering::SeqCst);
+                Ok(serde_json::json!({ "ok": true, "id": j.call_id }))
+            })
+        });
+
+        let q = Queue::start_with_governor(
+            QueueConfig {
+                max_depth: 16,
+                workers: 6,
+                per_agent_inflight: 8,
+            },
+            executor,
+            Some(Arc::clone(&gov)),
+        );
+        assert_eq!(q.effective_worker_limit(), 2);
+
+        // Submit 4 normal blocking jobs: only 2 must run concurrently under L3 Critical.
+        let mut normal_rxs = Vec::new();
+        for i in 0..4 {
+            normal_rxs.push(q.submit(job(&format!("n-{i}"), "agent-a", 5_000)).unwrap());
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(max_observed_normal.load(Ordering::SeqCst), 2);
+        assert_eq!(active_normal.load(Ordering::SeqCst), 2);
+
+        // Meanwhile, a release-priority op (`buffer.commit`) MUST bypass the degraded cap and complete immediately!
+        let mut commit_job = job("commit-now", "agent-a", 5_000);
+        commit_job.tool = "buffer.commit".to_string();
+        let commit_rx = q.submit(commit_job).unwrap();
+        let commit_out = tokio::time::timeout(Duration::from_millis(500), commit_rx)
+            .await
+            .expect("release-priority op must not hang behind degraded normal workers")
+            .unwrap()
+            .unwrap();
+        assert_eq!(commit_out["released"], true);
+
+        // Release blocked normal jobs so all 4 finish cleanly without hanging.
+        let _ = hold_tx.send(true);
+        for rx in normal_rxs {
+            let out = tokio::time::timeout(Duration::from_secs(2), rx)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(out["ok"], true);
+        }
     }
 }

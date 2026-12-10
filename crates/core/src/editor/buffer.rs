@@ -12,7 +12,7 @@
 //! trunk + journal. A `pin`ned buffer (quiesce, F2c) is never evicted.
 //! After a successful commit, the caller `discard`s to drop the buffer + journal.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -188,7 +188,7 @@ struct FileBuffer {
     /// delta source (avoids a double representation; evict truly releases
     /// memory). `next_seq` is kept so op numbering continues. `Arc` so
     /// a copy-on-write branch can share content until the first patch (T-2.5).
-    content: Option<Arc<Vec<u8>>>,
+    content: Option<Arc<[u8]>>,
     next_seq: u64,
 }
 
@@ -460,7 +460,7 @@ impl BufferStore {
                 path,
                 FileBuffer {
                     trunk_hash: hash,
-                    content: Some(Arc::new(content)),
+                    content: Some(Arc::from(content)),
                     next_seq,
                 },
             );
@@ -486,8 +486,19 @@ impl BufferStore {
         path: &str,
         trunk: &[u8],
     ) -> Result<(), BufferError> {
+        self.begin_file_shared(ticket, path, Arc::from(trunk))
+    }
+
+    /// Zero-copy variant of [`Self::begin_file`] accepting a shared `Arc<[u8]>` trunk so
+    /// multiple sessions or branches opening the same file do not duplicate RAM (`D48`).
+    pub fn begin_file_shared(
+        &mut self,
+        ticket: &str,
+        path: &str,
+        trunk: Arc<[u8]>,
+    ) -> Result<(), BufferError> {
         self.ensure_ticket(ticket)?;
-        let hash = hash_bytes(trunk);
+        let hash = hash_bytes(&trunk);
         {
             let buf = self
                 .buffers
@@ -517,7 +528,7 @@ impl BufferStore {
             path.to_string(),
             FileBuffer {
                 trunk_hash: hash,
-                content: Some(Arc::new(trunk.to_vec())),
+                content: Some(trunk),
                 next_seq: 0,
             },
         );
@@ -611,13 +622,17 @@ impl BufferStore {
         let content = file.content.as_mut().ok_or_else(|| BufferError::Evicted {
             ticket: ticket.to_string(),
         })?;
-        // Copy-on-write: clone contents only when a branch shares the `Arc`.
-        let content = Arc::make_mut(content);
-        let mut next = Vec::with_capacity(content.len() + replacement.len());
+        // Copy-on-write: build patched bytes into a new `Arc<[u8]>` without mutating shared slices.
+        let mut next = Vec::with_capacity(
+            content
+                .len()
+                .saturating_sub(end.saturating_sub(start))
+                .saturating_add(replacement.len()),
+        );
         next.extend_from_slice(&content[..start]);
         next.extend_from_slice(replacement.as_bytes());
         next.extend_from_slice(&content[end..]);
-        *content = next;
+        *content = Arc::from(next);
 
         file.next_seq += 1;
         Ok(())
@@ -639,7 +654,7 @@ impl BufferStore {
             })?;
         file.content
             .as_ref()
-            .map(|c| c.as_ref().clone())
+            .map(|c| c.as_ref().to_vec())
             .ok_or_else(|| BufferError::Evicted {
                 ticket: ticket.to_string(),
             })
@@ -661,13 +676,25 @@ impl BufferStore {
         Ok(buf.paths.keys().cloned().collect())
     }
 
+    /// Count unique materialized `Arc<[u8]>` bytes in RAM (deduplicated across CoW shares).
     pub fn ram_used(&self) -> u64 {
-        self.buffers
-            .values()
-            .flat_map(|b| b.paths.values())
-            .filter_map(|f| f.content.as_ref())
-            .map(|c| c.len() as u64)
-            .sum()
+        let mut seen = HashSet::new();
+        self.ram_used_tracking(&mut seen)
+    }
+
+    /// Accumulate unique materialized `Arc<[u8]>` bytes into `seen_ptrs` so callers sharing
+    /// the same `Arc<[u8]>` trunks do not double-count physical RAM (`D48`).
+    pub fn ram_used_tracking(&self, seen_ptrs: &mut HashSet<usize>) -> u64 {
+        let mut total = 0u64;
+        for f in self.buffers.values().flat_map(|b| b.paths.values()) {
+            if let Some(ref c) = f.content {
+                let ptr = Arc::as_ptr(c) as *const u8 as usize;
+                if seen_ptrs.insert(ptr) {
+                    total = total.saturating_add(c.len() as u64);
+                }
+            }
+        }
+        total
     }
 
     /// fsync the ticket journal (checkpoint).
@@ -695,11 +722,18 @@ impl BufferStore {
     /// Evict idle buffers (past `idle_evict_after`); pinned buffers are skipped.
     /// Returns the ids of evicted tickets.
     pub fn evict_idle(&mut self) -> Vec<String> {
-        let idle_ms = self.config.idle_evict_after.as_millis() as i64;
+        self.evict_idle_with_timeout(self.config.idle_evict_after).0
+    }
+
+    /// Evict idle buffers past an explicit `idle_after` threshold (`D48` tiered pressure).
+    /// Pinned buffers are never evicted. Returns `(evicted_ticket_ids, freed_bytes)`.
+    pub fn evict_idle_with_timeout(&mut self, idle_after: Duration) -> (Vec<String>, u64) {
+        let idle_ms = i64::try_from(idle_after.as_millis()).unwrap_or(i64::MAX);
         let now = self.now;
+        let before = self.ram_used();
         let mut evicted = Vec::new();
         for (ticket, buf) in self.buffers.iter_mut() {
-            if buf.pinned || now - buf.last_access < idle_ms {
+            if buf.pinned || now.saturating_sub(buf.last_access) < idle_ms {
                 continue;
             }
             let mut any = false;
@@ -709,17 +743,27 @@ impl BufferStore {
                 }
             }
             if any {
+                // Close append handle while evicted so idle tickets do not retain open FDs.
+                buf.handle = None;
                 evicted.push(ticket.clone());
             }
         }
-        evicted
+        let freed = before.saturating_sub(self.ram_used());
+        (evicted, freed)
     }
 
-    /// Evict LRU until RAM usage ≤ budget; pinned buffers are skipped. If all
-    /// remaining are pinned, stop (cannot be forced without breaking invariants).
+    /// Evict LRU until RAM usage ≤ configured budget; pinned buffers are skipped.
     pub fn enforce_ram_budget(&mut self) -> Vec<String> {
+        self.enforce_ram_budget_target(self.config.ram_budget_bytes)
+            .0
+    }
+
+    /// Evict LRU non-pinned materialized tickets until `ram_used() <= target_bytes` (`D48`).
+    /// Pinned buffers are never evicted. Returns `(evicted_ticket_ids, freed_bytes)`.
+    pub fn enforce_ram_budget_target(&mut self, target_bytes: u64) -> (Vec<String>, u64) {
+        let before = self.ram_used();
         let mut evicted = Vec::new();
-        while self.ram_used() > self.config.ram_budget_bytes {
+        while self.ram_used() > target_bytes {
             let victim = self
                 .buffers
                 .iter()
@@ -732,13 +776,24 @@ impl BufferStore {
                         for file in buf.paths.values_mut() {
                             file.content = None;
                         }
+                        buf.handle = None;
                     }
                     evicted.push(ticket);
                 }
                 None => break,
             }
         }
-        evicted
+        let freed = before.saturating_sub(self.ram_used());
+        (evicted, freed)
+    }
+
+    /// Release idle journal file handles across all buffers after bulk eviction (`D48`).
+    pub fn shrink_containers(&mut self) {
+        for buf in self.buffers.values_mut() {
+            if !buf.pinned {
+                buf.handle = None;
+            }
+        }
     }
 
     /// Drop a ticket's buffer + journal with no residue (used after a successful
@@ -1124,6 +1179,52 @@ mod tests {
         let trunk = MapTrunk::new();
         let err = s.open("../evil", &trunk).unwrap_err();
         assert!(matches!(err, BufferError::InvalidTicket(_)));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shared_arc_trunk_and_dynamic_reclaim_targets_respect_pinned_buffers() {
+        let root = temp_root("arc-reclaim");
+        let shared: Arc<[u8]> = Arc::from(b"0123456789abcdef".as_slice());
+        let mut s = store(&root, BufferConfig::default());
+
+        s.tick(10_000);
+        s.open("t1", &MapTrunk::new()).unwrap();
+        s.begin_file_shared("t1", "src/a.rs", Arc::clone(&shared))
+            .unwrap();
+        s.open("t2", &MapTrunk::new()).unwrap();
+        s.begin_file_shared("t2", "src/a.rs", Arc::clone(&shared))
+            .unwrap();
+        // Shared Arc<[u8]> is counted once in physical RAM (16 bytes, not 32).
+        assert_eq!(s.ram_used(), 16);
+
+        // Patching t2 allocates its own buffer (16 bytes) while t1 keeps the original 16 bytes.
+        s.tick(20_000);
+        s.patch("t2", "src/a.rs", 0, 1, "X").unwrap();
+        assert_eq!(s.ram_used(), 32);
+
+        // Pin t1 so dynamic reclaim skips it and evicts t2 instead.
+        s.set_pinned("t1", true).unwrap();
+        let (evicted, freed) = s.enforce_ram_budget_target(16);
+        assert_eq!(evicted, vec!["t2".to_string()]);
+        assert_eq!(freed, 16);
+        assert!(s.is_materialized("t1", "src/a.rs"));
+        assert!(!s.is_materialized("t2", "src/a.rs"));
+
+        // Idle timeout eviction with custom 5s threshold skips pinned t1.
+        s.tick(100_000);
+        let (idle_evicted, idle_freed) = s.evict_idle_with_timeout(Duration::from_secs(5));
+        assert!(idle_evicted.is_empty());
+        assert_eq!(idle_freed, 0);
+
+        // Unpin t1 and evict via custom idle timeout.
+        s.set_pinned("t1", false).unwrap();
+        let (idle_evicted2, idle_freed2) = s.evict_idle_with_timeout(Duration::from_secs(5));
+        assert_eq!(idle_evicted2, vec!["t1".to_string()]);
+        assert_eq!(idle_freed2, 16);
+        assert_eq!(s.ram_used(), 0);
+        s.shrink_containers();
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

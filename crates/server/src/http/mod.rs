@@ -86,6 +86,23 @@ pub fn build_state(
                     .publish_event("workspace.command_updated", payload.to_string());
             }
         }));
+    let weak_reclaim = Arc::downgrade(&state);
+    state
+        .runtime
+        .set_control_reclaim_hook(Arc::new(move |level, now, allow_shrink| {
+            let Some(st) = weak_reclaim.upgrade() else {
+                return 0;
+            };
+            let traces = st.control.request_traces.reclaim(level, allow_shrink) as u64;
+            let proxy_cache = st.control.proxy.reclaim_cache(level, now, allow_shrink) as u64;
+            let logs = st.control.logger.reclaim(level, allow_shrink) as u64;
+            let live_ws = u64::from(st.control.reclaim_live_workspaces_cache(level, now));
+            traces
+                .saturating_mul(4_096)
+                .saturating_add(proxy_cache.saturating_mul(2_048))
+                .saturating_add(logs.saturating_mul(512))
+                .saturating_add(live_ws.saturating_mul(1_024))
+        }));
     let weak = Arc::downgrade(&state);
     logger.set_workspace_log_hook(Arc::new(move |ws_id, entry| {
         if let Some(st) = weak.upgrade()

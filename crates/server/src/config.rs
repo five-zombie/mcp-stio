@@ -116,6 +116,8 @@ pub struct Config {
     pub line_ending: mcp_studio_core::editor::commit::LineEnding,
     /// Boot-time durable queue recovery policy (`none` | `idempotent_only`, F20: T-20.1).
     pub replay_policy: mcp_studio_core::queue::ReplayPolicy,
+    /// Adaptive RAM/CPU resource governor settings (75%-80% ceilings, survival floor; F29 / D48).
+    pub resource_governor: mcp_studio_core::resources::GovernorConfig,
     /// Cross-machine replication CLI options (F21: T-21.2).
     pub replication_strategy: String,
     pub replication_since_ts: i64,
@@ -144,6 +146,7 @@ impl Default for Config {
             default_max_tool_answer_chars: 32_768,
             line_ending: mcp_studio_core::editor::commit::LineEnding::Native,
             replay_policy: mcp_studio_core::queue::ReplayPolicy::None,
+            resource_governor: mcp_studio_core::resources::GovernorConfig::default(),
             replication_strategy: "abort_on_conflict".into(),
             replication_since_ts: 0,
             replication_key: None,
@@ -244,6 +247,13 @@ Options:
   --max-tool-answer-chars <n> max characters per tool answer (default 32768)
   --line-ending <mode>       native|lf|crlf when writing files (default native)
   --replay-policy <mode>     none|idempotent_only durable queue boot replay (default none)
+  --soft-ram-pct <n>         proactive RAM reclaim ceiling % of available pool (1..=75, default 75)
+  --hard-ram-pct <n>         absolute never-exceed RAM ceiling % (soft < hard <= 80, default 80)
+  --min-ram-floor-mb <n>     minimum survival RAM floor in MiB (16..=128, default 32)
+  --max-ram-cap-mb <n|none>  optional max managed RAM cap in MiB (default 256)
+  --psi-enabled <bool>       enable Linux PSI pressure sensing (true|false, default true)
+  --min-interactive-workers <n>
+                             minimum active interactive workers under load (>= 1, default 2)
   --install-service          install binary to ~/.local/bin and enable systemd user service
   --uninstall-service        disable and remove the systemd user service
   --status                   show a headless/SSH TUI status summary
@@ -274,7 +284,10 @@ Env: MCP_STUDIO_CONTROL_PLANE_HOST/PORT/PUBLIC_ORIGIN/TRUSTED_PROXY_CIDRS,
      MCP_STUDIO_MAX_BODY_BYTES, MCP_STUDIO_SYMBOL_INFO_BUDGET,
      MCP_STUDIO_MAX_TOOL_ANSWER_CHARS, MCP_STUDIO_LINE_ENDING,
      MCP_STUDIO_REPLAY_POLICY, MCP_STUDIO_MASTER_KEY,
-     MCP_STUDIO_REPLICATION_KEY
+     MCP_STUDIO_REPLICATION_KEY, MCP_STUDIO_SOFT_RAM_PCT,
+     MCP_STUDIO_HARD_RAM_PCT, MCP_STUDIO_MIN_RAM_FLOOR_MB,
+     MCP_STUDIO_MAX_RAM_CAP_MB, MCP_STUDIO_PSI_ENABLED,
+     MCP_STUDIO_MIN_INTERACTIVE_WORKERS
 ";
 
 /// Full load: default → file → env → CLI → validation.
@@ -340,6 +353,7 @@ fn apply_file(cfg: &mut Config, path: &Path) -> Result<(), LoadError> {
         "line_ending",
         "replay_policy",
         "trusted_dir_projects",
+        "resource_governor",
     ];
     for key in obj.keys() {
         if !ALLOWED_TOP_KEYS.contains(&key.as_str()) {
@@ -485,7 +499,71 @@ fn apply_file(cfg: &mut Config, path: &Path) -> Result<(), LoadError> {
         }
         cfg.trusted_dir_projects = dirs;
     }
+    if let Some(rg_val) = obj.get("resource_governor") {
+        let rg = rg_val
+            .as_object()
+            .ok_or_else(|| parse_err("resource_governor must be an object".to_string()))?;
+        const ALLOWED_RG_KEYS: &[&str] = &[
+            "soft_ram_pct",
+            "hard_ram_pct",
+            "min_floor_mb",
+            "max_cap_mb",
+            "psi_enabled",
+            "min_interactive_workers",
+            "recovery_cooldown_ms",
+            "heavy_reclaim_cooldown_ms",
+        ];
+        for key in rg.keys() {
+            if !ALLOWED_RG_KEYS.contains(&key.as_str()) {
+                return Err(parse_err(format!("unknown resource_governor key '{key}'")));
+            }
+        }
+        if let Some(v) = rg.get("soft_ram_pct") {
+            let n = v.as_u64().ok_or_else(invalid)?;
+            cfg.resource_governor.soft_ram_pct = u8::try_from(n).map_err(|_| invalid())?;
+        }
+        if let Some(v) = rg.get("hard_ram_pct") {
+            let n = v.as_u64().ok_or_else(invalid)?;
+            cfg.resource_governor.hard_ram_pct = u8::try_from(n).map_err(|_| invalid())?;
+        }
+        if let Some(v) = rg.get("min_floor_mb") {
+            let mb = v.as_u64().ok_or_else(invalid)?;
+            cfg.resource_governor.min_ram_floor_bytes =
+                mb.checked_mul(1024 * 1024).ok_or_else(invalid)?;
+        }
+        if let Some(v) = rg.get("max_cap_mb") {
+            if v.is_null() {
+                cfg.resource_governor.max_cap_bytes = None;
+            } else {
+                let mb = v.as_u64().ok_or_else(invalid)?;
+                cfg.resource_governor.max_cap_bytes =
+                    Some(mb.checked_mul(1024 * 1024).ok_or_else(invalid)?);
+            }
+        }
+        if let Some(v) = rg.get("psi_enabled") {
+            cfg.resource_governor.psi_enabled = v.as_bool().ok_or_else(invalid)?;
+        }
+        if let Some(v) = rg.get("min_interactive_workers") {
+            let n = v.as_u64().ok_or_else(invalid)?;
+            cfg.resource_governor.min_interactive_workers =
+                usize::try_from(n).map_err(|_| invalid())?;
+        }
+        if let Some(v) = rg.get("recovery_cooldown_ms") {
+            cfg.resource_governor.recovery_cooldown_ms = v.as_i64().ok_or_else(invalid)?;
+        }
+        if let Some(v) = rg.get("heavy_reclaim_cooldown_ms") {
+            cfg.resource_governor.heavy_reclaim_cooldown_ms = v.as_i64().ok_or_else(invalid)?;
+        }
+    }
     Ok(())
+}
+
+fn parse_bool_str(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
+    }
 }
 
 fn apply_env(cfg: &mut Config, env: &EnvLookup, diag: &mut Diag) -> Result<(), LoadError> {
@@ -510,6 +588,15 @@ fn apply_env(cfg: &mut Config, env: &EnvLookup, diag: &mut Diag) -> Result<(), L
         ("MCP_STUDIO_TLS_KEY_FILE", Kind::TlsKey),
         ("MCP_STUDIO_CONTROL_PLANE_PUBLIC_ORIGIN", Kind::PublicOrigin),
         ("MCP_STUDIO_REPLAY_POLICY", Kind::ReplayPolicy),
+        ("MCP_STUDIO_SOFT_RAM_PCT", Kind::SoftRamPct),
+        ("MCP_STUDIO_HARD_RAM_PCT", Kind::HardRamPct),
+        ("MCP_STUDIO_MIN_RAM_FLOOR_MB", Kind::MinRamFloorMb),
+        ("MCP_STUDIO_MAX_RAM_CAP_MB", Kind::MaxRamCapMb),
+        ("MCP_STUDIO_PSI_ENABLED", Kind::PsiEnabled),
+        (
+            "MCP_STUDIO_MIN_INTERACTIVE_WORKERS",
+            Kind::MinInteractiveWorkers,
+        ),
     ];
     #[derive(Clone, Copy)]
     enum Kind {
@@ -530,6 +617,12 @@ fn apply_env(cfg: &mut Config, env: &EnvLookup, diag: &mut Diag) -> Result<(), L
         TlsKey,
         PublicOrigin,
         ReplayPolicy,
+        SoftRamPct,
+        HardRamPct,
+        MinRamFloorMb,
+        MaxRamCapMb,
+        PsiEnabled,
+        MinInteractiveWorkers,
     }
 
     for (key, kind) in kind_env {
@@ -648,6 +741,64 @@ fn apply_env(cfg: &mut Config, env: &EnvLookup, diag: &mut Diag) -> Result<(), L
                     }
                 }
             }
+            Kind::SoftRamPct => match raw.trim().parse::<u8>() {
+                Ok(n) => cfg.resource_governor.soft_ram_pct = n,
+                Err(_) => {
+                    diag.set(format!("env {key}: not a percentage '{raw}'"));
+                    return Err(LoadError::Invalid);
+                }
+            },
+            Kind::HardRamPct => match raw.trim().parse::<u8>() {
+                Ok(n) => cfg.resource_governor.hard_ram_pct = n,
+                Err(_) => {
+                    diag.set(format!("env {key}: not a percentage '{raw}'"));
+                    return Err(LoadError::Invalid);
+                }
+            },
+            Kind::MinRamFloorMb => match raw
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .and_then(|mb| mb.checked_mul(1024 * 1024))
+            {
+                Some(bytes) => cfg.resource_governor.min_ram_floor_bytes = bytes,
+                None => {
+                    diag.set(format!("env {key}: invalid MiB value '{raw}'"));
+                    return Err(LoadError::Invalid);
+                }
+            },
+            Kind::MaxRamCapMb => {
+                let trimmed = raw.trim();
+                if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("off") {
+                    cfg.resource_governor.max_cap_bytes = None;
+                } else {
+                    match trimmed
+                        .parse::<u64>()
+                        .ok()
+                        .and_then(|mb| mb.checked_mul(1024 * 1024))
+                    {
+                        Some(bytes) => cfg.resource_governor.max_cap_bytes = Some(bytes),
+                        None => {
+                            diag.set(format!("env {key}: invalid MiB value '{raw}'"));
+                            return Err(LoadError::Invalid);
+                        }
+                    }
+                }
+            }
+            Kind::PsiEnabled => match parse_bool_str(&raw) {
+                Some(b) => cfg.resource_governor.psi_enabled = b,
+                None => {
+                    diag.set(format!("env {key}: expected true|false ('{raw}')"));
+                    return Err(LoadError::Invalid);
+                }
+            },
+            Kind::MinInteractiveWorkers => match raw.trim().parse::<usize>() {
+                Ok(n) => cfg.resource_governor.min_interactive_workers = n,
+                Err(_) => {
+                    diag.set(format!("env {key}: not a worker count '{raw}'"));
+                    return Err(LoadError::Invalid);
+                }
+            },
         }
     }
     Ok(())
@@ -762,6 +913,68 @@ fn apply_cli(cfg: &mut Config, args: &[String], diag: &mut Diag) -> Result<(), L
                     mcp_studio_core::queue::ReplayPolicy::parse(&v).ok_or_else(|| {
                         diag.set(format!(
                             "CLI --replay-policy: expected none or idempotent_only ('{v}')"
+                        ));
+                        LoadError::Invalid
+                    })?;
+            }
+            "--soft-ram-pct" => {
+                let v = value(&mut i, "--soft-ram-pct")?;
+                cfg.resource_governor.soft_ram_pct = v.trim().parse::<u8>().map_err(|_| {
+                    diag.set(format!("CLI --soft-ram-pct: not a percentage '{v}'"));
+                    LoadError::Invalid
+                })?;
+            }
+            "--hard-ram-pct" => {
+                let v = value(&mut i, "--hard-ram-pct")?;
+                cfg.resource_governor.hard_ram_pct = v.trim().parse::<u8>().map_err(|_| {
+                    diag.set(format!("CLI --hard-ram-pct: not a percentage '{v}'"));
+                    LoadError::Invalid
+                })?;
+            }
+            "--min-ram-floor-mb" => {
+                let v = value(&mut i, "--min-ram-floor-mb")?;
+                let mb = v.trim().parse::<u64>().map_err(|_| {
+                    diag.set(format!("CLI --min-ram-floor-mb: not a MiB integer '{v}'"));
+                    LoadError::Invalid
+                })?;
+                cfg.resource_governor.min_ram_floor_bytes =
+                    mb.checked_mul(1024 * 1024).ok_or_else(|| {
+                        diag.set(format!("CLI --min-ram-floor-mb: overflow '{v}'"));
+                        LoadError::Invalid
+                    })?;
+            }
+            "--max-ram-cap-mb" => {
+                let v = value(&mut i, "--max-ram-cap-mb")?;
+                let trimmed = v.trim();
+                if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("off") {
+                    cfg.resource_governor.max_cap_bytes = None;
+                } else {
+                    let mb = trimmed.parse::<u64>().map_err(|_| {
+                        diag.set(format!(
+                            "CLI --max-ram-cap-mb: expected MiB integer or 'none' ('{v}')"
+                        ));
+                        LoadError::Invalid
+                    })?;
+                    cfg.resource_governor.max_cap_bytes =
+                        Some(mb.checked_mul(1024 * 1024).ok_or_else(|| {
+                            diag.set(format!("CLI --max-ram-cap-mb: overflow '{v}'"));
+                            LoadError::Invalid
+                        })?);
+                }
+            }
+            "--psi-enabled" => {
+                let v = value(&mut i, "--psi-enabled")?;
+                cfg.resource_governor.psi_enabled = parse_bool_str(&v).ok_or_else(|| {
+                    diag.set(format!("CLI --psi-enabled: expected true|false ('{v}')"));
+                    LoadError::Invalid
+                })?;
+            }
+            "--min-interactive-workers" => {
+                let v = value(&mut i, "--min-interactive-workers")?;
+                cfg.resource_governor.min_interactive_workers =
+                    v.trim().parse::<usize>().map_err(|_| {
+                        diag.set(format!(
+                            "CLI --min-interactive-workers: not an integer '{v}'"
                         ));
                         LoadError::Invalid
                     })?;
@@ -925,6 +1138,10 @@ fn validate(cfg: &Config, diag: &mut Diag) -> Result<(), LoadError> {
         && let Err(msg) = normalize_public_origin(origin)
     {
         diag.set(format!("config: control_plane.public_origin: {msg}"));
+        return Err(LoadError::Invalid);
+    }
+    if let Err(e) = cfg.resource_governor.validate() {
+        diag.set(format!("config: resource_governor: {e}"));
         return Err(LoadError::Invalid);
     }
     Ok(())
@@ -1554,6 +1771,130 @@ mod tests {
                 &["--replication-since".into(), "-10".into()],
                 &EnvLookup::from_pairs(&[]),
                 &mut diag_neg
+            )
+            .is_err()
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn resource_governor_config_precedence_and_fail_fast_validation() {
+        let dir = std::env::temp_dir().join(format!(
+            "mcp-studio-cfg-rg-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let valid_file = dir.join("rg.json");
+        std::fs::write(
+            &valid_file,
+            r#"{
+                "resource_governor": {
+                    "soft_ram_pct": 70,
+                    "hard_ram_pct": 78,
+                    "min_floor_mb": 48,
+                    "max_cap_mb": 512,
+                    "psi_enabled": false,
+                    "min_interactive_workers": 3
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let mut diag = Diag::default();
+        let cfg_file = load(
+            &["--config".into(), valid_file.to_string_lossy().into_owned()],
+            &EnvLookup::from_pairs(&[]),
+            &mut diag,
+        )
+        .unwrap();
+        assert_eq!(cfg_file.resource_governor.soft_ram_pct, 70);
+        assert_eq!(cfg_file.resource_governor.hard_ram_pct, 78);
+        assert_eq!(
+            cfg_file.resource_governor.min_ram_floor_bytes,
+            48 * 1024 * 1024
+        );
+        assert_eq!(
+            cfg_file.resource_governor.max_cap_bytes,
+            Some(512 * 1024 * 1024)
+        );
+        assert!(!cfg_file.resource_governor.psi_enabled);
+        assert_eq!(cfg_file.resource_governor.min_interactive_workers, 3);
+
+        // Env overrides file, CLI overrides env.
+        let cfg_cli = load(
+            &[
+                "--config".into(),
+                valid_file.to_string_lossy().into_owned(),
+                "--soft-ram-pct".into(),
+                "72".into(),
+                "--hard-ram-pct".into(),
+                "80".into(),
+                "--max-ram-cap-mb".into(),
+                "none".into(),
+                "--psi-enabled".into(),
+                "true".into(),
+            ],
+            &EnvLookup::from_pairs(&[
+                ("MCP_STUDIO_SOFT_RAM_PCT", "68"),
+                ("MCP_STUDIO_MIN_RAM_FLOOR_MB", "64"),
+                ("MCP_STUDIO_MIN_INTERACTIVE_WORKERS", "4"),
+            ]),
+            &mut diag,
+        )
+        .unwrap();
+        assert_eq!(cfg_cli.resource_governor.soft_ram_pct, 72);
+        assert_eq!(cfg_cli.resource_governor.hard_ram_pct, 80);
+        assert_eq!(
+            cfg_cli.resource_governor.min_ram_floor_bytes,
+            64 * 1024 * 1024
+        );
+        assert_eq!(cfg_cli.resource_governor.max_cap_bytes, None);
+        assert!(cfg_cli.resource_governor.psi_enabled);
+        assert_eq!(cfg_cli.resource_governor.min_interactive_workers, 4);
+
+        // Fail-fast rejections: min_floor_mb == 0, hard > 80, soft >= hard, min_workers == 0, unknown key.
+        for (tag, env_pairs) in [
+            ("zero_floor", vec![("MCP_STUDIO_MIN_RAM_FLOOR_MB", "0")]),
+            ("hard_gt_80", vec![("MCP_STUDIO_HARD_RAM_PCT", "81")]),
+            (
+                "soft_ge_hard",
+                vec![
+                    ("MCP_STUDIO_SOFT_RAM_PCT", "75"),
+                    ("MCP_STUDIO_HARD_RAM_PCT", "75"),
+                ],
+            ),
+            (
+                "zero_workers",
+                vec![("MCP_STUDIO_MIN_INTERACTIVE_WORKERS", "0")],
+            ),
+        ] {
+            let mut d = Diag::default();
+            assert!(
+                load(&[], &EnvLookup::from_pairs(&env_pairs), &mut d).is_err(),
+                "expected fail-fast error for {tag}"
+            );
+        }
+
+        let unknown_key_file = dir.join("rg_bad.json");
+        std::fs::write(
+            &unknown_key_file,
+            r#"{"resource_governor": {"unknown_knob": 1}}"#,
+        )
+        .unwrap();
+        let mut d_unk = Diag::default();
+        assert!(
+            load(
+                &[
+                    "--config".into(),
+                    unknown_key_file.to_string_lossy().into_owned(),
+                ],
+                &EnvLookup::from_pairs(&[]),
+                &mut d_unk,
             )
             .is_err()
         );

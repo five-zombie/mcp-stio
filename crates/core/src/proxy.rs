@@ -513,6 +513,58 @@ impl ReadCache {
         removed
     }
 
+    /// Cooperatively reclaim cached read-only responses according to [`crate::resources::PressureLevel`]:
+    /// - `Normal`: remove expired entries only
+    /// - `Tight`: remove expired + evict 50% earliest-expiring remaining entries
+    /// - `Contention`: remove expired + evict 75% earliest-expiring remaining entries
+    /// - `Critical`: evict 100% of cached entries
+    pub fn reclaim(
+        &mut self,
+        level: crate::resources::PressureLevel,
+        now_ms: i64,
+        allow_shrink: bool,
+    ) -> usize {
+        use crate::resources::PressureLevel;
+        let before = self.entries.len();
+        if before == 0 {
+            return 0;
+        }
+        match level {
+            PressureLevel::Normal => {
+                self.entries.retain(|_, v| now_ms < v.expires_at);
+            }
+            PressureLevel::Tight | PressureLevel::Contention => {
+                self.entries.retain(|_, v| now_ms < v.expires_at);
+                let remaining = self.entries.len();
+                let evict_count = if level == PressureLevel::Tight {
+                    remaining / 2
+                } else {
+                    remaining.saturating_mul(3).div_ceil(4)
+                };
+                if evict_count > 0 {
+                    let mut by_expiry: Vec<(i64, String)> = self
+                        .entries
+                        .iter()
+                        .map(|(k, v)| (v.expires_at, k.clone()))
+                        .collect();
+                    by_expiry.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                    for (_, key) in by_expiry.into_iter().take(evict_count) {
+                        self.entries.remove(&key);
+                    }
+                }
+            }
+            PressureLevel::Critical => {
+                self.entries.clear();
+            }
+        }
+        let removed = before.saturating_sub(self.entries.len());
+        self.invalidations = self.invalidations.saturating_add(removed as u64);
+        if allow_shrink && removed > 0 {
+            self.entries.shrink_to_fit();
+        }
+        removed
+    }
+
     pub fn stats(&self) -> CacheStats {
         CacheStats {
             hits: self.hits,
@@ -663,5 +715,33 @@ mod tests {
         assert!(!is_sensitive_header_name("X-Tenant-Id"));
         assert!(is_forbidden_upstream_header("Host"));
         assert!(has_crlf("ok\r\nX-Injected: 1"));
+    }
+
+    #[test]
+    fn read_cache_tiered_reclaim_evicts_by_pressure_level() {
+        use crate::resources::PressureLevel;
+        let mut cache = ReadCache::new(10_000, 64);
+        for i in 0..8 {
+            let key = ReadCache::make_key("ws1", "up1", &format!("t{i}"), &json!({}));
+            // First 2 entries expire at 11_000; remaining 6 expire later.
+            let ts = if i < 2 {
+                1_000
+            } else {
+                5_000 + (i as i64) * 100
+            };
+            cache.put(key, "ws1", "up1", json!({"i": i}), ts);
+        }
+
+        // Normal at now=12_000: removes only the 2 expired entries (6 remain).
+        assert_eq!(cache.reclaim(PressureLevel::Normal, 12_000, false), 2);
+        assert_eq!(cache.stats().entries, 6);
+
+        // Tight: evicts 50% earliest-expiring of the 6 remaining (3 removed, 3 left).
+        assert_eq!(cache.reclaim(PressureLevel::Tight, 12_000, false), 3);
+        assert_eq!(cache.stats().entries, 3);
+
+        // Critical: evicts 100% remaining (3 removed, 0 left).
+        assert_eq!(cache.reclaim(PressureLevel::Critical, 12_000, true), 3);
+        assert_eq!(cache.stats().entries, 0);
     }
 }

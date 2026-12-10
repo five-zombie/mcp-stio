@@ -315,13 +315,27 @@ async fn run(cfg: config::Config, env: EnvLookup) {
         );
     }
 
-    // tool runtime + queue (T-1.1..T-1.4, F3b isolation, F3d master_key)
-    let runtime = tools::ToolRuntime::new_with_options(
+    // Adaptive Resource Governor (F29 / D48): 75%-80% RAM ceilings & survival floor.
+    let governor =
+        match mcp_studio_core::resources::ResourceGovernor::new(cfg.resource_governor.clone()) {
+            Ok(g) => Arc::new(g),
+            Err(e) => {
+                logger.error(
+                    "invalid resource_governor configuration",
+                    &[field("error", &e.to_string())],
+                );
+                std::process::exit(2);
+            }
+        };
+
+    // tool runtime + queue (T-1.1..T-1.4, F3b isolation, F3d master_key, F29 governor)
+    let runtime = tools::ToolRuntime::new_with_governor(
         database,
         i64::from(cfg.mcp_timeout_ms),
         token_pepper,
         master_key,
         cfg.trusted_dir_projects.clone(),
+        governor,
     );
     runtime.start_queue();
     match runtime.recover_durable_queue_on_boot(cfg.replay_policy) {
@@ -373,6 +387,39 @@ async fn run(cfg: config::Config, env: EnvLookup) {
         setup_token.as_deref(),
         logger.clone(),
     );
+
+    // Phase 29 (D48 / T-29.5): background OS resource sampler (2s) updating ResourceGovernor
+    // and triggering cooperative reclaim when host RAM/CPU pressure rises.
+    let resource_sampler_handle = {
+        let st_res = state.clone();
+        let log_res = logger.clone();
+        mcp_studio_server::resources::spawn_resource_sampler(
+            Arc::clone(&st_res.runtime.governor),
+            mcp_studio_server::resources::DEFAULT_SAMPLER_INTERVAL,
+            move |outcome, now| {
+                if outcome.escalated || outcome.recovered {
+                    log_res.info(
+                        "resource governor pressure transition",
+                        &[
+                            field("from", outcome.previous_level.as_str()),
+                            field("to", outcome.current_level.as_str()),
+                            int_field("rss_bytes", outcome.snapshot.rss_bytes as i64),
+                            int_field(
+                                "effective_budget_bytes",
+                                outcome.snapshot.effective_budget_bytes as i64,
+                            ),
+                        ],
+                    );
+                }
+                if outcome.reclaim_recommended {
+                    let freed = st_res.runtime.reclaim_for_pressure(0, now);
+                    if freed > 0 {
+                        st_res.runtime.governor.budget().record_reclaim_event();
+                    }
+                }
+            },
+        )
+    };
 
     // Phase 9 (D28 / T-9.4): periodic background janitor_run loop (every 5s) to release
     // expired leases, transition expired virtual sessions to `pending` (freezing their buffers),
@@ -521,6 +568,7 @@ async fn run(cfg: config::Config, env: EnvLookup) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
+    resource_sampler_handle.abort();
     janitor_handle.abort();
     let canceled_jobs = state.runtime.jobs.cancel_all();
     if canceled_jobs > 0 {
@@ -1355,25 +1403,44 @@ fn render_systemd_user_unit(
         exec_parts.push("--trusted-dir".to_string());
         exec_parts.push(systemd_quote_arg(&dir.to_string_lossy()));
     }
+    let default_rg = mcp_studio_core::resources::GovernorConfig::default();
+    if cfg.resource_governor.soft_ram_pct != default_rg.soft_ram_pct {
+        exec_parts.push("--soft-ram-pct".to_string());
+        exec_parts.push(cfg.resource_governor.soft_ram_pct.to_string());
+    }
+    if cfg.resource_governor.hard_ram_pct != default_rg.hard_ram_pct {
+        exec_parts.push("--hard-ram-pct".to_string());
+        exec_parts.push(cfg.resource_governor.hard_ram_pct.to_string());
+    }
+    if cfg.resource_governor.min_ram_floor_bytes != default_rg.min_ram_floor_bytes {
+        exec_parts.push("--min-ram-floor-mb".to_string());
+        exec_parts.push((cfg.resource_governor.min_ram_floor_bytes / (1024 * 1024)).to_string());
+    }
+    if cfg.resource_governor.max_cap_bytes != default_rg.max_cap_bytes {
+        exec_parts.push("--max-ram-cap-mb".to_string());
+        match cfg.resource_governor.max_cap_bytes {
+            Some(bytes) => exec_parts.push((bytes / (1024 * 1024)).to_string()),
+            None => exec_parts.push("none".to_string()),
+        }
+    }
+    if cfg.resource_governor.psi_enabled != default_rg.psi_enabled {
+        exec_parts.push("--psi-enabled".to_string());
+        exec_parts.push(cfg.resource_governor.psi_enabled.to_string());
+    }
+    if cfg.resource_governor.min_interactive_workers != default_rg.min_interactive_workers {
+        exec_parts.push("--min-interactive-workers".to_string());
+        exec_parts.push(cfg.resource_governor.min_interactive_workers.to_string());
+    }
     let exec_start = exec_parts.join(" ");
+    let floor_mb = (cfg.resource_governor.min_ram_floor_bytes / (1024 * 1024)).max(16);
+    let memory_high_mb = cfg
+        .resource_governor
+        .max_cap_bytes
+        .map(|b| (b / (1024 * 1024)).max(floor_mb))
+        .unwrap_or(256);
+    let memory_low_mb = floor_mb.saturating_mul(2).max(64).min(memory_high_mb);
     format!(
-        "[Unit]
-         Description=MCP Studio Control Plane & Proxy Hub
-         After=network-online.target
-         Wants=network-online.target
-
-         [Service]
-         Type=simple
-         ExecStart={exec_start}
-         Restart=on-failure
-         RestartSec=2
-         LimitNOFILE=65536
-         NoNewPrivileges=true
-         PrivateTmp=true
-
-         [Install]
-         WantedBy=default.target
-"
+        "[Unit]\nDescription=MCP Studio Control Plane & Proxy Hub\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nExecStart={exec_start}\nRestart=on-failure\nRestartSec=2\nLimitNOFILE=65536\nMemoryLow={memory_low_mb}M\nMemoryHigh={memory_high_mb}M\nEnvironment=MALLOC_ARENA_MAX=2\nEnvironment=MALLOC_TRIM_THRESHOLD_=131072\nNoNewPrivileges=true\nPrivateTmp=true\n\n[Install]\nWantedBy=default.target\n"
     )
 }
 
@@ -1571,6 +1638,10 @@ mod tests {
         assert!(unit.contains(
             "ExecStart=/home/user/.local/bin/mcp-studio --host 127.0.0.1 --port 8787 --data-dir /home/user/.local/share/mcp-studio --log-level info --trusted-dir /home/user/projects --trusted-dir \"/home/user/my projects\""
         ));
+        assert!(unit.contains("MemoryLow=64M"));
+        assert!(unit.contains("MemoryHigh=256M"));
+        assert!(unit.contains("Environment=MALLOC_ARENA_MAX=2"));
+        assert!(unit.contains("Environment=MALLOC_TRIM_THRESHOLD_=131072"));
         assert!(unit.contains("WantedBy=default.target"));
         assert_eq!(systemd_quote_arg("plain"), "plain");
         assert_eq!(systemd_quote_arg("with space"), "\"with space\"");

@@ -291,6 +291,101 @@ pub async fn prometheus_metrics(
         "mcp_studio_persist_errors_total {persist_errors}\n"
     ));
 
+    let res = state.runtime.governor.snapshot();
+    let eff_workers = state.runtime.effective_worker_limit();
+    out.push_str(
+        "# HELP mcp_studio_resource_pressure_level Current resource pressure tier (0=normal, 1=tight, 2=contention, 3=critical).\n",
+    );
+    out.push_str("# TYPE mcp_studio_resource_pressure_level gauge\n");
+    out.push_str(&format!(
+        "mcp_studio_resource_pressure_level {}\n",
+        res.pressure_level.as_u8()
+    ));
+
+    out.push_str("# HELP mcp_studio_memory_rss_bytes Process resident set size in bytes.\n");
+    out.push_str("# TYPE mcp_studio_memory_rss_bytes gauge\n");
+    out.push_str(&format!("mcp_studio_memory_rss_bytes {}\n", res.rss_bytes));
+
+    out.push_str(
+        "# HELP mcp_studio_memory_soft_ceiling_bytes Soft RAM reclaim ceiling in bytes (default 75% of available pool).\n",
+    );
+    out.push_str("# TYPE mcp_studio_memory_soft_ceiling_bytes gauge\n");
+    out.push_str(&format!(
+        "mcp_studio_memory_soft_ceiling_bytes {}\n",
+        res.soft_ceiling_bytes
+    ));
+
+    out.push_str(
+        "# HELP mcp_studio_memory_hard_ceiling_bytes Hard never-exceed RAM ceiling in bytes (default 80% of available pool).\n",
+    );
+    out.push_str("# TYPE mcp_studio_memory_hard_ceiling_bytes gauge\n");
+    out.push_str(&format!(
+        "mcp_studio_memory_hard_ceiling_bytes {}\n",
+        res.hard_ceiling_bytes
+    ));
+
+    out.push_str(
+        "# HELP mcp_studio_memory_floor_bytes Minimum survival RAM floor in bytes (never 0).\n",
+    );
+    out.push_str("# TYPE mcp_studio_memory_floor_bytes gauge\n");
+    out.push_str(&format!(
+        "mcp_studio_memory_floor_bytes {}\n",
+        res.floor_bytes
+    ));
+
+    out.push_str(
+        "# HELP mcp_studio_memory_budget_effective_bytes Active dynamic managed RAM budget in bytes.\n",
+    );
+    out.push_str("# TYPE mcp_studio_memory_budget_effective_bytes gauge\n");
+    out.push_str(&format!(
+        "mcp_studio_memory_budget_effective_bytes {}\n",
+        res.effective_budget_bytes
+    ));
+
+    out.push_str(
+        "# HELP mcp_studio_memory_claimed_bytes Currently reserved bytes held by active MemoryClaimGuard instances.\n",
+    );
+    out.push_str("# TYPE mcp_studio_memory_claimed_bytes gauge\n");
+    out.push_str(&format!(
+        "mcp_studio_memory_claimed_bytes {}\n",
+        res.claimed_bytes
+    ));
+
+    out.push_str(
+        "# HELP mcp_studio_worker_concurrency_effective Active queue worker concurrency limit after CPU/RAM degradation (always >= 1).\n",
+    );
+    out.push_str("# TYPE mcp_studio_worker_concurrency_effective gauge\n");
+    out.push_str(&format!(
+        "mcp_studio_worker_concurrency_effective {eff_workers}\n"
+    ));
+
+    out.push_str(
+        "# HELP mcp_studio_memory_reclaim_events_total Total cooperative memory reclaim events executed.\n",
+    );
+    out.push_str("# TYPE mcp_studio_memory_reclaim_events_total counter\n");
+    out.push_str(&format!(
+        "mcp_studio_memory_reclaim_events_total {}\n",
+        res.reclaim_events_total
+    ));
+
+    out.push_str(
+        "# HELP mcp_studio_memory_claim_retries_total Total memory claim retry attempts executed.\n",
+    );
+    out.push_str("# TYPE mcp_studio_memory_claim_retries_total counter\n");
+    out.push_str(&format!(
+        "mcp_studio_memory_claim_retries_total {}\n",
+        res.claim_retries_total
+    ));
+
+    out.push_str(
+        "# HELP mcp_studio_memory_claim_rejected_total Total memory claims rejected under memory pressure.\n",
+    );
+    out.push_str("# TYPE mcp_studio_memory_claim_rejected_total counter\n");
+    out.push_str(&format!(
+        "mcp_studio_memory_claim_rejected_total {}\n",
+        res.claim_rejected_total
+    ));
+
     out.push_str(
         "# HELP mcp_studio_workspace_tool_calls_total Tool calls executed per workspace.\n",
     );
@@ -2424,5 +2519,160 @@ mod tests {
         assert_eq!(report.timed_out, 0);
         assert_eq!(report.failed, 0);
         assert_eq!(report.completed, MAX_TRACKED_WEBHOOK_TASKS);
+    }
+
+    #[tokio::test]
+    async fn t29_5_end_to_end_pressure_cycle_prometheus_and_healthz() {
+        use mcp_studio_core::resources::{
+            ClaimPriority, DEFAULT_MIN_RAM_FLOOR_BYTES, HostMetricsSnapshot, PressureLevel,
+        };
+
+        const MIB: u64 = 1024 * 1024;
+        let (dir, state, cookie, _csrf) = setup_state();
+        let app = control::router(state.clone());
+
+        let healthy = HostMetricsSnapshot {
+            mem_total_bytes: 16_000 * MIB,
+            mem_available_bytes: 8_000 * MIB,
+            self_rss_bytes: 40 * MIB,
+            cgroup_limit_bytes: Some(256 * MIB),
+            psi_mem_some10: Some(0.0),
+            psi_mem_full10: Some(0.0),
+            psi_cpu_some10: Some(0.0),
+            cpu_cores: 8,
+        };
+        let mut t = 10_000i64;
+        // L0 Normal
+        let o0 = state.runtime.governor.update_host_metrics(healthy, t);
+        assert_eq!(o0.current_level, PressureLevel::Normal);
+        assert_eq!(o0.snapshot.soft_ceiling_bytes, (256 * MIB * 75) / 100);
+        assert_eq!(o0.snapshot.hard_ceiling_bytes, (256 * MIB * 80) / 100);
+        assert_eq!(o0.snapshot.floor_bytes, DEFAULT_MIN_RAM_FLOOR_BYTES);
+
+        // L0 -> L1 Tight (2 ticks)
+        let mut tight = healthy;
+        tight.psi_mem_some10 = Some(8.0);
+        t += 2_000;
+        state.runtime.governor.update_host_metrics(tight, t);
+        t += 2_000;
+        let o1 = state.runtime.governor.update_host_metrics(tight, t);
+        assert_eq!(o1.current_level, PressureLevel::Tight);
+
+        // L1 -> L2 Contention (2 ticks)
+        let mut contention = healthy;
+        contention.psi_mem_some10 = Some(25.0);
+        t += 2_000;
+        state.runtime.governor.update_host_metrics(contention, t);
+        t += 2_000;
+        let o2 = state.runtime.governor.update_host_metrics(contention, t);
+        assert_eq!(o2.current_level, PressureLevel::Contention);
+
+        // L2 -> L3 Critical (1 tick immediate)
+        let mut critical = healthy;
+        critical.psi_mem_full10 = Some(20.0);
+        t += 2_000;
+        let o3 = state.runtime.governor.update_host_metrics(critical, t);
+        assert_eq!(o3.current_level, PressureLevel::Critical);
+        assert_eq!(o3.snapshot.floor_bytes, DEFAULT_MIN_RAM_FLOOR_BYTES);
+        assert_eq!(
+            o3.snapshot.effective_budget_bytes,
+            DEFAULT_MIN_RAM_FLOOR_BYTES
+        );
+        assert_eq!(state.runtime.effective_worker_limit(), 2);
+
+        // Trigger one reclaim event & one background shed rejection so counters > 0.
+        let _freed = state.runtime.reclaim_for_pressure(0, t);
+        state.runtime.governor.budget().record_reclaim_event();
+        assert!(
+            state
+                .runtime
+                .claim_memory(4096, ClaimPriority::Background)
+                .await
+                .is_err()
+        );
+
+        // Verify /api/v1/metrics/prometheus exposes all resource governor metrics cleanly.
+        let prom_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/metrics/prometheus")
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(prom_res.status(), StatusCode::OK);
+        let prom_body = String::from_utf8(
+            prom_res
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        for expected in [
+            "mcp_studio_resource_pressure_level 3",
+            "mcp_studio_memory_rss_bytes ",
+            "mcp_studio_memory_soft_ceiling_bytes ",
+            "mcp_studio_memory_hard_ceiling_bytes ",
+            "mcp_studio_memory_floor_bytes 33554432",
+            "mcp_studio_memory_budget_effective_bytes 33554432",
+            "mcp_studio_memory_claimed_bytes 0",
+            "mcp_studio_worker_concurrency_effective 2",
+            "mcp_studio_memory_reclaim_events_total 1",
+            "mcp_studio_memory_claim_retries_total ",
+            "mcp_studio_memory_claim_rejected_total 1",
+        ] {
+            assert!(
+                prom_body.contains(expected),
+                "missing Prometheus metric '{expected}' in:\n{prom_body}"
+            );
+        }
+
+        // Verify /healthz includes the resources summary object.
+        let hz_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/healthz")
+                    .header(header::HOST, CP_HOST)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hz_res.status(), StatusCode::OK);
+        let hz_json: Value =
+            serde_json::from_slice(&hz_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(hz_json["resources"]["pressure_level"], "critical");
+        assert_eq!(hz_json["resources"]["pressure_level_code"], 3);
+        assert_eq!(
+            hz_json["resources"]["floor_bytes"],
+            DEFAULT_MIN_RAM_FLOOR_BYTES
+        );
+        assert_eq!(hz_json["resources"]["effective_workers"], 2);
+
+        // Full 30s hysteresis recovery: Critical -> Contention -> Tight -> Normal.
+        for expected_lvl in [
+            PressureLevel::Contention,
+            PressureLevel::Tight,
+            PressureLevel::Normal,
+        ] {
+            t += 2_000;
+            state.runtime.governor.update_host_metrics(healthy, t);
+            t += 30_000;
+            let rec = state.runtime.governor.update_host_metrics(healthy, t);
+            assert_eq!(rec.current_level, expected_lvl);
+        }
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

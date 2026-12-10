@@ -13,6 +13,7 @@ pub mod policy;
 pub mod profile;
 pub mod proxy;
 pub mod queue;
+pub mod resources;
 pub mod sessions;
 pub mod tickets;
 

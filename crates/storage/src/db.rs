@@ -11,6 +11,9 @@ use rusqlite::Connection;
 
 pub const SCHEMA_EPOCH: &str = "v1-clean-2";
 
+/// Default SQLite page cache budget in KiB (`8 MiB`, negative PRAGMA value).
+pub const DEFAULT_SQLITE_CACHE_KB: i64 = 8_192;
+
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
@@ -151,7 +154,8 @@ impl Db {
             "PRAGMA journal_mode=WAL;
              PRAGMA foreign_keys=ON;
              PRAGMA busy_timeout=5000;
-             PRAGMA synchronous=NORMAL;",
+             PRAGMA synchronous=NORMAL;
+             PRAGMA cache_size=-8192;",
         )
         .map_err(|e| DbError::Sql(e.to_string()))?;
         Ok(Db { conn })
@@ -163,6 +167,19 @@ impl Db {
 
     pub fn conn_mut(&mut self) -> &mut Connection {
         &mut self.conn
+    }
+
+    /// Cooperatively reduce SQLite page cache toward `target_cache_kb` and release
+    /// unused pages via `PRAGMA shrink_memory;`, while strictly preserving the
+    /// minimum working cache floor (`MIN_SQLITE_CACHE_KB` = 2 MiB, never 0; `D48`).
+    pub fn shrink_memory(&self, target_cache_kb: i64) -> Result<i64, DbError> {
+        let floor_kb = mcp_studio_core::resources::MIN_SQLITE_CACHE_KB;
+        let effective_kb = target_cache_kb.clamp(floor_kb, DEFAULT_SQLITE_CACHE_KB);
+        let sql = format!("PRAGMA cache_size=-{effective_kb}; PRAGMA shrink_memory;");
+        self.conn
+            .execute_batch(&sql)
+            .map_err(|e| map_sql_err(e, "PRAGMA shrink_memory"))?;
+        Ok(effective_kb)
     }
 
     /// Execute multi-statement SQL.
@@ -804,7 +821,7 @@ pub fn restore_backup_bundle(
 
     // Re-apply pragmas on the restored connection.
     target_db
-        .exec("PRAGMA foreign_keys=ON;")
+        .exec("PRAGMA foreign_keys=ON; PRAGMA cache_size=-8192;")
         .map_err(|e| BackupError::Sqlite(e.to_string()))?;
 
     Ok(RestoreReport {
@@ -1111,6 +1128,41 @@ mod tests {
             verify_backup_bundle(&bad_sha_dir, Some(1), Some(&key_good)),
             Err(BackupError::ChecksumMismatch { .. })
         ));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn sqlite_cache_size_and_shrink_memory_respect_2mib_floor() {
+        let dir = temp_dir("shrink-mem");
+        let db = Db::open(&dir.join("s.db")).unwrap();
+
+        let initial = db.query_int("PRAGMA cache_size;").unwrap().unwrap();
+        assert_eq!(initial, -DEFAULT_SQLITE_CACHE_KB);
+
+        // Requesting 0 or sub-floor KiB must clamp to MIN_SQLITE_CACHE_KB (2048 KiB = 2 MiB).
+        let clamped_zero = db.shrink_memory(0).unwrap();
+        assert_eq!(
+            clamped_zero,
+            mcp_studio_core::resources::MIN_SQLITE_CACHE_KB
+        );
+        assert_eq!(
+            db.query_int("PRAGMA cache_size;").unwrap().unwrap(),
+            -mcp_studio_core::resources::MIN_SQLITE_CACHE_KB
+        );
+
+        let clamped_neg = db.shrink_memory(-512).unwrap();
+        assert_eq!(clamped_neg, mcp_studio_core::resources::MIN_SQLITE_CACHE_KB);
+
+        // Mid-range target applies cleanly and ceiling clamps to DEFAULT_SQLITE_CACHE_KB.
+        assert_eq!(db.shrink_memory(4_096).unwrap(), 4_096);
+        assert_eq!(db.query_int("PRAGMA cache_size;").unwrap().unwrap(), -4_096);
+
+        assert_eq!(db.shrink_memory(65_536).unwrap(), DEFAULT_SQLITE_CACHE_KB);
+        assert_eq!(
+            db.query_int("PRAGMA cache_size;").unwrap().unwrap(),
+            -DEFAULT_SQLITE_CACHE_KB
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }

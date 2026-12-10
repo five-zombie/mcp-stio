@@ -113,6 +113,16 @@ impl ProxyManager {
         mcp_studio_core::lock(&self.cache).stats()
     }
 
+    /// Reclaim entries from the read-only upstream cache under memory pressure (`D48`).
+    pub fn reclaim_cache(
+        &self,
+        level: mcp_studio_core::resources::PressureLevel,
+        now_ms: i64,
+        allow_shrink: bool,
+    ) -> usize {
+        mcp_studio_core::lock(&self.cache).reclaim(level, now_ms, allow_shrink)
+    }
+
     /// Metrics & circuit breaker snapshot for observability & the connection API.
     pub fn snapshot_upstream(&self, connection_id: &str) -> Value {
         let slots = mcp_studio_core::lock(&self.slots);

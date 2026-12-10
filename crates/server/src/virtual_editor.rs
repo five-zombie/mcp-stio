@@ -11,15 +11,18 @@
 //! - Normalizes line endings (`native` / `lf` / `crlf`, `T-10.4`)
 //! - Freezes buffers when a ticket transitions to `pending` so no expired session can write disk.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use mcp_studio_ast_engine::{
     AstLanguage, AstTransformMatch, CompositeSymbolSource, ast_transform_in, enclosing_symbol_in,
     extract_file_index, render_skeleton_in,
 };
-use mcp_studio_core::editor::buffer::{BufferConfig, BufferStore, DirTrunk, safe_relative};
+use mcp_studio_core::editor::buffer::{
+    BufferConfig, BufferStore, DirTrunk, TrunkSource, safe_relative,
+};
 use mcp_studio_core::editor::commit::{
     CommitOutcome, CommitPipeline, CommitRequest, LineEnding, publish_atomic,
 };
@@ -31,6 +34,7 @@ use mcp_studio_core::editor::stitcher::BlockEdit;
 use mcp_studio_core::editor::symbol::{
     InsertPosition, plan_delete_in, plan_insert_in, plan_rename_in, plan_replace_in,
 };
+use mcp_studio_core::resources::PressureLevel;
 use mcp_studio_core::tickets::{FileOp, FileTarget};
 use mcp_studio_storage::edit_provenance::ProvenanceEntry;
 
@@ -93,10 +97,19 @@ pub enum SymbolOp {
     },
 }
 
+/// Summary of memory reclaimed during a [`VirtualEditorManager::reclaim`] pass (`D48`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VirtualEditorReclaimStats {
+    pub idle_evicted: usize,
+    pub budget_evicted: usize,
+    pub committed_logs_pruned: usize,
+    pub freed_bytes: u64,
+}
+
 #[derive(Clone)]
 struct TicketBufferSession {
     targets: Vec<FileTarget>,
-    base_trunk: Vec<u8>,
+    base_trunk: Arc<[u8]>,
     base_commit_idx: usize,
     edits: Vec<BlockEdit>,
     is_new_file: bool,
@@ -138,6 +151,110 @@ struct WorkspaceVirtualState {
     branches: HashMap<(String, String, String), TicketBufferSession>,
     /// Chronological edits committed per relative path (for multi-agent rebasing).
     committed_log: HashMap<String, Vec<BlockEdit>>,
+    /// Deduplicated immutable base trunks keyed by `(rel_path, sha256_hex)` so multiple
+    /// concurrent tickets opening the same file version share one `Arc<[u8]>` allocation (`D48`).
+    shared_trunks: HashMap<(String, String), Weak<[u8]>>,
+}
+
+/// Trunk source used for transparent reload of an evicted buffer from its session's exact
+/// `base_trunk` + SSD delta journal (immune to later commits on disk by other tickets).
+struct SessionTrunk<'a> {
+    rel_path: &'a str,
+    base_trunk: &'a [u8],
+    fallback: DirTrunk,
+}
+
+impl TrunkSource for SessionTrunk<'_> {
+    fn read(&self, path: &str) -> Option<Vec<u8>> {
+        if path == self.rel_path {
+            Some(self.base_trunk.to_vec())
+        } else {
+            self.fallback.read(path)
+        }
+    }
+}
+
+fn ensure_materialized_in(
+    store: &mut BufferStore,
+    project_dir: &Path,
+    store_id: &str,
+    rel_path: &str,
+    base_trunk: &[u8],
+) -> Result<(), String> {
+    if !store.is_materialized(store_id, rel_path) {
+        let trunk = SessionTrunk {
+            rel_path,
+            base_trunk,
+            fallback: DirTrunk::new(project_dir),
+        };
+        store
+            .open(store_id, &trunk)
+            .map_err(|e| format!("buffer reload failed: {e}"))?;
+    }
+    Ok(())
+}
+
+fn intern_shared_trunk(
+    ws: &mut WorkspaceVirtualState,
+    rel_path: &str,
+    bytes: Vec<u8>,
+) -> Arc<[u8]> {
+    let hash = sha256_bytes(&bytes);
+    let key = (rel_path.to_string(), hash);
+    if let Some(existing) = ws.shared_trunks.get(&key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let arc: Arc<[u8]> = Arc::from(bytes);
+    ws.shared_trunks.insert(key, Arc::downgrade(&arc));
+    arc
+}
+
+fn estimate_edits_bytes(edits: &[BlockEdit]) -> u64 {
+    edits
+        .iter()
+        .map(|e| {
+            (e.ticket_id.len()
+                + e.block.len()
+                + e.replacement.len()
+                + std::mem::size_of::<BlockEdit>()) as u64
+        })
+        .sum()
+}
+
+fn workspace_ram_bytes_in(ws: &WorkspaceVirtualState) -> u64 {
+    let mut seen_ptrs: HashSet<usize> = HashSet::new();
+    let mut total = ws.store.ram_used_tracking(&mut seen_ptrs);
+
+    for sess in ws.sessions.values().chain(ws.branches.values()) {
+        let ptr = Arc::as_ptr(&sess.base_trunk) as *const u8 as usize;
+        if seen_ptrs.insert(ptr) {
+            total = total.saturating_add(sess.base_trunk.len() as u64);
+        }
+        total = total.saturating_add(estimate_edits_bytes(&sess.edits));
+    }
+
+    for (path, log) in &ws.committed_log {
+        total = total.saturating_add(path.len() as u64);
+        total = total.saturating_add(estimate_edits_bytes(log));
+    }
+    total
+}
+
+fn prune_orphan_committed_logs(ws: &mut WorkspaceVirtualState) -> usize {
+    ws.shared_trunks.retain(|_, weak| weak.strong_count() > 0);
+    if ws.committed_log.is_empty() {
+        return 0;
+    }
+    let active_paths: HashSet<&str> = ws
+        .sessions
+        .keys()
+        .map(|(_, p)| p.as_str())
+        .chain(ws.branches.keys().map(|(_, p, _)| p.as_str()))
+        .collect();
+    let before = ws.committed_log.len();
+    ws.committed_log
+        .retain(|path, _| active_paths.contains(path.as_str()));
+    before.saturating_sub(ws.committed_log.len())
 }
 
 pub struct VirtualEditorManager {
@@ -296,11 +413,99 @@ impl VirtualEditorManager {
         self.line_ending
     }
 
-    pub fn workspace_buffer_bytes(&self, workspace_id: &str) -> u64 {
+    /// Accurate physical RAM footprint for `workspace_id` (deduplicated `Arc<[u8]>` across
+    /// `BufferStore` and sessions, plus `edits` and `committed_log` metadata; `D48`).
+    pub fn workspace_ram_bytes(&self, workspace_id: &str) -> u64 {
         self.workspaces
             .get(workspace_id)
-            .map(|ws| ws.store.ram_used())
+            .map(workspace_ram_bytes_in)
             .unwrap_or(0)
+    }
+
+    /// Backwards-compatible alias for [`Self::workspace_ram_bytes`].
+    pub fn workspace_buffer_bytes(&self, workspace_id: &str) -> u64 {
+        self.workspace_ram_bytes(workspace_id)
+    }
+
+    /// Total physical RAM footprint across all workspaces managed by this virtual editor.
+    pub fn total_ram_bytes(&self) -> u64 {
+        self.workspaces.values().map(workspace_ram_bytes_in).sum()
+    }
+
+    /// Pin or unpin a ticket's file buffer so cooperative reclaim never evicts it (`QuiesceGate` / tests).
+    pub fn set_ticket_pinned(
+        &mut self,
+        workspace_id: &str,
+        ticket_id: &str,
+        rel_path: &str,
+        pinned: bool,
+    ) -> Result<(), String> {
+        let ws = self
+            .workspaces
+            .get_mut(workspace_id)
+            .ok_or_else(|| "no open buffer for this workspace".to_string())?;
+        let store_id = session_store_id(ticket_id, rel_path);
+        ws.store
+            .set_pinned(&store_id, pinned)
+            .map_err(|e| format!("failed to update buffer pin state: {e}"))
+    }
+
+    /// Cooperatively reclaim idle & cold virtual buffers + orphan `committed_log` entries (`D48`).
+    /// Pinned buffers (`QuiesceGate`) are never evicted; evicted buffers transparently reload
+    /// from `base_trunk` + SSD delta journal on the next access.
+    pub fn reclaim(
+        &mut self,
+        level: PressureLevel,
+        target_bytes: u64,
+        now_ms: i64,
+        allow_shrink: bool,
+    ) -> VirtualEditorReclaimStats {
+        let mut stats = VirtualEditorReclaimStats::default();
+        if self.workspaces.is_empty() {
+            return stats;
+        }
+        let before_total = self.total_ram_bytes();
+        let idle_timeout = Duration::from_secs(level.idle_evict_secs());
+
+        // 1. Idle eviction & orphan committed_log pruning across all workspaces.
+        for ws in self.workspaces.values_mut() {
+            ws.store.tick(now_ms);
+            let (evicted_idle, _) = ws.store.evict_idle_with_timeout(idle_timeout);
+            stats.idle_evicted = stats.idle_evicted.saturating_add(evicted_idle.len());
+            stats.committed_logs_pruned = stats
+                .committed_logs_pruned
+                .saturating_add(prune_orphan_committed_logs(ws));
+        }
+
+        // 2. Budget-driven LRU eviction under Contention/Critical or when above `target_bytes`.
+        let after_idle_total = self.total_ram_bytes();
+        if level >= PressureLevel::Contention || after_idle_total > target_bytes {
+            let ws_count = self.workspaces.len().max(1) as u64;
+            let per_ws_store_target = if level == PressureLevel::Critical {
+                0
+            } else {
+                target_bytes / ws_count
+            };
+            for ws in self.workspaces.values_mut() {
+                let (evicted_budget, _) = ws.store.enforce_ram_budget_target(per_ws_store_target);
+                stats.budget_evicted = stats.budget_evicted.saturating_add(evicted_budget.len());
+            }
+        }
+
+        // 3. Container shrinking (cooldown-gated by caller).
+        if allow_shrink {
+            for ws in self.workspaces.values_mut() {
+                ws.store.shrink_containers();
+                ws.committed_log.shrink_to_fit();
+                ws.shared_trunks.shrink_to_fit();
+                ws.sessions.shrink_to_fit();
+                ws.branches.shrink_to_fit();
+            }
+        }
+
+        let after_total = self.total_ram_bytes();
+        stats.freed_bytes = before_total.saturating_sub(after_total);
+        stats
     }
 
     fn ensure_workspace(
@@ -329,6 +534,7 @@ impl VirtualEditorManager {
                     sessions: HashMap::new(),
                     branches: HashMap::new(),
                     committed_log: HashMap::new(),
+                    shared_trunks: HashMap::new(),
                 },
             );
         }
@@ -400,13 +606,18 @@ impl VirtualEditorManager {
 
         let ws = self.ensure_workspace(workspace_id, project_dir)?;
         ws.store.tick(now_ms);
+        let base_trunk = intern_shared_trunk(ws, rel_path, base_trunk);
         let store_id = session_store_id(ticket_id, rel_path);
-        let trunk = DirTrunk::new(project_dir);
+        let trunk = SessionTrunk {
+            rel_path,
+            base_trunk: &base_trunk,
+            fallback: DirTrunk::new(project_dir),
+        };
         ws.store
             .open(&store_id, &trunk)
             .map_err(|e| format!("buffer open failed: {e}"))?;
         ws.store
-            .begin_file(&store_id, rel_path, &base_trunk)
+            .begin_file_shared(&store_id, rel_path, Arc::clone(&base_trunk))
             .map_err(|e| format!("buffer begin_file failed: {e}"))?;
 
         let base_commit_idx = ws.committed_log.get(rel_path).map(|v| v.len()).unwrap_or(0);
@@ -503,6 +714,13 @@ impl VirtualEditorManager {
         ws.store.tick(now_ms);
         let src_id = session_store_id(ticket_id, &path);
         let dst_id = branch_store_id(ticket_id, &path, &branch);
+        ensure_materialized_in(
+            &mut ws.store,
+            &ws.project_dir,
+            &src_id,
+            &path,
+            &sess.base_trunk,
+        )?;
         ws.store
             .branch(&src_id, &dst_id)
             .map_err(|e| format!("buffer branch failed: {e}"))?;
@@ -560,6 +778,7 @@ impl VirtualEditorManager {
         ws.store
             .discard(&dst_id)
             .map_err(|e| format!("branch discard failed: {e}"))?;
+        prune_orphan_committed_logs(ws);
         Ok(true)
     }
 
@@ -614,6 +833,13 @@ impl VirtualEditorManager {
         ws.store.tick(now_ms);
         let src_id = session_store_id(ticket_id, &path);
         let dst_id = branch_store_id(ticket_id, &path, &branch);
+        ensure_materialized_in(
+            &mut ws.store,
+            &ws.project_dir,
+            &dst_id,
+            &path,
+            &branch_sess.base_trunk,
+        )?;
         ws.store
             .discard(&src_id)
             .map_err(|e| format!("failed replacing primary buffer: {e}"))?;
@@ -681,6 +907,13 @@ impl VirtualEditorManager {
             ));
         }
         ws.store.tick(now_ms);
+        ensure_materialized_in(
+            &mut ws.store,
+            &ws.project_dir,
+            &store_id,
+            rel_path,
+            &sess.base_trunk,
+        )?;
         let before_bytes = ws
             .store
             .preview(&store_id, rel_path)
@@ -802,6 +1035,13 @@ impl VirtualEditorManager {
             ));
         }
         ws.store.tick(now_ms);
+        ensure_materialized_in(
+            &mut ws.store,
+            &ws.project_dir,
+            &store_id,
+            rel_path,
+            &sess.base_trunk,
+        )?;
         let before_bytes = ws
             .store
             .preview(&store_id, rel_path)
@@ -989,6 +1229,13 @@ impl VirtualEditorManager {
         };
 
         ws.store.tick(now_ms);
+        ensure_materialized_in(
+            &mut ws.store,
+            &ws.project_dir,
+            &store_id,
+            rel_path,
+            &sess.base_trunk,
+        )?;
         let before_bytes = ws
             .store
             .preview(&store_id, rel_path)
@@ -1073,6 +1320,14 @@ impl VirtualEditorManager {
             ));
         }
 
+        ws.store.tick(now_ms);
+        ensure_materialized_in(
+            &mut ws.store,
+            &ws.project_dir,
+            &store_id,
+            rel_path,
+            &sess.base_trunk,
+        )?;
         let current_bytes = ws
             .store
             .preview(&store_id, rel_path)
@@ -1167,32 +1422,41 @@ impl VirtualEditorManager {
             .workspaces
             .get_mut(workspace_id)
             .ok_or_else(|| "no open buffer for this workspace".to_string())?;
-        let store_id = match &branch_name {
+        let (store_id, base_trunk) = match &branch_name {
             Some(b) => {
-                if !ws.branches.contains_key(&(
-                    ticket_id.to_string(),
-                    rel_path.to_string(),
-                    b.clone(),
-                )) {
+                let Some(sess) =
+                    ws.branches
+                        .get(&(ticket_id.to_string(), rel_path.to_string(), b.clone()))
+                else {
                     return Err(format!(
                         "branch '{b}' not found for ticket '{ticket_id}' on '{rel_path}'"
                     ));
-                }
-                branch_store_id(ticket_id, rel_path, b)
+                };
+                (
+                    branch_store_id(ticket_id, rel_path, b),
+                    Some(Arc::clone(&sess.base_trunk)),
+                )
             }
             None => {
-                if let Some(sess) = ws
+                let base_opt = if let Some(sess) = ws
                     .sessions
                     .get(&(ticket_id.to_string(), rel_path.to_string()))
-                    && sess.staged_delete
                 {
-                    return Err(format!(
-                        "file '{rel_path}' is staged for atomic deletion (op: 'delete')"
-                    ));
-                }
-                session_store_id(ticket_id, rel_path)
+                    if sess.staged_delete {
+                        return Err(format!(
+                            "file '{rel_path}' is staged for atomic deletion (op: 'delete')"
+                        ));
+                    }
+                    Some(Arc::clone(&sess.base_trunk))
+                } else {
+                    None
+                };
+                (session_store_id(ticket_id, rel_path), base_opt)
             }
         };
+        if let Some(ref base) = base_trunk {
+            ensure_materialized_in(&mut ws.store, &ws.project_dir, &store_id, rel_path, base)?;
+        }
         let bytes = ws
             .store
             .preview(&store_id, rel_path)
@@ -1287,6 +1551,7 @@ impl VirtualEditorManager {
                     );
                 }
             }
+            prune_orphan_committed_logs(ws);
         }
         Ok(())
     }
@@ -1394,7 +1659,7 @@ impl VirtualEditorManager {
             };
 
             let before_disk_bytes =
-                std::fs::read(project_dir.join(path)).unwrap_or_else(|_| base_trunk.clone());
+                std::fs::read(project_dir.join(path)).unwrap_or_else(|_| base_trunk.to_vec());
             let before_hash = sha256_bytes(&before_disk_bytes);
             let before_content = String::from_utf8_lossy(&before_disk_bytes).into_owned();
 
@@ -1515,6 +1780,7 @@ impl VirtualEditorManager {
                 );
             }
         }
+        prune_orphan_committed_logs(ws);
 
         Ok(committed_entries)
     }
@@ -1595,4 +1861,240 @@ fn is_patch_allowed_for_symbol_scoped_targets(
             && start >= sym.range.start_byte
             && end <= sym.range.end_byte
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_workspace(tag: &str) -> (PathBuf, PathBuf) {
+        let base = std::env::temp_dir().join(format!(
+            "mcp-studio-ve-t35-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let proj = base.join("proj");
+        let journal = base.join("journals");
+        std::fs::create_dir_all(proj.join("src")).unwrap();
+        std::fs::create_dir_all(&journal).unwrap();
+        (base, proj)
+    }
+
+    fn update_target(path: &str) -> Vec<FileTarget> {
+        vec![FileTarget {
+            path: path.to_string(),
+            op: FileOp::Update,
+            symbol: None,
+        }]
+    }
+
+    #[test]
+    fn shared_arc_base_trunk_deduplicates_ram_across_concurrent_tickets() {
+        let (base, proj) = temp_workspace("arc-dedup");
+        let content = "a".repeat(4096);
+        std::fs::write(proj.join("src/big.txt"), &content).unwrap();
+
+        let mut mgr = VirtualEditorManager::new(base.join("journals"));
+        let targets = update_target("src/big.txt");
+
+        mgr.open_buffer(
+            "ws1",
+            &proj,
+            "t1",
+            "agent-a",
+            "src/big.txt",
+            &targets,
+            None,
+            1_000,
+        )
+        .unwrap();
+        let ram_one = mgr.workspace_ram_bytes("ws1");
+        assert_eq!(
+            ram_one, 4096,
+            "single unpatched session must share one 4KiB Arc<[u8]> with BufferStore"
+        );
+
+        mgr.open_buffer(
+            "ws1",
+            &proj,
+            "t2",
+            "agent-b",
+            "src/big.txt",
+            &targets,
+            None,
+            2_000,
+        )
+        .unwrap();
+        let ram_two = mgr.workspace_ram_bytes("ws1");
+        assert_eq!(
+            ram_two, 4096,
+            "second ticket opening identical file version must share the exact same Arc<[u8]> without 2x RAM"
+        );
+
+        let ws = mgr.workspaces.get("ws1").unwrap();
+        let s1 = ws
+            .sessions
+            .get(&("t1".into(), "src/big.txt".into()))
+            .unwrap();
+        let s2 = ws
+            .sessions
+            .get(&("t2".into(), "src/big.txt".into()))
+            .unwrap();
+        assert!(Arc::ptr_eq(&s1.base_trunk, &s2.base_trunk));
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn reclaim_evicts_cold_buffers_preserves_pinned_and_reloads_deltas_transparently() {
+        let (base, proj) = temp_workspace("reclaim-reload");
+        std::fs::write(proj.join("src/a.rs"), "pub fn alpha() -> i32 { 1 }\n").unwrap();
+        std::fs::write(
+            proj.join("src/b.rs"),
+            "pub fn beta() -> i32 { 200 }\npub fn gamma() -> i32 { 300 }\n",
+        )
+        .unwrap();
+
+        let mut mgr = VirtualEditorManager::new(base.join("journals"));
+        let t_a = update_target("src/a.rs");
+        let t_b = update_target("src/b.rs");
+
+        mgr.open_buffer("ws1", &proj, "t1", "agent-a", "src/a.rs", &t_a, None, 1_000)
+            .unwrap();
+        mgr.open_buffer("ws1", &proj, "t2", "agent-b", "src/b.rs", &t_b, None, 2_000)
+            .unwrap();
+
+        // Patch both tickets so both have live delta ops in their SSD journals.
+        mgr.patch_buffer_snippet(
+            "ws1", "t1", None, "src/a.rs", "alpha", "{ 1 }", "{ 111 }", None, 3_000,
+        )
+        .unwrap();
+        mgr.patch_buffer_snippet(
+            "ws1", "t2", None, "src/b.rs", "beta", "{ 200 }", "{ 222 }", None, 4_000,
+        )
+        .unwrap();
+
+        // Pin t1 (simulating QuiesceGate) and trigger Critical reclaim.
+        mgr.set_ticket_pinned("ws1", "t1", "src/a.rs", true)
+            .unwrap();
+        let stats = mgr.reclaim(PressureLevel::Critical, 0, 100_000, true);
+        assert!(
+            stats.idle_evicted + stats.budget_evicted >= 1,
+            "cold non-pinned buffer t2 must be evicted: {stats:?}"
+        );
+
+        {
+            let ws = mgr.workspaces.get("ws1").unwrap();
+            let id1 = session_store_id("t1", "src/a.rs");
+            let id2 = session_store_id("t2", "src/b.rs");
+            assert!(
+                ws.store.is_materialized(&id1, "src/a.rs"),
+                "pinned buffer t1 must remain materialized"
+            );
+            assert!(
+                !ws.store.is_materialized(&id2, "src/b.rs"),
+                "unpinned cold buffer t2 must be evicted to SSD journal"
+            );
+        }
+
+        // Accessing evicted t2 transparently reloads from base_trunk + journal with delta intact!
+        let preview = mgr.preview_buffer("ws1", "t2", None, "src/b.rs").unwrap();
+        assert_eq!(
+            preview,
+            "pub fn beta() -> i32 { 222 }\npub fn gamma() -> i32 { 300 }\n"
+        );
+
+        // Follow-up non-overlapping patch & commit on the reloaded buffer must preserve both deltas.
+        mgr.patch_buffer_snippet(
+            "ws1", "t2", None, "src/b.rs", "gamma", "{ 300 }", "{ 333 }", None, 101_000,
+        )
+        .unwrap();
+        let committed = mgr
+            .commit_ticket("ws1", &proj, "t2", &t_b, false, None, 102_000)
+            .unwrap();
+        assert_eq!(committed.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(proj.join("src/b.rs")).unwrap(),
+            "pub fn beta() -> i32 { 222 }\npub fn gamma() -> i32 { 333 }\n"
+        );
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn orphan_committed_log_pruned_when_last_session_for_path_finishes() {
+        let (base, proj) = temp_workspace("prune-log");
+        std::fs::write(
+            proj.join("src/lib.rs"),
+            "pub fn one() -> i32 { 1 }\npub fn two() -> i32 { 2 }\n",
+        )
+        .unwrap();
+
+        let mut mgr = VirtualEditorManager::new(base.join("journals"));
+        let targets = update_target("src/lib.rs");
+
+        // Open two concurrent sessions on the same file.
+        mgr.open_buffer(
+            "ws1",
+            &proj,
+            "t1",
+            "agent-a",
+            "src/lib.rs",
+            &targets,
+            None,
+            1_000,
+        )
+        .unwrap();
+        mgr.open_buffer(
+            "ws1",
+            &proj,
+            "t2",
+            "agent-b",
+            "src/lib.rs",
+            &targets,
+            None,
+            1_100,
+        )
+        .unwrap();
+
+        mgr.patch_buffer_snippet(
+            "ws1",
+            "t1",
+            None,
+            "src/lib.rs",
+            "one",
+            "{ 1 }",
+            "{ 10 }",
+            None,
+            2_000,
+        )
+        .unwrap();
+        mgr.commit_ticket("ws1", &proj, "t1", &targets, false, None, 3_000)
+            .unwrap();
+
+        // While t2 is still open on src/lib.rs, committed_log MUST be retained for rebasing.
+        assert!(
+            mgr.workspaces
+                .get("ws1")
+                .unwrap()
+                .committed_log
+                .contains_key("src/lib.rs")
+        );
+
+        // Once t2 finishes (discard or commit), orphan committed_log entry is automatically pruned.
+        mgr.discard_buffer("ws1", "t2").unwrap();
+        assert!(
+            !mgr.workspaces
+                .get("ws1")
+                .unwrap()
+                .committed_log
+                .contains_key("src/lib.rs"),
+            "orphan committed_log must be pruned when no active sessions reference the path"
+        );
+
+        std::fs::remove_dir_all(&base).ok();
+    }
 }

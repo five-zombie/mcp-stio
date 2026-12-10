@@ -272,6 +272,29 @@ impl ControlState {
         !subs.is_empty()
     }
 
+    /// Cooperatively clear the short-lived SSE workspace summary cache under pressure (`D48`).
+    /// Returns `true` when a cached snapshot was dropped.
+    pub fn reclaim_live_workspaces_cache(
+        &self,
+        level: mcp_studio_core::resources::PressureLevel,
+        now: i64,
+    ) -> bool {
+        use mcp_studio_core::resources::PressureLevel;
+        let mut cache = mcp_studio_core::lock(&self.live_workspaces_cache);
+        match level {
+            PressureLevel::Normal | PressureLevel::Tight => {
+                if let Some((fetched_at, _)) = *cache
+                    && now.saturating_sub(fetched_at) >= 2_000
+                {
+                    *cache = None;
+                    return true;
+                }
+                false
+            }
+            PressureLevel::Contention | PressureLevel::Critical => cache.take().is_some(),
+        }
+    }
+
     /// Publish an SSE event to all active dashboard subscribers (non-blocking, bounded).
     pub fn publish_event(&self, event: &str, data: String) {
         let mut subs = mcp_studio_core::lock(&self.live_subscribers);
@@ -1056,7 +1079,29 @@ async fn asset_favicon() -> impl IntoResponse {
 
 async fn healthz(State(state): State<SharedState>) -> Response {
     let metrics = state.runtime.metrics.snapshot(state.runtime.queue_depth());
-    Json(json!({"status": "ok", "version": VERSION, "metrics": metrics})).into_response()
+    let res = state.runtime.governor.snapshot();
+    let effective_workers = state.runtime.effective_worker_limit();
+    Json(json!({
+        "status": "ok",
+        "version": VERSION,
+        "metrics": metrics,
+        "resources": {
+            "pressure_level": res.pressure_level.as_str(),
+            "pressure_level_code": res.pressure_level.as_u8(),
+            "rss_bytes": res.rss_bytes,
+            "soft_ceiling_bytes": res.soft_ceiling_bytes,
+            "hard_ceiling_bytes": res.hard_ceiling_bytes,
+            "floor_bytes": res.floor_bytes,
+            "effective_budget_bytes": res.effective_budget_bytes,
+            "claimed_bytes": res.claimed_bytes,
+            "survival_freeze": res.survival_freeze,
+            "effective_workers": effective_workers,
+            "reclaim_events_total": res.reclaim_events_total,
+            "claim_retries_total": res.claim_retries_total,
+            "claim_rejected_total": res.claim_rejected_total,
+        }
+    }))
+    .into_response()
 }
 
 async fn readyz(State(state): State<SharedState>) -> Response {
@@ -4320,5 +4365,43 @@ mod tests {
         }
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn live_workspaces_cache_reclaim_clears_stale_or_under_pressure() {
+        use mcp_studio_core::resources::PressureLevel;
+        let state = test_state(None);
+        {
+            let mut cache = mcp_studio_core::lock(&state.control.live_workspaces_cache);
+            *cache = Some((10_000, Vec::new()));
+        }
+        // Fresh entry is kept at Normal/Tight.
+        assert!(
+            !state
+                .control
+                .reclaim_live_workspaces_cache(PressureLevel::Tight, 11_000)
+        );
+        // Stale entry (>= 2000ms) is reclaimed at Tight.
+        assert!(
+            state
+                .control
+                .reclaim_live_workspaces_cache(PressureLevel::Tight, 12_000)
+        );
+        assert!(
+            !state
+                .control
+                .reclaim_live_workspaces_cache(PressureLevel::Tight, 12_000)
+        );
+
+        // Fresh entry is unconditionally reclaimed at Contention / Critical.
+        {
+            let mut cache = mcp_studio_core::lock(&state.control.live_workspaces_cache);
+            *cache = Some((20_000, Vec::new()));
+        }
+        assert!(
+            state
+                .control
+                .reclaim_live_workspaces_cache(PressureLevel::Contention, 20_100)
+        );
     }
 }

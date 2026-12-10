@@ -860,23 +860,44 @@ pub(super) fn to_response_with_notices(
                 false,
             )
         }
-        Err(f) => (
-            serde_json::json!({
+        Err(f) => {
+            let retry_after_ms = f.retry_after_ms;
+            let is_memory_pressure = f.code == "memory_pressure";
+            let mut data = serde_json::json!({
+                "code": f.code,
+                "session_id": session_id,
+                "notices": notices,
+                "_operator_notes": operator_notes,
+            });
+            if let Some(ms) = retry_after_ms
+                && let Some(obj) = data.as_object_mut()
+            {
+                obj.insert("retry_after_ms".to_string(), serde_json::json!(ms));
+            }
+            let body = serde_json::json!({
                 "jsonrpc": "2.0",
                 "id": req_id.clone().unwrap_or(serde_json::Value::Null),
                 "error": {
                     "code": -32000,
                     "message": f.message,
-                    "data": {
-                        "code": f.code,
-                        "session_id": session_id,
-                        "notices": notices,
-                        "_operator_notes": operator_notes,
-                    }
+                    "data": data,
                 }
-            }),
-            true,
-        ),
+            });
+            let mut resp = to_response(mcp::HandleResult {
+                status: if is_memory_pressure { 503 } else { 200 },
+                body,
+                session_id: None,
+            });
+            if is_memory_pressure
+                && let Some(ms) = retry_after_ms
+                && let Ok(val) =
+                    axum::http::HeaderValue::from_str(&ms.div_ceil(1000).max(1).to_string())
+            {
+                resp.headers_mut()
+                    .insert(axum::http::header::RETRY_AFTER, val);
+            }
+            return resp;
+        }
     };
     to_response(mcp::HandleResult {
         status: 200,

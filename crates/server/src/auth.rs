@@ -614,6 +614,56 @@ fn insert_jwks_cache_in(
     cache.insert(key, CacheEntry { jwks, expires_at });
 }
 
+fn reclaim_jwks_cache_in(
+    cache: &mut HashMap<String, CacheEntry>,
+    level: mcp_studio_core::resources::PressureLevel,
+    now: i64,
+    allow_shrink: bool,
+) -> usize {
+    use mcp_studio_core::resources::PressureLevel;
+    let before = cache.len();
+    if before == 0 {
+        return 0;
+    }
+    match level {
+        PressureLevel::Normal | PressureLevel::Tight => {
+            cache.retain(|_, entry| entry.expires_at > now);
+        }
+        PressureLevel::Contention => {
+            cache.retain(|_, entry| entry.expires_at > now);
+            let evict_count = cache.len() / 2;
+            if evict_count > 0 {
+                let mut by_exp: Vec<(i64, String)> = cache
+                    .iter()
+                    .map(|(k, v)| (v.expires_at, k.clone()))
+                    .collect();
+                by_exp.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                for (_, k) in by_exp.into_iter().take(evict_count) {
+                    cache.remove(&k);
+                }
+            }
+        }
+        PressureLevel::Critical => {
+            cache.clear();
+        }
+    }
+    let removed = before.saturating_sub(cache.len());
+    if allow_shrink && removed > 0 {
+        cache.shrink_to_fit();
+    }
+    removed
+}
+
+/// Cooperatively reclaim cached JWKS entries under memory pressure (`D48`).
+pub fn reclaim_jwks_cache(
+    level: mcp_studio_core::resources::PressureLevel,
+    now: i64,
+    allow_shrink: bool,
+) -> usize {
+    let mut cache = mcp_studio_core::lock(jwks_cache());
+    reclaim_jwks_cache_in(&mut cache, level, now, allow_shrink)
+}
+
 pub(crate) async fn jwks_for(
     cfg: &OAuthConfig,
     now: i64,
@@ -1552,5 +1602,38 @@ LW+sxsD83UbTkMOaquwR5Ec=
             "https://idp-{}.example",
             MAX_JWKS_CACHE_ENTRIES + 15
         )));
+    }
+
+    #[test]
+    fn jwks_cache_reclaim_evicts_expired_and_scales_by_pressure() {
+        use mcp_studio_core::resources::PressureLevel;
+        let mut cache: HashMap<String, CacheEntry> = HashMap::new();
+        let sample = jwks();
+        // 2 expired + 6 live
+        for i in 0..8 {
+            let exp = if i < 2 { 500 } else { 5_000 + (i as i64) * 100 };
+            cache.insert(
+                format!("https://idp-{i}.example"),
+                CacheEntry {
+                    jwks: sample.clone(),
+                    expires_at: exp,
+                },
+            );
+        }
+        assert_eq!(
+            reclaim_jwks_cache_in(&mut cache, PressureLevel::Tight, 1_000, false),
+            2
+        );
+        assert_eq!(cache.len(), 6);
+        assert_eq!(
+            reclaim_jwks_cache_in(&mut cache, PressureLevel::Contention, 1_000, false),
+            3
+        );
+        assert_eq!(cache.len(), 3);
+        assert_eq!(
+            reclaim_jwks_cache_in(&mut cache, PressureLevel::Critical, 1_000, true),
+            3
+        );
+        assert!(cache.is_empty());
     }
 }

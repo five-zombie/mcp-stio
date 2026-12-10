@@ -344,10 +344,52 @@ pub fn prepare_workspace_index_delta(
     ignored_paths: &[String],
     existing_mtimes: &HashMap<String, i64>,
 ) -> WorkspaceIndexDelta {
+    prepare_workspace_index_delta_cooperative(
+        project_dir,
+        ignored_paths,
+        existing_mtimes,
+        true,
+        false,
+    )
+}
+
+/// Resource-governor-aware variant of [`prepare_workspace_index_delta`] (`D48` / `T-29.4`):
+/// - When `allow_full_scan == false` (`PressureLevel::Tight`), skips full directory traversal and
+///   only checks already-indexed paths in `existing_mtimes` for modifications or deletions.
+/// - When `yield_between_files == true`, yields the OS thread between parsed files to avoid CPU starvation.
+pub fn prepare_workspace_index_delta_cooperative(
+    project_dir: &Path,
+    ignored_paths: &[String],
+    existing_mtimes: &HashMap<String, i64>,
+    allow_full_scan: bool,
+    yield_between_files: bool,
+) -> WorkspaceIndexDelta {
     let exclusions = effective_read_exclusions(project_dir, ignored_paths, true);
     let mut disk_files = Vec::new();
     if project_dir.is_dir() {
-        walk_supported_files(project_dir, project_dir, &exclusions, &mut disk_files);
+        if allow_full_scan {
+            walk_supported_files(project_dir, project_dir, &exclusions, &mut disk_files);
+        } else {
+            for rel_path in existing_mtimes.keys() {
+                if is_ignored(rel_path, &exclusions) || !AstLanguage::is_supported_path(rel_path) {
+                    continue;
+                }
+                let abs = project_dir.join(rel_path);
+                let Ok(meta) = fs::metadata(&abs) else {
+                    continue;
+                };
+                if !meta.is_file() || meta.len() > MAX_INDEXABLE_FILE_BYTES {
+                    continue;
+                }
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                disk_files.push((rel_path.clone(), mtime));
+            }
+        }
     }
     disk_files.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -375,6 +417,9 @@ pub fn prepare_workspace_index_delta(
                     symbols,
                     refs,
                 });
+            }
+            if yield_between_files {
+                std::thread::yield_now();
             }
         }
     }
@@ -803,6 +848,45 @@ pub fn extra() {}
                 .unwrap()
                 .is_empty()
         );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn cooperative_delta_skips_full_scan_when_tight_and_refreshes_tracked_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "mcp-studio-symidx-coop-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let proj = dir.join("proj");
+        std::fs::create_dir_all(proj.join("src")).unwrap();
+        std::fs::write(
+            proj.join("src/a.rs"),
+            "pub fn alpha() {}
+",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("src/new_untracked.rs"),
+            "pub fn brand_new() {}
+",
+        )
+        .unwrap();
+
+        let mut existing = HashMap::new();
+        // Record stale mtime for src/a.rs and a deleted file src/gone.rs; omit src/new_untracked.rs.
+        existing.insert("src/a.rs".to_string(), 1);
+        existing.insert("src/gone.rs".to_string(), 1);
+
+        let delta = prepare_workspace_index_delta_cooperative(&proj, &[], &existing, false, true);
+        assert_eq!(delta.files_scanned, 1);
+        assert_eq!(delta.to_upsert.len(), 1);
+        assert_eq!(delta.to_upsert[0].rel_path, "src/a.rs");
+        assert_eq!(delta.to_remove, vec!["src/gone.rs".to_string()]);
 
         std::fs::remove_dir_all(&dir).ok();
     }
