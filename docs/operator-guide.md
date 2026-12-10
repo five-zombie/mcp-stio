@@ -6,11 +6,28 @@ This guide covers installation, configuration, operations, upgrades, and trouble
 
 MCP Studio is compiled as a native Rust **single binary** with no Node.js runtime, no CDN, and with embedded SQLite (`rusqlite` bundled).
 
-### Prebuilt Ubuntu/Debian `.deb` & Release Archive (GitHub Releases)
+### Download, Verify SHA-256 & Install from GitHub Releases
 
-1. **Ubuntu / Debian (`.deb` recommended):** download the `.deb` matching your architecture (`mcp-studio_<ver>_amd64.deb` or `mcp-studio_<ver>_arm64.deb`) and install via `apt`:
+All prebuilt binaries are published under `five-zombie/mcp-stio` (`releases/tag/<version>`) with a `SHA256SUMS.txt` checksum file.
+
+1. **Ubuntu / Debian (`.deb` recommended):**
    ```sh
-   sudo apt install ./mcp-studio_<ver>_amd64.deb
+   REPO="five-zombie/mcp-stio"
+   VERSION="v0.1.0"                    # replace with release tag (e.g. v0.1.0 or v0.1.0-pre)
+   DEB_VER="${VERSION#v}"
+   DEB_VER="${DEB_VER//-/\~}"          # Debian converts '-' to '~' (e.g. 0.1.0~pre)
+   ARCH="$(dpkg --print-architecture)" # amd64 or arm64
+   FILE="mcp-studio_${DEB_VER}_${ARCH}.deb"
+   BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
+
+   # 1. Download .deb & SHA256SUMS.txt
+   curl -fL -O "${BASE_URL}/${FILE}" -O "${BASE_URL}/SHA256SUMS.txt"
+
+   # 2. Verify SHA-256 checksum
+   grep " ${FILE}\$" SHA256SUMS.txt | sha256sum -c -
+
+   # 3. Install via apt
+   sudo apt install "./${FILE}"
    ```
    > **Autostart on reboot:** Installing the `.deb` only installs `/usr/bin/mcp-studio` and does **not** register or start a `systemd` service automatically. To run `mcp-studio` automatically in the background via `systemd --user` (`~/.config/systemd/user/mcp-studio.service`), run:
    > ```sh
@@ -21,11 +38,38 @@ MCP Studio is compiled as a native Rust **single binary** with no Node.js runtim
    > sudo loginctl enable-linger "$USER"
    > ```
    > Remove the user service anytime with `mcp-studio --uninstall-service`.
-2. **Cross-OS archives:** download the archive for your OS/architecture (`mcp-studio-linux-amd64.tar.gz`, `mcp-studio-linux-arm64.tar.gz`, `mcp-studio-macos-arm64.tar.gz`, `mcp-studio-macos-amd64.tar.gz`, `mcp-studio-windows-amd64.exe`, or `mcp-studio-windows-amd64.zip`), verify checksums with `sha256sum -c SHA256SUMS.txt`, extract, and run:
 
-```sh
-./mcp-studio --trusted-dir /path/to/projects
-```
+2. **Linux / macOS Tarball (`tar.gz`):**
+   ```sh
+   REPO="five-zombie/mcp-stio"
+   VERSION="v0.1.0"                    # replace with release tag
+   TARGET="linux-amd64"                # linux-amd64 | linux-arm64 | macos-arm64 | macos-amd64
+   FILE="mcp-studio-${TARGET}.tar.gz"
+   BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
+
+   # 1. Download archive & SHA256SUMS.txt
+   curl -fL -O "${BASE_URL}/${FILE}" -O "${BASE_URL}/SHA256SUMS.txt"
+
+   # 2. Verify SHA-256 checksum (Linux: sha256sum -c - | macOS: shasum -a 256 -c -)
+   grep " ${FILE}\$" SHA256SUMS.txt | sha256sum -c -
+
+   # 3. Extract & install
+   tar -xzf "${FILE}"
+   sudo install -m 0755 mcp-studio /usr/local/bin/mcp-studio
+   mcp-studio --trusted-dir /path/to/projects
+   ```
+
+3. **Windows (`.exe` / `.zip` via PowerShell):**
+   ```powershell
+   $Repo = "five-zombie/mcp-stio"
+   $Version = "v0.1.0"
+   $BaseUrl = "https://github.com/$Repo/releases/download/$Version"
+   Invoke-WebRequest "$BaseUrl/mcp-studio-windows-amd64.exe" -OutFile mcp-studio.exe
+   Invoke-WebRequest "$BaseUrl/SHA256SUMS.txt" -OutFile SHA256SUMS.txt
+   (Get-FileHash mcp-studio.exe -Algorithm SHA256).Hash.ToLower()
+   # Compare output with mcp-studio-windows-amd64.exe entry in SHA256SUMS.txt
+   .\mcp-studio.exe --trusted-dir C:\path	o\projects
+   ```
 
 ### Container & Kubernetes Deployment (`Dockerfile`, `compose.yaml`, `deploy/k8s/`)
 

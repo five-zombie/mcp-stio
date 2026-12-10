@@ -16,28 +16,61 @@ Transport: **HTTP/streamable and HTTP+SSE** (`stdio` is not supported).
 
 ## How to Run
 
-### Option A — Run Prebuilt Release Binary
+### Option A — Download, Verify SHA-256 & Install from GitHub Releases
 
-Download the release archive for your platform from **GitHub Releases** (`five-zombie/mcp-stio`), verify the SHA-256 checksum, extract it, and run the `mcp-studio` binary:
+Download from GitHub Releases (`five-zombie/mcp-stio` → `releases/tag/<version>`):
 
-| Platform / Target | Release Artifact | Binary |
+| Platform / Target | Release Artifact (`<ver>` = tag without `v`, `-` → `~` in `.deb`) | Installed Binary |
 | --- | --- | --- |
 | Ubuntu / Debian (`amd64` / `arm64`) | `mcp-studio_<ver>_amd64.deb`, `mcp-studio_<ver>_arm64.deb` | `/usr/bin/mcp-studio` |
-| Linux (`amd64` / `arm64`) | `mcp-studio-linux-amd64.tar.gz`, `mcp-studio-linux-arm64.tar.gz` | `mcp-studio` |
-| macOS (`arm64` / `amd64`) | `mcp-studio-macos-arm64.tar.gz`, `mcp-studio-macos-amd64.tar.gz` | `mcp-studio` |
+| Linux (`amd64` / `arm64`) | `mcp-studio-linux-amd64.tar.gz`, `mcp-studio-linux-arm64.tar.gz` | `/usr/local/bin/mcp-studio` |
+| macOS (`arm64` / `amd64`) | `mcp-studio-macos-arm64.tar.gz`, `mcp-studio-macos-amd64.tar.gz` | `/usr/local/bin/mcp-studio` |
 | Windows (`amd64`) | `mcp-studio-windows-amd64.exe`, `mcp-studio-windows-amd64.zip` | `mcp-studio.exe` |
 
+#### 1. Ubuntu / Debian (`.deb` — Recommended)
+
 ```sh
-# Ubuntu / Debian (.deb)
-sudo apt install ./mcp-studio_<ver>_amd64.deb
+REPO="five-zombie/mcp-stio"
+VERSION="v0.1.0"                    # replace with release tag (e.g. v0.1.0 or v0.1.0-pre)
+DEB_VER="${VERSION#v}"
+DEB_VER="${DEB_VER//-/\~}"          # Debian version converts '-' to '~' (e.g. 0.1.0~pre)
+ARCH="$(dpkg --print-architecture)" # amd64 or arm64
+FILE="mcp-studio_${DEB_VER}_${ARCH}.deb"
+BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 
-# Optional: register & enable systemd --user autostart (see docs/operator-guide.md for headless linger & upgrades)
+# 1. Download .deb & SHA256SUMS.txt
+curl -fL -O "${BASE_URL}/${FILE}" -O "${BASE_URL}/SHA256SUMS.txt"
+
+# 2. Verify SHA-256 checksum
+grep " ${FILE}\$" SHA256SUMS.txt | sha256sum -c -
+
+# 3. Install package & run
+sudo apt install "./${FILE}"
+mcp-studio --trusted-dir /path/to/your/projects
+
+# Optional: enable systemd --user autostart (see docs/operator-guide.md for headless linger & upgrades)
 mcp-studio --install-service --trusted-dir /path/to/your/projects
+```
 
-# Or run from tarball archive (Linux / macOS)
-sha256sum -c SHA256SUMS.txt
-tar -xzf mcp-studio-linux-amd64.tar.gz
-./mcp-studio --trusted-dir /path/to/your/projects
+#### 2. Linux / macOS Tarball (`tar.gz`)
+
+```sh
+REPO="five-zombie/mcp-stio"
+VERSION="v0.1.0"                    # replace with release tag
+TARGET="linux-amd64"                # linux-amd64 | linux-arm64 | macos-arm64 | macos-amd64
+FILE="mcp-studio-${TARGET}.tar.gz"
+BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
+
+# 1. Download archive & SHA256SUMS.txt
+curl -fL -O "${BASE_URL}/${FILE}" -O "${BASE_URL}/SHA256SUMS.txt"
+
+# 2. Verify SHA-256 checksum (Linux: sha256sum -c - | macOS: shasum -a 256 -c -)
+grep " ${FILE}\$" SHA256SUMS.txt | sha256sum -c -
+
+# 3. Extract & install binary
+tar -xzf "${FILE}"
+sudo install -m 0755 mcp-studio /usr/local/bin/mcp-studio
+mcp-studio --trusted-dir /path/to/your/projects
 ```
 
 ### Option B — Run via Container (`Dockerfile` / `compose.yaml` / Kubernetes)
