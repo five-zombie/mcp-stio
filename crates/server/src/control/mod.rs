@@ -930,13 +930,63 @@ fn request_is_https(
     fwd.trusted && fwd.proto.as_deref() == Some("https")
 }
 
+fn split_authority(authority: &str) -> Option<(&str, Option<u16>)> {
+    let trimmed = authority.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let host = &rest[..end];
+        if host.is_empty() {
+            return None;
+        }
+        let after = &rest[end + 1..];
+        if after.is_empty() {
+            Some((host, None))
+        } else {
+            let port_str = after.strip_prefix(':')?;
+            let port = port_str.parse::<u16>().ok()?;
+            Some((host, Some(port)))
+        }
+    } else if let Some((h, p)) = trimmed.split_once(':') {
+        if h.is_empty() {
+            return None;
+        }
+        if h.contains(':') {
+            // Bare IPv6 literal without brackets
+            Some((trimmed, None))
+        } else {
+            let port = p.parse::<u16>().ok()?;
+            Some((h, Some(port)))
+        }
+    } else {
+        Some((trimmed, None))
+    }
+}
+
+fn is_wildcard_bind(bind_host: &str) -> bool {
+    bind_host == "0.0.0.0" || bind_host == "::"
+}
+
 fn host_matches(host: &str, inst: &InstanceView) -> bool {
     let port = inst.control_plane_port;
-    if acceptable_hosts(effective_host(inst))
+    let bind_host = effective_host(inst);
+    if acceptable_hosts(bind_host)
         .into_iter()
         .any(|n| host == n || host == host_bracket(n) || host == host_port(n, port))
     {
         return true;
+    }
+    if is_wildcard_bind(bind_host)
+        && let Some((req_host, req_port)) = split_authority(host)
+    {
+        if LOOPBACK_HOSTS.contains(&req_host) {
+            return true;
+        }
+        if req_host.parse::<std::net::IpAddr>().is_ok() && req_port.unwrap_or(port) == port {
+            return true;
+        }
     }
     if let Some(ref pub_origin) = inst.control_plane_public_origin
         && let Some((scheme, authority)) = pub_origin.split_once("://")
@@ -961,10 +1011,26 @@ fn origin_matches(origin: &str, inst: &InstanceView, is_https: bool) -> bool {
     }
     let port = inst.control_plane_port;
     let scheme = if is_https { "https" } else { "http" };
-    acceptable_hosts(effective_host(inst)).into_iter().any(|n| {
+    let bind_host = effective_host(inst);
+    if acceptable_hosts(bind_host).into_iter().any(|n| {
         origin == format!("{scheme}://{}", host_port(n, port))
             || origin == format!("{scheme}://{}", host_bracket(n))
-    })
+    }) {
+        return true;
+    }
+    if is_wildcard_bind(bind_host)
+        && let Some((orig_scheme, orig_auth)) = origin.trim_end_matches('/').split_once("://")
+        && orig_scheme == scheme
+        && let Some((orig_host, orig_port)) = split_authority(orig_auth)
+    {
+        if LOOPBACK_HOSTS.contains(&orig_host) {
+            return true;
+        }
+        if orig_host.parse::<std::net::IpAddr>().is_ok() && orig_port.unwrap_or(port) == port {
+            return true;
+        }
+    }
+    false
 }
 
 pub(crate) fn host_bracket(host: &str) -> String {
@@ -3837,6 +3903,81 @@ mod tests {
             .unwrap();
         let res_bad_orig = app.oneshot(foreign_origin).await.unwrap();
         assert_eq!(res_bad_orig.status(), StatusCode::FORBIDDEN);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn wildcard_bind_allows_loopback_and_ip_literals_but_rejects_foreign_domains() {
+        let cfg = crate::config::Config {
+            control_plane_host: "0.0.0.0".into(),
+            control_plane_port: 8787,
+            ..Default::default()
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "mcp-studio-cp-wildcard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = mcp_studio_storage::db::Db::open(&dir.join("t.db")).unwrap();
+        mcp_studio_storage::db::migrate(&db, std::path::Path::new(""), std::path::Path::new(""), 1)
+            .unwrap();
+        let runtime = crate::tools::ToolRuntime::new(db, 60_000);
+        let state = crate::http::build_state(
+            &cfg,
+            "/tmp/mcp-studio-cp-wildcard",
+            runtime,
+            Some("tok-wildcard-1"),
+            Arc::new(Logger::new(crate::config::Level::Error)),
+        );
+        let app = router(state);
+
+        // Container healthcheck / port-mapped loopback / Kubernetes pod IP probe all pass
+        for host in [
+            "127.0.0.1:8787",
+            "127.0.0.1:18787",
+            "localhost:8787",
+            "[::1]:8787",
+            "10.244.1.23:8787",
+        ] {
+            let origin = format!("http://{host}");
+            let ok_req = Request::builder()
+                .method(Method::GET)
+                .uri("/readyz")
+                .header("host", host)
+                .header("origin", origin)
+                .body(Body::empty())
+                .unwrap();
+            let res = app.clone().oneshot(ok_req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "expected OK for {host}");
+        }
+
+        // Foreign domain (DNS rebinding) is still rejected
+        let bad_host = Request::builder()
+            .method(Method::GET)
+            .uri("/readyz")
+            .header("host", "evil.invalid:8787")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(bad_host).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let bad_origin = Request::builder()
+            .method(Method::GET)
+            .uri("/readyz")
+            .header("host", "127.0.0.1:8787")
+            .header("origin", "http://evil.invalid:8787")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.oneshot(bad_origin).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
