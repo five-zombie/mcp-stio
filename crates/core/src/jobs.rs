@@ -394,6 +394,16 @@ impl BackgroundJobs {
             .unwrap_or_default()
     }
 
+    /// Return `(workspace_id, agent_id)` pairs for all currently running background jobs.
+    pub fn running_workspace_agents(&self) -> Vec<(String, String)> {
+        let g = crate::lock(&self.inner);
+        g.jobs
+            .values()
+            .filter(|e| !e.status.is_terminal())
+            .map(|e| (e.workspace_id.clone(), e.agent_id.clone()))
+            .collect()
+    }
+
     fn record_heartbeat(&self, job_id: &str, now: i64) {
         let mut g = crate::lock(&self.inner);
         if let Some(entry) = g.jobs.get_mut(job_id)

@@ -846,6 +846,18 @@ pub fn delete_dynamic_client(
         params![workspace_id, client_id],
     )
     .map_err(from_db)?;
+    conn.execute(
+        "UPDATE oauth_remembered_consents SET revoked_at = 1, updated_at = 1
+          WHERE target_kind = 'workspace' AND target_id = ?1 AND client_id = ?2 AND revoked_at IS NULL",
+        params![workspace_id, client_id],
+    )
+    .map_err(from_db)?;
+    conn.execute(
+        "DELETE FROM oauth_single_session_grants
+          WHERE target_kind = 'workspace' AND target_id = ?1 AND client_id = ?2",
+        params![workspace_id, client_id],
+    )
+    .map_err(from_db)?;
     let n = conn
         .execute(
             "DELETE FROM oauth_dynamic_clients WHERE workspace_id = ?1 AND client_id = ?2",
@@ -955,6 +967,7 @@ pub struct AuthCodeRecord {
     pub code_challenge_method: String,
     pub scopes: Vec<String>,
     pub resource: Option<String>,
+    pub single_session: bool,
 }
 
 pub struct NewAuthCode<'a> {
@@ -967,6 +980,7 @@ pub struct NewAuthCode<'a> {
     pub code_challenge_method: &'a str,
     pub scopes: &'a [String],
     pub resource: Option<&'a str>,
+    pub single_session: bool,
     pub expires_at: i64,
     pub now: i64,
     pub pepper: &'a [u8],
@@ -993,8 +1007,8 @@ pub fn store_auth_code(conn: &Connection, spec: &NewAuthCode<'_>) -> Result<(), 
     conn.execute(
         "INSERT INTO oauth_auth_codes
            (code_hash, workspace_id, client_id, user_id, redirect_uri, code_challenge,
-            code_challenge_method, scopes_json, resource, expires_at, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            code_challenge_method, scopes_json, resource, single_session, expires_at, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             hash,
             spec.workspace_id,
@@ -1005,6 +1019,7 @@ pub fn store_auth_code(conn: &Connection, spec: &NewAuthCode<'_>) -> Result<(), 
             spec.code_challenge_method,
             scopes_json(spec.scopes),
             spec.resource,
+            i64::from(spec.single_session),
             spec.expires_at,
             spec.now,
         ],
@@ -1026,7 +1041,7 @@ pub fn peek_auth_code(
     let row = conn
         .query_row(
             "SELECT workspace_id, client_id, user_id, redirect_uri, code_challenge,
-                    code_challenge_method, scopes_json, resource, expires_at, used_at
+                    code_challenge_method, scopes_json, resource, single_session, expires_at, used_at
                FROM oauth_auth_codes
               WHERE code_hash = ?1 AND workspace_id = ?2",
             params![hash, workspace_id],
@@ -1040,8 +1055,9 @@ pub fn peek_auth_code(
                     r.get::<_, String>(5)?,
                     r.get::<_, String>(6)?,
                     r.get::<_, Option<String>>(7)?,
-                    r.get::<_, i64>(8)?,
-                    r.get::<_, Option<i64>>(9)?,
+                    r.get::<_, i64>(8)? != 0,
+                    r.get::<_, i64>(9)?,
+                    r.get::<_, Option<i64>>(10)?,
                 ))
             },
         )
@@ -1057,6 +1073,7 @@ pub fn peek_auth_code(
         code_challenge_method,
         scopes_raw,
         resource,
+        single_session,
         expires_at,
         used_at,
     )) = row
@@ -1084,6 +1101,7 @@ pub fn peek_auth_code(
         code_challenge_method,
         scopes: scopes_parse(&scopes_raw),
         resource,
+        single_session,
     }))
 }
 
@@ -1101,7 +1119,7 @@ pub fn consume_auth_code(
     let row = conn
         .query_row(
             "SELECT workspace_id, client_id, user_id, redirect_uri, code_challenge,
-                    code_challenge_method, scopes_json, resource, expires_at, used_at
+                    code_challenge_method, scopes_json, resource, single_session, expires_at, used_at
                FROM oauth_auth_codes
               WHERE code_hash = ?1 AND workspace_id = ?2",
             params![hash, workspace_id],
@@ -1115,8 +1133,9 @@ pub fn consume_auth_code(
                     r.get::<_, String>(5)?,
                     r.get::<_, String>(6)?,
                     r.get::<_, Option<String>>(7)?,
-                    r.get::<_, i64>(8)?,
-                    r.get::<_, Option<i64>>(9)?,
+                    r.get::<_, i64>(8)? != 0,
+                    r.get::<_, i64>(9)?,
+                    r.get::<_, Option<i64>>(10)?,
                 ))
             },
         )
@@ -1132,6 +1151,7 @@ pub fn consume_auth_code(
         code_challenge_method,
         scopes_raw,
         resource,
+        single_session,
         expires_at,
         used_at,
     )) = row
@@ -1175,6 +1195,7 @@ pub fn consume_auth_code(
         code_challenge_method,
         scopes: scopes_parse(&scopes_raw),
         resource,
+        single_session,
     }))
 }
 
@@ -1185,6 +1206,7 @@ pub struct RefreshTokenRecord {
     pub user_id: i64,
     pub scopes: Vec<String>,
     pub resource: Option<String>,
+    pub single_session: bool,
 }
 
 pub struct NewRefreshToken<'a> {
@@ -1194,6 +1216,7 @@ pub struct NewRefreshToken<'a> {
     pub user_id: i64,
     pub scopes: &'a [String],
     pub resource: Option<&'a str>,
+    pub single_session: bool,
     pub expires_at: i64,
     pub now: i64,
     pub pepper: &'a [u8],
@@ -1203,8 +1226,8 @@ pub fn store_refresh_token(conn: &Connection, tok: &NewRefreshToken<'_>) -> Resu
     let hash = hash_token(tok.raw_token, tok.pepper);
     conn.execute(
         "INSERT INTO oauth_refresh_tokens
-           (token_hash, workspace_id, client_id, user_id, scopes_json, resource, expires_at, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+           (token_hash, workspace_id, client_id, user_id, scopes_json, resource, single_session, expires_at, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             hash,
             tok.workspace_id,
@@ -1212,6 +1235,7 @@ pub fn store_refresh_token(conn: &Connection, tok: &NewRefreshToken<'_>) -> Resu
             tok.user_id,
             scopes_json(tok.scopes),
             tok.resource,
+            i64::from(tok.single_session),
             tok.expires_at,
             tok.now,
         ],
@@ -1231,7 +1255,7 @@ pub fn consume_refresh_token(
     let hash = hash_token(raw_token, pepper);
     let row = conn
         .query_row(
-            "SELECT workspace_id, client_id, user_id, scopes_json, resource, expires_at, revoked_at
+            "SELECT workspace_id, client_id, user_id, scopes_json, resource, single_session, expires_at, revoked_at
                FROM oauth_refresh_tokens
               WHERE token_hash = ?1 AND workspace_id = ?2",
             params![hash, workspace_id],
@@ -1242,15 +1266,25 @@ pub fn consume_refresh_token(
                     r.get::<_, i64>(2)?,
                     r.get::<_, String>(3)?,
                     r.get::<_, Option<String>>(4)?,
-                    r.get::<_, i64>(5)?,
-                    r.get::<_, Option<i64>>(6)?,
+                    r.get::<_, i64>(5)? != 0,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, Option<i64>>(7)?,
                 ))
             },
         )
         .optional()
         .map_err(from_db)?;
 
-    let Some((ws_id, client_id, user_id, scopes_raw, resource, expires_at, revoked_at)) = row
+    let Some((
+        ws_id,
+        client_id,
+        user_id,
+        scopes_raw,
+        resource,
+        single_session,
+        expires_at,
+        revoked_at,
+    )) = row
     else {
         return Ok(None);
     };
@@ -1285,6 +1319,7 @@ pub fn consume_refresh_token(
         user_id,
         scopes: scopes_parse(&scopes_raw),
         resource,
+        single_session,
     }))
 }
 
@@ -1295,6 +1330,7 @@ pub struct RefreshTokenSummary {
     pub user_id: i64,
     pub scopes: Vec<String>,
     pub resource: Option<String>,
+    pub single_session: bool,
     pub expires_at: i64,
     pub revoked_at: Option<i64>,
     pub rotated_at: Option<i64>,
@@ -1324,7 +1360,7 @@ pub fn peek_refresh_token(
     let hash = hash_token(raw_token, pepper);
     let row = conn
         .query_row(
-            "SELECT workspace_id, client_id, user_id, scopes_json, resource,
+            "SELECT workspace_id, client_id, user_id, scopes_json, resource, single_session,
                     expires_at, revoked_at, rotated_at
                FROM oauth_refresh_tokens
               WHERE token_hash = ?1 AND workspace_id = ?2",
@@ -1336,17 +1372,27 @@ pub fn peek_refresh_token(
                     r.get::<_, i64>(2)?,
                     r.get::<_, String>(3)?,
                     r.get::<_, Option<String>>(4)?,
-                    r.get::<_, i64>(5)?,
-                    r.get::<_, Option<i64>>(6)?,
+                    r.get::<_, i64>(5)? != 0,
+                    r.get::<_, i64>(6)?,
                     r.get::<_, Option<i64>>(7)?,
+                    r.get::<_, Option<i64>>(8)?,
                 ))
             },
         )
         .optional()
         .map_err(from_db)?;
 
-    let Some((ws_id, client_id, user_id, scopes_raw, resource, expires_at, revoked_at, rotated_at)) =
-        row
+    let Some((
+        ws_id,
+        client_id,
+        user_id,
+        scopes_raw,
+        resource,
+        single_session,
+        expires_at,
+        revoked_at,
+        rotated_at,
+    )) = row
     else {
         return Ok(RefreshTokenLookup::InvalidOrExpired);
     };
@@ -1369,6 +1415,7 @@ pub fn peek_refresh_token(
         user_id,
         scopes: scopes_parse(&scopes_raw),
         resource,
+        single_session,
     }))
 }
 
@@ -1387,7 +1434,7 @@ pub fn rotate_refresh_token_atomic(
     let res: Result<RefreshTokenLookup, AuthError> = (|| {
         let row = conn
             .query_row(
-                "SELECT workspace_id, client_id, user_id, scopes_json, resource,
+                "SELECT workspace_id, client_id, user_id, scopes_json, resource, single_session,
                         expires_at, revoked_at, rotated_at
                    FROM oauth_refresh_tokens
                   WHERE token_hash = ?1 AND workspace_id = ?2",
@@ -1399,9 +1446,10 @@ pub fn rotate_refresh_token_atomic(
                         r.get::<_, i64>(2)?,
                         r.get::<_, String>(3)?,
                         r.get::<_, Option<String>>(4)?,
-                        r.get::<_, i64>(5)?,
-                        r.get::<_, Option<i64>>(6)?,
+                        r.get::<_, i64>(5)? != 0,
+                        r.get::<_, i64>(6)?,
                         r.get::<_, Option<i64>>(7)?,
+                        r.get::<_, Option<i64>>(8)?,
                     ))
                 },
             )
@@ -1414,6 +1462,7 @@ pub fn rotate_refresh_token_atomic(
             user_id,
             scopes_raw,
             resource,
+            single_session,
             expires_at,
             revoked_at,
             rotated_at,
@@ -1463,8 +1512,8 @@ pub fn rotate_refresh_token_atomic(
 
         conn.execute(
             "INSERT INTO oauth_refresh_tokens
-               (token_hash, workspace_id, client_id, user_id, scopes_json, resource, expires_at, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+               (token_hash, workspace_id, client_id, user_id, scopes_json, resource, single_session, expires_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 new_hash,
                 new_tok.workspace_id,
@@ -1472,6 +1521,7 @@ pub fn rotate_refresh_token_atomic(
                 new_tok.user_id,
                 scopes_json(new_tok.scopes),
                 new_tok.resource,
+                i64::from(new_tok.single_session),
                 new_tok.expires_at,
                 new_tok.now,
             ],
@@ -1484,6 +1534,7 @@ pub fn rotate_refresh_token_atomic(
             user_id,
             scopes: scopes_parse(&scopes_raw),
             resource,
+            single_session,
         }))
     })();
 
@@ -1506,7 +1557,7 @@ pub fn list_refresh_tokens(
 ) -> Result<Vec<RefreshTokenSummary>, AuthError> {
     let mut stmt = conn
         .prepare(
-            "SELECT lower(hex(token_hash)), client_id, user_id, scopes_json, resource,
+            "SELECT lower(hex(token_hash)), client_id, user_id, scopes_json, resource, single_session,
                     expires_at, revoked_at, rotated_at, created_at
                FROM oauth_refresh_tokens
               WHERE workspace_id = ?1 AND revoked_at IS NULL
@@ -1522,10 +1573,11 @@ pub fn list_refresh_tokens(
                 user_id: r.get(2)?,
                 scopes: scopes_parse(&r.get::<_, String>(3)?),
                 resource: r.get(4)?,
-                expires_at: r.get(5)?,
-                revoked_at: r.get(6)?,
-                rotated_at: r.get(7)?,
-                created_at: r.get(8)?,
+                single_session: r.get::<_, i64>(5)? != 0,
+                expires_at: r.get(6)?,
+                revoked_at: r.get(7)?,
+                rotated_at: r.get(8)?,
+                created_at: r.get(9)?,
             })
         })
         .map_err(from_db)?;
@@ -1572,6 +1624,175 @@ pub fn revoke_refresh_token(
         )
         .map_err(from_db)?;
     Ok(n > 0)
+}
+
+// ---------------------------------------------------------------- OAuth Remembered Consents (T-28.1, D45)
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RememberedConsent {
+    pub target_kind: String,
+    pub target_id: String,
+    pub user_id: i64,
+    pub client_id: String,
+    pub redirect_uri: String,
+    pub resource: String,
+    pub scopes: Vec<String>,
+    pub single_session: bool,
+    pub pinned_session_id: Option<String>,
+    pub session_refreshed_at: Option<i64>,
+    pub session_expires_at: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub revoked_at: Option<i64>,
+}
+
+pub struct UpsertRememberedConsent<'a> {
+    pub target_kind: &'a str,
+    pub target_id: &'a str,
+    pub user_id: i64,
+    pub client_id: &'a str,
+    pub redirect_uri: &'a str,
+    pub resource: &'a str,
+    pub scopes: &'a [String],
+    pub single_session: bool,
+    pub now: i64,
+}
+
+fn validate_remembered_target_kind(target_kind: &str) -> Result<(), AuthError> {
+    if !matches!(target_kind, "workspace" | "proxy") {
+        return Err(AuthError::Invalid(
+            "target_kind must be 'workspace' or 'proxy'".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn map_remembered_consent(r: &rusqlite::Row<'_>) -> rusqlite::Result<RememberedConsent> {
+    Ok(RememberedConsent {
+        target_kind: r.get(0)?,
+        target_id: r.get(1)?,
+        user_id: r.get(2)?,
+        client_id: r.get(3)?,
+        redirect_uri: r.get(4)?,
+        resource: r.get(5)?,
+        scopes: scopes_parse(&r.get::<_, String>(6)?),
+        single_session: r.get::<_, i64>(7)? != 0,
+        pinned_session_id: r.get(8)?,
+        session_refreshed_at: r.get(9)?,
+        session_expires_at: r.get(10)?,
+        created_at: r.get(11)?,
+        updated_at: r.get(12)?,
+        revoked_at: r.get(13)?,
+    })
+}
+
+pub fn upsert_remembered_consent(
+    conn: &Connection,
+    spec: &UpsertRememberedConsent<'_>,
+) -> Result<RememberedConsent, AuthError> {
+    validate_remembered_target_kind(spec.target_kind)?;
+    let scopes_str = scopes_json(spec.scopes);
+    let single_session_int = i64::from(spec.single_session);
+    conn.execute(
+        "INSERT INTO oauth_remembered_consents
+           (target_kind, target_id, user_id, client_id, redirect_uri, resource,
+            scopes_json, single_session, created_at, updated_at, revoked_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, NULL)
+         ON CONFLICT(target_kind, target_id, client_id, redirect_uri, resource) DO UPDATE SET
+           user_id = excluded.user_id,
+           scopes_json = excluded.scopes_json,
+           single_session = excluded.single_session,
+           pinned_session_id = CASE
+             WHEN oauth_remembered_consents.single_session != excluded.single_session
+               OR oauth_remembered_consents.revoked_at IS NOT NULL
+             THEN NULL
+             ELSE oauth_remembered_consents.pinned_session_id
+           END,
+           session_refreshed_at = CASE
+             WHEN oauth_remembered_consents.single_session != excluded.single_session
+               OR oauth_remembered_consents.revoked_at IS NOT NULL
+             THEN NULL
+             ELSE oauth_remembered_consents.session_refreshed_at
+           END,
+           session_expires_at = CASE
+             WHEN oauth_remembered_consents.single_session != excluded.single_session
+               OR oauth_remembered_consents.revoked_at IS NOT NULL
+             THEN NULL
+             ELSE oauth_remembered_consents.session_expires_at
+           END,
+           updated_at = excluded.updated_at,
+           revoked_at = NULL",
+        params![
+            spec.target_kind,
+            spec.target_id,
+            spec.user_id,
+            spec.client_id,
+            spec.redirect_uri,
+            spec.resource,
+            scopes_str,
+            single_session_int,
+            spec.now,
+        ],
+    )
+    .map_err(from_db)?;
+
+    conn.query_row(
+        "SELECT target_kind, target_id, user_id, client_id, redirect_uri, resource,
+                scopes_json, single_session, pinned_session_id, session_refreshed_at,
+                session_expires_at, created_at, updated_at, revoked_at
+           FROM oauth_remembered_consents
+          WHERE target_kind = ?1 AND target_id = ?2 AND client_id = ?3
+            AND redirect_uri = ?4 AND resource = ?5",
+        params![
+            spec.target_kind,
+            spec.target_id,
+            spec.client_id,
+            spec.redirect_uri,
+            spec.resource,
+        ],
+        map_remembered_consent,
+    )
+    .map_err(from_db)
+}
+
+pub fn find_remembered_consent(
+    conn: &Connection,
+    target_kind: &str,
+    target_id: &str,
+    client_id: &str,
+    redirect_uri: &str,
+    resource: &str,
+) -> Result<Option<RememberedConsent>, AuthError> {
+    validate_remembered_target_kind(target_kind)?;
+    conn.query_row(
+        "SELECT target_kind, target_id, user_id, client_id, redirect_uri, resource,
+                scopes_json, single_session, pinned_session_id, session_refreshed_at,
+                session_expires_at, created_at, updated_at, revoked_at
+           FROM oauth_remembered_consents
+          WHERE target_kind = ?1 AND target_id = ?2 AND client_id = ?3
+            AND redirect_uri = ?4 AND resource = ?5 AND revoked_at IS NULL",
+        params![target_kind, target_id, client_id, redirect_uri, resource],
+        map_remembered_consent,
+    )
+    .optional()
+    .map_err(from_db)
+}
+
+pub fn revoke_remembered_consent(
+    conn: &Connection,
+    target_kind: &str,
+    target_id: &str,
+    client_id: &str,
+    now: i64,
+) -> Result<usize, AuthError> {
+    validate_remembered_target_kind(target_kind)?;
+    conn.execute(
+        "UPDATE oauth_remembered_consents
+            SET revoked_at = ?4, updated_at = ?4
+          WHERE target_kind = ?1 AND target_id = ?2 AND client_id = ?3 AND revoked_at IS NULL",
+        params![target_kind, target_id, client_id, now],
+    )
+    .map_err(from_db)
 }
 
 // ---------------------------------------------------------------- tests
@@ -1771,6 +1992,7 @@ mod tests {
                 user_id: 1,
                 scopes: &scopes,
                 resource: Some("https://mcp.example/mcp"),
+                single_session: false,
                 expires_at: t0 + DEFAULT_OAUTH_REFRESH_TTL_MS,
                 now: t0,
                 pepper: PEPPER,
@@ -1800,6 +2022,7 @@ mod tests {
                 user_id: 1,
                 scopes: &scopes,
                 resource: Some("https://mcp.example/mcp"),
+                single_session: false,
                 expires_at: t0 + 500 + DEFAULT_OAUTH_REFRESH_TTL_MS,
                 now: t0 + 500,
                 pepper: PEPPER,
@@ -1820,6 +2043,7 @@ mod tests {
                 user_id: 1,
                 scopes: &scopes,
                 resource: Some("https://mcp.example/mcp"),
+                single_session: false,
                 expires_at: t0 + 5_000 + DEFAULT_OAUTH_REFRESH_TTL_MS,
                 now: t0 + 5_000,
                 pepper: PEPPER,
@@ -1849,6 +2073,7 @@ mod tests {
                 user_id: 1,
                 scopes: &scopes,
                 resource: Some("https://mcp.example/mcp"),
+                single_session: false,
                 expires_at: t0 + 100_000 + DEFAULT_OAUTH_REFRESH_TTL_MS,
                 now: t0 + 10_000,
                 pepper: PEPPER,
@@ -1866,6 +2091,7 @@ mod tests {
                 user_id: 1,
                 scopes: &scopes,
                 resource: Some("https://mcp.example/mcp"),
+                single_session: false,
                 expires_at: t0 + 200_000 + DEFAULT_OAUTH_REFRESH_TTL_MS,
                 now: t0 + 500 + REFRESH_GRACE_WINDOW_MS + 1_000,
                 pepper: PEPPER,
@@ -1903,6 +2129,7 @@ mod tests {
                 code_challenge_method: "S256",
                 scopes: &scopes,
                 resource: Some("https://mcp.example/mcp"),
+                single_session: false,
                 expires_at: t0 + 600_000,
                 now: t0,
                 pepper: PEPPER,
@@ -1929,6 +2156,7 @@ mod tests {
                 user_id: 1,
                 scopes: &scopes,
                 resource: Some("https://mcp.example/mcp"),
+                single_session: false,
                 expires_at: t0 + DEFAULT_OAUTH_REFRESH_TTL_MS,
                 now: t0 + 200,
                 pepper: PEPPER,
@@ -2003,6 +2231,7 @@ mod tests {
                 user_id: 1,
                 scopes: &scopes,
                 resource: None,
+                single_session: false,
                 expires_at: t0 + DEFAULT_OAUTH_REFRESH_TTL_MS,
                 now: t0,
                 pepper: PEPPER,
@@ -2041,6 +2270,173 @@ mod tests {
             get_dynamic_client(&c, dev_ws(), &d3.client_id)
                 .unwrap()
                 .is_some()
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn f28_single_session_and_remembered_consent_roundtrip() {
+        let (dir, c) = conn();
+        c.execute(
+            "INSERT INTO users (id, username, display_name, password_hash, created_at, updated_at) VALUES (1, 'admin', 'Admin', 'hash', 1, 1)",
+            [],
+        )
+        .unwrap();
+        let scopes = vec!["tools:read".to_string(), "tickets:read".to_string()];
+        let t0 = 9_000_000i64;
+        let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+
+        store_auth_code(
+            &c,
+            &NewAuthCode {
+                raw_code: "code-ss",
+                workspace_id: dev_ws(),
+                client_id: "cli-ss",
+                user_id: 1,
+                redirect_uri: "https://client.example/cb",
+                code_challenge: challenge,
+                code_challenge_method: "S256",
+                scopes: &scopes,
+                resource: Some("https://mcp.example/mcp"),
+                single_session: true,
+                expires_at: t0 + 600_000,
+                now: t0,
+                pepper: PEPPER,
+            },
+        )
+        .unwrap();
+        let peeked = match peek_auth_code(&c, dev_ws(), "code-ss", t0 + 10, PEPPER).unwrap() {
+            AuthCodeLookup::Active(r) => r,
+            other => panic!("expected active code, got {other:?}"),
+        };
+        assert!(peeked.single_session);
+        let consumed = consume_auth_code(&c, dev_ws(), "code-ss", t0 + 20, PEPPER)
+            .unwrap()
+            .unwrap();
+        assert!(consumed.single_session);
+
+        store_refresh_token(
+            &c,
+            &NewRefreshToken {
+                raw_token: "rt-ss-1",
+                workspace_id: dev_ws(),
+                client_id: "cli-ss",
+                user_id: 1,
+                scopes: &scopes,
+                resource: Some("https://mcp.example/mcp"),
+                single_session: true,
+                expires_at: t0 + DEFAULT_OAUTH_REFRESH_TTL_MS,
+                now: t0 + 20,
+                pepper: PEPPER,
+            },
+        )
+        .unwrap();
+        let peek_rt = match peek_refresh_token(&c, dev_ws(), "rt-ss-1", t0 + 30, PEPPER).unwrap() {
+            RefreshTokenLookup::Active(r) => r,
+            other => panic!("expected active rt, got {other:?}"),
+        };
+        assert!(peek_rt.single_session);
+        let listed = list_refresh_tokens(&c, dev_ws()).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].single_session);
+
+        let rot = rotate_refresh_token_atomic(
+            &c,
+            dev_ws(),
+            "rt-ss-1",
+            &NewRefreshToken {
+                raw_token: "rt-ss-2",
+                workspace_id: dev_ws(),
+                client_id: "cli-ss",
+                user_id: 1,
+                scopes: &scopes,
+                resource: Some("https://mcp.example/mcp"),
+                single_session: true,
+                expires_at: t0 + 500 + DEFAULT_OAUTH_REFRESH_TTL_MS,
+                now: t0 + 500,
+                pepper: PEPPER,
+            },
+        )
+        .unwrap();
+        match rot {
+            RefreshTokenLookup::Active(r) => assert!(r.single_session),
+            other => panic!("expected active rotate, got {other:?}"),
+        }
+        let peek_rt2 = match peek_refresh_token(&c, dev_ws(), "rt-ss-2", t0 + 600, PEPPER).unwrap()
+        {
+            RefreshTokenLookup::Active(r) => r,
+            other => panic!("expected active rt2, got {other:?}"),
+        };
+        assert!(peek_rt2.single_session);
+
+        // Remembered consent upsert / find / revoke
+        let saved = upsert_remembered_consent(
+            &c,
+            &UpsertRememberedConsent {
+                target_kind: "workspace",
+                target_id: dev_ws(),
+                user_id: 1,
+                client_id: "cli-ss",
+                redirect_uri: "https://client.example/cb",
+                resource: "https://mcp.example/mcp",
+                scopes: &scopes,
+                single_session: true,
+                now: t0 + 1_000,
+            },
+        )
+        .unwrap();
+        assert!(saved.single_session);
+        assert_eq!(saved.scopes, scopes);
+        assert!(saved.revoked_at.is_none());
+
+        let found = find_remembered_consent(
+            &c,
+            "workspace",
+            dev_ws(),
+            "cli-ss",
+            "https://client.example/cb",
+            "https://mcp.example/mcp",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(found, saved);
+
+        // Upsert updates single_session & updated_at cleanly
+        let updated = upsert_remembered_consent(
+            &c,
+            &UpsertRememberedConsent {
+                target_kind: "workspace",
+                target_id: dev_ws(),
+                user_id: 1,
+                client_id: "cli-ss",
+                redirect_uri: "https://client.example/cb",
+                resource: "https://mcp.example/mcp",
+                scopes: &["tools:read".to_string()],
+                single_session: false,
+                now: t0 + 2_000,
+            },
+        )
+        .unwrap();
+        assert!(!updated.single_session);
+        assert_eq!(updated.scopes, vec!["tools:read".to_string()]);
+        assert_eq!(updated.created_at, t0 + 1_000);
+        assert_eq!(updated.updated_at, t0 + 2_000);
+
+        let revoked =
+            revoke_remembered_consent(&c, "workspace", dev_ws(), "cli-ss", t0 + 3_000).unwrap();
+        assert_eq!(revoked, 1);
+        assert!(
+            find_remembered_consent(
+                &c,
+                "workspace",
+                dev_ws(),
+                "cli-ss",
+                "https://client.example/cb",
+                "https://mcp.example/mcp",
+            )
+            .unwrap()
+            .is_none()
         );
 
         std::fs::remove_dir_all(&dir).ok();

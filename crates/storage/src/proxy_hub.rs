@@ -1337,6 +1337,18 @@ pub fn delete_dynamic_client(
         params![proxy_id, client_id],
     )
     .map_err(map_db)?;
+    conn.execute(
+        "UPDATE oauth_remembered_consents SET revoked_at = 1, updated_at = 1
+          WHERE target_kind = 'proxy' AND target_id = ?1 AND client_id = ?2 AND revoked_at IS NULL",
+        params![proxy_id, client_id],
+    )
+    .map_err(map_db)?;
+    conn.execute(
+        "DELETE FROM oauth_single_session_grants
+          WHERE target_kind = 'proxy' AND target_id = ?1 AND client_id = ?2",
+        params![proxy_id, client_id],
+    )
+    .map_err(map_db)?;
     let n = conn
         .execute(
             "DELETE FROM proxy_oauth_dynamic_clients WHERE proxy_id = ?1 AND client_id = ?2",
@@ -1446,8 +1458,8 @@ pub fn store_auth_code(conn: &Connection, spec: &NewAuthCode<'_>) -> Result<(), 
     conn.execute(
         "INSERT INTO proxy_oauth_auth_codes
            (code_hash, proxy_id, client_id, user_id, redirect_uri, code_challenge,
-            code_challenge_method, resource, expires_at, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            code_challenge_method, resource, single_session, expires_at, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             hash,
             spec.workspace_id,
@@ -1457,6 +1469,7 @@ pub fn store_auth_code(conn: &Connection, spec: &NewAuthCode<'_>) -> Result<(), 
             spec.code_challenge,
             spec.code_challenge_method,
             spec.resource,
+            i64::from(spec.single_session),
             spec.expires_at,
             spec.now,
         ],
@@ -1476,7 +1489,7 @@ pub fn peek_auth_code(
     let row = conn
         .query_row(
             "SELECT proxy_id, client_id, user_id, redirect_uri, code_challenge,
-                    code_challenge_method, resource, expires_at, used_at
+                    code_challenge_method, resource, single_session, expires_at, used_at
                FROM proxy_oauth_auth_codes
               WHERE code_hash = ?1 AND proxy_id = ?2",
             params![hash, proxy_id],
@@ -1489,8 +1502,9 @@ pub fn peek_auth_code(
                     r.get::<_, String>(4)?,
                     r.get::<_, String>(5)?,
                     r.get::<_, Option<String>>(6)?,
-                    r.get::<_, i64>(7)?,
-                    r.get::<_, Option<i64>>(8)?,
+                    r.get::<_, i64>(7)? != 0,
+                    r.get::<_, i64>(8)?,
+                    r.get::<_, Option<i64>>(9)?,
                 ))
             },
         )
@@ -1504,6 +1518,7 @@ pub fn peek_auth_code(
         code_challenge,
         code_challenge_method,
         resource,
+        single_session,
         expires_at,
         used_at,
     )) = row
@@ -1528,6 +1543,7 @@ pub fn peek_auth_code(
         code_challenge_method,
         scopes: Vec::new(),
         resource,
+        single_session,
     }))
 }
 
@@ -1542,7 +1558,7 @@ pub fn consume_auth_code(
     let row = conn
         .query_row(
             "SELECT proxy_id, client_id, user_id, redirect_uri, code_challenge,
-                    code_challenge_method, resource, expires_at, used_at
+                    code_challenge_method, resource, single_session, expires_at, used_at
                FROM proxy_oauth_auth_codes
               WHERE code_hash = ?1 AND proxy_id = ?2",
             params![hash, proxy_id],
@@ -1555,8 +1571,9 @@ pub fn consume_auth_code(
                     r.get::<_, String>(4)?,
                     r.get::<_, String>(5)?,
                     r.get::<_, Option<String>>(6)?,
-                    r.get::<_, i64>(7)?,
-                    r.get::<_, Option<i64>>(8)?,
+                    r.get::<_, i64>(7)? != 0,
+                    r.get::<_, i64>(8)?,
+                    r.get::<_, Option<i64>>(9)?,
                 ))
             },
         )
@@ -1570,6 +1587,7 @@ pub fn consume_auth_code(
         code_challenge,
         code_challenge_method,
         resource,
+        single_session,
         expires_at,
         used_at,
     )) = row
@@ -1609,6 +1627,7 @@ pub fn consume_auth_code(
         code_challenge_method,
         scopes: Vec::new(),
         resource,
+        single_session,
     }))
 }
 
@@ -1619,14 +1638,15 @@ pub fn store_refresh_token(
     let hash = hash_token(tok.raw_token, tok.pepper);
     conn.execute(
         "INSERT INTO proxy_oauth_refresh_tokens
-           (token_hash, proxy_id, client_id, user_id, resource, expires_at, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+           (token_hash, proxy_id, client_id, user_id, resource, single_session, expires_at, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             hash,
             tok.workspace_id,
             tok.client_id,
             tok.user_id,
             tok.resource,
+            i64::from(tok.single_session),
             tok.expires_at,
             tok.now,
         ],
@@ -1645,7 +1665,7 @@ pub fn consume_refresh_token(
     let hash = hash_token(raw_token, pepper);
     let row = conn
         .query_row(
-            "SELECT proxy_id, client_id, user_id, resource, expires_at, revoked_at
+            "SELECT proxy_id, client_id, user_id, resource, single_session, expires_at, revoked_at
                FROM proxy_oauth_refresh_tokens
               WHERE token_hash = ?1 AND proxy_id = ?2",
             params![hash, proxy_id],
@@ -1655,14 +1675,16 @@ pub fn consume_refresh_token(
                     r.get::<_, String>(1)?,
                     r.get::<_, i64>(2)?,
                     r.get::<_, Option<String>>(3)?,
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, Option<i64>>(5)?,
+                    r.get::<_, i64>(4)? != 0,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, Option<i64>>(6)?,
                 ))
             },
         )
         .optional()
         .map_err(map_db)?;
-    let Some((pid, client_id, user_id, resource, expires_at, revoked_at)) = row else {
+    let Some((pid, client_id, user_id, resource, single_session, expires_at, revoked_at)) = row
+    else {
         return Ok(None);
     };
     if revoked_at.is_some() {
@@ -1692,6 +1714,7 @@ pub fn consume_refresh_token(
         user_id,
         scopes: Vec::new(),
         resource,
+        single_session,
     }))
 }
 
@@ -1706,7 +1729,7 @@ pub fn peek_refresh_token(
     let hash = hash_token(raw_token, pepper);
     let row = conn
         .query_row(
-            "SELECT proxy_id, client_id, user_id, resource, expires_at, revoked_at, rotated_at
+            "SELECT proxy_id, client_id, user_id, resource, single_session, expires_at, revoked_at, rotated_at
                FROM proxy_oauth_refresh_tokens
               WHERE token_hash = ?1 AND proxy_id = ?2",
             params![hash, proxy_id],
@@ -1716,15 +1739,26 @@ pub fn peek_refresh_token(
                     r.get::<_, String>(1)?,
                     r.get::<_, i64>(2)?,
                     r.get::<_, Option<String>>(3)?,
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, Option<i64>>(5)?,
+                    r.get::<_, i64>(4)? != 0,
+                    r.get::<_, i64>(5)?,
                     r.get::<_, Option<i64>>(6)?,
+                    r.get::<_, Option<i64>>(7)?,
                 ))
             },
         )
         .optional()
         .map_err(map_db)?;
-    let Some((pid, client_id, user_id, resource, expires_at, revoked_at, rotated_at)) = row else {
+    let Some((
+        pid,
+        client_id,
+        user_id,
+        resource,
+        single_session,
+        expires_at,
+        revoked_at,
+        rotated_at,
+    )) = row
+    else {
         return Ok(RefreshTokenLookup::InvalidOrExpired);
     };
     if let Some(rot) = rotated_at {
@@ -1745,6 +1779,7 @@ pub fn peek_refresh_token(
         user_id,
         scopes: Vec::new(),
         resource,
+        single_session,
     }))
 }
 
@@ -1763,7 +1798,7 @@ pub fn rotate_refresh_token_atomic(
     let res: Result<RefreshTokenLookup, ProxyHubError> = (|| {
         let row = conn
             .query_row(
-                "SELECT proxy_id, client_id, user_id, resource, expires_at, revoked_at, rotated_at
+                "SELECT proxy_id, client_id, user_id, resource, single_session, expires_at, revoked_at, rotated_at
                    FROM proxy_oauth_refresh_tokens
                   WHERE token_hash = ?1 AND proxy_id = ?2",
                 params![old_hash, proxy_id],
@@ -1773,16 +1808,26 @@ pub fn rotate_refresh_token_atomic(
                         r.get::<_, String>(1)?,
                         r.get::<_, i64>(2)?,
                         r.get::<_, Option<String>>(3)?,
-                        r.get::<_, i64>(4)?,
-                        r.get::<_, Option<i64>>(5)?,
+                        r.get::<_, i64>(4)? != 0,
+                        r.get::<_, i64>(5)?,
                         r.get::<_, Option<i64>>(6)?,
+                        r.get::<_, Option<i64>>(7)?,
                     ))
                 },
             )
             .optional()
             .map_err(map_db)?;
 
-        let Some((pid, client_id, user_id, resource, expires_at, revoked_at, rotated_at)) = row
+        let Some((
+            pid,
+            client_id,
+            user_id,
+            resource,
+            single_session,
+            expires_at,
+            revoked_at,
+            rotated_at,
+        )) = row
         else {
             return Ok(RefreshTokenLookup::InvalidOrExpired);
         };
@@ -1828,14 +1873,15 @@ pub fn rotate_refresh_token_atomic(
 
         conn.execute(
             "INSERT INTO proxy_oauth_refresh_tokens
-               (token_hash, proxy_id, client_id, user_id, resource, expires_at, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+               (token_hash, proxy_id, client_id, user_id, resource, single_session, expires_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 new_hash,
                 new_tok.workspace_id,
                 new_tok.client_id,
                 new_tok.user_id,
                 new_tok.resource,
+                i64::from(new_tok.single_session),
                 new_tok.expires_at,
                 new_tok.now,
             ],
@@ -1848,6 +1894,7 @@ pub fn rotate_refresh_token_atomic(
             user_id,
             scopes: Vec::new(),
             resource,
+            single_session,
         }))
     })();
 
@@ -1870,7 +1917,7 @@ pub fn list_refresh_tokens(
 ) -> Result<Vec<RefreshTokenSummary>, ProxyHubError> {
     let mut stmt = conn
         .prepare(
-            "SELECT lower(hex(token_hash)), client_id, user_id, resource,
+            "SELECT lower(hex(token_hash)), client_id, user_id, resource, single_session,
                     expires_at, revoked_at, rotated_at, created_at
                FROM proxy_oauth_refresh_tokens
               WHERE proxy_id = ?1 AND revoked_at IS NULL
@@ -1886,10 +1933,11 @@ pub fn list_refresh_tokens(
                 user_id: r.get(2)?,
                 scopes: Vec::new(),
                 resource: r.get(3)?,
-                expires_at: r.get(4)?,
-                revoked_at: r.get(5)?,
-                rotated_at: r.get(6)?,
-                created_at: r.get(7)?,
+                single_session: r.get::<_, i64>(4)? != 0,
+                expires_at: r.get(5)?,
+                revoked_at: r.get(6)?,
+                rotated_at: r.get(7)?,
+                created_at: r.get(8)?,
             })
         })
         .map_err(map_db)?;
@@ -2250,6 +2298,7 @@ mod tests {
                 user_id: 1,
                 scopes: &[],
                 resource: Some("https://px.example"),
+                single_session: false,
                 expires_at: t0 + crate::auth::DEFAULT_OAUTH_REFRESH_TTL_MS,
                 now: t0,
                 pepper,
@@ -2273,6 +2322,7 @@ mod tests {
                 user_id: 1,
                 scopes: &[],
                 resource: Some("https://px.example"),
+                single_session: false,
                 expires_at: t0 + 500 + crate::auth::DEFAULT_OAUTH_REFRESH_TTL_MS,
                 now: t0 + 500,
                 pepper,
@@ -2293,6 +2343,7 @@ mod tests {
                 user_id: 1,
                 scopes: &[],
                 resource: Some("https://px.example"),
+                single_session: false,
                 expires_at: t0 + 5_000 + crate::auth::DEFAULT_OAUTH_REFRESH_TTL_MS,
                 now: t0 + 5_000,
                 pepper,
@@ -2351,6 +2402,7 @@ mod tests {
                 code_challenge_method: "S256",
                 scopes: &[],
                 resource: Some("https://px.example"),
+                single_session: false,
                 expires_at: t0 + 600_000,
                 now: t0,
                 pepper,
@@ -2375,6 +2427,7 @@ mod tests {
                 user_id: 1,
                 scopes: &[],
                 resource: Some("https://px.example"),
+                single_session: false,
                 expires_at: t0 + crate::auth::DEFAULT_OAUTH_REFRESH_TTL_MS,
                 now: t0 + 200,
                 pepper,
@@ -2449,6 +2502,7 @@ mod tests {
                 user_id: 1,
                 scopes: &[],
                 resource: None,
+                single_session: false,
                 expires_at: t0 + crate::auth::DEFAULT_OAUTH_REFRESH_TTL_MS,
                 now: t0,
                 pepper,

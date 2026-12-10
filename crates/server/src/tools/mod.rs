@@ -672,8 +672,30 @@ impl ToolRuntime {
     ///    release expired leases, move expired virtual sessions to `pending`, and purge expired tickets.
     /// 3. Freezes any virtual buffer whose ticket is now in `pending` state.
     pub fn run_janitor_tick_with_events(&self, now: i64) -> Result<JanitorTickEvents, String> {
+        let mut active_runtime_sessions: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
+        for (ws_id, agent_id) in self.jobs.running_workspace_agents() {
+            if let Some(sid) = agent_id.strip_prefix("session:") {
+                active_runtime_sessions.insert((ws_id, sid.to_string()));
+            }
+        }
+        for (ws_id, trigger) in self.commands.running_workspace_triggers() {
+            if let Some(sid) = trigger
+                .strip_prefix("mcp:session:")
+                .or_else(|| trigger.strip_prefix("session:"))
+            {
+                active_runtime_sessions.insert((ws_id, sid.to_string()));
+            }
+        }
+
         let (stats, escalated, reopened_pairs, pending_pairs) = {
             let conn = mcp_studio_core::lock(&self.db);
+            mcp_studio_storage::mcp_sessions::refresh_due_active_single_sessions(
+                conn.conn(),
+                now,
+                &active_runtime_sessions,
+            )
+            .map_err(|e| e.to_string())?;
             let (_expired_sessions, reopened) =
                 mcp_studio_storage::mcp_sessions::expire_idle_sessions(conn.conn(), now)
                     .map_err(|e| e.to_string())?;
@@ -1884,6 +1906,7 @@ impl ToolRuntime {
                     &targets,
                     &ignored_paths,
                     &symbol_source_mode,
+                    can_exec_lsp_conn(conn, workspace_id, session_id, now),
                     &self.trusted_dir_projects,
                     "ticket.request",
                 )?;
@@ -1964,6 +1987,7 @@ impl ToolRuntime {
                             &targets,
                             &ignored_paths,
                             &symbol_source_mode,
+                            can_exec_lsp_conn(conn, workspace_id, session_id, now),
                             &self.trusted_dir_projects,
                             "ticket.approve_request",
                         )?;
@@ -2776,6 +2800,7 @@ impl ToolRuntime {
                     "jobs": list.iter().map(|s| job_snapshot_json(s, false)).collect::<Vec<_>>()
                 }))
             }
+
             other => Err(ToolFailure::new(
                 "tool_not_found",
                 format!("tool '{other}' is not registered"),

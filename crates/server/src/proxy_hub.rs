@@ -1065,8 +1065,19 @@ async fn authenticate_proxy_edge(
                         .await
                         .map_err(|e| make_proxy_unauthorized(&resource_base, req_path, true, e))?
                 };
-                auth::verify_oauth_jwt(&raw, &cfg, &jwks, now)
+                let principal = auth::verify_oauth_jwt(&raw, &cfg, &jwks, now)
                     .map_err(|e| make_proxy_unauthorized(&resource_base, req_path, true, e))?;
+                if principal.single_session {
+                    let db = mcp_studio_core::lock(&state.runtime.db);
+                    mcp_studio_storage::mcp_sessions::resolve_proxy_single_session(
+                        db.conn(),
+                        proxy_id,
+                        &principal.subject,
+                        principal.client_id.as_deref().unwrap_or(""),
+                        now,
+                    )
+                    .map_err(|e| AuthDenied::new(500, "internal_error", e.to_string()))?;
+                }
                 Ok(EdgeAuthOutcome::EdgeAuthenticated)
             } else if allow_passthrough {
                 Ok(EdgeAuthOutcome::Passthrough)
@@ -2607,5 +2618,333 @@ mod tests {
         assert!(body_as["registration_endpoint"].as_str().is_some());
 
         state.control.proxy_hub.stop_all(&state, now + 1);
+    }
+
+    #[tokio::test]
+    async fn f28_proxy_edge_oauth_single_session_24h_ttl_5h_refresh_and_rollover() {
+        use sha2::{Digest, Sha256};
+
+        fn b64url_nopad(input: &[u8]) -> String {
+            const TABLE: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+            let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+            for chunk in input.chunks(3) {
+                let b0 = chunk[0];
+                let b1 = *chunk.get(1).unwrap_or(&0);
+                let b2 = *chunk.get(2).unwrap_or(&0);
+                out.push(TABLE[(b0 >> 2) as usize] as char);
+                out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+                if chunk.len() > 1 {
+                    out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+                }
+                if chunk.len() > 2 {
+                    out.push(TABLE[(b2 & 0x3f) as usize] as char);
+                }
+            }
+            out
+        }
+
+        let state = test_state();
+        let (mock_port, _mock_stop) = spawn_mock_serena().await;
+        let now = now_ms();
+
+        let (px, uid) = {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            let uid = mcp_studio_storage::accounts::create_user(
+                db.conn(),
+                "f28_px_user",
+                "F28 Proxy User",
+                "hash",
+                now,
+            )
+            .unwrap()
+            .id;
+            let px = repo::create_proxy(
+                db.conn(),
+                &NewProxyInstance {
+                    slug: Some("f28-px-ss".into()),
+                    title: "F28 Proxy Single Session".into(),
+                    description: String::new(),
+                    host: LOOPBACK.into(),
+                    preferred_port: None,
+                    target_url: local_url(mock_port, "/mcp"),
+                    transport: "streamable".into(),
+                    timeout_ms: 5000,
+                    allow_localhost_target: true,
+                    auto_start: false,
+                },
+                now,
+            )
+            .unwrap();
+            repo::set_auth_methods(
+                db.conn(),
+                &px.id,
+                &[ProxyAuthMethod {
+                    method: "oauth".into(),
+                    applies_to: "all".into(),
+                    enabled: true,
+                    updated_at: now,
+                }],
+                now,
+            )
+            .unwrap();
+            (px, uid)
+        };
+
+        let started = state
+            .control
+            .proxy_hub
+            .start(&state, &px.id, true, now)
+            .await
+            .unwrap();
+        let port = started.actual_port;
+        let base = proxy_resource_base(&state, &px.id);
+        let cb_uri = format!("{}://127.0.0.1:4321/cb", "http");
+
+        let client_id = {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            let cli = repo::create_dynamic_client(
+                db.conn(),
+                &mcp_studio_storage::auth::NewDynamicOAuthClient {
+                    workspace_id: &px.id,
+                    client_name: "F28 Proxy Edge Client",
+                    redirect_uris: std::slice::from_ref(&cb_uri),
+                    grant_types: &[
+                        "authorization_code".to_string(),
+                        "refresh_token".to_string(),
+                    ],
+                    response_types: &["code".to_string()],
+                    token_endpoint_auth_method: "none",
+                    client_secret_hash: None,
+                    scopes: &[],
+                    now,
+                },
+            )
+            .unwrap();
+            mcp_studio_storage::auth::upsert_remembered_consent(
+                db.conn(),
+                &mcp_studio_storage::auth::UpsertRememberedConsent {
+                    target_kind: "proxy",
+                    target_id: &px.id,
+                    user_id: uid,
+                    client_id: &cli.client_id,
+                    redirect_uri: &cb_uri,
+                    resource: &base,
+                    scopes: &[],
+                    single_session: true,
+                    now,
+                },
+            )
+            .unwrap();
+            cli.client_id
+        };
+
+        let mint_proxy_token = |single_session: bool, verifier: &str| {
+            let state = state.clone();
+            let px_id = px.id.clone();
+            let client_id = client_id.clone();
+            let cb_uri = cb_uri.clone();
+            let base = base.clone();
+            let verifier = verifier.to_string();
+            async move {
+                let code = mcp_studio_storage::accounts::new_token();
+                let challenge = b64url_nopad(&Sha256::digest(verifier.as_bytes()));
+                let ts = now_ms();
+                {
+                    let db = mcp_studio_core::lock(&state.runtime.db);
+                    repo::store_auth_code(
+                        db.conn(),
+                        &mcp_studio_storage::auth::NewAuthCode {
+                            raw_code: &code,
+                            workspace_id: &px_id,
+                            client_id: &client_id,
+                            user_id: uid,
+                            redirect_uri: &cb_uri,
+                            code_challenge: &challenge,
+                            code_challenge_method: "S256",
+                            scopes: &[],
+                            resource: Some(&base),
+                            single_session,
+                            expires_at: ts + 600_000,
+                            now: ts,
+                            pepper: &state.runtime.token_pepper,
+                        },
+                    )
+                    .unwrap();
+                }
+                let tok_url = local_url(port, "/oauth/token");
+                let form_body = format!(
+                    "grant_type=authorization_code&code={code}&code_verifier={verifier}&client_id={client_id}"
+                );
+                let resp_json: Value = tokio::task::spawn_blocking(move || {
+                    let r = ureq::post(&tok_url)
+                        .set("content-type", "application/x-www-form-urlencoded")
+                        .send_string(&form_body)
+                        .unwrap();
+                    assert_eq!(r.status(), 200);
+                    serde_json::from_str(&r.into_string().unwrap()).unwrap()
+                })
+                .await
+                .unwrap();
+                resp_json["access_token"].as_str().unwrap().to_string()
+            }
+        };
+
+        let send_proxy_rpc = |tok: String| async move {
+            let url = local_url(port, "/mcp");
+            tokio::task::spawn_blocking(move || {
+                let r = ureq::post(&url)
+                    .set("authorization", &format!("Bearer {tok}"))
+                    .set("content-type", "application/json")
+                    .send_string(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#)
+                    .unwrap();
+                let st = r.status();
+                let body: Value = serde_json::from_str(&r.into_string().unwrap()).unwrap();
+                (st, body)
+            })
+            .await
+            .unwrap()
+        };
+
+        // 1. Standard proxy OAuth token (single_session=false) succeeds without creating a single-session grant.
+        let std_tok = mint_proxy_token(
+            false,
+            "f28-px-verifier-std-0123456789abcdefghijklmnopqrstuvwxyz",
+        )
+        .await;
+        let (st_std, body_std) = send_proxy_rpc(std_tok).await;
+        assert_eq!(st_std, 200);
+        assert!(body_std["result"]["echo_auth"].is_null());
+        let grant_subject = format!("user:{uid}:{client_id}");
+        {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            assert!(
+                mcp_studio_storage::mcp_sessions::get_single_session_grant(
+                    db.conn(),
+                    "proxy",
+                    &px.id,
+                    &grant_subject,
+                )
+                .unwrap()
+                .is_none()
+            );
+        }
+
+        // 2. Single-session proxy OAuth token creates a 24h grant and syncs remembered consent pin.
+        let ss_tok = mint_proxy_token(
+            true,
+            "f28-px-verifier-single-0123456789abcdefghijklmnopqrstuvwxyz",
+        )
+        .await;
+        let (st1, _) = send_proxy_rpc(ss_tok.clone()).await;
+        assert_eq!(st1, 200);
+        let ttl_24h = mcp_studio_storage::mcp_sessions::SINGLE_SESSION_TTL_MS;
+        let five_h = mcp_studio_storage::mcp_sessions::SINGLE_SESSION_REFRESH_INTERVAL_MS;
+        let g1 = {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            let g = mcp_studio_storage::mcp_sessions::get_single_session_grant(
+                db.conn(),
+                "proxy",
+                &px.id,
+                &grant_subject,
+            )
+            .unwrap()
+            .expect("proxy single-session grant created");
+            assert_eq!(g.expires_at, g.created_at + ttl_24h);
+            let rem = mcp_studio_storage::auth::find_remembered_consent(
+                db.conn(),
+                "proxy",
+                &px.id,
+                &client_id,
+                &cb_uri,
+                &base,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                rem.pinned_session_id.as_deref(),
+                Some(g.session_key.as_str())
+            );
+            g
+        };
+
+        // 3. Second request within <5h keeps exact session_key and does NOT extend expires_at.
+        let (st2, _) = send_proxy_rpc(ss_tok.clone()).await;
+        assert_eq!(st2, 200);
+        {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            let g2 = mcp_studio_storage::mcp_sessions::get_single_session_grant(
+                db.conn(),
+                "proxy",
+                &px.id,
+                &grant_subject,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(g2.session_key, g1.session_key);
+            assert_eq!(g2.expires_at, g1.expires_at);
+        }
+
+        // 4. After >=5h, next request refreshes last_refreshed_at & extends expires_at by 24h.
+        let old_refresh = now_ms() - five_h - 1_000;
+        let old_exp = old_refresh + ttl_24h;
+        {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            db.conn()
+                .execute(
+                    "UPDATE oauth_single_session_grants
+                        SET last_refreshed_at = ?1, last_seen = ?1, expires_at = ?2
+                      WHERE target_kind = 'proxy' AND target_id = ?3 AND grant_subject = ?4",
+                    rusqlite::params![old_refresh, old_exp, &px.id, &grant_subject],
+                )
+                .unwrap();
+        }
+        let (st3, _) = send_proxy_rpc(ss_tok.clone()).await;
+        assert_eq!(st3, 200);
+        {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            let g3 = mcp_studio_storage::mcp_sessions::get_single_session_grant(
+                db.conn(),
+                "proxy",
+                &px.id,
+                &grant_subject,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(g3.session_key, g1.session_key);
+            assert!(g3.last_refreshed_at > old_refresh);
+            assert_eq!(g3.expires_at, g3.last_refreshed_at + ttl_24h);
+        }
+
+        // 5. After >24h expiry, next request rolls over to a new 24h session_key.
+        let expired_ts = now_ms() - 10_000;
+        {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            db.conn()
+                .execute(
+                    "UPDATE oauth_single_session_grants
+                        SET expires_at = ?1
+                      WHERE target_kind = 'proxy' AND target_id = ?2 AND grant_subject = ?3",
+                    rusqlite::params![expired_ts, &px.id, &grant_subject],
+                )
+                .unwrap();
+        }
+        let (st4, _) = send_proxy_rpc(ss_tok).await;
+        assert_eq!(st4, 200);
+        {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            let g4 = mcp_studio_storage::mcp_sessions::get_single_session_grant(
+                db.conn(),
+                "proxy",
+                &px.id,
+                &grant_subject,
+            )
+            .unwrap()
+            .unwrap();
+            assert_ne!(g4.session_key, g1.session_key);
+            assert_eq!(g4.expires_at, g4.created_at + ttl_24h);
+        }
+
+        state.control.proxy_hub.stop_all(&state, now_ms());
     }
 }

@@ -2829,3 +2829,391 @@ async fn mcp_lsp_exec_requires_session_delegation_across_direct_batch_revoke_and
 
     std::fs::remove_dir_all(&proj).ok();
 }
+
+#[tokio::test]
+async fn f28_http_oauth_single_session_24h_ttl_5h_refresh_and_rollover() {
+    use sha2::{Digest, Sha256};
+
+    fn b64url_nopad(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = *chunk.get(1).unwrap_or(&0);
+            let b2 = *chunk.get(2).unwrap_or(&0);
+            out.push(TABLE[(b0 >> 2) as usize] as char);
+            out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(b2 & 0x3f) as usize] as char);
+            }
+        }
+        out
+    }
+
+    let (state, _bearer) = bearer_state(&["tools:read", "tickets:read"]);
+    state.runtime.start_queue();
+    let ws_id = auth::default_workspace().to_string();
+    let base = resource_base(&state, &ws_id);
+    let expected_res = format!("{base}/mcp");
+    let cb_uri = format!("{}://127.0.0.1:4321/cb", "http");
+    let now = now_ms();
+
+    let (user_id, client_id) = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        conn.conn()
+            .execute(
+                "UPDATE workspaces SET auth_mode = 'oauth' WHERE id = ?1",
+                params![&ws_id],
+            )
+            .unwrap();
+        mcp_studio_storage::auth::set_workspace_auth_methods(
+            conn.conn(),
+            &ws_id,
+            &[mcp_studio_storage::auth::AuthMethodConfig {
+                method: "oauth".into(),
+                applies_to: "all".into(),
+                enabled: true,
+                updated_at: now,
+            }],
+            now,
+        )
+        .unwrap();
+        let uid = mcp_studio_storage::accounts::create_user(
+            conn.conn(),
+            "f28_http_user",
+            "F28 HTTP User",
+            "hash",
+            now,
+        )
+        .unwrap()
+        .id;
+        let cli = mcp_studio_storage::auth::create_dynamic_client(
+            conn.conn(),
+            &mcp_studio_storage::auth::NewDynamicOAuthClient {
+                workspace_id: &ws_id,
+                client_name: "F28 HTTP Client",
+                redirect_uris: std::slice::from_ref(&cb_uri),
+                grant_types: &[
+                    "authorization_code".to_string(),
+                    "refresh_token".to_string(),
+                ],
+                response_types: &["code".to_string()],
+                token_endpoint_auth_method: "none",
+                client_secret_hash: None,
+                scopes: &["tools:read".to_string(), "tickets:read".to_string()],
+                now,
+            },
+        )
+        .unwrap();
+        (uid, cli.client_id)
+    };
+
+    let app = mcp_router(state.max_body).with_state(state.clone());
+
+    let mint_oauth_token = |single_session: bool, verifier: &str| {
+        let state = state.clone();
+        let ws_id = ws_id.clone();
+        let client_id = client_id.clone();
+        let cb_uri = cb_uri.clone();
+        let expected_res = expected_res.clone();
+        let app = app.clone();
+        let verifier = verifier.to_string();
+        async move {
+            let code = mcp_studio_storage::accounts::new_token();
+            let challenge = b64url_nopad(&Sha256::digest(verifier.as_bytes()));
+            let ts = now_ms();
+            {
+                let conn = mcp_studio_core::lock(&state.runtime.db);
+                mcp_studio_storage::auth::store_auth_code(
+                    conn.conn(),
+                    &mcp_studio_storage::auth::NewAuthCode {
+                        raw_code: &code,
+                        workspace_id: &ws_id,
+                        client_id: &client_id,
+                        user_id,
+                        redirect_uri: &cb_uri,
+                        code_challenge: &challenge,
+                        code_challenge_method: "S256",
+                        scopes: &["tools:read".to_string(), "tickets:read".to_string()],
+                        resource: Some(&expected_res),
+                        single_session,
+                        expires_at: ts + 600_000,
+                        now: ts,
+                        pepper: &state.runtime.token_pepper,
+                    },
+                )
+                .unwrap();
+            }
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/oauth/token")
+                .header("host", HOST)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "grant_type=authorization_code&code={code}&code_verifier={verifier}&client_id={client_id}"
+                )))
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let j = json_body(resp).await;
+            j["access_token"].as_str().unwrap().to_string()
+        }
+    };
+
+    // 1. Mint a single_session=true OAuth access token via /oauth/token.
+    let ss_token = mint_oauth_token(
+        true,
+        "f28-http-verifier-single-0123456789abcdefghijklmnopqrstuvwxyz",
+    )
+    .await;
+
+    // 2. Call workflow.status with session_id: null -> mints 24h single session.
+    let call_status = |tok: &str, req_id: u64, sid_arg: serde_json::Value| {
+        let app = app.clone();
+        let tok = tok.to_string();
+        async move {
+            let payload = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {
+                    "name": "workflow.status",
+                    "arguments": { "session_id": sid_arg }
+                }
+            });
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .header("host", HOST)
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {tok}"))
+                .body(Body::from(payload.to_string()))
+                .unwrap();
+            app.oneshot(req).await.unwrap()
+        }
+    };
+
+    let r1 = call_status(&ss_token, 1, serde_json::Value::Null).await;
+    assert_eq!(r1.status(), StatusCode::OK);
+    let j1 = json_body(r1).await;
+    let sid1 = j1["result"]["session_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing result.session_id in j1: {j1}"))
+        .to_string();
+
+    let grant_subject = format!("user:{user_id}:{client_id}");
+    let (init_refreshed_at, init_expires_at) = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let sess = mcp_studio_storage::mcp_sessions::get_session(conn.conn(), &ws_id, &sid1)
+            .unwrap()
+            .expect("single session persisted in mcp_sessions");
+        assert_eq!(
+            sess.idle_ttl_ms,
+            mcp_studio_storage::mcp_sessions::SINGLE_SESSION_TTL_MS
+        );
+        assert_eq!(
+            sess.expires_at,
+            sess.created_at + mcp_studio_storage::mcp_sessions::SINGLE_SESSION_TTL_MS
+        );
+        let grant = mcp_studio_storage::mcp_sessions::get_single_session_grant(
+            conn.conn(),
+            "workspace",
+            &ws_id,
+            &grant_subject,
+        )
+        .unwrap()
+        .expect("single session grant persisted");
+        assert_eq!(grant.session_key, sid1);
+        assert_eq!(grant.expires_at, sess.expires_at);
+        (grant.last_refreshed_at, grant.expires_at)
+    };
+
+    // 3. Reconnect call within <5h (even passing session_id: null) reuses exact same sid1
+    //    WITHOUT extending expires_at yet.
+    let r2 = call_status(&ss_token, 2, serde_json::Value::Null).await;
+    assert_eq!(r2.status(), StatusCode::OK);
+    let j2 = json_body(r2).await;
+    assert_eq!(j2["result"]["session_id"].as_str(), Some(sid1.as_str()));
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let grant = mcp_studio_storage::mcp_sessions::get_single_session_grant(
+            conn.conn(),
+            "workspace",
+            &ws_id,
+            &grant_subject,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(grant.last_refreshed_at, init_refreshed_at);
+        assert_eq!(grant.expires_at, init_expires_at);
+    }
+
+    // 4. Simulate 5h elapsed:
+    //    - Janitor WITHOUT active process does NOT extend expires_at.
+    //    - Janitor WITH active process (claimed ticket) DOES refresh expires_at to tick_now + 24h.
+    let five_h = mcp_studio_storage::mcp_sessions::SINGLE_SESSION_REFRESH_INTERVAL_MS;
+    let ttl_24h = mcp_studio_storage::mcp_sessions::SINGLE_SESSION_TTL_MS;
+    let tick_now = now_ms();
+    let old_refresh = tick_now - five_h - 1_000;
+    let old_exp = old_refresh + ttl_24h;
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let id_hash = mcp_studio_storage::mcp_sessions::hash_session_id(&ws_id, &sid1);
+        conn.conn()
+            .execute(
+                "UPDATE mcp_sessions SET last_seen = ?1, expires_at = ?2 WHERE id_hash = ?3",
+                params![old_refresh, old_exp, id_hash],
+            )
+            .unwrap();
+        conn.conn()
+            .execute(
+                "UPDATE oauth_single_session_grants
+                    SET last_refreshed_at = ?1, last_seen = ?1, expires_at = ?2
+                  WHERE target_kind = 'workspace' AND target_id = ?3 AND grant_subject = ?4",
+                params![old_refresh, old_exp, &ws_id, &grant_subject],
+            )
+            .unwrap();
+    }
+    state.runtime.run_janitor_tick(tick_now).unwrap();
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let sess = mcp_studio_storage::mcp_sessions::get_session(conn.conn(), &ws_id, &sid1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            sess.expires_at, old_exp,
+            "idle session must not auto-refresh"
+        );
+    }
+
+    // Attach an active claimed ticket to sid1 and run janitor again -> refreshes by 24h!
+    let active_ticket_id = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let t = mcp_studio_storage::tickets::create_ticket(
+            conn.conn(),
+            &ws_id,
+            "Active single-session work",
+            "keeps single session alive at 5h cadence",
+            "{}",
+            None,
+            tick_now,
+        )
+        .unwrap();
+        conn.conn()
+            .execute(
+                "UPDATE tickets
+                    SET state = 'claimed', owner_agent = ?1, mcp_session_id = ?2, claim_expires_at = ?3
+                  WHERE workspace_id = ?4 AND id = ?5",
+                params![format!("session:{sid1}"), &sid1, tick_now + 600_000, &ws_id, &t.id],
+            )
+            .unwrap();
+        t.id
+    };
+    state.runtime.run_janitor_tick(tick_now).unwrap();
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let sess = mcp_studio_storage::mcp_sessions::get_session(conn.conn(), &ws_id, &sid1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(sess.last_seen, tick_now);
+        assert_eq!(sess.expires_at, tick_now + ttl_24h);
+        let grant = mcp_studio_storage::mcp_sessions::get_single_session_grant(
+            conn.conn(),
+            "workspace",
+            &ws_id,
+            &grant_subject,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(grant.last_refreshed_at, tick_now);
+        assert_eq!(grant.expires_at, tick_now + ttl_24h);
+    }
+
+    // 5. Simulate >24h without access -> old session expires, its abandoned ticket reopens,
+    //    and next HTTP request receives a brand-new 24h session (sid2 != sid1).
+    let past_exp = now_ms() - 60_000;
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let id_hash = mcp_studio_storage::mcp_sessions::hash_session_id(&ws_id, &sid1);
+        conn.conn()
+            .execute(
+                "UPDATE mcp_sessions SET expires_at = ?1 WHERE id_hash = ?2",
+                params![past_exp, id_hash],
+            )
+            .unwrap();
+        conn.conn()
+            .execute(
+                "UPDATE oauth_single_session_grants
+                    SET expires_at = ?1
+                  WHERE target_kind = 'workspace' AND target_id = ?2 AND grant_subject = ?3",
+                params![past_exp, &ws_id, &grant_subject],
+            )
+            .unwrap();
+    }
+
+    let r3 = call_status(&ss_token, 3, serde_json::Value::Null).await;
+    assert_eq!(r3.status(), StatusCode::OK);
+    let j3 = json_body(r3).await;
+    let sid2 = j3["result"]["session_id"].as_str().unwrap().to_string();
+    assert_ne!(
+        sid2, sid1,
+        "must issue a brand-new session after >24h expiry"
+    );
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        assert!(
+            mcp_studio_storage::mcp_sessions::get_session(conn.conn(), &ws_id, &sid1)
+                .unwrap()
+                .is_none(),
+            "expired single session must be cleaned up"
+        );
+        let sess2 = mcp_studio_storage::mcp_sessions::get_session(conn.conn(), &ws_id, &sid2)
+            .unwrap()
+            .expect("new single session persisted");
+        assert_eq!(sess2.idle_ttl_ms, ttl_24h);
+        assert_eq!(sess2.expires_at, sess2.created_at + ttl_24h);
+        let t_after =
+            mcp_studio_storage::tickets::get_ticket(conn.conn(), &ws_id, &active_ticket_id)
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            t_after.state, "open",
+            "abandoned ticket must be reopened on rollover"
+        );
+        let rollover_audit: i64 = conn
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM audit_log WHERE workspace_id = ?1 AND action = 'oauth.single_session_rollover'",
+                params![&ws_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rollover_audit, 1);
+    }
+
+    // 6. Standard OAuth token (single_session = false) preserves standard 1h body-UUID TTL.
+    let std_token = mint_oauth_token(
+        false,
+        "f28-http-verifier-standard-0123456789abcdefghijklmnopqrstuv",
+    )
+    .await;
+    let r_std = call_status(&std_token, 4, serde_json::Value::Null).await;
+    assert_eq!(r_std.status(), StatusCode::OK);
+    let j_std = json_body(r_std).await;
+    let sid_std = j_std["result"]["session_id"].as_str().unwrap();
+    assert_ne!(sid_std, sid2);
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let sess_std = mcp_studio_storage::mcp_sessions::get_session(conn.conn(), &ws_id, sid_std)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            sess_std.idle_ttl_ms,
+            mcp_studio_storage::mcp_sessions::BODY_UUID_SESSION_IDLE_MS
+        );
+    }
+}

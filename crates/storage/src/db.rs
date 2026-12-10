@@ -112,6 +112,16 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "workspace_commands",
         sql: include_str!("migrations/0020_workspace_commands.sql"),
     },
+    Migration {
+        version: 21,
+        name: "oauth_single_session_and_remember",
+        sql: include_str!("migrations/0021_oauth_single_session_and_remember.sql"),
+    },
+    Migration {
+        version: 22,
+        name: "oauth_single_session_grants",
+        sql: include_str!("migrations/0022_oauth_single_session_grants.sql"),
+    },
 ];
 
 pub struct Migration {

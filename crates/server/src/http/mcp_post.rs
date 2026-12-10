@@ -171,25 +171,54 @@ pub(super) async fn mcp_post_for(
             });
         let negotiated = mcp::negotiate_protocol_version(requested_protocol.as_deref());
         let (name, title, ver, instr) = workspace_identity(&state.runtime, &principal.workspace_id);
-        if let BodySessionId::Uuid(ref uuid) = body_session {
-            if !is_active_persisted_session(&state, &principal.workspace_id, uuid, now) {
-                return apply_response_headers(
-                    to_response(mcp::HandleResult::error(
-                        400,
-                        parsed.req_id.as_ref(),
-                        -32602,
-                        &format!(
-                            "unknown or expired session_id '{uuid}'; pass session_id: null on your first tools/call to claim a server-issued session"
-                        ),
-                    )),
-                    &response_headers,
+        let pinned_single_sid = if principal.single_session {
+            match resolve_and_maintain_single_session(
+                &state,
+                &principal,
+                req_agent_id_header.as_deref(),
+                now,
+            ) {
+                Ok((sid, _)) => Some(sid),
+                Err(msg) => {
+                    return apply_response_headers(
+                        to_response(mcp::HandleResult::error(
+                            500,
+                            parsed.req_id.as_ref(),
+                            -32603,
+                            &format!("failed to resolve single session: {msg}"),
+                        )),
+                        &response_headers,
+                    );
+                }
+            }
+        } else {
+            if let BodySessionId::Uuid(ref uuid) = body_session {
+                if !is_active_persisted_session(&state, &principal.workspace_id, uuid, now) {
+                    return apply_response_headers(
+                        to_response(mcp::HandleResult::error(
+                            400,
+                            parsed.req_id.as_ref(),
+                            -32602,
+                            &format!(
+                                "unknown or expired session_id '{uuid}'; pass session_id: null on your first tools/call to claim a server-issued session"
+                            ),
+                        )),
+                        &response_headers,
+                    );
+                }
+                let agent_label = req_agent_id_header
+                    .clone()
+                    .unwrap_or_else(|| format!("session:{uuid}"));
+                maintain_body_uuid_session(
+                    &state,
+                    &principal.workspace_id,
+                    uuid,
+                    &agent_label,
+                    now,
                 );
             }
-            let agent_label = req_agent_id_header
-                .clone()
-                .unwrap_or_else(|| format!("session:{uuid}"));
-            maintain_body_uuid_session(&state, &principal.workspace_id, uuid, &agent_label, now);
-        }
+            None
+        };
         let init_res = mcp::initialize_with_identity(
             &state.sessions,
             &name,
@@ -201,6 +230,11 @@ pub(super) async fn mcp_post_for(
             parsed.req_id.unwrap_or(serde_json::Value::Null),
             &binding,
         );
+        if let (Some(hsid), Some(psid)) = (init_res.session_id.as_deref(), pinned_single_sid) {
+            state
+                .sessions
+                .bind_persistent_id(hsid, &binding, now, psid, true);
+        }
         log_mcp_route(
             &state,
             &workspace_id,
@@ -237,46 +271,66 @@ pub(super) async fn mcp_post_for(
     }
 
     if parsed.method != "tools/call" {
-        match body_session {
-            BodySessionId::Invalid(ref msg) => {
+        if let BodySessionId::Invalid(ref msg) = body_session {
+            return apply_response_headers(
+                to_response(mcp::HandleResult::error(
+                    400,
+                    parsed.req_id.as_ref(),
+                    -32602,
+                    msg,
+                )),
+                &response_headers,
+            );
+        }
+        if principal.single_session {
+            if let Err(msg) = resolve_and_maintain_single_session(
+                &state,
+                &principal,
+                req_agent_id_header.as_deref(),
+                now,
+            ) {
                 return apply_response_headers(
                     to_response(mcp::HandleResult::error(
-                        400,
+                        500,
                         parsed.req_id.as_ref(),
-                        -32602,
-                        msg,
+                        -32603,
+                        &format!("failed to resolve single session: {msg}"),
                     )),
                     &response_headers,
                 );
             }
-            BodySessionId::Uuid(ref uuid) => {
-                if !is_active_persisted_session(&state, &principal.workspace_id, uuid, now) {
-                    return apply_response_headers(
-                        to_response(mcp::HandleResult::error(
-                            400,
-                            parsed.req_id.as_ref(),
-                            -32602,
-                            &format!(
-                                "unknown or expired session_id '{uuid}'; pass session_id: null on your first tools/call to claim a server-issued session"
-                            ),
-                        )),
-                        &response_headers,
+        } else {
+            match body_session {
+                BodySessionId::Invalid(_) => {}
+                BodySessionId::Uuid(ref uuid) => {
+                    if !is_active_persisted_session(&state, &principal.workspace_id, uuid, now) {
+                        return apply_response_headers(
+                            to_response(mcp::HandleResult::error(
+                                400,
+                                parsed.req_id.as_ref(),
+                                -32602,
+                                &format!(
+                                    "unknown or expired session_id '{uuid}'; pass session_id: null on your first tools/call to claim a server-issued session"
+                                ),
+                            )),
+                            &response_headers,
+                        );
+                    }
+                    let agent_label = req_agent_id_header
+                        .clone()
+                        .unwrap_or_else(|| format!("session:{uuid}"));
+                    maintain_body_uuid_session(
+                        &state,
+                        &principal.workspace_id,
+                        uuid,
+                        &agent_label,
+                        now,
                     );
                 }
-                let agent_label = req_agent_id_header
-                    .clone()
-                    .unwrap_or_else(|| format!("session:{uuid}"));
-                maintain_body_uuid_session(
-                    &state,
-                    &principal.workspace_id,
-                    uuid,
-                    &agent_label,
-                    now,
-                );
-            }
-            BodySessionId::Missing | BodySessionId::Null => {
-                if let Err(e) = mcp::check_session(&state.sessions, &headers, now, &binding) {
-                    return apply_response_headers(to_response(e), &response_headers);
+                BodySessionId::Missing | BodySessionId::Null => {
+                    if let Err(e) = mcp::check_session(&state.sessions, &headers, now, &binding) {
+                        return apply_response_headers(to_response(e), &response_headers);
+                    }
                 }
             }
         }
@@ -402,19 +456,9 @@ pub(super) async fn mcp_post_for(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            let (resolved_existing_sid, replace_stale_header_binding) = match body_session {
-                BodySessionId::Missing => {
-                    return apply_response_headers(
-                        to_response(mcp::HandleResult::error(
-                            400,
-                            parsed.req_id.as_ref(),
-                            -32602,
-                            "missing required 'session_id': pass your existing session UUID string, or pass null on your first call to claim a new session",
-                        )),
-                        &response_headers,
-                    );
-                }
-                BodySessionId::Invalid(msg) => {
+            let (resolved_existing_sid, replace_stale_header_binding) = if principal.single_session
+            {
+                if let BodySessionId::Invalid(msg) = body_session {
                     return apply_response_headers(
                         to_response(mcp::HandleResult::error(
                             400,
@@ -425,40 +469,68 @@ pub(super) async fn mcp_post_for(
                         &response_headers,
                     );
                 }
-                BodySessionId::Null => {
-                    if let Some(ref hsid) = req_hdr_sid
-                        && let Some(bound_uuid) =
-                            state.sessions.peek_persistent_id(hsid, &binding, now)
-                    {
-                        if is_active_persisted_session(
-                            &state,
-                            &principal.workspace_id,
-                            &bound_uuid,
-                            now,
-                        ) {
-                            (Some(bound_uuid), false)
-                        } else {
-                            (None, true)
-                        }
-                    } else {
-                        (None, false)
-                    }
-                }
-                BodySessionId::Uuid(uuid) => {
-                    if !is_active_persisted_session(&state, &principal.workspace_id, &uuid, now) {
+                // Read-only peek so delegation gates see the pinned session without mutating DB on denied calls.
+                (peek_single_session_id(&state, &principal, now), false)
+            } else {
+                match body_session {
+                    BodySessionId::Missing => {
                         return apply_response_headers(
                             to_response(mcp::HandleResult::error(
                                 400,
                                 parsed.req_id.as_ref(),
                                 -32602,
-                                &format!(
-                                    "unknown or expired session_id '{uuid}'; pass session_id: null on your first tools/call to claim a server-issued session"
-                                ),
+                                "missing required 'session_id': pass your existing session UUID string, or pass null on your first call to claim a new session",
                             )),
                             &response_headers,
                         );
                     }
-                    (Some(uuid), false)
+                    BodySessionId::Invalid(msg) => {
+                        return apply_response_headers(
+                            to_response(mcp::HandleResult::error(
+                                400,
+                                parsed.req_id.as_ref(),
+                                -32602,
+                                &msg,
+                            )),
+                            &response_headers,
+                        );
+                    }
+                    BodySessionId::Null => {
+                        if let Some(ref hsid) = req_hdr_sid
+                            && let Some(bound_uuid) =
+                                state.sessions.peek_persistent_id(hsid, &binding, now)
+                        {
+                            if is_active_persisted_session(
+                                &state,
+                                &principal.workspace_id,
+                                &bound_uuid,
+                                now,
+                            ) {
+                                (Some(bound_uuid), false)
+                            } else {
+                                (None, true)
+                            }
+                        } else {
+                            (None, false)
+                        }
+                    }
+                    BodySessionId::Uuid(uuid) => {
+                        if !is_active_persisted_session(&state, &principal.workspace_id, &uuid, now)
+                        {
+                            return apply_response_headers(
+                                to_response(mcp::HandleResult::error(
+                                    400,
+                                    parsed.req_id.as_ref(),
+                                    -32602,
+                                    &format!(
+                                        "unknown or expired session_id '{uuid}'; pass session_id: null on your first tools/call to claim a server-issued session"
+                                    ),
+                                )),
+                                &response_headers,
+                            );
+                        }
+                        (Some(uuid), false)
+                    }
                 }
             };
             let pre_auth_session_id = resolved_existing_sid.as_deref().unwrap_or("");
@@ -689,41 +761,67 @@ pub(super) async fn mcp_post_for(
                     }
                 }
             }
-            let (effective_session_id, newly_claimed) = match resolved_existing_sid {
-                Some(sid) => (sid, false),
-                None => {
-                    let candidate = mcp_studio_storage::mcp_sessions::new_uuid();
-                    if let Some(ref hsid) = req_hdr_sid
-                        && let Some((bound, newly_bound)) = state.sessions.bind_persistent_id(
-                            hsid,
-                            &binding,
-                            now,
-                            candidate.clone(),
-                            replace_stale_header_binding,
-                        )
-                    {
-                        (bound, newly_bound)
-                    } else {
-                        (candidate, true)
+            let (effective_session_id, agent_id) = if principal.single_session {
+                let (sid, _) = match resolve_and_maintain_single_session(
+                    &state,
+                    &principal,
+                    req_agent_id_header.as_deref(),
+                    now,
+                ) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        return apply_response_headers(
+                            to_response(mcp::HandleResult::error(
+                                500,
+                                parsed.req_id.as_ref(),
+                                -32603,
+                                &format!("failed to resolve single session: {msg}"),
+                            )),
+                            &response_headers,
+                        );
                     }
+                };
+                if let Some(ref hsid) = req_hdr_sid {
+                    state
+                        .sessions
+                        .bind_persistent_id(hsid, &binding, now, sid.clone(), true);
                 }
+                let aid = req_agent_id_header
+                    .clone()
+                    .unwrap_or_else(|| format!("session:{sid}"));
+                (sid, aid)
+            } else {
+                let (sid, newly_claimed) = match resolved_existing_sid {
+                    Some(sid) => (sid, false),
+                    None => {
+                        let candidate = mcp_studio_storage::mcp_sessions::new_uuid();
+                        if let Some(ref hsid) = req_hdr_sid
+                            && let Some((bound, newly_bound)) = state.sessions.bind_persistent_id(
+                                hsid,
+                                &binding,
+                                now,
+                                candidate.clone(),
+                                replace_stale_header_binding,
+                            )
+                        {
+                            (bound, newly_bound)
+                        } else {
+                            (candidate, true)
+                        }
+                    }
+                };
+                let aid = req_agent_id_header
+                    .clone()
+                    .unwrap_or_else(|| format!("session:{sid}"));
+                maintain_body_uuid_session(&state, &principal.workspace_id, &sid, &aid, now);
+                if newly_claimed {
+                    state.control.publish_event(
+                        "workspace.session_updated",
+                        serde_json::json!({ "workspace_id": principal.workspace_id }).to_string(),
+                    );
+                }
+                (sid, aid)
             };
-            let agent_id = req_agent_id_header
-                .clone()
-                .unwrap_or_else(|| format!("session:{effective_session_id}"));
-            maintain_body_uuid_session(
-                &state,
-                &principal.workspace_id,
-                &effective_session_id,
-                &agent_id,
-                now,
-            );
-            if newly_claimed {
-                state.control.publish_event(
-                    "workspace.session_updated",
-                    serde_json::json!({ "workspace_id": principal.workspace_id }).to_string(),
-                );
-            }
             let call_started = std::time::Instant::now();
             let before_saved = {
                 let m = state.runtime.metrics_for(&principal.workspace_id);

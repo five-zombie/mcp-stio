@@ -830,10 +830,86 @@ pub async fn authorize_get(
         },
         None => expected_resource,
     };
+    let now = now_ms();
+    let remembered = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        repo::find_remembered_consent(
+            conn.conn(),
+            "workspace",
+            &workspace_id,
+            client_id,
+            redirect_uri,
+            &resource,
+        )
+        .ok()
+        .flatten()
+    };
+    if let Some(rem) = remembered
+        && scopes.iter().all(|s| rem.scopes.contains(s))
+    {
+        let code = accounts::new_token();
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        if repo::store_auth_code(
+            conn.conn(),
+            &repo::NewAuthCode {
+                raw_code: &code,
+                workspace_id: &workspace_id,
+                client_id,
+                user_id: rem.user_id,
+                redirect_uri,
+                code_challenge,
+                code_challenge_method: "S256",
+                scopes: &scopes,
+                resource: Some(&resource),
+                single_session: rem.single_session,
+                expires_at: now + AUTH_CODE_TTL_MS,
+                now,
+                pepper: &state.runtime.token_pepper,
+            },
+        )
+        .is_err()
+        {
+            return html_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Authorization Error",
+                "Could not save authorization.",
+            );
+        }
+        if let Err(e) = accounts::insert_audit(
+            conn.conn(),
+            "user",
+            Some(&rem.user_id.to_string()),
+            "oauth.authorized_remembered",
+            Some("workspace"),
+            Some(&workspace_id),
+            None,
+            &json!({
+                "client_id": client_id,
+                "scopes": scopes,
+                "single_session": rem.single_session,
+                "remembered": true,
+            })
+            .to_string(),
+            now,
+        ) {
+            state.control.logger.error(
+                "OAuth remembered consent audit failed",
+                &[
+                    crate::logging::field("workspace_id", &workspace_id),
+                    crate::logging::field("detail", &e.to_string()),
+                ],
+            );
+        }
+        let url = callback_url(redirect_uri, &[("code", &code), ("state", oauth_state)]);
+        return (
+            StatusCode::SEE_OTHER,
+            [("location", url.as_str()), ("cache-control", "no-store")],
+        )
+            .into_response();
+    }
     let Some(origin) = resolve_dashboard_origin(&state) else {
         return missing_dashboard_origin_response();
     };
-    let now = now_ms();
     let id = accounts::new_token();
     {
         let mut pending = mcp_studio_core::lock(&state.control.oauth_consents);
@@ -901,6 +977,10 @@ pub enum ConsentAction {
 #[derive(Deserialize)]
 pub struct ConsentDecision {
     action: ConsentAction,
+    #[serde(default)]
+    single_session: bool,
+    #[serde(default)]
+    remember: bool,
 }
 
 pub async fn decide_consent(
@@ -948,6 +1028,7 @@ pub async fn decide_consent(
                 code_challenge_method: "S256",
                 scopes: &[],
                 resource: Some(&p.resource),
+                single_session: decision.single_session,
                 expires_at: now + AUTH_CODE_TTL_MS,
                 now,
                 pepper: &state.runtime.token_pepper,
@@ -960,6 +1041,29 @@ pub async fn decide_consent(
                 "Could not save authorization.",
             )
         })?;
+        if decision.remember {
+            repo::upsert_remembered_consent(
+                conn.conn(),
+                &repo::UpsertRememberedConsent {
+                    target_kind: "proxy",
+                    target_id: &p.workspace_id,
+                    user_id: session.user_id,
+                    client_id: &p.client_id,
+                    redirect_uri: &p.redirect_uri,
+                    resource: &p.resource,
+                    scopes: &[],
+                    single_session: decision.single_session,
+                    now,
+                },
+            )
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    "Could not save remembered authorization.",
+                )
+            })?;
+        }
         accounts::insert_audit(
             conn.conn(),
             "user",
@@ -968,7 +1072,12 @@ pub async fn decide_consent(
             Some("proxy_instance"),
             Some(&p.workspace_id),
             None,
-            &json!({"client_id": p.client_id}).to_string(),
+            &json!({
+                "client_id": p.client_id,
+                "single_session": decision.single_session,
+                "remember": decision.remember,
+            })
+            .to_string(),
             now,
         )
         .map_err(|_| {
@@ -1024,6 +1133,7 @@ pub async fn decide_consent(
             code_challenge_method: "S256",
             scopes: &p.scopes,
             resource: Some(&p.resource),
+            single_session: decision.single_session,
             expires_at: now + AUTH_CODE_TTL_MS,
             now,
             pepper: &state.runtime.token_pepper,
@@ -1036,6 +1146,29 @@ pub async fn decide_consent(
             "Could not save authorization.",
         )
     })?;
+    if decision.remember {
+        repo::upsert_remembered_consent(
+            conn.conn(),
+            &repo::UpsertRememberedConsent {
+                target_kind: "workspace",
+                target_id: &p.workspace_id,
+                user_id: session.user_id,
+                client_id: &p.client_id,
+                redirect_uri: &p.redirect_uri,
+                resource: &p.resource,
+                scopes: &p.scopes,
+                single_session: decision.single_session,
+                now,
+            },
+        )
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "Could not save remembered authorization.",
+            )
+        })?;
+    }
     if let Err(e) = accounts::insert_audit(
         conn.conn(),
         "user",
@@ -1044,7 +1177,13 @@ pub async fn decide_consent(
         Some("workspace"),
         Some(&p.workspace_id),
         None,
-        &json!({"client_id": p.client_id, "scopes": p.scopes}).to_string(),
+        &json!({
+            "client_id": p.client_id,
+            "scopes": p.scopes,
+            "single_session": decision.single_session,
+            "remember": decision.remember,
+        })
+        .to_string(),
         now,
     ) {
         state.control.logger.error(
@@ -1559,6 +1698,7 @@ pub async fn token_endpoint(
                 consumed.user_id,
                 &consumed.scopes,
                 &audience,
+                consumed.single_session,
                 None,
                 now,
             )
@@ -1670,6 +1810,7 @@ pub async fn token_endpoint(
                 record.user_id,
                 &scopes,
                 &audience,
+                record.single_session,
                 Some(raw_rt),
                 now,
             )
@@ -1713,6 +1854,7 @@ fn issue_token_pair(
     user_id: i64,
     scopes: &[String],
     audience: &str,
+    single_session: bool,
     rotate_from: Option<&str>,
     now: i64,
 ) -> Response {
@@ -1735,6 +1877,7 @@ fn issue_token_pair(
         "client_id": client_id,
         "workspace_id": workspace_id,
         "scope": scope_str,
+        "single_session": single_session,
         "iat": now_secs,
         "exp": exp_secs,
         "jti": jti,
@@ -1762,6 +1905,7 @@ fn issue_token_pair(
         user_id,
         scopes,
         resource: Some(audience),
+        single_session,
         expires_at: now.saturating_add(refresh_ttl_ms),
         now,
         pepper: &state.runtime.token_pepper,
@@ -2108,6 +2252,7 @@ mod tests {
                 code_challenge_method: "S256",
                 scopes: &["tools:read".to_string()],
                 resource: Some(&expected_res),
+                single_session: false,
                 expires_at: now + AUTH_CODE_TTL_MS,
                 now,
                 pepper: &state.runtime.token_pepper,
@@ -2570,6 +2715,7 @@ mod tests {
                 code_challenge_method: "S256",
                 scopes: &[],
                 resource: Some(&base),
+                single_session: false,
                 expires_at: now + AUTH_CODE_TTL_MS,
                 now,
                 pepper: &state.runtime.token_pepper,
@@ -2860,6 +3006,7 @@ mod tests {
                             user_id: uid,
                             scopes: &["tools:read".into()],
                             resource: None,
+                            single_session: false,
                             expires_at: now + 3_600_000,
                             now,
                             pepper: &state.runtime.token_pepper,
@@ -2893,6 +3040,7 @@ mod tests {
                             user_id: uid,
                             scopes: &[],
                             resource: None,
+                            single_session: false,
                             expires_at: now + 3_600_000,
                             now,
                             pepper: &state.runtime.token_pepper,
@@ -2983,5 +3131,537 @@ mod tests {
         let (s_pver, _, j_pver) = resp_json(bad_pver).await;
         assert_eq!(s_pver, StatusCode::BAD_REQUEST);
         assert_eq!(j_pver["error"], "invalid_request");
+    }
+
+    fn operator_session_headers(state: &SharedState, user_id: i64) -> HeaderMap {
+        let now = now_ms();
+        let raw_tok = accounts::new_token();
+        let raw_csrf = accounts::new_token();
+        let tok_hash = accounts::token_hash(&raw_tok);
+        let csrf_hash = accounts::token_hash(&raw_csrf);
+        {
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            accounts::insert_session(
+                conn.conn(),
+                &accounts::NewSession {
+                    token_hash: &tok_hash,
+                    csrf_hash: &csrf_hash,
+                    user_id,
+                    now,
+                    expires_at: now + 3_600_000,
+                    ip: Some("127.0.0.1"),
+                    user_agent: Some("oauth-test"),
+                },
+            )
+            .unwrap();
+        }
+        let mut h = HeaderMap::new();
+        h.insert(
+            axum::http::header::COOKIE,
+            format!("mcp_studio_session={raw_tok}").parse().unwrap(),
+        );
+        h.insert("x-csrf-token", raw_csrf.parse().unwrap());
+        h
+    }
+
+    fn extract_query_param(url: &str, key: &str) -> Option<String> {
+        let (_, q) = url.split_once('?')?;
+        for pair in q.split('&') {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            if percent_decode(k) == key {
+                return Some(percent_decode(v));
+            }
+        }
+        None
+    }
+
+    fn decode_jwt_claims(token: &str) -> Value {
+        let payload_b64 = token.split('.').nth(1).expect("jwt payload segment");
+        let bytes = base64url_or_std_decode(payload_b64).expect("base64url decode jwt");
+        serde_json::from_slice(&bytes).expect("json jwt claims")
+    }
+
+    #[tokio::test]
+    async fn f28_consent_single_session_remember_and_pkce_workspace() {
+        let (state, ws, uid, _px) = oauth_state_with_config(crate::config::Config::default());
+        *mcp_studio_core::lock(&state.control.dashboard_origin) =
+            Some(format!("{}://127.0.0.1:8787", "http"));
+        let cb_uri = format!("{}://127.0.0.1:4321/cb", "http");
+        let expected_res = format!("{}/mcp", resource_base(&state, &ws));
+        let cid = {
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            repo::create_dynamic_client(
+                conn.conn(),
+                &repo::NewDynamicOAuthClient {
+                    workspace_id: &ws,
+                    client_name: "F28 Workspace Client",
+                    redirect_uris: std::slice::from_ref(&cb_uri),
+                    grant_types: &[
+                        "authorization_code".to_string(),
+                        "refresh_token".to_string(),
+                    ],
+                    response_types: &["code".to_string()],
+                    token_endpoint_auth_method: "none",
+                    client_secret_hash: None,
+                    scopes: &["tools:read".to_string(), "tickets:read".to_string()],
+                    now: now_ms(),
+                },
+            )
+            .unwrap()
+            .client_id
+        };
+        let sess_headers = operator_session_headers(&state, uid);
+
+        // 1. Deny with single_session + remember must NOT persist remembered consent.
+        let v_deny = "pkce-verifier-deny-0123456789abcdefghijklmnopqrstuvwxyz";
+        let resp_deny_auth = authorize_get(
+            State(state.clone()),
+            ws.clone(),
+            Query(AuthorizeQuery {
+                response_type: Some("code".into()),
+                client_id: Some(cid.clone()),
+                redirect_uri: Some(cb_uri.clone()),
+                scope: Some("tools:read".into()),
+                state: Some("st-deny".into()),
+                code_challenge: Some(pkce_s256(v_deny)),
+                code_challenge_method: Some("S256".into()),
+                resource: Some(expected_res.clone()),
+            }),
+        )
+        .await;
+        assert_eq!(resp_deny_auth.status(), StatusCode::SEE_OTHER);
+        let loc_deny = resp_deny_auth
+            .headers()
+            .get("location")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let consent_id_deny = extract_query_param(&loc_deny, "consent").expect("consent id");
+        let deny_res = decide_consent(
+            State(state.clone()),
+            Path(consent_id_deny),
+            sess_headers.clone(),
+            ApiJson(ConsentDecision {
+                action: ConsentAction::Deny,
+                single_session: true,
+                remember: true,
+            }),
+        )
+        .await
+        .ok()
+        .expect("decide_consent deny ok");
+        let deny_redir = deny_res.0["data"]["redirect_uri"].as_str().unwrap();
+        assert_eq!(
+            extract_query_param(deny_redir, "error").as_deref(),
+            Some("access_denied")
+        );
+        {
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            assert!(
+                repo::find_remembered_consent(
+                    conn.conn(),
+                    "workspace",
+                    &ws,
+                    &cid,
+                    &cb_uri,
+                    &expected_res,
+                )
+                .unwrap()
+                .is_none()
+            );
+        }
+
+        // 2. Allow with single_session=true & remember=true persists flag & remembered consent.
+        let v1 = "pkce-verifier-allow1-0123456789abcdefghijklmnopqrstuvwxyz";
+        let resp_auth1 = authorize_get(
+            State(state.clone()),
+            ws.clone(),
+            Query(AuthorizeQuery {
+                response_type: Some("code".into()),
+                client_id: Some(cid.clone()),
+                redirect_uri: Some(cb_uri.clone()),
+                scope: Some("tools:read".into()),
+                state: Some("st-allow1".into()),
+                code_challenge: Some(pkce_s256(v1)),
+                code_challenge_method: Some("S256".into()),
+                resource: Some(expected_res.clone()),
+            }),
+        )
+        .await;
+        assert_eq!(resp_auth1.status(), StatusCode::SEE_OTHER);
+        let loc1 = resp_auth1
+            .headers()
+            .get("location")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let consent_id1 = extract_query_param(&loc1, "consent").expect("consent id");
+        let allow_res = decide_consent(
+            State(state.clone()),
+            Path(consent_id1),
+            sess_headers.clone(),
+            ApiJson(ConsentDecision {
+                action: ConsentAction::Allow,
+                single_session: true,
+                remember: true,
+            }),
+        )
+        .await
+        .ok()
+        .expect("decide_consent allow ok");
+        let cb1 = allow_res.0["data"]["redirect_uri"].as_str().unwrap();
+        let code1 = extract_query_param(cb1, "code").expect("auth code");
+
+        // Verify remembered consent row persisted in SQLite.
+        {
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            let rem = repo::find_remembered_consent(
+                conn.conn(),
+                "workspace",
+                &ws,
+                &cid,
+                &cb_uri,
+                &expected_res,
+            )
+            .unwrap()
+            .expect("remembered consent saved");
+            assert!(rem.single_session);
+            assert_eq!(rem.scopes, vec!["tools:read".to_string()]);
+        }
+
+        // Exchange code1 -> JWT has single_session=true, refresh token has single_session=true.
+        let tok1_resp = token_endpoint(
+            State(state.clone()),
+            ws.clone(),
+            HeaderMap::new(),
+            Bytes::from(format!(
+                "grant_type=authorization_code&code={code1}&code_verifier={v1}&client_id={cid}&redirect_uri={}",
+                percent_encode(&cb_uri)
+            )),
+        )
+        .await;
+        let (st1, _, j1) = resp_json(tok1_resp).await;
+        assert_eq!(st1, StatusCode::OK);
+        let claims1 = decode_jwt_claims(j1["access_token"].as_str().unwrap());
+        assert_eq!(claims1["single_session"], Value::Bool(true));
+        let rt1 = j1["refresh_token"].as_str().unwrap().to_string();
+        {
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            let rts = repo::list_refresh_tokens(conn.conn(), &ws).unwrap();
+            assert_eq!(rts.len(), 1);
+            assert!(rts[0].single_session);
+        }
+
+        // Refresh rotation preserves single_session=true in JWT & rotated refresh token.
+        let rot_resp = token_endpoint(
+            State(state.clone()),
+            ws.clone(),
+            HeaderMap::new(),
+            Bytes::from(format!(
+                "grant_type=refresh_token&refresh_token={rt1}&client_id={cid}"
+            )),
+        )
+        .await;
+        let (st_rot, _, j_rot) = resp_json(rot_resp).await;
+        assert_eq!(st_rot, StatusCode::OK);
+        let claims_rot = decode_jwt_claims(j_rot["access_token"].as_str().unwrap());
+        assert_eq!(claims_rot["single_session"], Value::Bool(true));
+        {
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            let rts = repo::list_refresh_tokens(conn.conn(), &ws).unwrap();
+            assert_eq!(rts.len(), 1);
+            assert!(rts[0].single_session);
+        }
+
+        // 3. Subsequent authorize_get with remembered consent & NEW PKCE S256 bypasses consent screen.
+        let v2 = "pkce-verifier-remembered2-0123456789abcdefghijklmnopqr";
+        let resp_rem = authorize_get(
+            State(state.clone()),
+            ws.clone(),
+            Query(AuthorizeQuery {
+                response_type: Some("code".into()),
+                client_id: Some(cid.clone()),
+                redirect_uri: Some(cb_uri.clone()),
+                scope: Some("tools:read".into()),
+                state: Some("st-rem".into()),
+                code_challenge: Some(pkce_s256(v2)),
+                code_challenge_method: Some("S256".into()),
+                resource: Some(expected_res.clone()),
+            }),
+        )
+        .await;
+        assert_eq!(resp_rem.status(), StatusCode::SEE_OTHER);
+        let loc_rem = resp_rem
+            .headers()
+            .get("location")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            loc_rem.starts_with(&cb_uri),
+            "expected direct callback redirect, got {loc_rem}"
+        );
+        assert_eq!(
+            extract_query_param(&loc_rem, "state").as_deref(),
+            Some("st-rem")
+        );
+        let code2 = extract_query_param(&loc_rem, "code").expect("remembered auth code");
+
+        // Old verifier v1 MUST fail PKCE S256 on code2 without burning it.
+        let bad_pkce = token_endpoint(
+            State(state.clone()),
+            ws.clone(),
+            HeaderMap::new(),
+            Bytes::from(format!(
+                "grant_type=authorization_code&code={code2}&code_verifier={v1}&client_id={cid}"
+            )),
+        )
+        .await;
+        let (st_bad, _, j_bad) = resp_json(bad_pkce).await;
+        assert_eq!(st_bad, StatusCode::BAD_REQUEST);
+        assert_eq!(j_bad["error"], "invalid_grant");
+
+        // Correct new verifier v2 succeeds and preserves single_session=true.
+        let ok_pkce = token_endpoint(
+            State(state.clone()),
+            ws.clone(),
+            HeaderMap::new(),
+            Bytes::from(format!(
+                "grant_type=authorization_code&code={code2}&code_verifier={v2}&client_id={cid}"
+            )),
+        )
+        .await;
+        let (st_ok, _, j_ok) = resp_json(ok_pkce).await;
+        assert_eq!(st_ok, StatusCode::OK);
+        let claims2 = decode_jwt_claims(j_ok["access_token"].as_str().unwrap());
+        assert_eq!(claims2["single_session"], Value::Bool(true));
+
+        // 4. Escalated scope is NOT bypassed and requires consent screen again.
+        let resp_esc = authorize_get(
+            State(state.clone()),
+            ws.clone(),
+            Query(AuthorizeQuery {
+                response_type: Some("code".into()),
+                client_id: Some(cid.clone()),
+                redirect_uri: Some(cb_uri.clone()),
+                scope: Some("tools:read tickets:read".into()),
+                state: Some("st-esc".into()),
+                code_challenge: Some(pkce_s256(v2)),
+                code_challenge_method: Some("S256".into()),
+                resource: Some(expected_res.clone()),
+            }),
+        )
+        .await;
+        assert_eq!(resp_esc.status(), StatusCode::SEE_OTHER);
+        let loc_esc = resp_esc
+            .headers()
+            .get("location")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(
+            loc_esc.contains("?consent="),
+            "expected consent screen on scope escalation, got {loc_esc}"
+        );
+
+        // 5. Revoking remembered consent restores consent prompt for tools:read.
+        {
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            assert_eq!(
+                repo::revoke_remembered_consent(conn.conn(), "workspace", &ws, &cid, now_ms())
+                    .unwrap(),
+                1
+            );
+        }
+        let resp_after_rev = authorize_get(
+            State(state.clone()),
+            ws.clone(),
+            Query(AuthorizeQuery {
+                response_type: Some("code".into()),
+                client_id: Some(cid),
+                redirect_uri: Some(cb_uri),
+                scope: Some("tools:read".into()),
+                state: Some("st-after".into()),
+                code_challenge: Some(pkce_s256(v2)),
+                code_challenge_method: Some("S256".into()),
+                resource: Some(expected_res),
+            }),
+        )
+        .await;
+        assert_eq!(resp_after_rev.status(), StatusCode::SEE_OTHER);
+        let loc_after = resp_after_rev
+            .headers()
+            .get("location")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(loc_after.contains("?consent="));
+    }
+
+    #[tokio::test]
+    async fn f28_consent_single_session_remember_and_pkce_proxy() {
+        let (state, _ws, uid, px) = oauth_state_with_config(crate::config::Config::default());
+        *mcp_studio_core::lock(&state.control.dashboard_origin) =
+            Some(format!("{}://127.0.0.1:8787", "http"));
+        let cb_uri = format!("{}://127.0.0.1:4321/cb", "http");
+        let base = crate::proxy_hub::proxy_resource_base(&state, &px);
+        let pcid = {
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            proxy_repo::create_dynamic_client(
+                conn.conn(),
+                &repo::NewDynamicOAuthClient {
+                    workspace_id: &px,
+                    client_name: "F28 Proxy Client",
+                    redirect_uris: std::slice::from_ref(&cb_uri),
+                    grant_types: &[
+                        "authorization_code".to_string(),
+                        "refresh_token".to_string(),
+                    ],
+                    response_types: &["code".to_string()],
+                    token_endpoint_auth_method: "none",
+                    client_secret_hash: None,
+                    scopes: &[],
+                    now: now_ms(),
+                },
+            )
+            .unwrap()
+            .client_id
+        };
+        let sess_headers = operator_session_headers(&state, uid);
+
+        let v1 = "pkce-proxy-verifier1-0123456789abcdefghijklmnopqrstuvwxyz";
+        let resp1 = proxy_authorize_get(
+            State(state.clone()),
+            px.clone(),
+            Query(AuthorizeQuery {
+                response_type: Some("code".into()),
+                client_id: Some(pcid.clone()),
+                redirect_uri: Some(cb_uri.clone()),
+                state: Some("px-1".into()),
+                code_challenge: Some(pkce_s256(v1)),
+                code_challenge_method: Some("S256".into()),
+                resource: Some(base.clone()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(resp1.status(), StatusCode::SEE_OTHER);
+        let loc1 = resp1.headers().get("location").unwrap().to_str().unwrap();
+        let consent_id = extract_query_param(loc1, "consent").expect("proxy consent id");
+
+        let allow = decide_consent(
+            State(state.clone()),
+            Path(consent_id),
+            sess_headers,
+            ApiJson(ConsentDecision {
+                action: ConsentAction::Allow,
+                single_session: true,
+                remember: true,
+            }),
+        )
+        .await
+        .ok()
+        .expect("decide_consent proxy allow ok");
+        let cb1 = allow.0["data"]["redirect_uri"].as_str().unwrap();
+        let code1 = extract_query_param(cb1, "code").expect("proxy code");
+
+        let tok1 = proxy_token_endpoint(
+            State(state.clone()),
+            px.clone(),
+            HeaderMap::new(),
+            Bytes::from(format!(
+                "grant_type=authorization_code&code={code1}&code_verifier={v1}&client_id={pcid}"
+            )),
+        )
+        .await;
+        let (st1, _, j1) = resp_json(tok1).await;
+        assert_eq!(st1, StatusCode::OK);
+        assert_eq!(
+            decode_jwt_claims(j1["access_token"].as_str().unwrap())["single_session"],
+            Value::Bool(true)
+        );
+        let rt1 = j1["refresh_token"].as_str().unwrap();
+
+        // Refresh rotation preserves single_session=true.
+        let tok_rot = proxy_token_endpoint(
+            State(state.clone()),
+            px.clone(),
+            HeaderMap::new(),
+            Bytes::from(format!(
+                "grant_type=refresh_token&refresh_token={rt1}&client_id={pcid}"
+            )),
+        )
+        .await;
+        let (st_rot, _, j_rot) = resp_json(tok_rot).await;
+        assert_eq!(st_rot, StatusCode::OK);
+        assert_eq!(
+            decode_jwt_claims(j_rot["access_token"].as_str().unwrap())["single_session"],
+            Value::Bool(true)
+        );
+
+        // Remembered proxy authorize bypasses consent screen and enforces new PKCE S256 verifier.
+        let v2 = "pkce-proxy-verifier2-0123456789abcdefghijklmnopqrstuvwxyz";
+        let resp2 = proxy_authorize_get(
+            State(state.clone()),
+            px.clone(),
+            Query(AuthorizeQuery {
+                response_type: Some("code".into()),
+                client_id: Some(pcid.clone()),
+                redirect_uri: Some(cb_uri.clone()),
+                state: Some("px-2".into()),
+                code_challenge: Some(pkce_s256(v2)),
+                code_challenge_method: Some("S256".into()),
+                resource: Some(base),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(resp2.status(), StatusCode::SEE_OTHER);
+        let loc2 = resp2.headers().get("location").unwrap().to_str().unwrap();
+        assert!(
+            loc2.starts_with(&cb_uri),
+            "expected direct proxy callback, got {loc2}"
+        );
+        let code2 = extract_query_param(loc2, "code").expect("remembered proxy code");
+
+        let tok2 = proxy_token_endpoint(
+            State(state),
+            px,
+            HeaderMap::new(),
+            Bytes::from(format!(
+                "grant_type=authorization_code&code={code2}&code_verifier={v2}&client_id={pcid}"
+            )),
+        )
+        .await;
+        let (st2, _, j2) = resp_json(tok2).await;
+        assert_eq!(st2, StatusCode::OK);
+        assert_eq!(
+            decode_jwt_claims(j2["access_token"].as_str().unwrap())["single_session"],
+            Value::Bool(true)
+        );
+    }
+
+    #[test]
+    fn f28_consent_ui_has_single_session_and_remember_without_scope_checkboxes() {
+        let html = include_str!("../assets/index.html");
+        let start = html
+            .find(r#"id="view-consent""#)
+            .expect("view-consent section");
+        let end = html[start..].find("</section>").expect("closing section") + start;
+        let consent_html = &html[start..end];
+        assert!(consent_html.contains(r#"id="consent-single-session""#));
+        assert!(consent_html.contains(r#"id="consent-remember""#));
+        assert!(!consent_html.contains(r#"name="scope""#));
+        assert!(!consent_html.contains(r#"name="scopes""#));
+        assert!(!consent_html.contains("onclick="));
+        assert!(!consent_html.contains("onchange="));
+
+        let core_js = include_str!("../assets/js/core.js");
+        assert!(core_js.contains("consent-single-session"));
+        assert!(core_js.contains("consent-remember"));
+        assert!(core_js.contains("single_session"));
     }
 }

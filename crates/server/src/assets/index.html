@@ -91,8 +91,20 @@
       <p id="consent-request" class="auth-desc"></p>
       <dl id="consent-details"></dl>
       <form id="consent-form" class="form-stack" hidden>
-        <button type="submit" value="allow" class="btn btn-primary">Authorize access</button>
-        <button type="submit" value="deny" class="btn btn-ghost">Deny</button>
+        <div class="consent-options">
+          <label class="check-field" for="consent-single-session">
+            <input id="consent-single-session" type="checkbox" name="single_session">
+            <span>Single session</span>
+          </label>
+          <label class="check-field" for="consent-remember">
+            <input id="consent-remember" type="checkbox" name="remember">
+            <span>Remember in SQLite</span>
+          </label>
+        </div>
+        <div class="consent-actions">
+          <button type="submit" value="allow" class="btn btn-primary">Authorize access</button>
+          <button type="submit" value="deny" class="btn btn-ghost">Deny</button>
+        </div>
       </form>
       <p id="consent-msg" class="form-msg" role="alert"></p>
     </div>

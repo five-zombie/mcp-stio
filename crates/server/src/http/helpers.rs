@@ -16,6 +16,70 @@ pub(super) fn is_active_persisted_session(
         .is_some_and(|rec| rec.expires_at > now)
 }
 
+pub(super) fn peek_single_session_id(
+    state: &AppState,
+    principal: &auth::Principal,
+    now: i64,
+) -> Option<String> {
+    let conn = mcp_studio_core::lock(&state.runtime.db);
+    mcp_studio_storage::mcp_sessions::peek_active_single_session(
+        conn.conn(),
+        "workspace",
+        &principal.workspace_id,
+        &principal.subject,
+        now,
+    )
+    .ok()
+    .flatten()
+    .map(|g| g.session_key)
+}
+
+/// Resolve, 5h-refresh, or >24h-rollover an authorized OAuth `Single session` grant
+/// for the current request, discarding virtual buffers for any expired tickets and
+/// notifying the dashboard when a new session is issued (T-28.2 / D45).
+pub(super) fn resolve_and_maintain_single_session(
+    state: &AppState,
+    principal: &auth::Principal,
+    agent_id_override: Option<&str>,
+    now: i64,
+) -> Result<(String, bool), String> {
+    let res = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        mcp_studio_storage::mcp_sessions::resolve_workspace_single_session(
+            conn.conn(),
+            &principal.workspace_id,
+            &principal.subject,
+            principal.client_id.as_deref().unwrap_or(""),
+            agent_id_override,
+            mcp::PROTOCOL_VERSION,
+            now,
+        )
+        .map_err(|e| e.to_string())?
+    };
+    if !res.reopened_tickets.is_empty() {
+        let mut ve = mcp_studio_core::lock(&state.runtime.virtual_editor);
+        for (ws_id, tid) in res.reopened_tickets {
+            if let Err(e) = ve.discard_buffer(&ws_id, &tid) {
+                state.control.logger.warn(
+                    "failed to discard virtual buffer on single-session expiry",
+                    &[
+                        crate::logging::field("workspace_id", &ws_id),
+                        crate::logging::field("ticket_id", &tid),
+                        crate::logging::field("error", &e),
+                    ],
+                );
+            }
+        }
+    }
+    if res.newly_issued {
+        state.control.publish_event(
+            "workspace.session_updated",
+            serde_json::json!({ "workspace_id": principal.workspace_id }).to_string(),
+        );
+    }
+    Ok((res.session_key, res.newly_issued))
+}
+
 pub(super) fn maintain_body_uuid_session(
     state: &AppState,
     workspace_id: &str,

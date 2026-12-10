@@ -393,14 +393,25 @@ async function loadConsent(username) {
     detail.textContent = value;
     list.append(term, detail);
   }
+  const singleSessionInput = $("consent-single-session");
+  const rememberInput = $("consent-remember");
+  if (singleSessionInput) singleSessionInput.checked = false;
+  if (rememberInput) rememberInput.checked = false;
   form.hidden = false;
   form.onsubmit = async (event) => {
     event.preventDefault();
     const action = event.submitter?.value;
     if (action !== "allow" && action !== "deny") return;
+    const payload = action === "allow"
+      ? {
+          action,
+          single_session: Boolean(singleSessionInput?.checked),
+          remember: Boolean(rememberInput?.checked),
+        }
+      : { action };
     form.hidden = true;
     try {
-      const result = await api.post(path, { action }, api.csrf);
+      const result = await api.post(path, payload, api.csrf);
       if (result.status === 401) { showView("view-login"); return; }
       if (result.ok) { location.replace(result.data.data.redirect_uri); return; }
       if (result.data?.error?.code === "csrf_invalid") { await loadDashboard(); return; }

@@ -45,6 +45,8 @@ pub struct Principal {
     pub subject: String,
     pub scopes: Vec<String>,
     pub kind: PrincipalKind,
+    pub single_session: bool,
+    pub client_id: Option<String>,
 }
 
 #[derive(Debug)]
@@ -268,6 +270,8 @@ pub async fn authenticate(
                     subject: "dev".to_string(),
                     scopes: all_scopes(),
                     kind: PrincipalKind::Open,
+                    single_session: false,
+                    client_id: None,
                 });
             }
             let msg = if allow_oauth && !allow_bearer {
@@ -309,6 +313,8 @@ pub async fn authenticate(
                         subject: p.prefix,
                         scopes: p.scopes,
                         kind: PrincipalKind::Bearer,
+                        single_session: false,
+                        client_id: None,
                     }),
                     Ok(_) => AuthResult::Denied(need_auth_ctx(
                         rt,
@@ -342,6 +348,8 @@ pub async fn authenticate(
                     subject: "dev".to_string(),
                     scopes: all_scopes(),
                     kind: PrincipalKind::Open,
+                    single_session: false,
+                    client_id: None,
                 })
             } else {
                 AuthResult::Denied(need_auth_ctx(
@@ -461,11 +469,24 @@ pub fn verify_oauth_jwt(
         return Err("token scope not allowed by workspace".to_string());
     }
 
+    let single_session = claims
+        .get("single_session")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let client_id = claims
+        .get("client_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
     Ok(Principal {
         workspace_id: cfg.workspace_id.clone(),
         subject,
         scopes,
         kind: PrincipalKind::OAuth,
+        single_session,
+        client_id,
     })
 }
 

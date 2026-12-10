@@ -499,10 +499,83 @@ pub async fn proxy_authorize_get(
         _ => base,
     };
 
+    let now = now_ms();
+    let remembered = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        repo::find_remembered_consent(
+            conn.conn(),
+            "proxy",
+            &proxy_id,
+            client_id,
+            redirect_uri,
+            &resource,
+        )
+        .ok()
+        .flatten()
+    };
+    if let Some(rem) = remembered {
+        let code = accounts::new_token();
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        if proxy_repo::store_auth_code(
+            conn.conn(),
+            &repo::NewAuthCode {
+                raw_code: &code,
+                workspace_id: &proxy_id,
+                client_id,
+                user_id: rem.user_id,
+                redirect_uri,
+                code_challenge,
+                code_challenge_method: "S256",
+                scopes: &[],
+                resource: Some(&resource),
+                single_session: rem.single_session,
+                expires_at: now + AUTH_CODE_TTL_MS,
+                now,
+                pepper: &state.runtime.token_pepper,
+            },
+        )
+        .is_err()
+        {
+            return html_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Authorization Error",
+                "Could not save authorization.",
+            );
+        }
+        if let Err(e) = accounts::insert_audit(
+            conn.conn(),
+            "user",
+            Some(&rem.user_id.to_string()),
+            "proxy.oauth.authorized_remembered",
+            Some("proxy_instance"),
+            Some(&proxy_id),
+            None,
+            &json!({
+                "client_id": client_id,
+                "single_session": rem.single_session,
+                "remembered": true,
+            })
+            .to_string(),
+            now,
+        ) {
+            state.control.logger.error(
+                "Proxy OAuth remembered consent audit failed",
+                &[
+                    crate::logging::field("proxy_id", &proxy_id),
+                    crate::logging::field("detail", &e.to_string()),
+                ],
+            );
+        }
+        let url = callback_url(redirect_uri, &[("code", &code), ("state", oauth_state)]);
+        return (
+            StatusCode::SEE_OTHER,
+            [("location", url.as_str()), ("cache-control", "no-store")],
+        )
+            .into_response();
+    }
     let Some(origin) = resolve_dashboard_origin(&state) else {
         return missing_dashboard_origin_response();
     };
-    let now = now_ms();
     let id = accounts::new_token();
     {
         let mut pending = mcp_studio_core::lock(&state.control.oauth_consents);
@@ -743,6 +816,7 @@ pub async fn proxy_token_endpoint(
                 &consumed.client_id,
                 consumed.user_id,
                 &audience,
+                consumed.single_session,
                 None,
                 now,
             )
@@ -836,6 +910,7 @@ pub async fn proxy_token_endpoint(
                 &record.client_id,
                 record.user_id,
                 &audience,
+                record.single_session,
                 Some(raw_rt),
                 now,
             )
@@ -866,6 +941,7 @@ fn issue_proxy_token_pair(
     client_id: &str,
     user_id: i64,
     audience: &str,
+    single_session: bool,
     rotate_from: Option<&str>,
     now: i64,
 ) -> Response {
@@ -894,6 +970,7 @@ fn issue_proxy_token_pair(
         "aud": aud_claim,
         "client_id": client_id,
         "proxy_id": proxy_id,
+        "single_session": single_session,
         "iat": now_secs,
         "exp": exp_secs,
         "jti": jti,
@@ -919,6 +996,7 @@ fn issue_proxy_token_pair(
         user_id,
         scopes: &[],
         resource: Some(audience),
+        single_session,
         expires_at: now.saturating_add(refresh_ttl_ms),
         now,
         pepper: &state.runtime.token_pepper,

@@ -6,7 +6,7 @@
 //! - Idle expiration automatically removes expired sessions and reopens any active tickets
 //!   still bound to them (releasing `ticket_locks` and recording `audit_log`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -18,6 +18,12 @@ pub const HEADER_SESSION_IDLE_MS: i64 = 20 * 60 * 1000;
 
 /// Idle timeout for explicit UUID `session-id` in the request body (1 hour).
 pub const BODY_UUID_SESSION_IDLE_MS: i64 = 60 * 60 * 1000;
+
+/// Lifetime for OAuth `Single session` grants (24 hours, D45 / T-28.2).
+pub const SINGLE_SESSION_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// Refresh cadence for OAuth `Single session` grants while active (5 hours, D45 / T-28.2).
+pub const SINGLE_SESSION_REFRESH_INTERVAL_MS: i64 = 5 * 60 * 60 * 1000;
 
 /// Maximum length for a human-friendly session alias (e.g. "Sinta").
 pub const MAX_SESSION_ALIAS_LEN: usize = 48;
@@ -726,11 +732,617 @@ pub fn expire_idle_sessions(
                 params![id_hash],
             )
             .map_err(|e| TicketError::Db(db_err(e)))?;
+            if !session_key.is_empty() {
+                conn.execute(
+                    "DELETE FROM oauth_single_session_grants
+                      WHERE target_kind = 'workspace' AND target_id = ?1 AND session_key = ?2",
+                    params![&ws_id, &session_key],
+                )
+                .map_err(|e| TicketError::Db(db_err(e)))?;
+                conn.execute(
+                    "UPDATE oauth_remembered_consents
+                        SET pinned_session_id = NULL,
+                            session_refreshed_at = NULL,
+                            session_expires_at = NULL
+                      WHERE target_kind = 'workspace'
+                        AND target_id = ?1
+                        AND pinned_session_id = ?2",
+                    params![&ws_id, &session_key],
+                )
+                .map_err(|e| TicketError::Db(db_err(e)))?;
+            }
         }
+
+        // Clean up any expired single-session grants (workspace or proxy) and stale remembered pins.
+        conn.execute(
+            "DELETE FROM oauth_single_session_grants WHERE expires_at <= ?1",
+            params![now],
+        )
+        .map_err(|e| TicketError::Db(db_err(e)))?;
+        conn.execute(
+            "UPDATE oauth_remembered_consents
+                SET pinned_session_id = NULL,
+                    session_refreshed_at = NULL,
+                    session_expires_at = NULL
+              WHERE session_expires_at IS NOT NULL AND session_expires_at <= ?1",
+            params![now],
+        )
+        .map_err(|e| TicketError::Db(db_err(e)))?;
 
         Ok((expired_count, reopened))
     })();
     commit_or_rollback(conn, result)
+}
+
+// ---------------------------------------------------------------- OAuth Single-Session Lifecycle (T-28.2, D45)
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SingleSessionGrant {
+    pub target_kind: String,
+    pub target_id: String,
+    pub grant_subject: String,
+    pub client_id: String,
+    pub session_key: String,
+    pub created_at: i64,
+    pub last_refreshed_at: i64,
+    pub last_seen: i64,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SingleSessionResolution {
+    pub session_key: String,
+    pub created_at: i64,
+    pub last_refreshed_at: i64,
+    pub last_seen: i64,
+    pub expires_at: i64,
+    pub newly_issued: bool,
+    pub rolled_over: bool,
+    pub previous_session_key: Option<String>,
+    pub refreshed: bool,
+    pub reopened_tickets: Vec<(String, String)>,
+}
+
+fn row_to_single_session_grant(r: &rusqlite::Row<'_>) -> rusqlite::Result<SingleSessionGrant> {
+    Ok(SingleSessionGrant {
+        target_kind: r.get(0)?,
+        target_id: r.get(1)?,
+        grant_subject: r.get(2)?,
+        client_id: r.get(3)?,
+        session_key: r.get(4)?,
+        created_at: r.get(5)?,
+        last_refreshed_at: r.get(6)?,
+        last_seen: r.get(7)?,
+        expires_at: r.get(8)?,
+    })
+}
+
+pub fn get_single_session_grant(
+    conn: &Connection,
+    target_kind: &str,
+    target_id: &str,
+    grant_subject: &str,
+) -> Result<Option<SingleSessionGrant>, DbError> {
+    conn.query_row(
+        "SELECT target_kind, target_id, grant_subject, client_id, session_key,
+                created_at, last_refreshed_at, last_seen, expires_at
+           FROM oauth_single_session_grants
+          WHERE target_kind = ?1 AND target_id = ?2 AND grant_subject = ?3",
+        params![target_kind, target_id, grant_subject],
+        row_to_single_session_grant,
+    )
+    .optional()
+    .map_err(db_err)
+}
+
+/// Read-only lookup of an active (non-expired) single-session grant.
+/// For `target_kind == "workspace"`, also verifies the pinned row in `mcp_sessions` is active.
+pub fn peek_active_single_session(
+    conn: &Connection,
+    target_kind: &str,
+    target_id: &str,
+    grant_subject: &str,
+    now: i64,
+) -> Result<Option<SingleSessionGrant>, DbError> {
+    let Some(grant) = get_single_session_grant(conn, target_kind, target_id, grant_subject)? else {
+        return Ok(None);
+    };
+    if grant.expires_at <= now {
+        return Ok(None);
+    }
+    if target_kind == "workspace" {
+        let Some(sess) = get_session(conn, target_id, &grant.session_key)? else {
+            return Ok(None);
+        };
+        if sess.expires_at <= now {
+            return Ok(None);
+        }
+    }
+    Ok(Some(grant))
+}
+
+fn sync_remembered_consent_pin(
+    conn: &Connection,
+    target_kind: &str,
+    target_id: &str,
+    client_id: &str,
+    session_key: &str,
+    refreshed_at: i64,
+    expires_at: i64,
+) -> Result<(), DbError> {
+    if client_id.is_empty() {
+        return Ok(());
+    }
+    conn.execute(
+        "UPDATE oauth_remembered_consents
+            SET pinned_session_id = ?4,
+                session_refreshed_at = ?5,
+                session_expires_at = ?6
+          WHERE target_kind = ?1
+            AND target_id = ?2
+            AND client_id = ?3
+            AND single_session = 1
+            AND revoked_at IS NULL",
+        params![
+            target_kind,
+            target_id,
+            client_id,
+            session_key,
+            refreshed_at,
+            expires_at,
+        ],
+    )
+    .map_err(db_err)?;
+    Ok(())
+}
+
+/// Resolve, 5h-refresh, or >24h-rollover an authorized OAuth `Single session` grant
+/// for a workspace MCP listener (T-28.2 / D45):
+/// - Newly issued or rolled-over sessions have a 24-hour TTL (`SINGLE_SESSION_TTL_MS`).
+/// - While active (`expires_at > now`), `last_seen` & `expires_at` are refreshed only once
+///   every 5 hours (`SINGLE_SESSION_REFRESH_INTERVAL_MS`) on activity.
+/// - Once expired (`expires_at <= now`, i.e. >24h without access/active process), the old
+///   session is cleaned up (reopening abandoned tickets) and a brand-new 24h session is issued.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_workspace_single_session(
+    conn: &Connection,
+    workspace_id: &str,
+    grant_subject: &str,
+    client_id: &str,
+    agent_id_override: Option<&str>,
+    protocol_version: &str,
+    now: i64,
+) -> Result<SingleSessionResolution, TicketError> {
+    let existing_grant = get_single_session_grant(conn, "workspace", workspace_id, grant_subject)
+        .map_err(TicketError::Db)?;
+
+    let existing_active_session = match &existing_grant {
+        Some(g) if g.expires_at > now => get_session(conn, workspace_id, &g.session_key)
+            .map_err(TicketError::Db)?
+            .filter(|s| s.expires_at > now),
+        _ => None,
+    };
+
+    let (_, reopened_tickets) = expire_idle_sessions(conn, now)?;
+
+    if let (Some(grant), Some(sess)) = (existing_grant.as_ref(), existing_active_session) {
+        let effective_expires = grant.expires_at.min(sess.expires_at);
+        let due_for_refresh =
+            now.saturating_sub(grant.last_refreshed_at) >= SINGLE_SESSION_REFRESH_INTERVAL_MS;
+        if due_for_refresh {
+            let next_expires = now.saturating_add(SINGLE_SESSION_TTL_MS);
+            let id_hash = hash_session_id(workspace_id, &grant.session_key);
+            conn.execute(
+                "UPDATE mcp_sessions
+                    SET idle_ttl_ms = ?1,
+                        last_seen = ?2,
+                        expires_at = ?3,
+                        protocol_version = ?4,
+                        agent_id = COALESCE(?5, agent_id)
+                  WHERE id_hash = ?6 AND workspace_id = ?7",
+                params![
+                    SINGLE_SESSION_TTL_MS,
+                    now,
+                    next_expires,
+                    protocol_version,
+                    agent_id_override,
+                    id_hash,
+                    workspace_id,
+                ],
+            )
+            .map_err(|e| TicketError::Db(db_err(e)))?;
+            conn.execute(
+                "UPDATE oauth_single_session_grants
+                    SET last_refreshed_at = ?1,
+                        last_seen = ?1,
+                        expires_at = ?2,
+                        client_id = CASE WHEN ?3 != '' THEN ?3 ELSE client_id END
+                  WHERE target_kind = 'workspace' AND target_id = ?4 AND grant_subject = ?5",
+                params![now, next_expires, client_id, workspace_id, grant_subject],
+            )
+            .map_err(|e| TicketError::Db(db_err(e)))?;
+            let eff_client = if client_id.is_empty() {
+                grant.client_id.as_str()
+            } else {
+                client_id
+            };
+            sync_remembered_consent_pin(
+                conn,
+                "workspace",
+                workspace_id,
+                eff_client,
+                &grant.session_key,
+                now,
+                next_expires,
+            )
+            .map_err(TicketError::Db)?;
+            return Ok(SingleSessionResolution {
+                session_key: grant.session_key.clone(),
+                created_at: grant.created_at,
+                last_refreshed_at: now,
+                last_seen: now,
+                expires_at: next_expires,
+                newly_issued: false,
+                rolled_over: false,
+                previous_session_key: None,
+                refreshed: true,
+                reopened_tickets,
+            });
+        }
+
+        return Ok(SingleSessionResolution {
+            session_key: grant.session_key.clone(),
+            created_at: grant.created_at,
+            last_refreshed_at: grant.last_refreshed_at,
+            last_seen: grant.last_seen,
+            expires_at: effective_expires,
+            newly_issued: false,
+            rolled_over: false,
+            previous_session_key: None,
+            refreshed: false,
+            reopened_tickets,
+        });
+    }
+
+    // Either first access or >24h expiry rollover: clean up any lingering old session row and mint a new 24h session.
+    let previous_session_key = existing_grant.as_ref().map(|g| g.session_key.clone());
+    let rolled_over = previous_session_key.is_some();
+    if let Some(ref old_key) = previous_session_key {
+        let old_hash = hash_session_id(workspace_id, old_key);
+        conn.execute(
+            "DELETE FROM mcp_sessions WHERE id_hash = ?1 AND workspace_id = ?2",
+            params![old_hash, workspace_id],
+        )
+        .map_err(|e| TicketError::Db(db_err(e)))?;
+    }
+
+    let new_key = new_uuid();
+    let expires_at = now.saturating_add(SINGLE_SESSION_TTL_MS);
+    let agent_label = agent_id_override
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("session:{new_key}"));
+
+    upsert_session(
+        conn,
+        workspace_id,
+        &new_key,
+        SOURCE_BODY_UUID,
+        Some(&agent_label),
+        protocol_version,
+        SINGLE_SESSION_TTL_MS,
+        now,
+    )
+    .map_err(TicketError::Db)?;
+
+    conn.execute(
+        "INSERT INTO oauth_single_session_grants (
+             target_kind, target_id, grant_subject, client_id, session_key,
+             created_at, last_refreshed_at, last_seen, expires_at
+         ) VALUES ('workspace', ?1, ?2, ?3, ?4, ?5, ?5, ?5, ?6)
+         ON CONFLICT(target_kind, target_id, grant_subject) DO UPDATE SET
+             client_id = excluded.client_id,
+             session_key = excluded.session_key,
+             created_at = excluded.created_at,
+             last_refreshed_at = excluded.last_refreshed_at,
+             last_seen = excluded.last_seen,
+             expires_at = excluded.expires_at",
+        params![
+            workspace_id,
+            grant_subject,
+            client_id,
+            &new_key,
+            now,
+            expires_at,
+        ],
+    )
+    .map_err(|e| TicketError::Db(db_err(e)))?;
+
+    sync_remembered_consent_pin(
+        conn,
+        "workspace",
+        workspace_id,
+        client_id,
+        &new_key,
+        now,
+        expires_at,
+    )
+    .map_err(TicketError::Db)?;
+
+    if rolled_over {
+        audit(
+            conn,
+            "system",
+            Some(grant_subject),
+            "oauth.single_session_rollover",
+            Some(workspace_id),
+            Some("mcp_session"),
+            Some(&new_key),
+            &serde_json::json!({
+                "client_id": client_id,
+                "previous_session_key": previous_session_key,
+                "new_session_key": new_key,
+                "ttl_ms": SINGLE_SESSION_TTL_MS,
+            })
+            .to_string(),
+            now,
+        )?;
+    }
+
+    Ok(SingleSessionResolution {
+        session_key: new_key,
+        created_at: now,
+        last_refreshed_at: now,
+        last_seen: now,
+        expires_at,
+        newly_issued: true,
+        rolled_over,
+        previous_session_key,
+        refreshed: false,
+        reopened_tickets,
+    })
+}
+
+/// Resolve, 5h-refresh, or >24h-rollover an authorized OAuth `Single session` grant
+/// for a standalone Proxy Hub instance (T-28.2 / D45).
+pub fn resolve_proxy_single_session(
+    conn: &Connection,
+    proxy_id: &str,
+    grant_subject: &str,
+    client_id: &str,
+    now: i64,
+) -> Result<SingleSessionResolution, DbError> {
+    let existing = get_single_session_grant(conn, "proxy", proxy_id, grant_subject)?;
+
+    if let Some(grant) = existing.as_ref()
+        && grant.expires_at > now
+    {
+        let due_for_refresh =
+            now.saturating_sub(grant.last_refreshed_at) >= SINGLE_SESSION_REFRESH_INTERVAL_MS;
+        if due_for_refresh {
+            let next_expires = now.saturating_add(SINGLE_SESSION_TTL_MS);
+            conn.execute(
+                "UPDATE oauth_single_session_grants
+                    SET last_refreshed_at = ?1,
+                        last_seen = ?1,
+                        expires_at = ?2,
+                        client_id = CASE WHEN ?3 != '' THEN ?3 ELSE client_id END
+                  WHERE target_kind = 'proxy' AND target_id = ?4 AND grant_subject = ?5",
+                params![now, next_expires, client_id, proxy_id, grant_subject],
+            )
+            .map_err(db_err)?;
+            let eff_client = if client_id.is_empty() {
+                grant.client_id.as_str()
+            } else {
+                client_id
+            };
+            sync_remembered_consent_pin(
+                conn,
+                "proxy",
+                proxy_id,
+                eff_client,
+                &grant.session_key,
+                now,
+                next_expires,
+            )?;
+            return Ok(SingleSessionResolution {
+                session_key: grant.session_key.clone(),
+                created_at: grant.created_at,
+                last_refreshed_at: now,
+                last_seen: now,
+                expires_at: next_expires,
+                newly_issued: false,
+                rolled_over: false,
+                previous_session_key: None,
+                refreshed: true,
+                reopened_tickets: Vec::new(),
+            });
+        }
+        return Ok(SingleSessionResolution {
+            session_key: grant.session_key.clone(),
+            created_at: grant.created_at,
+            last_refreshed_at: grant.last_refreshed_at,
+            last_seen: grant.last_seen,
+            expires_at: grant.expires_at,
+            newly_issued: false,
+            rolled_over: false,
+            previous_session_key: None,
+            refreshed: false,
+            reopened_tickets: Vec::new(),
+        });
+    }
+
+    let previous_session_key = existing.map(|g| g.session_key);
+    let rolled_over = previous_session_key.is_some();
+    let new_key = new_uuid();
+    let expires_at = now.saturating_add(SINGLE_SESSION_TTL_MS);
+
+    conn.execute(
+        "DELETE FROM oauth_single_session_grants WHERE target_kind = 'proxy' AND expires_at <= ?1",
+        params![now],
+    )
+    .map_err(db_err)?;
+
+    conn.execute(
+        "INSERT INTO oauth_single_session_grants (
+             target_kind, target_id, grant_subject, client_id, session_key,
+             created_at, last_refreshed_at, last_seen, expires_at
+         ) VALUES ('proxy', ?1, ?2, ?3, ?4, ?5, ?5, ?5, ?6)
+         ON CONFLICT(target_kind, target_id, grant_subject) DO UPDATE SET
+             client_id = excluded.client_id,
+             session_key = excluded.session_key,
+             created_at = excluded.created_at,
+             last_refreshed_at = excluded.last_refreshed_at,
+             last_seen = excluded.last_seen,
+             expires_at = excluded.expires_at",
+        params![
+            proxy_id,
+            grant_subject,
+            client_id,
+            &new_key,
+            now,
+            expires_at
+        ],
+    )
+    .map_err(db_err)?;
+
+    sync_remembered_consent_pin(
+        conn, "proxy", proxy_id, client_id, &new_key, now, expires_at,
+    )?;
+
+    Ok(SingleSessionResolution {
+        session_key: new_key,
+        created_at: now,
+        last_refreshed_at: now,
+        last_seen: now,
+        expires_at,
+        newly_issued: true,
+        rolled_over,
+        previous_session_key,
+        refreshed: false,
+        reopened_tickets: Vec::new(),
+    })
+}
+
+fn session_has_active_db_process(
+    conn: &Connection,
+    workspace_id: &str,
+    session_key: &str,
+) -> Result<bool, DbError> {
+    let active_ticket: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM tickets
+              WHERE workspace_id = ?1
+                AND (
+                    (mcp_session_id = ?2 AND state IN ('claimed','in_progress','pending','unfinished'))
+                    OR (created_by_session_id = ?2 AND state IN ('requested','emergency'))
+                )
+              LIMIT 1",
+            params![workspace_id, session_key],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db_err)?;
+    if active_ticket.is_some() {
+        return Ok(true);
+    }
+    let active_op: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM operations
+              WHERE workspace_id = ?1 AND state IN ('queued','running')
+              LIMIT 1",
+            params![workspace_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db_err)?;
+    Ok(active_op.is_some())
+}
+
+/// Janitor helper (T-28.2 / D45): for every non-expired workspace `Single session` grant
+/// whose last refresh is at least `SINGLE_SESSION_REFRESH_INTERVAL_MS` (5 hours) old,
+/// extend `last_seen` & `expires_at` (`now + 24h`) ONLY while an active process exists
+/// on that session (active ticket, queued/running operation, or running job/command passed
+/// in `active_runtime_sessions`). Disconnected idle sessions are NOT refreshed so they
+/// expire cleanly at 24h without accumulating garbage.
+pub fn refresh_due_active_single_sessions(
+    conn: &Connection,
+    now: i64,
+    active_runtime_sessions: &HashSet<(String, String)>,
+) -> Result<u32, DbError> {
+    let mut due: Vec<SingleSessionGrant> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT target_kind, target_id, grant_subject, client_id, session_key,
+                        created_at, last_refreshed_at, last_seen, expires_at
+                   FROM oauth_single_session_grants
+                  WHERE target_kind = 'workspace'
+                    AND expires_at > ?1
+                    AND (?1 - last_refreshed_at) >= ?2",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(
+                params![now, SINGLE_SESSION_REFRESH_INTERVAL_MS],
+                row_to_single_session_grant,
+            )
+            .map_err(db_err)?;
+        for r in rows {
+            due.push(r.map_err(db_err)?);
+        }
+    }
+
+    let mut refreshed = 0u32;
+    let next_expires = now.saturating_add(SINGLE_SESSION_TTL_MS);
+    for g in due {
+        let has_runtime =
+            active_runtime_sessions.contains(&(g.target_id.clone(), g.session_key.clone()));
+        let has_db = if has_runtime {
+            true
+        } else {
+            session_has_active_db_process(conn, &g.target_id, &g.session_key)?
+        };
+        if !has_db {
+            continue;
+        }
+        let id_hash = hash_session_id(&g.target_id, &g.session_key);
+        let updated = conn
+            .execute(
+                "UPDATE mcp_sessions
+                    SET last_seen = ?1, expires_at = ?2, idle_ttl_ms = ?3
+                  WHERE id_hash = ?4 AND workspace_id = ?5 AND expires_at > ?1",
+                params![
+                    now,
+                    next_expires,
+                    SINGLE_SESSION_TTL_MS,
+                    id_hash,
+                    &g.target_id
+                ],
+            )
+            .map_err(db_err)?;
+        if updated == 0 {
+            continue;
+        }
+        conn.execute(
+            "UPDATE oauth_single_session_grants
+                SET last_refreshed_at = ?1, last_seen = ?1, expires_at = ?2
+              WHERE target_kind = 'workspace' AND target_id = ?3 AND grant_subject = ?4",
+            params![now, next_expires, &g.target_id, &g.grant_subject],
+        )
+        .map_err(db_err)?;
+        sync_remembered_consent_pin(
+            conn,
+            "workspace",
+            &g.target_id,
+            &g.client_id,
+            &g.session_key,
+            now,
+            next_expires,
+        )?;
+        refreshed += 1;
+    }
+
+    Ok(refreshed)
 }
 
 fn row_to_session(row: &rusqlite::Row) -> rusqlite::Result<McpSessionRecord> {
@@ -1064,5 +1676,234 @@ mod tests {
         assert!(claimed.is_some());
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn f28_single_session_24h_ttl_5h_refresh_and_rollover() {
+        let (_dir, db) = test_db();
+        let c = db.conn();
+        c.execute(
+            "INSERT INTO users (id, username, display_name, password_hash, created_at, updated_at) VALUES (1, 'admin', 'Admin', 'hash', 1, 1)",
+            [],
+        )
+        .unwrap();
+        let t0 = 10_000_000i64;
+        let subj = "user:1:dcr-cli-ss";
+        let client_id = "dcr-cli-ss";
+
+        // Seed a remembered consent with single_session = true to verify pin synchronization.
+        crate::auth::upsert_remembered_consent(
+            c,
+            &crate::auth::UpsertRememberedConsent {
+                target_kind: "workspace",
+                target_id: DEFAULT_WORKSPACE,
+                user_id: 1,
+                client_id,
+                redirect_uri: "https://client.example/cb",
+                resource: "https://mcp.example/mcp",
+                scopes: &["tools:read".to_string()],
+                single_session: true,
+                now: t0,
+            },
+        )
+        .unwrap();
+
+        // 1. Initial resolve mints a session with 24h TTL.
+        let r0 = resolve_workspace_single_session(
+            c,
+            DEFAULT_WORKSPACE,
+            subj,
+            client_id,
+            None,
+            "2025-11-25",
+            t0,
+        )
+        .unwrap();
+        assert!(r0.newly_issued);
+        assert!(!r0.rolled_over);
+        assert!(!r0.refreshed);
+        assert_eq!(r0.expires_at, t0 + SINGLE_SESSION_TTL_MS);
+        let sess0 = get_session(c, DEFAULT_WORKSPACE, &r0.session_key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(sess0.idle_ttl_ms, SINGLE_SESSION_TTL_MS);
+        assert_eq!(sess0.expires_at, t0 + SINGLE_SESSION_TTL_MS);
+        let rem0 = crate::auth::find_remembered_consent(
+            c,
+            "workspace",
+            DEFAULT_WORKSPACE,
+            client_id,
+            "https://client.example/cb",
+            "https://mcp.example/mcp",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            rem0.pinned_session_id.as_deref(),
+            Some(r0.session_key.as_str())
+        );
+        assert_eq!(rem0.session_expires_at, Some(t0 + SINGLE_SESSION_TTL_MS));
+
+        // 2. Access at +2h (< 5h) reuses same session WITHOUT extending expires_at/last_seen.
+        let t_2h = t0 + 2 * 60 * 60 * 1000;
+        let r1 = resolve_workspace_single_session(
+            c,
+            DEFAULT_WORKSPACE,
+            subj,
+            client_id,
+            None,
+            "2025-11-25",
+            t_2h,
+        )
+        .unwrap();
+        assert_eq!(r1.session_key, r0.session_key);
+        assert!(!r1.newly_issued);
+        assert!(!r1.refreshed);
+        assert_eq!(r1.last_seen, t0);
+        assert_eq!(r1.expires_at, t0 + SINGLE_SESSION_TTL_MS);
+
+        // 3. Access at +5h refreshes last_seen & extends expires_at to t_5h + 24h.
+        let t_5h = t0 + SINGLE_SESSION_REFRESH_INTERVAL_MS;
+        let r2 = resolve_workspace_single_session(
+            c,
+            DEFAULT_WORKSPACE,
+            subj,
+            client_id,
+            None,
+            "2025-11-25",
+            t_5h,
+        )
+        .unwrap();
+        assert_eq!(r2.session_key, r0.session_key);
+        assert!(!r2.newly_issued);
+        assert!(r2.refreshed);
+        assert_eq!(r2.last_refreshed_at, t_5h);
+        assert_eq!(r2.last_seen, t_5h);
+        assert_eq!(r2.expires_at, t_5h + SINGLE_SESSION_TTL_MS);
+        let sess2 = get_session(c, DEFAULT_WORKSPACE, &r0.session_key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(sess2.last_seen, t_5h);
+        assert_eq!(sess2.expires_at, t_5h + SINGLE_SESSION_TTL_MS);
+
+        // 4. Janitor at +10h WITHOUT active process does NOT refresh (avoids keeping disconnected garbage).
+        let t_10h = t_5h + SINGLE_SESSION_REFRESH_INTERVAL_MS;
+        let empty = HashSet::new();
+        assert_eq!(
+            refresh_due_active_single_sessions(c, t_10h, &empty).unwrap(),
+            0
+        );
+        assert_eq!(
+            get_session(c, DEFAULT_WORKSPACE, &r0.session_key)
+                .unwrap()
+                .unwrap()
+                .expires_at,
+            t_5h + SINGLE_SESSION_TTL_MS
+        );
+
+        // 5. Janitor at +10h WITH active runtime process DOES refresh every 5h!
+        let mut active_rt = HashSet::new();
+        active_rt.insert((DEFAULT_WORKSPACE.to_string(), r0.session_key.clone()));
+        assert_eq!(
+            refresh_due_active_single_sessions(c, t_10h, &active_rt).unwrap(),
+            1
+        );
+        let sess3 = get_session(c, DEFAULT_WORKSPACE, &r0.session_key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(sess3.last_seen, t_10h);
+        assert_eq!(sess3.expires_at, t_10h + SINGLE_SESSION_TTL_MS);
+
+        // 6. Janitor at +12h (< 5h since +10h) does NOT refresh again yet.
+        let t_12h = t_10h + 2 * 60 * 60 * 1000;
+        assert_eq!(
+            refresh_due_active_single_sessions(c, t_12h, &active_rt).unwrap(),
+            0
+        );
+
+        // 7. After > 24h without access or active process: old session is cleaned up & new 24h session is issued.
+        let t_after_24h = t_10h + SINGLE_SESSION_TTL_MS + 1_000;
+        let r_roll = resolve_workspace_single_session(
+            c,
+            DEFAULT_WORKSPACE,
+            subj,
+            client_id,
+            None,
+            "2025-11-25",
+            t_after_24h,
+        )
+        .unwrap();
+        assert!(r_roll.newly_issued);
+        assert!(r_roll.rolled_over);
+        assert_eq!(
+            r_roll.previous_session_key.as_deref(),
+            Some(r0.session_key.as_str())
+        );
+        assert_ne!(r_roll.session_key, r0.session_key);
+        assert_eq!(r_roll.expires_at, t_after_24h + SINGLE_SESSION_TTL_MS);
+
+        // Old session row was removed; new session row is active.
+        assert!(
+            get_session(c, DEFAULT_WORKSPACE, &r0.session_key)
+                .unwrap()
+                .is_none()
+        );
+        let sess_new = get_session(c, DEFAULT_WORKSPACE, &r_roll.session_key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(sess_new.expires_at, t_after_24h + SINGLE_SESSION_TTL_MS);
+
+        // Remembered consent pin updated to the new session.
+        let rem_after = crate::auth::find_remembered_consent(
+            c,
+            "workspace",
+            DEFAULT_WORKSPACE,
+            client_id,
+            "https://client.example/cb",
+            "https://mcp.example/mcp",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            rem_after.pinned_session_id.as_deref(),
+            Some(r_roll.session_key.as_str())
+        );
+        assert_eq!(
+            rem_after.session_expires_at,
+            Some(t_after_24h + SINGLE_SESSION_TTL_MS)
+        );
+    }
+
+    #[test]
+    fn f28_proxy_single_session_24h_ttl_5h_refresh_and_rollover() {
+        let (_dir, db) = test_db();
+        let c = db.conn();
+        let t0 = 20_000_000i64;
+        let px = "px-single-test";
+        let subj = "user:1:dcr-px-1";
+        let cid = "dcr-px-1";
+
+        let r0 = resolve_proxy_single_session(c, px, subj, cid, t0).unwrap();
+        assert!(r0.newly_issued);
+        assert!(!r0.rolled_over);
+        assert_eq!(r0.expires_at, t0 + SINGLE_SESSION_TTL_MS);
+
+        let r1 = resolve_proxy_single_session(c, px, subj, cid, t0 + 60_000).unwrap();
+        assert_eq!(r1.session_key, r0.session_key);
+        assert!(!r1.refreshed);
+        assert_eq!(r1.expires_at, t0 + SINGLE_SESSION_TTL_MS);
+
+        let t5 = t0 + SINGLE_SESSION_REFRESH_INTERVAL_MS;
+        let r2 = resolve_proxy_single_session(c, px, subj, cid, t5).unwrap();
+        assert_eq!(r2.session_key, r0.session_key);
+        assert!(r2.refreshed);
+        assert_eq!(r2.expires_at, t5 + SINGLE_SESSION_TTL_MS);
+
+        let t_exp = t5 + SINGLE_SESSION_TTL_MS + 1;
+        let r3 = resolve_proxy_single_session(c, px, subj, cid, t_exp).unwrap();
+        assert!(r3.newly_issued);
+        assert!(r3.rolled_over);
+        assert_ne!(r3.session_key, r0.session_key);
+        assert_eq!(r3.expires_at, t_exp + SINGLE_SESSION_TTL_MS);
     }
 }

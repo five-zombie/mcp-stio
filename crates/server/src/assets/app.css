@@ -253,8 +253,19 @@ svg {
   overflow-wrap: anywhere;
   word-break: break-word;
 }
-#consent-form {
+.consent-options {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+.consent-actions {
+  display: grid;
   grid-template-columns: 1fr 1fr;
+  gap: 10px;
 }
 
 /* App Shell */
@@ -1889,5 +1900,5 @@ input[readonly] {
 @media (max-width: 480px) {
   #consent-details { grid-template-columns: 1fr; gap: 4px; }
   #consent-details dt:not(:first-child) { margin-top: 6px; }
-  #consent-form { grid-template-columns: 1fr; }
+  .consent-actions { grid-template-columns: 1fr; }
 }
