@@ -20,23 +20,45 @@ Transport: **HTTP/streamable and HTTP+SSE** (`stdio` is not supported).
 
 Download the release archive for your platform from **GitHub Releases** (`five-zombie/mcp-stio`), verify the SHA-256 checksum, extract it, and run the `mcp-studio` binary:
 
-| Platform / Target | Release Archive | Binary |
+| Platform / Target | Release Artifact | Binary |
 | --- | --- | --- |
-| Linux (`x86_64`) | `mcp-studio-x86_64-unknown-linux-gnu.tar.gz` | `mcp-studio` |
-| macOS Apple Silicon (`arm64`) | `mcp-studio-aarch64-apple-darwin.tar.gz` | `mcp-studio` |
-| macOS Intel (`x86_64`) | `mcp-studio-x86_64-apple-darwin.tar.gz` | `mcp-studio` |
-| Windows (`x86_64`) | `mcp-studio-x86_64-pc-windows-msvc.zip` | `mcp-studio.exe` |
+| Ubuntu / Debian (`amd64` / `arm64`) | `mcp-studio_<ver>_amd64.deb`, `mcp-studio_<ver>_arm64.deb` | `/usr/bin/mcp-studio` |
+| Linux (`amd64` / `arm64`) | `mcp-studio-linux-amd64.tar.gz`, `mcp-studio-linux-arm64.tar.gz` | `mcp-studio` |
+| macOS (`arm64` / `amd64`) | `mcp-studio-macos-arm64.tar.gz`, `mcp-studio-macos-amd64.tar.gz` | `mcp-studio` |
+| Windows (`amd64`) | `mcp-studio-windows-amd64.exe`, `mcp-studio-windows-amd64.zip` | `mcp-studio.exe` |
 
 ```sh
-# 1. Verify checksum & extract (Linux / macOS)
-sha256sum -c SHA256SUMS.txt
-tar -xzf mcp-studio-x86_64-unknown-linux-gnu.tar.gz
+# Ubuntu / Debian (.deb)
+sudo apt install ./mcp-studio_<ver>_amd64.deb
 
-# 2. Run release binary
+# Optional: register & enable systemd --user autostart (see docs/operator-guide.md for headless linger & upgrades)
+mcp-studio --install-service --trusted-dir /path/to/your/projects
+
+# Or run from tarball archive (Linux / macOS)
+sha256sum -c SHA256SUMS.txt
+tar -xzf mcp-studio-linux-amd64.tar.gz
 ./mcp-studio --trusted-dir /path/to/your/projects
 ```
 
-### Option B — Build & Run Release from Source
+### Option B — Run via Container (`Dockerfile` / `compose.yaml` / Kubernetes)
+
+Multi-arch container images (`linux/amd64`, `linux/arm64`) are published to `ghcr.io/five-zombie/mcp-stio`:
+
+```sh
+# Run with Docker Compose or Podman Compose (binds 127.0.0.1:8787, non-root 10001:10001)
+docker compose up -d
+# or: podman compose up -d
+
+# Or build locally from source
+podman build -t mcp-studio:local .
+
+# Or deploy to Kubernetes (single-replica StatefulSet + ReadWriteOnce PVCs)
+kubectl apply -k deploy/k8s/
+```
+
+See [`docs/operator-guide.md`](./docs/operator-guide.md) for environment variables, custom domain (`--public-origin`), and `MCP_STUDIO_MASTER_KEY` secret setup.
+
+### Option C — Build & Run Release from Source
 
 Requires the **Rust stable** toolchain (pinned in `rust-toolchain.toml`):
 
@@ -52,7 +74,7 @@ cargo build --release --locked
   --log-level info
 ```
 
-### Option C — Debug / Development Mode from Source
+### Option D — Debug / Development Mode from Source
 
 Suitable when developing features or debugging with `debug` log level:
 
@@ -107,6 +129,9 @@ Configuration precedence order (right overrides left):
 | `--config <path>` | — | — | JSON configuration file path |
 | `--host <ip>` | `MCP_STUDIO_CONTROL_PLANE_HOST` | `127.0.0.1` | Control Plane Dashboard bind host |
 | `--port <n>` | `MCP_STUDIO_CONTROL_PLANE_PORT` | `8787` | Control Plane Dashboard bind port |
+| `--tls-mode <mode>` | `MCP_STUDIO_TLS_MODE` | `off` | Control Plane TLS mode (`off`, `file`, `behind_proxy`) |
+| `--trusted-proxy-cidr <c>` | `MCP_STUDIO_CONTROL_PLANE_TRUSTED_PROXY_CIDRS` | `[]` | Trusted reverse-proxy/tunnel CIDR for `X-Forwarded-Proto: https` |
+| `--public-origin <url>` | `MCP_STUDIO_CONTROL_PLANE_PUBLIC_ORIGIN` | — | Public dashboard origin (`https://studio.example.com`) for `Host`/`Origin` validation and OAuth redirects |
 | `--data-dir <path>` | `MCP_STUDIO_DATA_DIR` | `~/.local/share/mcp-studio` | Directory for SQLite DB, pre-migration backups, buffer journal, `master.key`, and `logs/<workspace_id>.jsonl` |
 | `--trusted-dir <path>` | — | `[]` | Trusted project directory allowed for mutations (repeatable; *deny by default*) |
 | `--log-level <level>` | `MCP_STUDIO_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `err` |
@@ -116,6 +141,11 @@ Configuration precedence order (right overrides left):
 | — | `MCP_STUDIO_MCP_TIMEOUT_MS` | `60000` | MCP tool execution timeout (ms) |
 | — | `MCP_STUDIO_MAX_BODY_BYTES` | `1048576` | Maximum inbound HTTP body size (bytes) |
 | — | `MCP_STUDIO_MASTER_KEY` | `<data-dir>/master.key` | AEAD master key (64 hex chars / 32 bytes) |
+
+### Changing Port & Custom Dashboard Domain (`cloudflared` / Reverse Proxy)
+
+- **Change Control Plane port (default `http://localhost:8787`):** pass `--port <n>` (or `MCP_STUDIO_CONTROL_PLANE_PORT=<n>`). When using `systemd --user`, re-run `mcp-studio --install-service --port <n> --trusted-dir /path/to/projects` to update and restart the service.
+- **Expose Dashboard via `cloudflared` tunnel or Nginx/Caddy:** set `--tls-mode behind_proxy`, `--trusted-proxy-cidr 127.0.0.1/32`, and `--public-origin https://studio.example.com` so `Host`/`Origin` checks, `Secure` cookies, and HSTS work behind the tunnel or proxy (full `cloudflared`, Caddy, and Nginx configs are in [`docs/operator-guide.md`](./docs/operator-guide.md)).
 
 ---
 

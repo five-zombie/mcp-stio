@@ -1,0 +1,44 @@
+services:
+  mcp-studio:
+    image: ${MCP_STUDIO_IMAGE:-ghcr.io/five-zombie/mcp-stio:latest}
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: mcp-studio
+    restart: unless-stopped
+    ports:
+      # Loopback by default so the control plane is never exposed unintentionally.
+      - "127.0.0.1:${MCP_STUDIO_PORT:-8787}:8787"
+      # Expose additional workspace listener ports if needed, e.g.:
+      # - "127.0.0.1:9100-9110:9100-9110"
+    environment:
+      MCP_STUDIO_CONTROL_PLANE_HOST: "0.0.0.0"
+      MCP_STUDIO_CONTROL_PLANE_PORT: "8787"
+      MCP_STUDIO_DATA_DIR: "/var/lib/mcp-studio"
+      MCP_STUDIO_TRUSTED_DIRS: "/projects"
+      MCP_STUDIO_LOG_LEVEL: "${MCP_STUDIO_LOG_LEVEL:-info}"
+      MCP_STUDIO_TLS_MODE: "${MCP_STUDIO_TLS_MODE:-off}"
+      MCP_STUDIO_CONTROL_PLANE_PUBLIC_ORIGIN: "${MCP_STUDIO_CONTROL_PLANE_PUBLIC_ORIGIN:-}"
+      MCP_STUDIO_CONTROL_PLANE_TRUSTED_PROXY_CIDRS: "${MCP_STUDIO_CONTROL_PLANE_TRUSTED_PROXY_CIDRS:-}"
+      MCP_STUDIO_MASTER_KEY: "${MCP_STUDIO_MASTER_KEY:-}"
+      MCP_STUDIO_REPLAY_POLICY: "${MCP_STUDIO_REPLAY_POLICY:-none}"
+      MALLOC_ARENA_MAX: "2"
+      MALLOC_TRIM_THRESHOLD_: "131072"
+    volumes:
+      - mcp-studio-data:/var/lib/mcp-studio
+      - mcp-studio-projects:/projects
+      # Or bind-mount a host workspace directory (ensure UID 10001 read/write access):
+      # - /path/to/your/projects:/projects
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    pids_limit: 256
+
+volumes:
+  mcp-studio-data:
+  mcp-studio-projects:

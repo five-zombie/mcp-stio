@@ -12,11 +12,49 @@ MCP Studio is compiled as a native Rust **single binary** with no Node.js runtim
    ```sh
    sudo apt install ./mcp-studio_<ver>_amd64.deb
    ```
+   > **Autostart on reboot:** Installing the `.deb` only installs `/usr/bin/mcp-studio` and does **not** register or start a `systemd` service automatically. To run `mcp-studio` automatically in the background via `systemd --user` (`~/.config/systemd/user/mcp-studio.service`), run:
+   > ```sh
+   > mcp-studio --install-service --trusted-dir /path/to/projects
+   > ```
+   > On desktop systems, the service starts automatically when you log in after a reboot. On headless servers/VPS where it must start on boot without a login session, enable linger once:
+   > ```sh
+   > sudo loginctl enable-linger "$USER"
+   > ```
+   > Remove the user service anytime with `mcp-studio --uninstall-service`.
 2. **Cross-OS archives:** download the archive for your OS/architecture (`mcp-studio-linux-amd64.tar.gz`, `mcp-studio-linux-arm64.tar.gz`, `mcp-studio-macos-arm64.tar.gz`, `mcp-studio-macos-amd64.tar.gz`, `mcp-studio-windows-amd64.exe`, or `mcp-studio-windows-amd64.zip`), verify checksums with `sha256sum -c SHA256SUMS.txt`, extract, and run:
 
 ```sh
 ./mcp-studio --trusted-dir /path/to/projects
 ```
+
+### Container & Kubernetes Deployment (`Dockerfile`, `compose.yaml`, `deploy/k8s/`)
+
+Prebuilt multi-arch images (`linux/amd64`, `linux/arm64`) are published to GitHub Container Registry at `ghcr.io/five-zombie/mcp-stio` on every release and prerelease tag.
+
+1. **Docker Compose / Podman Compose (`compose.yaml`):**
+   ```sh
+   # Pull prebuilt image from GHCR and start in the background (binds 127.0.0.1:8787)
+   docker compose up -d
+   # or with Podman:
+   podman compose up -d
+
+   # Or build locally from Dockerfile
+   podman build -t mcp-studio:local .
+   ```
+   - Persistent state (`/var/lib/mcp-studio`) and workspaces (`/projects`) run under non-root UID/GID `10001:10001` with a read-only root filesystem, `tini` as PID 1, `MALLOC_ARENA_MAX=2`, and cgroup v2 memory limits respected automatically by the Adaptive Resource Governor (`F29`).
+   - Check first-run setup token in `docker logs mcp-studio` (or `podman logs mcp-studio`).
+
+2. **Kubernetes (`deploy/k8s/`):**
+   ```sh
+   # Optional: create secret for an explicit 64-hex-char MCP_STUDIO_MASTER_KEY
+   cp deploy/k8s/secret.example.yaml /tmp/mcp-studio-secret.yaml
+   kubectl apply -f /tmp/mcp-studio-secret.yaml
+
+   # Deploy Namespace, ConfigMap, single-replica StatefulSet (ReadWriteOnce PVCs), and ClusterIP Service
+   kubectl apply -k deploy/k8s/
+   ```
+   - `StatefulSet` is pinned to `replicas: 1` because SQLite WAL on `ReadWriteOnce` volumes requires a single writer.
+   - Liveness and readiness probes target `GET /healthz` and `GET /readyz` on port `8787`.
 
 ### Build Release from Source
 
@@ -44,12 +82,41 @@ default → JSON file (--config) → environment variable → CLI flag
 | `--host` / `--port` | `MCP_STUDIO_CONTROL_PLANE_HOST` / `MCP_STUDIO_CONTROL_PLANE_PORT` | `127.0.0.1:8787` | Dashboard & Control Plane |
 | `--tls-mode` | `MCP_STUDIO_TLS_MODE` | `off` | Control Plane TLS mode: `off`, `file` (`rustls`), or `behind_proxy` |
 | `--tls-cert` / `--tls-key` | `MCP_STUDIO_TLS_CERT_FILE` / `MCP_STUDIO_TLS_KEY_FILE` | — | PEM certificate chain and private key paths (required when `--tls-mode file`) |
+| `--public-origin` | `MCP_STUDIO_CONTROL_PLANE_PUBLIC_ORIGIN` | — | Public dashboard origin (`http(s)://host[:port]`) allowed by `Host`/`Origin` guards and OAuth consent redirects |
+| `--trusted-proxy-cidr` | `MCP_STUDIO_CONTROL_PLANE_TRUSTED_PROXY_CIDRS` | `[]` | Trusted reverse-proxy/tunnel CIDRs (repeatable; comma-separated in env) for `X-Forwarded-Proto: https` |
 | `--data-dir` | `MCP_STUDIO_DATA_DIR` | `~/.local/share/mcp-studio` | Location of SQLite, backups, buffer journal, master key, and per-workspace JSONL logs (`logs/<workspace_id>.jsonl`) |
 | `--trusted-dir` | — | `[]` | Trusted project root directory for mutations (can be repeated; deny by default) |
 | `--log-level` | `MCP_STUDIO_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `err` |
 | `--symbol-info-budget` | — | `8192` | Max symbol query payload budget in bytes |
 | `--max-tool-answer-chars` | — | `32768` | Max characters per MCP tool answer |
 | `--line-ending` | — | `native` | Line-ending normalization when publishing files (`native`, `lf`, `crlf`) |
+
+### Changing the Control Plane Port (`.deb` / Binary)
+
+By default, the Control Plane listens on `http://127.0.0.1:8787` (`http://localhost:8787`). Workspace MCP listener ports are configured separately per workspace in the Dashboard or `/api/v1/workspaces`.
+
+- **Using `systemd --user` (`--install-service`):** re-run `--install-service` with `--port` and all existing flags (such as `--trusted-dir`) so `ExecStart` in `~/.config/systemd/user/mcp-studio.service` is updated and restarted:
+  ```sh
+  mcp-studio --install-service --port 9000 --trusted-dir /path/to/projects
+  ```
+- **Using an environment variable:**
+  ```sh
+  MCP_STUDIO_CONTROL_PLANE_PORT=9000 mcp-studio --trusted-dir /path/to/projects
+  ```
+- **Using `--config` JSON or CLI `--port`:**
+  ```json
+  {
+    "control_plane": {
+      "host": "127.0.0.1",
+      "port": 9000
+    }
+  }
+  ```
+  ```sh
+  mcp-studio --config ~/.config/mcp-studio/config.json
+  # or override directly via CLI:
+  mcp-studio --port 9000
+  ```
 
 ## 3. First-Run Setup & Operator Account
 
@@ -114,9 +181,36 @@ MCP Studio serves HTTPS directly using `rustls` (no OpenSSL dependency). When `t
 }
 ```
 
+### Exposing the Dashboard via Cloudflare Tunnel (`cloudflared`)
+
+The Dashboard `Host` and `Origin` security guard rejects unknown domains (`403 invalid_host` / `403 invalid_origin`) unless `control_plane.public_origin` (`--public-origin`) is configured. Because the in-Dashboard tunnel manager targets individual **workspace MCP listeners**, expose the Control Plane Dashboard (`127.0.0.1:8787`) at the service/CLI level:
+
+1. **Start `mcp-studio` with `behind_proxy`, trusted loopback CIDR, and `--public-origin`:**
+   ```sh
+   mcp-studio --install-service      --host 127.0.0.1 --port 8787      --tls-mode behind_proxy      --trusted-proxy-cidr 127.0.0.1/32      --trusted-proxy-cidr ::1/128      --public-origin https://studio.example.com      --trusted-dir /path/to/projects
+   ```
+2. **Route the domain in `cloudflared` to `http://127.0.0.1:8787`:**
+   - **Cloudflare Zero Trust Dashboard:** **Networks → Tunnels → Public Hostname → Add a public hostname** → Domain `studio.example.com`, Service `HTTP`, URL `127.0.0.1:8787`.
+   - **Or local `/etc/cloudflared/config.yml`:**
+     ```yaml
+     tunnel: <TUNNEL_UUID>
+     credentials-file: /etc/cloudflared/<TUNNEL_UUID>.json
+
+     ingress:
+       - hostname: studio.example.com
+         service: http://127.0.0.1:8787
+       - service: http_status:404
+     ```
+     Create the DNS CNAME (`cloudflared tunnel route dns <TUNNEL_NAME> studio.example.com`) and restart `cloudflared`.
+   - *(Recommended)* Protect `studio.example.com` with a **Cloudflare Access** application policy as an extra edge authentication layer. If Dashboard OAuth login is enabled, register `<public_origin>/api/v1/auth/oauth/callback` as the redirect URI.
+
 ### Production Reverse Proxy with Automatic ACME
 
-When terminating TLS at a reverse proxy, set `"tls": { "mode": "behind_proxy" }` and add the proxy IP to `control_plane.trusted_proxy_cidrs` (for example `["127.0.0.1/32"]`) so `X-Forwarded-Proto: https` enables HSTS and `Secure` cookies without allowing header spoofing.
+When terminating TLS at a reverse proxy (Caddy, Nginx, Traefik), set `"tls": { "mode": "behind_proxy" }`, configure `"public_origin": "https://studio.example.com"` (or `--public-origin`), and add only the proxy IP/CIDR to `control_plane.trusted_proxy_cidrs` (for example `["127.0.0.1/32"]`) so `X-Forwarded-Proto: https` enables HSTS and `Secure` cookies without allowing header spoofing:
+
+```sh
+mcp-studio --install-service   --host 127.0.0.1 --port 8787   --tls-mode behind_proxy   --trusted-proxy-cidr 127.0.0.1/32   --public-origin https://studio.example.com   --trusted-dir /path/to/projects
+```
 
 #### Caddy (Automatic ACME / Let's Encrypt)
 
@@ -181,6 +275,7 @@ server {
 - **Ubuntu / Debian (`.deb` & `tar.gz`):** packages standard Debian archives `mcp-studio_<ver>_amd64.deb` and `mcp-studio_<ver>_arm64.deb` via `dpkg-deb`, plus `mcp-studio-linux-amd64.tar.gz` and `mcp-studio-linux-arm64.tar.gz`.
 - **macOS (`tar.gz`):** builds `mcp-studio-macos-arm64.tar.gz` and `mcp-studio-macos-amd64.tar.gz`.
 - **Windows (`.exe` & `.zip`):** builds standalone `mcp-studio-windows-amd64.exe` alongside the portable `mcp-studio-windows-amd64.zip` bundle.
+- **Container Image (`ghcr.io/five-zombie/mcp-stio`):** builds and pushes multi-arch `linux/amd64` + `linux/arm64` OCI images to GHCR (`<tag>` + `latest` on `cd-release.yml`; `<tag>` only on `cd-prerelease.yml`).
 
 ### Encrypted Cross-Machine State Replication (`T-21.2`)
 - Synchronize non-secret workspace configurations, built-in template metadata, and project/global Markdown memories (`FR-10`) across machines using an AEAD-encrypted (`XChaCha20-Poly1305` + `Argon2id` KDF) `ReplicationEnvelope`. Local `master.key`, workspace secrets/tokens, and machine-local `project_dir` paths are **never** included.
@@ -202,9 +297,10 @@ server {
 
 ### Upgrade Procedure
 1. Stop the old `mcp-studio` process gracefully (`SIGINT` / `SIGTERM`).
-2. Replace the binary with the new version.
-3. Run the new binary — the migration runner is forward-only & idempotent and automatically creates a pre-migration backup.
-4. Check `mcp-studio --status` and `/healthz`.
+2. Replace the binary with the new version (or install the new `.deb` via `sudo apt install ./mcp-studio_<ver>_<arch>.deb`).
+3. If you use `--install-service`, re-run `mcp-studio --install-service ...` with your flags after upgrading `.deb` — `--install-service` runs a copy at `~/.local/bin/mcp-studio`, so re-running updates that copy atomically and restarts `mcp-studio.service`.
+4. Run/verify the new binary — the migration runner is forward-only & idempotent and automatically creates a pre-migration backup.
+5. Check `mcp-studio --status` and `/healthz`.
 
 ### Common Issues
 - **`master key file permissions too permissive`:** run `chmod 600 <data_dir>/master.key`.
