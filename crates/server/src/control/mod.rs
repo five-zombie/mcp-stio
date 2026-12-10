@@ -150,6 +150,12 @@ pub struct ControlState {
     pub proxy_hub: crate::proxy_hub::ProxyHubSupervisor,
     pub webhooks: crate::observability::WebhookDispatcher,
     pub live_subscribers: Mutex<Vec<tokio::sync::mpsc::Sender<(String, String)>>>,
+    pub live_workspaces_cache: Mutex<
+        Option<(
+            i64,
+            Vec<mcp_studio_storage::workspaces::WorkspaceStatusSummary>,
+        )>,
+    >,
     pub request_traces: crate::logging::HttpTraceStore,
     pub logger: Arc<Logger>,
 }
@@ -239,6 +245,7 @@ impl ControlState {
             proxy_hub: crate::proxy_hub::ProxyHubSupervisor::default(),
             webhooks: crate::observability::WebhookDispatcher::default(),
             live_subscribers: Mutex::new(Vec::new()),
+            live_workspaces_cache: Mutex::new(None),
             request_traces: crate::logging::HttpTraceStore::default(),
             logger,
         }
@@ -251,6 +258,13 @@ impl ControlState {
         subs.retain(|s| !s.is_closed());
         subs.push(tx);
         rx
+    }
+
+    /// True when at least one active SSE dashboard subscriber is connected.
+    pub fn has_live_subscribers(&self) -> bool {
+        let mut subs = mcp_studio_core::lock(&self.live_subscribers);
+        subs.retain(|tx| !tx.is_closed());
+        !subs.is_empty()
     }
 
     /// Publish an SSE event to all active dashboard subscribers (non-blocking, bounded).

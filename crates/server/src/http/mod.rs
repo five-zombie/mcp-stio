@@ -26,6 +26,7 @@ mod trace;
 pub(crate) use helpers::resource_base;
 use helpers::*;
 use mcp_post::mcp_post_for;
+pub(crate) use trace::redact_large_json_preview;
 use trace::trace_mcp_http;
 
 pub struct AppState {
@@ -73,7 +74,9 @@ pub fn build_state(
         .runtime
         .commands
         .set_status_hook(Arc::new(move |snap| {
-            if let Some(st) = weak_cmd.upgrade() {
+            if let Some(st) = weak_cmd.upgrade()
+                && st.control.has_live_subscribers()
+            {
                 let payload = serde_json::json!({
                     "workspace_id": snap.workspace_id,
                     "alias": snap.alias,
@@ -85,7 +88,9 @@ pub fn build_state(
         }));
     let weak = Arc::downgrade(&state);
     logger.set_workspace_log_hook(Arc::new(move |ws_id, entry| {
-        if let Some(st) = weak.upgrade() {
+        if let Some(st) = weak.upgrade()
+            && st.control.has_live_subscribers()
+        {
             let fields: serde_json::Map<String, serde_json::Value> = entry
                 .fields
                 .iter()

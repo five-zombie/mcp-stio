@@ -3217,3 +3217,42 @@ async fn f28_http_oauth_single_session_24h_ttl_5h_refresh_and_rollover() {
         );
     }
 }
+
+#[test]
+fn trace_large_json_preview_redacts_sensitive_keys() {
+    let raw = r#"{"ok":true,"access_token":"super-secret-jwt","nested":{"api_key":"k123","safe":"hello"},"recovery_codes":["r1","r2"],"secret_config":{"inner":"v","arr":[1,{"brace":"}[]"}]},"totp_code":123456,"token_active":true,"empty_token":null,"tail":"kept"}"#;
+    let redacted = redact_large_json_preview(raw);
+    for leaked in ["super-secret-jwt", "k123", "r1", "r2", "inner", "123456"] {
+        assert!(
+            !redacted.contains(leaked),
+            "leaked '{leaked}' in {redacted}"
+        );
+    }
+    let parsed: serde_json::Value =
+        serde_json::from_str(&redacted).expect("redacted JSON remains valid JSON");
+    assert_eq!(parsed["ok"], true);
+    assert_eq!(parsed["access_token"], "[REDACTED]");
+    assert_eq!(parsed["nested"]["api_key"], "[REDACTED]");
+    assert_eq!(parsed["nested"]["safe"], "hello");
+    assert_eq!(parsed["recovery_codes"], "[REDACTED]");
+    assert_eq!(parsed["secret_config"], "[REDACTED]");
+    assert_eq!(parsed["totp_code"], "[REDACTED]");
+    assert_eq!(parsed["token_active"], "[REDACTED]");
+    assert_eq!(parsed["empty_token"], "[REDACTED]");
+    assert_eq!(parsed["tail"], "kept");
+
+    // Truncated sensitive values (string, object, array, number) at preview boundary are also redacted.
+    for (truncated, secret) in [
+        (r#"{"ok":true,"password":"cut-mid-sec"#, "cut-mid-sec"),
+        (r#"{"ok":true,"secret_obj":{"a":"hidden-val"#, "hidden-val"),
+        (r#"{"ok":true,"recovery_codes":["code-999"#, "code-999"),
+        (r#"{"ok":true,"otp":9876"#, "9876"),
+    ] {
+        let out = redact_large_json_preview(truncated);
+        assert!(!out.contains(secret), "leaked '{secret}' in {out}");
+        assert!(
+            out.ends_with("\"[REDACTED]\""),
+            "expected redacted tail, got {out}"
+        );
+    }
+}

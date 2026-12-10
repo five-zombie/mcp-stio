@@ -51,6 +51,8 @@ use mcp_studio_storage::workspaces;
 
 const MAX_PROXY_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_TRACE_BODY_PREVIEW: usize = 32 * 1024;
+const MAX_TRACE_JSON_PARSE_BYTES: usize = 128 * 1024;
+const MAX_TRACE_RAW_DEFERRED_BYTES: usize = MAX_TRACE_JSON_PARSE_BYTES + 1;
 const SSE_CHUNK_SIZE: usize = 4096;
 
 /// Key prefix used when storing proxy request traces in `ControlState::request_traces`.
@@ -1916,6 +1918,15 @@ fn preview_body(bytes: &[u8]) -> (String, bool) {
     if bytes.is_empty() {
         return (String::new(), false);
     }
+    if bytes.len() > MAX_TRACE_JSON_PARSE_BYTES {
+        let prefix =
+            String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_TRACE_BODY_PREVIEW + 64)]);
+        let mut end = prefix.len().min(MAX_TRACE_BODY_PREVIEW);
+        while end > 0 && !prefix.is_char_boundary(end) {
+            end -= 1;
+        }
+        return (crate::http::redact_large_json_preview(&prefix[..end]), true);
+    }
     let rendered = if let Ok(mut v) = serde_json::from_slice::<Value>(bytes) {
         crate::observability::redact_json_value(&mut v);
         serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
@@ -1960,28 +1971,40 @@ fn record_proxy_trace(
         .iter()
         .map(|(k, v)| (k.clone(), mask_header_value(k, v)))
         .collect();
-    let (request_body, request_body_truncated) = preview_body(req_body);
-    let (response_body, response_body_truncated) = preview_body(resp_body);
+    let id = state.control.request_traces.next_id();
+    let key = trace_key(proxy_id);
+    let key_for_build = key.clone();
+    let method_owned = method.to_string();
+    let path_owned = path.to_string();
+    let query_owned = query.map(str::to_string);
+    let req_body_bytes = req_body.len();
+    let resp_body_bytes = resp_body.len();
+    let req_raw = req_body[..req_body.len().min(MAX_TRACE_RAW_DEFERRED_BYTES)].to_vec();
+    let resp_raw = resp_body[..resp_body.len().min(MAX_TRACE_RAW_DEFERRED_BYTES)].to_vec();
 
-    state.control.request_traces.record(HttpTraceEntry {
-        id: state.control.request_traces.next_id(),
-        ts: ts_ms.to_string(),
-        ts_ms,
-        workspace_id: trace_key(proxy_id),
-        method: method.to_string(),
-        path: path.to_string(),
-        query: query.map(str::to_string),
-        rpc_method: None,
-        status,
-        duration_ms,
-        request_headers: masked_req,
-        request_body,
-        request_body_bytes: req_body.len(),
-        request_body_truncated,
-        response_headers: masked_resp,
-        response_body,
-        response_body_bytes: resp_body.len(),
-        response_body_truncated,
+    state.control.request_traces.record_deferred(key, move || {
+        let (request_body, req_cut) = preview_body(&req_raw);
+        let (response_body, resp_cut) = preview_body(&resp_raw);
+        HttpTraceEntry {
+            id,
+            ts: ts_ms.to_string(),
+            ts_ms,
+            workspace_id: key_for_build,
+            method: method_owned,
+            path: path_owned,
+            query: query_owned,
+            rpc_method: None,
+            status,
+            duration_ms,
+            request_headers: masked_req,
+            request_body,
+            request_body_bytes: req_body_bytes,
+            request_body_truncated: req_cut || req_body_bytes > req_raw.len(),
+            response_headers: masked_resp,
+            response_body,
+            response_body_bytes: resp_body_bytes,
+            response_body_truncated: resp_cut || resp_body_bytes > resp_raw.len(),
+        }
     });
 }
 

@@ -78,6 +78,12 @@ grep -rnE '\.knowledges|https?://|127\.0\.0\.1|localhost' crates/*/src --include
 - **Hardcoding is prohibited** in production code (paths such as `.knowledges`, URLs, domains, hosts, ports, credentials, magic limits/timeouts, or environment-specific strings) **unless there is an acceptable, documented reason** (e.g., protocol-mandated constants, RFC/spec literals, or explicitly documented fallback defaults backed by configuration/SQLite).
 - Any hardcoded value found during an audit without an acceptable reason must be refactored into configuration, workspace/DB settings, or a named protocol constant — or escalated to the user for explicit approval.
 
+### 2.3 Optimization & Non-Degrading Performance Policy
+
+- **Non-degrading improvement:** Optimizations are expected and must demonstrably improve efficiency (CPU, memory, latency, lock contention, or I/O) without degrading performance, capability, correctness, or security invariants.
+- **Best-path verification:** Confirm that better architectural/algorithmic alternatives were evaluated (e.g., ring buffers, SQL `JOIN` vs. N+1, event-driven wakeups, subscriber-gated lazy work, reduced lock scope) rather than accepting lossy shortcuts.
+- **Full parity & test coverage:** Fast paths must preserve identical security/redaction/validation guarantees and be backed by deterministic tests preventing performance or functional regressions.
+
 ## 3. Security (semi-automatic)
 
 ```sh

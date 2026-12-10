@@ -33,6 +33,10 @@ pub const MIN_WAIT_MS: u64 = 50;
 pub const MAX_WAIT_MS: u64 = 30_000;
 pub const HEARTBEAT_INTERVAL_MS: i64 = 2_000;
 const MAX_NOTICES_PER_AGENT: usize = 64;
+const JOB_PIPE_READ_CHUNK_BYTES: usize = 8 * 1024;
+const JOB_WAIT_POLL_FAST_MS: u64 = 40;
+const JOB_WAIT_POLL_STEADY_MS: u64 = 100;
+const JOB_WAIT_FAST_WINDOW_MS: i64 = 2_000;
 
 /// Sensitive environment variables that are ALWAYS stripped from background child processes.
 const STRIPPED_ENV_VARS: &[&str] = &[
@@ -509,7 +513,10 @@ fn run_command_worker(
     };
 
     // Read stdout & stderr on separate threads so the pipe does not deadlock on large output.
-    let out_buf = Arc::new(Mutex::new((Vec::<u8>::new(), false)));
+    let out_buf = Arc::new(Mutex::new((
+        VecDeque::<u8>::with_capacity(JOB_PIPE_READ_CHUNK_BYTES),
+        false,
+    )));
     let out_reader = child.stdout.take().map(|r| {
         let buf = Arc::clone(&out_buf);
         std::thread::spawn(move || drain_capped(r, &buf))
@@ -562,7 +569,12 @@ fn run_command_worker(
                     mgr.record_heartbeat(&job_id, now);
                     last_hb = now;
                 }
-                std::thread::sleep(Duration::from_millis(40));
+                let poll_ms = if now.saturating_sub(started) < JOB_WAIT_FAST_WINDOW_MS {
+                    JOB_WAIT_POLL_FAST_MS
+                } else {
+                    JOB_WAIT_POLL_STEADY_MS
+                };
+                std::thread::sleep(Duration::from_millis(poll_ms));
             }
             Err(e) => {
                 // Best-effort kill & reap after try_wait error; error status is recorded below.
@@ -592,7 +604,11 @@ fn run_command_worker(
 
     let (tail, truncated) = {
         let g = crate::lock(&out_buf);
-        (g.0.clone(), g.1)
+        let (a, b) = g.0.as_slices();
+        let mut out = Vec::with_capacity(a.len() + b.len());
+        out.extend_from_slice(a);
+        out.extend_from_slice(b);
+        (out, g.1)
     };
     mgr.finish_job(
         &job_id,
@@ -605,19 +621,26 @@ fn run_command_worker(
     );
 }
 
-fn drain_capped<R: Read>(mut reader: R, target: &Mutex<(Vec<u8>, bool)>) {
-    let mut chunk = [0u8; 2048];
+fn drain_capped<R: Read>(mut reader: R, target: &Mutex<(VecDeque<u8>, bool)>) {
+    let mut chunk = [0u8; JOB_PIPE_READ_CHUNK_BYTES];
     loop {
         match reader.read(&mut chunk) {
             Ok(0) | Err(_) => break,
             Ok(n) => {
                 let mut g = crate::lock(target);
                 let (buf, truncated) = &mut *g;
-                buf.extend_from_slice(&chunk[..n]);
-                if buf.len() > MAX_OUTPUT_TAIL_BYTES {
-                    let excess = buf.len() - MAX_OUTPUT_TAIL_BYTES;
-                    buf.drain(..excess);
+                let data = &chunk[..n];
+                if data.len() >= MAX_OUTPUT_TAIL_BYTES {
+                    buf.clear();
+                    buf.extend(&data[data.len() - MAX_OUTPUT_TAIL_BYTES..]);
                     *truncated = true;
+                } else {
+                    let overflow = (buf.len() + data.len()).saturating_sub(MAX_OUTPUT_TAIL_BYTES);
+                    if overflow > 0 {
+                        drop(buf.drain(..overflow));
+                        *truncated = true;
+                    }
+                    buf.extend(data);
                 }
             }
         }
@@ -706,5 +729,25 @@ mod tests {
         let notices = mgr.take_notices("ws-1", "agent-b");
         assert_eq!(notices.len(), 1);
         assert_eq!(notices[0].status, JobStatus::Cancelled);
+    }
+
+    #[test]
+    fn ring_buffer_drain_capped_retains_tail_and_marks_truncated() {
+        let mut payload = vec![b'x'; MAX_OUTPUT_TAIL_BYTES + 9_001];
+        let marker = b"JOB-TAIL-OK";
+        let tail_start = payload.len() - marker.len();
+        payload[tail_start..].copy_from_slice(marker);
+
+        let target = Mutex::new((VecDeque::<u8>::new(), false));
+        drain_capped(std::io::Cursor::new(payload), &target);
+
+        let g = crate::lock(&target);
+        assert!(g.1);
+        assert_eq!(g.0.len(), MAX_OUTPUT_TAIL_BYTES);
+        let (a, b) = g.0.as_slices();
+        let mut out = Vec::with_capacity(a.len() + b.len());
+        out.extend_from_slice(a);
+        out.extend_from_slice(b);
+        assert!(out.ends_with(marker));
     }
 }

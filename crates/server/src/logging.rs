@@ -96,11 +96,63 @@ pub struct HttpTraceEntry {
     pub response_body_truncated: bool,
 }
 
+type TraceBuilder = Box<dyn FnOnce() -> HttpTraceEntry + Send>;
+
+enum StoredTrace {
+    Ready(Box<HttpTraceEntry>),
+    Deferred(TraceBuilder),
+}
+
+impl StoredTrace {
+    fn materialize_clone(&mut self) -> HttpTraceEntry {
+        match self {
+            StoredTrace::Ready(entry) => (**entry).clone(),
+            StoredTrace::Deferred(_) => {
+                let empty = StoredTrace::Ready(Box::new(HttpTraceEntry {
+                    id: 0,
+                    ts: String::new(),
+                    ts_ms: 0,
+                    workspace_id: String::new(),
+                    method: String::new(),
+                    path: String::new(),
+                    query: None,
+                    rpc_method: None,
+                    status: 0,
+                    duration_ms: 0,
+                    request_headers: Vec::new(),
+                    request_body: String::new(),
+                    request_body_bytes: 0,
+                    request_body_truncated: false,
+                    response_headers: Vec::new(),
+                    response_body: String::new(),
+                    response_body_bytes: 0,
+                    response_body_truncated: false,
+                }));
+                match std::mem::replace(self, empty) {
+                    StoredTrace::Deferred(build) => {
+                        let built = build();
+                        *self = StoredTrace::Ready(Box::new(built.clone()));
+                        built
+                    }
+                    StoredTrace::Ready(entry) => {
+                        let cloned = (*entry).clone();
+                        *self = StoredTrace::Ready(entry);
+                        cloned
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Thread-safe per-workspace HTTP trace ring buffer (max 20 newest per workspace).
+/// Supports deferred materialization so JSON parsing, redaction, and pretty-printing
+/// are skipped on the hot path whenever no SSE listener is attached and dropped for
+/// evicted entries that are never inspected.
 #[derive(Default)]
 pub struct HttpTraceStore {
     next_id: AtomicU64,
-    by_workspace: Mutex<HashMap<String, VecDeque<HttpTraceEntry>>>,
+    by_workspace: Mutex<HashMap<String, VecDeque<StoredTrace>>>,
 }
 
 impl HttpTraceStore {
@@ -116,14 +168,33 @@ impl HttpTraceStore {
         while ring.len() >= MAX_WORKSPACE_REQUEST_TRACES {
             ring.pop_front();
         }
-        ring.push_back(entry);
+        ring.push_back(StoredTrace::Ready(Box::new(entry)));
+    }
+
+    pub fn record_deferred<F>(&self, workspace_id: String, build: F)
+    where
+        F: FnOnce() -> HttpTraceEntry + Send + 'static,
+    {
+        let mut map = mcp_studio_core::lock(&self.by_workspace);
+        let ring = map
+            .entry(workspace_id)
+            .or_insert_with(|| VecDeque::with_capacity(MAX_WORKSPACE_REQUEST_TRACES));
+        while ring.len() >= MAX_WORKSPACE_REQUEST_TRACES {
+            ring.pop_front();
+        }
+        ring.push_back(StoredTrace::Deferred(Box::new(build)));
     }
 
     /// Return up to `MAX_WORKSPACE_REQUEST_TRACES` latest traces (newest first).
     pub fn recent(&self, workspace_id: &str) -> Vec<HttpTraceEntry> {
-        let map = mcp_studio_core::lock(&self.by_workspace);
-        map.get(workspace_id)
-            .map(|ring| ring.iter().rev().cloned().collect())
+        let mut map = mcp_studio_core::lock(&self.by_workspace);
+        map.get_mut(workspace_id)
+            .map(|ring| {
+                ring.iter_mut()
+                    .rev()
+                    .map(StoredTrace::materialize_clone)
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -545,5 +616,60 @@ mod tests {
         let lg = Logger::new(Level::Debug);
         lg.info("hello", &[field("ws", "main"), int_field("port", 8787)]);
         // No assert; the point is that it does not crash and the format is composed.
+    }
+
+    #[test]
+    fn deferred_trace_skips_evicted_entries_and_caches_materialized_result() {
+        use std::sync::atomic::AtomicUsize;
+
+        let store = HttpTraceStore::default();
+        let build_calls = Arc::new(AtomicUsize::new(0));
+
+        for seq in 0..(MAX_WORKSPACE_REQUEST_TRACES + 5) {
+            let calls = Arc::clone(&build_calls);
+            let id = store.next_id();
+            store.record_deferred("ws-lazy".to_string(), move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                HttpTraceEntry {
+                    id,
+                    ts: "2026-12-10T00:00:00.000Z".into(),
+                    ts_ms: seq as i64,
+                    workspace_id: "ws-lazy".into(),
+                    method: "POST".into(),
+                    path: "/mcp".into(),
+                    query: None,
+                    rpc_method: Some("ping".into()),
+                    status: 200,
+                    duration_ms: 1,
+                    request_headers: Vec::new(),
+                    request_body: format!(r#"{{"seq":{seq}}}"#),
+                    request_body_bytes: 10,
+                    request_body_truncated: false,
+                    response_headers: Vec::new(),
+                    response_body: "{}".into(),
+                    response_body_bytes: 2,
+                    response_body_truncated: false,
+                }
+            });
+        }
+
+        // Before `recent()` is called, zero formatting work has executed.
+        assert_eq!(build_calls.load(Ordering::SeqCst), 0);
+
+        // First `recent()` materializes only the 20 retained entries (5 evicted ones are never built).
+        let first = store.recent("ws-lazy");
+        assert_eq!(first.len(), MAX_WORKSPACE_REQUEST_TRACES);
+        assert_eq!(
+            build_calls.load(Ordering::SeqCst),
+            MAX_WORKSPACE_REQUEST_TRACES
+        );
+
+        // Second `recent()` reuses cached entries without re-running builders.
+        let second = store.recent("ws-lazy");
+        assert_eq!(second.len(), MAX_WORKSPACE_REQUEST_TRACES);
+        assert_eq!(
+            build_calls.load(Ordering::SeqCst),
+            MAX_WORKSPACE_REQUEST_TRACES
+        );
     }
 }

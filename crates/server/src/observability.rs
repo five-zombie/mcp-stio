@@ -1328,37 +1328,65 @@ pub struct EventsQuery {
     pub once: bool,
 }
 
-fn build_live_snapshot(state: &SharedState) -> Value {
-    let now = now_ms();
-    let workspaces_summary: Vec<Value> = {
+const LIVE_SSE_TICK_INTERVAL: Duration = Duration::from_secs(2);
+const LIVE_WORKSPACES_CACHE_TTL_MS: i64 = 2_000;
+
+fn live_workspace_summaries(
+    state: &SharedState,
+    now: i64,
+    bypass_cache: bool,
+) -> Vec<workspaces::WorkspaceStatusSummary> {
+    if !bypass_cache {
+        let cache = mcp_studio_core::lock(&state.control.live_workspaces_cache);
+        if let Some((fetched_at, ref items)) = *cache
+            && now.saturating_sub(fetched_at) < LIVE_WORKSPACES_CACHE_TTL_MS
+        {
+            return items.clone();
+        }
+    }
+    let fresh = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
-        workspaces::list(conn.conn())
-            .unwrap_or_default()
-            .into_iter()
-            .map(|w| {
-                let rt = workspaces::get_runtime(conn.conn(), &w.id).ok().flatten();
-                json!({
-                    "id": w.id,
-                    "slug": w.slug,
-                    "status": rt.as_ref().map(|r| r.status.as_str()).unwrap_or("stopped"),
-                    "actual_port": rt.as_ref().and_then(|r| r.actual_port),
-                })
-            })
-            .collect()
+        workspaces::list_status_summaries(conn.conn()).unwrap_or_default()
     };
+    let mut cache = mcp_studio_core::lock(&state.control.live_workspaces_cache);
+    *cache = Some((now, fresh.clone()));
+    fresh
+}
+
+fn build_live_snapshot(state: &SharedState, bypass_cache: bool) -> (Value, String) {
+    let now = now_ms();
+    let workspaces_summary: Vec<Value> = live_workspace_summaries(state, now, bypass_cache)
+        .into_iter()
+        .map(|w| {
+            json!({
+                "id": w.id,
+                "slug": w.slug,
+                "status": w.status,
+                "actual_port": w.actual_port,
+            })
+        })
+        .collect();
     let metrics = state.runtime.metrics.snapshot(state.runtime.queue_depth());
-    json!({
+    let fingerprint = json!({
+        "workspaces": &workspaces_summary,
+        "metrics": &metrics,
+    })
+    .to_string();
+    let snapshot = json!({
         "ts_ms": now,
         "uptime_ms": now.saturating_sub(state.control.started_at_ms),
         "workspaces": workspaces_summary,
         "metrics": metrics,
-    })
+    });
+    (snapshot, fingerprint)
 }
 
 struct LiveEventsStream {
     state: SharedState,
     once: bool,
     sent_initial: bool,
+    event_rx_closed: bool,
+    last_fingerprint: Option<String>,
     event_rx: tokio::sync::mpsc::Receiver<(String, String)>,
     interval: Pin<Box<tokio::time::Interval>>,
 }
@@ -1369,29 +1397,44 @@ impl Stream for LiveEventsStream {
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         if !self.sent_initial {
             self.sent_initial = true;
-            let snap = build_live_snapshot(&self.state);
+            let (snap, fingerprint) = build_live_snapshot(&self.state, true);
+            self.last_fingerprint = Some(fingerprint);
             let ev = Event::default().event("status").data(snap.to_string());
             return Poll::Ready(Some(Ok(ev)));
         }
         if self.once {
             return Poll::Ready(None);
         }
-        if let Poll::Ready(Some((ev_name, data))) = self.event_rx.poll_recv(cx) {
-            let ev = Event::default().event(ev_name).data(data);
-            return Poll::Ready(Some(Ok(ev)));
-        }
-        match self.interval.as_mut().poll_tick(cx) {
-            Poll::Ready(_) => {
-                let snap = build_live_snapshot(&self.state);
-                let ev = Event::default().event("metric").data(snap.to_string());
-                Poll::Ready(Some(Ok(ev)))
+        if !self.event_rx_closed {
+            match self.event_rx.poll_recv(cx) {
+                Poll::Ready(Some((ev_name, data))) => {
+                    let ev = Event::default().event(ev_name).data(data);
+                    return Poll::Ready(Some(Ok(ev)));
+                }
+                Poll::Ready(None) => {
+                    self.event_rx_closed = true;
+                }
+                Poll::Pending => {}
             }
-            Poll::Pending => Poll::Pending,
+        }
+        loop {
+            match self.interval.as_mut().poll_tick(cx) {
+                Poll::Ready(_) => {
+                    let (snap, fingerprint) = build_live_snapshot(&self.state, false);
+                    if self.last_fingerprint.as_deref() == Some(fingerprint.as_str()) {
+                        continue;
+                    }
+                    self.last_fingerprint = Some(fingerprint);
+                    let ev = Event::default().event("metric").data(snap.to_string());
+                    return Poll::Ready(Some(Ok(ev)));
+                }
+                Poll::Pending => return Poll::Pending,
+            }
         }
     }
 }
 
-/// `GET /api/v1/events` — SSE live dashboard (< 1 second updates; polling fallback in the UI).
+/// `GET /api/v1/events` — SSE live dashboard (event-driven push + deduplicated 2s metric ticks).
 pub async fn live_events(
     State(state): State<SharedState>,
     headers: HeaderMap,
@@ -1401,13 +1444,16 @@ pub async fn live_events(
     session_from(&state, &headers, now)?;
 
     let event_rx = state.control.subscribe_events();
-    let mut interval = tokio::time::interval(Duration::from_millis(750));
+    let start = tokio::time::Instant::now() + LIVE_SSE_TICK_INTERVAL;
+    let mut interval = tokio::time::interval_at(start, LIVE_SSE_TICK_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let stream = LiveEventsStream {
         state,
         once: q.once,
         sent_initial: false,
+        event_rx_closed: false,
+        last_fingerprint: None,
         event_rx,
         interval: Box::pin(interval),
     };
@@ -2282,5 +2328,63 @@ mod tests {
             .await;
         assert_eq!(report2.completed, 0);
         assert_eq!(report2.timed_out, 1);
+    }
+
+    #[tokio::test]
+    async fn live_sse_stream_deduplicates_unchanged_ticks_and_tracks_subscribers() {
+        let (dir, state, _cookie, _csrf) = setup_state();
+        assert!(!state.control.has_live_subscribers());
+
+        let event_rx = state.control.subscribe_events();
+        assert!(state.control.has_live_subscribers());
+
+        let start = tokio::time::Instant::now() + Duration::from_millis(20);
+        let mut interval = tokio::time::interval_at(start, Duration::from_millis(20));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        let mut stream = LiveEventsStream {
+            state: state.clone(),
+            once: false,
+            sent_initial: false,
+            event_rx_closed: false,
+            last_fingerprint: None,
+            event_rx,
+            interval: Box::pin(interval),
+        };
+
+        // 1. Initial poll returns the `status` snapshot immediately.
+        let first = std::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx)).await;
+        assert!(first.is_some());
+        assert!(stream.last_fingerprint.is_some());
+
+        // 2. While state is unchanged, periodic ticks are skipped (no duplicate `metric` frames).
+        let idle = tokio::time::timeout(
+            Duration::from_millis(75),
+            std::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx)),
+        )
+        .await;
+        assert!(
+            idle.is_err(),
+            "unchanged periodic ticks must be deduplicated"
+        );
+
+        // 3. Once metrics change, the next periodic tick emits a `metric` frame.
+        state
+            .runtime
+            .metrics
+            .tools_total
+            .fetch_add(1, Ordering::Relaxed);
+        let changed = tokio::time::timeout(
+            Duration::from_millis(120),
+            std::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx)),
+        )
+        .await;
+        assert!(changed.is_ok(), "metric change must emit a new SSE frame");
+
+        // 4. Dropping the stream closes its receiver and updates has_live_subscribers().
+        drop(stream);
+        assert!(!state.control.has_live_subscribers());
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

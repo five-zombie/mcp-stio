@@ -564,6 +564,41 @@ pub fn list(conn: &Connection) -> Result<Vec<Workspace>, DbError> {
     Ok(out)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceStatusSummary {
+    pub id: String,
+    pub slug: String,
+    pub status: String,
+    pub actual_port: Option<i64>,
+}
+
+/// Single-query workspace status + runtime summary (avoids N+1 `get_runtime` queries on SSE ticks).
+pub fn list_status_summaries(conn: &Connection) -> Result<Vec<WorkspaceStatusSummary>, DbError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT w.id, w.slug, COALESCE(r.status, 'stopped'), r.actual_port
+               FROM workspaces w
+               LEFT JOIN workspace_runtime r ON r.workspace_id = w.id
+              ORDER BY w.created_at ASC",
+        )
+        .map_err(map)?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(WorkspaceStatusSummary {
+                id: r.get(0)?,
+                slug: r.get(1)?,
+                status: r.get(2)?,
+                actual_port: r.get(3)?,
+            })
+        })
+        .map_err(map)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(map)?);
+    }
+    Ok(out)
+}
+
 /// Find all workspaces using the same `project_dir` (write-conflict warning).
 pub fn find_by_project_dir(
     conn: &Connection,
@@ -1930,6 +1965,39 @@ mod tests {
 
         let cloned = clone_workspace(&c, &ws.id, Some("kdir-clone"), None, 102).unwrap();
         assert_eq!(cloned.knowledge_dir, ".specs");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn list_status_summaries_joins_runtime_in_single_query() {
+        let (dir, c) = conn();
+        let w1 = create(&c, &sample_spec("alpha", "/tmp/alpha"), 100).unwrap();
+        let w2 = create(&c, &sample_spec("beta", "/tmp/beta"), 200).unwrap();
+        upsert_runtime(
+            &c,
+            &WorkspaceRuntime {
+                workspace_id: w1.id.clone(),
+                status: "running".into(),
+                actual_port: Some(19101),
+                pid: Some(42),
+                started_at: Some(150),
+                last_error: None,
+                updated_at: 150,
+            },
+        )
+        .unwrap();
+
+        let summaries = list_status_summaries(&c).unwrap();
+        let s1 = summaries.iter().find(|s| s.id == w1.id).unwrap();
+        assert_eq!(s1.slug, "alpha");
+        assert_eq!(s1.status, "running");
+        assert_eq!(s1.actual_port, Some(19101));
+
+        let s2 = summaries.iter().find(|s| s.id == w2.id).unwrap();
+        assert_eq!(s2.slug, "beta");
+        assert_eq!(s2.status, "stopped");
+        assert_eq!(s2.actual_port, None);
 
         std::fs::remove_dir_all(&dir).ok();
     }
