@@ -835,19 +835,11 @@ pub fn router(state: SharedState) -> Router {
 async fn guard(State(state): State<SharedState>, mut req: Request, next: Next) -> Response {
     let direct_tls = state.control.tls_mode == crate::config::TlsMode::File;
 
-    // Allow in-process custom protocol origin (mcpstudio://localhost) for zero-port desktop mode.
-    let is_desktop_protocol = req
+    let host_ok = req
         .headers()
-        .get(header::ORIGIN)
+        .get(header::HOST)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|o| o.starts_with("mcpstudio://"));
-
-    let host_ok = is_desktop_protocol
-        || req
-            .headers()
-            .get(header::HOST)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|h| host_matches(h, &state.control.instance));
+        .is_some_and(|h| host_matches(h, &state.control.instance));
     if !host_ok {
         return with_security_headers(
             ApiError::new(StatusCode::FORBIDDEN, "invalid_host", "Unknown host").into_response(),
@@ -866,15 +858,13 @@ async fn guard(State(state): State<SharedState>, mut req: Request, next: Next) -
         .headers()
         .get(header::ORIGIN)
         .and_then(|v| v.to_str().ok())
+        && !origin_matches(origin, &state.control.instance, is_https)
     {
-        let is_desktop_allowed = origin.starts_with("mcpstudio://");
-        if !is_desktop_allowed && !origin_matches(origin, &state.control.instance, is_https) {
-            return with_security_headers(
-                ApiError::new(StatusCode::FORBIDDEN, "invalid_origin", "Origin rejected")
-                    .into_response(),
-                is_https,
-            );
-        }
+        return with_security_headers(
+            ApiError::new(StatusCode::FORBIDDEN, "invalid_origin", "Origin rejected")
+                .into_response(),
+            is_https,
+        );
     }
 
     req.extensions_mut().insert(RequestHttps(is_https));

@@ -39,32 +39,27 @@ jobs:
             target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
             kind: linux
-            desktop: true
           - id: ubuntu-debian-arm64
             asset_label: linux-arm64
             deb_arch: arm64
             target: aarch64-unknown-linux-gnu
             os: ubuntu-latest
             kind: linux-arm64
-            desktop: false
           - id: macos-arm64
             asset_label: macos-arm64
             target: aarch64-apple-darwin
             os: macos-latest
             kind: macos
-            desktop: true
           - id: macos-amd64
             asset_label: macos-amd64
             target: x86_64-apple-darwin
             os: macos-latest
             kind: macos
-            desktop: true
           - id: windows-amd64
             asset_label: windows-amd64
             target: x86_64-pc-windows-msvc
             os: windows-latest
             kind: windows
-            desktop: true
 
     runs-on: ${{ matrix.os }}
     steps:
@@ -78,17 +73,11 @@ jobs:
         with:
           key: ${{ matrix.id }}
 
-      - name: Install Ubuntu/Debian x86_64 desktop & packaging dependencies
+      - name: Install Ubuntu/Debian x86_64 packaging dependencies
         if: matrix.kind == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            libgtk-3-dev \
-            libwebkit2gtk-4.1-dev \
-            libayatana-appindicator3-dev \
-            libxdo-dev \
-            librsvg2-dev \
-            dpkg-dev
+          sudo apt-get install -y dpkg-dev
 
       - name: Install Ubuntu/Debian ARM64 cross-compilation & packaging toolchain
         if: matrix.kind == 'linux-arm64'
@@ -96,7 +85,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu dpkg-dev
 
-      - name: Build CLI/Server & Desktop (Unix)
+      - name: Build CLI/Server (Unix)
         if: matrix.kind != 'windows'
         shell: bash
         run: |
@@ -115,11 +104,7 @@ jobs:
 
           cargo build --release --locked --target ${{ matrix.target }} --bin mcp-studio
 
-          if [[ "${{ matrix.desktop }}" == "true" ]]; then
-            cargo build --release --locked --target ${{ matrix.target }} -p mcp-studio-desktop --features native-webview
-          fi
-
-      - name: Build CLI/Server & Desktop (Windows)
+      - name: Build CLI/Server (Windows)
         if: matrix.kind == 'windows'
         shell: pwsh
         run: |
@@ -129,95 +114,9 @@ jobs:
           $env:RUSTFLAGS = "--remap-path-prefix=$($env:GITHUB_WORKSPACE)=/src --remap-path-prefix=$cargoHome=/cargo --remap-path-prefix=$rustupHome=/rustup"
 
           cargo build --release --locked --target ${{ matrix.target }} --bin mcp-studio
-          cargo build --release --locked --target ${{ matrix.target }} -p mcp-studio-desktop --features native-webview
 
-      - name: Package Ubuntu/Debian amd64 (.deb + AppDir + CLI tar.gz)
-        if: matrix.kind == 'linux'
-        shell: bash
-        run: |
-          set -euo pipefail
-          RAW_TAG="${{ inputs.tag || github.ref_name }}"
-          RAW_VER="${RAW_TAG#v}"
-          RAW_VER="${RAW_VER#release-}"
-          RAW_VER="${RAW_VER#prerelease-}"
-          RAW_VER="${RAW_VER#v}"
-          if [[ ! "$RAW_VER" =~ ^[0-9] ]]; then
-            RAW_VER="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
-          fi
-          DEB_VERSION="${RAW_VER//-/\~}"
-
-          mkdir -p out
-
-          # 1. CLI/Server tarball
-          mkdir -p dist-cli
-          cp "target/${{ matrix.target }}/release/mcp-studio" dist-cli/
-          cp README.md docs/operator-guide.md dist-cli/
-          tar -czf "out/mcp-studio-${{ matrix.asset_label }}.tar.gz" -C dist-cli .
-
-          # 2. CLI/Server Debian package (.deb)
-          CLI_DEB_ROOT="pkg-cli-deb"
-          rm -rf "${CLI_DEB_ROOT}"
-          mkdir -p "${CLI_DEB_ROOT}/DEBIAN" "${CLI_DEB_ROOT}/usr/bin"
-          cp "target/${{ matrix.target }}/release/mcp-studio" "${CLI_DEB_ROOT}/usr/bin/mcp-studio"
-          chmod 0755 "${CLI_DEB_ROOT}/usr/bin/mcp-studio"
-          cat > "${CLI_DEB_ROOT}/DEBIAN/control" <<EOF
-          Package: mcp-studio
-          Version: ${DEB_VERSION}
-          Section: devel
-          Priority: optional
-          Architecture: ${{ matrix.deb_arch }}
-          Depends: libc6
-          Maintainer: MCP Studio Team <ops@mcp-studio.local>
-          Description: Single-binary Rust multi-agent MCP orchestration control plane
-          EOF
-          dpkg-deb --build "${CLI_DEB_ROOT}" "out/mcp-studio_${DEB_VERSION}_${{ matrix.deb_arch }}.deb"
-
-          # 3. Desktop Debian package (.deb)
-          DESKTOP_BIN="target/${{ matrix.target }}/release/mcp-studio-desktop"
-          PKG_ROOT="pkg-deb"
-          rm -rf "${PKG_ROOT}"
-          mkdir -p "${PKG_ROOT}/DEBIAN" "${PKG_ROOT}/usr/bin" "${PKG_ROOT}/usr/share/applications" "${PKG_ROOT}/usr/share/icons/hicolor/scalable/apps"
-          cp "${DESKTOP_BIN}" "${PKG_ROOT}/usr/bin/mcp-studio-desktop"
-          chmod 0755 "${PKG_ROOT}/usr/bin/mcp-studio-desktop"
-          cp logo.svg "${PKG_ROOT}/usr/share/icons/hicolor/scalable/apps/mcp-studio.svg"
-          cat > "${PKG_ROOT}/usr/share/applications/mcp-studio-desktop.desktop" <<'EOF'
-          [Desktop Entry]
-          Type=Application
-          Name=MCP Studio
-          Comment=Lightweight zero-port native desktop control plane for MCP Studio
-          Exec=/usr/bin/mcp-studio-desktop
-          Icon=mcp-studio
-          Categories=Development;Utility;
-          Terminal=false
-          EOF
-          cat > "${PKG_ROOT}/DEBIAN/control" <<EOF
-          Package: mcp-studio-desktop
-          Version: ${DEB_VERSION}
-          Section: devel
-          Priority: optional
-          Architecture: ${{ matrix.deb_arch }}
-          Depends: libgtk-3-0, libwebkit2gtk-4.1-0, libxdo3
-          Maintainer: MCP Studio Team <ops@mcp-studio.local>
-          Description: Lightweight zero-port in-process desktop wrapper for MCP Studio
-          EOF
-          dpkg-deb --build "${PKG_ROOT}" "out/mcp-studio-desktop_${DEB_VERSION}_${{ matrix.deb_arch }}.deb"
-
-          # 4. Portable AppDir tarball
-          APPDIR="MCPStudio.AppDir"
-          rm -rf "${APPDIR}"
-          mkdir -p "${APPDIR}/usr/bin"
-          cp "${DESKTOP_BIN}" "${APPDIR}/usr/bin/mcp-studio-desktop"
-          cp "${PKG_ROOT}/usr/share/applications/mcp-studio-desktop.desktop" "${APPDIR}/mcp-studio-desktop.desktop"
-          cp logo.svg "${APPDIR}/mcp-studio.svg"
-          cat > "${APPDIR}/AppRun" <<'EOF'
-          #!/bin/sh
-          exec "$(dirname "$0")/usr/bin/mcp-studio-desktop" "$@"
-          EOF
-          chmod 0755 "${APPDIR}/AppRun"
-          tar -czf "out/mcp-studio-desktop-${{ matrix.asset_label }}-AppDir.tar.gz" "${APPDIR}"
-
-      - name: Package Ubuntu/Debian arm64 (.deb + CLI tar.gz)
-        if: matrix.kind == 'linux-arm64'
+      - name: Package Ubuntu/Debian (.deb + CLI tar.gz)
+        if: matrix.kind == 'linux' || matrix.kind == 'linux-arm64'
         shell: bash
         run: |
           set -euo pipefail
@@ -253,65 +152,15 @@ jobs:
           EOF
           dpkg-deb --build "${CLI_DEB_ROOT}" "out/mcp-studio_${DEB_VERSION}_${{ matrix.deb_arch }}.deb"
 
-      - name: Package macOS (.dmg + .app.tar.gz + CLI tar.gz)
+      - name: Package macOS (CLI tar.gz)
         if: matrix.kind == 'macos'
         shell: bash
         run: |
           set -euo pipefail
-          RAW_TAG="${{ inputs.tag || github.ref_name }}"
-          RAW_VER="${RAW_TAG#v}"
-          RAW_VER="${RAW_VER#release-}"
-          RAW_VER="${RAW_VER#prerelease-}"
-          RAW_VER="${RAW_VER#v}"
-          if [[ ! "$RAW_VER" =~ ^[0-9] ]]; then
-            RAW_VER="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
-          fi
-
-          mkdir -p out
-
-          # 1. CLI/Server tarball
-          mkdir -p dist-cli
+          mkdir -p out dist-cli
           cp "target/${{ matrix.target }}/release/mcp-studio" dist-cli/
           cp README.md docs/operator-guide.md dist-cli/
           tar -czf "out/mcp-studio-${{ matrix.asset_label }}.tar.gz" -C dist-cli .
-
-          # 2. macOS .app bundle
-          APP="MCP Studio.app"
-          rm -rf "${APP}"
-          mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Resources"
-          cp "target/${{ matrix.target }}/release/mcp-studio-desktop" "${APP}/Contents/MacOS/mcp-studio-desktop"
-          chmod 0755 "${APP}/Contents/MacOS/mcp-studio-desktop"
-          cp logo.svg "${APP}/Contents/Resources/mcp-studio.svg"
-          cat > "${APP}/Contents/Info.plist" <<EOF
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>CFBundleName</key><string>MCP Studio</string>
-            <key>CFBundleDisplayName</key><string>MCP Studio</string>
-            <key>CFBundleIdentifier</key><string>dev.mcpstudio.desktop</string>
-            <key>CFBundleVersion</key><string>${RAW_VER}</string>
-            <key>CFBundleShortVersionString</key><string>${RAW_VER}</string>
-            <key>CFBundleExecutable</key><string>mcp-studio-desktop</string>
-            <key>CFBundlePackageType</key><string>APPL</string>
-            <key>NSHighResolutionCapable</key><true/>
-          </dict>
-          </plist>
-          EOF
-          tar -czf "out/mcp-studio-desktop-${{ matrix.asset_label }}-app.tar.gz" "${APP}"
-
-          # 3. macOS .dmg disk image
-          DMG_STAGING="dmg-staging"
-          rm -rf "${DMG_STAGING}"
-          mkdir -p "${DMG_STAGING}"
-          cp -R "${APP}" "${DMG_STAGING}/"
-          ln -s /Applications "${DMG_STAGING}/Applications"
-          hdiutil create \
-            -volname "MCP Studio ${RAW_VER}" \
-            -srcfolder "${DMG_STAGING}" \
-            -ov \
-            -format UDZO \
-            "out/mcp-studio-desktop-${{ matrix.asset_label }}.dmg"
 
       - name: Package Windows (.exe + .zip)
         if: matrix.kind == 'windows'
@@ -320,16 +169,10 @@ jobs:
           $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Force -Path out | Out-Null
 
-          # 1. Standalone .exe binaries
-          Copy-Item "target/${{ matrix.target }}/release/mcp-studio-desktop.exe" "out/mcp-studio-desktop-${{ matrix.asset_label }}.exe"
+          # 1. Standalone .exe binary
           Copy-Item "target/${{ matrix.target }}/release/mcp-studio.exe" "out/mcp-studio-${{ matrix.asset_label }}.exe"
 
-          # 2. Portable .zip bundles
-          New-Item -ItemType Directory -Force -Path dist-desktop | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/mcp-studio-desktop.exe" dist-desktop/
-          Copy-Item README.md, docs/operator-guide.md, logo.svg dist-desktop/
-          Compress-Archive -Path dist-desktop/* -DestinationPath "out/mcp-studio-desktop-${{ matrix.asset_label }}.zip"
-
+          # 2. Portable .zip bundle
           New-Item -ItemType Directory -Force -Path dist-cli | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/mcp-studio.exe" dist-cli/
           Copy-Item README.md, docs/operator-guide.md dist-cli/

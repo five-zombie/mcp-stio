@@ -1,4 +1,4 @@
-//! Server library exports for `mcp-studio` (supporting zero-port desktop in-process embedding, F21: T-21.1).
+//! Server library exports for `mcp-studio`.
 
 pub mod auth;
 pub mod commands_api;

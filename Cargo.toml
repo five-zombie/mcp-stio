@@ -5,7 +5,6 @@ members = [
     "crates/core",
     "crates/storage",
     "crates/ast-engine",
-    "crates/desktop", # DEPRECATED: scheduled for removal; focus is on web dashboard & CLI
 ]
 
 [workspace.package]

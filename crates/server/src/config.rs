@@ -116,9 +116,6 @@ pub struct Config {
     pub line_ending: mcp_studio_core::editor::commit::LineEnding,
     /// Boot-time durable queue recovery policy (`none` | `idempotent_only`, F20: T-20.1).
     pub replay_policy: mcp_studio_core::queue::ReplayPolicy,
-    /// When true (`--desktop-only`), skip binding the Control Plane TCP port so the
-    /// dashboard runs purely in-process over `mcpstudio://localhost` (F21: T-21.1).
-    pub desktop_only: bool,
     /// Cross-machine replication CLI options (F21: T-21.2).
     pub replication_strategy: String,
     pub replication_since_ts: i64,
@@ -147,7 +144,6 @@ impl Default for Config {
             default_max_tool_answer_chars: 32_768,
             line_ending: mcp_studio_core::editor::commit::LineEnding::Native,
             replay_policy: mcp_studio_core::queue::ReplayPolicy::None,
-            desktop_only: false,
             replication_strategy: "abort_on_conflict".into(),
             replication_since_ts: 0,
             replication_key: None,
@@ -246,7 +242,6 @@ Options:
   --max-tool-answer-chars <n> max characters per tool answer (default 32768)
   --line-ending <mode>       native|lf|crlf when writing files (default native)
   --replay-policy <mode>     none|idempotent_only durable queue boot replay (default none)
-  --desktop-only             skip binding the Control Plane TCP port (zero-port desktop mode)
   --install-service          install binary to ~/.local/bin and enable systemd user service
   --uninstall-service        disable and remove the systemd user service
   --status                   show a headless/SSH TUI status summary
@@ -417,9 +412,6 @@ fn apply_file(cfg: &mut Config, path: &Path) -> Result<(), LoadError> {
     if let Some(v) = obj.get("replay_policy") {
         let s = v.as_str().ok_or_else(invalid)?;
         cfg.replay_policy = mcp_studio_core::queue::ReplayPolicy::parse(s).ok_or_else(invalid)?;
-    }
-    if let Some(v) = obj.get("desktop_only") {
-        cfg.desktop_only = v.as_bool().ok_or_else(invalid)?;
     }
     if let Some(v) = obj.get("trusted_dir_projects") {
         let arr = v.as_array().ok_or_else(invalid)?;
@@ -712,9 +704,6 @@ fn apply_cli(cfg: &mut Config, args: &[String], diag: &mut Diag) -> Result<(), L
                         ));
                         LoadError::Invalid
                     })?;
-            }
-            "--desktop-only" => {
-                cfg.desktop_only = true;
             }
             "--install-service" => {
                 cfg.command = CliCommand::InstallService;

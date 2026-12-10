@@ -8,13 +8,11 @@ MCP Studio is compiled as a native Rust **single binary** with no Node.js runtim
 
 ### Prebuilt Ubuntu/Debian `.deb` & Release Archive (GitHub Releases)
 
-1. **Ubuntu / Debian (`.deb` recommended):** download the `.deb` matching your architecture (`mcp-studio_<ver>_amd64.deb` / `mcp-studio_<ver>_arm64.deb` for CLI/server, atau `mcp-studio-desktop_<ver>_amd64.deb` untuk desktop) dan pasang lewat `apt`:
+1. **Ubuntu / Debian (`.deb` recommended):** download the `.deb` matching your architecture (`mcp-studio_<ver>_amd64.deb` or `mcp-studio_<ver>_arm64.deb`) and install via `apt`:
    ```sh
    sudo apt install ./mcp-studio_<ver>_amd64.deb
-   # atau untuk versi desktop:
-   sudo apt install ./mcp-studio-desktop_<ver>_amd64.deb
    ```
-2. **Archive lintas OS:** unduh arsip sesuai OS/arsitektur (`mcp-studio-linux-amd64.tar.gz`, `mcp-studio-linux-arm64.tar.gz`, `mcp-studio-macos-arm64.tar.gz`, `mcp-studio-macos-amd64.tar.gz`, `mcp-studio-windows-amd64.exe`, atau `mcp-studio-windows-amd64.zip`), verifikasi checksum dengan `sha256sum -c SHA256SUMS.txt`, ekstrak, lalu jalankan:
+2. **Cross-OS archives:** download the archive for your OS/architecture (`mcp-studio-linux-amd64.tar.gz`, `mcp-studio-linux-arm64.tar.gz`, `mcp-studio-macos-arm64.tar.gz`, `mcp-studio-macos-amd64.tar.gz`, `mcp-studio-windows-amd64.exe`, or `mcp-studio-windows-amd64.zip`), verify checksums with `sha256sum -c SHA256SUMS.txt`, extract, and run:
 
 ```sh
 ./mcp-studio --trusted-dir /path/to/projects
@@ -176,20 +174,13 @@ server {
 - **Project & Global Markdown Memories (`FR-10` / `T-20.2`):** manage persistent Markdown notes via MCP tools (`memory.list`, `memory.read`, `memory.write`, `memory.rename`, `memory.delete`, `memory.onboarding`) or Control Plane API (`GET/POST /api/v1/workspaces/{id}/memories`, `GET/PUT/DELETE .../memories/{name}`, `POST .../memories/{name}/rename`). Renaming a memory atomically rewrites `` `mem:<name>` `` references across mutable memories while skipping `read_only` entries.
 - **Cross-Language Semantic Merge (`T-20.3`):** the commit pipeline automatically selects `stitch_semantic` for Rust, TypeScript/TSX/JavaScript, Python, Go, and GDScript files so disjoint additions to shared import/re-export blocks and distinct nested symbols merge deterministically without false conflicts, while conflicting edits to the same item still fail with a rebase delta.
 
-## 9. Desktop Wrapper (`mcp-studio-desktop`) & Cross-Machine Replication (`F21`)
+## 9. Per-OS Release Packaging & Cross-Machine Replication (`F21`)
 
-### Zero-Port Native Desktop Wrapper (`T-21.1`)
-- `mcp-studio-desktop` embeds the Control Plane Dashboard **in-process** over the custom protocol `mcpstudio://localhost/` (`tao` + `wry` under `--features native-webview`) with a native system tray (`tray-icon`) and **zero open Control Plane TCP sockets**.
-- Build locally with native webview enabled:
-  ```sh
-  cargo build --release --locked -p mcp-studio-desktop --features native-webview
-  ./target/release/mcp-studio-desktop --data-dir ~/.local/share/mcp-studio --trusted-dir ~/projects
-  ```
-- **Per-OS Packaging (`.github/workflows/cd-prerelease.yml` & `.github/workflows/cd-release.yml`):**
-  - **Triggers:** `cd-prerelease.yml` runs on prerelease tags (`v*-pre*`, `v*-prerelease*`, `v*-alpha*`, `v*-beta*`, `v*-rc*`, `prerelease*`) and publishes a GitHub Prerelease; `cd-release.yml` runs on stable tags (`v*` excluding prerelease suffixes, `release*`) and publishes a GitHub Release with `SHA256SUMS.txt`.
-  - **Ubuntu / Debian (`.deb` / AppDir / CLI `tar.gz`):** installs `libgtk-3-dev`, `libwebkit2gtk-4.1-dev`, `libxdo-dev`, and `libayatana-appindicator3-dev`, packages standard Debian archives `mcp-studio_<ver>_amd64.deb`, `mcp-studio_<ver>_arm64.deb`, and `mcp-studio-desktop_<ver>_amd64.deb` via `dpkg-deb`, emits `mcp-studio-desktop-linux-amd64-AppDir.tar.gz`, and builds CLI archives `mcp-studio-linux-amd64.tar.gz` and `mcp-studio-linux-arm64.tar.gz`.
-  - **macOS (`.dmg` / `.app` / CLI `tar.gz`):** builds `macos-arm64` and `macos-amd64` bundles (`MCP Studio.app` with `Info.plist`) packaged as `mcp-studio-desktop-<platform>.dmg` (via `hdiutil`), `mcp-studio-desktop-<platform>-app.tar.gz`, and `mcp-studio-<platform>.tar.gz`.
-  - **Windows (`.exe` / `.zip`):** builds standalone `mcp-studio-desktop-windows-amd64.exe` and `mcp-studio-windows-amd64.exe` binaries alongside portable `.zip` bundles (`mcp-studio-desktop-windows-amd64.zip` and `mcp-studio-windows-amd64.zip`).
+### Per-OS CLI/Server Packaging (`.github/workflows/cd-prerelease.yml` & `.github/workflows/cd-release.yml`)
+- **Triggers:** `cd-prerelease.yml` runs on prerelease tags (`v*-pre*`, `v*-prerelease*`, `v*-alpha*`, `v*-beta*`, `v*-rc*`, `prerelease*`) and publishes a GitHub Prerelease; `cd-release.yml` runs on stable tags (`v*` excluding prerelease suffixes, `release*`) and publishes a GitHub Release with `SHA256SUMS.txt`.
+- **Ubuntu / Debian (`.deb` & `tar.gz`):** packages standard Debian archives `mcp-studio_<ver>_amd64.deb` and `mcp-studio_<ver>_arm64.deb` via `dpkg-deb`, plus `mcp-studio-linux-amd64.tar.gz` and `mcp-studio-linux-arm64.tar.gz`.
+- **macOS (`tar.gz`):** builds `mcp-studio-macos-arm64.tar.gz` and `mcp-studio-macos-amd64.tar.gz`.
+- **Windows (`.exe` & `.zip`):** builds standalone `mcp-studio-windows-amd64.exe` alongside the portable `mcp-studio-windows-amd64.zip` bundle.
 
 ### Encrypted Cross-Machine State Replication (`T-21.2`)
 - Synchronize non-secret workspace configurations, built-in template metadata, and project/global Markdown memories (`FR-10`) across machines using an AEAD-encrypted (`XChaCha20-Poly1305` + `Argon2id` KDF) `ReplicationEnvelope`. Local `master.key`, workspace secrets/tokens, and machine-local `project_dir` paths are **never** included.

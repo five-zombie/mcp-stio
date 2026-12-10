@@ -51,11 +51,7 @@ pub(super) async fn setup(
 ) -> Result<Response, ApiError> {
     let now = now_ms();
 
-    let is_desktop_protocol = headers
-        .get(header::ORIGIN)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|o| o.starts_with("mcpstudio://"));
-    if !is_desktop_protocol && !peer.ip().is_loopback() {
+    if !peer.ip().is_loopback() {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "setup_loopback_only",
