@@ -237,6 +237,8 @@ Options:
   --public-origin <u>  public dashboard origin (http(s)://host[:port]) for OAuth consent redirects
   --data-dir <path>          data directory (default ~/.local/share/mcp-studio)
   --trusted-dir <path>       add a trusted project directory (repeatable)
+  --trusted-proxy-cidr <c>   add a trusted reverse-proxy CIDR (repeatable)
+  --cloudflared-bin <path>   explicit path to cloudflared binary
   --log-level <level>        debug|info|warn|err  (default info)
   --symbol-info-budget <n>   max symbol payload budget in bytes (default 32768)
   --max-tool-answer-chars <n> max characters per tool answer (default 32768)
@@ -265,9 +267,13 @@ Options:
   --machine-id <id>          source machine identifier for --replication-export
   -h, --help                 show help
 
-Env: MCP_STUDIO_CONTROL_PLANE_HOST/PORT, MCP_STUDIO_DATA_DIR,
+Env: MCP_STUDIO_CONTROL_PLANE_HOST/PORT/PUBLIC_ORIGIN/TRUSTED_PROXY_CIDRS,
+     MCP_STUDIO_TLS_MODE/CERT_FILE/KEY_FILE, MCP_STUDIO_DATA_DIR,
+     MCP_STUDIO_TRUSTED_DIRS, MCP_STUDIO_CLOUDFLARED_BIN,
      MCP_STUDIO_LOG_LEVEL, MCP_STUDIO_MCP_TIMEOUT_MS,
-     MCP_STUDIO_MAX_BODY_BYTES, MCP_STUDIO_MASTER_KEY,
+     MCP_STUDIO_MAX_BODY_BYTES, MCP_STUDIO_SYMBOL_INFO_BUDGET,
+     MCP_STUDIO_MAX_TOOL_ANSWER_CHARS, MCP_STUDIO_LINE_ENDING,
+     MCP_STUDIO_REPLAY_POLICY, MCP_STUDIO_MASTER_KEY,
      MCP_STUDIO_REPLICATION_KEY
 ";
 
@@ -320,8 +326,43 @@ fn apply_file(cfg: &mut Config, path: &Path) -> Result<(), LoadError> {
     })?;
 
     let invalid = || LoadError::FileParse(path.to_path_buf(), "invalid key/value".to_string());
+    let parse_err = |msg: String| LoadError::FileParse(path.to_path_buf(), msg);
 
-    if let Some(cp) = obj.get("control_plane").and_then(|v| v.as_object()) {
+    const ALLOWED_TOP_KEYS: &[&str] = &[
+        "control_plane",
+        "tunnel",
+        "data_dir",
+        "log_level",
+        "mcp_timeout_ms",
+        "max_body_bytes",
+        "symbol_info_budget",
+        "default_max_tool_answer_chars",
+        "line_ending",
+        "replay_policy",
+        "trusted_dir_projects",
+    ];
+    for key in obj.keys() {
+        if !ALLOWED_TOP_KEYS.contains(&key.as_str()) {
+            return Err(parse_err(format!("unknown config key '{key}'")));
+        }
+    }
+
+    if let Some(cp_val) = obj.get("control_plane") {
+        let cp = cp_val
+            .as_object()
+            .ok_or_else(|| parse_err("control_plane must be an object".to_string()))?;
+        const ALLOWED_CP_KEYS: &[&str] = &[
+            "host",
+            "port",
+            "trusted_proxy_cidrs",
+            "tls",
+            "public_origin",
+        ];
+        for key in cp.keys() {
+            if !ALLOWED_CP_KEYS.contains(&key.as_str()) {
+                return Err(parse_err(format!("unknown control_plane key '{key}'")));
+            }
+        }
         if let Some(v) = cp.get("host") {
             cfg.control_plane_host = v.as_str().ok_or_else(invalid)?.to_string();
         }
@@ -339,7 +380,16 @@ fn apply_file(cfg: &mut Config, path: &Path) -> Result<(), LoadError> {
             }
             cfg.control_plane_trusted_proxy_cidrs = cidrs;
         }
-        if let Some(tls) = cp.get("tls").and_then(|v| v.as_object()) {
+        if let Some(tls_val) = cp.get("tls") {
+            let tls = tls_val
+                .as_object()
+                .ok_or_else(|| parse_err("control_plane.tls must be an object".to_string()))?;
+            const ALLOWED_TLS_KEYS: &[&str] = &["mode", "cert_file", "key_file"];
+            for key in tls.keys() {
+                if !ALLOWED_TLS_KEYS.contains(&key.as_str()) {
+                    return Err(parse_err(format!("unknown control_plane.tls key '{key}'")));
+                }
+            }
             if let Some(v) = tls.get("mode") {
                 let s = v.as_str().ok_or_else(invalid)?;
                 cfg.control_plane_tls_mode = TlsMode::parse(s).ok_or_else(invalid)?;
@@ -367,12 +417,20 @@ fn apply_file(cfg: &mut Config, path: &Path) -> Result<(), LoadError> {
             }
         }
     }
-    if let Some(t) = obj.get("tunnel").and_then(|v| v.as_object())
-        && let Some(v) = t.get("cloudflared_bin")
-    {
-        let s = v.as_str().ok_or_else(invalid)?.trim();
-        if !s.is_empty() {
-            cfg.cloudflared_bin = Some(PathBuf::from(s));
+    if let Some(t_val) = obj.get("tunnel") {
+        let t = t_val
+            .as_object()
+            .ok_or_else(|| parse_err("tunnel must be an object".to_string()))?;
+        for key in t.keys() {
+            if key != "cloudflared_bin" {
+                return Err(parse_err(format!("unknown tunnel key '{key}'")));
+            }
+        }
+        if let Some(v) = t.get("cloudflared_bin") {
+            let s = v.as_str().ok_or_else(invalid)?.trim();
+            if !s.is_empty() {
+                cfg.cloudflared_bin = Some(PathBuf::from(s));
+            }
         }
     }
     if let Some(v) = obj.get("data_dir") {
@@ -396,13 +454,16 @@ fn apply_file(cfg: &mut Config, path: &Path) -> Result<(), LoadError> {
         };
     }
     if let Some(v) = obj.get("max_body_bytes") {
-        cfg.max_body_bytes = v.as_u64().ok_or_else(invalid)? as usize;
+        cfg.max_body_bytes =
+            usize::try_from(v.as_u64().ok_or_else(invalid)?).map_err(|_| invalid())?;
     }
     if let Some(v) = obj.get("symbol_info_budget") {
-        cfg.symbol_info_budget = v.as_u64().ok_or_else(invalid)? as usize;
+        cfg.symbol_info_budget =
+            usize::try_from(v.as_u64().ok_or_else(invalid)?).map_err(|_| invalid())?;
     }
     if let Some(v) = obj.get("default_max_tool_answer_chars") {
-        cfg.default_max_tool_answer_chars = v.as_u64().ok_or_else(invalid)? as usize;
+        cfg.default_max_tool_answer_chars =
+            usize::try_from(v.as_u64().ok_or_else(invalid)?).map_err(|_| invalid())?;
     }
     if let Some(v) = obj.get("line_ending") {
         let s = v.as_str().ok_or_else(invalid)?;
@@ -780,7 +841,13 @@ fn apply_cli(cfg: &mut Config, args: &[String], diag: &mut Diag) -> Result<(), L
                     diag.set(format!("CLI --replication-since: not an integer '{raw}'"));
                     LoadError::Invalid
                 })?;
-                cfg.replication_since_ts = ts.max(0);
+                if ts < 0 {
+                    diag.set(format!(
+                        "CLI --replication-since: must be >= 0 (got '{raw}')"
+                    ));
+                    return Err(LoadError::Invalid);
+                }
+                cfg.replication_since_ts = ts;
             }
             "--replication-key" => {
                 let k = value(&mut i, "--replication-key")?;
@@ -801,6 +868,14 @@ fn apply_cli(cfg: &mut Config, args: &[String], diag: &mut Diag) -> Result<(), L
 }
 
 fn validate(cfg: &Config, diag: &mut Diag) -> Result<(), LoadError> {
+    if cfg
+        .data_dir
+        .as_ref()
+        .is_some_and(|p| p.to_string_lossy().trim().is_empty())
+    {
+        diag.set("config: data_dir must not be empty");
+        return Err(LoadError::Invalid);
+    }
     if !valid_host(&cfg.control_plane_host) {
         diag.set(format!(
             "config: control_plane.host '{}' is not an IP/localhost",
@@ -926,8 +1001,8 @@ pub fn valid_host(host: &str) -> bool {
 
 /// Bind address: "localhost" → 127.0.0.1.
 pub fn bind_address(host: &str, port: u16) -> Result<std::net::SocketAddr, String> {
-    let ip: IpAddr = if host == "localhost" {
-        "127.0.0.1".parse::<IpAddr>().map_err(|e| e.to_string())?
+    let ip: IpAddr = if host.eq_ignore_ascii_case("localhost") {
+        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
     } else {
         host.parse().map_err(|e: std::net::AddrParseError| {
             format!("host '{host}' is not an IP literal: {e}")
@@ -1437,5 +1512,52 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn fail_fast_rejects_malformed_sections_unknown_keys_empty_data_dir_and_negative_since() {
+        let dir =
+            std::env::temp_dir().join(format!("mcp-studio-cfg-strict-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for (name, body) in [
+            ("non_obj_cp.json", r#"{"control_plane": "127.0.0.1:8787"}"#),
+            ("non_obj_tls.json", r#"{"control_plane": {"tls": true}}"#),
+            ("non_obj_tunnel.json", r#"{"tunnel": "cloudflare"}"#),
+            ("unknown_top.json", r#"{"log_leval": "debug"}"#),
+            ("unknown_cp.json", r#"{"control_plane": {"prot": 9000}}"#),
+        ] {
+            let p = dir.join(name);
+            std::fs::write(&p, body).unwrap();
+            let mut diag = Diag::default();
+            let res = load(
+                &["--config".into(), p.to_string_lossy().into_owned()],
+                &EnvLookup::from_pairs(&[]),
+                &mut diag,
+            );
+            assert!(res.is_err(), "expected fail-fast error for {name}");
+        }
+
+        let mut diag_empty_dir = Diag::default();
+        assert!(
+            load(
+                &[],
+                &EnvLookup::from_pairs(&[("MCP_STUDIO_DATA_DIR", "   ")]),
+                &mut diag_empty_dir
+            )
+            .is_err()
+        );
+
+        let mut diag_neg = Diag::default();
+        assert!(
+            load(
+                &["--replication-since".into(), "-10".into()],
+                &EnvLookup::from_pairs(&[]),
+                &mut diag_neg
+            )
+            .is_err()
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

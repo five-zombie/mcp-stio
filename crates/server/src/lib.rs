@@ -1,4 +1,8 @@
 //! Server library exports for `mcp-studio`.
+//!
+//! Zero unwrap/expect in production code — enforced by lint (coding-rules.md).
+
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod auth;
 pub mod commands_api;
@@ -33,4 +37,4 @@ pub mod workspaces_api;
 pub use config::Config;
 pub use http::{AppState, SharedState, build_state};
 
-pub const VERSION: &str = "0.1.0";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

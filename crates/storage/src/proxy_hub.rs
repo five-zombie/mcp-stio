@@ -571,6 +571,18 @@ pub fn delete_proxy(conn: &Connection, id: &str) -> Result<bool, ProxyHubError> 
         if n > 0 {
             delete_owner_secrets(conn, SecretOwnerType::ProxyInstance, id)
                 .map_err(|e| ProxyHubError::Db(DbError::Sql(e.to_string())))?;
+            conn.execute(
+                "DELETE FROM oauth_remembered_consents
+                  WHERE target_kind = 'proxy' AND target_id = ?1",
+                params![id],
+            )
+            .map_err(map_db)?;
+            conn.execute(
+                "DELETE FROM oauth_single_session_grants
+                  WHERE target_kind = 'proxy' AND target_id = ?1",
+                params![id],
+            )
+            .map_err(map_db)?;
         }
         Ok(n)
     })();
@@ -765,30 +777,45 @@ pub fn upsert_tunnel(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| s.to_ascii_lowercase());
-        if let Some(ref h) = host {
-            if !crate::tunnels::valid_hostname(h) {
-                return Err(ProxyHubError::Invalid(
-                    "public hostname is not valid".to_string(),
-                ));
-            }
-            if !is_hostname_available_for_proxy(conn, proxy_id, h)? {
-                return Err(ProxyHubError::DuplicateHostname);
-            }
+        if let Some(ref h) = host
+            && !crate::tunnels::valid_hostname(h)
+        {
+            return Err(ProxyHubError::Invalid(
+                "public hostname is not valid".to_string(),
+            ));
         }
         host
     };
-    conn.execute(
-        "INSERT INTO proxy_tunnels (proxy_id, provider, hostname, tunnel_id, runtime_status, dns_status, last_error, updated_at)
-         VALUES (?1, ?2, ?3, ?4, 'stopped', 'unknown', NULL, ?5)
-         ON CONFLICT(proxy_id) DO UPDATE SET
-            provider = excluded.provider,
-            hostname = excluded.hostname,
-            tunnel_id = excluded.tunnel_id,
-            updated_at = excluded.updated_at",
-        params![proxy_id, prov, clean_host, tunnel_id, now],
-    )
-    .map_err(map_db)?;
-    get_tunnel(conn, proxy_id)?.ok_or(ProxyHubError::NotFound)
+    conn.execute_batch("BEGIN IMMEDIATE;").map_err(map_db)?;
+    let res: Result<ProxyTunnel, ProxyHubError> = (|| {
+        if let Some(ref h) = clean_host
+            && !is_hostname_available_for_proxy(conn, proxy_id, h)?
+        {
+            return Err(ProxyHubError::DuplicateHostname);
+        }
+        conn.execute(
+            "INSERT INTO proxy_tunnels (proxy_id, provider, hostname, tunnel_id, runtime_status, dns_status, last_error, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'stopped', 'unknown', NULL, ?5)
+             ON CONFLICT(proxy_id) DO UPDATE SET
+                provider = excluded.provider,
+                hostname = excluded.hostname,
+                tunnel_id = excluded.tunnel_id,
+                updated_at = excluded.updated_at",
+            params![proxy_id, prov, clean_host, tunnel_id, now],
+        )
+        .map_err(map_db)?;
+        get_tunnel(conn, proxy_id)?.ok_or(ProxyHubError::NotFound)
+    })();
+    match res {
+        Ok(tun) => {
+            conn.execute_batch("COMMIT;").map_err(map_db)?;
+            Ok(tun)
+        }
+        Err(e) => {
+            crate::db::rollback_tx(conn);
+            Err(e)
+        }
+    }
 }
 
 pub fn update_tunnel_status(
@@ -1331,31 +1358,47 @@ pub fn delete_dynamic_client(
     proxy_id: &str,
     client_id: &str,
 ) -> Result<bool, ProxyHubError> {
-    conn.execute(
-        "UPDATE proxy_oauth_refresh_tokens SET revoked_at = 1
-          WHERE proxy_id = ?1 AND client_id = ?2 AND revoked_at IS NULL",
-        params![proxy_id, client_id],
-    )
-    .map_err(map_db)?;
-    conn.execute(
-        "UPDATE oauth_remembered_consents SET revoked_at = 1, updated_at = 1
-          WHERE target_kind = 'proxy' AND target_id = ?1 AND client_id = ?2 AND revoked_at IS NULL",
-        params![proxy_id, client_id],
-    )
-    .map_err(map_db)?;
-    conn.execute(
-        "DELETE FROM oauth_single_session_grants
-          WHERE target_kind = 'proxy' AND target_id = ?1 AND client_id = ?2",
-        params![proxy_id, client_id],
-    )
-    .map_err(map_db)?;
-    let n = conn
-        .execute(
-            "DELETE FROM proxy_oauth_dynamic_clients WHERE proxy_id = ?1 AND client_id = ?2",
+    conn.execute_batch("BEGIN IMMEDIATE;").map_err(map_db)?;
+    let res: Result<bool, ProxyHubError> = (|| {
+        conn.execute(
+            "UPDATE proxy_oauth_refresh_tokens
+                SET revoked_at = CAST(strftime('%s','now') AS INTEGER) * 1000
+              WHERE proxy_id = ?1 AND client_id = ?2 AND revoked_at IS NULL",
             params![proxy_id, client_id],
         )
         .map_err(map_db)?;
-    Ok(n > 0)
+        conn.execute(
+            "UPDATE oauth_remembered_consents
+                SET revoked_at = CAST(strftime('%s','now') AS INTEGER) * 1000,
+                    updated_at = CAST(strftime('%s','now') AS INTEGER) * 1000
+              WHERE target_kind = 'proxy' AND target_id = ?1 AND client_id = ?2 AND revoked_at IS NULL",
+            params![proxy_id, client_id],
+        )
+        .map_err(map_db)?;
+        conn.execute(
+            "DELETE FROM oauth_single_session_grants
+              WHERE target_kind = 'proxy' AND target_id = ?1 AND client_id = ?2",
+            params![proxy_id, client_id],
+        )
+        .map_err(map_db)?;
+        let n = conn
+            .execute(
+                "DELETE FROM proxy_oauth_dynamic_clients WHERE proxy_id = ?1 AND client_id = ?2",
+                params![proxy_id, client_id],
+            )
+            .map_err(map_db)?;
+        Ok(n > 0)
+    })();
+    match res {
+        Ok(deleted) => {
+            conn.execute_batch("COMMIT;").map_err(map_db)?;
+            Ok(deleted)
+        }
+        Err(e) => {
+            crate::db::rollback_tx(conn);
+            Err(e)
+        }
+    }
 }
 
 /// Prune up to `max_delete` idle proxy dynamic OAuth clients without active refresh tokens.
@@ -1370,29 +1413,69 @@ pub fn prune_dynamic_clients(
         return Ok(0);
     }
     let cutoff = now.saturating_sub(idle_ms);
-    let n = conn
-        .execute(
-            "DELETE FROM proxy_oauth_dynamic_clients
-              WHERE proxy_id = ?1
-                AND client_id IN (
-                    SELECT c.client_id
-                      FROM proxy_oauth_dynamic_clients c
-                     WHERE c.proxy_id = ?1
-                       AND COALESCE(c.last_used_at, c.created_at) <= ?2
-                       AND NOT EXISTS (
-                           SELECT 1 FROM proxy_oauth_refresh_tokens r
-                            WHERE r.proxy_id = c.proxy_id
-                              AND r.client_id = c.client_id
-                              AND r.revoked_at IS NULL
-                              AND r.expires_at > ?3
-                       )
-                     ORDER BY COALESCE(c.last_used_at, c.created_at) ASC
-                     LIMIT ?4
-                )",
-            params![proxy_id, cutoff, now, max_delete as i64],
-        )
-        .map_err(map_db)?;
-    Ok(n)
+    conn.execute_batch("BEGIN IMMEDIATE;").map_err(map_db)?;
+    let res: Result<usize, ProxyHubError> = (|| {
+        let mut stale_ids: Vec<String> = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT c.client_id
+                       FROM proxy_oauth_dynamic_clients c
+                      WHERE c.proxy_id = ?1
+                        AND COALESCE(c.last_used_at, c.created_at) <= ?2
+                        AND NOT EXISTS (
+                            SELECT 1 FROM proxy_oauth_refresh_tokens r
+                             WHERE r.proxy_id = c.proxy_id
+                               AND r.client_id = c.client_id
+                               AND r.revoked_at IS NULL
+                               AND r.expires_at > ?3
+                        )
+                      ORDER BY COALESCE(c.last_used_at, c.created_at) ASC
+                      LIMIT ?4",
+                )
+                .map_err(map_db)?;
+            let rows = stmt
+                .query_map(params![proxy_id, cutoff, now, max_delete as i64], |r| {
+                    r.get(0)
+                })
+                .map_err(map_db)?;
+            for r in rows {
+                stale_ids.push(r.map_err(map_db)?);
+            }
+        }
+        let mut deleted = 0usize;
+        for cid in &stale_ids {
+            conn.execute(
+                "DELETE FROM oauth_remembered_consents
+                  WHERE target_kind = 'proxy' AND target_id = ?1 AND client_id = ?2",
+                params![proxy_id, cid],
+            )
+            .map_err(map_db)?;
+            conn.execute(
+                "DELETE FROM oauth_single_session_grants
+                  WHERE target_kind = 'proxy' AND target_id = ?1 AND client_id = ?2",
+                params![proxy_id, cid],
+            )
+            .map_err(map_db)?;
+            deleted += conn
+                .execute(
+                    "DELETE FROM proxy_oauth_dynamic_clients WHERE proxy_id = ?1 AND client_id = ?2",
+                    params![proxy_id, cid],
+                )
+                .map_err(map_db)?;
+        }
+        Ok(deleted)
+    })();
+    match res {
+        Ok(n) => {
+            conn.execute_batch("COMMIT;").map_err(map_db)?;
+            Ok(n)
+        }
+        Err(e) => {
+            crate::db::rollback_tx(conn);
+            Err(e)
+        }
+    }
 }
 
 pub fn touch_dynamic_client(
@@ -2532,5 +2615,118 @@ mod tests {
                 .is_none()
         );
         assert!(list_refresh_tokens(db.conn(), &px.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn aud_t3_01_t3_02_delete_proxy_and_prune_clean_polymorphic_oauth_rows() {
+        let db = test_db();
+        let c = db.conn();
+        c.execute(
+            "INSERT INTO users (id, username, display_name, password_hash, created_at, updated_at)
+             VALUES (1, 'admin', 'Admin', 'hash', 1, 1)",
+            [],
+        )
+        .unwrap();
+        let px = create_proxy(
+            c,
+            &NewProxyInstance {
+                slug: Some("px-clean-t3".into()),
+                title: "PX Clean T3".into(),
+                description: String::new(),
+                host: "127.0.0.1".into(),
+                preferred_port: Some(19933),
+                target_url: "https://upstream.example/mcp".into(),
+                transport: "streamable".into(),
+                timeout_ms: DEFAULT_TIMEOUT_MS,
+                allow_localhost_target: false,
+                auto_start: false,
+            },
+            1000,
+        )
+        .unwrap();
+
+        let cli = create_dynamic_client(
+            c,
+            &NewDynamicOAuthClient {
+                workspace_id: &px.id,
+                client_name: "idle-client",
+                redirect_uris: &["https://client.example/cb".into()],
+                grant_types: &["authorization_code".into()],
+                response_types: &["code".into()],
+                token_endpoint_auth_method: "none",
+                client_secret_hash: None,
+                scopes: &[],
+                now: 1000,
+            },
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO oauth_remembered_consents
+               (target_kind, target_id, user_id, client_id, redirect_uri, resource, scopes_json, single_session, created_at, updated_at)
+             VALUES ('proxy', ?1, 1, ?2, 'https://client.example/cb', '', '[]', 1, 1000, 1000)",
+            params![&px.id, &cli.client_id],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO oauth_single_session_grants
+               (target_kind, target_id, grant_subject, client_id, session_key, created_at, last_refreshed_at, last_seen, expires_at)
+             VALUES ('proxy', ?1, 'sub-idle', ?2, 'sess-idle', 1000, 1000, 1000, 9999999)",
+            params![&px.id, &cli.client_id],
+        )
+        .unwrap();
+
+        // Pruning idle DCR client also cleans its remembered consent and single-session grant.
+        let pruned = prune_dynamic_clients(c, &px.id, 10_000, 1_000, 10).unwrap();
+        assert_eq!(pruned, 1);
+        let rc_after_prune: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM oauth_remembered_consents WHERE target_kind = 'proxy' AND target_id = ?1 AND client_id = ?2",
+                params![&px.id, &cli.client_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rc_after_prune, 0);
+        let ssg_after_prune: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM oauth_single_session_grants WHERE target_kind = 'proxy' AND target_id = ?1 AND client_id = ?2",
+                params![&px.id, &cli.client_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ssg_after_prune, 0);
+
+        // Re-insert polymorphic rows for another client and delete the proxy itself.
+        c.execute(
+            "INSERT INTO oauth_remembered_consents
+               (target_kind, target_id, user_id, client_id, redirect_uri, resource, scopes_json, single_session, created_at, updated_at)
+             VALUES ('proxy', ?1, 1, 'cli-keep', 'https://client.example/cb', '', '[]', 1, 1000, 1000)",
+            params![&px.id],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO oauth_single_session_grants
+               (target_kind, target_id, grant_subject, client_id, session_key, created_at, last_refreshed_at, last_seen, expires_at)
+             VALUES ('proxy', ?1, 'sub-keep', 'cli-keep', 'sess-keep', 1000, 1000, 1000, 9999999)",
+            params![&px.id],
+        )
+        .unwrap();
+
+        assert!(delete_proxy(c, &px.id).unwrap());
+        let rc_after_del: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM oauth_remembered_consents WHERE target_kind = 'proxy' AND target_id = ?1",
+                params![&px.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rc_after_del, 0);
+        let ssg_after_del: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM oauth_single_session_grants WHERE target_kind = 'proxy' AND target_id = ?1",
+                params![&px.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ssg_after_del, 0);
     }
 }

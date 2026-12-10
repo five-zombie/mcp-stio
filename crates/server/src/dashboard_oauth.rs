@@ -934,6 +934,17 @@ struct VerifiedIdClaims {
     email: Option<String>,
 }
 
+fn constant_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 fn verify_id_token(
     id_token: &str,
     issuer: &str,
@@ -965,6 +976,8 @@ fn verify_id_token(
                 "JWKS does not contain the id_token kid",
             )
         })?;
+    let alg = crate::auth::validate_asymmetric_jwt_alg(header.alg, jwk)
+        .map_err(|msg| ApiError::new(StatusCode::UNAUTHORIZED, "invalid_id_token", msg))?;
     let dec = DecodingKey::from_jwk(jwk).map_err(|_| {
         ApiError::new(
             StatusCode::UNAUTHORIZED,
@@ -973,7 +986,8 @@ fn verify_id_token(
         )
     })?;
 
-    let mut validation = Validation::new(header.alg);
+    let mut validation = Validation::new(alg);
+    validation.validate_nbf = true;
     validation.leeway = 60;
     validation.set_issuer(&[issuer]);
     validation.set_audience(&[client_id]);
@@ -999,7 +1013,7 @@ fn verify_id_token(
     }
 
     let nonce = claims.get("nonce").and_then(|v| v.as_str()).unwrap_or("");
-    if nonce != expected_nonce {
+    if nonce.is_empty() || !constant_eq_bytes(nonce.as_bytes(), expected_nonce.as_bytes()) {
         return Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
             "invalid_nonce",

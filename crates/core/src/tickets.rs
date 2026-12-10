@@ -312,8 +312,12 @@ pub fn plan_propagation(
         if r.last_version >= new_version {
             continue;
         }
-        // Avoid duplicate notice if already notified via a declarative ref.
-        let already = refs.iter().any(|rf| rf.ticket_id == r.reader_ticket);
+        // Avoid duplicate notice only if already covered by a declarative ref on the same (ticket, symbol).
+        let already = refs.iter().any(|rf| {
+            rf.ticket_id == r.reader_ticket
+                && rf.ref_ticket_id == changed_ticket
+                && rf.symbol == changed_symbol
+        });
         if !already {
             actions.push(PropagationAction::Notify {
                 ticket_id: r.reader_ticket.clone(),
@@ -372,17 +376,20 @@ pub struct MutationEvent {
 }
 
 /// Ping-pong detector (D24): ticket pairs that trigger each other's mutations
-/// alternately more than `threshold` times within `window_ms` → frozen.
+/// in both directions (`A -> B` and `B -> A`) more than `threshold` times within `window_ms` → frozen.
 pub fn detect_ping_pong(
     history: &[MutationEvent],
     window_ms: i64,
     threshold: u32,
 ) -> Option<(String, String)> {
-    // count two-way pairs (A triggered by B) and (B triggered by A) in the latest window.
+    if window_ms <= 0 {
+        return None;
+    }
+    // Count two-way pairs deterministically (BTreeMap) in the latest window.
     let latest = history.iter().map(|h| h.at_ms).max()?;
-    let cutoff = latest - window_ms;
-    let mut pair_counts: std::collections::HashMap<(String, String), u32> =
-        std::collections::HashMap::new();
+    let cutoff = latest.saturating_sub(window_ms);
+    let mut pair_counts: std::collections::BTreeMap<(String, String), (u32, u32)> =
+        std::collections::BTreeMap::new();
 
     for h in history {
         if h.at_ms < cutoff {
@@ -391,21 +398,25 @@ pub fn detect_ping_pong(
         if let Some(by) = &h.triggered_by
             && by != &h.ticket_id
         {
-            // A triggered by B → key (min,max) so (A,B)==(B,A)
-            let key = if h.ticket_id < *by {
-                (h.ticket_id.clone(), by.clone())
+            // Normalize key to (min, max) and track each direction separately.
+            if h.ticket_id < *by {
+                let entry = pair_counts
+                    .entry((h.ticket_id.clone(), by.clone()))
+                    .or_insert((0, 0));
+                entry.0 = entry.0.saturating_add(1);
             } else {
-                (by.clone(), h.ticket_id.clone())
-            };
-            *pair_counts.entry(key).or_insert(0) += 1;
+                let entry = pair_counts
+                    .entry((by.clone(), h.ticket_id.clone()))
+                    .or_insert((0, 0));
+                entry.1 = entry.1.saturating_add(1);
+            }
         }
     }
 
     pair_counts
         .into_iter()
-        .filter(|(_, c)| *c > threshold)
+        .find(|(_, (ab, ba))| *ab > 0 && *ba > 0 && ab.saturating_add(*ba) > threshold)
         .map(|((a, b), _)| (a, b))
-        .next()
 }
 
 /// Verify `base_versions` (D24 optimistic locking): compare agent-claimed versions
@@ -1090,6 +1101,55 @@ mod tests {
             },
         ];
         assert_eq!(detect_ping_pong(&old, 1000, 3), None);
+
+        // One-way cascade (A triggered by B only, never B by A) is not two-way ping-pong (AUD-T4-04)
+        let one_way = vec![
+            MutationEvent {
+                ticket_id: "A".into(),
+                triggered_by: Some("B".into()),
+                at_ms: 1000,
+            },
+            MutationEvent {
+                ticket_id: "A".into(),
+                triggered_by: Some("B".into()),
+                at_ms: 2000,
+            },
+            MutationEvent {
+                ticket_id: "A".into(),
+                triggered_by: Some("B".into()),
+                at_ms: 3000,
+            },
+            MutationEvent {
+                ticket_id: "A".into(),
+                triggered_by: Some("B".into()),
+                at_ms: 4000,
+            },
+        ];
+        assert_eq!(detect_ping_pong(&one_way, 10_000, 3), None);
+        assert_eq!(detect_ping_pong(&history, 0, 3), None);
+        assert_eq!(detect_ping_pong(&history, -100, 3), None);
+    }
+
+    #[test]
+    fn aud_t4_05_read_edge_not_suppressed_by_unrelated_declarative_ref() {
+        let refs = vec![RefRow {
+            ticket_id: "D".into(),
+            ref_ticket_id: "OTHER".into(),
+            symbol: "other_fn".into(),
+            baseline_version: 1,
+            consumer_state: TicketState::InProgress,
+        }];
+        let readers = vec![ReadRow {
+            reader_ticket: "D".into(),
+            read_ticket: "A".into(),
+            last_version: 1,
+        }];
+        let actions = plan_propagation("A", "foo", 2, &refs, &readers);
+        assert_eq!(actions.len(), 1);
+        assert!(matches!(
+            &actions[0],
+            PropagationAction::Notify { ticket_id, .. } if ticket_id == "D"
+        ));
     }
 
     #[test]

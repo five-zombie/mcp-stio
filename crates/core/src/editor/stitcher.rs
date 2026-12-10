@@ -167,10 +167,11 @@ pub fn stitch(
                 len: base.len(),
             });
         }
-        let mut shift: i64 = 0;
+        let mut shift: i128 = 0;
         for c in committed {
             if c.end <= p.start {
-                shift += c.replacement.len() as i64 - (c.end - c.start) as i64;
+                let delta = (c.replacement.len() as i128) - ((c.end - c.start) as i128);
+                shift = shift.saturating_add(delta);
             } else if c.start >= p.end {
                 // after pending: no shift
             } else {
@@ -180,9 +181,13 @@ pub fn stitch(
                 });
             }
         }
-        let new_start = p.start as i64 + shift;
-        let new_end = p.end as i64 + shift;
-        if new_start < 0 || new_end < 0 {
+        let new_start = (p.start as i128).saturating_add(shift);
+        let new_end = (p.end as i128).saturating_add(shift);
+        if new_start < 0
+            || new_end < 0
+            || new_start > usize::MAX as i128
+            || new_end > usize::MAX as i128
+        {
             return Err(StitchError::RebaseUnderflow {
                 block: p.block.clone(),
             });
@@ -253,7 +258,11 @@ pub fn stitch_semantic(
                 .iter()
                 .position(|c| c.block == p.block && c.start == p.start && c.end == p.end)
         {
-            if p.start > p.end || p.end > base_str.len() {
+            if p.start > p.end
+                || p.end > base_str.len()
+                || !base_str.is_char_boundary(p.start)
+                || !base_str.is_char_boundary(p.end)
+            {
                 return Err(StitchError::OutOfRange {
                     block: p.block.clone(),
                     start: p.start,
@@ -735,5 +744,27 @@ mod tests {
         ];
         let err = apply_edits(b"abcdef", &edits).unwrap_err();
         assert!(matches!(err, StitchError::Overlap { .. }));
+    }
+
+    #[test]
+    fn aud_t4_03_stitch_semantic_rejects_mid_utf8_boundary_without_panic() {
+        // 'é' occupies 2 bytes [0..2]; start=1 falls inside the multi-byte UTF-8 sequence.
+        let base = "é\nuse a::{X};\n".as_bytes();
+        let committed = vec![BlockEdit {
+            ticket_id: "t1".into(),
+            block: "import::group".into(),
+            start: 1,
+            end: 5,
+            replacement: "use a::{X, Y};\n".into(),
+        }];
+        let pending = vec![BlockEdit {
+            ticket_id: "t2".into(),
+            block: "import::group".into(),
+            start: 1,
+            end: 5,
+            replacement: "use a::{X, Z};\n".into(),
+        }];
+        let err = stitch_semantic(base, &committed, &pending, AstLanguage::Rust).unwrap_err();
+        assert!(matches!(err, StitchError::OutOfRange { .. }));
     }
 }

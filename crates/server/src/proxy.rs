@@ -497,6 +497,20 @@ impl ProxyManager {
             let max_attempts = if can_retry { 2 } else { 1 };
             let mut attempt = 0;
             while attempt < max_attempts {
+                if attempt > 0 {
+                    // Never retry into a circuit breaker that just opened on the previous attempt (AUD-T5-03).
+                    let still_allowed = {
+                        let mut slots = mcp_studio_core::lock(&self.slots);
+                        slots
+                            .entry(conn.id.clone())
+                            .or_default()
+                            .breaker
+                            .allow(now_ms)
+                    };
+                    if !still_allowed {
+                        break;
+                    }
+                }
                 attempt += 1;
                 let started = Instant::now();
                 let payload = json!({
@@ -545,6 +559,8 @@ impl ProxyManager {
                     }
                     Err(e) => {
                         let elapsed = started.elapsed().as_millis() as u64;
+                        let transient = is_transient_proxy_error(&e);
+                        let will_retry = transient && attempt < max_attempts;
                         {
                             let mut slots = mcp_studio_core::lock(&self.slots);
                             let slot = slots.entry(conn.id.clone()).or_default();
@@ -552,20 +568,34 @@ impl ProxyManager {
                             slot.metrics.errors = slot.metrics.errors.saturating_add(1);
                             slot.metrics.total_latency_ms =
                                 slot.metrics.total_latency_ms.saturating_add(elapsed);
-                            if attempt < max_attempts {
+                            if will_retry {
                                 slot.metrics.retries = slot.metrics.retries.saturating_add(1);
                             }
-                            slot.breaker.record_failure(now_ms);
+                            if transient {
+                                slot.breaker.record_failure(now_ms);
+                            }
                         }
-                        persist_runtime(
-                            state,
-                            &conn.id,
-                            "down",
-                            Some(elapsed as i64),
-                            Some(&e.message),
-                            now_ms,
-                        );
+                        if transient {
+                            persist_runtime(
+                                state,
+                                &conn.id,
+                                "down",
+                                Some(elapsed as i64),
+                                Some(&e.message),
+                                now_ms,
+                            );
+                        }
                         last_err = Some(e);
+                        if !transient {
+                            // Deterministic error (4xx client error / SSRF guard): do not retry or fail over.
+                            return Err(last_err.unwrap_or_else(|| {
+                                ProxyError::new(
+                                    502,
+                                    "upstream_unreachable",
+                                    "upstream rejected request",
+                                )
+                            }));
+                        }
                     }
                 }
             }
@@ -579,6 +609,18 @@ impl ProxyManager {
             )
         }))
     }
+}
+
+/// Returns `true` only for transient dependency failures that warrant bounded retry
+/// and circuit-breaker failure counting (never deterministic 4xx client/SSRF errors, AUD-T5-03).
+fn is_transient_proxy_error(err: &ProxyError) -> bool {
+    if matches!(
+        err.code,
+        "unsafe_upstream" | "upstream_client_error" | "serialize_error"
+    ) {
+        return false;
+    }
+    err.status >= 500 || matches!(err.status, 408 | 429)
 }
 
 fn load_connection_with_secrets(
@@ -701,6 +743,13 @@ fn send_jsonrpc_with_ssrf(
         let resp = match req.send_bytes(&body_bytes) {
             Ok(r) => r,
             Err(ureq::Error::Status(code, _)) => {
+                if (400..500).contains(&code) && !matches!(code, 408 | 429) {
+                    return Err(ProxyError::new(
+                        code,
+                        "upstream_client_error",
+                        format!("upstream rejected request with HTTP {code}"),
+                    ));
+                }
                 return Err(ProxyError::new(
                     502,
                     "upstream_unreachable",
@@ -838,4 +887,56 @@ fn extract_tool_defs(list_json: &Value) -> Vec<UpstreamToolDef> {
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aud_t5_03_transient_vs_deterministic_error_classification() {
+        // Deterministic errors must NEVER be retried or trip circuit breaker.
+        assert!(!is_transient_proxy_error(&ProxyError::new(
+            400,
+            "upstream_client_error",
+            "bad request"
+        )));
+        assert!(!is_transient_proxy_error(&ProxyError::new(
+            403,
+            "upstream_client_error",
+            "forbidden"
+        )));
+        assert!(!is_transient_proxy_error(&ProxyError::new(
+            422,
+            "unsafe_upstream",
+            "SSRF blocked"
+        )));
+        assert!(!is_transient_proxy_error(&ProxyError::new(
+            500,
+            "serialize_error",
+            "local serialize"
+        )));
+
+        // Transient transport/5xx/rate-limit errors are eligible for bounded retry & breaker tracking.
+        assert!(is_transient_proxy_error(&ProxyError::new(
+            502,
+            "upstream_unreachable",
+            "connection reset"
+        )));
+        assert!(is_transient_proxy_error(&ProxyError::new(
+            503,
+            "upstream_unreachable",
+            "service unavailable"
+        )));
+        assert!(is_transient_proxy_error(&ProxyError::new(
+            429,
+            "upstream_unreachable",
+            "rate limited"
+        )));
+        assert!(is_transient_proxy_error(&ProxyError::new(
+            408,
+            "upstream_unreachable",
+            "request timeout"
+        )));
+    }
 }

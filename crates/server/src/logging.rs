@@ -329,53 +329,7 @@ impl Logger {
 
         let ts_ms = now_ms();
         let ts = iso_timestamp(ts_ms);
-        let mut out = String::with_capacity(256);
-        out.push_str("{\"ts\":");
-        push_quoted(&mut out, &ts);
-        out.push_str(",\"level\":");
-        push_quoted(&mut out, level.label());
-        out.push_str(",\"msg\":");
-        push_quoted(&mut out, msg);
-
-        let mut redacted_line = String::with_capacity(256);
-        redacted_line.push_str("{\"ts\":");
-        push_quoted(&mut redacted_line, &ts);
-        redacted_line.push_str(",\"ts_ms\":");
-        redacted_line.push_str(&ts_ms.to_string());
-        redacted_line.push_str(",\"level\":");
-        push_quoted(&mut redacted_line, level.label());
-        redacted_line.push_str(",\"msg\":");
-        push_quoted(&mut redacted_line, msg);
-
-        let mut ring_fields = Vec::with_capacity(fields.len());
-        for f in fields {
-            out.push(',');
-            push_quoted(&mut out, f.name);
-            out.push(':');
-            let raw_val = match &f.value {
-                Value::SRef(s) => {
-                    push_quoted(&mut out, s);
-                    s.clone()
-                }
-                Value::I(v) => {
-                    let s = v.to_string();
-                    out.push_str(&s);
-                    s
-                }
-            };
-            let safe_val = if is_sensitive_key(f.name) {
-                "[REDACTED]".to_string()
-            } else {
-                raw_val
-            };
-            redacted_line.push(',');
-            push_quoted(&mut redacted_line, f.name);
-            redacted_line.push(':');
-            push_quoted(&mut redacted_line, &safe_val);
-            ring_fields.push((f.name.to_string(), safe_val));
-        }
-        out.push_str("}\n");
-        redacted_line.push_str("}\n");
+        let (out, redacted_line, ring_fields) = format_log_lines(&ts, ts_ms, level, msg, fields);
 
         let entry = LogEntry {
             ts_ms,
@@ -439,6 +393,66 @@ impl Logger {
     pub fn error(&self, msg: &str, fields: &[Field]) {
         self.log(Level::Error, msg, fields);
     }
+}
+
+/// Build redacted JSONL lines for both stderr (`out`) and workspace disk log (`redacted_line`),
+/// plus redacted ring-buffer field tuples so secrets never leak to stderr/journald (AUD-T6-01).
+fn format_log_lines(
+    ts: &str,
+    ts_ms: i64,
+    level: Level,
+    msg: &str,
+    fields: &[Field],
+) -> (String, String, Vec<(String, String)>) {
+    let mut out = String::with_capacity(256);
+    out.push_str("{\"ts\":");
+    push_quoted(&mut out, ts);
+    out.push_str(",\"level\":");
+    push_quoted(&mut out, level.label());
+    out.push_str(",\"msg\":");
+    push_quoted(&mut out, msg);
+
+    let mut redacted_line = String::with_capacity(256);
+    redacted_line.push_str("{\"ts\":");
+    push_quoted(&mut redacted_line, ts);
+    redacted_line.push_str(",\"ts_ms\":");
+    redacted_line.push_str(&ts_ms.to_string());
+    redacted_line.push_str(",\"level\":");
+    push_quoted(&mut redacted_line, level.label());
+    redacted_line.push_str(",\"msg\":");
+    push_quoted(&mut redacted_line, msg);
+
+    let mut ring_fields = Vec::with_capacity(fields.len());
+    for f in fields {
+        let sensitive = is_sensitive_key(f.name);
+        out.push(',');
+        push_quoted(&mut out, f.name);
+        out.push(':');
+        let safe_val = if sensitive {
+            push_quoted(&mut out, "[REDACTED]");
+            "[REDACTED]".to_string()
+        } else {
+            match &f.value {
+                Value::SRef(s) => {
+                    push_quoted(&mut out, s);
+                    s.clone()
+                }
+                Value::I(v) => {
+                    let s = v.to_string();
+                    out.push_str(&s);
+                    s
+                }
+            }
+        };
+        redacted_line.push(',');
+        push_quoted(&mut redacted_line, f.name);
+        redacted_line.push(':');
+        push_quoted(&mut redacted_line, &safe_val);
+        ring_fields.push((f.name.to_string(), safe_val));
+    }
+    out.push_str("}\n");
+    redacted_line.push_str("}\n");
+    (out, redacted_line, ring_fields)
 }
 
 fn extract_workspace_id(fields: &[Field]) -> Option<String> {
@@ -670,6 +684,38 @@ mod tests {
         assert_eq!(
             build_calls.load(Ordering::SeqCst),
             MAX_WORKSPACE_REQUEST_TRACES
+        );
+    }
+
+    #[test]
+    fn aud_t6_01_stderr_json_line_redacts_sensitive_fields() {
+        let (stderr_line, file_line, ring) = format_log_lines(
+            "2026-12-10T00:00:00.000Z",
+            1_796_860_800_000,
+            Level::Warn,
+            "auth check",
+            &[
+                field("workspace_id", "ws-1"),
+                field("setup_token", "tok-super-secret"),
+                field("api_key", "key-super-secret"),
+                int_field("status", 401),
+            ],
+        );
+        assert!(!stderr_line.contains("tok-super-secret"), "{stderr_line}");
+        assert!(!stderr_line.contains("key-super-secret"), "{stderr_line}");
+        assert!(
+            stderr_line.contains("\"setup_token\":\"[REDACTED]\""),
+            "{stderr_line}"
+        );
+        assert!(
+            stderr_line.contains("\"api_key\":\"[REDACTED]\""),
+            "{stderr_line}"
+        );
+        assert!(stderr_line.contains("\"status\":401"), "{stderr_line}");
+        assert!(!file_line.contains("tok-super-secret"), "{file_line}");
+        assert!(
+            ring.iter()
+                .any(|(k, v)| k == "api_key" && v == "[REDACTED]")
         );
     }
 }

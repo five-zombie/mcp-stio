@@ -207,7 +207,7 @@ impl ToolRuntime {
                     "UPDATE tickets SET claim_expires_at = ?1, mcp_session_id = COALESCE(?2, mcp_session_id),
                          state = CASE WHEN state = 'claimed' THEN 'in_progress' ELSE state END, updated_at = ?3
                      WHERE workspace_id = ?4 AND id = ?5",
-                    params![now + expires_in_ms, session_id, now, workspace_id, tid],
+                    params![now.saturating_add(expires_in_ms), session_id, now, workspace_id, tid],
                 )
                 .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
 

@@ -1465,7 +1465,7 @@ impl ToolRuntime {
             && t.claim_expires_at.is_none_or(|exp| exp > now)
         {
             let renew_ttl = match t.claim_expires_at {
-                Some(exp) if exp - now <= domain::MAX_VIRTUAL_SESSION_TTL_MS => {
+                Some(exp) if exp.saturating_sub(now) <= domain::MAX_VIRTUAL_SESSION_TTL_MS => {
                     domain::MAX_VIRTUAL_SESSION_TTL_MS
                 }
                 _ => self.lease_ms,
@@ -8323,5 +8323,84 @@ pub fn api_pong() -> i32 { 3 }
         assert_eq!(blocked_buf.code, "scope_denied");
 
         std::fs::remove_dir_all(&proj).ok();
+    }
+
+    #[test]
+    fn aud_t6_02_tool_registry_schema_idempotency_and_cross_ws_parity() {
+        use std::collections::HashSet;
+
+        let mut seen = HashSet::new();
+        let session_prop = json!({ "type": ["string", "null"] });
+        for def in TOOLS {
+            assert!(
+                seen.insert(def.name),
+                "duplicate tool name registered in TOOLS: {}",
+                def.name
+            );
+            let schema = crate::mcp_guides::tool_input_schema(def.name, session_prop.clone());
+            assert_eq!(
+                schema.get("type").and_then(|v| v.as_str()),
+                Some("object"),
+                "tool '{}' must expose an object inputSchema",
+                def.name
+            );
+            assert!(
+                schema
+                    .get("properties")
+                    .and_then(|v| v.as_object())
+                    .is_some(),
+                "tool '{}' must expose properties object in inputSchema",
+                def.name
+            );
+        }
+
+        // Every cross-workspace read tool must exist in TOOLS and be marked idempotent.
+        for tool in mcp_studio_core::policy::CROSS_WORKSPACE_READ_TOOLS {
+            assert!(
+                seen.contains(*tool),
+                "CROSS_WORKSPACE_READ_TOOLS contains unregistered tool '{tool}'"
+            );
+            assert!(
+                mcp_studio_core::queue::is_tool_idempotent(tool),
+                "CROSS_WORKSPACE_READ_TOOLS entry '{tool}' must be idempotent"
+            );
+        }
+
+        // Canonical read-only tools must be idempotent; mutating & stale/removed names must not.
+        for expected_idem in [
+            "workflow.status",
+            "profile.get",
+            "ticket.read",
+            "plan.read",
+            "cmd.list",
+            "cmd.status",
+            "gh.pr_list",
+            "gh.actions_list",
+            "symbol.list",
+            "symbol.references",
+        ] {
+            assert!(seen.contains(expected_idem), "missing tool {expected_idem}");
+            assert!(
+                mcp_studio_core::queue::is_tool_idempotent(expected_idem),
+                "expected '{expected_idem}' to be idempotent"
+            );
+        }
+        for expected_non_idem in [
+            "ticket.create",
+            "buffer.commit",
+            "cmd.exec",
+            "git.push",
+            "gh.pr_create",
+            "knowledge.write",
+            "ticket.get",
+            "plan.get",
+            "gh.pr.list",
+            "code.symbol",
+        ] {
+            assert!(
+                !mcp_studio_core::queue::is_tool_idempotent(expected_non_idem),
+                "'{expected_non_idem}' must not be marked idempotent"
+            );
+        }
     }
 }

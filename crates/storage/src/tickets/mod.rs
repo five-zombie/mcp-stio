@@ -602,10 +602,40 @@ fn transition_inner(
     } else {
         String::new()
     };
+    let next_claim_expires = if matches!(
+        to,
+        TicketState::Open | TicketState::Pending | TicketState::Done | TicketState::Cancelled
+    ) {
+        None
+    } else {
+        t.claim_expires_at
+    };
+    let next_emergency_at = if matches!(to, TicketState::Done | TicketState::Cancelled) {
+        None
+    } else {
+        t.emergency_at
+    };
     conn.execute(
-        "UPDATE tickets SET state = ?1, pending_reason = ?2, owner_agent = ?3, mcp_session_id = ?4, updated_at = ?5
-         WHERE workspace_id = ?6 AND id = ?7",
-        params![to.as_str(), pending_reason, owner, session, now, ws, ticket_id],
+        "UPDATE tickets
+            SET state = ?1,
+                pending_reason = ?2,
+                owner_agent = ?3,
+                mcp_session_id = ?4,
+                claim_expires_at = ?5,
+                emergency_at = ?6,
+                updated_at = ?7
+          WHERE workspace_id = ?8 AND id = ?9",
+        params![
+            to.as_str(),
+            pending_reason,
+            owner,
+            session,
+            next_claim_expires,
+            next_emergency_at,
+            now,
+            ws,
+            ticket_id
+        ],
     )
     .map_err(|e| from_db(db_err(e)))?;
     if matches!(
@@ -765,7 +795,7 @@ pub fn try_claim_with_session(
                 emergency_at: t.emergency_at,
             });
         }
-        if !matches!(t.state.as_str(), "open" | "emergency") {
+        if !matches!(t.state.as_str(), "open" | "emergency" | "unfinished") {
             return Ok(None); // double claim: loses, not a false success
         }
         // D40: tickets bound to `created_by_session_id` (approved creator-only or emergency)
@@ -842,11 +872,12 @@ pub fn try_claim_with_session(
         // the entire claim transaction (fail-fast).
         acquire_manifest_locks(conn, ws, ticket_id, &t.files_json)?;
 
+        let lease_expiry = now.saturating_add(lease_ms.max(0));
         conn.execute(
             "UPDATE tickets SET state = 'claimed', owner_agent = ?1, mcp_session_id = ?2,
                  claim_expires_at = ?3, updated_at = ?4
-             WHERE workspace_id = ?5 AND id = ?6 AND state IN ('open','emergency')",
-            params![agent_id, mcp_session_id, now + lease_ms, now, ws, ticket_id],
+             WHERE workspace_id = ?5 AND id = ?6 AND state IN ('open','emergency','unfinished')",
+            params![agent_id, mcp_session_id, lease_expiry, now, ws, ticket_id],
         )
         .map_err(|e| from_db(db_err(e)))?;
         audit(
@@ -874,12 +905,13 @@ pub fn renew_lease(
     now: i64,
     lease_ms: i64,
 ) -> Result<bool, TicketError> {
+    let lease_expiry = now.saturating_add(lease_ms.max(0));
     let n = conn
         .execute(
-            "UPDATE tickets SET claim_expires_at = ?1, updated_at = ?1
-             WHERE workspace_id = ?2 AND id = ?3 AND owner_agent = ?4
+            "UPDATE tickets SET claim_expires_at = ?1, updated_at = ?2
+             WHERE workspace_id = ?3 AND id = ?4 AND owner_agent = ?5
                AND state IN ('claimed','in_progress')",
-            params![now + lease_ms, ws, ticket_id, agent_id],
+            params![lease_expiry, now, ws, ticket_id, agent_id],
         )
         .map_err(|e| from_db(db_err(e)))?;
     Ok(n > 0)

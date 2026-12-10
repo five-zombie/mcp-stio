@@ -814,6 +814,18 @@ impl WebhookDispatcher {
             );
             return false;
         }
+        let mut guard = mcp_studio_core::lock(&self.tasks);
+        guard.retain(|h| !h.is_finished());
+        if guard.len() >= MAX_TRACKED_WEBHOOK_TASKS {
+            logger.warn(
+                "webhook task tracker at capacity; shedding dispatch",
+                &[
+                    crate::logging::field("context", context),
+                    crate::logging::int_field("tracked", guard.len() as i64),
+                ],
+            );
+            return false;
+        }
         let permit_pool = self.concurrency.clone();
         let logger_clone = logger.clone();
         let ctx = context.to_string();
@@ -828,14 +840,6 @@ impl WebhookDispatcher {
                 }
             }
         });
-        let mut guard = mcp_studio_core::lock(&self.tasks);
-        guard.retain(|h| !h.is_finished());
-        if guard.len() >= MAX_TRACKED_WEBHOOK_TASKS {
-            logger.warn(
-                "webhook task tracker reached capacity",
-                &[crate::logging::int_field("tracked", guard.len() as i64)],
-            );
-        }
         guard.push(handle);
         true
     }
@@ -1471,6 +1475,12 @@ pub async fn live_events(
 pub fn render_tui_snapshot(db: &mcp_studio_storage::db::Db, now: i64) -> String {
     let c = db.conn();
     let ws_list = workspaces::list(c).unwrap_or_default();
+    let rt_by_id: std::collections::HashMap<String, workspaces::WorkspaceStatusSummary> =
+        workspaces::list_status_summaries(c)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| (s.id.clone(), s))
+            .collect();
     let ops = operations::list(c, None, 5).unwrap_or_default();
     let audit = accounts::list_audit(
         c,
@@ -1493,14 +1503,13 @@ pub fn render_tui_snapshot(db: &mcp_studio_storage::db::Db, now: i64) -> String 
     out.push_str("SLUG                 STATUS     AUTH     PREF   ACTUAL  TITLE\n");
     out.push_str("--------------------------------------------------------------------\n");
     for w in &ws_list {
-        let rt = workspaces::get_runtime(c, &w.id).ok().flatten();
-        let st = rt.as_ref().map(|r| r.status.as_str()).unwrap_or("stopped");
+        let summary = rt_by_id.get(&w.id);
+        let st = summary.map(|r| r.status.as_str()).unwrap_or("stopped");
         let pref = w
             .preferred_port
             .map(|p| p.to_string())
             .unwrap_or_else(|| "auto".into());
-        let act = rt
-            .as_ref()
+        let act = summary
             .and_then(|r| r.actual_port)
             .map(|p| p.to_string())
             .unwrap_or_else(|| "-".into());
@@ -2386,5 +2395,34 @@ mod tests {
         assert!(!state.control.has_live_subscribers());
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn aud_t5_06_webhook_dispatcher_sheds_when_tracked_capacity_reached() {
+        let dispatcher = WebhookDispatcher::new(2);
+        let logger = Arc::new(crate::logging::Logger::new(crate::config::Level::Error));
+        let (tx, rx) = tokio::sync::watch::channel(false);
+
+        for i in 0..MAX_TRACKED_WEBHOOK_TASKS {
+            let mut r = rx.clone();
+            assert!(
+                dispatcher.spawn_tracked(&logger, "test.cap", async move {
+                    let _ = r.wait_for(|done| *done).await;
+                }),
+                "task {i} below cap must be accepted"
+            );
+        }
+
+        // At capacity: additional dispatch must be shed cleanly (returns false).
+        assert!(
+            !dispatcher.spawn_tracked(&logger, "test.overflow", async {}),
+            "dispatch above MAX_TRACKED_WEBHOOK_TASKS must be shed"
+        );
+
+        let _ = tx.send(true);
+        let report = dispatcher.drain(Duration::from_secs(2), &logger).await;
+        assert_eq!(report.timed_out, 0);
+        assert_eq!(report.failed, 0);
+        assert_eq!(report.completed, MAX_TRACKED_WEBHOOK_TASKS);
     }
 }

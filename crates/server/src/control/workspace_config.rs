@@ -748,7 +748,7 @@ pub(super) async fn ws_auth_put(
 }
 
 fn is_loopback(host: &str) -> bool {
-    matches!(host, "127.0.0.1" | "localhost" | "::1")
+    mcp_studio_core::is_loopback_host(host)
 }
 
 fn map_auth_err(state: &AppState, e: &mcp_studio_storage::auth::AuthError) -> ApiError {

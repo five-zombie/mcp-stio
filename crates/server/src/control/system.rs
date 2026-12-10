@@ -199,7 +199,15 @@ pub(super) async fn system_restore(
 
     let rep = {
         let mut conn = mcp_studio_core::lock(&state.runtime.db);
-        let expected_kv = mcp_studio_storage::secrets::current_key_version(conn.conn()).ok();
+        let expected_kv = Some(
+            mcp_studio_storage::secrets::current_key_version(conn.conn()).map_err(|_| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "failed to read current key_version before restore",
+                )
+            })?,
+        );
         let rep = mcp_studio_storage::db::restore_backup_bundle(
             &mut conn,
             &bundle_dir,

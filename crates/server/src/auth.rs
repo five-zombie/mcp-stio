@@ -140,10 +140,14 @@ fn host_without_port(raw: &str) -> String {
 
 fn is_loopback_host_header(raw: &str) -> bool {
     let h = host_without_port(raw);
-    matches!(h.as_str(), "" | "localhost" | "127.0.0.1" | "::1")
+    h.is_empty() || mcp_studio_core::is_loopback_host(&h)
 }
 
 /// Detect whether an incoming MCP request arrived via a public/tunnel host rather than loopback.
+///
+/// Fail-closed: if Cloudflare headers are present OR either `X-Forwarded-Host` or `Host`
+/// indicates a non-loopback host, classify the request as public so a spoofed
+/// `X-Forwarded-Host: 127.0.0.1` can never downgrade a public request to `local_only`.
 pub fn is_public_request(headers: &HeaderMap) -> bool {
     if headers.contains_key("cf-connecting-ip") {
         return true;
@@ -153,18 +157,48 @@ pub fn is_public_request(headers: &HeaderMap) -> bool {
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        && !is_loopback_host_header(xfh)
     {
-        return !is_loopback_host_header(xfh);
+        return true;
     }
     if let Some(host) = headers
         .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        && !is_loopback_host_header(host)
     {
-        return !is_loopback_host_header(host);
+        return true;
     }
     false
+}
+
+/// Pin JWT verification to asymmetric JWS algorithms and cross-check against `jwk.alg` when present.
+pub(crate) fn validate_asymmetric_jwt_alg(
+    alg: jsonwebtoken::Algorithm,
+    jwk: &jsonwebtoken::jwk::Jwk,
+) -> Result<jsonwebtoken::Algorithm, &'static str> {
+    use jsonwebtoken::Algorithm;
+    use jsonwebtoken::jwk::KeyAlgorithm;
+
+    let expected_key_alg = match alg {
+        Algorithm::RS256 => KeyAlgorithm::RS256,
+        Algorithm::RS384 => KeyAlgorithm::RS384,
+        Algorithm::RS512 => KeyAlgorithm::RS512,
+        Algorithm::PS256 => KeyAlgorithm::PS256,
+        Algorithm::PS384 => KeyAlgorithm::PS384,
+        Algorithm::PS512 => KeyAlgorithm::PS512,
+        Algorithm::ES256 => KeyAlgorithm::ES256,
+        Algorithm::ES384 => KeyAlgorithm::ES384,
+        Algorithm::EdDSA => KeyAlgorithm::EdDSA,
+        _ => return Err("unsupported or non-asymmetric JWT algorithm"),
+    };
+    if let Some(jwk_alg) = jwk.common.key_algorithm
+        && jwk_alg != expected_key_alg
+    {
+        return Err("JWT header algorithm does not match JWKS key algorithm");
+    }
+    Ok(alg)
 }
 
 /// `WWW-Authenticate` challenge for bearer/oauth clients (RFC 9728 when OAuth is active).
@@ -428,9 +462,11 @@ pub fn verify_oauth_jwt(
             _ => true,
         })
         .ok_or_else(|| "JWKS does not contain the token kid".to_string())?;
+    let alg = validate_asymmetric_jwt_alg(header.alg, jwk).map_err(str::to_string)?;
     let dec = DecodingKey::from_jwk(jwk).map_err(|e| format!("invalid JWKS key: {e}"))?;
 
-    let mut validation = Validation::new(header.alg);
+    let mut validation = Validation::new(alg);
+    validation.validate_nbf = true;
     validation.leeway = 60;
     validation.set_issuer(std::slice::from_ref(&cfg.issuer));
     let mut audiences: Vec<String> = Vec::new();
@@ -546,6 +582,8 @@ pub fn protected_resource_metadata(
 
 // ---------------------------------------------------------------- jwks cache
 
+const MAX_JWKS_CACHE_ENTRIES: usize = 128;
+
 struct CacheEntry {
     jwks: jsonwebtoken::jwk::JwkSet,
     expires_at: i64,
@@ -554,6 +592,26 @@ struct CacheEntry {
 fn jwks_cache() -> &'static Mutex<HashMap<String, CacheEntry>> {
     static CACHE: OnceLock<Mutex<HashMap<String, CacheEntry>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn insert_jwks_cache_in(
+    cache: &mut HashMap<String, CacheEntry>,
+    key: String,
+    jwks: jsonwebtoken::jwk::JwkSet,
+    expires_at: i64,
+    now: i64,
+) {
+    cache.retain(|_, entry| entry.expires_at > now);
+    if !cache.contains_key(&key)
+        && cache.len() >= MAX_JWKS_CACHE_ENTRIES
+        && let Some(oldest_key) = cache
+            .iter()
+            .min_by_key(|(_, entry)| entry.expires_at)
+            .map(|(k, _)| k.clone())
+    {
+        cache.remove(&oldest_key);
+    }
+    cache.insert(key, CacheEntry { jwks, expires_at });
 }
 
 pub(crate) async fn jwks_for(
@@ -575,12 +633,12 @@ pub(crate) async fn jwks_for(
         .map_err(|_| "failed to run JWKS fetch".to_string())??;
 
     if let Ok(mut cache) = jwks_cache().lock() {
-        cache.insert(
+        insert_jwks_cache_in(
+            &mut cache,
             cfg.issuer.clone(),
-            CacheEntry {
-                jwks: jwks.clone(),
-                expires_at: now.saturating_add(ttl.max(1)),
-            },
+            jwks.clone(),
+            now.saturating_add(ttl.max(1)),
+            now,
         );
     }
     Ok(jwks)
@@ -684,11 +742,13 @@ pub fn verify_cf_access_jwt(
             _ => true,
         })
         .ok_or_else(|| "Cloudflare Access JWKS does not contain the token kid".to_string())?;
+    let alg = validate_asymmetric_jwt_alg(header.alg, jwk).map_err(str::to_string)?;
     let dec = DecodingKey::from_jwk(jwk)
         .map_err(|e| format!("invalid Cloudflare Access JWKS key: {e}"))?;
 
     let issuer = cfg.issuer();
-    let mut validation = Validation::new(header.alg);
+    let mut validation = Validation::new(alg);
+    validation.validate_nbf = true;
     validation.leeway = 60;
     validation.set_issuer(std::slice::from_ref(&issuer));
     validation.set_audience(std::slice::from_ref(&cfg.aud));
@@ -735,12 +795,12 @@ async fn cf_access_jwks_for(
     .map_err(|_| "failed to run Cloudflare Access JWKS fetch".to_string())??;
 
     if let Ok(mut cache) = jwks_cache().lock() {
-        cache.insert(
+        insert_jwks_cache_in(
+            &mut cache,
             cache_key,
-            CacheEntry {
-                jwks: jwks.clone(),
-                expires_at: now.saturating_add(600_000),
-            },
+            jwks.clone(),
+            now.saturating_add(600_000),
+            now,
         );
     }
     Ok(jwks)
@@ -1439,6 +1499,58 @@ LW+sxsD83UbTkMOaquwR5Ec=
             AuthResult::Allowed(_) => panic!("public unauth must never be allowed"),
         }
 
+        // 7. Spoofed X-Forwarded-Host: 127.0.0.1 with a public Host header must STILL be classified as public (AUD-T2-01)
+        let mut h_spoof = HeaderMap::new();
+        h_spoof.insert(axum::http::header::HOST, "mcp.example.com".parse().unwrap());
+        h_spoof.insert("x-forwarded-host", "127.0.0.1:9845".parse().unwrap());
+        assert!(
+            is_public_request(&h_spoof),
+            "non-loopback Host must not be downgraded to local by X-Forwarded-Host: 127.0.0.1"
+        );
+        match authenticate(&rt, ws, &h_spoof, now, "https://mcp.example.com").await {
+            AuthResult::Denied(d) => assert_eq!(d.status, 401),
+            AuthResult::Allowed(_) => {
+                panic!("spoofed X-Forwarded-Host must never bypass public auth")
+            }
+        }
+
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn jwt_algorithm_pinning_rejects_symmetric_and_mismatched_jwk_alg() {
+        let jwks = jwks();
+        let jwk = &jwks.keys[0];
+        assert!(validate_asymmetric_jwt_alg(jsonwebtoken::Algorithm::HS256, jwk).is_err());
+        assert!(validate_asymmetric_jwt_alg(jsonwebtoken::Algorithm::HS384, jwk).is_err());
+        assert!(validate_asymmetric_jwt_alg(jsonwebtoken::Algorithm::HS512, jwk).is_err());
+        assert!(validate_asymmetric_jwt_alg(jsonwebtoken::Algorithm::ES256, jwk).is_err());
+        assert_eq!(
+            validate_asymmetric_jwt_alg(jsonwebtoken::Algorithm::RS256, jwk),
+            Ok(jsonwebtoken::Algorithm::RS256)
+        );
+    }
+
+    #[test]
+    fn aud_t6_03_jwks_cache_evicts_expired_and_enforces_cap() {
+        let mut cache: HashMap<String, CacheEntry> = HashMap::new();
+        let sample = jwks();
+        let now = 10_000i64;
+        for i in 0..(MAX_JWKS_CACHE_ENTRIES + 16) {
+            insert_jwks_cache_in(
+                &mut cache,
+                format!("https://idp-{i}.example"),
+                sample.clone(),
+                now + 1_000 + (i as i64),
+                now,
+            );
+        }
+        assert_eq!(cache.len(), MAX_JWKS_CACHE_ENTRIES);
+        // Earliest-expiring entries were evicted while newest are retained.
+        assert!(!cache.contains_key("https://idp-0.example"));
+        assert!(cache.contains_key(&format!(
+            "https://idp-{}.example",
+            MAX_JWKS_CACHE_ENTRIES + 15
+        )));
     }
 }

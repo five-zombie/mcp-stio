@@ -778,12 +778,27 @@ pub fn update(
 pub fn delete(conn: &Connection, id: &str) -> Result<bool, DbError> {
     conn.execute_batch("BEGIN IMMEDIATE;").map_err(map)?;
     let res = (|| -> Result<bool, DbError> {
-        // Clean up all polymorphic secrets owned by the workspace & its upstreams (data-model.md §5.5).
+        // Clean up all polymorphic secrets & OAuth consent/session grants owned by the workspace,
+        // its upstreams, and its webhooks before cascade-deleting the workspace row (AUD-T3-01).
         conn.execute(
             "DELETE FROM secrets
               WHERE (owner_type IN ('tunnel', 'workspace_oauth') AND owner_id = ?1)
                  OR (owner_type = 'upstream_connection'
-                     AND owner_id IN (SELECT id FROM upstream_connections WHERE workspace_id = ?1))",
+                     AND owner_id IN (SELECT id FROM upstream_connections WHERE workspace_id = ?1))
+                 OR (owner_type = 'webhook'
+                     AND owner_id IN (SELECT id FROM webhooks WHERE workspace_id = ?1))",
+            params![id],
+        )
+        .map_err(map)?;
+        conn.execute(
+            "DELETE FROM oauth_remembered_consents
+              WHERE target_kind = 'workspace' AND target_id = ?1",
+            params![id],
+        )
+        .map_err(map)?;
+        conn.execute(
+            "DELETE FROM oauth_single_session_grants
+              WHERE target_kind = 'workspace' AND target_id = ?1",
             params![id],
         )
         .map_err(map)?;
@@ -1998,6 +2013,92 @@ mod tests {
         assert_eq!(s2.slug, "beta");
         assert_eq!(s2.status, "stopped");
         assert_eq!(s2.actual_port, None);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn aud_t3_01_delete_workspace_cleans_webhook_secrets_and_polymorphic_oauth_rows() {
+        let (dir, c) = conn();
+        c.execute(
+            "INSERT INTO users (id, username, display_name, password_hash, created_at, updated_at)
+             VALUES (1, 'admin', 'Admin', 'hash', 1, 1)",
+            [],
+        )
+        .unwrap();
+        let ws = create(&c, &sample_spec("cleanup-ws", "/tmp/cleanup-ws"), 100).unwrap();
+        let key = [0x42u8; crate::secrets::KEY_LEN];
+
+        let wh = crate::webhooks::create(
+            &c,
+            Some(&ws.id),
+            "https://hooks.example.test/ev",
+            &["ticket.emergency".to_string()],
+            true,
+            101,
+        )
+        .unwrap();
+        crate::secrets::put_secret(
+            &c,
+            &key,
+            1,
+            crate::secrets::SecretOwnerType::Webhook,
+            &wh.id,
+            "signing_secret",
+            b"super-secret-wh",
+            101,
+        )
+        .unwrap();
+
+        c.execute(
+            "INSERT INTO oauth_remembered_consents
+               (target_kind, target_id, user_id, client_id, redirect_uri, resource, scopes_json, single_session, created_at, updated_at)
+             VALUES ('workspace', ?1, 1, 'cli-1', 'https://client.example/cb', '', '[]', 1, 101, 101)",
+            params![&ws.id],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO oauth_single_session_grants
+               (target_kind, target_id, grant_subject, client_id, session_key, created_at, last_refreshed_at, last_seen, expires_at)
+             VALUES ('workspace', ?1, 'sub-1', 'cli-1', 'sess-1', 101, 101, 101, 999999)",
+            params![&ws.id],
+        )
+        .unwrap();
+
+        assert!(delete(&c, &ws.id).unwrap());
+
+        let wh_sec: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM secrets WHERE owner_type = 'webhook' AND owner_id = ?1",
+                params![&wh.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(wh_sec, 0, "webhook secret must be deleted with workspace");
+
+        let rc_cnt: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM oauth_remembered_consents WHERE target_kind = 'workspace' AND target_id = ?1",
+                params![&ws.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            rc_cnt, 0,
+            "remembered consents must be deleted with workspace"
+        );
+
+        let ssg_cnt: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM oauth_single_session_grants WHERE target_kind = 'workspace' AND target_id = ?1",
+                params![&ws.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            ssg_cnt, 0,
+            "single session grants must be deleted with workspace"
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }

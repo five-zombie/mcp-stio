@@ -44,6 +44,29 @@ fn validate_repo_slug(raw: &str) -> Result<String, ToolFailure> {
     Ok(format!("{owner}/{repo}"))
 }
 
+fn validate_gh_cli_value(
+    field: &str,
+    raw: &str,
+    allow_spaces: bool,
+) -> Result<String, ToolFailure> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed.starts_with('-')
+        || trimmed.contains('\0')
+        || trimmed.contains("..")
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || (!allow_spaces && c.is_whitespace()))
+    {
+        return Err(ToolFailure::new(
+            "invalid_params",
+            format!("invalid {field} value '{raw}'"),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
 fn infer_repo_from_git_remote(project_dir: Option<&Path>) -> Option<String> {
     let dir = project_dir?;
     if dir.as_os_str().is_empty() || !dir.is_dir() {
@@ -163,7 +186,7 @@ pub fn handle_gh_read(ctx: &GhCtx<'_>, tool: &str, args: &Value) -> Result<Value
                 .filter(|s| !s.is_empty())
             {
                 gh_args.push("-w".to_string());
-                gh_args.push(wf.to_string());
+                gh_args.push(validate_gh_cli_value("workflow", wf, true)?);
             }
             if let Some(br) = args
                 .get("branch")
@@ -172,7 +195,7 @@ pub fn handle_gh_read(ctx: &GhCtx<'_>, tool: &str, args: &Value) -> Result<Value
                 .filter(|s| !s.is_empty())
             {
                 gh_args.push("-b".to_string());
-                gh_args.push(br.to_string());
+                gh_args.push(validate_gh_cli_value("branch", br, false)?);
             }
             let raw = run_gh(&gh_args)?;
             let runs: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!([]));
@@ -356,7 +379,7 @@ pub fn handle_gh_write(
                 .filter(|s| !s.is_empty())
             {
                 gh_args.push("--head".to_string());
-                gh_args.push(head.to_string());
+                gh_args.push(validate_gh_cli_value("head", head, false)?);
             }
             if let Some(base) = args
                 .get("base")
@@ -365,7 +388,7 @@ pub fn handle_gh_write(
                 .filter(|s| !s.is_empty())
             {
                 gh_args.push("--base".to_string());
-                gh_args.push(base.to_string());
+                gh_args.push(validate_gh_cli_value("base", base, false)?);
             }
             if let Some(ref r) = repo_slug {
                 gh_args.push("-R".to_string());
@@ -414,5 +437,26 @@ pub fn handle_gh_write(
             "tool_not_found",
             format!("unknown gh write tool '{other}'"),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gh_cli_arg_validation_rejects_flag_injection_and_control_chars() {
+        assert!(validate_gh_cli_value("branch", "--repo=evil/repo", false).is_err());
+        assert!(validate_gh_cli_value("workflow", "-R", true).is_err());
+        assert!(validate_gh_cli_value("head", "feat/foo bar", false).is_err());
+        assert!(validate_gh_cli_value("base", "main\n--flag", false).is_err());
+        assert_eq!(
+            validate_gh_cli_value("branch", "feat/my-branch", false).unwrap(),
+            "feat/my-branch"
+        );
+        assert_eq!(
+            validate_gh_cli_value("workflow", "CI Build", true).unwrap(),
+            "CI Build"
+        );
     }
 }

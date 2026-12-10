@@ -372,6 +372,22 @@ impl BackgroundJobs {
         Ok((snap, is_heartbeat))
     }
 
+    /// Signal cancellation to all non-terminal background jobs on graceful shutdown (AUD-T5-02).
+    pub fn cancel_all(&self) -> usize {
+        let now = now_ms();
+        let mut g = crate::lock(&self.inner);
+        let mut count = 0usize;
+        for entry in g.jobs.values_mut() {
+            if !entry.status.is_terminal() {
+                entry.cancel_flag.store(true, Ordering::SeqCst);
+                entry.updated_at_ms = now;
+                entry.notify.notify_waiters();
+                count += 1;
+            }
+        }
+        count
+    }
+
     /// Cancel an active job: set the cancel flag so the worker promptly `kill()`s + `wait()`s.
     pub fn cancel(&self, workspace_id: &str, job_id: &str) -> Result<JobSnapshot, JobError> {
         let now = now_ms();

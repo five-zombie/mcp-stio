@@ -63,6 +63,8 @@ pub fn build_tls_acceptor_from_pem(cert_pem: &[u8], key_pem: &[u8]) -> Result<Tl
     Ok(TlsAcceptor::from(Arc::new(cfg)))
 }
 
+const TLS_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Serve an Axum `Router` over TLS (`rustls` + HTTP/1.1), injecting `ConnectInfo<SocketAddr>`.
 pub async fn serve_tls(
     listener: TcpListener,
@@ -70,8 +72,29 @@ pub async fn serve_tls(
     app: Router,
     logger: Arc<Logger>,
 ) -> std::io::Result<()> {
+    serve_tls_with_shutdown(listener, acceptor, app, logger, std::future::pending()).await
+}
+
+/// Serve an Axum `Router` over TLS with graceful accept-loop shutdown on `shutdown` (AUD-T5-02).
+pub async fn serve_tls_with_shutdown<F>(
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    app: Router,
+    logger: Arc<Logger>,
+    shutdown: F,
+) -> std::io::Result<()>
+where
+    F: std::future::Future<Output = ()> + Send,
+{
+    tokio::pin!(shutdown);
     loop {
-        let (tcp, peer_addr) = listener.accept().await?;
+        let (tcp, peer_addr) = tokio::select! {
+            _ = &mut shutdown => {
+                logger.info("control plane TLS listener shutting down", &[]);
+                return Ok(());
+            }
+            accepted = listener.accept() => accepted?,
+        };
         let acceptor = acceptor.clone();
         let app = app.clone();
         let logger = logger.clone();
@@ -109,6 +132,8 @@ pub async fn serve_tls(
             });
 
             if let Err(e) = hyper::server::conn::http1::Builder::new()
+                .timer(hyper_util::rt::TokioTimer::new())
+                .header_read_timeout(TLS_HEADER_READ_TIMEOUT)
                 .serve_connection(io, svc)
                 .await
             {
@@ -316,5 +341,30 @@ k8oDNBrBMaxm2KE0UBhJ9Uv5EB26LpR6mQpZMHeon+48cxbjrI5zWTdk\n\
 
         server_task.abort();
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn aud_t5_02_serve_tls_with_shutdown_exits_cleanly() {
+        let acceptor =
+            build_tls_acceptor_from_pem(TEST_CERT_PEM.as_bytes(), TEST_KEY_PEM.as_bytes()).unwrap();
+        let bind_addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+        let listener = TcpListener::bind(bind_addr).await.unwrap();
+        let logger = Arc::new(Logger::new(Level::Error));
+        let app = Router::new();
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            serve_tls_with_shutdown(listener, acceptor, app, logger, async move {
+                let _ = rx.await;
+            })
+            .await
+        });
+
+        let _ = tx.send(());
+        let res = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("serve_tls_with_shutdown must stop promptly on shutdown signal")
+            .expect("serve_tls_with_shutdown task must not panic");
+        assert!(res.is_ok(), "expected Ok(()), got {res:?}");
     }
 }

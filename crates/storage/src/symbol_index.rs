@@ -72,24 +72,43 @@ pub fn file_mtime_ms(path: &Path) -> i64 {
         .unwrap_or(0)
 }
 
-/// Remove all indexed symbols, references, and metadata for a single relative file path.
+/// Remove all indexed symbols, references, and metadata for a single relative file path atomically.
 pub fn remove_file(conn: &Connection, workspace_id: &str, rel_path: &str) -> Result<(), DbError> {
-    conn.execute(
-        "DELETE FROM workspace_symbols WHERE workspace_id = ?1 AND path = ?2",
-        params![workspace_id, rel_path],
-    )
-    .map_err(sql_err)?;
-    conn.execute(
-        "DELETE FROM workspace_symbol_refs WHERE workspace_id = ?1 AND path = ?2",
-        params![workspace_id, rel_path],
-    )
-    .map_err(sql_err)?;
-    conn.execute(
-        "DELETE FROM workspace_symbol_index_files WHERE workspace_id = ?1 AND path = ?2",
-        params![workspace_id, rel_path],
-    )
-    .map_err(sql_err)?;
-    Ok(())
+    conn.execute_batch("SAVEPOINT sp_sym_remove_file;")
+        .map_err(sql_err)?;
+    let res: Result<(), DbError> = (|| {
+        conn.execute(
+            "DELETE FROM workspace_symbols WHERE workspace_id = ?1 AND path = ?2",
+            params![workspace_id, rel_path],
+        )
+        .map_err(sql_err)?;
+        conn.execute(
+            "DELETE FROM workspace_symbol_refs WHERE workspace_id = ?1 AND path = ?2",
+            params![workspace_id, rel_path],
+        )
+        .map_err(sql_err)?;
+        conn.execute(
+            "DELETE FROM workspace_symbol_index_files WHERE workspace_id = ?1 AND path = ?2",
+            params![workspace_id, rel_path],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => conn
+            .execute_batch("RELEASE SAVEPOINT sp_sym_remove_file;")
+            .map_err(sql_err),
+        Err(e) => {
+            if let Err(rb_err) = conn.execute_batch(
+                "ROLLBACK TO SAVEPOINT sp_sym_remove_file; RELEASE SAVEPOINT sp_sym_remove_file;",
+            ) {
+                eprintln!(
+                    "mcp-studio-storage: failed to roll back savepoint sp_sym_remove_file: {rb_err}"
+                );
+            }
+            Err(e)
+        }
+    }
 }
 
 /// Incrementally re-index a single source file into `workspace_symbols` and

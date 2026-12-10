@@ -1768,3 +1768,114 @@ fn f22_bug_request_quota_escalation_ownership_and_anti_self_lock() {
     assert_eq!(resumed_after_del.state, "claimed");
     assert!(resumed_after_del.pending_reason.is_empty());
 }
+
+#[test]
+fn aud_t4_01_t4_02_unfinished_reclaim_and_renew_lease_timestamps() {
+    let (_dir, db, now) = setup();
+    let t = with_conn(&db, |c| {
+        create_ticket(
+            c,
+            DEFAULT_WORKSPACE,
+            "Reclaimable",
+            "",
+            r#"["src/lib.rs"]"#,
+            None,
+            now,
+        )
+    })
+    .unwrap();
+
+    // Claim -> renew_lease must set updated_at == now (NOT now + lease_ms).
+    let claimed = with_conn(&db, |c| {
+        try_claim_with_session(
+            c,
+            DEFAULT_WORKSPACE,
+            &t.id,
+            "agent-a",
+            Some("sess-a"),
+            now,
+            60_000,
+        )
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(claimed.claim_expires_at, Some(now + 60_000));
+    assert_eq!(claimed.updated_at, now);
+
+    let t_renew = now + 10_000;
+    assert!(
+        with_conn(&db, |c| {
+            renew_lease(c, DEFAULT_WORKSPACE, &t.id, "agent-a", t_renew, 60_000)
+        })
+        .unwrap()
+    );
+    let after_renew = with_conn(&db, |c| get_ticket(c, DEFAULT_WORKSPACE, &t.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_renew.claim_expires_at, Some(t_renew + 60_000));
+    assert_eq!(
+        after_renew.updated_at, t_renew,
+        "renew_lease must record current timestamp in updated_at, not future expiry"
+    );
+
+    // Move to in_progress -> review -> done (clears claim_expires_at) -> system marks unfinished.
+    for next in [
+        TicketState::InProgress,
+        TicketState::Review,
+        TicketState::Done,
+    ] {
+        with_conn(&db, |c| {
+            transition(
+                c,
+                DEFAULT_WORKSPACE,
+                &t.id,
+                next,
+                Actor::Agent,
+                Some("agent-a"),
+                "progress",
+                t_renew + 1_000,
+            )
+        })
+        .unwrap();
+    }
+    let done_t = with_conn(&db, |c| get_ticket(c, DEFAULT_WORKSPACE, &t.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(done_t.state, "done");
+    assert_eq!(
+        done_t.claim_expires_at, None,
+        "done transition must clear stale claim_expires_at"
+    );
+
+    with_conn(&db, |c| {
+        transition(
+            c,
+            DEFAULT_WORKSPACE,
+            &t.id,
+            TicketState::Unfinished,
+            Actor::System,
+            None,
+            "contract changed",
+            t_renew + 2_000,
+        )
+    })
+    .unwrap();
+
+    // AUD-T4-01: unfinished ticket MUST be re-claimable via try_claim_with_session.
+    let reclaimed = with_conn(&db, |c| {
+        try_claim_with_session(
+            c,
+            DEFAULT_WORKSPACE,
+            &t.id,
+            "agent-b",
+            Some("sess-b"),
+            t_renew + 3_000,
+            60_000,
+        )
+    })
+    .unwrap()
+    .expect("unfinished ticket must be reclaimable");
+    assert_eq!(reclaimed.state, "claimed");
+    assert_eq!(reclaimed.owner_agent.as_deref(), Some("agent-b"));
+    assert_eq!(reclaimed.mcp_session_id.as_deref(), Some("sess-b"));
+}

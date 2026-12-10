@@ -840,31 +840,47 @@ pub fn delete_dynamic_client(
     workspace_id: &str,
     client_id: &str,
 ) -> Result<bool, AuthError> {
-    conn.execute(
-        "UPDATE oauth_refresh_tokens SET revoked_at = 1
-          WHERE workspace_id = ?1 AND client_id = ?2 AND revoked_at IS NULL",
-        params![workspace_id, client_id],
-    )
-    .map_err(from_db)?;
-    conn.execute(
-        "UPDATE oauth_remembered_consents SET revoked_at = 1, updated_at = 1
-          WHERE target_kind = 'workspace' AND target_id = ?1 AND client_id = ?2 AND revoked_at IS NULL",
-        params![workspace_id, client_id],
-    )
-    .map_err(from_db)?;
-    conn.execute(
-        "DELETE FROM oauth_single_session_grants
-          WHERE target_kind = 'workspace' AND target_id = ?1 AND client_id = ?2",
-        params![workspace_id, client_id],
-    )
-    .map_err(from_db)?;
-    let n = conn
-        .execute(
-            "DELETE FROM oauth_dynamic_clients WHERE workspace_id = ?1 AND client_id = ?2",
+    conn.execute_batch("BEGIN IMMEDIATE;").map_err(from_db)?;
+    let res: Result<bool, AuthError> = (|| {
+        conn.execute(
+            "UPDATE oauth_refresh_tokens
+                SET revoked_at = CAST(strftime('%s','now') AS INTEGER) * 1000
+              WHERE workspace_id = ?1 AND client_id = ?2 AND revoked_at IS NULL",
             params![workspace_id, client_id],
         )
         .map_err(from_db)?;
-    Ok(n > 0)
+        conn.execute(
+            "UPDATE oauth_remembered_consents
+                SET revoked_at = CAST(strftime('%s','now') AS INTEGER) * 1000,
+                    updated_at = CAST(strftime('%s','now') AS INTEGER) * 1000
+              WHERE target_kind = 'workspace' AND target_id = ?1 AND client_id = ?2 AND revoked_at IS NULL",
+            params![workspace_id, client_id],
+        )
+        .map_err(from_db)?;
+        conn.execute(
+            "DELETE FROM oauth_single_session_grants
+              WHERE target_kind = 'workspace' AND target_id = ?1 AND client_id = ?2",
+            params![workspace_id, client_id],
+        )
+        .map_err(from_db)?;
+        let n = conn
+            .execute(
+                "DELETE FROM oauth_dynamic_clients WHERE workspace_id = ?1 AND client_id = ?2",
+                params![workspace_id, client_id],
+            )
+            .map_err(from_db)?;
+        Ok(n > 0)
+    })();
+    match res {
+        Ok(deleted) => {
+            conn.execute_batch("COMMIT;").map_err(from_db)?;
+            Ok(deleted)
+        }
+        Err(e) => {
+            crate::db::rollback_tx(conn);
+            Err(e)
+        }
+    }
 }
 
 /// Prune up to `max_delete` idle dynamic OAuth clients that hold no active refresh token.
@@ -879,29 +895,69 @@ pub fn prune_dynamic_clients(
         return Ok(0);
     }
     let cutoff = now.saturating_sub(idle_ms);
-    let n = conn
-        .execute(
-            "DELETE FROM oauth_dynamic_clients
-              WHERE workspace_id = ?1
-                AND client_id IN (
-                    SELECT c.client_id
-                      FROM oauth_dynamic_clients c
-                     WHERE c.workspace_id = ?1
-                       AND COALESCE(c.last_used_at, c.created_at) <= ?2
-                       AND NOT EXISTS (
-                           SELECT 1 FROM oauth_refresh_tokens r
-                            WHERE r.workspace_id = c.workspace_id
-                              AND r.client_id = c.client_id
-                              AND r.revoked_at IS NULL
-                              AND r.expires_at > ?3
-                       )
-                     ORDER BY COALESCE(c.last_used_at, c.created_at) ASC
-                     LIMIT ?4
-                )",
-            params![workspace_id, cutoff, now, max_delete as i64],
-        )
-        .map_err(from_db)?;
-    Ok(n)
+    conn.execute_batch("BEGIN IMMEDIATE;").map_err(from_db)?;
+    let res: Result<usize, AuthError> = (|| {
+        let mut stale_ids: Vec<String> = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT c.client_id
+                       FROM oauth_dynamic_clients c
+                      WHERE c.workspace_id = ?1
+                        AND COALESCE(c.last_used_at, c.created_at) <= ?2
+                        AND NOT EXISTS (
+                            SELECT 1 FROM oauth_refresh_tokens r
+                             WHERE r.workspace_id = c.workspace_id
+                               AND r.client_id = c.client_id
+                               AND r.revoked_at IS NULL
+                               AND r.expires_at > ?3
+                        )
+                      ORDER BY COALESCE(c.last_used_at, c.created_at) ASC
+                      LIMIT ?4",
+                )
+                .map_err(from_db)?;
+            let rows = stmt
+                .query_map(params![workspace_id, cutoff, now, max_delete as i64], |r| {
+                    r.get(0)
+                })
+                .map_err(from_db)?;
+            for r in rows {
+                stale_ids.push(r.map_err(from_db)?);
+            }
+        }
+        let mut deleted = 0usize;
+        for cid in &stale_ids {
+            conn.execute(
+                "DELETE FROM oauth_remembered_consents
+                  WHERE target_kind = 'workspace' AND target_id = ?1 AND client_id = ?2",
+                params![workspace_id, cid],
+            )
+            .map_err(from_db)?;
+            conn.execute(
+                "DELETE FROM oauth_single_session_grants
+                  WHERE target_kind = 'workspace' AND target_id = ?1 AND client_id = ?2",
+                params![workspace_id, cid],
+            )
+            .map_err(from_db)?;
+            deleted += conn
+                .execute(
+                    "DELETE FROM oauth_dynamic_clients WHERE workspace_id = ?1 AND client_id = ?2",
+                    params![workspace_id, cid],
+                )
+                .map_err(from_db)?;
+        }
+        Ok(deleted)
+    })();
+    match res {
+        Ok(n) => {
+            conn.execute_batch("COMMIT;").map_err(from_db)?;
+            Ok(n)
+        }
+        Err(e) => {
+            crate::db::rollback_tx(conn);
+            Err(e)
+        }
+    }
 }
 
 pub fn touch_dynamic_client(

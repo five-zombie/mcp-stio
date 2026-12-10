@@ -350,6 +350,17 @@ impl WorkspaceSupervisor {
         );
     }
 
+    /// Stop all active workspace listeners gracefully on server shutdown (AUD-T5-02).
+    pub async fn stop_all(&self, state: &SharedState, now: i64) {
+        let ids: Vec<String> = {
+            let g = mcp_studio_core::lock(&self.listeners);
+            g.keys().cloned().collect()
+        };
+        for id in ids {
+            self.stop(state, &id, now).await;
+        }
+    }
+
     /// Restart: stop then start again with the port policy chosen by the operator.
     pub async fn restart(
         &self,

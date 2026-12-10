@@ -105,6 +105,32 @@ fn map_repo_err(e: ProxyHubError) -> Response {
     }
 }
 
+/// Load a proxy instance or distinguish `404 not_found` from `500` DB errors (AUD-T5-05).
+fn ensure_proxy(
+    state: &SharedState,
+    conn: &rusqlite::Connection,
+    proxy_id: &str,
+) -> Result<ProxyInstance, Response> {
+    match repo::get_proxy(conn, proxy_id) {
+        Ok(Some(px)) => Ok(px),
+        Ok(None) => Err(err_resp(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "proxy instance not found",
+        )),
+        Err(e) => {
+            state.control.logger.error(
+                "failed to load proxy instance from database",
+                &[
+                    crate::logging::field("proxy_id", proxy_id),
+                    crate::logging::field("error", &e.to_string()),
+                ],
+            );
+            Err(map_repo_err(e))
+        }
+    }
+}
+
 fn map_action_err(e: ProxyHubActionError) -> Response {
     let status = match e.code {
         "not_found" => StatusCode::NOT_FOUND,
@@ -536,7 +562,23 @@ pub async fn proxies_delete(
     require_csrf(&headers, &sess)?;
 
     state.control.proxy_hub.stop(&state, &id, now);
-    state.control.proxy_hub.stop_tunnel(&state, &id, now);
+    {
+        let st_bg = state.clone();
+        let pid = id.clone();
+        if let Err(e) = tokio::task::spawn_blocking(move || {
+            st_bg.control.proxy_hub.stop_tunnel(&st_bg, &pid, now);
+        })
+        .await
+        {
+            state.control.logger.warn(
+                "stop_tunnel blocking task failed during proxy delete",
+                &[
+                    crate::logging::field("proxy_id", &id),
+                    crate::logging::field("error", &e.to_string()),
+                ],
+            );
+        }
+    }
     state
         .control
         .request_traces
@@ -608,7 +650,10 @@ pub async fn proxies_start(
             }
             let px = {
                 let db = mcp_studio_core::lock(&state.runtime.db);
-                repo::get_proxy(db.conn(), &id).ok().flatten()
+                match ensure_proxy(&state, db.conn(), &id) {
+                    Ok(p) => Some(p),
+                    Err(resp) => return Ok(resp),
+                }
             };
             Ok((
                 StatusCode::OK,
@@ -632,16 +677,11 @@ pub async fn proxies_stop(
     let (_, sess) = session_from(&state, &headers, now)?;
     require_csrf(&headers, &sess)?;
 
-    let exists = {
+    {
         let db = mcp_studio_core::lock(&state.runtime.db);
-        repo::get_proxy(db.conn(), &id).ok().flatten().is_some()
-    };
-    if !exists {
-        return Ok(err_resp(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "proxy instance not found",
-        ));
+        if let Err(resp) = ensure_proxy(&state, db.conn(), &id) {
+            return Ok(resp);
+        }
     }
     let was_running = state.control.proxy_hub.stop(&state, &id, now);
     {
@@ -704,7 +744,10 @@ pub async fn proxies_restart(
             }
             let px = {
                 let db = mcp_studio_core::lock(&state.runtime.db);
-                repo::get_proxy(db.conn(), &id).ok().flatten()
+                match ensure_proxy(&state, db.conn(), &id) {
+                    Ok(p) => Some(p),
+                    Err(resp) => return Ok(resp),
+                }
             };
             Ok((
                 StatusCode::OK,
@@ -845,17 +888,27 @@ pub async fn proxy_tunnel_put(
             .map(|t| t.provider)
     };
     if prev_provider.as_deref() != Some(norm_provider.as_str()) && norm_provider != "cloudflare" {
-        state.control.proxy_hub.stop_tunnel(&state, &id, now);
+        let st_bg = state.clone();
+        let pid = id.clone();
+        if let Err(e) = tokio::task::spawn_blocking(move || {
+            st_bg.control.proxy_hub.stop_tunnel(&st_bg, &pid, now);
+        })
+        .await
+        {
+            state.control.logger.warn(
+                "stop_tunnel blocking task failed during proxy tunnel update",
+                &[
+                    crate::logging::field("proxy_id", &id),
+                    crate::logging::field("error", &e.to_string()),
+                ],
+            );
+        }
     }
 
     let res = {
         let db = mcp_studio_core::lock(&state.runtime.db);
-        if repo::get_proxy(db.conn(), &id).ok().flatten().is_none() {
-            return Ok(err_resp(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                "proxy instance not found",
-            ));
+        if let Err(resp) = ensure_proxy(&state, db.conn(), &id) {
+            return Ok(resp);
         }
         if let Some(confirm) = body.confirm_target_handles_auth
             && let Err(e) = repo::update_proxy(
@@ -971,7 +1024,27 @@ pub async fn proxy_tunnel_start(
     let (_, sess) = session_from(&state, &headers, now)?;
     require_csrf(&headers, &sess)?;
 
-    match state.control.proxy_hub.start_tunnel(&state, &id, now) {
+    let start_res = {
+        let st_bg = state.clone();
+        let pid = id.clone();
+        tokio::task::spawn_blocking(move || st_bg.control.proxy_hub.start_tunnel(&st_bg, &pid, now))
+            .await
+            .map_err(|e| {
+                state.control.logger.error(
+                    "start_tunnel blocking task failed",
+                    &[
+                        crate::logging::field("proxy_id", &id),
+                        crate::logging::field("error", &e.to_string()),
+                    ],
+                );
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "failed to run tunnel start task",
+                )
+            })?
+    };
+    match start_res {
         Ok(outcome) => {
             let db = mcp_studio_core::lock(&state.runtime.db);
             audit_proxy(
@@ -997,7 +1070,26 @@ pub async fn proxy_tunnel_stop(
     let (_, sess) = session_from(&state, &headers, now)?;
     require_csrf(&headers, &sess)?;
 
-    let was_running = state.control.proxy_hub.stop_tunnel(&state, &id, now);
+    let was_running = {
+        let st_bg = state.clone();
+        let pid = id.clone();
+        tokio::task::spawn_blocking(move || st_bg.control.proxy_hub.stop_tunnel(&st_bg, &pid, now))
+            .await
+            .map_err(|e| {
+                state.control.logger.error(
+                    "stop_tunnel blocking task failed",
+                    &[
+                        crate::logging::field("proxy_id", &id),
+                        crate::logging::field("error", &e.to_string()),
+                    ],
+                );
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "failed to run tunnel stop task",
+                )
+            })?
+    };
     {
         let db = mcp_studio_core::lock(&state.runtime.db);
         audit_proxy(
@@ -1221,12 +1313,8 @@ pub async fn proxy_auth_put(
 
     let res = {
         let db = mcp_studio_core::lock(&state.runtime.db);
-        if repo::get_proxy(db.conn(), &id).ok().flatten().is_none() {
-            return Ok(err_resp(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                "proxy instance not found",
-            ));
+        if let Err(resp) = ensure_proxy(&state, db.conn(), &id) {
+            return Ok(resp);
         }
         if requires_oauth && !repo::proxy_has_dedicated_hostname(db.conn(), &id).unwrap_or(false) {
             return Ok(err_resp(
@@ -1301,7 +1389,19 @@ pub async fn proxy_auth_put(
             let bearer_enabled = methods.iter().any(|m| m.enabled && m.method == "bearer");
             let (confirm, allows_pub, dedicated_host, default_token) = {
                 let db = mcp_studio_core::lock(&state.runtime.db);
-                let px = repo::get_proxy(db.conn(), &id).ok().flatten();
+                let px = match repo::get_proxy(db.conn(), &id) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        state.control.logger.warn(
+                            "failed to reload proxy instance after auth update",
+                            &[
+                                crate::logging::field("proxy_id", &id),
+                                crate::logging::field("error", &e.to_string()),
+                            ],
+                        );
+                        None
+                    }
+                };
                 let c = px
                     .as_ref()
                     .map(|p| p.confirm_target_handles_auth)
@@ -1361,12 +1461,8 @@ pub async fn proxy_tokens_list(
     session_from(&state, &headers, now_ms())?;
     let res = {
         let db = mcp_studio_core::lock(&state.runtime.db);
-        if repo::get_proxy(db.conn(), &id).ok().flatten().is_none() {
-            return Ok(err_resp(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                "proxy instance not found",
-            ));
+        if let Err(resp) = ensure_proxy(&state, db.conn(), &id) {
+            return Ok(resp);
         }
         repo::list_tokens(db.conn(), &id)
     };
@@ -1519,12 +1615,8 @@ pub async fn proxy_oauth_get(
     session_from(&state, &headers, now_ms())?;
     let res = {
         let db = mcp_studio_core::lock(&state.runtime.db);
-        if repo::get_proxy(db.conn(), &id).ok().flatten().is_none() {
-            return Ok(err_resp(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                "proxy instance not found",
-            ));
+        if let Err(resp) = ensure_proxy(&state, db.conn(), &id) {
+            return Ok(resp);
         }
         repo::get_oauth_config(db.conn(), &id)
     };
@@ -1617,12 +1709,8 @@ pub async fn proxy_oauth_put(
 
     let res = {
         let db = mcp_studio_core::lock(&state.runtime.db);
-        if repo::get_proxy(db.conn(), &id).ok().flatten().is_none() {
-            return Ok(err_resp(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                "proxy instance not found",
-            ));
+        if let Err(resp) = ensure_proxy(&state, db.conn(), &id) {
+            return Ok(resp);
         }
         if !repo::proxy_has_dedicated_hostname(db.conn(), &id).unwrap_or(false) {
             return Ok(err_resp(
@@ -1658,12 +1746,8 @@ pub async fn proxy_oauth_refresh_tokens_list(
     session_from(&state, &headers, now_ms())?;
     let res = {
         let db = mcp_studio_core::lock(&state.runtime.db);
-        if repo::get_proxy(db.conn(), &id).ok().flatten().is_none() {
-            return Ok(err_resp(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                "proxy instance not found",
-            ));
+        if let Err(resp) = ensure_proxy(&state, db.conn(), &id) {
+            return Ok(resp);
         }
         repo::list_refresh_tokens(db.conn(), &id)
     };
@@ -1685,12 +1769,8 @@ pub async fn proxy_oauth_refresh_token_revoke(
     require_csrf(&headers, &sess)?;
     let res = {
         let db = mcp_studio_core::lock(&state.runtime.db);
-        if repo::get_proxy(db.conn(), &id).ok().flatten().is_none() {
-            return Ok(err_resp(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                "proxy instance not found",
-            ));
+        if let Err(resp) = ensure_proxy(&state, db.conn(), &id) {
+            return Ok(resp);
         }
         let r = repo::revoke_refresh_token_by_id(db.conn(), &id, &token_id, now);
         if matches!(r, Ok(true)) {
@@ -1724,12 +1804,8 @@ pub async fn proxy_oauth_clients_list(
     session_from(&state, &headers, now_ms())?;
     let res = {
         let db = mcp_studio_core::lock(&state.runtime.db);
-        if repo::get_proxy(db.conn(), &id).ok().flatten().is_none() {
-            return Ok(err_resp(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                "proxy instance not found",
-            ));
+        if let Err(resp) = ensure_proxy(&state, db.conn(), &id) {
+            return Ok(resp);
         }
         repo::list_dynamic_clients(db.conn(), &id)
     };
@@ -1749,12 +1825,8 @@ pub async fn proxy_oauth_client_delete(
     require_csrf(&headers, &sess)?;
     let res = {
         let db = mcp_studio_core::lock(&state.runtime.db);
-        if repo::get_proxy(db.conn(), &id).ok().flatten().is_none() {
-            return Ok(err_resp(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                "proxy instance not found",
-            ));
+        if let Err(resp) = ensure_proxy(&state, db.conn(), &id) {
+            return Ok(resp);
         }
         let r = repo::delete_dynamic_client(db.conn(), &id, &client_id);
         if matches!(r, Ok(true)) {
@@ -1818,16 +1890,11 @@ pub async fn proxy_requests_list(
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     session_from(&state, &headers, now_ms())?;
-    let exists = {
+    {
         let db = mcp_studio_core::lock(&state.runtime.db);
-        repo::get_proxy(db.conn(), &id).ok().flatten().is_some()
-    };
-    if !exists {
-        return Ok(err_resp(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "proxy instance not found",
-        ));
+        if let Err(resp) = ensure_proxy(&state, db.conn(), &id) {
+            return Ok(resp);
+        }
     }
     let traces = state
         .control
@@ -1858,14 +1925,10 @@ pub async fn proxy_logs_list(
     session_from(&state, &headers, now_ms())?;
     let px = {
         let db = mcp_studio_core::lock(&state.runtime.db);
-        repo::get_proxy(db.conn(), &id).ok().flatten()
-    };
-    let Some(px) = px else {
-        return Ok(err_resp(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "proxy instance not found",
-        ));
+        match ensure_proxy(&state, db.conn(), &id) {
+            Ok(p) => p,
+            Err(resp) => return Ok(resp),
+        }
     };
     let traces = state
         .control

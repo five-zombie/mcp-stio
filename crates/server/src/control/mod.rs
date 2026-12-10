@@ -47,8 +47,8 @@ const LOGIN_MAX: usize = 5;
 const SETUP_WINDOW_MS: i64 = 60 * 1000;
 const SETUP_MAX: usize = 3;
 const MAX_USER_AGENT: usize = 512;
-const LOOPBACK_IP: &str = "127.0.0.1";
-const LOOPBACK_HOSTS: [&str; 3] = ["127.0.0.1", "localhost", "::1"];
+const LOOPBACK_IP: &str = mcp_studio_core::DEFAULT_BIND_HOST;
+const LOOPBACK_HOSTS: [&str; 3] = [mcp_studio_core::DEFAULT_BIND_HOST, "localhost", "::1"];
 
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
      connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
@@ -252,10 +252,15 @@ impl ControlState {
     }
 
     /// Subscribe to real-time control-plane SSE events (e.g. `ticket.note_added`).
+    /// Bounded to `MAX_LIVE_SUBSCRIBERS` active streams (evicts closed or oldest entries, AUD-T6-03).
     pub fn subscribe_events(&self) -> tokio::sync::mpsc::Receiver<(String, String)> {
+        const MAX_LIVE_SUBSCRIBERS: usize = 128;
         let (tx, rx) = tokio::sync::mpsc::channel(64);
         let mut subs = mcp_studio_core::lock(&self.live_subscribers);
         subs.retain(|s| !s.is_closed());
+        while subs.len() >= MAX_LIVE_SUBSCRIBERS {
+            subs.remove(0);
+        }
         subs.push(tx);
         rx
     }

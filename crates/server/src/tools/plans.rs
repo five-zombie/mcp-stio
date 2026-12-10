@@ -125,8 +125,19 @@ impl ToolRuntime {
                                 e,
                             )),
                         }
-                    } else {
+                    } else if r.starts_with(&plan_kdir_prefix)
+                        && !r.contains("..")
+                        && !r.contains('\0')
+                        && !r.contains('\\')
+                        && !r.contains(".knl-data")
+                    {
                         norm_tk_krefs.push(r.clone());
+                    } else {
+                        issues.push(PlanValidationIssue::ticket(
+                            &dt.ref_key,
+                            "invalid_knowledge_ref",
+                            format!("invalid knowledge_ref '{r}'"),
+                        ));
                     }
                 }
                 dt.knowledge_refs = norm_tk_krefs;

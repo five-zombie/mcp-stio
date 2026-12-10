@@ -10,47 +10,18 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-mod auth;
-mod commands_api;
-mod config;
-mod control;
-mod dashboard_oauth;
-mod diagnostics_parser;
-mod gh_ops;
-mod git_ops;
-mod http;
-mod knowledges;
-mod lifecycle;
-mod logging;
-mod mcp;
-mod mcp_guides;
-mod memories_api;
-mod oauth_provider;
-mod observability;
-mod outbound;
-mod proxy;
-mod proxy_api;
-mod proxy_hub;
-mod proxy_hub_api;
-mod tickets_api;
-mod tls;
-mod tools;
-mod tunnel;
-mod tunnel_api;
-mod virtual_editor;
-mod workspaces_api;
-
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::Router;
 use tokio::net::TcpListener;
 
-use config::EnvLookup;
-use logging::{Logger, field, int_field};
+use mcp_studio_server::config::EnvLookup;
+use mcp_studio_server::logging::{Logger, field, int_field};
+use mcp_studio_server::{
+    VERSION, commands_api, config, control, http, observability, tls, tools, workspaces_api,
+};
 use mcp_studio_storage::{db, secrets};
-
-pub const VERSION: &str = "0.1.0";
 
 fn main() {
     let owned_args: Vec<String> = std::env::args().skip(1).collect();
@@ -406,7 +377,7 @@ async fn run(cfg: config::Config, env: EnvLookup) {
     // Phase 9 (D28 / T-9.4): periodic background janitor_run loop (every 5s) to release
     // expired leases, transition expired virtual sessions to `pending` (freezing their buffers),
     // and purge expired open/blocked/cancelled tickets with audit.
-    {
+    let janitor_handle = {
         let st_janitor = state.clone();
         let log_janitor = logger.clone();
         tokio::spawn(async move {
@@ -435,7 +406,7 @@ async fn run(cfg: config::Config, env: EnvLookup) {
                             st_janitor
                                 .control
                                 .publish_event("ticket.updated", ev_payload.clone());
-                            crate::observability::dispatch_webhooks_for_event(
+                            observability::dispatch_webhooks_for_event(
                                 &st_janitor,
                                 Some(ws_id.as_str()),
                                 "ticket.emergency",
@@ -448,8 +419,8 @@ async fn run(cfg: config::Config, env: EnvLookup) {
                     }
                 }
             }
-        });
-    }
+        })
+    };
     // Start all workspaces marked auto_start independently (no built-in default MCP listener).
     state
         .control
@@ -530,7 +501,14 @@ async fn run(cfg: config::Config, env: EnvLookup) {
     );
 
     let serve_result = if let Some(acceptor) = tls_acceptor {
-        tls::serve_tls(control_listener, acceptor, control_app, logger.clone()).await
+        tls::serve_tls_with_shutdown(
+            control_listener,
+            acceptor,
+            control_app,
+            logger.clone(),
+            shutdown_signal(),
+        )
+        .await
     } else {
         axum::serve(
             control_listener,
@@ -543,8 +521,30 @@ async fn run(cfg: config::Config, env: EnvLookup) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
+    janitor_handle.abort();
+    let canceled_jobs = state.runtime.jobs.cancel_all();
+    if canceled_jobs > 0 {
+        logger.info(
+            "signaled background jobs to stop on shutdown",
+            &[int_field("canceled_jobs", canceled_jobs as i64)],
+        );
+    }
     state.runtime.commands.stop_all().await;
-    state.control.proxy_hub.stop_all(&state, shutdown_ms);
+    state.control.supervisor.stop_all(&state, shutdown_ms).await;
+    {
+        let st_tun = state.clone();
+        if let Err(e) = tokio::task::spawn_blocking(move || {
+            st_tun.control.tunnels.stop_all(&st_tun, shutdown_ms);
+            st_tun.control.proxy_hub.stop_all(&st_tun, shutdown_ms);
+        })
+        .await
+        {
+            logger.warn(
+                "shutdown tunnel/proxy cleanup join failed",
+                &[field("error", &e.to_string())],
+            );
+        }
+    }
     let _drain_report = state
         .control
         .webhooks
@@ -560,15 +560,22 @@ async fn shutdown_signal() {
     #[cfg(unix)]
     {
         let ctrl_c = async {
-            let _ = tokio::signal::ctrl_c().await; // Best-effort shutdown signal listener.
+            if let Err(e) = tokio::signal::ctrl_c().await {
+                eprintln!("mcp-studio: ctrl_c signal listener failed: {e}");
+                std::future::pending::<()>().await;
+            }
         };
         let terminate = async {
-            if let Ok(mut sig) =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            {
-                let _ = sig.recv().await; // Best-effort SIGTERM shutdown listener.
-            } else {
-                std::future::pending::<()>().await;
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(mut sig) => {
+                    if sig.recv().await.is_none() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+                Err(e) => {
+                    eprintln!("mcp-studio: SIGTERM signal listener failed: {e}");
+                    std::future::pending::<()>().await;
+                }
             }
         };
         tokio::select! {
@@ -578,7 +585,10 @@ async fn shutdown_signal() {
     }
     #[cfg(not(unix))]
     {
-        let _ = tokio::signal::ctrl_c().await; // Best-effort shutdown signal listener.
+        if let Err(e) = tokio::signal::ctrl_c().await {
+            eprintln!("mcp-studio: ctrl_c signal listener failed: {e}");
+            std::future::pending::<()>().await;
+        }
     }
 }
 
@@ -870,7 +880,16 @@ fn run_restore_cli(
             std::process::exit(2);
         }
     };
-    let expected_kv = secrets::current_key_version(database.conn()).ok();
+    let expected_kv = match secrets::current_key_version(database.conn()) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            logger.error(
+                "failed to read current key_version before restore",
+                &[field("error", &e.to_string())],
+            );
+            std::process::exit(2);
+        }
+    };
     match db::restore_backup_bundle(
         database,
         bundle_dir,
@@ -1534,7 +1553,7 @@ mod tests {
 
     #[test]
     fn systemd_unit_renders_exec_start_and_trusted_dirs() {
-        let cfg = crate::config::Config {
+        let cfg = mcp_studio_server::config::Config {
             control_plane_host: "127.0.0.1".into(),
             control_plane_port: 8787,
             trusted_dir_projects: vec![

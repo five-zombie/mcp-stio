@@ -308,50 +308,63 @@ pub fn recover_on_boot(
     policy: ReplayPolicy,
     now: i64,
 ) -> Result<BootReplayReport, DbError> {
-    if policy == ReplayPolicy::None {
-        let abandoned_count = abandon_non_idempotent_on_boot(conn, true, now)?;
-        return Ok(BootReplayReport {
-            policy,
-            requeued_jobs: Vec::new(),
-            abandoned_count,
-            exhausted_count: 0,
-        });
-    }
+    conn.execute_batch("BEGIN IMMEDIATE;").map_err(map_err)?;
+    let res: Result<BootReplayReport, DbError> = (|| {
+        if policy == ReplayPolicy::None {
+            let abandoned_count = abandon_non_idempotent_on_boot(conn, true, now)?;
+            return Ok(BootReplayReport {
+                policy,
+                requeued_jobs: Vec::new(),
+                abandoned_count,
+                exhausted_count: 0,
+            });
+        }
 
-    let abandoned_count = abandon_non_idempotent_on_boot(conn, false, now)?;
+        let abandoned_count = abandon_non_idempotent_on_boot(conn, false, now)?;
 
-    let exhausted_count = conn
-        .execute(
+        let exhausted_count = conn
+            .execute(
+                "UPDATE durable_queue_jobs
+                    SET state = 'failed',
+                        last_error = 'max_replay_attempts_exceeded',
+                        updated_at = ?1,
+                        completed_at = ?1
+                  WHERE state IN ('queued', 'running')
+                    AND is_idempotent = 1
+                    AND attempt_count >= max_attempts",
+                params![now],
+            )
+            .map_err(map_err)?;
+
+        conn.execute(
             "UPDATE durable_queue_jobs
-                SET state = 'failed',
-                    last_error = 'max_replay_attempts_exceeded',
-                    updated_at = ?1,
-                    completed_at = ?1
-              WHERE state IN ('queued', 'running')
+                SET state = 'queued',
+                    updated_at = ?1
+              WHERE state = 'running'
                 AND is_idempotent = 1
-                AND attempt_count >= max_attempts",
+                AND attempt_count < max_attempts",
             params![now],
         )
         .map_err(map_err)?;
 
-    conn.execute(
-        "UPDATE durable_queue_jobs
-            SET state = 'queued',
-                updated_at = ?1
-          WHERE state = 'running'
-            AND is_idempotent = 1
-            AND attempt_count < max_attempts",
-        params![now],
-    )
-    .map_err(map_err)?;
-
-    let requeued_jobs = list_pending_replay(conn, None)?;
-    Ok(BootReplayReport {
-        policy,
-        requeued_jobs,
-        abandoned_count,
-        exhausted_count,
-    })
+        let requeued_jobs = list_pending_replay(conn, None)?;
+        Ok(BootReplayReport {
+            policy,
+            requeued_jobs,
+            abandoned_count,
+            exhausted_count,
+        })
+    })();
+    match res {
+        Ok(report) => {
+            conn.execute_batch("COMMIT;").map_err(map_err)?;
+            Ok(report)
+        }
+        Err(e) => {
+            crate::db::rollback_tx(conn);
+            Err(e)
+        }
+    }
 }
 
 #[cfg(test)]

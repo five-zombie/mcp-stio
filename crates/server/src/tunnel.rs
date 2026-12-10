@@ -434,6 +434,17 @@ impl TunnelSupervisor {
         })
     }
 
+    /// Stop all active workspace tunnels cleanly on server shutdown (AUD-T5-02).
+    pub fn stop_all(&self, state: &SharedState, now: i64) {
+        let ids: Vec<String> = {
+            let g = mcp_studio_core::lock(&self.active);
+            g.keys().cloned().collect()
+        };
+        for id in ids {
+            self.stop(state, &id, now);
+        }
+    }
+
     /// Stop the tunnel without stopping the local listener.
     pub fn stop(&self, state: &SharedState, workspace_id: &str, now: i64) {
         let removed = {

@@ -16,10 +16,9 @@ pub const CROSS_WORKSPACE_READ_TOOLS: &[&str] = &[
     "file.read",
     "file.list",
     "code.grep",
-    "code.symbol",
-    "code.preview",
+    "symbol.list",
     "symbol.find",
-    "symbol.overview",
+    "symbol.references",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

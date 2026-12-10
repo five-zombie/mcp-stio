@@ -158,6 +158,20 @@ fn normalize_cf_team_domain(raw: &str) -> Option<String> {
     Some(stripped)
 }
 
+fn hostname_used_by_proxy(conn: &Connection, hostname_lower: &str) -> Result<bool, TunnelError> {
+    let hit: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM proxy_tunnels
+              WHERE provider != 'none' AND LOWER(hostname) = ?1
+              LIMIT 1",
+            params![hostname_lower],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(map_err)?;
+    Ok(hit.is_some())
+}
+
 pub fn upsert_config(conn: &Connection, cfg: &TunnelConfig, now: i64) -> Result<(), TunnelError> {
     if !valid_provider(&cfg.provider) {
         return Err(TunnelError::InvalidProvider);
@@ -230,46 +244,64 @@ pub fn upsert_config(conn: &Connection, cfg: &TunnelConfig, now: i64) -> Result<
         cfg.health_path.trim()
     };
 
-    conn.execute(
-        "INSERT INTO tunnel_config (
-            workspace_id, provider, hostname, public_url, command, auto_start,
-            health_path, trusted_proxy_cidrs_json, verify_public_url,
-            cf_access_team_domain, cf_access_aud, cf_access_jwks_url, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
-         ON CONFLICT(workspace_id) DO UPDATE SET
-            provider                 = excluded.provider,
-            hostname                 = excluded.hostname,
-            public_url               = excluded.public_url,
-            command                  = excluded.command,
-            auto_start               = excluded.auto_start,
-            health_path              = excluded.health_path,
-            trusted_proxy_cidrs_json = excluded.trusted_proxy_cidrs_json,
-            verify_public_url        = excluded.verify_public_url,
-            cf_access_team_domain    = excluded.cf_access_team_domain,
-            cf_access_aud            = excluded.cf_access_aud,
-            cf_access_jwks_url       = excluded.cf_access_jwks_url,
-            updated_at               = excluded.updated_at",
-        params![
-            cfg.workspace_id,
-            cfg.provider,
-            hostname,
-            public_url,
-            cfg.command
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty()),
-            i64::from(cfg.auto_start),
-            health_path,
-            cfg.trusted_proxy_cidrs_json,
-            i64::from(cfg.verify_public_url),
-            cf_team,
-            cf_aud,
-            cf_jwks,
-            now,
-        ],
-    )
-    .map_err(map_err)?;
-    Ok(())
+    conn.execute_batch("BEGIN IMMEDIATE;").map_err(map_err)?;
+    let step: Result<(), TunnelError> = (|| {
+        if let Some(ref h) = hostname
+            && hostname_used_by_proxy(conn, h)?
+        {
+            return Err(TunnelError::DuplicateDomain);
+        }
+        conn.execute(
+            "INSERT INTO tunnel_config (
+                workspace_id, provider, hostname, public_url, command, auto_start,
+                health_path, trusted_proxy_cidrs_json, verify_public_url,
+                cf_access_team_domain, cf_access_aud, cf_access_jwks_url, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(workspace_id) DO UPDATE SET
+                provider                 = excluded.provider,
+                hostname                 = excluded.hostname,
+                public_url               = excluded.public_url,
+                command                  = excluded.command,
+                auto_start               = excluded.auto_start,
+                health_path              = excluded.health_path,
+                trusted_proxy_cidrs_json = excluded.trusted_proxy_cidrs_json,
+                verify_public_url        = excluded.verify_public_url,
+                cf_access_team_domain    = excluded.cf_access_team_domain,
+                cf_access_aud            = excluded.cf_access_aud,
+                cf_access_jwks_url       = excluded.cf_access_jwks_url,
+                updated_at               = excluded.updated_at",
+            params![
+                cfg.workspace_id,
+                cfg.provider,
+                hostname,
+                public_url,
+                cfg.command
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                i64::from(cfg.auto_start),
+                health_path,
+                cfg.trusted_proxy_cidrs_json,
+                i64::from(cfg.verify_public_url),
+                cf_team,
+                cf_aud,
+                cf_jwks,
+                now,
+            ],
+        )
+        .map_err(map_err)?;
+        Ok(())
+    })();
+    match step {
+        Ok(()) => {
+            conn.execute_batch("COMMIT;").map_err(map_err)?;
+            Ok(())
+        }
+        Err(e) => {
+            crate::db::rollback_tx(conn);
+            Err(e)
+        }
+    }
 }
 
 pub fn get_runtime(
@@ -497,6 +529,9 @@ pub fn add_domain(
 
     conn.execute("BEGIN IMMEDIATE;", []).map_err(map_err)?;
     let step = (|| -> Result<WorkspaceDomain, TunnelError> {
+        if hostname_used_by_proxy(conn, &hostname)? {
+            return Err(TunnelError::DuplicateDomain);
+        }
         let existing_primary: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM workspace_domains WHERE workspace_id = ?1 AND is_primary = 1",
@@ -951,6 +986,85 @@ mod tests {
         assert!(hist.iter().any(|h| h.action == "added"));
         assert!(hist.iter().any(|h| h.action == "promoted_primary"));
         assert!(hist.iter().any(|h| h.action == "removed"));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn aud_t3_04_workspace_tunnel_and_domain_reject_hostname_used_by_proxy() {
+        let (dir, db) = temp_db();
+        let c = db.conn();
+        let ws = crate::workspaces::create(
+            c,
+            &crate::workspaces::NewWorkspace {
+                slug: "ws-host-clash".into(),
+                title: "Host Clash".into(),
+                description: String::new(),
+                project_dir: "/tmp/ws-host-clash".into(),
+                host: "127.0.0.1".into(),
+                preferred_port: Some(19221),
+                mcp_name: "mcp-clash".into(),
+                mcp_version: "0.1.0".into(),
+                mcp_instructions: String::new(),
+                auth_mode: "bearer".into(),
+                auto_start: false,
+                symbol_source: "auto".into(),
+                ignored_paths_json: "[]".into(),
+            },
+            100,
+        )
+        .unwrap();
+
+        let px = crate::proxy_hub::create_proxy(
+            c,
+            &crate::proxy_hub::NewProxyInstance {
+                slug: Some("px-host-clash".into()),
+                title: "Proxy Host Clash".into(),
+                description: String::new(),
+                host: "127.0.0.1".into(),
+                preferred_port: Some(19222),
+                target_url: "https://upstream.example/mcp".into(),
+                transport: "streamable".into(),
+                timeout_ms: crate::proxy_hub::DEFAULT_TIMEOUT_MS,
+                allow_localhost_target: false,
+                auto_start: false,
+            },
+            100,
+        )
+        .unwrap();
+        crate::proxy_hub::upsert_tunnel(
+            c,
+            &px.id,
+            "cloudflare",
+            Some("shared.example.test"),
+            None,
+            101,
+        )
+        .unwrap();
+
+        let cfg = TunnelConfig {
+            workspace_id: ws.id.clone(),
+            provider: "cloudflare".into(),
+            hostname: Some("shared.example.test".into()),
+            public_url: None,
+            command: None,
+            auto_start: false,
+            health_path: "/health".into(),
+            trusted_proxy_cidrs_json: "[]".into(),
+            verify_public_url: false,
+            cf_access_team_domain: None,
+            cf_access_aud: None,
+            cf_access_jwks_url: None,
+            updated_at: 102,
+        };
+        assert_eq!(
+            upsert_config(c, &cfg, 102).unwrap_err(),
+            TunnelError::DuplicateDomain
+        );
+        assert_eq!(
+            add_domain(c, &ws.id, "SHARED.EXAMPLE.TEST", None, true, 103).unwrap_err(),
+            TunnelError::DuplicateDomain
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }

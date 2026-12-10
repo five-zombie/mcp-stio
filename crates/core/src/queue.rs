@@ -48,36 +48,41 @@ pub fn is_tool_idempotent(tool_name: &str) -> bool {
     matches!(
         tool_name,
         "workflow.status"
-            | "session.whoami"
+            | "profile.get"
             | "ticket.list"
-            | "ticket.get"
+            | "ticket.read"
+            | "ticket.history"
             | "ticket.check"
+            | "ticket.notices"
             | "plan.list"
-            | "plan.get"
+            | "plan.read"
             | "plan.validate"
             | "buffer.preview"
-            | "buffer.status"
+            | "buffer.provenance"
             | "file.read"
             | "file.list"
             | "code.grep"
             | "symbol.list"
             | "symbol.find"
             | "symbol.references"
-            | "symbol.overview"
-            | "symbol.rename_preview"
             | "knowledge.list"
             | "knowledge.read"
             | "memory.list"
             | "memory.read"
             | "job.status"
             | "job.wait"
+            | "job.list"
+            | "cmd.list"
+            | "cmd.status"
             | "git.status"
             | "git.diff"
             | "git.log"
-            | "gh.pr.list"
-            | "gh.pr.view"
-            | "gh.issue.list"
-            | "gh.issue.view"
+            | "git.branch_list"
+            | "gh.actions_list"
+            | "gh.actions_view"
+            | "gh.actions_logs"
+            | "gh.pr_list"
+            | "gh.pr_view"
     )
 }
 
@@ -162,6 +167,37 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// RAII guard ensuring an agent's in-flight slot is always released even if an executor panics (AUD-T5-01).
+struct AgentSlotGuard {
+    inner: Arc<Mutex<Inner>>,
+    agent_id: String,
+    active: bool,
+}
+
+impl AgentSlotGuard {
+    fn new(inner: Arc<Mutex<Inner>>, agent_id: String) -> Self {
+        Self {
+            inner,
+            agent_id,
+            active: true,
+        }
+    }
+
+    fn release_now(&mut self) {
+        if self.active {
+            self.active = false;
+            let mut g = crate::lock(&self.inner);
+            release_agent(&mut g, &self.agent_id);
+        }
+    }
+}
+
+impl Drop for AgentSlotGuard {
+    fn drop(&mut self) {
+        self.release_now();
+    }
+}
+
 /// In-memory queue with explicit admission.
 pub struct Queue {
     tx: mpsc::Sender<(String, oneshot::Sender<Result<Value, ToolFailure>>)>,
@@ -214,7 +250,7 @@ impl Queue {
                         return;
                     };
 
-                    let agent_id = job.agent_id.clone();
+                    let mut slot_guard = AgentSlotGuard::new(inner.clone(), job.agent_id.clone());
                     let now = now_ms();
                     let result = if now >= job.deadline_at {
                         // Deadline passed before execution → `expired` (not timed_out).
@@ -234,11 +270,8 @@ impl Queue {
                         }
                     };
 
-                    // Done: release the per-agent in-flight limit.
-                    {
-                        let mut g = crate::lock(&inner);
-                        release_agent(&mut g, &agent_id);
-                    }
+                    // Done: release the per-agent in-flight limit immediately before notifying caller.
+                    slot_guard.release_now();
                     // The receiver may already be gone (agent disconnect):
                     // the result is still recorded by the executor (tool_calls) —
                     // a send failure only means there is no receiver.
@@ -271,12 +304,18 @@ impl Queue {
             }
 
             g.depth += 1;
-            *g.per_agent.entry(agent_id).or_insert(0) += 1;
+            *g.per_agent.entry(agent_id.clone()).or_insert(0) += 1;
             g.pending.insert(call_id.clone(), job);
         }
-        self.tx
-            .try_send((call_id, done_tx))
-            .map_err(|_| EnqueueError::QueueFull)?;
+        if self.tx.try_send((call_id.clone(), done_tx)).is_err() {
+            // Roll back admission accounting so canceled tombstones / closed channels never leak capacity (AUD-T5-01).
+            let mut g = crate::lock(&self.inner);
+            if g.pending.remove(&call_id).is_some() {
+                g.depth = g.depth.saturating_sub(1);
+                release_agent(&mut g, &agent_id);
+            }
+            return Err(EnqueueError::QueueFull);
+        }
         Ok(done_rx)
     }
 
@@ -478,5 +517,37 @@ mod tests {
 
         let _ = release_rx.await;
         let _ = tokio::join!(a1, a2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn aud_t5_01_panic_releases_agent_slot_via_raii_guard() {
+        let executor: Executor = Arc::new(|j: Job| {
+            Box::pin(async move {
+                if j.call_id == "panic-1" {
+                    panic!("simulated executor panic");
+                }
+                Ok(serde_json::json!({ "ok": true, "id": j.call_id }))
+            })
+        });
+        let q = Queue::start(
+            QueueConfig {
+                max_depth: 4,
+                workers: 2,
+                per_agent_inflight: 1,
+            },
+            executor,
+        );
+
+        let rx1 = q.submit(job("panic-1", "agent-panic", 5_000)).unwrap();
+        // Panicking worker drops `done` sender, closing channel; AgentSlotGuard releases slot on unwind.
+        assert!(rx1.await.is_err());
+
+        // Subsequent job for the same agent must be admitted immediately (no permanent slot leak).
+        let rx2 = q
+            .submit(job("after-panic", "agent-panic", 5_000))
+            .expect("agent slot must be released after worker panic");
+        let out = rx2.await.unwrap().unwrap();
+        assert_eq!(out["ok"], true);
+        assert_eq!(out["id"], "after-panic");
     }
 }

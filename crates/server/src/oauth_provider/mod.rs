@@ -102,7 +102,7 @@ fn is_loopback_origin(url: &str) -> bool {
     } else {
         authority.split(':').next().unwrap_or("")
     };
-    matches!(host, "localhost" | "127.0.0.1" | "::1")
+    mcp_studio_core::is_loopback_host(host)
 }
 
 fn resolve_dashboard_origin(state: &AppState) -> Option<String> {
@@ -112,14 +112,13 @@ fn resolve_dashboard_origin(state: &AppState) -> Option<String> {
         .or_else(|| {
             let inst = &state.control.instance;
             let host = inst.control_plane_host.as_str();
-            (matches!(host, "localhost" | "::1" | "127.0.0.1") && inst.control_plane_port != 0)
-                .then(|| {
-                    format!(
-                        "http://{}:{}",
-                        crate::control::host_bracket(host),
-                        inst.control_plane_port
-                    )
-                })
+            (mcp_studio_core::is_loopback_host(host) && inst.control_plane_port != 0).then(|| {
+                format!(
+                    "http://{}:{}",
+                    crate::control::host_bracket(host),
+                    inst.control_plane_port
+                )
+            })
         })
 }
 
@@ -466,7 +465,7 @@ fn valid_redirect_uri(u: &str) -> bool {
         } else {
             host_port.split(':').next().unwrap_or("")
         };
-        return matches!(host, "localhost" | "127.0.0.1" | "::1");
+        return mcp_studio_core::is_loopback_host(host);
     }
     false
 }

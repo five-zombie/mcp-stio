@@ -197,23 +197,23 @@ pub fn mcp_router_for_workspace(workspace_id: String, max_body: usize) -> Router
     Router::new()
         .route(
             "/",
-            get(move |state| {
+            get(move |state, headers| {
                 let ws = ws_root.clone();
-                async move { workspace_health_for(state, ws).await }
+                async move { workspace_health_for(state, ws, headers).await }
             }),
         )
         .route(
             "/health",
-            get(move |state| {
+            get(move |state, headers| {
                 let ws = ws_health.clone();
-                async move { workspace_health_for(state, ws).await }
+                async move { workspace_health_for(state, ws, headers).await }
             }),
         )
         .route(
             "/healthz",
-            get(move |state| {
+            get(move |state, headers| {
                 let ws = ws_healthz.clone();
-                async move { workspace_health_for(state, ws).await }
+                async move { workspace_health_for(state, ws, headers).await }
             }),
         )
         .route(
@@ -386,8 +386,13 @@ pub fn mcp_router_for_workspace(workspace_id: String, max_body: usize) -> Router
 }
 
 /// Public identity & health of the workspace listener (`/` / `/health` / `/healthz`, F7: T-7.1).
-/// Never contains a token/secret.
-async fn workspace_health_for(State(state): State<SharedState>, workspace_id: String) -> Response {
+/// Never contains a token/secret; omits internal local filesystem paths & bind ports on public requests.
+async fn workspace_health_for(
+    State(state): State<SharedState>,
+    workspace_id: String,
+    headers: HeaderMap,
+) -> Response {
+    let is_public = auth::is_public_request(&headers);
     let (ws, rt) = {
         let db = mcp_studio_core::lock(&state.runtime.db);
         let ws = mcp_studio_storage::workspaces::get(db.conn(), &workspace_id)
@@ -400,24 +405,43 @@ async fn workspace_health_for(State(state): State<SharedState>, workspace_id: St
     };
     let live_port = state.control.supervisor.actual_port(&workspace_id);
     match ws {
-        Some(w) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "status": "ok",
-                "version": VERSION,
-                "workspace_id": w.id,
-                "slug": w.slug,
-                "title": w.title,
-                "project_dir": w.project_dir,
-                "mcp_name": mcp_studio_storage::workspaces::effective_mcp_name(&w.mcp_name, &w.title, &w.slug),
-                "mcp_version": if w.mcp_version.is_empty() { VERSION.to_string() } else { w.mcp_version },
-                "auth_mode": w.auth_mode,
-                "host": w.host,
-                "preferred_port": w.preferred_port,
-                "actual_port": live_port.map(i64::from).or_else(|| rt.and_then(|r| r.actual_port)),
-            })),
-        )
-            .into_response(),
+        Some(w) => {
+            let mcp_name =
+                mcp_studio_storage::workspaces::effective_mcp_name(&w.mcp_name, &w.title, &w.slug);
+            let mcp_version = if w.mcp_version.is_empty() {
+                VERSION.to_string()
+            } else {
+                w.mcp_version
+            };
+            let payload = if is_public {
+                serde_json::json!({
+                    "status": "ok",
+                    "version": VERSION,
+                    "workspace_id": w.id,
+                    "slug": w.slug,
+                    "title": w.title,
+                    "mcp_name": mcp_name,
+                    "mcp_version": mcp_version,
+                    "auth_mode": w.auth_mode,
+                })
+            } else {
+                serde_json::json!({
+                    "status": "ok",
+                    "version": VERSION,
+                    "workspace_id": w.id,
+                    "slug": w.slug,
+                    "title": w.title,
+                    "project_dir": w.project_dir,
+                    "mcp_name": mcp_name,
+                    "mcp_version": mcp_version,
+                    "auth_mode": w.auth_mode,
+                    "host": w.host,
+                    "preferred_port": w.preferred_port,
+                    "actual_port": live_port.map(i64::from).or_else(|| rt.and_then(|r| r.actual_port)),
+                })
+            };
+            (StatusCode::OK, Json(payload)).into_response()
+        }
         None => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({
