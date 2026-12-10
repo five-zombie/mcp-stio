@@ -107,6 +107,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "workspace_knowledge_dir",
         sql: include_str!("migrations/0019_workspace_knowledge_dir.sql"),
     },
+    Migration {
+        version: 20,
+        name: "workspace_commands",
+        sql: include_str!("migrations/0020_workspace_commands.sql"),
+    },
 ];
 
 pub struct Migration {

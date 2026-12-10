@@ -320,9 +320,12 @@ function switchTab(tab) {
   for (const btn of document.querySelectorAll("[data-tab]")) {
     btn.classList.toggle("is-active", btn.getAttribute("data-tab") === normalized);
   }
-  for (const t of ["listener", "tickets", "knowledges", "network", "logs"]) {
+  for (const t of ["listener", "commands", "tickets", "knowledges", "network", "logs"]) {
     const el = $(`tab-${t}`);
     if (el) el.hidden = t !== normalized;
+  }
+  if (normalized === "commands" && currentWs) {
+    loadWorkspaceCommands();
   }
   if (normalized === "knowledges" && currentWs) {
     loadWorkspaceKnowledges();

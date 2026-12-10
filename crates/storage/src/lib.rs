@@ -9,6 +9,7 @@
 
 pub mod accounts;
 pub mod auth;
+pub mod commands;
 pub mod db;
 pub mod edit_provenance;
 pub mod mcp_sessions;

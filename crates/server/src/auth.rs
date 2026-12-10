@@ -80,6 +80,8 @@ pub fn required_scope(tool: &str) -> &'static str {
         "job.status"
         | "job.wait"
         | "job.list"
+        | "cmd.list"
+        | "cmd.status"
         | "session.alias"
         | "file.read"
         | "file.list"
@@ -92,7 +94,7 @@ pub fn required_scope(tool: &str) -> &'static str {
         | "profile.set_user"
         | "profile.skip"
         | "profile.mark_audit_done" => "tools:read",
-        "job.start" | "job.cancel" => "tools:job",
+        "job.start" | "job.cancel" | "cmd.exec" | "cmd.kill" => "tools:job",
         "buffer.open"
         | "buffer.patch"
         | "buffer.preview"

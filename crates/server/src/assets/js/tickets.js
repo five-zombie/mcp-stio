@@ -1206,6 +1206,16 @@ function startLiveStream() {
       renderWsLogs();
     });
   });
+  liveSource.addEventListener("workspace.command_updated", (e) => {
+    handleSseEvent("workspace.command_updated", e, (ev) => {
+      if (currentWs && ev.workspace_id === currentWs.id) {
+        loadWorkspaceCommands();
+        if (selectedCmdLogId) {
+          loadCommandLogs(selectedCmdLogId);
+        }
+      }
+    });
+  });
   liveSource.addEventListener("workspace.session_updated", (e) => {
     handleSseEvent("workspace.session_updated", e, (ev) => {
       refreshWorkspaces();

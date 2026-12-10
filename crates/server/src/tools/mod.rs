@@ -18,6 +18,7 @@ use mcp_studio_storage::tickets::DEFAULT_WORKSPACE;
 use mcp_studio_storage::tickets::TicketError;
 
 mod batch;
+mod commands;
 mod editor;
 mod git;
 mod knowledge_memory;
@@ -322,6 +323,22 @@ pub const TOOLS: &[ToolDef] = &[
         description: "List background jobs in the active workspace (optional status filter).",
     },
     ToolDef {
+        name: "cmd.list",
+        description: "List Dashboard-registered workspace command aliases and their live running status (tools:read).",
+    },
+    ToolDef {
+        name: "cmd.status",
+        description: "Inspect status, PID, exit code, and live output tail of a Dashboard-registered command alias (tools:read).",
+    },
+    ToolDef {
+        name: "cmd.exec",
+        description: "Start or restart a Dashboard-registered workspace command strictly by alias (e.g. 'dev', 'air', 'build'; tools:job).",
+    },
+    ToolDef {
+        name: "cmd.kill",
+        description: "Cleanly stop a running Dashboard-registered workspace command and its entire process group by alias (tools:job).",
+    },
+    ToolDef {
         name: "session.alias",
         description: "Set or rename a human-friendly alias (e.g. 'Sinta') for the current active agent session (D29).",
     },
@@ -532,6 +549,8 @@ pub struct ToolRuntime {
     pub master_key: mcp_studio_storage::secrets::MasterKey,
     /// Background job manager with heartbeat & completion notices (A9).
     pub jobs: Arc<mcp_studio_core::jobs::BackgroundJobs>,
+    /// Supervised Dashboard-registered workspace command runner.
+    pub commands: Arc<mcp_studio_core::commands::CommandSupervisor>,
     /// Virtual editor runtime (BufferStore + CommitPipeline + AST symbols, D28 / T-9.5).
     pub virtual_editor: Mutex<crate::virtual_editor::VirtualEditorManager>,
     /// Maximum byte budget for symbol query payloads (`T-10.4`).
@@ -602,6 +621,7 @@ impl ToolRuntime {
             token_pepper,
             master_key,
             jobs: mcp_studio_core::jobs::BackgroundJobs::new(),
+            commands: mcp_studio_core::commands::CommandSupervisor::new(),
             virtual_editor: Mutex::new(crate::virtual_editor::VirtualEditorManager::new(
                 std::env::temp_dir().join(format!("mcp-studio-buffers-{}", std::process::id())),
             )),
@@ -1030,6 +1050,11 @@ impl ToolRuntime {
 
         let result = if job.tool == "job.wait" {
             self.handle_job_wait(&job.workspace_id, &job.args).await
+        } else if job.tool == "cmd.exec" {
+            self.handle_cmd_exec(&job.workspace_id, &job.agent_id, &job.args)
+                .await
+        } else if job.tool == "cmd.kill" {
+            self.handle_cmd_kill(&job.workspace_id, &job.args).await
         } else if job.tool.starts_with("git.") || job.tool.starts_with("gh.") {
             let rt = self.clone();
             let ws_id = job.workspace_id.clone();
@@ -1400,6 +1425,8 @@ impl ToolRuntime {
             "gh.actions_rerun" | "gh.pr_create" | "gh.pr_comment" => {
                 return self.handle_gh_tool(workspace_id, tool, agent_id, args, now, true);
             }
+            "cmd.list" => return self.handle_cmd_list(workspace_id),
+            "cmd.status" => return self.handle_cmd_status(workspace_id, args),
             _ => {}
         }
 

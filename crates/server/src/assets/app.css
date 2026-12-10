@@ -1849,6 +1849,24 @@ input[readonly] {
   color: var(--accent);
 }
 
+.cmd-item-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.cmd-preview-line {
+  font-size: 0.8rem;
+  color: var(--fg);
+  word-break: break-all;
+}
+.cmd-log-box {
+  max-height: 360px;
+  overflow-y: auto;
+  font-size: 0.8rem;
+  line-height: 1.45;
+}
+
 @media (max-width: 900px) {
   .tickets-layout, .inspector-layout { grid-template-columns: 1fr; }
   .kv-headers { grid-template-columns: 1fr; gap: 2px; }

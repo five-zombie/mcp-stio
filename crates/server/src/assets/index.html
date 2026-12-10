@@ -809,6 +809,7 @@
 
         <div class="tabs" role="tablist">
           <button type="button" class="tab is-active" data-tab="listener"><span class="ico" data-icon="sliders"></span><span>Listener &amp; Path</span></button>
+          <button type="button" class="tab" data-tab="commands"><span class="ico" data-icon="terminal"></span><span>Commands</span><span id="ws-tab-commands-count" class="badge badge-slate">0</span></button>
           <button type="button" class="tab" data-tab="tickets"><span class="ico" data-icon="list"></span><span>Tickets</span></button>
           <button type="button" class="tab" data-tab="knowledges"><span class="ico" data-icon="folder"></span><span>Knowledges</span></button>
           <button type="button" class="tab" data-tab="network"><span class="ico" data-icon="globe"></span><span>Access &amp; Network</span></button>
@@ -908,6 +909,98 @@
                 </button>
               </div>
             </form>
+          </article>
+        </div>
+
+        <!-- TAB 1B: COMMANDS (DASHBOARD-ONLY REGISTRY, AUTO-START, CLEAN KILL, MCP ALIAS EXEC) -->
+        <div id="tab-commands" class="tab-panel" hidden>
+          <article class="card">
+            <div class="card-head">
+              <h2 id="ws-cmd-form-title">Add Workspace Command</h2>
+              <p class="muted xs">Define named commands exclusively from the Dashboard (e.g. <code>npm run dev</code>, <code>air</code>, <code>npm run build</code>). MCP agents can only trigger or stop registered aliases via <code>cmd.exec</code> / <code>cmd.kill</code> and can never register raw shell commands.</p>
+            </div>
+            <form id="ws-cmd-form" class="form-stack">
+              <div class="form-row">
+                <label class="field">
+                  <span>Alias (called via MCP)</span>
+                  <input name="alias" required maxlength="64" placeholder="dev, air, build, alias_start" autocomplete="off" spellcheck="false">
+                </label>
+                <label class="field">
+                  <span>Execution Mode</span>
+                  <select name="mode">
+                    <option value="service">service (long-running, no timeout)</option>
+                    <option value="oneshot">oneshot (finite task/build)</option>
+                  </select>
+                </label>
+              </div>
+              <label class="field">
+                <span>Command (supports env vars &amp; shell syntax via sh -c)</span>
+                <input name="command" required maxlength="4096" placeholder="PORT=3000 npm run dev" autocomplete="off" spellcheck="false">
+              </label>
+              <div class="form-row-3">
+                <label class="field">
+                  <span>Working Subfolder (optional, relative to project_dir)</span>
+                  <input name="cwd_rel" maxlength="512" placeholder="apps/web (leave blank for root)" autocomplete="off" spellcheck="false">
+                </label>
+                <label class="field">
+                  <span>Timeout ms (optional)</span>
+                  <input name="timeout_ms" type="number" min="1000" max="3600000" placeholder="None for service / 300000 oneshot">
+                </label>
+                <label class="field">
+                  <span>Description (optional)</span>
+                  <input name="description" maxlength="512" placeholder="Frontend dev server" autocomplete="off">
+                </label>
+              </div>
+              <div class="checkbox-grid">
+                <label class="check-field">
+                  <input name="auto_start" type="checkbox">
+                  <span>Auto-start when MCP Studio boots (VPS / VM)</span>
+                </label>
+                <label class="check-field">
+                  <input name="enabled" type="checkbox" checked>
+                  <span>Enabled (allow Dashboard &amp; MCP execution)</span>
+                </label>
+              </div>
+              <div class="form-actions">
+                <button type="submit" class="btn btn-primary">
+                  <span class="ico" data-icon="plus"></span>
+                  <span id="ws-cmd-submit-label">Add Command</span>
+                </button>
+                <button id="ws-cmd-cancel-edit" type="button" class="btn btn-ghost" hidden>Cancel Edit</button>
+              </div>
+            </form>
+          </article>
+
+          <article class="card">
+            <div class="card-head card-head-inline">
+              <div>
+                <h2>Registered Commands</h2>
+                <p class="muted xs">Start, restart, or cleanly kill entire process groups without opening a terminal. MCP tools: <code>cmd.list</code>, <code>cmd.status</code>, <code>cmd.exec</code>, <code>cmd.kill</code>.</p>
+              </div>
+              <button id="btn-cmd-refresh" type="button" class="btn btn-secondary btn-sm">
+                <span class="ico" data-icon="refresh"></span>
+                <span>Refresh</span>
+              </button>
+            </div>
+            <p id="ws-cmd-empty" class="muted xs">No commands configured yet. Add one above (e.g. alias <code>dev</code> with command <code>npm run dev</code>).</p>
+            <ul id="ws-cmd-list" class="item-list"></ul>
+          </article>
+
+          <article id="ws-cmd-logs-card" class="card" hidden>
+            <div class="card-head card-head-inline">
+              <div>
+                <h2 id="ws-cmd-logs-title">Output</h2>
+                <p id="ws-cmd-logs-meta" class="muted xs"></p>
+              </div>
+              <div class="btn-row">
+                <button id="btn-cmd-logs-refresh" type="button" class="btn btn-secondary btn-sm">
+                  <span class="ico" data-icon="refresh"></span>
+                  <span>Refresh Output</span>
+                </button>
+                <button id="btn-cmd-logs-close" type="button" class="btn btn-ghost btn-sm">Close</button>
+              </div>
+            </div>
+            <pre id="ws-cmd-logs-out" class="code-box cmd-log-box"></pre>
           </article>
         </div>
 
@@ -1961,6 +2054,7 @@
   <script src="/assets/js/core.js"></script>
   <script src="/assets/js/proxy-hub.js"></script>
   <script src="/assets/js/workspace.js"></script>
+  <script src="/assets/js/commands.js"></script>
   <script src="/assets/js/tickets.js"></script>
   <script src="/assets/js/bindings.js"></script>
   <script src="/assets/app.js"></script>

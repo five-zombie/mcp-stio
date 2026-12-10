@@ -1217,5 +1217,7 @@ function bind() {
       toast(errMsg(res.data, "Failed to delete ticket"), false);
     }
   });
+
+  bindWorkspaceCommands();
 }
 

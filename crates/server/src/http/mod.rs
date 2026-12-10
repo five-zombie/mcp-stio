@@ -68,6 +68,21 @@ pub fn build_state(
             cfg.cloudflared_bin.clone(),
         ),
     });
+    let weak_cmd = Arc::downgrade(&state);
+    state
+        .runtime
+        .commands
+        .set_status_hook(Arc::new(move |snap| {
+            if let Some(st) = weak_cmd.upgrade() {
+                let payload = serde_json::json!({
+                    "workspace_id": snap.workspace_id,
+                    "alias": snap.alias,
+                    "runtime": crate::commands_api::runtime_snapshot_json(snap, false),
+                });
+                st.control
+                    .publish_event("workspace.command_updated", payload.to_string());
+            }
+        }));
     let weak = Arc::downgrade(&state);
     logger.set_workspace_log_hook(Arc::new(move |ws_id, entry| {
         if let Some(st) = weak.upgrade() {

@@ -59,6 +59,7 @@ const APP_JS: &str = include_str!("../assets/app.js");
 const JS_CORE: &str = include_str!("../assets/js/core.js");
 const JS_PROXY_HUB: &str = include_str!("../assets/js/proxy-hub.js");
 const JS_WORKSPACE: &str = include_str!("../assets/js/workspace.js");
+const JS_COMMANDS: &str = include_str!("../assets/js/commands.js");
 const JS_TICKETS: &str = include_str!("../assets/js/tickets.js");
 const JS_BINDINGS: &str = include_str!("../assets/js/bindings.js");
 const FAVICON_SVG: &str = include_str!("../../../../logo.svg");
@@ -286,6 +287,7 @@ pub fn router(state: SharedState) -> Router {
         .route("/assets/js/core.js", get(asset_js_core))
         .route("/assets/js/proxy-hub.js", get(asset_js_proxy_hub))
         .route("/assets/js/workspace.js", get(asset_js_workspace))
+        .route("/assets/js/commands.js", get(asset_js_commands))
         .route("/assets/js/tickets.js", get(asset_js_tickets))
         .route("/assets/js/bindings.js", get(asset_js_bindings))
         .route("/favicon.ico", get(asset_favicon))
@@ -785,6 +787,28 @@ pub fn router(state: SharedState) -> Router {
             "/api/v1/workspaces/{id}/sessions/{session_id}/lsp-exec",
             axum::routing::patch(crate::tickets_api::workspace_session_set_lsp_exec_delegate),
         )
+        // Dashboard-managed workspace commands (auto-start, clean process-group kill, MCP alias exec)
+        .route(
+            "/api/v1/workspaces/{id}/commands",
+            get(crate::commands_api::commands_list).post(crate::commands_api::commands_create),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/commands/{cmd_id}",
+            axum::routing::patch(crate::commands_api::commands_patch)
+                .delete(crate::commands_api::commands_delete),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/commands/{cmd_id}/start",
+            post(crate::commands_api::commands_start),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/commands/{cmd_id}/kill",
+            post(crate::commands_api::commands_kill),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/commands/{cmd_id}/logs",
+            get(crate::commands_api::commands_logs),
+        )
         // F20 (T-20.2 / FR-10) — Project & Global Markdown Memories
         .route(
             "/api/v1/workspaces/{id}/memories",
@@ -1003,6 +1027,10 @@ async fn asset_js_proxy_hub() -> impl IntoResponse {
 
 async fn asset_js_workspace() -> impl IntoResponse {
     js_asset(JS_WORKSPACE)
+}
+
+async fn asset_js_commands() -> impl IntoResponse {
+    js_asset(JS_COMMANDS)
 }
 
 async fn asset_js_tickets() -> impl IntoResponse {

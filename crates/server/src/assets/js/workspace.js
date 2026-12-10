@@ -88,8 +88,11 @@ async function openWorkspace(id, initialTab = "listener", updateHash = true) {
   if (tokenScopeBuilder) tokenScopeBuilder.setValues(DEFAULT_SCOPES);
   renderTicketDetailEmpty();
   renderKnowledgeEmpty();
+  resetCmdForm();
+  closeCmdLogs();
 
   await Promise.all([
+    loadWorkspaceCommands(),
     loadWorkspaceKnowledges(),
     loadAuthMethods(),
     loadPlans(),

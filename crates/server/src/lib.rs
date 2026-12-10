@@ -1,6 +1,7 @@
 //! Server library exports for `mcp-studio` (supporting zero-port desktop in-process embedding, F21: T-21.1).
 
 pub mod auth;
+pub mod commands_api;
 pub mod config;
 pub mod control;
 pub mod dashboard_oauth;

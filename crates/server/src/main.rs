@@ -11,6 +11,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 mod auth;
+mod commands_api;
 mod config;
 mod control;
 mod dashboard_oauth;
@@ -460,23 +461,10 @@ async fn run(cfg: config::Config, env: EnvLookup) {
         .proxy_hub
         .start_auto_proxies(&state, started_at)
         .await;
+    commands_api::start_auto_commands(&state).await;
 
     let active = state.control.supervisor.list_active().len() as i64;
     let control_app: Router = control::router(state.clone());
-
-    if cfg.desktop_only {
-        logger.info(
-            "mcp-studio running in desktop-only zero-port mode",
-            &[
-                field("version", VERSION),
-                int_field("active_workspaces", active),
-                field("data_dir", &data_dir.to_string_lossy()),
-            ],
-        );
-        // Keep process alive in desktop-only mode while workspace servers run in background.
-        std::future::pending::<()>().await;
-        return;
-    }
 
     let control_addr = match config::bind_address(&cfg.control_plane_host, cfg.control_plane_port) {
         Ok(a) => a,
@@ -548,12 +536,14 @@ async fn run(cfg: config::Config, env: EnvLookup) {
             control_listener,
             control_app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
         )
+        .with_graceful_shutdown(shutdown_signal())
         .await
     };
     let shutdown_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
+    state.runtime.commands.stop_all().await;
     state.control.proxy_hub.stop_all(&state, shutdown_ms);
     let _drain_report = state
         .control
@@ -563,6 +553,32 @@ async fn run(cfg: config::Config, env: EnvLookup) {
     if let Err(e) = serve_result {
         logger.error("control plane stopped", &[field("error", &e.to_string())]);
         std::process::exit(2);
+    }
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let ctrl_c = async {
+            let _ = tokio::signal::ctrl_c().await; // Best-effort shutdown signal listener.
+        };
+        let terminate = async {
+            if let Ok(mut sig) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            {
+                let _ = sig.recv().await; // Best-effort SIGTERM shutdown listener.
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            _ = ctrl_c => {}
+            _ = terminate => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await; // Best-effort shutdown signal listener.
     }
 }
 
