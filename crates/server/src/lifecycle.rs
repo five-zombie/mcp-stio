@@ -313,6 +313,12 @@ impl WorkspaceSupervisor {
             ],
         );
 
+        crate::cloudflare_api::maybe_spawn_auto_sync_workspace_port(
+            state.clone(),
+            workspace_id.to_string(),
+            actual_port,
+        );
+
         Ok(StartOutcome {
             actual_port,
             fallback_used,

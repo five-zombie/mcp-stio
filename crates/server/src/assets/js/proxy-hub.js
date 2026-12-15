@@ -18,6 +18,9 @@ function switchProxyTab(tab) {
   if (normalized === "network" && currentProxy) {
     const prov = $("px-tunnel-form").provider.value;
     syncProxyTunnelProviderUI(prov, true);
+    if (prov === "cloudflare") {
+      loadProxyCfRemote();
+    }
   }
   if (normalized === "logs" && currentProxy) {
     loadProxyTraces(currentProxy.id);
@@ -411,6 +414,8 @@ function syncProxyTunnelProviderUI(provider, runProbe = true) {
     guardWarn.hidden = isNone || Boolean(currentProxy && currentProxy.allows_public_tunnel);
   }
   probeBox.hidden = !isCf;
+  const pxCfRemoteCard = $("px-cf-remote-card");
+  if (pxCfRemoteCard) pxCfRemoteCard.hidden = !isCf;
   if (customBox) customBox.hidden = !isExternal;
   credWrap.hidden = true;
   startBtn.hidden = true;
@@ -421,6 +426,7 @@ function syncProxyTunnelProviderUI(provider, runProbe = true) {
   if (isCf) {
     if (runProbe) {
       probeProxyCloudflared();
+      loadProxyCfRemote();
       if (!skipVerify && tun.provider === "cloudflare" && tun.hostname) {
         verifyProxyTunnel(true);
       }

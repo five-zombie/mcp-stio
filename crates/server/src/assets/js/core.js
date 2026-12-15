@@ -284,6 +284,9 @@ let wsLogEntries = [];
 let folderTargetInput = null;
 let folderCurrentPath = "";
 let folderParentPath = null;
+let folderTrustedRoot = "";
+let folderRestricted = false;
+let folderCreating = false;
 
 // ---------------------------------------------------------------- navigation & hash routing
 
@@ -363,7 +366,7 @@ async function applyHashRoute() {
   }
   if (h === "#settings") {
     navigate("settings", false);
-    await Promise.all([refreshSessions(), refreshSettings(), refreshMfaStatus()]);
+    await Promise.all([refreshSessions(), refreshSettings(), refreshMfaStatus(), loadGlobalCfSettings()]);
     return;
   }
   navigate("workspaces", false);
@@ -437,6 +440,7 @@ async function loadDashboard() {
     refreshSessions(),
     refreshMfaStatus(),
     refreshSettings(),
+    loadGlobalCfSettings(),
     refreshAudit(),
   ]);
   startLiveStream();

@@ -583,6 +583,12 @@ pub fn delete_proxy(conn: &Connection, id: &str) -> Result<bool, ProxyHubError> 
                 params![id],
             )
             .map_err(map_db)?;
+            conn.execute(
+                "DELETE FROM cloudflare_remote_tunnel_config
+                  WHERE owner_type = 'proxy' AND owner_id = ?1",
+                params![id],
+            )
+            .map_err(map_db)?;
         }
         Ok(n)
     })();

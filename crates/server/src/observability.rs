@@ -1494,6 +1494,9 @@ impl Stream for LiveEventsStream {
     type Item = Result<Event, Infallible>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.state.control.is_shutting_down() {
+            return Poll::Ready(None);
+        }
         if !self.sent_initial {
             self.sent_initial = true;
             let (snap, fingerprint) = build_live_snapshot(&self.state, true);
@@ -1512,11 +1515,15 @@ impl Stream for LiveEventsStream {
                 }
                 Poll::Ready(None) => {
                     self.event_rx_closed = true;
+                    return Poll::Ready(None);
                 }
                 Poll::Pending => {}
             }
         }
         loop {
+            if self.state.control.is_shutting_down() {
+                return Poll::Ready(None);
+            }
             match self.interval.as_mut().poll_tick(cx) {
                 Poll::Ready(_) => {
                     let (snap, fingerprint) = build_live_snapshot(&self.state, false);

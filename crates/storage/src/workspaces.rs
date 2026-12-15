@@ -802,6 +802,12 @@ pub fn delete(conn: &Connection, id: &str) -> Result<bool, DbError> {
             params![id],
         )
         .map_err(map)?;
+        conn.execute(
+            "DELETE FROM cloudflare_remote_tunnel_config
+              WHERE owner_type = 'workspace' AND owner_id = ?1",
+            params![id],
+        )
+        .map_err(map)?;
         let n = conn
             .execute("DELETE FROM workspaces WHERE id = ?1", params![id])
             .map_err(map)?;

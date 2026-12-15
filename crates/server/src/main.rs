@@ -547,22 +547,57 @@ async fn run(cfg: config::Config, env: EnvLookup) {
         ],
     );
 
-    let serve_result = if let Some(acceptor) = tls_acceptor {
-        tls::serve_tls_with_shutdown(
-            control_listener,
-            acceptor,
-            control_app,
-            logger.clone(),
-            shutdown_signal(),
-        )
-        .await
-    } else {
-        axum::serve(
-            control_listener,
-            control_app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .with_graceful_shutdown(shutdown_signal())
-        .await
+    let shutdown_notify = Arc::new(tokio::sync::Notify::new());
+    let signal_task =
+        spawn_shutdown_watcher(state.clone(), shutdown_notify.clone(), logger.clone());
+
+    let server_shutdown = shutdown_notify.clone();
+    let serve_logger = logger.clone();
+    let mut serve_handle = tokio::spawn(async move {
+        if let Some(acceptor) = tls_acceptor {
+            tls::serve_tls_with_shutdown(
+                control_listener,
+                acceptor,
+                control_app,
+                serve_logger,
+                async move {
+                    server_shutdown.notified().await;
+                },
+            )
+            .await
+        } else {
+            axum::serve(
+                control_listener,
+                control_app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                server_shutdown.notified().await;
+            })
+            .await
+        }
+    });
+
+    let serve_result: std::io::Result<()> = tokio::select! {
+        res = &mut serve_handle => {
+            match res {
+                Ok(inner) => inner,
+                Err(join_err) => Err(std::io::Error::other(join_err.to_string())),
+            }
+        }
+        _ = shutdown_notify.notified() => {
+            match tokio::time::timeout(std::time::Duration::from_secs(3), &mut serve_handle).await {
+                Ok(Ok(inner)) => inner,
+                Ok(Err(join_err)) => Err(std::io::Error::other(join_err.to_string())),
+                Err(_) => {
+                    logger.info(
+                        "control plane HTTP drain timed out after 3s; closing remaining sockets",
+                        &[],
+                    );
+                    serve_handle.abort();
+                    Ok(())
+                }
+            }
+        }
     };
     let shutdown_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -596,15 +631,38 @@ async fn run(cfg: config::Config, env: EnvLookup) {
     let _drain_report = state
         .control
         .webhooks
-        .drain(std::time::Duration::from_secs(5), &logger)
+        .drain(std::time::Duration::from_secs(2), &logger)
         .await;
+    signal_task.abort();
     if let Err(e) = serve_result {
         logger.error("control plane stopped", &[field("error", &e.to_string())]);
         std::process::exit(2);
     }
+    logger.info("mcp-studio stopped cleanly", &[]);
 }
 
-async fn shutdown_signal() {
+fn spawn_shutdown_watcher(
+    state: http::SharedState,
+    shutdown_notify: Arc<tokio::sync::Notify>,
+    logger: Arc<Logger>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        wait_for_os_shutdown_signal().await;
+        logger.info(
+            "shutdown signal received; closing live SSE streams and stopping",
+            &[],
+        );
+        state.control.close_live_subscribers();
+        shutdown_notify.notify_waiters();
+
+        // Second Ctrl+C / SIGTERM immediately forces exit if any external resource hangs.
+        wait_for_os_shutdown_signal().await;
+        eprintln!("mcp-studio: second interrupt received, forcing immediate exit");
+        std::process::exit(130);
+    })
+}
+
+async fn wait_for_os_shutdown_signal() {
     #[cfg(unix)]
     {
         let ctrl_c = async {

@@ -584,6 +584,9 @@ pub async fn proxies_delete(
         .request_traces
         .clear(&proxy_hub::trace_key(&id));
 
+    // Snapshot remote Cloudflare config & secrets BEFORE local delete removes them.
+    let cf_cleanup_spec = crate::cloudflare_api::prepare_proxy_cloudflare_cleanup(&state, &id);
+
     let deleted = {
         let db = mcp_studio_core::lock(&state.runtime.db);
         let res = repo::delete_proxy(db.conn(), &id);
@@ -595,7 +598,21 @@ pub async fn proxies_delete(
 
     match deleted {
         Ok(true) => {
-            Ok((StatusCode::OK, Json(json!({ "deleted": true, "id": id }))).into_response())
+            let cloudflare_cleanup = match cf_cleanup_spec {
+                Some(spec) => Some(
+                    crate::cloudflare_api::run_proxy_cloudflare_cleanup(&state, &id, spec).await,
+                ),
+                None => None,
+            };
+            Ok((
+                StatusCode::OK,
+                Json(json!({
+                    "deleted": true,
+                    "id": id,
+                    "cloudflare_cleanup": cloudflare_cleanup,
+                })),
+            )
+                .into_response())
         }
         Ok(false) => Ok(err_resp(
             StatusCode::NOT_FOUND,

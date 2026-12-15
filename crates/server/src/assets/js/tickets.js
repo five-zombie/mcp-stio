@@ -1315,36 +1315,186 @@ async function refreshSettings() {
   }
 }
 
-// ---------------------------------------------------------------- folder picker modal
+function closeFolderPicker() {
+  $("modal-folder").hidden = true;
+  folderCreating = false;
+  setFolderCreateMsg("", false);
+  const nameInput = $("folder-create-name");
+  if (nameInput) nameInput.value = "";
+}
+
+function resolveFolderTrustedRoot(current, roots) {
+  if (!Array.isArray(roots) || !roots.length) return "";
+  if (roots.length === 1) return String(roots[0] || "");
+  if (!current) return "";
+  let best = "";
+  for (const rawRoot of roots) {
+    const root = String(rawRoot || "");
+    if (!root) continue;
+    const sep = root.includes("\\") ? "\\" : "/";
+    const prefix = root.endsWith("/") || root.endsWith("\\") ? root : `${root}${sep}`;
+    if ((current === root || current.startsWith(prefix)) && root.length > best.length) {
+      best = root;
+    }
+  }
+  return best;
+}
+
+function formatRootPrefixTag(root) {
+  if (!root) return "trusted-root/";
+  if (root.endsWith("/") || root.endsWith("\\")) return root;
+  const sep = root.includes("\\") ? "\\" : "/";
+  return `${root}${sep}`;
+}
+
+function setFolderCreateMsg(text, isError = false) {
+  const msgEl = $("folder-create-msg");
+  if (!msgEl) return;
+  msgEl.textContent = text || "";
+  msgEl.hidden = !text;
+  msgEl.classList.toggle("is-error", Boolean(text && isError));
+}
+
+function syncFolderCreateUI() {
+  const form = $("folder-create-form");
+  const tag = $("folder-create-root-tag");
+  const input = $("folder-create-name");
+  const btn = $("btn-create-folder");
+  const btnLabel = $("btn-create-folder-label");
+  if (!form || !tag || !input || !btn || !btnLabel) return;
+
+  form.hidden = !folderRestricted;
+  if (!folderRestricted) {
+    setFolderCreateMsg("", false);
+    return;
+  }
+
+  const hasRoot = Boolean(folderTrustedRoot);
+  tag.textContent = formatRootPrefixTag(folderTrustedRoot);
+  tag.title = hasRoot
+    ? `Creates directly inside trusted root: ${folderTrustedRoot}`
+    : "Open a trusted root directory first";
+  input.disabled = !hasRoot || folderCreating;
+  btn.disabled = !hasRoot || folderCreating;
+  btnLabel.textContent = folderCreating ? "Creating..." : "Create Project Dir";
+
+  if (!hasRoot) {
+    setFolderCreateMsg("Select a trusted root directory below before creating a project folder.", false);
+  } else if (!folderCreating && !$("folder-create-msg")?.classList.contains("is-error")) {
+    setFolderCreateMsg("", false);
+  }
+}
+
+function validateProjectFolderNameClient(raw) {
+  const name = String(raw || "").trim();
+  if (!name) return "Enter a project folder name.";
+  if (name.length > 80) return "Folder name must be 80 characters or fewer.";
+  if (
+    !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name) ||
+    name.endsWith(".") ||
+    name.includes("..")
+  ) {
+    return "Start with a letter or digit and use only letters, digits, hyphens (-), underscores (_), or single dots (.).";
+  }
+  return null;
+}
+
+async function createProjectFolderInTrustedRoot() {
+  const input = $("folder-create-name");
+  if (!input || !folderRestricted || !folderTrustedRoot || folderCreating) return;
+  const name = input.value.trim();
+  const validationErr = validateProjectFolderNameClient(name);
+  if (validationErr) {
+    setFolderCreateMsg(validationErr, true);
+    input.focus();
+    return;
+  }
+
+  folderCreating = true;
+  setFolderCreateMsg("Creating project directory...", false);
+  syncFolderCreateUI();
+
+  let res;
+  try {
+    res = await api.post(
+      "/api/v1/fs/mkdir",
+      { name, root: folderTrustedRoot },
+      api.csrf,
+    );
+  } catch {
+    folderCreating = false;
+    syncFolderCreateUI();
+    setFolderCreateMsg("Network error while creating project folder.", true);
+    return;
+  }
+
+  folderCreating = false;
+  syncFolderCreateUI();
+
+  if (!res.ok || !res.data || !res.data.data) {
+    const msg = errMsg(res.data, "Failed to create project folder.");
+    setFolderCreateMsg(msg, true);
+    input.focus();
+    return;
+  }
+
+  const created = res.data.data;
+  input.value = "";
+  setFolderCreateMsg("", false);
+  toast(`Project folder "${created.name}" created in trusted root`, true);
+  await browseFolder(created.path);
+  $("btn-select-folder")?.focus();
+}
 
 async function openFolderPicker(targetInput) {
   folderTargetInput = targetInput;
+  setFolderCreateMsg("", false);
+  const nameInput = $("folder-create-name");
+  if (nameInput) nameInput.value = "";
   $("modal-folder").hidden = false;
   await browseFolder(targetInput.value.trim());
 }
 
 async function browseFolder(path) {
+  const list = $("folder-list");
+  list.textContent = "";
+  const loadingLi = document.createElement("li");
+  loadingLi.className = "folder-item folder-item-status";
+  loadingLi.textContent = "Loading folders...";
+  list.appendChild(loadingLi);
+  $("btn-select-folder").disabled = true;
+
   const qs = path ? `?path=${encodeURIComponent(path)}` : "";
   const res = await api.get(`/api/v1/fs/browse${qs}`);
   if (!res.ok) {
     if (path) { await browseFolder(""); return; }
-    toast(errMsg(res.data, "failed to open directory"), false);
+    const msg = errMsg(res.data, "Failed to open directory.");
+    list.textContent = "";
+    const errLi = document.createElement("li");
+    errLi.className = "folder-item folder-item-status is-error";
+    errLi.textContent = `${msg} Check trusted_dir_projects permissions and try again.`;
+    list.appendChild(errLi);
+    toast(msg, false);
     return;
   }
   const d = res.data.data;
   folderCurrentPath = d.current || "";
   folderParentPath = d.parent;
+  folderRestricted = Boolean(d.restricted);
+  folderTrustedRoot = folderRestricted ? resolveFolderTrustedRoot(folderCurrentPath, d.roots) : "";
   $("folder-current").textContent = folderCurrentPath || "Choose a trusted root";
   $("folder-up").disabled = folderParentPath === null || folderParentPath === undefined;
   $("btn-select-folder").disabled = !folderCurrentPath;
-  $("folder-scope-badge").textContent = d.restricted ? "Trusted dir only" : "All directories";
+  $("folder-scope-badge").textContent = folderRestricted ? "Trusted dir only" : "All directories";
+  syncFolderCreateUI();
 
-  const list = $("folder-list");
   list.textContent = "";
   if (!d.entries.length) {
     const li = document.createElement("li");
-    li.className = "folder-item is-hidden-dir";
-    li.textContent = "(No subfolders)";
+    li.className = "folder-item folder-item-status";
+    li.textContent = folderRestricted
+      ? "No subfolders in this directory yet. Create a project folder above or choose this folder."
+      : "No subfolders in this directory yet.";
     list.appendChild(li);
     return;
   }

@@ -5,6 +5,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod auth;
+pub mod cloudflare_api;
 pub mod commands_api;
 pub mod config;
 pub mod control;

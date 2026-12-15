@@ -39,6 +39,9 @@ fn map_tunnel_err(e: TunnelError) -> ApiError {
             "invalid_config",
             "Cloudflare Access team_domain, aud, or jwks_url is invalid",
         ),
+        TunnelError::InvalidCloudflareRemoteConfig(msg) => {
+            ApiError::owned(StatusCode::UNPROCESSABLE_ENTITY, "invalid_config", msg)
+        }
         TunnelError::DuplicateDomain => ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_config",

@@ -37,7 +37,9 @@ function bind() {
       if (target === "workspaces") await refreshWorkspaces();
       if (target === "proxy-hub") await loadProxyHub();
       if (target === "observability") await refreshAudit();
-      if (target === "settings") await Promise.all([refreshSessions(), refreshSettings(), refreshMfaStatus()]);
+      if (target === "settings") {
+        await Promise.all([refreshSessions(), refreshSettings(), refreshMfaStatus(), loadGlobalCfSettings()]);
+      }
     });
   }
 
@@ -53,12 +55,23 @@ function bind() {
       for (const b of document.querySelectorAll("[data-settings-tab]")) {
         b.classList.toggle("is-active", b.getAttribute("data-settings-tab") === target);
       }
-      for (const t of ["account", "instance"]) {
+      for (const t of ["account", "cloudflare", "instance"]) {
         const panel = $(`settings-tab-${t}`);
         if (panel) panel.hidden = t !== target;
       }
     });
   }
+
+  $("global-cf-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    await saveGlobalCfSettings();
+  });
+  $("global-cf-btn-clear-token")?.addEventListener("click", async () => {
+    await saveGlobalCfSettings({ clear_api_token: true });
+  });
+  $("global-cf-btn-verify")?.addEventListener("click", async () => {
+    await verifyGlobalCfSettings();
+  });
 
   $("btn-back-ws").addEventListener("click", () => {
     selectedWsId = null;
@@ -415,6 +428,66 @@ function bind() {
   $("px-btn-tunnel-verify").addEventListener("click", () => verifyProxyTunnel(false));
   $("px-btn-probe-custom")?.addEventListener("click", () => verifyProxyTunnel(false));
 
+  // Proxy Cloudflare Remote Tunnel API controls (F36)
+  $("px-cf-remote-form")?.manage_dns.addEventListener("change", () => syncCfRemoteDnsFields("px-cf"));
+  $("px-cf-remote-form")?.dns_proxied.addEventListener("change", () => syncCfRemoteDnsFields("px-cf"));
+  $("px-cf-remote-form")?.subdomain.addEventListener("input", () => syncCfHostnamePreview("px-cf"));
+  $("px-cf-remote-form")?.zone_id.addEventListener("change", () => syncCfHostnamePreview("px-cf"));
+  $("px-cf-routes-filter")?.addEventListener("change", () => renderCfDiscoveredRoutes("px-cf"));
+  $("px-cf-btn-load-zones")?.addEventListener("click", async () => {
+    if (!currentProxy) return;
+    await loadCfZones(`/api/v1/proxies/${encodeURIComponent(currentProxy.id)}/tunnel/cloudflare`, "px-cf");
+  });
+  $("px-cf-remote-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!currentProxy) return;
+    await saveCfRemotePanel(
+      `/api/v1/proxies/${encodeURIComponent(currentProxy.id)}/tunnel/cloudflare`,
+      "px-cf",
+    );
+  });
+  $("px-cf-btn-open-global")?.addEventListener("click", async () => {
+    navigate("settings");
+    await loadGlobalCfSettings();
+    document.querySelector('[data-settings-tab="cloudflare"]')?.click();
+  });
+  $("px-cf-btn-sync")?.addEventListener("click", async () => {
+    if (!currentProxy) return;
+    await runCfRemoteSync(
+      `/api/v1/proxies/${encodeURIComponent(currentProxy.id)}/tunnel/cloudflare`,
+      "px-cf",
+      async () => {
+        const tf = $("px-tunnel-form");
+        const curHost = (currentProxy.tunnel && currentProxy.tunnel.hostname) || "";
+        const typedHost = tf.hostname.value.trim();
+        if (tf.provider.value === "cloudflare" && typedHost && typedHost !== curHost) {
+          const body = {
+            provider: "cloudflare",
+            hostname: typedHost,
+            tunnel_id: tf.tunnel_id.value.trim() || null,
+            clear_tunnel_token: false,
+            confirm_target_handles_auth: tf.confirm_target_handles_auth.checked,
+          };
+          if (tf.tunnel_token.value.trim()) body.tunnel_token = tf.tunnel_token.value.trim();
+          const res = await api.put(
+            `/api/v1/proxies/${encodeURIComponent(currentProxy.id)}/tunnel`,
+            body,
+            api.csrf,
+          );
+          if (!res.ok) {
+            const msg = errMsg(res.data, "Failed to save proxy tunnel hostname.");
+            setCfRemoteMsg("px-cf", msg, "error");
+            toast(msg, false);
+            return false;
+          }
+          await openProxy(currentProxy.id, "network", false);
+        }
+        return true;
+      },
+    );
+    await verifyProxyTunnel(true);
+  });
+
   $("px-cors-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     if (!currentProxy) return;
@@ -643,7 +716,14 @@ function bind() {
     }
     const res = await api.del(`/api/v1/proxies/${encodeURIComponent(currentProxy.id)}`, api.csrf);
     if (res.ok) {
-      toast(`Proxy "${currentProxy.title}" deleted`, true);
+      const cfClean = res.data && res.data.cloudflare_cleanup;
+      let delMsg = `Proxy "${currentProxy.title}" deleted`;
+      if (cfClean && cfClean.status === "ok") {
+        delMsg += ` (Cloudflare route '${cfClean.hostname}' cleaned up)`;
+      } else if (cfClean && cfClean.status === "error") {
+        delMsg += ` (Cloudflare cleanup warning: ${cfClean.message || cfClean.code})`;
+      }
+      toast(delMsg, true);
       e.target.reset();
       selectedProxyId = null;
       currentProxy = null;
@@ -672,15 +752,29 @@ function bind() {
       toast(errMsg(res.data, "Failed to reset port"), false);
     }
   });
-  const closeFolder = () => { $("modal-folder").hidden = true; };
-  $("btn-close-folder").addEventListener("click", closeFolder);
-  $("btn-cancel-folder").addEventListener("click", closeFolder);
+  $("btn-close-folder").addEventListener("click", closeFolderPicker);
+  $("btn-cancel-folder").addEventListener("click", closeFolderPicker);
   $("folder-up").addEventListener("click", () => {
     if (folderParentPath !== null && folderParentPath !== undefined) browseFolder(folderParentPath);
   });
   $("btn-select-folder").addEventListener("click", () => {
     if (folderTargetInput && folderCurrentPath) folderTargetInput.value = folderCurrentPath;
-    closeFolder();
+    closeFolderPicker();
+  });
+  $("folder-create-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    await createProjectFolderInTrustedRoot();
+  });
+  $("folder-create-name")?.addEventListener("input", () => {
+    if ($("folder-create-msg")?.classList.contains("is-error")) {
+      setFolderCreateMsg("", false);
+    }
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !$("modal-folder").hidden) {
+      e.preventDefault();
+      closeFolderPicker();
+    }
   });
 
   // Workspace hero Listen / Restart / Stop
@@ -998,6 +1092,50 @@ function bind() {
 
   $("tunnel-clear-token").addEventListener("click", async () => {
     await saveTunnelConfig({ token: "", okMsg: "Tunnel token removed" });
+  });
+
+  // Workspace Cloudflare Remote Tunnel API controls (F36)
+  $("ws-cf-remote-form")?.manage_dns.addEventListener("change", () => syncCfRemoteDnsFields("ws-cf"));
+  $("ws-cf-remote-form")?.dns_proxied.addEventListener("change", () => syncCfRemoteDnsFields("ws-cf"));
+  $("ws-cf-remote-form")?.subdomain.addEventListener("input", () => syncCfHostnamePreview("ws-cf"));
+  $("ws-cf-remote-form")?.zone_id.addEventListener("change", () => syncCfHostnamePreview("ws-cf"));
+  $("ws-cf-routes-filter")?.addEventListener("change", () => renderCfDiscoveredRoutes("ws-cf"));
+  $("ws-cf-btn-load-zones")?.addEventListener("click", async () => {
+    if (!currentWs) return;
+    await loadCfZones(`/api/v1/workspaces/${encodeURIComponent(currentWs.id)}/tunnel/cloudflare`, "ws-cf");
+  });
+  $("ws-cf-remote-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!currentWs) return;
+    await saveCfRemotePanel(
+      `/api/v1/workspaces/${encodeURIComponent(currentWs.id)}/tunnel/cloudflare`,
+      "ws-cf",
+    );
+  });
+  $("ws-cf-btn-open-global")?.addEventListener("click", async () => {
+    navigate("settings");
+    await loadGlobalCfSettings();
+    document.querySelector('[data-settings-tab="cloudflare"]')?.click();
+  });
+  $("ws-cf-btn-sync")?.addEventListener("click", async () => {
+    if (!currentWs) return;
+    await runCfRemoteSync(
+      `/api/v1/workspaces/${encodeURIComponent(currentWs.id)}/tunnel/cloudflare`,
+      "ws-cf",
+      async () => {
+        const typedHost = $("hostname-form")?.hostname.value.trim().toLowerCase() || "";
+        const typedTok = $("tunnel-conn-form")?.token.value.trim() || "";
+        if ((typedHost && typedHost !== savedHostname) || typedTok) {
+          return await saveTunnelConfig({
+            autoPromoteProvider: true,
+            silent: true,
+            skipReload: true,
+          });
+        }
+        return true;
+      },
+    );
+    await runPublicHealthCheck(true);
   });
 
   $("tunnel-start").addEventListener("click", async () => {

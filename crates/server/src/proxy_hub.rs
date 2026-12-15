@@ -407,6 +407,12 @@ impl ProxyHubSupervisor {
             ],
         );
 
+        crate::cloudflare_api::maybe_spawn_auto_sync_proxy_port(
+            state.clone(),
+            proxy_id.to_string(),
+            actual_port,
+        );
+
         Ok(ProxyStartOutcome {
             actual_port,
             fallback_used,

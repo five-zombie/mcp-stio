@@ -125,6 +125,16 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "oauth_single_session_grants",
         sql: include_str!("migrations/0022_oauth_single_session_grants.sql"),
     },
+    Migration {
+        version: 23,
+        name: "cloudflare_remote_tunnel",
+        sql: include_str!("migrations/0023_cloudflare_remote_tunnel.sql"),
+    },
+    Migration {
+        version: 24,
+        name: "cloudflare_global_settings",
+        sql: include_str!("migrations/0024_cloudflare_global_settings.sql"),
+    },
 ];
 
 pub struct Migration {

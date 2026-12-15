@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::extract::{ConnectInfo, FromRequest, Request, State};
@@ -149,6 +150,7 @@ pub struct ControlState {
     pub proxy: crate::proxy::ProxyManager,
     pub proxy_hub: crate::proxy_hub::ProxyHubSupervisor,
     pub webhooks: crate::observability::WebhookDispatcher,
+    pub shutting_down: AtomicBool,
     pub live_subscribers: Mutex<Vec<tokio::sync::mpsc::Sender<(String, String)>>>,
     pub live_workspaces_cache: Mutex<
         Option<(
@@ -158,6 +160,8 @@ pub struct ControlState {
     >,
     pub request_traces: crate::logging::HttpTraceStore,
     pub logger: Arc<Logger>,
+    #[cfg(test)]
+    pub(crate) cf_test_endpoint: Mutex<Option<(String, mcp_studio_core::proxy::SsrfPolicy)>>,
 }
 
 pub struct SetupState {
@@ -244,19 +248,42 @@ impl ControlState {
             proxy: crate::proxy::ProxyManager::default(),
             proxy_hub: crate::proxy_hub::ProxyHubSupervisor::default(),
             webhooks: crate::observability::WebhookDispatcher::default(),
+            shutting_down: AtomicBool::new(false),
             live_subscribers: Mutex::new(Vec::new()),
             live_workspaces_cache: Mutex::new(None),
             request_traces: crate::logging::HttpTraceStore::default(),
             logger,
+            #[cfg(test)]
+            cf_test_endpoint: Mutex::new(None),
         }
+    }
+
+    /// True once a process shutdown signal (`SIGINT` / `SIGTERM`) has been received.
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
+    }
+
+    /// Mark the control plane as shutting down and drop all active SSE dashboard senders
+    /// so open `/api/v1/events` streams terminate immediately on `Ctrl+C` / `SIGTERM`.
+    pub fn close_live_subscribers(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        let mut subs = mcp_studio_core::lock(&self.live_subscribers);
+        subs.clear();
     }
 
     /// Subscribe to real-time control-plane SSE events (e.g. `ticket.note_added`).
     /// Bounded to `MAX_LIVE_SUBSCRIBERS` active streams (evicts closed or oldest entries, AUD-T6-03).
     pub fn subscribe_events(&self) -> tokio::sync::mpsc::Receiver<(String, String)> {
         const MAX_LIVE_SUBSCRIBERS: usize = 128;
+        if self.is_shutting_down() {
+            let (_tx, rx) = tokio::sync::mpsc::channel(1);
+            return rx;
+        }
         let (tx, rx) = tokio::sync::mpsc::channel(64);
         let mut subs = mcp_studio_core::lock(&self.live_subscribers);
+        if self.is_shutting_down() {
+            return rx;
+        }
         subs.retain(|s| !s.is_closed());
         while subs.len() >= MAX_LIVE_SUBSCRIBERS {
             subs.remove(0);
@@ -396,6 +423,15 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/v1/sessions/{id}", delete(session_delete))
         .route("/api/v1/system/info", get(system_info))
         .route("/api/v1/system/settings", get(system_settings))
+        .route(
+            "/api/v1/system/cloudflare",
+            get(crate::cloudflare_api::global_cf_settings_get)
+                .put(crate::cloudflare_api::global_cf_settings_put),
+        )
+        .route(
+            "/api/v1/system/cloudflare/verify",
+            post(crate::cloudflare_api::global_cf_settings_verify),
+        )
         // F18 (T-18.1) — operational backup & restore (scoped to <data_dir>/backups/<name>)
         .route("/api/v1/system/backup", post(system_backup))
         .route("/api/v1/system/restore", post(system_restore))
@@ -413,6 +449,7 @@ pub fn router(state: SharedState) -> Router {
             post(system_replication_apply),
         )
         .route("/api/v1/fs/browse", get(crate::workspaces_api::fs_browse))
+        .route("/api/v1/fs/mkdir", post(crate::workspaces_api::fs_mkdir))
         // F19 (T-19.2, T-19.3) — stack auto-detect, workspace templates & portable clone bundle
         .route(
             "/api/v1/fs/detect-stack",
@@ -563,6 +600,23 @@ pub fn router(state: SharedState) -> Router {
             "/api/v1/workspaces/{id}/tunnel/verify",
             post(crate::tunnel_api::tunnel_verify),
         )
+        .route(
+            "/api/v1/workspaces/{id}/tunnel/cloudflare",
+            get(crate::cloudflare_api::workspace_cf_remote_get)
+                .put(crate::cloudflare_api::workspace_cf_remote_put),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/tunnel/cloudflare/zones",
+            get(crate::cloudflare_api::workspace_cf_remote_zones),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/tunnel/cloudflare/sync",
+            post(crate::cloudflare_api::workspace_cf_remote_sync),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/tunnel/cloudflare/cleanup-orphan",
+            post(crate::cloudflare_api::workspace_cf_remote_cleanup_orphan),
+        )
         // F19 (T-19.1) — multi-domain per workspace & domain history
         .route(
             "/api/v1/workspaces/{id}/domains",
@@ -641,6 +695,23 @@ pub fn router(state: SharedState) -> Router {
         .route(
             "/api/v1/proxies/{id}/tunnel/verify",
             post(crate::proxy_hub_api::proxy_tunnel_verify),
+        )
+        .route(
+            "/api/v1/proxies/{id}/tunnel/cloudflare",
+            get(crate::cloudflare_api::proxy_cf_remote_get)
+                .put(crate::cloudflare_api::proxy_cf_remote_put),
+        )
+        .route(
+            "/api/v1/proxies/{id}/tunnel/cloudflare/zones",
+            get(crate::cloudflare_api::proxy_cf_remote_zones),
+        )
+        .route(
+            "/api/v1/proxies/{id}/tunnel/cloudflare/sync",
+            post(crate::cloudflare_api::proxy_cf_remote_sync),
+        )
+        .route(
+            "/api/v1/proxies/{id}/tunnel/cloudflare/cleanup-orphan",
+            post(crate::cloudflare_api::proxy_cf_remote_cleanup_orphan),
         )
         .route(
             "/api/v1/proxies/{id}/cors",
@@ -1533,7 +1604,7 @@ pub(crate) fn now_ms() -> i64 {
 pub struct ApiError {
     status: StatusCode,
     code: &'static str,
-    message: &'static str,
+    message: std::borrow::Cow<'static, str>,
     retry_after: Option<i64>,
 }
 
@@ -1542,13 +1613,30 @@ impl ApiError {
         ApiError {
             status,
             code,
-            message,
+            message: std::borrow::Cow::Borrowed(message),
             retry_after: None,
         }
     }
 
-    pub fn message(&self) -> &'static str {
-        self.message
+    pub fn owned(status: StatusCode, code: &'static str, message: impl Into<String>) -> ApiError {
+        ApiError {
+            status,
+            code,
+            message: std::borrow::Cow::Owned(message.into()),
+            retry_after: None,
+        }
+    }
+
+    pub fn status(&self) -> StatusCode {
+        self.status
+    }
+
+    pub fn code(&self) -> &'static str {
+        self.code
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
     }
 
     fn with_retry_after(mut self, secs: i64) -> ApiError {

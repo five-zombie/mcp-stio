@@ -43,6 +43,7 @@ pub enum TunnelError {
     InvalidHostname,
     InvalidPublicUrl,
     InvalidCfAccessConfig,
+    InvalidCloudflareRemoteConfig(String),
     DuplicateDomain,
     NotFound,
     Db(String),
@@ -63,6 +64,7 @@ impl std::fmt::Display for TunnelError {
                 f,
                 "Cloudflare Access configuration (team_domain, aud, or jwks_url) is not valid"
             ),
+            TunnelError::InvalidCloudflareRemoteConfig(msg) => write!(f, "{msg}"),
             TunnelError::DuplicateDomain => {
                 write!(
                     f,
@@ -813,6 +815,581 @@ pub fn list_domain_history(
     Ok(out)
 }
 
+// ---------------------------------------------------------------------------
+// Cloudflare Remote Tunnel Control Plane Sync (F36: T-36.1)
+// ---------------------------------------------------------------------------
+
+pub const CF_REMOTE_OWNER_WORKSPACE: &str = "workspace";
+pub const CF_REMOTE_OWNER_PROXY: &str = "proxy";
+pub const CF_API_TOKEN_SECRET_NAME: &str = "cloudflare_api_token";
+pub const CF_GLOBAL_SECRET_OWNER_ID: &str = "__global__";
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CloudflareRemoteTunnelConfig {
+    pub owner_type: String,
+    pub owner_id: String,
+    pub account_id: Option<String>,
+    pub tunnel_id: Option<String>,
+    pub zone_id: Option<String>,
+    pub subdomain: Option<String>,
+    pub zone_name: Option<String>,
+    pub origin_scheme: String,
+    pub origin_host: String,
+    pub origin_port_override: Option<u16>,
+    pub auto_sync_port: bool,
+    pub manage_dns: bool,
+    pub dns_proxied: bool,
+    pub dns_ttl: u32,
+    pub connect_timeout_secs: u32,
+    pub tls_timeout_secs: u32,
+    pub tcp_keep_alive_secs: u32,
+    pub keep_alive_timeout_secs: u32,
+    pub keep_alive_connections: u32,
+    pub http_host_header: Option<String>,
+    pub no_tls_verify: bool,
+    pub no_happy_eyeballs: bool,
+    pub last_synced_at: Option<i64>,
+    pub last_synced_service: Option<String>,
+    pub last_synced_hostname: Option<String>,
+    pub last_sync_status: String,
+    pub last_sync_error: Option<String>,
+    pub updated_at: i64,
+}
+
+impl CloudflareRemoteTunnelConfig {
+    pub fn default_for(owner_type: &str, owner_id: &str) -> Self {
+        Self {
+            owner_type: owner_type.to_string(),
+            owner_id: owner_id.to_string(),
+            account_id: None,
+            tunnel_id: None,
+            zone_id: None,
+            subdomain: None,
+            zone_name: None,
+            origin_scheme: "http".to_string(),
+            origin_host: "127.0.0.1".to_string(),
+            origin_port_override: None,
+            auto_sync_port: true,
+            manage_dns: true,
+            dns_proxied: true,
+            dns_ttl: 1,
+            connect_timeout_secs: 30,
+            tls_timeout_secs: 10,
+            tcp_keep_alive_secs: 30,
+            keep_alive_timeout_secs: 90,
+            keep_alive_connections: 100,
+            http_host_header: None,
+            no_tls_verify: false,
+            no_happy_eyeballs: false,
+            last_synced_at: None,
+            last_synced_service: None,
+            last_synced_hostname: None,
+            last_sync_status: "never".to_string(),
+            last_sync_error: None,
+            updated_at: 0,
+        }
+    }
+
+    pub fn composed_hostname(&self) -> Option<String> {
+        let sub = self.subdomain.as_deref()?.trim();
+        let zone = self.zone_name.as_deref()?.trim();
+        if sub.is_empty() || zone.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "{}.{}",
+                sub.to_ascii_lowercase(),
+                zone.to_ascii_lowercase()
+            ))
+        }
+    }
+}
+
+/// Strict allowlist check for Cloudflare Account, Tunnel, Zone, and DNS Record IDs
+/// before interpolating into outbound API URLs.
+pub fn valid_cf_identifier(raw: &str) -> bool {
+    let s = raw.trim();
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+const RESERVED_CF_SUBDOMAINS: &[&str] = &[
+    "www",
+    "mail",
+    "smtp",
+    "imap",
+    "pop",
+    "pop3",
+    "ftp",
+    "sftp",
+    "ns",
+    "ns1",
+    "ns2",
+    "ns3",
+    "ns4",
+    "mx",
+    "autodiscover",
+    "autoconfig",
+    "cpanel",
+    "whm",
+    "webmail",
+    "localhost",
+    "_dmarc",
+    "_domainkey",
+];
+
+/// Validate a dedicated single-label Cloudflare Tunnel subdomain:
+/// - Forbids root apex (`@` or empty)
+/// - Forbids wildcards (`*`) and dots (`.`)
+/// - Forbids underscores (`_`), leading/trailing hyphens, and non-`[a-z0-9-]`
+/// - Forbids sensitive infrastructure labels (`www`, `mail`, `smtp`, `ns1`, etc.)
+pub fn validate_cf_subdomain(raw: &str) -> Result<String, TunnelError> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() || s == "@" {
+        return Err(TunnelError::InvalidCloudflareRemoteConfig(
+            "root apex (@) is forbidden; enter a dedicated single-label subdomain (e.g. mcp)"
+                .into(),
+        ));
+    }
+    if s.contains('*') {
+        return Err(TunnelError::InvalidCloudflareRemoteConfig(
+            "wildcard subdomains (*) are forbidden".into(),
+        ));
+    }
+    if s.contains('.') {
+        return Err(TunnelError::InvalidCloudflareRemoteConfig(
+            "subdomain must be a single DNS label without dots; select the parent domain from the zone list".into(),
+        ));
+    }
+    if s.starts_with('_') {
+        return Err(TunnelError::InvalidCloudflareRemoteConfig(
+            "service/TXT record prefixes starting with '_' are forbidden".into(),
+        ));
+    }
+    if s.len() > 63
+        || s.starts_with('-')
+        || s.ends_with('-')
+        || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err(TunnelError::InvalidCloudflareRemoteConfig(
+            "subdomain must be 1..63 ASCII letters, digits, or hyphens (no leading or trailing hyphen)".into(),
+        ));
+    }
+    if RESERVED_CF_SUBDOMAINS.contains(&s.as_str()) {
+        return Err(TunnelError::InvalidCloudflareRemoteConfig(format!(
+            "subdomain '{s}' is reserved to protect web, mail, or DNS infrastructure; choose a dedicated subdomain"
+        )));
+    }
+    Ok(s)
+}
+
+/// Validate a Cloudflare DNS zone name (at least 2 valid DNS labels, e.g. `example.com`).
+pub fn validate_cf_zone_name(raw: &str) -> Result<String, TunnelError> {
+    let s = raw.trim().trim_matches('.').to_ascii_lowercase();
+    if !valid_hostname(&s) || !s.contains('.') {
+        return Err(TunnelError::InvalidCloudflareRemoteConfig(
+            "zone_name must be a valid domain name (e.g. example.com)".into(),
+        ));
+    }
+    Ok(s)
+}
+
+/// Restrict local tunnel origin strictly to loopback addresses so MCP Studio can never be
+/// used to relay external traffic to LAN hosts or third-party servers.
+pub fn normalize_loopback_origin_host(raw: &str) -> Result<String, TunnelError> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return Ok("127.0.0.1".to_string());
+    }
+    if matches!(s.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]") {
+        Ok(s)
+    } else {
+        Err(TunnelError::InvalidCloudflareRemoteConfig(
+            "origin_host is locked to loopback only (127.0.0.1, localhost, or ::1)".into(),
+        ))
+    }
+}
+
+fn clean_opt_cf_id(raw: Option<&str>, field_name: &str) -> Result<Option<String>, TunnelError> {
+    let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if !valid_cf_identifier(val) {
+        return Err(TunnelError::InvalidCloudflareRemoteConfig(format!(
+            "{field_name} must be 1..64 ASCII letters, digits, hyphens, or underscores"
+        )));
+    }
+    Ok(Some(val.to_string()))
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct CloudflareGlobalSettings {
+    pub account_id: Option<String>,
+    pub tunnel_id: Option<String>,
+    pub updated_at: i64,
+}
+
+pub fn get_cf_global_settings(conn: &Connection) -> Result<CloudflareGlobalSettings, TunnelError> {
+    conn.query_row(
+        "SELECT account_id, tunnel_id, updated_at FROM cloudflare_global_settings WHERE id = 1",
+        [],
+        |r| {
+            Ok(CloudflareGlobalSettings {
+                account_id: r.get(0)?,
+                tunnel_id: r.get(1)?,
+                updated_at: r.get(2)?,
+            })
+        },
+    )
+    .optional()
+    .map(|opt| opt.unwrap_or_default())
+    .map_err(map_err)
+}
+
+pub fn upsert_cf_global_settings(
+    conn: &Connection,
+    account_id: Option<&str>,
+    tunnel_id: Option<&str>,
+    now: i64,
+) -> Result<CloudflareGlobalSettings, TunnelError> {
+    let clean_acc = clean_opt_cf_id(account_id, "account_id")?;
+    let clean_tun = clean_opt_cf_id(tunnel_id, "tunnel_id")?;
+    conn.execute(
+        "INSERT INTO cloudflare_global_settings (id, account_id, tunnel_id, updated_at)
+         VALUES (1, ?1, ?2, ?3)
+         ON CONFLICT(id) DO UPDATE SET
+            account_id = excluded.account_id,
+            tunnel_id  = excluded.tunnel_id,
+            updated_at = excluded.updated_at",
+        params![clean_acc, clean_tun, now],
+    )
+    .map_err(map_err)?;
+    get_cf_global_settings(conn)
+}
+
+pub fn get_cf_remote_config(
+    conn: &Connection,
+    owner_type: &str,
+    owner_id: &str,
+) -> Result<Option<CloudflareRemoteTunnelConfig>, TunnelError> {
+    conn.query_row(
+        "SELECT owner_type, owner_id, account_id, tunnel_id, zone_id, subdomain, zone_name,
+                origin_scheme, origin_host, origin_port_override, auto_sync_port,
+                manage_dns, dns_proxied, dns_ttl,
+                connect_timeout_secs, tls_timeout_secs, tcp_keep_alive_secs,
+                keep_alive_timeout_secs, keep_alive_connections,
+                http_host_header, no_tls_verify, no_happy_eyeballs,
+                last_synced_at, last_synced_service, last_synced_hostname,
+                last_sync_status, last_sync_error, updated_at
+           FROM cloudflare_remote_tunnel_config
+          WHERE owner_type = ?1 AND owner_id = ?2",
+        params![owner_type, owner_id],
+        |r| {
+            Ok(CloudflareRemoteTunnelConfig {
+                owner_type: r.get(0)?,
+                owner_id: r.get(1)?,
+                account_id: r.get(2)?,
+                tunnel_id: r.get(3)?,
+                zone_id: r.get(4)?,
+                subdomain: r.get(5)?,
+                zone_name: r.get(6)?,
+                origin_scheme: r.get(7)?,
+                origin_host: r.get(8)?,
+                origin_port_override: r
+                    .get::<_, Option<i64>>(9)?
+                    .and_then(|v| u16::try_from(v).ok()),
+                auto_sync_port: r.get::<_, i64>(10)? != 0,
+                manage_dns: r.get::<_, i64>(11)? != 0,
+                dns_proxied: r.get::<_, i64>(12)? != 0,
+                dns_ttl: u32::try_from(r.get::<_, i64>(13)?).unwrap_or(1),
+                connect_timeout_secs: u32::try_from(r.get::<_, i64>(14)?).unwrap_or(30),
+                tls_timeout_secs: u32::try_from(r.get::<_, i64>(15)?).unwrap_or(10),
+                tcp_keep_alive_secs: u32::try_from(r.get::<_, i64>(16)?).unwrap_or(30),
+                keep_alive_timeout_secs: u32::try_from(r.get::<_, i64>(17)?).unwrap_or(90),
+                keep_alive_connections: u32::try_from(r.get::<_, i64>(18)?).unwrap_or(100),
+                http_host_header: r.get(19)?,
+                no_tls_verify: r.get::<_, i64>(20)? != 0,
+                no_happy_eyeballs: r.get::<_, i64>(21)? != 0,
+                last_synced_at: r.get(22)?,
+                last_synced_service: r.get(23)?,
+                last_synced_hostname: r.get(24)?,
+                last_sync_status: r.get(25)?,
+                last_sync_error: r.get(26)?,
+                updated_at: r.get(27)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(map_err)
+}
+
+pub fn list_cf_remote_configs(
+    conn: &Connection,
+) -> Result<Vec<CloudflareRemoteTunnelConfig>, TunnelError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT owner_type, owner_id, account_id, tunnel_id, zone_id, subdomain, zone_name,
+                    origin_scheme, origin_host, origin_port_override, auto_sync_port,
+                    manage_dns, dns_proxied, dns_ttl,
+                    connect_timeout_secs, tls_timeout_secs, tcp_keep_alive_secs,
+                    keep_alive_timeout_secs, keep_alive_connections,
+                    http_host_header, no_tls_verify, no_happy_eyeballs,
+                    last_synced_at, last_synced_service, last_synced_hostname,
+                    last_sync_status, last_sync_error, updated_at
+               FROM cloudflare_remote_tunnel_config
+              ORDER BY owner_type ASC, updated_at DESC",
+        )
+        .map_err(map_err)?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(CloudflareRemoteTunnelConfig {
+                owner_type: r.get(0)?,
+                owner_id: r.get(1)?,
+                account_id: r.get(2)?,
+                tunnel_id: r.get(3)?,
+                zone_id: r.get(4)?,
+                subdomain: r.get(5)?,
+                zone_name: r.get(6)?,
+                origin_scheme: r.get(7)?,
+                origin_host: r.get(8)?,
+                origin_port_override: r
+                    .get::<_, Option<i64>>(9)?
+                    .and_then(|v| u16::try_from(v).ok()),
+                auto_sync_port: r.get::<_, i64>(10)? != 0,
+                manage_dns: r.get::<_, i64>(11)? != 0,
+                dns_proxied: r.get::<_, i64>(12)? != 0,
+                dns_ttl: u32::try_from(r.get::<_, i64>(13)?).unwrap_or(1),
+                connect_timeout_secs: u32::try_from(r.get::<_, i64>(14)?).unwrap_or(30),
+                tls_timeout_secs: u32::try_from(r.get::<_, i64>(15)?).unwrap_or(10),
+                tcp_keep_alive_secs: u32::try_from(r.get::<_, i64>(16)?).unwrap_or(30),
+                keep_alive_timeout_secs: u32::try_from(r.get::<_, i64>(17)?).unwrap_or(90),
+                keep_alive_connections: u32::try_from(r.get::<_, i64>(18)?).unwrap_or(100),
+                http_host_header: r.get(19)?,
+                no_tls_verify: r.get::<_, i64>(20)? != 0,
+                no_happy_eyeballs: r.get::<_, i64>(21)? != 0,
+                last_synced_at: r.get(22)?,
+                last_synced_service: r.get(23)?,
+                last_synced_hostname: r.get(24)?,
+                last_sync_status: r.get(25)?,
+                last_sync_error: r.get(26)?,
+                updated_at: r.get(27)?,
+            })
+        })
+        .map_err(map_err)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(map_err)?);
+    }
+    Ok(out)
+}
+
+pub fn upsert_cf_remote_config(
+    conn: &Connection,
+    cfg: &CloudflareRemoteTunnelConfig,
+    now: i64,
+) -> Result<CloudflareRemoteTunnelConfig, TunnelError> {
+    if !matches!(
+        cfg.owner_type.as_str(),
+        CF_REMOTE_OWNER_WORKSPACE | CF_REMOTE_OWNER_PROXY
+    ) {
+        return Err(TunnelError::InvalidCloudflareRemoteConfig(
+            "owner_type must be workspace or proxy".into(),
+        ));
+    }
+    let account_id = clean_opt_cf_id(cfg.account_id.as_deref(), "account_id")?;
+    let tunnel_id = clean_opt_cf_id(cfg.tunnel_id.as_deref(), "tunnel_id")?;
+    let zone_id = clean_opt_cf_id(cfg.zone_id.as_deref(), "zone_id")?;
+    let subdomain = match cfg.subdomain.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(raw) => Some(validate_cf_subdomain(raw)?),
+    };
+    let zone_name = match cfg.zone_name.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(raw) => Some(validate_cf_zone_name(raw)?),
+    };
+
+    let scheme = cfg.origin_scheme.trim().to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "http" | "https") {
+        return Err(TunnelError::InvalidCloudflareRemoteConfig(
+            "origin_scheme must be http or https".into(),
+        ));
+    }
+    let origin_host = normalize_loopback_origin_host(&cfg.origin_host)?;
+    if let Some(port) = cfg.origin_port_override
+        && port == 0
+    {
+        return Err(TunnelError::InvalidCloudflareRemoteConfig(
+            "origin_port_override must be between 1 and 65535".into(),
+        ));
+    }
+
+    let effective_ttl = if cfg.dns_proxied { 1 } else { cfg.dns_ttl };
+    if effective_ttl != 1 && !(60..=86_400).contains(&effective_ttl) {
+        return Err(TunnelError::InvalidCloudflareRemoteConfig(
+            "dns_ttl must be 1 (Automatic) or between 60 and 86400 seconds".into(),
+        ));
+    }
+    if !(1..=300).contains(&cfg.connect_timeout_secs) {
+        return Err(TunnelError::InvalidCloudflareRemoteConfig(
+            "connect_timeout_secs must be between 1 and 300".into(),
+        ));
+    }
+    if !(1..=300).contains(&cfg.tls_timeout_secs) {
+        return Err(TunnelError::InvalidCloudflareRemoteConfig(
+            "tls_timeout_secs must be between 1 and 300".into(),
+        ));
+    }
+    if !(5..=600).contains(&cfg.tcp_keep_alive_secs) {
+        return Err(TunnelError::InvalidCloudflareRemoteConfig(
+            "tcp_keep_alive_secs must be between 5 and 600".into(),
+        ));
+    }
+    if !(5..=3600).contains(&cfg.keep_alive_timeout_secs) {
+        return Err(TunnelError::InvalidCloudflareRemoteConfig(
+            "keep_alive_timeout_secs must be between 5 and 3600".into(),
+        ));
+    }
+    if !(1..=1000).contains(&cfg.keep_alive_connections) {
+        return Err(TunnelError::InvalidCloudflareRemoteConfig(
+            "keep_alive_connections must be between 1 and 1000".into(),
+        ));
+    }
+    let http_host_header = cfg
+        .http_host_header
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref hh) = http_host_header
+        && (hh.len() > 253 || hh.chars().any(|c| c.is_control() || c.is_whitespace()))
+    {
+        return Err(TunnelError::InvalidCloudflareRemoteConfig(
+            "http_host_header must not contain whitespace or control characters".into(),
+        ));
+    }
+
+    conn.execute(
+        "INSERT INTO cloudflare_remote_tunnel_config (
+            owner_type, owner_id, account_id, tunnel_id, zone_id, subdomain, zone_name,
+            origin_scheme, origin_host, origin_port_override, auto_sync_port,
+            manage_dns, dns_proxied, dns_ttl,
+            connect_timeout_secs, tls_timeout_secs, tcp_keep_alive_secs,
+            keep_alive_timeout_secs, keep_alive_connections,
+            http_host_header, no_tls_verify, no_happy_eyeballs, updated_at
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+            ?8, ?9, ?10, ?11,
+            ?12, ?13, ?14,
+            ?15, ?16, ?17,
+            ?18, ?19,
+            ?20, ?21, ?22, ?23
+         )
+         ON CONFLICT(owner_type, owner_id) DO UPDATE SET
+            account_id              = excluded.account_id,
+            tunnel_id               = excluded.tunnel_id,
+            zone_id                 = excluded.zone_id,
+            subdomain               = excluded.subdomain,
+            zone_name               = excluded.zone_name,
+            origin_scheme           = excluded.origin_scheme,
+            origin_host             = excluded.origin_host,
+            origin_port_override    = excluded.origin_port_override,
+            auto_sync_port          = excluded.auto_sync_port,
+            manage_dns              = excluded.manage_dns,
+            dns_proxied             = excluded.dns_proxied,
+            dns_ttl                 = excluded.dns_ttl,
+            connect_timeout_secs    = excluded.connect_timeout_secs,
+            tls_timeout_secs        = excluded.tls_timeout_secs,
+            tcp_keep_alive_secs     = excluded.tcp_keep_alive_secs,
+            keep_alive_timeout_secs = excluded.keep_alive_timeout_secs,
+            keep_alive_connections  = excluded.keep_alive_connections,
+            http_host_header        = excluded.http_host_header,
+            no_tls_verify           = excluded.no_tls_verify,
+            no_happy_eyeballs       = excluded.no_happy_eyeballs,
+            updated_at              = excluded.updated_at",
+        params![
+            cfg.owner_type,
+            cfg.owner_id,
+            account_id,
+            tunnel_id,
+            zone_id,
+            subdomain,
+            zone_name,
+            scheme,
+            origin_host,
+            cfg.origin_port_override.map(i64::from),
+            i64::from(cfg.auto_sync_port),
+            i64::from(cfg.manage_dns),
+            i64::from(cfg.dns_proxied),
+            i64::from(effective_ttl),
+            i64::from(cfg.connect_timeout_secs),
+            i64::from(cfg.tls_timeout_secs),
+            i64::from(cfg.tcp_keep_alive_secs),
+            i64::from(cfg.keep_alive_timeout_secs),
+            i64::from(cfg.keep_alive_connections),
+            http_host_header,
+            i64::from(cfg.no_tls_verify),
+            i64::from(cfg.no_happy_eyeballs),
+            now,
+        ],
+    )
+    .map_err(map_err)?;
+
+    get_cf_remote_config(conn, &cfg.owner_type, &cfg.owner_id)?.ok_or(TunnelError::NotFound)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn record_cf_remote_sync_outcome(
+    conn: &Connection,
+    owner_type: &str,
+    owner_id: &str,
+    discovered_zone_id: Option<&str>,
+    status: &str,
+    synced_service: Option<&str>,
+    synced_hostname: Option<&str>,
+    error_message: Option<&str>,
+    now: i64,
+) -> Result<(), TunnelError> {
+    if get_cf_remote_config(conn, owner_type, owner_id)?.is_none() {
+        let def = CloudflareRemoteTunnelConfig::default_for(owner_type, owner_id);
+        upsert_cf_remote_config(conn, &def, now)?;
+    }
+    if status == "synced" {
+        conn.execute(
+            "UPDATE cloudflare_remote_tunnel_config
+                SET zone_id              = COALESCE(zone_id, ?3),
+                    last_synced_at       = ?4,
+                    last_synced_service  = ?5,
+                    last_synced_hostname = ?6,
+                    last_sync_status     = 'synced',
+                    last_sync_error      = NULL,
+                    updated_at           = ?4
+              WHERE owner_type = ?1 AND owner_id = ?2",
+            params![
+                owner_type,
+                owner_id,
+                discovered_zone_id,
+                now,
+                synced_service,
+                synced_hostname,
+            ],
+        )
+        .map_err(map_err)?;
+    } else {
+        conn.execute(
+            "UPDATE cloudflare_remote_tunnel_config
+                SET last_sync_status = 'error',
+                    last_sync_error  = ?3,
+                    updated_at       = ?4
+              WHERE owner_type = ?1 AND owner_id = ?2",
+            params![owner_type, owner_id, error_message, now],
+        )
+        .map_err(map_err)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1064,6 +1641,105 @@ mod tests {
         assert_eq!(
             add_domain(c, &ws.id, "SHARED.EXAMPLE.TEST", None, true, 103).unwrap_err(),
             TunnelError::DuplicateDomain
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn f36_cf_remote_tunnel_config_roundtrip_validation_and_cascade_cleanup() {
+        let (dir, db) = temp_db();
+        let c = db.conn();
+
+        let mut cfg =
+            CloudflareRemoteTunnelConfig::default_for(CF_REMOTE_OWNER_WORKSPACE, "ws-dev-0001");
+        cfg.account_id = Some("acc_1234567890abcdef".into());
+        cfg.tunnel_id = Some("tun-aaaa-bbbb-cccc".into());
+        cfg.subdomain = Some("MCP-Dev".into());
+        cfg.zone_name = Some("AgentDev.web.id".into());
+        cfg.origin_host = "localhost".into();
+        cfg.dns_proxied = false;
+        cfg.dns_ttl = 300;
+        cfg.connect_timeout_secs = 45;
+        cfg.keep_alive_timeout_secs = 180;
+        let saved = upsert_cf_remote_config(c, &cfg, 500).unwrap();
+        assert_eq!(saved.subdomain.as_deref(), Some("mcp-dev"));
+        assert_eq!(saved.zone_name.as_deref(), Some("agentdev.web.id"));
+        assert_eq!(
+            saved.composed_hostname().as_deref(),
+            Some("mcp-dev.agentdev.web.id")
+        );
+        assert_eq!(saved.origin_host, "localhost");
+        assert_eq!(saved.dns_ttl, 300);
+        assert_eq!(saved.connect_timeout_secs, 45);
+        assert_eq!(saved.keep_alive_timeout_secs, 180);
+
+        // Subdomain guards: reject apex (@), wildcards (*), dots, underscores, and reserved infra labels
+        for forbidden_sub in [
+            "@", "*", "*.mcp", "a.b", "_dmarc", "-bad", "bad-", "www", "mail", "smtp", "ns1",
+        ] {
+            assert!(
+                validate_cf_subdomain(forbidden_sub).is_err(),
+                "expected subdomain '{forbidden_sub}' to be rejected"
+            );
+        }
+
+        // Loopback origin_host guard: reject LAN, 0.0.0.0, and external hosts
+        for forbidden_origin in ["192.168.1.10", "10.0.0.2", "0.0.0.0", "evil.example.com"] {
+            let mut non_loopback = saved.clone();
+            non_loopback.origin_host = forbidden_origin.into();
+            assert!(
+                matches!(
+                    upsert_cf_remote_config(c, &non_loopback, 505),
+                    Err(TunnelError::InvalidCloudflareRemoteConfig(_))
+                ),
+                "expected non-loopback origin '{forbidden_origin}' to be rejected"
+            );
+        }
+
+        // Proxied forces TTL = 1 (Automatic)
+        let mut proxied_cfg = saved.clone();
+        proxied_cfg.dns_proxied = true;
+        proxied_cfg.dns_ttl = 600;
+        let saved2 = upsert_cf_remote_config(c, &proxied_cfg, 510).unwrap();
+        assert_eq!(saved2.dns_ttl, 1);
+
+        // Reject path-traversal characters in account_id / tunnel_id
+        let mut bad = saved2.clone();
+        bad.account_id = Some("../bad".into());
+        assert!(matches!(
+            upsert_cf_remote_config(c, &bad, 520),
+            Err(TunnelError::InvalidCloudflareRemoteConfig(_))
+        ));
+
+        record_cf_remote_sync_outcome(
+            c,
+            CF_REMOTE_OWNER_WORKSPACE,
+            "ws-dev-0001",
+            Some("zone_999"),
+            "synced",
+            Some("http://127.0.0.1:9101"),
+            Some("mcp.example.com"),
+            None,
+            600,
+        )
+        .unwrap();
+        let after_sync = get_cf_remote_config(c, CF_REMOTE_OWNER_WORKSPACE, "ws-dev-0001")
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_sync.zone_id.as_deref(), Some("zone_999"));
+        assert_eq!(after_sync.last_sync_status, "synced");
+        assert_eq!(
+            after_sync.last_synced_service.as_deref(),
+            Some("http://127.0.0.1:9101")
+        );
+
+        // Deleting workspace removes its cloudflare_remote_tunnel_config row
+        crate::workspaces::delete(c, "ws-dev-0001").unwrap();
+        assert!(
+            get_cf_remote_config(c, CF_REMOTE_OWNER_WORKSPACE, "ws-dev-0001")
+                .unwrap()
+                .is_none()
         );
 
         std::fs::remove_dir_all(&dir).ok();

@@ -2028,6 +2028,13 @@ pub struct FsBrowseQuery {
     pub path: Option<String>,
 }
 
+#[derive(Deserialize)]
+pub struct FsMkdirBody {
+    pub name: String,
+    #[serde(default)]
+    pub root: Option<String>,
+}
+
 /// `GET /api/v1/fs/browse?path=...` — directory picker for the web dashboard.
 /// When `trusted_dir_projects` is set, navigation is restricted to those roots.
 pub async fn fs_browse(
@@ -2052,6 +2059,234 @@ pub async fn fs_browse(
         })??;
 
     Ok(Json(json!({ "data": payload })).into_response())
+}
+
+/// `POST /api/v1/fs/mkdir` — create a top-level project directory inside a configured trusted root.
+pub async fn fs_mkdir(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<FsMkdirBody>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+
+    let trusted = state.runtime.trusted_dir_projects.clone();
+    let raw_name = body.name;
+    let raw_root = body.root;
+
+    let (name, created_path, root_path) = tokio::task::spawn_blocking(move || {
+        create_project_dir_in_trusted_root(&trusted, raw_root.as_deref(), &raw_name)
+    })
+    .await
+    .map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "failed to create project directory",
+        )
+    })??;
+
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let uid = auth.user_id.to_string();
+        audit_conn_target(
+            &state.control.logger,
+            conn.conn(),
+            "user",
+            Some(&uid),
+            "fs.project_dir.create",
+            Some("fs"),
+            Some(&created_path),
+            now,
+        );
+    }
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "data": {
+                "name": name,
+                "path": created_path,
+                "root": root_path,
+            }
+        })),
+    )
+        .into_response())
+}
+
+fn validate_project_folder_name(raw: &str) -> Result<String, ApiError> {
+    let name = raw.trim();
+    let invalid = || {
+        ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_folder_name",
+            "folder name must be 1..80 characters, start with a letter or digit, and contain only letters, digits, hyphens (-), underscores (_), or single dots (.)",
+        )
+    };
+    if name.is_empty() || name.len() > 80 {
+        return Err(invalid());
+    }
+    let bytes = name.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric()
+        || name.ends_with('.')
+        || name.contains("..")
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(invalid());
+    }
+    let stem = name.split('.').next().unwrap_or("");
+    if matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    ) {
+        return Err(invalid());
+    }
+    let mut comps = std::path::Path::new(name).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(seg)), None) if seg == std::ffi::OsStr::new(name) => {
+            Ok(name.to_string())
+        }
+        _ => Err(invalid()),
+    }
+}
+
+fn create_project_dir_in_trusted_root(
+    trusted: &[std::path::PathBuf],
+    requested_root: Option<&str>,
+    raw_name: &str,
+) -> Result<(String, String, String), ApiError> {
+    let name = validate_project_folder_name(raw_name)?;
+    if trusted.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "trusted_root_required",
+            "trusted_dir_projects must be configured to create a project directory",
+        ));
+    }
+    let canon_roots: Vec<std::path::PathBuf> = trusted
+        .iter()
+        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .filter(|p| p.is_dir())
+        .collect();
+    if canon_roots.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "trusted_root_required",
+            "no accessible trusted root directory is available",
+        ));
+    }
+
+    let target_root = match requested_root.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw_root) => {
+            let req_canon = std::fs::canonicalize(raw_root).map_err(|_| {
+                ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "untrusted_project_dir",
+                    "requested root is outside trusted_dir_projects",
+                )
+            })?;
+            if let Some(exact) = canon_roots.iter().find(|r| **r == req_canon) {
+                exact.clone()
+            } else if canon_roots.iter().any(|r| req_canon.starts_with(r)) {
+                return Err(ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "not_trusted_root",
+                    "project directories can only be created directly under a trusted root directory",
+                ));
+            } else {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "untrusted_project_dir",
+                    "requested root is outside trusted_dir_projects",
+                ));
+            }
+        }
+        None => {
+            if canon_roots.len() == 1 {
+                canon_roots[0].clone()
+            } else {
+                return Err(ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "trusted_root_ambiguous",
+                    "multiple trusted roots are configured; select a trusted root directory first",
+                ));
+            }
+        }
+    };
+
+    let candidate = target_root.join(&name);
+    if candidate.parent() != Some(target_root.as_path()) {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_folder_name",
+            "folder must be a direct child of the trusted root",
+        ));
+    }
+
+    std::fs::create_dir(&candidate).map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => ApiError::new(
+            StatusCode::CONFLICT,
+            "folder_already_exists",
+            "a folder or file with that name already exists in the trusted root",
+        ),
+        std::io::ErrorKind::PermissionDenied => ApiError::new(
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+            "permission denied when creating folder in trusted root",
+        ),
+        _ => ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "io_error",
+            "failed to create project folder",
+        ),
+    })?;
+
+    let canon_created = std::fs::canonicalize(&candidate).map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "io_error",
+            "failed to resolve created project folder",
+        )
+    })?;
+    if !canon_created.starts_with(&target_root)
+        || canon_created.parent() != Some(target_root.as_path())
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "untrusted_project_dir",
+            "created path escaped trusted root boundary",
+        ));
+    }
+
+    Ok((
+        name,
+        canon_created.to_string_lossy().into_owned(),
+        target_root.to_string_lossy().into_owned(),
+    ))
 }
 
 fn default_home_dir() -> std::path::PathBuf {
@@ -3706,6 +3941,343 @@ mod tests {
             read_json(untrusted_res).await["error"]["code"],
             "untrusted_project_dir"
         );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn fs_mkdir_creates_project_dir_in_trusted_root_and_enforces_security_guards() {
+        // 1. Unrestricted instance (empty trusted_dir_projects) rejects mkdir with 403
+        let (unrestricted_dir, unrestricted_state, u_cookie, u_csrf) = setup_state();
+        let unrestricted_app = control::router(unrestricted_state);
+        let no_trust_res = unrestricted_app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/fs/mkdir")
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &u_cookie)
+                    .header("x-csrf-token", &u_csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "name": "new-project" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_trust_res.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            read_json(no_trust_res).await["error"]["code"],
+            "trusted_root_required"
+        );
+        std::fs::remove_dir_all(&unrestricted_dir).ok();
+
+        // 2. Restricted instance with two trusted roots + one outside directory
+        let dir = std::env::temp_dir().join(format!(
+            "mcp-studio-fs-mkdir-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root_a = dir.join("projects-a");
+        let root_b = dir.join("projects-b");
+        let existing_sub = root_a.join("existing-sub");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&existing_sub).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let db_path = dir.join("t.db");
+        let db = mcp_studio_storage::db::Db::open(&db_path).unwrap();
+        mcp_studio_storage::db::migrate(&db, &db_path, &dir.join("b"), 1).unwrap();
+        let rt = ToolRuntime::new_with_options(
+            db,
+            60_000,
+            b"test-pepper-mkdir".to_vec(),
+            mcp_studio_storage::secrets::MasterKey::ephemeral([0x3Cu8; 32], 1),
+            vec![root_a.clone(), root_b.clone()],
+        );
+        let cfg = Config {
+            trusted_dir_projects: vec![root_a.clone(), root_b.clone()],
+            ..Default::default()
+        };
+        let logger = Arc::new(Logger::new(crate::config::Level::Error));
+        let state = http::build_state(&cfg, &dir.to_string_lossy(), rt, Some("tok-1"), logger);
+        let h = mcp_studio_storage::accounts::hash_password("kobar-strong-2026").unwrap();
+        let (tok, csrf) = {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            mcp_studio_storage::accounts::create_user(db.conn(), "admin", "Admin", &h, 10).unwrap();
+            let t = mcp_studio_storage::accounts::new_token();
+            let c = mcp_studio_storage::accounts::new_token();
+            let th = mcp_studio_storage::accounts::token_hash(&t);
+            let ch = mcp_studio_storage::accounts::token_hash(&c);
+            mcp_studio_storage::accounts::insert_session(
+                db.conn(),
+                &mcp_studio_storage::accounts::NewSession {
+                    token_hash: &th,
+                    csrf_hash: &ch,
+                    user_id: 1,
+                    now: now_ms(),
+                    expires_at: now_ms() + 3_600_000,
+                    ip: Some("127.0.0.1"),
+                    user_agent: None,
+                },
+            )
+            .unwrap();
+            (t, c)
+        };
+        let cookie = format!("mcp_studio_session={tok}");
+        let app = control::router(state.clone());
+
+        // 2a. Unauthenticated -> 401; missing CSRF -> 403
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/fs/mkdir")
+                    .header(header::HOST, CP_HOST)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "name": "alpha" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let no_csrf = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/fs/mkdir")
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "name": "alpha" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+        assert_eq!(read_json(no_csrf).await["error"]["code"], "csrf_invalid");
+
+        // 2b. Multiple trusted roots without explicit `root` -> 422 trusted_root_ambiguous
+        let ambig = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/fs/mkdir")
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "name": "alpha" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ambig.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            read_json(ambig).await["error"]["code"],
+            "trusted_root_ambiguous"
+        );
+
+        // 2c. Invalid folder names (traversal, separators, dot-prefix, spaces, reserved) -> 422
+        for bad_name in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "../escape",
+            "nested/child",
+            "nested\\child",
+            ".hidden",
+            "-leading-dash",
+            "trailing-dot.",
+            "two..dots",
+            "has space",
+            "CON",
+        ] {
+            let bad = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/api/v1/fs/mkdir")
+                        .header(header::HOST, CP_HOST)
+                        .header(header::COOKIE, &cookie)
+                        .header("x-csrf-token", &csrf)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "name": bad_name,
+                                "root": root_a.to_string_lossy(),
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                bad.status(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "bad_name={bad_name:?}"
+            );
+            assert_eq!(
+                read_json(bad).await["error"]["code"],
+                "invalid_folder_name",
+                "bad_name={bad_name:?}"
+            );
+        }
+
+        // 2d. Nested subdirectory inside trusted root rejected -> 422 not_trusted_root
+        let nested_root = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/fs/mkdir")
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "name": "inside-sub",
+                            "root": existing_sub.to_string_lossy(),
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(nested_root.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            read_json(nested_root).await["error"]["code"],
+            "not_trusted_root"
+        );
+
+        // 2e. Untrusted root outside trusted_dir_projects rejected -> 403 untrusted_project_dir
+        let outside_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/fs/mkdir")
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "name": "escaped",
+                            "root": outside.to_string_lossy(),
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outside_res.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            read_json(outside_res).await["error"]["code"],
+            "untrusted_project_dir"
+        );
+        assert!(!outside.join("escaped").exists());
+
+        // 2f. Valid creation under root_a -> 201 Created, exists on disk, audit logged
+        let created_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/fs/mkdir")
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "name": "my-new-service_v1",
+                            "root": root_a.to_string_lossy(),
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created_res.status(), StatusCode::CREATED);
+        let created_json = read_json(created_res).await;
+        let canon_root_a = std::fs::canonicalize(&root_a).unwrap();
+        let expected_created = canon_root_a.join("my-new-service_v1");
+        assert!(expected_created.is_dir());
+        assert_eq!(created_json["data"]["name"], "my-new-service_v1");
+        assert_eq!(
+            created_json["data"]["path"],
+            expected_created.to_string_lossy().as_ref()
+        );
+        assert_eq!(
+            created_json["data"]["root"],
+            canon_root_a.to_string_lossy().as_ref()
+        );
+
+        // Duplicate creation returns 409 folder_already_exists
+        let dup_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/fs/mkdir")
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "name": "my-new-service_v1",
+                            "root": root_a.to_string_lossy(),
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dup_res.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            read_json(dup_res).await["error"]["code"],
+            "folder_already_exists"
+        );
+
+        // Audit entry recorded for fs.project_dir.create
+        {
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            let count: i64 = conn
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM audit_log WHERE action = 'fs.project_dir.create'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1);
+        }
+
+        // Single-root helper defaults automatically when `root` is omitted
+        let single_trusted = vec![root_b.clone()];
+        let (name_b, path_b, _) =
+            create_project_dir_in_trusted_root(&single_trusted, None, "auto-root-proj")
+                .ok()
+                .unwrap();
+        assert_eq!(name_b, "auto-root-proj");
+        assert!(std::path::Path::new(&path_b).is_dir());
 
         std::fs::remove_dir_all(&dir).ok();
     }
