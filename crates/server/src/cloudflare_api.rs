@@ -53,15 +53,13 @@ pub const CF_MANAGED_COMMENT_PREFIX: &str = "managed-by:mcp-studio";
 const CF_HTTP_TIMEOUT: Duration = Duration::from_secs(12);
 const CF_MAX_RESPONSE_BYTES: usize = 256 * 1024;
 
-fn resolve_cf_endpoint(state: &SharedState) -> (String, SsrfPolicy) {
+fn resolve_cf_endpoint(_state: &SharedState) -> (String, SsrfPolicy) {
     #[cfg(test)]
     {
-        if let Some(override_ep) = mcp_studio_core::lock(&state.control.cf_test_endpoint).clone() {
+        if let Some(override_ep) = mcp_studio_core::lock(&_state.control.cf_test_endpoint).clone() {
             return override_ep;
         }
     }
-    #[cfg(not(test))]
-    let _ = state;
     (CLOUDFLARE_API_V4_BASE.to_string(), SsrfPolicy::default())
 }
 
@@ -799,6 +797,7 @@ pub fn fetch_authorized_zones(
     Ok(zones)
 }
 
+// Pure ownership classifier combining DNS record metadata, tunnel ID, and known studio owners.
 #[allow(clippy::too_many_arguments)]
 fn classify_route_ownership(
     hostname: &str,
@@ -850,6 +849,7 @@ type HostInventoryEntry = (
     Option<String>,
 );
 
+// Aggregates Cloudflare zones, DNS records, and tunnel ingress rules in one blocking pass.
 #[allow(clippy::too_many_arguments)]
 fn fetch_zones_and_routes_inventory(
     api_base_url: &str,
@@ -1004,6 +1004,7 @@ fn fetch_zones_and_routes_inventory(
     Ok((zones, routes))
 }
 
+// Validates external DNS and ingress ownership across zone and tunnel endpoints before saving.
 #[allow(clippy::too_many_arguments)]
 fn check_hostname_external_conflict(
     api_base_url: &str,
@@ -1189,7 +1190,7 @@ fn verify_hostname_subdomain_safety_without_dns(
             "root apex domain is forbidden; use a dedicated subdomain (e.g. mcp.example.com)",
         ));
     };
-    let _ = verify_single_label_subdomain_for_zone(hostname, parent_zone)?;
+    verify_single_label_subdomain_for_zone(hostname, parent_zone)?;
     Ok(())
 }
 
@@ -1228,7 +1229,7 @@ fn resolve_and_verify_zone_for_hostname(
                     e.to_string(),
                 )
             })?;
-            let _ = verify_single_label_subdomain_for_zone(hostname, &clean_zname)?;
+            verify_single_label_subdomain_for_zone(hostname, &clean_zname)?;
             // Confirm zone_id & zone_name match on Cloudflare when Zone:Read is available.
             let url = format!(
                 "{base}/zones?name={}&status=active",
@@ -1293,7 +1294,7 @@ fn resolve_and_verify_zone_for_hostname(
                 .and_then(Value::as_str)
                 .and_then(|n| validate_cf_zone_name(n).ok())
                 .unwrap_or(candidate);
-            let _ = verify_single_label_subdomain_for_zone(hostname, &resolved_name)?;
+            verify_single_label_subdomain_for_zone(hostname, &resolved_name)?;
             return Ok((zid.to_string(), resolved_name));
         }
     }
@@ -1340,7 +1341,7 @@ fn verify_loopback_service_url(
     service_url: &str,
     cfg: &CloudflareRemoteTunnelConfig,
 ) -> Result<(), CfWireError> {
-    let _ = normalize_loopback_origin_host(&cfg.origin_host).map_err(|e| {
+    normalize_loopback_origin_host(&cfg.origin_host).map_err(|e| {
         CfWireError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_origin_host",
@@ -2159,6 +2160,7 @@ fn collect_known_studio_owners(conn: &rusqlite::Connection) -> Vec<KnownStudioOw
     out
 }
 
+// Persists remote tunnel settings, AEAD secrets, and audit trail in one validated boundary.
 #[allow(clippy::too_many_arguments)]
 async fn persist_remote_config_and_secrets(
     state: &SharedState,
@@ -2179,7 +2181,7 @@ async fn persist_remote_config_and_secrets(
         None | Some("") => None,
         Some(raw_zone) => Some(validate_cf_zone_name(raw_zone).map_err(map_storage_err)?),
     };
-    let _ = normalize_loopback_origin_host(&body.origin_host).map_err(map_storage_err)?;
+    normalize_loopback_origin_host(&body.origin_host).map_err(map_storage_err)?;
 
     let resolved_acc = body
         .account_id
@@ -2556,7 +2558,7 @@ async fn run_sync_and_record(
         }
         Err(wire_err) => {
             let db = mcp_studio_core::lock(&state.runtime.db);
-            let _ = tunnels::record_cf_remote_sync_outcome(
+            if let Err(e) = tunnels::record_cf_remote_sync_outcome(
                 db.conn(),
                 owner_type,
                 &owner_id,
@@ -2566,7 +2568,12 @@ async fn run_sync_and_record(
                 None,
                 Some(&wire_err.message),
                 finished_now,
-            );
+            ) {
+                state.control.logger.warn(
+                    "failed to persist Cloudflare sync error outcome",
+                    &[field("owner_id", &owner_id), field("error", &e.to_string())],
+                );
+            }
             Err(wire_err.into_api_error())
         }
     }
@@ -5239,6 +5246,79 @@ mod tests {
                     .any(|r| r["hostname"] == "stale-px.agentdev.web.id")
             );
         }
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn f36_run_sync_and_record_preserves_wire_error_when_outcome_persist_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "mcp-studio-f36-errpersist-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("t.db");
+        let db = mcp_studio_storage::db::Db::open(&db_path).unwrap();
+        mcp_studio_storage::db::migrate(&db, &db_path, &dir.join("b"), 1).unwrap();
+        let rt = ToolRuntime::new(db, 60_000);
+        let cfg = Config::default();
+        let logger = Arc::new(Logger::new(crate::config::Level::Error));
+        let state = http::build_state(&cfg, &dir.to_string_lossy(), rt, Some("tok-1"), logger);
+
+        let (mock_base, _mock_state) = spawn_mock_cloudflare_api(MockCfState {
+            config_source: "local".into(),
+            ..MockCfState::default()
+        })
+        .await;
+
+        let mut remote_cfg =
+            CloudflareRemoteTunnelConfig::default_for(CF_REMOTE_OWNER_WORKSPACE, "ws-err-persist");
+        remote_cfg.account_id = Some("acc_cf_42".into());
+        remote_cfg.tunnel_id = Some("tun_uuid_9000".into());
+        remote_cfg.zone_id = Some("zone_agentdev_01".into());
+        remote_cfg.zone_name = Some("agentdev.web.id".into());
+        remote_cfg.subdomain = Some("mcp".into());
+
+        let ctx = ResolvedOwnerContext {
+            owner_type: CF_REMOTE_OWNER_WORKSPACE,
+            owner_id: "ws-err-persist".into(),
+            provider: "cloudflare".into(),
+            hostname: Some("mcp.agentdev.web.id".into()),
+            allows_public_auth: true,
+            cfg: remote_cfg,
+            account_id: Some("acc_cf_42".into()),
+            account_id_source: "explicit",
+            tunnel_id: Some("tun_uuid_9000".into()),
+            tunnel_id_source: "explicit",
+            effective_port: Some(19450),
+            effective_service_url: Some("http://127.0.0.1:19450".into()),
+            has_override_api_token: false,
+            has_global_api_token: true,
+            api_token: Some(LEAST_PRIV_TOKEN.into()),
+        };
+
+        // Drop the table so recording the sync error outcome fails in SQLite;
+        // run_sync_and_record must log a warning without swallowing the primary wire error.
+        {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            db.conn()
+                .execute("DROP TABLE cloudflare_remote_tunnel_config", [])
+                .unwrap();
+        }
+
+        let dev_policy = SsrfPolicy {
+            allow_private_dev: true,
+        };
+        let err = run_sync_and_record(&state, ctx, &mock_base, dev_policy, Some(1))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(err.code(), "tunnel_locally_managed");
 
         std::fs::remove_dir_all(&dir).ok();
     }

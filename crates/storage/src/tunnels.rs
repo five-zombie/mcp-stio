@@ -867,7 +867,7 @@ impl CloudflareRemoteTunnelConfig {
             subdomain: None,
             zone_name: None,
             origin_scheme: "http".to_string(),
-            origin_host: "127.0.0.1".to_string(),
+            origin_host: mcp_studio_core::DEFAULT_BIND_HOST.to_string(),
             origin_port_override: None,
             auto_sync_port: true,
             manage_dns: true,
@@ -1001,7 +1001,7 @@ pub fn validate_cf_zone_name(raw: &str) -> Result<String, TunnelError> {
 pub fn normalize_loopback_origin_host(raw: &str) -> Result<String, TunnelError> {
     let s = raw.trim().to_ascii_lowercase();
     if s.is_empty() {
-        return Ok("127.0.0.1".to_string());
+        return Ok(mcp_studio_core::DEFAULT_BIND_HOST.to_string());
     }
     if matches!(s.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]") {
         Ok(s)
