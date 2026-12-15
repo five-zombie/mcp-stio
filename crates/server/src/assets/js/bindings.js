@@ -449,7 +449,6 @@ function bind() {
 
   // Proxy Cloudflare Remote Tunnel API controls (F36)
   $("px-cf-remote-form")?.manage_dns.addEventListener("change", () => syncCfRemoteDnsFields("px-cf"));
-  $("px-cf-remote-form")?.dns_proxied.addEventListener("change", () => syncCfRemoteDnsFields("px-cf"));
   $("px-cf-remote-form")?.subdomain.addEventListener("input", () => syncCfHostnamePreview("px-cf"));
   $("px-cf-remote-form")?.zone_id.addEventListener("change", () => syncCfHostnamePreview("px-cf"));
   $("px-cf-routes-filter")?.addEventListener("change", () => renderCfDiscoveredRoutes("px-cf"));
@@ -460,10 +459,13 @@ function bind() {
   $("px-cf-remote-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     if (!currentProxy) return;
-    await saveCfRemotePanel(
+    const saved = await saveCfRemotePanel(
       `/api/v1/proxies/${encodeURIComponent(currentProxy.id)}/tunnel/cloudflare`,
       "px-cf",
     );
+    if (saved) {
+      await openProxy(currentProxy.id, "network", false);
+    }
   });
   $("px-cf-btn-open-global")?.addEventListener("click", async () => {
     navigate("settings");
@@ -1157,7 +1159,6 @@ function bind() {
 
   // Workspace Cloudflare Remote Tunnel API controls (F36)
   $("ws-cf-remote-form")?.manage_dns.addEventListener("change", () => syncCfRemoteDnsFields("ws-cf"));
-  $("ws-cf-remote-form")?.dns_proxied.addEventListener("change", () => syncCfRemoteDnsFields("ws-cf"));
   $("ws-cf-remote-form")?.subdomain.addEventListener("input", () => syncCfHostnamePreview("ws-cf"));
   $("ws-cf-remote-form")?.zone_id.addEventListener("change", () => syncCfHostnamePreview("ws-cf"));
   $("ws-cf-routes-filter")?.addEventListener("change", () => renderCfDiscoveredRoutes("ws-cf"));

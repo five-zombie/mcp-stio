@@ -770,11 +770,14 @@ pub fn execute_cloudflare_sync(
 
     // 3. Resolve & verify DNS zone + existing DNS record ownership BEFORE mutating ingress
     //    so a DNS conflict never leaves partial ingress changes behind!
-    let effective_dns_ttl = if spec.cfg.dns_proxied {
-        1
-    } else {
-        spec.cfg.dns_ttl
-    };
+    if !spec.cfg.dns_proxied {
+        return Err(CfWireError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_config",
+            "Cloudflare Tunnel DNS CNAME records must be Proxied (Orange Cloud); DNS Only mode is not supported",
+        ));
+    }
+    let effective_dns_ttl = 1_u32;
 
     if !spec.cfg.manage_dns {
         if ingress_contains_hostname_rule(current_res.get("config"), &spec.hostname)
@@ -949,7 +952,7 @@ pub fn execute_cloudflare_sync(
         "type": "CNAME",
         "name": spec.hostname,
         "content": target_cname,
-        "proxied": spec.cfg.dns_proxied,
+        "proxied": true,
         "ttl": effective_dns_ttl,
         "comment": expected_comment,
     });
@@ -957,14 +960,9 @@ pub fn execute_cloudflare_sync(
     let dns_action = if let Some((rec_id, cur_content, cur_proxied, cur_ttl, cur_comment)) =
         existing_owned_cname
     {
-        let ttl_matches = if spec.cfg.dns_proxied {
-            cur_ttl == 1
-        } else {
-            cur_ttl == effective_dns_ttl
-        };
         if cur_content.eq_ignore_ascii_case(&target_cname)
-            && cur_proxied == spec.cfg.dns_proxied
-            && ttl_matches
+            && cur_proxied
+            && cur_ttl == effective_dns_ttl
             && cur_comment == expected_comment
         {
             "unchanged".to_string()
@@ -1003,7 +1001,7 @@ pub fn execute_cloudflare_sync(
         dns_target: Some(target_cname),
         dns_comment: Some(expected_comment),
         effective_dns_ttl,
-        dns_proxied: spec.cfg.dns_proxied,
+        dns_proxied: true,
         preserved_sibling_rules,
     })
 }

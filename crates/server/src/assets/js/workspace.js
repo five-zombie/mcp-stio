@@ -1667,21 +1667,9 @@ function setCfRemoteMsg(prefix, text, tone = "neutral") {
 function syncCfRemoteDnsFields(prefix) {
   const form = $(`${prefix}-remote-form`);
   const dnsWrap = $(`${prefix}-dns-fields`);
-  const ttlLabel = $(`${prefix}-ttl-label`);
   if (!form) return;
   const manage = form.manage_dns.checked;
   if (dnsWrap) dnsWrap.hidden = !manage;
-  const proxied = form.dns_proxied.value === "true";
-  if (proxied) {
-    form.dns_ttl.value = "1";
-    form.dns_ttl.disabled = true;
-    if (ttlLabel) ttlLabel.textContent = "DNS TTL (1 = Automatic when Proxied)";
-  } else {
-    form.dns_ttl.disabled = false;
-    const cur = parseInt(form.dns_ttl.value, 10);
-    if (!cur || cur < 60) form.dns_ttl.value = "300";
-    if (ttlLabel) ttlLabel.textContent = "DNS TTL (seconds, 60..86400)";
-  }
 }
 
 function renderCfRemoteView(prefix, payload) {
@@ -1689,6 +1677,9 @@ function renderCfRemoteView(prefix, payload) {
   if (!form || !payload) return;
   const cfg = payload.config || {};
   const res = payload.resolved || {};
+  if (prefix === "px-cf") {
+    currentProxyCfSyncStatus = cfg.last_sync_status || "never";
+  }
 
   const tokBadge = $(`${prefix}-global-token-badge`);
   if (tokBadge) {
@@ -1723,8 +1714,6 @@ function renderCfRemoteView(prefix, payload) {
     cfg.origin_port_override != null ? String(cfg.origin_port_override) : "";
   form.auto_sync_port.checked = cfg.auto_sync_port !== false;
   form.manage_dns.checked = cfg.manage_dns !== false;
-  form.dns_proxied.value = cfg.dns_proxied === false ? "false" : "true";
-  form.dns_ttl.value = String(cfg.dns_ttl || 1);
 
   form.connect_timeout_secs.value = String(cfg.connect_timeout_secs || 30);
   form.tls_timeout_secs.value = String(cfg.tls_timeout_secs || 10);
@@ -1783,8 +1772,6 @@ function renderCfRemoteView(prefix, payload) {
 function collectCfRemoteBody(prefix, extra = {}) {
   const f = $(`${prefix}-remote-form`);
   const portRaw = f.origin_port_override.value.trim();
-  const proxied = f.dns_proxied.value === "true";
-  const ttlNum = proxied ? 1 : (parseInt(f.dns_ttl.value, 10) || 300);
   return {
     zone_id: f.zone_id.value.trim() || null,
     zone_name: selectedCfZoneName(f) || null,
@@ -1794,8 +1781,8 @@ function collectCfRemoteBody(prefix, extra = {}) {
     origin_port_override: portRaw ? parseInt(portRaw, 10) : null,
     auto_sync_port: f.auto_sync_port.checked,
     manage_dns: f.manage_dns.checked,
-    dns_proxied: proxied,
-    dns_ttl: ttlNum,
+    dns_proxied: true,
+    dns_ttl: 1,
     connect_timeout_secs: parseInt(f.connect_timeout_secs.value, 10) || 30,
     tls_timeout_secs: parseInt(f.tls_timeout_secs.value, 10) || 10,
     tcp_keep_alive_secs: parseInt(f.tcp_keep_alive_secs.value, 10) || 30,
@@ -2095,7 +2082,12 @@ async function loadWorkspaceCfRemote() {
 
 async function loadProxyCfRemote() {
   if (!currentProxy) return;
-  await loadCfRemotePanel(`/api/v1/proxies/${encodeURIComponent(currentProxy.id)}/tunnel/cloudflare`, "px-cf");
+  const res = await api.get(`/api/v1/proxies/${encodeURIComponent(currentProxy.id)}/tunnel/cloudflare`);
+  if (res.ok && res.data && res.data.data) {
+    const cfg = res.data.data.config || {};
+    currentProxyCfSyncStatus = cfg.last_sync_status || "never";
+    renderCfRemoteView("px-cf", res.data.data);
+  }
 }
 
 function renderGlobalCfSettings(data) {

@@ -277,6 +277,7 @@ let selectedProxyId = null;
 let currentProxy = null;
 let activeProxyTab = "listener";
 let skipNextProxyTunnelAutoVerify = false;
+let currentProxyCfSyncStatus = "never";
 let currentProxyAuthMethods = [];
 let activeWorkspaceTab = "listener";
 let wsListening = true;

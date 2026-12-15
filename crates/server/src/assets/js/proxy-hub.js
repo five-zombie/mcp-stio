@@ -18,9 +18,6 @@ function switchProxyTab(tab) {
   if (normalized === "network" && currentProxy) {
     const prov = $("px-tunnel-form").provider.value;
     syncProxyTunnelProviderUI(prov, true);
-    if (prov === "cloudflare") {
-      loadProxyCfRemote();
-    }
   }
   if (normalized === "logs" && currentProxy) {
     loadProxyTraces(currentProxy.id);
@@ -164,6 +161,7 @@ async function openProxy(id, tab = "listener", updateHash = true) {
   }
   selectedProxyId = id;
   currentProxy = res.data.proxy;
+  currentProxyCfSyncStatus = "never";
   navigate("proxy-detail", false);
   if (updateHash) setHash(`#proxy/${encodeURIComponent(id)}`);
   renderProxyDetail(currentProxy);
@@ -426,10 +424,22 @@ function syncProxyTunnelProviderUI(provider, runProbe = true) {
   if (isCf) {
     if (runProbe) {
       probeProxyCloudflared();
-      loadProxyCfRemote();
-      if (!skipVerify && tun.provider === "cloudflare" && tun.hostname) {
-        verifyProxyTunnel(true);
-      }
+      loadProxyCfRemote().then(() => {
+        const latestTun = (currentProxy && currentProxy.tunnel) || {};
+        if (
+          !skipVerify &&
+          latestTun.provider === "cloudflare" &&
+          latestTun.hostname &&
+          currentProxyCfSyncStatus === "synced"
+        ) {
+          verifyProxyTunnel(true);
+        } else if (
+          latestTun.provider === "cloudflare" &&
+          currentProxyCfSyncStatus !== "synced"
+        ) {
+          setProxyCfWaitingForSyncUI(latestTun.hostname || "");
+        }
+      });
     }
   } else if (isExternal) {
     syncProxyCustomRoutingUI();
@@ -439,6 +449,30 @@ function syncProxyTunnelProviderUI(provider, runProbe = true) {
   } else {
     const statusLine = $("px-tunnel-status-line");
     if (statusLine) statusLine.textContent = "Tunnel: disabled (local only)";
+  }
+}
+
+function setProxyCfWaitingForSyncUI(hostname) {
+  const statusLine = $("px-tunnel-status-line");
+  if (statusLine) {
+    statusLine.textContent = hostname
+      ? 'Tunnel: pending sync · Waiting for "Sync to Cloudflare Now" before verifying DNS & /health.'
+      : "Tunnel: waiting for Cloudflare Remote Tunnel setup & sync.";
+  }
+  const dnsBadge = $("px-cf-probe-dns");
+  if (dnsBadge) {
+    dnsBadge.className = "badge badge-slate";
+    dnsBadge.textContent = "Waiting for sync";
+  }
+  const hcBadge = $("px-cf-probe-health");
+  if (hcBadge) {
+    hcBadge.className = "badge badge-slate";
+    hcBadge.textContent = "Waiting for sync";
+  }
+  const cfHcNote = $("px-cf-health-note");
+  if (cfHcNote) {
+    cfHcNote.textContent =
+      'Click "Sync to Cloudflare Now" in the Cloudflare Remote Tunnel API card above before verifying DNS & /health.';
   }
 }
 

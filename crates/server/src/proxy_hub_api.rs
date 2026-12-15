@@ -1000,7 +1000,20 @@ pub async fn proxy_tunnel_put(
     match res {
         Ok(t) => {
             let has_host = t.hostname.as_deref().is_some_and(|h| !h.trim().is_empty());
-            let verify_outcome = if t.provider != "none" && has_host {
+            let cf_synced = if t.provider == "cloudflare" {
+                let db = mcp_studio_core::lock(&state.runtime.db);
+                mcp_studio_storage::tunnels::get_cf_remote_config(
+                    db.conn(),
+                    mcp_studio_storage::tunnels::CF_REMOTE_OWNER_PROXY,
+                    &id,
+                )
+                .ok()
+                .flatten()
+                .is_some_and(|c| c.last_sync_status == "synced")
+            } else {
+                true
+            };
+            let verify_outcome = if t.provider != "none" && has_host && cf_synced {
                 let st_bg = state.clone();
                 let pid = id.clone();
                 tokio::task::spawn_blocking(move || {
@@ -2308,9 +2321,9 @@ mod tests {
         )
         .await;
         assert_eq!(st, axum::http::StatusCode::OK, "body: {cf_tun_resp}");
-        assert_eq!(
-            cf_tun_resp["verify"]["dns_status"].as_str(),
-            Some("pending")
+        assert!(
+            cf_tun_resp["verify"].is_null(),
+            "auto-verify must be held back before Cloudflare Remote sync completes: {cf_tun_resp}"
         );
 
         let (st, ext_tun_resp) = send(

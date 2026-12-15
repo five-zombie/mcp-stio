@@ -1102,8 +1102,8 @@ pub fn get_cf_remote_config(
                     .and_then(|v| u16::try_from(v).ok()),
                 auto_sync_port: r.get::<_, i64>(10)? != 0,
                 manage_dns: r.get::<_, i64>(11)? != 0,
-                dns_proxied: r.get::<_, i64>(12)? != 0,
-                dns_ttl: u32::try_from(r.get::<_, i64>(13)?).unwrap_or(1),
+                dns_proxied: true,
+                dns_ttl: 1,
                 connect_timeout_secs: u32::try_from(r.get::<_, i64>(14)?).unwrap_or(30),
                 tls_timeout_secs: u32::try_from(r.get::<_, i64>(15)?).unwrap_or(10),
                 tcp_keep_alive_secs: u32::try_from(r.get::<_, i64>(16)?).unwrap_or(30),
@@ -1159,8 +1159,8 @@ pub fn list_cf_remote_configs(
                     .and_then(|v| u16::try_from(v).ok()),
                 auto_sync_port: r.get::<_, i64>(10)? != 0,
                 manage_dns: r.get::<_, i64>(11)? != 0,
-                dns_proxied: r.get::<_, i64>(12)? != 0,
-                dns_ttl: u32::try_from(r.get::<_, i64>(13)?).unwrap_or(1),
+                dns_proxied: true,
+                dns_ttl: 1,
                 connect_timeout_secs: u32::try_from(r.get::<_, i64>(14)?).unwrap_or(30),
                 tls_timeout_secs: u32::try_from(r.get::<_, i64>(15)?).unwrap_or(10),
                 tcp_keep_alive_secs: u32::try_from(r.get::<_, i64>(16)?).unwrap_or(30),
@@ -1225,12 +1225,12 @@ pub fn upsert_cf_remote_config(
         ));
     }
 
-    let effective_ttl = if cfg.dns_proxied { 1 } else { cfg.dns_ttl };
-    if effective_ttl != 1 && !(60..=86_400).contains(&effective_ttl) {
+    if !cfg.dns_proxied {
         return Err(TunnelError::InvalidCloudflareRemoteConfig(
-            "dns_ttl must be 1 (Automatic) or between 60 and 86400 seconds".into(),
+            "Cloudflare Tunnel DNS CNAME records must be Proxied (Orange Cloud); DNS Only mode is not supported".into(),
         ));
     }
+    let effective_ttl: u32 = 1;
     if !(1..=300).contains(&cfg.connect_timeout_secs) {
         return Err(TunnelError::InvalidCloudflareRemoteConfig(
             "connect_timeout_secs must be between 1 and 300".into(),
@@ -1321,7 +1321,7 @@ pub fn upsert_cf_remote_config(
             cfg.origin_port_override.map(i64::from),
             i64::from(cfg.auto_sync_port),
             i64::from(cfg.manage_dns),
-            i64::from(cfg.dns_proxied),
+            1_i64,
             i64::from(effective_ttl),
             i64::from(cfg.connect_timeout_secs),
             i64::from(cfg.tls_timeout_secs),
@@ -1658,7 +1658,7 @@ mod tests {
         cfg.subdomain = Some("MCP-Dev".into());
         cfg.zone_name = Some("AgentDev.web.id".into());
         cfg.origin_host = "localhost".into();
-        cfg.dns_proxied = false;
+        cfg.dns_proxied = true;
         cfg.dns_ttl = 300;
         cfg.connect_timeout_secs = 45;
         cfg.keep_alive_timeout_secs = 180;
@@ -1670,7 +1670,8 @@ mod tests {
             Some("mcp-dev.agentdev.web.id")
         );
         assert_eq!(saved.origin_host, "localhost");
-        assert_eq!(saved.dns_ttl, 300);
+        assert!(saved.dns_proxied);
+        assert_eq!(saved.dns_ttl, 1);
         assert_eq!(saved.connect_timeout_secs, 45);
         assert_eq!(saved.keep_alive_timeout_secs, 180);
 
@@ -1697,11 +1698,20 @@ mod tests {
             );
         }
 
+        // Reject DNS Only (unproxied) mode since Cloudflare Tunnel CNAMEs require Orange Cloud proxy
+        let mut unproxied_cfg = saved.clone();
+        unproxied_cfg.dns_proxied = false;
+        assert!(matches!(
+            upsert_cf_remote_config(c, &unproxied_cfg, 508),
+            Err(TunnelError::InvalidCloudflareRemoteConfig(_))
+        ));
+
         // Proxied forces TTL = 1 (Automatic)
         let mut proxied_cfg = saved.clone();
         proxied_cfg.dns_proxied = true;
         proxied_cfg.dns_ttl = 600;
         let saved2 = upsert_cf_remote_config(c, &proxied_cfg, 510).unwrap();
+        assert!(saved2.dns_proxied);
         assert_eq!(saved2.dns_ttl, 1);
 
         // Reject path-traversal characters in account_id / tunnel_id

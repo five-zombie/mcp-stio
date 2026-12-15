@@ -243,11 +243,7 @@ impl ResolvedOwnerContext {
     }
 
     fn to_view_json(&self) -> Value {
-        let effective_dns_ttl = if self.cfg.dns_proxied {
-            1
-        } else {
-            self.cfg.dns_ttl
-        };
+        let effective_dns_ttl = 1_u32;
         let target_cname = self
             .tunnel_id
             .as_deref()
