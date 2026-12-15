@@ -290,8 +290,13 @@ window.MCP_STUDIO_DOCS_I18N.en = {
               type: "ol",
               items: [
                 "**Gemini Web (Cloud — OAuth 2.1):** Open **Settings -> Artificial Intelligence -> Connected Apps -> Connector** tab, click **Custom**, paste your workspace's public MCP URL ending with `/mcp` (only the URL is required—click **Next**), and complete the OAuth 2.1 consent handshake in the popup.",
-                "**Local AI Agents (`agy`, `opencode`, Claude CLI, etc.):** Inspect the MCP client configuration guide for your chosen agent, add your workspace `/mcp` endpoint, and configure a **Bearer API Token** (`mcs_*`) generated in **Access & Network** (if the local client natively supports OAuth 2.1, OAuth may also be used).",
+                "**Local AI Agents (`agy`, `opencode`, Claude CLI, etc.):** Add your workspace `/mcp` endpoint to the client's MCP config using a **Bearer API Token** (`mcs_*`) generated in **Access & Network** (or OAuth 2.1 where natively supported):",
               ],
+            },
+            {
+              type: "code",
+              lang: "json",
+              code: "// 1. Antigravity (agy) — ~/.gemini/antigravity/mcp_config.json\n{\n  \"mcpServers\": {\n    \"mcp-studio\": {\n      \"serverUrl\": \"http://127.0.0.1:<workspace_port>/mcp\",\n      \"headers\": {\n        \"Authorization\": \"Bearer mcs_<prefix>_<secret>\"\n      }\n    }\n  }\n}\n\n// 2. OpenCode (opencode) — opencode.json\n{\n  \"$schema\": \"https://opencode.ai/config.json\",\n  \"mcp\": {\n    \"mcp-studio\": {\n      \"type\": \"remote\",\n      \"url\": \"http://127.0.0.1:<workspace_port>/mcp\",\n      \"enabled\": true,\n      \"headers\": {\n        \"Authorization\": \"Bearer mcs_<prefix>_<secret>\"\n      }\n    }\n  }\n}\n\n// 3. Claude CLI (.mcp.json) — or run: claude mcp add --transport http mcp-studio http://127.0.0.1:<workspace_port>/mcp --header \"Authorization: Bearer mcs_<prefix>_<secret>\"\n{\n  \"mcpServers\": {\n    \"mcp-studio\": {\n      \"type\": \"http\",\n      \"url\": \"http://127.0.0.1:<workspace_port>/mcp\",\n      \"headers\": {\n        \"Authorization\": \"Bearer mcs_<prefix>_<secret>\"\n      }\n    }\n  }\n}",
             },
           ],
         },
