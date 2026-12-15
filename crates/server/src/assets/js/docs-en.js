@@ -1,0 +1,831 @@
+// MCP Studio Control Plane UI — Documentation Blog Content (English — Default Locale).
+window.MCP_STUDIO_DOCS_I18N = window.MCP_STUDIO_DOCS_I18N || {};
+
+window.MCP_STUDIO_DOCS_I18N.en = {
+  ui: {
+    pageTitle: "Documentation",
+    pageSubtitle: "In-depth architecture guides, security boundaries, and operational playbooks for MCP Studio.",
+    searchPlaceholder: "Search articles, commands, APIs, or concepts...",
+    allCategories: "All Topics",
+    onThisPage: "On this page",
+    readTimeSuffix: "min read",
+    updatedLabel: "Updated",
+    copyCode: "Copy",
+    copiedCode: "Copied",
+    prevArticle: "Previous",
+    nextArticle: "Next",
+    emptyTitle: "No matching articles",
+    emptyDesc: "Try clearing the search query or switching back to All Topics.",
+    resetFilters: "Reset Filters",
+    articleCountLabel: "articles",
+    languageLabel: "Language",
+    tocEmpty: "No subsections in this guide.",
+    calloutLabels: {
+      note: "Note",
+      tip: "Best Practice",
+      warning: "Security Guardrail",
+    },
+  },
+  articles: [
+    {
+      slug: "getting-started",
+      category: "Getting Started",
+      title: "Getting Started: Workspace, Cloudflare Tunnel & OAuth 2.1",
+      lead: "Configure shared Cloudflare Tunnel credentials, create and start your workspace listener, publish a public /mcp endpoint with OAuth 2.1 + cmd:<alias> scopes, and launch your first AI coding session.",
+      readTime: 7,
+      updated: "2026-12-15",
+      tags: ["quickstart", "cloudflare", "tunnel", "workspace", "oauth", "cors", "getting-started"],
+      sections: [
+        {
+          id: "dashboard-prerequisite",
+          heading: "Before You Start (Dashboard Control Plane)",
+          blocks: [
+            {
+              type: "callout",
+              variant: "note",
+              text: "This quickstart assumes you have already started `mcp-studio` cleanly and signed in to the **Web Dashboard Control Plane** (`http://127.0.0.1:8787`). If you have not completed installation or first-run operator setup yet, see [First-Run Operator Setup & CLI](#docs/getting-started?section=first-run-setup) further down this page.",
+            },
+            {
+              type: "p",
+              text: "Follow the three-stage onboarding sequence below to expose an isolated workspace over HTTPS (`/mcp`) for cloud AI connectors such as Gemini Web Connector without opening inbound firewall ports.",
+            },
+          ],
+        },
+        {
+          id: "global-cloudflare-setup",
+          heading: "Step 1 — Global Settings: Cloudflare Tunnel Credentials",
+          blocks: [
+            {
+              type: "p",
+              text: "Open **Global Settings -> Cloudflare Tunnel** (`#settings`) first so your Cloudflare credentials are stored once and shared across all workspaces and standalone proxies:",
+            },
+            {
+              type: "ol",
+              items: [
+                "**Account ID & Tunnel ID:** Enter your Cloudflare **Account ID** and the target remotely-managed **Tunnel ID** (`cfd_tunnel`).",
+                "**Cloudflare API Token (Least-Privilege):** Paste an API token scoped strictly to `Account -> Cloudflare Tunnel -> Edit`, `Zone -> Zone -> Read`, and `Zone -> DNS -> Edit`. Overprivileged tokens (such as User API Tokens or Account IAM) are rejected with `422 overprivileged_api_token`.",
+                "**Save & Verify:** Save the global Cloudflare settings and confirm the token status badge verifies cleanly before configuring individual workspaces.",
+              ],
+            },
+          ],
+        },
+        {
+          id: "create-workspace-listen-first",
+          heading: "Step 2 — Create Workspace & Listener & Path (Start Listener First)",
+          blocks: [
+            {
+              type: "p",
+              text: "Navigate to **Workspaces** (`#workspaces`), create a new workspace for your repository, and configure the **Listener & Path** tab:",
+            },
+            {
+              type: "ol",
+              items: [
+                "**Project Folder (`project_dir`):** Select your repository folder inside a configured `trusted_dir_projects` root (with automatic stack detection and `.knowledges/` scaffolding).",
+                "**Listener Port:** Leave **Listener Port** blank for automatic OS port assignment or enter a preferred port (for example `19450`), then click **Save Settings**.",
+                "**Mandatory — Click `Listen` First:** Click **Listen** in the workspace hero bar and verify the status badge switches to `running` on `127.0.0.1:<port>` **before** opening **Access & Network**. Cloudflare port auto-sync and public `/health` checks require an active local listener.",
+              ],
+            },
+            {
+              type: "callout",
+              variant: "warning",
+              text: "Always click **Listen** and confirm the workspace listener is `running` before setting up Cloudflare Remote Tunnel or OAuth 2.1 in **Access & Network**.",
+            },
+          ],
+        },
+        {
+          id: "access-and-network-setup",
+          heading: "Step 3 — Access & Network: Tunnel, Timeouts, CORS & OAuth 2.1",
+          blocks: [
+            {
+              type: "p",
+              text: "Once the workspace listener is active, open the **Access & Network** tab and complete the setup from top to bottom:",
+            },
+            {
+              type: "ol",
+              items: [
+                "**Cloudflare Remote Tunnel API:** Confirm your global Account ID, Tunnel ID, and Token badge appear at the top of the card, click **Load Domains**, select your authorized domain, and enter a single-label **Subdomain** (for example `mcp`).",
+                "**Local Origin Scheme, Host & Port:** Choose `http` + loopback host `127.0.0.1`, and leave **Port Override** blank (`Auto`) so ingress automatically follows the active listener port (keep **Auto-sync active listener port** checked).",
+                "**Origin Timeouts & Keep-Alive:** Expand **Origin Timeouts & Keep-Alive** and configure `connectTimeout`, `tlsTimeout`, `tcpKeepAlive`, `keepAliveTimeout`, and `keepAliveConnections` so long-running builds, tests, or AST operations finish without premature gateway timeouts while keep-alive heartbeats remain steady.",
+                "**Tunnel Connection (`cloudflared`):** Ensure the `cloudflare (cloudflared)` tunnel connection is started (`running`), click **Sync to Cloudflare Now**, and verify both DNS resolution and the `/health` check pass.",
+                "**CORS Policy:** Set **Mode** to `auto` (automatically allows loopback and your active tunnel domain) or `custom` if additional browser origins are required.",
+                "**MCP Authentication (OAuth 2.1 & Scopes):** Click **+ Add Auth** -> select **OAuth2 / OIDC Provider** (`OAuth 2.1`) for cloud connectors such as **Gemini Web Connector** (using default MCP path `/mcp`). Enable the required **Scopes** (`tools:read`, `virtual:write`, `tickets:read`, `tickets:write`, `knowledges:read`, `knowledges:write`, `tools:job`) and add project-specific `cmd:<alias>` scopes matching your stack (for example `cmd:bun`, `cmd:cargo`, `cmd:npm`), then click **Save OAuth**.",
+              ],
+            },
+          ],
+        },
+        {
+          id: "next-recommendations",
+          heading: "Next Recommendations (Jump Directly to Topic)",
+          blocks: [
+            {
+              type: "p",
+              text: "With your workspace tunnel and OAuth 2.1 endpoint live, continue directly to any of the next operational guides below (your active language selection is preserved automatically):",
+            },
+            {
+              type: "recommendations",
+              items: [
+                {
+                  badge: "Step 4 · Commands",
+                  title: "Commands",
+                  description: "Register safe workspace command aliases (dev, test, build, clippy) and run or stop process groups via cmd.exec and cmd.kill.",
+                  href: "#docs/commands-resources-and-ops?section=workspace-commands",
+                },
+                {
+                  badge: "Step 5 · Live & Sessions",
+                  title: "Live & Sessions (Delegation)",
+                  description: "Inspect connected MCP sessions, delegate knowledges:write and ticket/plan lifecycle permissions, and monitor live HTTP traces.",
+                  href: "#docs/tickets-plans-and-virtual-editor?section=guided-workflow",
+                },
+                {
+                  badge: "Step 6 · Coding Workflow",
+                  title: "Start Coding Session",
+                  description: "Configure Gemini Web OAuth or local agent Bearer tokens, delegate sessions, run user/project profiling, draft PRDs & tickets, and scale parallel workers.",
+                  href: "#docs/coding-start",
+                },
+              ],
+            },
+            {
+              type: "ul",
+              items: [
+                "[Commands — Dashboard-Curated Workspace Commands (cmd.*)]( #docs/commands-resources-and-ops?section=workspace-commands )",
+                "[Live & Sessions (Delegation) — Guided 4-Stage Workflow & Session Roles]( #docs/tickets-plans-and-virtual-editor?section=guided-workflow )",
+                "[Start Coding Session — Client Setup, Profiling, PRD, Planning & Parallel Workers]( #docs/coding-start )",
+              ],
+            },
+          ],
+        },
+        {
+          id: "architecture-overview",
+          heading: "Reference: Control Plane vs. Data Plane Separation",
+          blocks: [
+            {
+              type: "p",
+              text: "MCP Studio compiles into a single self-contained Rust binary with zero external Node.js, Python, or reverse-proxy dependencies required at runtime. Every server instance runs two strictly separated planes:",
+            },
+            {
+              type: "table",
+              headers: ["Plane", "Default Bind", "Authentication", "Primary Responsibility"],
+              rows: [
+                [
+                  "Control Plane (Web Dashboard & REST API)",
+                  "127.0.0.1:8787",
+                  "Single operator Argon2id account, HttpOnly session cookie, X-CSRF-Token, optional TOTP MFA",
+                  "Manage workspaces, proxy instances, API tokens, OAuth2/OIDC providers, tunnels, commands, and live audit logs.",
+                ],
+                [
+                  "Workspace MCP Data Plane",
+                  "127.0.0.1:<workspace_port>",
+                  "Per-workspace Bearer tokens (mcs_*), OAuth 2.1 + PKCE, or loopback-only none",
+                  "Serve MCP Streamable HTTP (/mcp) and HTTP+SSE (/sse) sessions, task boards, AST virtual editing, and tool queues.",
+                ],
+                [
+                  "Standalone Proxy Hub Data Plane",
+                  "127.0.0.1:<proxy_port>",
+                  "Passthrough (upstream-handled) or Edge Multi-Auth (Bearer / OAuth 2.1)",
+                  "Transparently forward HTTP Streamable and SSE traffic to external MCP servers such as Serena or Tessel MCP.",
+                ],
+              ],
+            },
+            {
+              type: "callout",
+              variant: "warning",
+              text: "Control Plane session cookies are never sent to MCP listeners, and MCP listeners never expose administrative endpoints. Even when a workspace or proxy is exposed publicly through a tunnel, the Control Plane remains bound to loopback unless explicitly placed behind an authenticated reverse proxy.",
+            },
+          ],
+        },
+        {
+          id: "first-run-setup",
+          heading: "Reference: First-Run Operator Setup & CLI",
+          blocks: [
+            {
+              type: "p",
+              text: "When starting MCP Studio against a fresh data directory, the server generates a one-time setup token in stderr and locks the setup endpoint to loopback connections only.",
+            },
+            {
+              type: "code",
+              lang: "bash",
+              code: "# Start MCP Studio with a trusted project root\nmcp-studio --data-dir ~/.local/share/mcp-studio \\\n  --trusted-dir ~/projects\n\n# Look for the one-time setup token printed at boot:\n# [INFO] first-run setup required; open http://127.0.0.1:8787 and paste token: <setup_token>",
+            },
+            {
+              type: "ol",
+              items: [
+                "Open **http://127.0.0.1:8787** from the same machine (non-loopback setup requests are rejected with `403`).",
+                "Paste the console **Setup Token**, choose a username, and set a strong password (minimum **12 characters**; weak or common passwords are rejected).",
+                "Once the single operator account is created, `/api/v1/setup` closes permanently. If you ever forget your password, recover locally via `mcp-studio --reset-password <username>`.",
+              ],
+            },
+          ],
+        },
+        {
+          id: "configuration-precedence",
+          heading: "Reference: Layered Configuration Precedence",
+          blocks: [
+            {
+              type: "p",
+              text: "Startup configuration resolves deterministically in four layers from lowest to highest priority: **Built-in Defaults -> JSON Config File -> Environment Variables (`MCP_STUDIO_*`) -> CLI Flags**. Invalid configuration keys, malformed CIDR blocks, or unsafe resource ceilings fail fast at boot with exit code `2`.",
+            },
+            {
+              type: "code",
+              lang: "json",
+              code: "{\n  \"control_plane\": {\n    \"host\": \"127.0.0.1\",\n    \"port\": 8787,\n    \"public_origin\": \"https://studio.example.com\"\n  },\n  \"storage\": {\n    \"data_dir\": \"/var/lib/mcp-studio\"\n  },\n  \"security\": {\n    \"trusted_dir_projects\": [\"/home/dev/projects\"],\n    \"trusted_proxy_cidrs\": [\"127.0.0.1/32\", \"::1/128\"]\n  },\n  \"resource_governor\": {\n    \"soft_ram_pct\": 75,\n    \"hard_ram_pct\": 80,\n    \"min_ram_floor_mb\": 32\n  }\n}",
+            },
+          ],
+        },
+        {
+          id: "systemd-service",
+          heading: "Reference: Running as a Linux systemd User Service",
+          blocks: [
+            {
+              type: "p",
+              text: "For continuous background availability across terminal sessions, install MCP Studio as a `systemd --user` unit with memory pressure thresholds and glibc arena tuning aligned with the Adaptive Resource Governor.",
+            },
+            {
+              type: "code",
+              lang: "ini",
+              code: "[Unit]\nDescription=MCP Studio Control Plane & Multi-Workspace Server\nAfter=network-online.target\n\n[Service]\nType=simple\nExecStart=%h/.local/bin/mcp-studio --config %h/.config/mcp-studio/config.json\nRestart=on-failure\nRestartSec=3\nMemoryLow=64M\nMemoryHigh=512M\nEnvironment=MALLOC_ARENA_MAX=2\nEnvironment=MALLOC_TRIM_THRESHOLD_=131072\n\n[Install]\nWantedBy=default.target",
+            },
+            {
+              type: "callout",
+              variant: "tip",
+              text: "Enable lingering (`loginctl enable-linger $USER`) so your user service starts automatically at boot and keeps workspace listeners alive after SSH logout.",
+            },
+          ],
+        },
+      ],
+    },
+    {
+      slug: "coding-start",
+      category: "Getting Started",
+      title: "Start Coding Session: Client Setup, Profiling, PRD, Planning & Parallel Workers",
+      lead: "Connect Gemini Web (OAuth 2.1) or local coding agents (Bearer token / OAuth), delegate session roles in Live & Sessions, persist session_id rotation in mcp-stio.config.yaml, complete user/project profiling, draft PRDs, and scale parallel worker sessions.",
+      readTime: 8,
+      updated: "2026-12-15",
+      tags: ["coding-start", "gemini-web", "oauth", "bearer", "profiling", "prd", "planning", "tickets", "workers", "mcp-stio.config.yaml"],
+      sections: [
+        {
+          id: "client-mcp-configuration",
+          heading: "Step 1 — Configure MCP on the Client Side",
+          blocks: [
+            {
+              type: "p",
+              text: "Before starting any profiling or code edits, connect your AI client to your workspace's `/mcp` endpoint using the authentication method suited for that client:",
+            },
+            {
+              type: "table",
+              headers: ["Client Type", "Recommended Auth", "Endpoint & Setup Path"],
+              rows: [
+                [
+                  "Gemini Web (Cloud)",
+                  "OAuth 2.1 + PKCE",
+                  "Settings -> Artificial Intelligence -> Connected Apps -> Connector tab -> Custom -> paste public `https://<subdomain>.<domain>/mcp` URL -> Next -> complete OAuth consent handshake.",
+                ],
+                [
+                  "Local Agents (`agy` / Antigravity, `opencode`, Claude CLI, Gemini CLI)",
+                  "Bearer API Token (`mcs_*`) — or OAuth 2.1 if supported by the client",
+                  "Check each agent's MCP config file (`mcp.json` / `opencode.json` / CLI MCP config) and pass `Authorization: Bearer mcs_...` (or OAuth 2.1 URL) pointing to `http://127.0.0.1:<workspace_port>/mcp`.",
+                ],
+              ],
+            },
+            {
+              type: "ol",
+              items: [
+                "**Gemini Web (Cloud — OAuth 2.1):** Open **Settings -> Artificial Intelligence -> Connected Apps -> Connector** tab, click **Custom**, paste your workspace's public MCP URL ending with `/mcp` (only the URL is required—click **Next**), and complete the OAuth 2.1 consent handshake in the popup.",
+                "**Local AI Agents (`agy`, `opencode`, Claude CLI, etc.):** Inspect the MCP client configuration guide for your chosen agent, add your workspace `/mcp` endpoint, and configure a **Bearer API Token** (`mcs_*`) generated in **Access & Network** (if the local client natively supports OAuth 2.1, OAuth may also be used).",
+              ],
+            },
+          ],
+        },
+        {
+          id: "connection-check-and-delegation",
+          heading: "Step 2 — Connection Check & Live Session Delegation",
+          blocks: [
+            {
+              type: "p",
+              text: "Once the client is connected, verify tool visibility and delegate planning/knowledge capabilities from the Control Plane:",
+            },
+            {
+              type: "ol",
+              items: [
+                "**Ask the AI Agent to Check Connection:** Prompt the connected AI agent to check its MCP connection (for example by listing MCP tools or calling `workflow.status`).",
+                "**Open Live & Sessions in MCP Studio Web:** Go to **MCP Studio Web Dashboard -> select your Workspace -> `Live & Sessions` tab**.",
+                "**Delegate Planner, Tickets & Knowledge Capabilities:** Locate the active session and delegate **Planner**, **Tickets** (`tickets:write` / `ticket_create_delegated`), and **Knowledge** (`knowledges:write` / `knowledge_write_delegated`) permissions. Choose an AI agent model/client that excels at architectural reasoning and task decomposition for your Lead Planner role.",
+              ],
+            },
+            {
+              type: "callout",
+              variant: "note",
+              text: "Baseline scopes in **Access & Network** authorize the token/grant, while **Live & Sessions** delegates write authority (`knowledges:write`, `ticket.create`, `plan.create`, `plan.promote`) to a specific active `session_id`.",
+            },
+          ],
+        },
+        {
+          id: "session-init-and-rotation",
+          heading: "Step 3 — Session Initialization & Rotation (`mcp-stio.config.yaml`)",
+          blocks: [
+            {
+              type: "p",
+              text: "Return to your AI agent and ask it to initialize its workspace session (`workflow.status`). For local CLI and IDE agents (`agy`, `opencode`, Claude CLI, etc.), persist the returned `session_id` in **`mcp-stio.config.yaml`** so the agent retains session identity across context resets and can rotate sessions cleanly:",
+            },
+            {
+              type: "code",
+              lang: "yaml",
+              code: "# mcp-stio.config.yaml (keep local/gitignored per agent path)\nworkspace:\n  endpoint: \"http://127.0.0.1:<workspace_port>/mcp\"\n  session_id: \"sess_01j...\"\n  role: \"lead_planner\" # or worker\nrotation:\n  reuse_while_active: true\n  rotate_on_new_agent_or_expiry: true",
+            },
+            {
+              type: "ul",
+              items: [
+                "**Reference in Agent Instruction Files (`AGENTS.md`, `GEMINI.md`, `CLAUDE.md`):** Document `mcp-stio.config.yaml` inside your project's `AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, or equivalent agent rule files so every agent reads `session_id` on startup and passes it consistently on tool calls.",
+                "**Define Session Rotation Rules:** Specify in those instruction files when to reuse the stored `session_id` (continuing an active task or after a context compaction) versus when to rotate and overwrite `session_id` in `mcp-stio.config.yaml` (after session TTL expiry, switching agent roles, or spawning a separate worker).",
+              ],
+            },
+          ],
+        },
+        {
+          id: "profiling-prd-planning-tickets",
+          heading: "Step 4 — User Profiling, Project Profiling, PRD, Planning & Ticketing",
+          blocks: [
+            {
+              type: "p",
+              text: "With your Lead Planner session initialized and delegated, guide the AI agent sequentially through specification and task breakdown:",
+            },
+            {
+              type: "ol",
+              items: [
+                "**User Profiling (One Question at a Time):** Ask the AI agent to run **user profiling one question at a time** so you can answer sequentially without cognitive overload—capturing coding style, language/framework preferences, review expectations, and operational constraints.",
+                "**Project Profiling:** Ask the AI agent to perform **project profiling**—inspecting the repository layout, build manifests, architecture boundaries, and recording `.knowledges/project-profile.md`.",
+                "**PRD & Project Blueprint:** Discuss your requirements interactively with the AI agent to draft a complete **Project PRD** and architectural blueprint (`docs/`, `features/<name>_prd.md`, and `roadmap.md` inside `.knowledges/`).",
+                "**Planning:** Ask the AI agent to generate a structured implementation plan (`features/<name>_plan.md` and `plan.create` -> `plan.validate` -> `plan.promote`).",
+                "**Ticketing:** Ask the AI agent to create scoped, dependency-ordered tickets (`ticket.create`) with explicit `files` manifests and `knowledge_refs` ready for execution.",
+              ],
+            },
+          ],
+        },
+        {
+          id: "parallel-worker-sessions",
+          heading: "Step 5 — Scaling Out with Parallel Worker Sessions",
+          blocks: [
+            {
+              type: "p",
+              text: "Once tickets are open on the Task Board, you can launch additional **worker sessions** (`agy`, `claude`, `opencode`, or secondary cloud connectors) to claim and execute tickets concurrently:",
+            },
+            {
+              type: "ul",
+              items: [
+                "**OAuth Single-Session vs. Multi-Session Rule:** If your workers authenticate via **OAuth 2.1**, ensure **Single session** is **unchecked** (disabled) on the OAuth consent screen so each worker receives its own distinct `mcp_session_id`. If **Single session** is enabled, sign in with a **different OAuth account** per concurrent worker so sessions do not collide.",
+                "**Isolate Local Agent Paths (`agy`, `claude`, `opencode`, etc.):** When running multiple local CLI/IDE workers in parallel, separate each worker's working path/directory (for example separate directory paths or isolated `mcp-stio.config.yaml` files per worker) so local agent state and stored `session_id` values never overwrite each other.",
+                "**Parallel Ticket Claiming & Lock Safety:** Workers call `ticket.claim` on unblocked tickets and work in parallel. Eager file/AST-symbol locks and isolated RAM virtual buffers prevent conflicting edits, while `buffer.commit` applies changes atomically.",
+              ],
+            },
+            {
+              type: "callout",
+              variant: "tip",
+              text: "Keep your Lead Planner session focused on PRD updates, plan reviews, and emergency bug triage while parallel workers claim and execute scoped implementation tickets.",
+            },
+          ],
+        },
+      ],
+    },
+    {
+      slug: "workspaces-and-listeners",
+      category: "Core Platform",
+      title: "Workspaces, Path Security & Multi-Port Listeners",
+      lead: "Isolate each codebase into its own workspace with dedicated listener ports, canonical symlink guards, stack auto-detection, and repo-synced config-as-code.",
+      readTime: 6,
+      updated: "2026-12-15",
+      tags: ["workspaces", "ports", "trusted-dirs", "ignored-paths", "config-as-code"],
+      sections: [
+        {
+          id: "workspace-isolation",
+          heading: "Strict Per-Workspace Isolation",
+          blocks: [
+            {
+              type: "p",
+              text: "Every workspace has its own SQLite scope (`workspace_id`), API tokens, OAuth issuer configuration, virtual edit buffers, task board tickets, metrics, and HTTP listener port. Tokens minted for Workspace A cannot access Workspace B, and cross-workspace tool policies default to read-only inspection only when explicitly enabled.",
+            },
+            {
+              type: "ul",
+              items: [
+                "**Trusted Directory Containment:** A workspace `project_dir` must resolve inside one of the configured `trusted_dir_projects` roots. Both lexical `..` traversal and filesystem symlinks pointing outside the trusted root are rejected before any read or write occurs.",
+                "**Read Exclusions (`ignored_paths`):** Configure glob or directory exclusions (such as `node_modules`, `target`, `dist`, `.venv`, `.env*`) in the **Listener & Path** tab. Exclusions are enforced consistently across `file.read`, `file.list`, `code.grep`, and the background AST symbol indexer.",
+                "**Dedicated Knowledge Directory:** By default, project specifications and ticket logs live in `.knowledges/` (customizable per workspace to any safe dot-prefixed directory). AI coding tools (`virtual:write`) are blocked from mutating `.knowledges/` directly—only `knowledge.*` tools can write there.",
+              ],
+            },
+          ],
+        },
+        {
+          id: "port-management",
+          heading: "Listener Ports, Fallback & Safe Restart Policies",
+          blocks: [
+            {
+              type: "p",
+              text: "You can leave **Preferred Port** empty for automatic OS port assignment, or pin a specific port (for example `19450`). When starting or restarting a listener, MCP Studio handles port conflicts gracefully:",
+            },
+            {
+              type: "table",
+              headers: ["Restart Policy", "Behavior", "When to Use"],
+              rows: [
+                [
+                  "Keep the current port",
+                  "Rebinds to the exact `actual_port` currently in use.",
+                  "Reloading headers, auth rules, or instructions without breaking local client URLs.",
+                ],
+                [
+                  "Follow Preferred Port",
+                  "Attempts `preferred_port` first and falls back to a free port if `port_fallback` is enabled.",
+                  "Recovering a pinned port after another temporary process releases it.",
+                ],
+                [
+                  "Reset Port (switch to new)",
+                  "Releases the old port and binds a fresh OS-assigned free port.",
+                  "Resolving persistent port contention with another local service.",
+                ],
+              ],
+            },
+            {
+              type: "callout",
+              variant: "note",
+              text: "If Cloudflare Remote Tunnel `auto_sync_port` is enabled on the workspace, any change to `actual_port` immediately triggers a background update to Cloudflare Tunnel ingress without restarting `cloudflared`.",
+            },
+          ],
+        },
+        {
+          id: "stack-detect-and-config-as-code",
+          heading: "Stack Auto-Detection & Config-as-Code",
+          blocks: [
+            {
+              type: "p",
+              text: "When browsing or creating a project folder in the Dashboard folder picker, MCP Studio inspects manifest markers (`Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`, `project.godot`) to recommend `ignored_paths` and AST symbol settings. Empty folders can be initialized in one click with `git init` and a 3-tier `.knowledges/` skeleton.",
+            },
+            {
+              type: "code",
+              lang: "json",
+              code: "// Optional repo-checked file: mcp-studio.workspace.json (never stores secrets)\n{\n  \"slug\": \"backend-api\",\n  \"title\": \"Backend API Service\",\n  \"preferred_port\": 19450,\n  \"symbol_source\": \"auto\",\n  \"ignored_paths\": [\"target\", \"node_modules\", \".env*\"],\n  \"cors\": { \"mode\": \"auto\" }\n}",
+            },
+          ],
+        },
+      ],
+    },
+    {
+      slug: "tickets-plans-and-virtual-editor",
+      category: "AI Collaboration",
+      title: "Tickets, Plans & Zero-Conflict Virtual Editor",
+      lead: "Coordinate multiple AI agents in parallel on the same repository using intent-driven manifests, eager symbol locks, AST-aware virtual buffers, and atomic commits.",
+      readTime: 8,
+      updated: "2026-12-15",
+      tags: ["tickets", "plans", "virtual-editor", "ast", "batch-exec", "knowledges"],
+      sections: [
+        {
+          id: "guided-workflow",
+          heading: "Guided 4-Stage Workflow & Session Roles",
+          blocks: [
+            {
+              type: "p",
+              text: "Every AI session begins by calling `workflow.status`. MCP Studio inspects the workspace's `.knowledges/` completeness, active plans, open tickets, and session delegation flags to return an explicit `session_role` (`lead_planner` vs `worker`) and `next_recommended_action`.",
+            },
+            {
+              type: "ol",
+              items: [
+                "**Stage 1 — `profile_onboarding` (Greenfield Projects):** Captures architectural principles and Definition of Done in `.knowledges/project-profile.md` (Tier 0). Can be skipped anytime via `profile.skip`.",
+                "**Stage 2 — `bootstrap_knowledge`:** Organizes general technical docs under `docs/`, per-feature PRDs under `features/<name>_prd.md`, implementation plans under `features/<name>_plan.md`, and the global roadmap at `roadmap.md`.",
+                "**Stage 3 — `planning`:** A delegated Lead Planner groups 1–50 draft tickets into a DAG (`plan.create`), runs `plan.validate` (dry-run AST & manifest check), and promotes them atomically via `plan.promote`.",
+                "**Stage 4 — `execution` & `review_and_sync`:** Workers claim unblocked tickets (`ticket.claim`), edit inside isolated virtual buffers, run `ticket.check`, commit atomically (`buffer.commit`), and synchronize `.knowledges/`.",
+              ],
+            },
+          ],
+        },
+        {
+          id: "intent-manifests-and-locking",
+          heading: "Intent-Driven Manifests & Eager Locking",
+          blocks: [
+            {
+              type: "p",
+              text: "Tickets declare an explicit `files` manifest (`[{ \"op\": \"create\" | \"update\" | \"delete\", \"path\": \"...\", \"symbol\": \"...\" }]`) backed by at least one `.knowledges/` reference (`knowledge_refs`). When an agent calls `ticket.claim`, MCP Studio acquires granular file or AST-symbol locks upfront—preventing mid-task collisions before any code is written.",
+            },
+            {
+              type: "code",
+              lang: "json",
+              code: "{\n  \"title\": \"Add rate-limit retry header to auth middleware\",\n  \"ticket_type\": \"feature\",\n  \"knowledge_refs\": [\".knowledges/features/auth_plan.md\"],\n  \"files\": [\n    { \"op\": \"update\", \"path\": \"crates/server/src/auth.rs\", \"symbol\": \"enforce_rate_limit\" }\n  ]\n}",
+            },
+            {
+              type: "callout",
+              variant: "tip",
+              text: "Virtual edit sessions expire after a bounded TTL (default 10 minutes, max 30 minutes, auto-renewed on active tool calls). If an agent stalls past its lease, the background janitor transitions the ticket to `pending`, freezes the virtual buffer, and releases locks so other agents are never deadlocked.",
+            },
+          ],
+        },
+        {
+          id: "ast-virtual-editor",
+          heading: "AST Symbol Editing, CoW Branches & Batch Piping",
+          blocks: [
+            {
+              type: "p",
+              text: "All mutations happen inside RAM-backed virtual buffers paired with append-only SSD delta journals (`data_dir/buffers/`), leaving the working tree untouched until `buffer.commit` passes syntax/AST preflight and `QuiesceGate` atomic file replacement.",
+            },
+            {
+              type: "ul",
+              items: [
+                "**Multi-Language Tree-Sitter & LSP:** Supports Rust, TypeScript/TSX, JavaScript, Python, Go, and GDScript natively, with optional `knl-view` and session-delegated LSP sidecar resolution (`lsp_exec_delegated`).",
+                "**Reference-Aware Symbol Tools:** `symbol.replace`, `symbol.insert`, `symbol.rename` (with cross-file impact preview), `symbol.delete` (blocked if still referenced), and `symbol.transform` (tree-sitter S-expression codemods).",
+                "**Copy-on-Write Virtual Branches:** Agents can test risky refactors inside `buffer.branch`, inspect diffs, and either `buffer.branch_promote` or `buffer.branch_drop` with zero disk residue.",
+                "**`batch.exec` Variable Piping:** Chain multiple read/search/edit calls in a single MCP round-trip using `$step.<id>.<field_path>`, `filter`, `aggregate`, and `return_only_final: true` to cut token usage dramatically.",
+              ],
+            },
+          ],
+        },
+        {
+          id: "worker-bug-escalation",
+          heading: "Worker Bug Requests & 1-Minute Emergency Escalation",
+          blocks: [
+            {
+              type: "p",
+              text: "Workers without `ticket_create_delegated` can still report real blockers via `ticket.request` (`ticket_type: \"bugfix\"`). Normal requests notify the Lead Planner for review, while `urgency: \"emergency\"` (capped at 5 active per session) automatically escalates to `emergency` state after **60 seconds** if unreviewed—pausing `blocked_ticket_id` so the reporting worker can fix the bug immediately without self-locking.",
+            },
+          ],
+        },
+      ],
+    },
+    {
+      slug: "authentication-and-oauth",
+      category: "Security",
+      title: "Multi-Auth, Scopes, OAuth 2.1 + PKCE & MFA",
+      lead: "Protect both local and public MCP endpoints with layered Bearer tokens, built-in OAuth 2.1 + PKCE S256, 24-hour Single Sessions, TOTP MFA, and Policy DSL rules.",
+      readTime: 7,
+      updated: "2026-12-15",
+      tags: ["auth", "bearer", "oauth", "pkce", "scopes", "mfa", "policy-dsl"],
+      sections: [
+        {
+          id: "multi-auth-applies-to",
+          heading: "Multi-Auth (+ Add Auth) & Context Routing",
+          blocks: [
+            {
+              type: "p",
+              text: "Instead of forcing a single global auth mode, each workspace and proxy instance supports multiple simultaneous authentication methods (`+ Add Auth`), each scoped by `Applies To` (`all`, `local_only`, or `public_only`):",
+            },
+            {
+              type: "table",
+              headers: ["Method", "Token Format", "Allowed Contexts", "Key Properties"],
+              rows: [
+                [
+                  "Bearer API Tokens",
+                  "mcs_<prefix>_<secret>",
+                  "all, local_only, public_only",
+                  "Stored as SHA-256 + pepper hash; show-once plaintext; default 365-day expiry; instant revoke & rotate.",
+                ],
+                [
+                  "OAuth 2.1 / OIDC Provider",
+                  "3-segment JWT (RS256/ES256)",
+                  "all, local_only, public_only",
+                  "Built-in Authorization Server + RFC 9728 Protected Resource Metadata + mandatory PKCE S256.",
+                ],
+                [
+                  "No Auth (Loopback Only)",
+                  "None",
+                  "local_only (enforced)",
+                  "Strictly rejected on public/tunneled requests (`422 public_requires_auth`).",
+                ],
+              ],
+            },
+          ],
+        },
+        {
+          id: "official-scopes",
+          heading: "Least-Privilege Scope Matrix",
+          blocks: [
+            {
+              type: "p",
+              text: "Every API token and OAuth grant carries an explicit allowlist of scopes checked before a request ever enters the tool queue:",
+            },
+            {
+              type: "table",
+              headers: ["Scope", "Permitted Operations"],
+              rows: [
+                ["tools:read", "Read-only inspection (`file.read`, `file.list`, `code.grep`, `symbol.list/find/references`, `workflow.status`, `cmd.list/status`) and read-only upstream tools."],
+                ["virtual:write", "Virtual buffer & AST mutations (`buffer.*`, `symbol.replace/insert/rename/delete/transform`, `virtual.merge`). Inherits `tools:read`."],
+                ["tickets:read / tickets:write", "Inspect task board & plans (`tickets:read`) vs claim, transition, request, or promote tickets (`tickets:write`)."],
+                ["knowledges:read / knowledges:write", "Read `.knowledges/` & memories (`knowledges:read`) vs scaffold or write docs/memories (`knowledges:write` + session delegation)."],
+                ["tools:job & cmd:<alias>", "Execute background commands (`job.start`, `cmd.exec`, `cmd.kill`). Requires matching `cmd:<alias>` scope for workspace commands."],
+                ["git:read / git:write / gh:read / gh:write", "Structured Git status/diff/commit/push and GitHub Actions/PR tools with destructive-flag blocks."],
+                ["proxy:write", "Invoke non-read-only tools on connected upstream MCP servers."],
+              ],
+            },
+          ],
+        },
+        {
+          id: "oauth-single-session",
+          heading: "OAuth 2.1 Consent, Single Session (24h) & Refresh",
+          blocks: [
+            {
+              type: "p",
+              text: "Cloud AI connectors such as Gemini Web or Claude frequently reconnect across turns. On the OAuth consent screen (`#view-consent`), operators can enable **Single session** and **Remember in SQLite**:",
+            },
+            {
+              type: "ul",
+              items: [
+                "**24-Hour Session Continuity:** A `single_session` grant binds all reconnects from that client to one canonical `mcp_session_id` with a 24-hour TTL, preserving ticket ownership and session delegations.",
+                "**5-Hour Active Refresh:** While work is active (claimed tickets, running operations, or active jobs/commands), the session TTL extends every 5 hours. Idle disconnected sessions expire cleanly after 24 hours and automatically reopen abandoned tickets.",
+                "**Atomic Refresh Rotation:** Refresh tokens rotate in a single SQLite transaction with a short grace window for parallel retries and full family revocation on replay attacks.",
+              ],
+            },
+          ],
+        },
+        {
+          id: "mfa-and-policy-dsl",
+          heading: "Operator TOTP MFA & Workspace Policy DSL",
+          blocks: [
+            {
+              type: "p",
+              text: "Operators can enroll a 6-digit TOTP authenticator app plus one-time recovery codes under **Global Settings -> Account & Security** (recoverable locally via `mcp-studio --reset-mfa`). Inside each workspace, **Policy DSL** rules allow fine-grained allow/deny policies matching `agent_id`, `session_source`, `tool`, `path`, `branch`, or UTC time windows.",
+            },
+          ],
+        },
+      ],
+    },
+    {
+      slug: "standalone-proxy-hub",
+      category: "Gateway",
+      title: "Standalone MCP Proxy Hub (#proxy-hub)",
+      lead: "Expose external local or remote MCP servers (such as Serena or Tessel MCP) through dedicated reverse proxy listeners with encrypted header injection and optional Edge Auth.",
+      readTime: 5,
+      updated: "2026-12-15",
+      tags: ["proxy-hub", "reverse-proxy", "serena", "ssrf", "passthrough", "edge-auth"],
+      sections: [
+        {
+          id: "why-standalone-proxy",
+          heading: "Transparent Reverse Proxy Architecture",
+          blocks: [
+            {
+              type: "p",
+              text: "Unlike workspace upstream aggregation (which prefixes tool names as `<upstream>.<tool>`), each instance in **MCP Proxy** (`#proxy-hub`) is a standalone transparent gateway. It forwards HTTP Streamable (`POST/GET/DELETE /mcp`) and HTTP+SSE (`/sse`) traffic directly to your target MCP server while preserving original `serverInfo`, capabilities, and tool schemas.",
+            },
+            {
+              type: "ul",
+              items: [
+                "**Multi-Instance Isolation:** Run separate proxy listeners for Serena, Tessel MCP, or remote SaaS MCP endpoints—each with its own port, tunnel hostname, CORS policy, request trace inspector, and auth rules.",
+                "**Loopback Target Support with SSRF Guard:** Enable **Allow localhost target** to proxy local MCP servers (`http://127.0.0.1:<port>/mcp`). Even when loopback targets are allowed, the SSRF guard always blocks link-local/cloud metadata addresses (`169.254.0.0/16`, `fe80::/10`, `metadata.google.internal`) and strips sensitive headers across cross-origin redirects.",
+              ],
+            },
+          ],
+        },
+        {
+          id: "forwarded-headers-and-auth",
+          heading: "AEAD Forwarded Headers & Passthrough vs. Edge Auth",
+          blocks: [
+            {
+              type: "p",
+              text: "In **Tab 3 — Target MCP & Headers**, you can configure custom headers injected into every upstream request (for example `X-API-Key` or upstream `Authorization`). Sensitive values are encrypted with XChaCha20-Poly1305 AEAD in `secrets` and masked in the UI.",
+            },
+            {
+              type: "table",
+              headers: ["Edge Auth Mode", "Inbound Client Token", "Upstream Authorization Header"],
+              rows: [
+                [
+                  "Passthrough (Default)",
+                  "Not validated by proxy edge.",
+                  "Forwarded intact to the target MCP server unless overridden by an injected header.",
+                ],
+                [
+                  "Edge Bearer / OAuth 2.1",
+                  "Validated at proxy edge (`401` + RFC 9728 metadata if invalid).",
+                  "Client `Authorization` header is stripped before forwarding so edge credentials never leak upstream.",
+                ],
+              ],
+            },
+            {
+              type: "callout",
+              variant: "warning",
+              text: "When exposing a `passthrough` proxy over a public tunnel, MCP Studio requires explicit confirmation (`confirm_target_handles_auth`) so an unauthenticated local MCP server cannot be exposed accidentally.",
+            },
+          ],
+        },
+      ],
+    },
+    {
+      slug: "cloudflare-remote-tunnel",
+      category: "Networking",
+      title: "Cloudflare Remote Tunnel Sync, Guards & CORS",
+      lead: "Provision Cloudflare Tunnel ingress rules and Zone DNS CNAME records directly from the Dashboard with least-privilege token verification and anti-wipe/anti-hijack guards.",
+      readTime: 7,
+      updated: "2026-12-15",
+      tags: ["cloudflare", "tunnel", "dns", "cname", "cors", "anti-wipe", "security"],
+      sections: [
+        {
+          id: "cloudflare-token-policy",
+          heading: "Least-Privilege Cloudflare API Token Policy",
+          blocks: [
+            {
+              type: "p",
+              text: "MCP Studio communicates directly with `https://api.cloudflare.com/client/v4` to manage remotely-managed tunnels (`config_src == \"cloudflare\"`) and `CNAME` records. Before saving or using any Cloudflare API token, MCP Studio runs active verification plus negative capability probes:",
+            },
+            {
+              type: "table",
+              headers: ["Permission Scope", "Requirement", "Reason"],
+              rows: [
+                ["Account -> Cloudflare Tunnel -> Edit", "Required", "Read and update `cfd_tunnel/{tunnel_id}/configurations` ingress rules."],
+                ["Zone -> Zone -> Read", "Required", "List authorized active domains (`GET /zones?status=active`) for the domain dropdown."],
+                ["Zone -> DNS -> Edit", "Required", "Create, update, and delete owned `CNAME` records (`<tunnel_id>.cfargotunnel.com`)."],
+                ["User API Tokens / Account IAM / Workers", "Forbidden (422)", "Rejected with `422 overprivileged_api_token` and never stored in SQLite."],
+              ],
+            },
+          ],
+        },
+        {
+          id: "anti-wipe-and-anti-hijack",
+          heading: "Four Anti-Wipe & Anti-Hijack Safeguards",
+          blocks: [
+            {
+              type: "p",
+              text: "A single Cloudflare Tunnel often routes traffic for multiple applications on your server. MCP Studio enforces four structural safeguards so syncing or deleting a workspace/proxy never disrupts sibling applications:",
+            },
+            {
+              type: "ol",
+              items: [
+                "**Strict DNS Ownership Tagging (No Auto-Adopt):** Every DNS `CNAME` created by MCP Studio carries `comment: \"managed-by:mcp-studio:<owner_type>:<owner_id>\"` (`<= 100` chars). Existing DNS records or ingress hostnames without this exact owner tag—including manual CNAMEs pointing to the same tunnel—are classified as `external` and rejected with `409 external_resource_protected`.",
+                "**Anti-Wipe Config Guard (`ensure_tunnel_config_safe_to_mutate`):** Before sending `PUT .../configurations`, MCP Studio verifies that `GET .../configurations` returned a valid `config.ingress` array whenever existing routes are expected. If Cloudflare returns `config: null` or an unreadable payload, mutation aborts with `409 tunnel_config_unreadable`.",
+                "**Safe Shared-Ingress Merge:** Updates only the target hostname's ingress rule in-place while preserving all sibling hostnames, path-scoped rules, top-level settings (such as `warp-routing`), and the mandatory trailing `{ \"service\": \"http_status:404\" }` catch-all.",
+                "**Strict DNS-Verified Cleanup Gate:** When deleting a proxy or cleaning orphaned routes, `PUT .../configurations` to remove the ingress rule runs **only** after the owned DNS `CNAME` record is positively verified and deleted (`dns_action == \"deleted\"`).",
+              ],
+            },
+          ],
+        },
+        {
+          id: "subdomain-loopback-and-cors",
+          heading: "Subdomain Allowlist, Loopback Lock & Per-Workspace CORS",
+          blocks: [
+            {
+              type: "p",
+              text: "Public hostnames are composed strictly as `[single-label subdomain] . [authorized zone]` (blocking root apex `@`, wildcards `*`, multi-level dots, and infrastructure labels such as `www`, `mail`, `smtp`, `ns1`–`ns4`). Local origin targets are locked at both the API and SQLite `CHECK` layers to loopback (`127.0.0.1`, `localhost`, `::1`).",
+            },
+            {
+              type: "callout",
+              variant: "tip",
+              text: "Set CORS mode to `auto` on your workspace or proxy so browser-based MCP clients on your configured public domain automatically receive `Access-Control-Allow-Origin`, `Vary: Origin`, and exposed `Mcp-Session-Id` headers without opening wildcard origins.",
+            },
+          ],
+        },
+      ],
+    },
+    {
+      slug: "commands-resources-and-ops",
+      category: "Operations",
+      title: "Workspace Commands, Resource Governor & Operations",
+      lead: "Run curated project services safely, cap RAM usage at 75%–80% with graceful degradation, inspect live SSE traces, and back up or replicate instance state.",
+      readTime: 6,
+      updated: "2026-12-15",
+      tags: ["commands", "resource-governor", "memory", "prometheus", "webhooks", "backup"],
+      sections: [
+        {
+          id: "workspace-commands",
+          heading: "Dashboard-Curated Workspace Commands (cmd.*)",
+          blocks: [
+            {
+              type: "p",
+              text: "Arbitrary shell binaries (`sh`, `bash`, `rm`, `git`) are blocked in `job.start`. Instead, operators register named commands (`service` or `oneshot`) per workspace in the **Commands** tab—such as `dev`, `test`, or `clippy`—and grant agents scoped access via `tools:job` + `cmd:<alias>`.",
+            },
+            {
+              type: "ul",
+              items: [
+                "**Process-Group Isolation:** Each command runs in its own OS process group (`pgid`) with sensitive environment variables stripped and a bounded `32 KiB` `VecDeque` output ring buffer. Calling `cmd.kill` terminates the entire child process tree cleanly so ports are never left orphaned.",
+                "**Auto-Start at Boot:** Commands marked `auto_start` and `enabled` start automatically alongside their workspace listener.",
+              ],
+            },
+          ],
+        },
+        {
+          id: "adaptive-resource-governor",
+          heading: "Adaptive Resource Governor (75%–80% RAM Ceiling)",
+          blocks: [
+            {
+              type: "p",
+              text: "MCP Studio continuously samples `/proc/meminfo` (`MemAvailable`), Linux PSI (`/proc/pressure/{memory,cpu}`), `/proc/self/statm`, and cgroup v2 limits to enforce a **75% soft ceiling** and **80% hard ceiling** of effective available RAM while guaranteeing non-zero survival floors (`>= 32 MiB` RAM, `>= 2` interactive workers).",
+            },
+            {
+              type: "table",
+              headers: ["Pressure Tier", "Trigger Condition", "Cooperative Shedding Actions"],
+              rows: [
+                ["L0 — Normal", "RAM < 75% soft ceiling & low PSI", "Full worker concurrency, normal SQLite cache (`8 MiB`), full trace & read caching."],
+                ["L1 — Tight", "RAM >= 75% or mild memory/CPU pressure", "Evicts expired/cold HTTP traces, read cache entries, and idle workspace summary cache."],
+                ["L2 — Contention", "Sustained pressure approaching 80% hard cap", "Evicts cold virtual buffers to SSD delta journals, runs `PRAGMA shrink_memory`, and scales down background workers."],
+                ["L3 — Survival Floor", "At or above 80% hard ceiling", "Reserves 15% floor capacity for release/commit paths (`buffer.commit`, `ticket.release`, `cmd.kill`) and returns `503` + `Retry-After` on heavy allocations."],
+              ],
+            },
+          ],
+        },
+        {
+          id: "observability-backup-replication",
+          heading: "Live Telemetry, Webhooks, Backup & Replication",
+          blocks: [
+            {
+              type: "code",
+              lang: "bash",
+              code: "# Create an encrypted backup bundle (database + config, separate from master.key)\nmcp-studio --backup /var/backups/mcp-studio-2026-12-15.bundle\n\n# Export encrypted cross-machine replication delta\nmcp-studio --replication-export /tmp/studio-sync.delta\n\n# Inspect headless TUI status snapshot over SSH\nmcp-studio --status",
+            },
+            {
+              type: "p",
+              text: "Real-time logs, deferred HTTP request traces (with automatic secret redaction), Prometheus metrics (`/api/v1/metrics/prometheus`), and HMAC-SHA256 signed webhooks (`workspace.error`, `ticket.frozen`, `ticket.emergency`, `quota.exceeded`) are available directly under **Observability** and **Global Settings**.",
+            },
+          ],
+        },
+      ],
+    },
+  ],
+};

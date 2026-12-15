@@ -62,6 +62,9 @@ const JS_PROXY_HUB: &str = include_str!("../assets/js/proxy-hub.js");
 const JS_WORKSPACE: &str = include_str!("../assets/js/workspace.js");
 const JS_COMMANDS: &str = include_str!("../assets/js/commands.js");
 const JS_TICKETS: &str = include_str!("../assets/js/tickets.js");
+const JS_DOCS_EN: &str = include_str!("../assets/js/docs-en.js");
+const JS_DOCS_ID: &str = include_str!("../assets/js/docs-id.js");
+const JS_DOCS: &str = include_str!("../assets/js/docs.js");
 const JS_BINDINGS: &str = include_str!("../assets/js/bindings.js");
 const FAVICON_SVG: &str = include_str!("../../../../logo.svg");
 
@@ -358,6 +361,9 @@ pub fn router(state: SharedState) -> Router {
         .route("/assets/js/workspace.js", get(asset_js_workspace))
         .route("/assets/js/commands.js", get(asset_js_commands))
         .route("/assets/js/tickets.js", get(asset_js_tickets))
+        .route("/assets/js/docs-en.js", get(asset_js_docs_en))
+        .route("/assets/js/docs-id.js", get(asset_js_docs_id))
+        .route("/assets/js/docs.js", get(asset_js_docs))
         .route("/assets/js/bindings.js", get(asset_js_bindings))
         .route("/favicon.ico", get(asset_favicon))
         .route("/healthz", get(healthz))
@@ -1204,6 +1210,18 @@ async fn asset_js_commands() -> impl IntoResponse {
 
 async fn asset_js_tickets() -> impl IntoResponse {
     js_asset(JS_TICKETS)
+}
+
+async fn asset_js_docs_en() -> impl IntoResponse {
+    js_asset(JS_DOCS_EN)
+}
+
+async fn asset_js_docs_id() -> impl IntoResponse {
+    js_asset(JS_DOCS_ID)
+}
+
+async fn asset_js_docs() -> impl IntoResponse {
+    js_asset(JS_DOCS)
 }
 
 async fn asset_js_bindings() -> impl IntoResponse {
@@ -4632,5 +4650,68 @@ mod tests {
                 .control
                 .reclaim_live_workspaces_cache(PressureLevel::Contention, 20_100)
         );
+    }
+
+    #[tokio::test]
+    async fn f37_dashboard_documentation_assets_and_i18n_served() {
+        let state = test_state(None);
+        let app = router(state);
+
+        let html_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header(header::HOST, "127.0.0.1:8787")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(html_res.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            html_res
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(html.contains(r#"data-nav="docs""#));
+        assert!(html.contains(r#"id="page-docs""#));
+        assert!(html.contains(r#"/assets/js/docs-en.js"#));
+        assert!(html.contains(r#"/assets/js/docs-id.js"#));
+        assert!(html.contains(r#"/assets/js/docs.js"#));
+
+        for (uri, needle) in [
+            ("/assets/js/docs-en.js", "getting-started"),
+            ("/assets/js/docs-id.js", "getting-started"),
+            ("/assets/js/docs.js", "openDocsRoute"),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header(header::HOST, "127.0.0.1:8787")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "asset {uri} failed");
+            assert_eq!(
+                res.headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("application/javascript; charset=utf-8")
+            );
+            let body =
+                String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec())
+                    .unwrap();
+            assert!(body.contains(needle), "asset {uri} missing {needle}");
+        }
     }
 }

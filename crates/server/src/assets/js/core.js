@@ -110,6 +110,10 @@ const ICONS = {
     ["rect", { x: "3", y: "3", width: "18", height: "18", rx: "2" }],
     ["line", { x1: "9", y1: "3", x2: "9", y2: "21" }],
   ],
+  "book-open": [
+    ["path", { d: "M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z" }],
+    ["path", { d: "M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z" }],
+  ],
 };
 
 function makeIcon(name) {
@@ -298,14 +302,17 @@ function setHash(hash) {
 
 function navigate(page, updateHash = true) {
   currentPage = page;
-  for (const p of ["workspaces", "proxy-hub", "proxy-detail", "ws-detail", "observability", "settings"]) {
-    $(`page-${p}`).hidden = p !== page;
+  for (const p of ["workspaces", "proxy-hub", "proxy-detail", "ws-detail", "observability", "settings", "docs"]) {
+    const el = $(`page-${p}`);
+    if (el) el.hidden = p !== page;
   }
+  const mainArea = document.querySelector(".main-area");
+  if (mainArea) mainArea.classList.toggle("is-docs-wide", page === "docs");
   const activeNav = page === "ws-detail" ? "workspaces" : (page === "proxy-detail" ? "proxy-hub" : page);
   for (const btn of document.querySelectorAll("[data-nav]")) {
     btn.classList.toggle("is-active", btn.getAttribute("data-nav") === activeNav);
   }
-  if (updateHash && page !== "ws-detail" && page !== "proxy-detail") {
+  if (updateHash && page !== "ws-detail" && page !== "proxy-detail" && page !== "docs") {
     setHash(`#${page}`);
   }
 }
@@ -362,6 +369,10 @@ async function applyHashRoute() {
   if (h === "#observability") {
     navigate("observability", false);
     await refreshAudit();
+    return;
+  }
+  if (h === "#docs" || h.startsWith("#docs/")) {
+    openDocsRoute(h, false);
     return;
   }
   if (h === "#settings") {

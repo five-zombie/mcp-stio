@@ -148,6 +148,10 @@
             <span class="nav-text">Observability</span>
             <span id="nav-live-dot" class="dot dot-idle"></span>
           </button>
+          <button type="button" class="nav-item" data-nav="docs" title="Documentation">
+            <span class="ico" data-icon="book-open"></span>
+            <span class="nav-text">Documentation</span>
+          </button>
           <button type="button" class="nav-item" data-nav="settings" title="Global Settings">
             <span class="ico" data-icon="sliders"></span>
             <span class="nav-text">Global Settings</span>
@@ -2377,6 +2381,63 @@
           </article>
         </div>
       </section>
+
+      <!-- ==================== PAGE: DOCUMENTATION BLOG ==================== -->
+      <section id="page-docs" class="page" hidden>
+        <header class="page-head">
+          <div>
+            <h1 id="docs-page-title">Documentation</h1>
+            <p id="docs-page-subtitle" class="muted">In-depth architecture guides, security boundaries, and operational playbooks for MCP Studio.</p>
+          </div>
+          <div class="docs-lang-bar" role="group" aria-label="Documentation language">
+            <span class="ico" data-icon="globe"></span>
+            <span id="docs-lang-label" class="muted xs">Language</span>
+            <div id="docs-lang-switch" class="docs-lang-switch">
+              <button type="button" class="docs-lang-btn is-active" data-docs-lang="en" aria-pressed="true">EN</button>
+              <button type="button" class="docs-lang-btn" data-docs-lang="id" aria-pressed="false">ID</button>
+            </div>
+          </div>
+        </header>
+
+        <div class="docs-layout">
+          <aside class="docs-sidebar-col card">
+            <input id="docs-search" type="search" placeholder="Search articles, commands, APIs..." autocomplete="off">
+            <div id="docs-categories" class="docs-cat-list"></div>
+            <nav id="docs-nav-list" class="docs-nav-list" aria-label="Documentation chapters"></nav>
+          </aside>
+
+          <div id="docs-article-col" class="docs-article-col">
+            <div id="docs-empty" class="card empty-state" hidden>
+              <span class="empty-ico" data-icon="book-open"></span>
+              <h3 id="docs-empty-title">No matching articles</h3>
+              <p id="docs-empty-desc" class="muted">Try clearing the search query or switching back to All Topics.</p>
+              <button id="btn-docs-reset-filters" type="button" class="btn btn-secondary btn-sm">Reset Filters</button>
+            </div>
+
+            <article id="docs-article-card" class="card docs-blog-card">
+              <header class="docs-article-head">
+                <div class="docs-meta-row">
+                  <span id="docs-art-category" class="badge badge-accent">Getting Started</span>
+                  <span id="docs-art-readtime" class="badge badge-slate">6 min read</span>
+                  <span id="docs-art-updated" class="muted xs">Updated 2026-12-15</span>
+                </div>
+                <h1 id="docs-art-title" class="docs-blog-title"></h1>
+                <p id="docs-art-lead" class="docs-blog-lead"></p>
+                <div id="docs-art-tags" class="docs-tags-row"></div>
+              </header>
+
+              <nav class="docs-toc-strip" aria-label="On this page">
+                <span id="docs-toc-title" class="docs-toc-title">On this page</span>
+                <ul id="docs-toc-list" class="docs-toc-list"></ul>
+              </nav>
+
+              <div id="docs-article-body" class="docs-blog-body"></div>
+
+              <nav id="docs-prev-next" class="docs-pager-grid" aria-label="Article navigation"></nav>
+            </article>
+          </div>
+        </div>
+      </section>
     </main>
   </div>
 
@@ -2562,6 +2623,9 @@
   <script src="/assets/js/workspace.js"></script>
   <script src="/assets/js/commands.js"></script>
   <script src="/assets/js/tickets.js"></script>
+  <script src="/assets/js/docs-en.js"></script>
+  <script src="/assets/js/docs-id.js"></script>
+  <script src="/assets/js/docs.js"></script>
   <script src="/assets/js/bindings.js"></script>
   <script src="/assets/app.js"></script>
 </body>

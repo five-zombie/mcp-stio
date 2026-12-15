@@ -37,11 +37,30 @@ function bind() {
       if (target === "workspaces") await refreshWorkspaces();
       if (target === "proxy-hub") await loadProxyHub();
       if (target === "observability") await refreshAudit();
+      if (target === "docs") {
+        openDocsRoute(window.location.hash.startsWith("#docs") ? window.location.hash : "#docs", true);
+      }
       if (target === "settings") {
         await Promise.all([refreshSessions(), refreshSettings(), refreshMfaStatus(), loadGlobalCfSettings()]);
       }
     });
   }
+
+  // Documentation blog search, i18n switcher, and filter reset
+  $("docs-search")?.addEventListener("input", (e) => {
+    docsSearchQuery = e.target.value || "";
+    renderDocumentationPage(false);
+  });
+  for (const btn of document.querySelectorAll("[data-docs-lang]")) {
+    btn.addEventListener("click", () => {
+      setDocsLanguage(btn.getAttribute("data-docs-lang"), true);
+    });
+  }
+  $("btn-docs-reset-filters")?.addEventListener("click", () => {
+    docsSearchQuery = "";
+    docsSelectedCategory = "";
+    renderDocumentationPage(false);
+  });
 
   // Workspace tabs
   for (const btn of document.querySelectorAll("[data-tab]")) {
