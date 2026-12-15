@@ -817,7 +817,26 @@ function bind() {
       e.preventDefault();
       closeFolderPicker();
     }
+    if (e.key === "Escape" && $("modal-connect-client") && !$("modal-connect-client").hidden) {
+      e.preventDefault();
+      closeConnectClientDrawer();
+    }
   });
+
+  // Connect MCP Client drawer bindings (F31 / T-31.2)
+  $("ws-btn-connect-client")?.addEventListener("click", () => {
+    if (currentWs) openConnectClientDrawer("workspace", currentWs.id);
+  });
+  $("px-btn-connect-client")?.addEventListener("click", () => {
+    if (currentProxy) openConnectClientDrawer("proxy", currentProxy.id);
+  });
+  $("btn-close-connect-client")?.addEventListener("click", closeConnectClientDrawer);
+  $("btn-done-connect-client")?.addEventListener("click", closeConnectClientDrawer);
+  $("connect-client-target")?.addEventListener("change", renderConnectClientDrawer);
+  $("connect-client-route")?.addEventListener("change", renderConnectClientDrawer);
+  $("connect-client-transport")?.addEventListener("change", renderConnectClientDrawer);
+  $("btn-copy-client-snippet")?.addEventListener("click", copyConnectClientSnippet);
+  $("btn-connect-client-mint")?.addEventListener("click", mintConnectClientToken);
 
   // Workspace hero Listen / Restart / Stop
   $("ws-btn-start").addEventListener("click", () => currentWs && doWorkspaceAction(currentWs.id, currentWs.slug, "start"));

@@ -675,6 +675,10 @@ pub fn router(state: SharedState) -> Router {
                 .delete(crate::proxy_hub_api::proxies_delete),
         )
         .route(
+            "/api/v1/proxies/{id}/client-config",
+            get(crate::proxy_hub_api::proxy_client_config),
+        )
+        .route(
             "/api/v1/proxies/{id}/actions/start",
             post(crate::proxy_hub_api::proxies_start),
         )
@@ -827,6 +831,10 @@ pub fn router(state: SharedState) -> Router {
         )
         .route("/api/v1/workspaces/{id}/diagnostics", post(ws_diagnostics))
         .route("/api/v1/workspaces/{id}/snippets", get(ws_snippets))
+        .route(
+            "/api/v1/workspaces/{id}/client-config",
+            get(ws_client_config),
+        )
         // F23 (T-23.4 / D41) — Project Profile & Constitution (.knowledges/project-profile.md)
         .route(
             "/api/v1/workspaces/{id}/profile",
@@ -4717,5 +4725,128 @@ mod tests {
                     .unwrap();
             assert!(body.contains(needle), "asset {uri} missing {needle}");
         }
+    }
+
+    #[tokio::test]
+    async fn f31_workspace_client_config_metadata_never_leaks_tokens_and_resolves_routes() {
+        let state = test_state(Some("tok-f31-ws"));
+        let app = router(state.clone());
+        let (cookie, csrf) = setup_operator(&app, "tok-f31-ws").await;
+
+        // Unauthenticated requests are rejected with 401
+        let unauth = app
+            .clone()
+            .oneshot(req(
+                Method::GET,
+                &format!("/api/v1/workspaces/{}/client-config", ws_id()),
+                None,
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Mint an API token whose plaintext must never appear in GET /client-config
+        let create_tok = app
+            .clone()
+            .oneshot(req(
+                Method::POST,
+                &format!("/api/v1/workspaces/{}/tokens", ws_id()),
+                Some(&cookie),
+                Some(&csrf),
+                Some(json!({
+                    "name": "f31-secret-check",
+                    "scopes": ["tools:read", "virtual:write"]
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(create_tok.status(), StatusCode::CREATED);
+        let (_, tok_j) = cookie_and_json(create_tok).await;
+        let plaintext = tok_j["data"]["token"].as_str().unwrap().to_string();
+        assert!(plaintext.starts_with("mcs_"));
+
+        // Configure runtime actual_port (simulating port fallback) + primary & alias public domains
+        {
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            mcp_studio_storage::workspaces::upsert_runtime(
+                conn.conn(),
+                &mcp_studio_storage::workspaces::WorkspaceRuntime {
+                    workspace_id: ws_id().to_string(),
+                    status: "running".to_string(),
+                    actual_port: Some(19876),
+                    pid: None,
+                    started_at: Some(now_ms()),
+                    last_error: None,
+                    updated_at: now_ms(),
+                },
+            )
+            .unwrap();
+            mcp_studio_storage::tunnels::add_domain(
+                conn.conn(),
+                ws_id(),
+                "ws-primary.example.test",
+                None,
+                true,
+                now_ms(),
+            )
+            .unwrap();
+            mcp_studio_storage::tunnels::add_domain(
+                conn.conn(),
+                ws_id(),
+                "ws-alias.example.test",
+                None,
+                false,
+                now_ms(),
+            )
+            .unwrap();
+        }
+
+        let res = app
+            .clone()
+            .oneshot(req(
+                Method::GET,
+                &format!("/api/v1/workspaces/{}/client-config", ws_id()),
+                Some(&cookie),
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let (_, cfg_j) = cookie_and_json(res).await;
+        let dumped = cfg_j.to_string();
+        assert!(
+            !dumped.contains(&plaintext),
+            "stored plaintext token must never be leaked by /client-config"
+        );
+        assert_eq!(cfg_j["data"]["target_type"], "workspace");
+        assert_eq!(cfg_j["data"]["effective_port"], 19876);
+        let expected_local_base = format!("http://{}:19876", mcp_studio_core::DEFAULT_BIND_HOST);
+        assert_eq!(
+            cfg_j["data"]["local"]["streamable_url"],
+            format!("{expected_local_base}/mcp")
+        );
+        assert_eq!(
+            cfg_j["data"]["local"]["sse_url"],
+            format!("{expected_local_base}/sse")
+        );
+        assert_eq!(
+            cfg_j["data"]["public"]["streamable_url"],
+            "https://ws-primary.example.test/mcp"
+        );
+        assert_eq!(
+            cfg_j["data"]["public"]["all_base_urls"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            cfg_j["data"]["auth"]["token_placeholder"],
+            "<PASTE_YOUR_MCS_TOKEN>"
+        );
+        assert_eq!(cfg_j["data"]["auth"]["active_token_count"], 1);
     }
 }

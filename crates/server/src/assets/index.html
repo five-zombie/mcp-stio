@@ -281,6 +281,10 @@
             </div>
           </div>
           <div class="ws-hero-actions">
+            <button id="px-btn-connect-client" type="button" class="btn btn-secondary">
+              <span class="ico" data-icon="plug"></span>
+              <span>Connect Client</span>
+            </button>
             <button id="px-btn-start" type="button" class="btn btn-emerald">
               <span class="ico" data-icon="play"></span>
               <span>Listen</span>
@@ -983,6 +987,10 @@
             </div>
           </div>
           <div class="ws-hero-actions">
+            <button id="ws-btn-connect-client" type="button" class="btn btn-secondary">
+              <span class="ico" data-icon="plug"></span>
+              <span>Connect Client</span>
+            </button>
             <button id="ws-btn-start" type="button" class="btn btn-emerald">
               <span class="ico" data-icon="play"></span>
               <span>Listen</span>
@@ -2594,6 +2602,92 @@
           </button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- ======================================= MODAL: CONNECT MCP CLIENT -->
+  <div id="modal-connect-client" class="modal-backdrop" hidden>
+    <div class="modal-card modal-lg" role="dialog" aria-modal="true" aria-labelledby="modal-connect-client-title">
+      <div class="modal-head">
+        <div>
+          <h2 id="modal-connect-client-title">Connect MCP Client</h2>
+          <p id="connect-client-subtitle" class="muted xs">Copy ready-to-use client configuration for local loopback or public tunnel access.</p>
+        </div>
+        <button id="btn-close-connect-client" type="button" class="btn btn-ghost btn-icon" aria-label="Close">
+          <span class="ico" data-icon="x"></span>
+        </button>
+      </div>
+
+      <div id="connect-client-badges" class="meta-row xs"></div>
+
+      <div class="form-row-3">
+        <label class="field">
+          <span>Client Target</span>
+          <select id="connect-client-target">
+            <option value="mcp-servers">mcpServers JSON (agy / Cursor / Claude Desktop)</option>
+            <option value="opencode">OpenCode (opencode.json)</option>
+            <option value="claude-cli">Claude CLI (claude mcp add)</option>
+            <option value="http-headers">Raw HTTP URL &amp; Headers</option>
+            <option value="oauth-web">Gemini Web / OAuth 2.1 URL</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Route / Path</span>
+          <select id="connect-client-route">
+            <option value="local">Local Loopback</option>
+            <option value="public">Public Tunnel</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Transport</span>
+          <select id="connect-client-transport">
+            <option value="streamable">Streamable HTTP (/mcp)</option>
+            <option value="sse">HTTP + SSE (/sse)</option>
+          </select>
+        </label>
+      </div>
+
+      <p id="connect-client-route-note" class="muted xs"></p>
+
+      <div class="docs-code-block connect-client-code-wrap">
+        <div class="docs-code-head">
+          <span id="connect-client-lang-tag" class="docs-code-lang">JSON</span>
+          <button id="btn-copy-client-snippet" type="button" class="btn btn-primary btn-xs">
+            <span class="ico" data-icon="copy"></span>
+            <span id="btn-copy-client-snippet-label">Copy Config</span>
+          </button>
+        </div>
+        <pre><code id="connect-client-snippet"></code></pre>
+      </div>
+
+      <div id="connect-client-mint-box" class="probe-box">
+        <div class="probe-head">
+          <div>
+            <strong class="xs">Optional: Mint New Show-Once Bearer Token (<code>mcs_*</code>)</strong>
+            <p class="muted xs">Existing tokens remain write-only. Generate a fresh token here to inject it into the snippet above for this session.</p>
+          </div>
+        </div>
+        <div class="form-row">
+          <label id="connect-client-scope-wrap" class="field">
+            <span>Scope Preset</span>
+            <select id="connect-client-scope-preset">
+              <option value="standard">Standard Coding (tools:read, virtual:write, tickets:read/write)</option>
+              <option value="readonly">Read-Only Inspection (tools:read, tickets:read, knowledges:read)</option>
+              <option value="fulldev">Full Dev + Jobs &amp; Git (includes knowledges:write, tools:job, git:read/write)</option>
+            </select>
+          </label>
+          <div class="form-actions">
+            <button id="btn-connect-client-mint" type="button" class="btn btn-secondary">
+              <span class="ico" data-icon="key"></span>
+              <span>Generate &amp; Fill Token</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="modal-foot">
+        <button id="btn-done-connect-client" type="button" class="btn btn-ghost">Close</button>
+      </div>
     </div>
   </div>
 

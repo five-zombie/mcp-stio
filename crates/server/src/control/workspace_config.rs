@@ -1354,3 +1354,110 @@ pub(super) async fn ws_snippets(
     }))
     .into_response())
 }
+
+/// `GET /api/v1/workspaces/{id}/client-config` — metadata for the One-Click MCP Client Onboarding drawer.
+/// Never loads or returns stored plaintext API tokens or secrets.
+pub(super) async fn ws_client_config(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    session_from(&state, &headers, now)?;
+    let ws = workspace_or_404(&state, &id)?;
+
+    let (rt_port, active_public_urls, auth_methods, oauth_cfg, active_token_count) = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let rt_p = ws_repo::get_runtime(conn.conn(), &ws.id)
+            .ok()
+            .flatten()
+            .and_then(|r| r.actual_port);
+        let pub_urls = mcp_studio_storage::tunnels::list_active_public_urls(conn.conn(), &ws.id)
+            .unwrap_or_default();
+        let methods = token_repo::list_auth_methods(conn.conn(), &ws.id)
+            .map_err(|e| map_auth_err(&state, &e))?;
+        let oauth = token_repo::get_oauth_config(conn.conn(), &ws.id)
+            .map_err(|e| map_auth_err(&state, &e))?;
+        let tok_count = token_repo::list_tokens(conn.conn(), &ws.id)
+            .map_err(|e| map_auth_err(&state, &e))?
+            .into_iter()
+            .filter(|t| t.revoked_at.is_none())
+            .count();
+        (rt_p, pub_urls, methods, oauth, tok_count)
+    };
+
+    let live_port = state.control.supervisor.actual_port(&ws.id);
+    let listener_running = live_port.is_some();
+    let effective_port = live_port.map(i64::from).or(rt_port).or(ws.preferred_port);
+    let host_disp = super::host_bracket(&ws.host);
+    let local_base = match effective_port {
+        Some(p) => format!("http://{host_disp}:{p}"),
+        None => format!("http://{host_disp}"),
+    };
+
+    let normalized_public_urls: Vec<String> = active_public_urls
+        .into_iter()
+        .map(|u| u.trim().trim_end_matches('/').to_string())
+        .filter(|u| !u.is_empty())
+        .collect();
+    let public_obj = normalized_public_urls.first().map(|primary| {
+        json!({
+            "base_url": primary,
+            "streamable_url": format!("{primary}/mcp"),
+            "sse_url": format!("{primary}/sse"),
+            "all_base_urls": normalized_public_urls,
+        })
+    });
+
+    let oauth_info = oauth_cfg.as_ref().map(|cfg| {
+        let issuer = cfg.issuer.trim().trim_end_matches('/').to_string();
+        json!({
+            "issuer": issuer,
+            "authorization_server_metadata": format!("{issuer}/.well-known/oauth-authorization-server"),
+            "protected_resource_metadata": format!("{issuer}/.well-known/oauth-protected-resource"),
+            "client_id": cfg.client_id,
+            "scopes": cfg.scopes,
+        })
+    });
+
+    Ok(Json(json!({
+        "data": {
+            "target_type": "workspace",
+            "id": ws.id,
+            "slug": ws.slug,
+            "title": ws.title,
+            "listener_running": listener_running,
+            "effective_port": effective_port,
+            "local": {
+                "base_url": local_base,
+                "streamable_url": format!("{local_base}/mcp"),
+                "sse_url": format!("{local_base}/sse"),
+            },
+            "public": public_obj,
+            "auth": {
+                "summary_mode": ws.auth_mode,
+                "methods": auth_methods,
+                "active_token_count": active_token_count,
+                "token_placeholder": "<PASTE_YOUR_MCS_TOKEN>",
+                "oauth": oauth_info,
+            },
+            "transports": {
+                "streamable": {
+                    "transport": "streamable-http",
+                    "path": "/mcp",
+                    "headers": {
+                        "Accept": "application/json, text/event-stream"
+                    }
+                },
+                "sse": {
+                    "transport": "sse",
+                    "path": "/sse",
+                    "headers": {
+                        "Accept": "text/event-stream"
+                    }
+                }
+            }
+        }
+    }))
+    .into_response())
+}

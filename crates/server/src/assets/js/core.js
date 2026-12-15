@@ -295,6 +295,334 @@ let workspaceDetectedStack = null;
 let folderRestricted = false;
 let folderCreating = false;
 
+// Connect MCP Client drawer state (F31 / T-31.2)
+let connectClientState = null;
+let connectClientEphemeralToken = "";
+let connectClientMinting = false;
+
+function closeConnectClientDrawer() {
+  const modal = $("modal-connect-client");
+  if (modal) modal.hidden = true;
+  connectClientState = null;
+  connectClientEphemeralToken = "";
+  connectClientMinting = false;
+}
+
+function connectClientAppliesToContext(methods, routeKind) {
+  const enabled = Array.isArray(methods) ? methods.filter((m) => m && m.enabled) : [];
+  if (!enabled.length) return [];
+  const wanted = routeKind === "public" ? "public_only" : "local_only";
+  return enabled.filter((m) => m.applies_to === "all" || m.applies_to === wanted);
+}
+
+function renderConnectClientDrawer() {
+  const cfg = connectClientState;
+  if (!cfg) return;
+
+  const targetSel = $("connect-client-target");
+  const routeSel = $("connect-client-route");
+  const transportSel = $("connect-client-transport");
+  const badgesEl = $("connect-client-badges");
+  const noteEl = $("connect-client-route-note");
+  const langTag = $("connect-client-lang-tag");
+  const snippetEl = $("connect-client-snippet");
+  const mintBox = $("connect-client-mint-box");
+  const scopeWrap = $("connect-client-scope-wrap");
+  if (!targetSel || !routeSel || !transportSel || !snippetEl) return;
+
+  const hasPublic = Boolean(cfg.public && cfg.public.base_url);
+  const publicOpt = routeSel.querySelector('option[value="public"]');
+  if (publicOpt) {
+    publicOpt.disabled = !hasPublic;
+    publicOpt.textContent = hasPublic
+      ? `Public Tunnel (${cfg.public.base_url})`
+      : "Public Tunnel (not configured)";
+  }
+  if (!hasPublic && routeSel.value === "public") {
+    routeSel.value = "local";
+  }
+
+  const routeKind = routeSel.value === "public" && hasPublic ? "public" : "local";
+  const transportKind = transportSel.value === "sse" ? "sse" : "streamable";
+  const targetKind = targetSel.value || "mcp-servers";
+
+  const endpointObj = routeKind === "public" ? cfg.public : cfg.local;
+  const endpointUrl =
+    transportKind === "sse" ? endpointObj.sse_url : endpointObj.streamable_url;
+
+  const authInfo = cfg.auth || {};
+  const activeMethods = connectClientAppliesToContext(authInfo.methods, routeKind);
+  const methodNames = activeMethods.map((m) => m.method);
+  const hasBearer = methodNames.includes("bearer");
+  const hasOAuth = methodNames.includes("oauth");
+  const isNoAuth =
+    methodNames.length === 1 && (methodNames[0] === "none" || methodNames[0] === "passthrough");
+
+  if (badgesEl) {
+    badgesEl.textContent = "";
+    const statusBadge = document.createElement("span");
+    statusBadge.className = cfg.listener_running ? "badge badge-emerald" : "badge badge-amber";
+    statusBadge.textContent = cfg.listener_running
+      ? `Listener running (port ${cfg.effective_port || "auto"})`
+      : "Listener stopped";
+    badgesEl.appendChild(statusBadge);
+
+    const authBadge = document.createElement("span");
+    authBadge.className = "badge badge-slate";
+    authBadge.textContent = methodNames.length
+      ? `Auth (${routeKind}): ${methodNames.join(" + ")}`
+      : `Auth (${routeKind}): ${authInfo.summary_mode || "none"}`;
+    badgesEl.appendChild(authBadge);
+
+    if (hasBearer) {
+      const tokBadge = document.createElement("span");
+      tokBadge.className = connectClientEphemeralToken ? "badge badge-emerald" : "badge badge-sky";
+      tokBadge.textContent = connectClientEphemeralToken
+        ? "Using newly minted token (session-only)"
+        : `${authInfo.active_token_count || 0} active token(s)`;
+      badgesEl.appendChild(tokBadge);
+    }
+  }
+
+  if (mintBox) {
+    mintBox.hidden = !hasBearer;
+  }
+  if (scopeWrap) {
+    scopeWrap.hidden = cfg.target_type !== "workspace";
+  }
+
+  if (noteEl) {
+    const notes = [];
+    if (!cfg.listener_running && routeKind === "local") {
+      notes.push("Start the listener first so the local port is active.");
+    }
+    if (transportKind === "sse") {
+      notes.push("SSE endpoint (/sse) uses legacy HTTP+SSE transport; Streamable HTTP (/mcp) is recommended for modern MCP clients.");
+    }
+    if (routeKind === "public" && !hasOAuth && !hasBearer && cfg.target_type === "workspace") {
+      notes.push("Enable Bearer or OAuth 2.1 in Access & Network before connecting over a public tunnel.");
+    }
+    noteEl.textContent = notes.join(" ");
+  }
+
+  const placeholder = authInfo.token_placeholder || "<PASTE_YOUR_MCS_TOKEN>";
+  const bearerValue = connectClientEphemeralToken || placeholder;
+  const includeAuthHeader = hasBearer || (!isNoAuth && !hasOAuth);
+  const serverKey = cfg.slug || "mcp-studio";
+
+  let langLabel = "JSON";
+  let snippetText = "";
+
+  if (targetKind === "oauth-web") {
+    langLabel = "OAUTH 2.1";
+    const oauthMeta = authInfo.oauth || null;
+    const lines = [
+      `MCP Server URL: ${endpointUrl}`,
+      `Transport: ${transportKind === "sse" ? "HTTP+SSE (/sse)" : "Streamable HTTP (/mcp)"}`,
+    ];
+    if (oauthMeta) {
+      lines.push(`OAuth Issuer: ${oauthMeta.issuer}`);
+      lines.push(`AS Metadata: ${oauthMeta.authorization_server_metadata}`);
+      lines.push(`PRM Metadata: ${oauthMeta.protected_resource_metadata}`);
+      if (oauthMeta.client_id) {
+        lines.push(`Client ID: ${oauthMeta.client_id}`);
+      } else {
+        lines.push("Client Registration: Dynamic Client Registration (RFC 7591 DCR)");
+      }
+    } else if (hasOAuth) {
+      lines.push("OAuth 2.1: Enabled (save OAuth settings in Security/Auth tab to resolve metadata URLs)");
+    } else {
+      lines.push("Note: OAuth 2.1 is not enabled on this route yet. Enable OAuth 2.1 for cloud web connectors such as Gemini Web.");
+    }
+    snippetText = lines.join(String.fromCharCode(10));
+  } else if (targetKind === "opencode") {
+    langLabel = "JSON (opencode.json)";
+    const entry = {
+      type: "remote",
+      url: endpointUrl,
+      enabled: true,
+    };
+    if (includeAuthHeader) {
+      entry.headers = { Authorization: `Bearer ${bearerValue}` };
+    }
+    snippetText = JSON.stringify(
+      {
+        $schema: "https://opencode.ai/config.json",
+        mcp: {
+          [serverKey]: entry,
+        },
+      },
+      null,
+      2,
+    );
+  } else if (targetKind === "claude-cli") {
+    langLabel = "SHELL (CLI)";
+    const trFlag = transportKind === "sse" ? "sse" : "http";
+    if (includeAuthHeader) {
+      snippetText = `claude mcp add --transport ${trFlag} ${serverKey} ${endpointUrl} --header "Authorization: Bearer ${bearerValue}"`;
+    } else {
+      snippetText = `claude mcp add --transport ${trFlag} ${serverKey} ${endpointUrl}`;
+    }
+  } else if (targetKind === "http-headers") {
+    langLabel = "HTTP";
+    const hdrs =
+      transportKind === "sse"
+        ? ["Accept: text/event-stream"]
+        : ["Content-Type: application/json", "Accept: application/json, text/event-stream"];
+    if (includeAuthHeader) {
+      hdrs.push(`Authorization: Bearer ${bearerValue}`);
+    }
+    snippetText = [`URL: ${endpointUrl}`, ...hdrs].join(String.fromCharCode(10));
+  } else {
+    langLabel = "JSON (mcpServers)";
+    const serverEntry =
+      transportKind === "sse"
+        ? { url: endpointUrl }
+        : { serverUrl: endpointUrl, url: endpointUrl };
+    if (includeAuthHeader) {
+      serverEntry.headers = { Authorization: `Bearer ${bearerValue}` };
+    }
+    snippetText = JSON.stringify({ mcpServers: { [serverKey]: serverEntry } }, null, 2);
+  }
+
+  if (langTag) langTag.textContent = langLabel;
+  snippetEl.textContent = snippetText;
+}
+
+async function openConnectClientDrawer(kind, targetId) {
+  if (!targetId) return;
+  const modal = $("modal-connect-client");
+  const titleEl = $("modal-connect-client-title");
+  const subEl = $("connect-client-subtitle");
+  if (!modal) return;
+
+  connectClientEphemeralToken = "";
+  connectClientMinting = false;
+  const endpoint =
+    kind === "proxy"
+      ? `/api/v1/proxies/${encodeURIComponent(targetId)}/client-config`
+      : `/api/v1/workspaces/${encodeURIComponent(targetId)}/client-config`;
+
+  const res = await api.get(endpoint);
+  if (!res.ok || !res.data || !res.data.data) {
+    toast(errMsg(res.data, "Failed to load client configuration"), false);
+    return;
+  }
+
+  connectClientState = res.data.data;
+  if (titleEl) {
+    titleEl.textContent = `Connect Client — ${connectClientState.title || connectClientState.slug}`;
+  }
+  if (subEl) {
+    subEl.textContent =
+      kind === "proxy"
+        ? "Transparent proxy endpoints and edge auth snippets (stored tokens remain write-only)."
+        : "Workspace MCP endpoints and auth snippets (stored tokens remain write-only).";
+  }
+
+  const routeSel = $("connect-client-route");
+  const targetSel = $("connect-client-target");
+  const transportSel = $("connect-client-transport");
+  if (transportSel) transportSel.value = "streamable";
+  if (routeSel) {
+    routeSel.value = connectClientState.public ? "public" : "local";
+  }
+  if (targetSel) {
+    const methods = (connectClientState.auth && connectClientState.auth.methods) || [];
+    const hasOAuth = methods.some((m) => m && m.enabled && m.method === "oauth");
+    const hasBearer = methods.some((m) => m && m.enabled && m.method === "bearer");
+    if (hasOAuth && !hasBearer && connectClientState.public) {
+      targetSel.value = "oauth-web";
+    } else {
+      targetSel.value = "mcp-servers";
+    }
+  }
+
+  renderConnectClientDrawer();
+  modal.hidden = false;
+}
+
+async function mintConnectClientToken() {
+  const cfg = connectClientState;
+  if (!cfg || connectClientMinting) return;
+  const btn = $("btn-connect-client-mint");
+  connectClientMinting = true;
+  if (btn) btn.disabled = true;
+
+  let res;
+  if (cfg.target_type === "proxy") {
+    res = await api.post(
+      `/api/v1/proxies/${encodeURIComponent(cfg.id)}/tokens`,
+      {},
+      api.csrf,
+    );
+  } else {
+    const preset = $("connect-client-scope-preset")?.value || "standard";
+    let scopes = ["tools:read", "virtual:write", "tickets:read", "tickets:write"];
+    if (preset === "readonly") {
+      scopes = ["tools:read", "tickets:read", "knowledges:read"];
+    } else if (preset === "fulldev") {
+      scopes = [
+        "tools:read",
+        "virtual:write",
+        "tickets:read",
+        "tickets:write",
+        "knowledges:read",
+        "knowledges:write",
+        "tools:job",
+        "git:read",
+        "git:write",
+      ];
+    }
+    res = await api.post(
+      `/api/v1/workspaces/${encodeURIComponent(cfg.id)}/tokens`,
+      { name: "connect-client-drawer", scopes },
+      api.csrf,
+    );
+  }
+
+  connectClientMinting = false;
+  if (btn) btn.disabled = false;
+
+  const minted =
+    res.ok && res.data
+      ? (res.data.data && res.data.data.token) || res.data.plaintext || ""
+      : "";
+  if (!minted) {
+    toast(errMsg(res.data, "Failed to generate token"), false);
+    return;
+  }
+
+  connectClientEphemeralToken = minted;
+  if (cfg.auth) {
+    cfg.auth.active_token_count = (Number(cfg.auth.active_token_count) || 0) + 1;
+  }
+  renderConnectClientDrawer();
+  toast("New show-once token generated and filled into snippet", true);
+
+  if (cfg.target_type === "proxy" && typeof loadProxyTokens === "function") {
+    await loadProxyTokens(cfg.id);
+  } else if (cfg.target_type === "workspace" && typeof loadTokens === "function") {
+    await loadTokens();
+  }
+}
+
+async function copyConnectClientSnippet() {
+  const text = $("connect-client-snippet")?.textContent || "";
+  const lbl = $("btn-copy-client-snippet-label");
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    if (lbl) lbl.textContent = "Copied";
+    toast("Client configuration copied", true);
+    setTimeout(() => {
+      if (lbl) lbl.textContent = "Copy Config";
+    }, 1800);
+  } catch {
+    toast("Clipboard unavailable", false);
+  }
+}
+
 // ---------------------------------------------------------------- navigation & hash routing
 
 function setHash(hash) {
