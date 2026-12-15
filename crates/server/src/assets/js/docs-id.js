@@ -325,22 +325,31 @@ window.MCP_STUDIO_DOCS_I18N.id = {
         },
         {
           id: "session-init-and-rotation",
-          heading: "Langkah 3 — Inisiasi Sesi & Rotasi (`mcp-stio.config.yaml`)",
+          heading: "Langkah 3 — Inisiasi Sesi & Rotasi (`mcp-stio.config.yaml` & `AGENTS.md`)",
           blocks: [
             {
               type: "p",
-              text: "Kembali ke AI agent dan minta agen melakukan inisiasi sesi (`workflow.status`). Jika Anda memakai agen lokal seperti `agy`, `opencode`, atau Claude CLI, minta agen menyimpan `session_id` hasil inisiasi ke dalam berkas **`mcp-stio.config.yaml`** agar tetap diingat lintas sesi dan mudah dirotasi:",
+              text: "Kembali ke AI agent dan minta agen melakukan inisiasi sesi (`workflow.status`). Jika Anda memakai agen lokal seperti `agy`, `opencode`, atau Claude CLI, minta agen menyimpan UUID `session_id` aktif ke dalam **`mcp-stio.config.yaml`** (serta masukkan berkas tersebut ke `.gitignore`) agar identitas sesi tetap terjaga lintas kompresi konteks dan mudah dirotasi:",
             },
             {
               type: "code",
               lang: "yaml",
-              code: "# mcp-stio.config.yaml (simpan lokal/gitignore per path agen)\nworkspace:\n  endpoint: \"http://127.0.0.1:<port_workspace>/mcp\"\n  session_id: \"sess_01j...\"\n  role: \"lead_planner\" # atau worker\nrotation:\n  reuse_while_active: true\n  rotate_on_new_agent_or_expiry: true",
+              code: "# mcp-stio.config.yaml (simpan lokal & gitignore per path worker)\nworkspace:\n  endpoint: \"http://127.0.0.1:<port_workspace>/mcp\"\n  session_id: \"550e8400-e29b-41d4-a716-446655440000\"\n  alias: \"lead-planner\" # label opsional via session.alias\n  role: \"lead_planner\" # lead_planner | worker\nrotation:\n  idle_ttl_seconds: 3600\n  rotated_at: \"2026-12-15T10:00:00Z\"\n  previous_session_ids: []",
+            },
+            {
+              type: "p",
+              text: "Tambahkan bagian kebijakan sesi MCP standar ke dalam **`AGENTS.md`** (dan referensikan pula di `GEMINI.md` / `CLAUDE.md`) agar setiap agen lokal mengikuti prosedur pembacaan dan rotasi `session_id` yang seragam:",
+            },
+            {
+              type: "code",
+              lang: "markdown",
+              code: "## Kebijakan Sesi & Rotasi MCP Studio\n\n1. **Pembacaan Saat Mulai:** Baca `workspace.session_id` dari `./mcp-stio.config.yaml` sebelum memanggil tool MCP apa pun. Kirimkan `session_id` secara eksplisit pada `workflow.status`, `ticket.*`, `buffer.*`, `plan.*`, dan `knowledge.*`.\n2. **Kapan Mempertahankan `session_id`:** Gunakan kembali `session_id` yang tersimpan antar-percakapan, setelah restart IDE, atau setelah kompresi konteks selama tiket/buffer Anda masih aktif dalam batas idle TTL UUID 1 jam.\n3. **Kapan Merotasi `session_id`:** Lakukan rotasi segera apabila (a) sesi kedaluwarsa atau mengembalikan `session_expired`, (b) terjadi pergantian peran (`lead_planner` <-> `worker`), atau (c) menjalankan worker paralel baru.\n4. **Prosedur Rotasi:**\n   - Selesaikan atau lepas pekerjaan terbuka pada sesi lama (`buffer.commit` / `ticket.release`) bila masih aktif.\n   - Buat UUID v4/v7 baru, panggil `workflow.status(session_id=\"<uuid_baru>\")` (dan `session.alias` bila perlu), pindahkan ID lama ke `rotation.previous_session_ids`, lalu perbarui `workspace.session_id` dan `rotation.rotated_at` di `mcp-stio.config.yaml`.\n   - Jika sesi hasil rotasi membutuhkan hak Lead Planner atau `knowledges:write`, delegasikan ulang pada **Dashboard -> Live & Sessions**.",
             },
             {
               type: "ul",
               items: [
-                "**Referensikan di `AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, dll.:** Pastikan berkas aturan agen proyek (`AGENTS.md`, `GEMINI.md`, `CLAUDE.md`) mereferensikan `mcp-stio.config.yaml` agar setiap agen membaca `session_id` saat mulai bekerja dan mengirimkannya pada parameter tool.",
-                "**Aturan Proses Rotasi Sesi:** Jelaskan di dalam berkas instruksi agen tersebut kapan `session_id` dipertahankan (melanjutkan tugas aktif atau setelah kompresi konteks) dan kapan harus dirotasi serta diperbarui di `mcp-stio.config.yaml` (saat TTL sesi habis, pergantian peran sesi, atau membuka worker terpisah).",
+                "**Referensikan di Seluruh Berkas Instruksi (`AGENTS.md`, `GEMINI.md`, `CLAUDE.md`):** Simpan aturan utama di `AGENTS.md` dan rujuk dari `GEMINI.md` maupun `CLAUDE.md` agar semua agen CLI/IDE membaca `mcp-stio.config.yaml` saat mulai.",
+                "**Masukkan `mcp-stio.config.yaml` ke `.gitignore`:** Karena tiap worker paralel memiliki `session_id` dan riwayat rotasi sendiri, pastikan `mcp-stio.config.yaml` diabaikan Git agar state sesi lokal tidak ikut ter-commit.",
               ],
             },
           ],

@@ -325,22 +325,31 @@ window.MCP_STUDIO_DOCS_I18N.en = {
         },
         {
           id: "session-init-and-rotation",
-          heading: "Step 3 — Session Initialization & Rotation (`mcp-stio.config.yaml`)",
+          heading: "Step 3 — Session Initialization & Rotation (`mcp-stio.config.yaml` & `AGENTS.md`)",
           blocks: [
             {
               type: "p",
-              text: "Return to your AI agent and ask it to initialize its workspace session (`workflow.status`). For local CLI and IDE agents (`agy`, `opencode`, Claude CLI, etc.), persist the returned `session_id` in **`mcp-stio.config.yaml`** so the agent retains session identity across context resets and can rotate sessions cleanly:",
+              text: "Return to your AI agent and ask it to initialize its workspace session (`workflow.status`). For local CLI and IDE agents (`agy`, `opencode`, Claude CLI, etc.), persist the active UUID `session_id` in **`mcp-stio.config.yaml`** (and add `mcp-stio.config.yaml` to `.gitignore`) so the agent retains session continuity across context compactions and can rotate sessions cleanly:",
             },
             {
               type: "code",
               lang: "yaml",
-              code: "# mcp-stio.config.yaml (keep local/gitignored per agent path)\nworkspace:\n  endpoint: \"http://127.0.0.1:<workspace_port>/mcp\"\n  session_id: \"sess_01j...\"\n  role: \"lead_planner\" # or worker\nrotation:\n  reuse_while_active: true\n  rotate_on_new_agent_or_expiry: true",
+              code: "# mcp-stio.config.yaml (keep local & gitignored per worker path)\nworkspace:\n  endpoint: \"http://127.0.0.1:<workspace_port>/mcp\"\n  session_id: \"550e8400-e29b-41d4-a716-446655440000\"\n  alias: \"lead-planner\" # optional human-readable label via session.alias\n  role: \"lead_planner\" # lead_planner | worker\nrotation:\n  idle_ttl_seconds: 3600\n  rotated_at: \"2026-12-15T10:00:00Z\"\n  previous_session_ids: []",
+            },
+            {
+              type: "p",
+              text: "Add a standard MCP session section to **`AGENTS.md`** (and mirror or link it from `GEMINI.md` / `CLAUDE.md`) so every local agent follows the exact same lookup and rotation procedure:",
+            },
+            {
+              type: "code",
+              lang: "markdown",
+              code: "## MCP Studio Session & Rotation Policy\n\n1. **Startup Lookup:** Read `workspace.session_id` from `./mcp-stio.config.yaml` before calling any MCP tool. Pass `session_id` explicitly on `workflow.status`, `ticket.*`, `buffer.*`, `plan.*`, and `knowledge.*` calls.\n2. **When to Reuse `session_id`:** Reuse the stored `session_id` across turns, after IDE restarts, or after context compaction while your claimed tickets/buffers are still active within the 1-hour UUID idle TTL.\n3. **When to Rotate `session_id`:** Rotate immediately if (a) the session expired or returned `session_expired`, (b) you are switching roles (`lead_planner` <-> `worker`), or (c) you are starting a separate parallel worker.\n4. **Rotation Procedure:**\n   - Release or commit any open work on the old session (`buffer.commit` / `ticket.release`) if still valid.\n   - Generate a fresh UUID v4/v7, call `workflow.status(session_id=\"<new_uuid>\")` (and `session.alias` if desired), append the old ID to `rotation.previous_session_ids`, and update `workspace.session_id` + `rotation.rotated_at` in `mcp-stio.config.yaml`.\n   - If the rotated session requires Lead Planner or `knowledges:write` authority, ask the operator to re-delegate it in **Dashboard -> Live & Sessions**.",
             },
             {
               type: "ul",
               items: [
-                "**Reference in Agent Instruction Files (`AGENTS.md`, `GEMINI.md`, `CLAUDE.md`):** Document `mcp-stio.config.yaml` inside your project's `AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, or equivalent agent rule files so every agent reads `session_id` on startup and passes it consistently on tool calls.",
-                "**Define Session Rotation Rules:** Specify in those instruction files when to reuse the stored `session_id` (continuing an active task or after a context compaction) versus when to rotate and overwrite `session_id` in `mcp-stio.config.yaml` (after session TTL expiry, switching agent roles, or spawning a separate worker).",
+                "**Reference Across All Instruction Files (`AGENTS.md`, `GEMINI.md`, `CLAUDE.md`):** Keep the canonical rule in `AGENTS.md` and reference it in `GEMINI.md` and `CLAUDE.md` so every CLI/IDE agent reads `mcp-stio.config.yaml` on startup.",
+                "**Keep `mcp-stio.config.yaml` Gitignored:** Because each parallel worker maintains its own `session_id` and rotation history, ignore `mcp-stio.config.yaml` in `.gitignore` so local session state is never committed.",
               ],
             },
           ],

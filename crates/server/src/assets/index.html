@@ -1035,6 +1035,22 @@
                   </button>
                 </div>
               </label>
+              <div id="ws-stack-detect-box" class="probe-box" hidden>
+                <div class="probe-head">
+                  <div class="meta-row xs">
+                    <strong class="xs">Detected Stack</strong>
+                    <span id="ws-stack-badges" class="meta-row xs"></span>
+                  </div>
+                  <div class="btn-row">
+                    <button id="btn-ws-detect-stack" type="button" class="btn btn-ghost btn-sm">
+                      <span class="ico" data-icon="refresh"></span>
+                      <span>Re-detect</span>
+                    </button>
+                    <button id="btn-ws-apply-stack" type="button" class="btn btn-secondary btn-sm" hidden>Apply Recommended Ignores &amp; Symbol Source</button>
+                  </div>
+                </div>
+                <p id="ws-stack-note" class="muted xs"></p>
+              </div>
               <div class="form-row-3">
                 <label class="field">
                   <span>Bind Host</span>
@@ -2479,6 +2495,23 @@
         </div>
         <p id="folder-create-msg" class="folder-create-msg xs" role="status" aria-live="polite" hidden></p>
       </form>
+      <div id="folder-stack-box" class="probe-box folder-stack-box" hidden>
+        <div class="probe-head">
+          <strong id="folder-stack-title" class="xs">Project Stack &amp; Bootstrap</strong>
+          <div id="folder-stack-badges" class="meta-row xs"></div>
+        </div>
+        <p id="folder-stack-summary" class="muted xs"></p>
+        <label id="folder-stack-apply-row" class="check-field xs" hidden>
+          <input id="folder-apply-stack-defaults" type="checkbox">
+          <span id="folder-apply-stack-label">Apply recommended ignored paths &amp; symbol source on Choose</span>
+        </label>
+        <div id="folder-bootstrap-row" class="btn-row" hidden>
+          <button id="btn-bootstrap-folder" type="button" class="btn btn-secondary btn-sm">
+            <span class="ico" data-icon="plus"></span>
+            <span id="btn-bootstrap-folder-label">Bootstrap Greenfield (.git + .knowledges)</span>
+          </button>
+        </div>
+      </div>
       <ul id="folder-list" class="folder-list"></ul>
       <div class="modal-foot">
         <button id="btn-cancel-folder" type="button" class="btn btn-ghost">Cancel</button>

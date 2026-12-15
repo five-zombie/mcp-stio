@@ -284,11 +284,14 @@ let wsRequestTraces = [];
 let selectedTraceId = null;
 let wsLogEntries = [];
 
-// Folder picker state
+// Folder picker & stack detection state
 let folderTargetInput = null;
 let folderCurrentPath = "";
 let folderParentPath = null;
 let folderTrustedRoot = "";
+let folderDetectedStack = null;
+let folderBootstrapping = false;
+let workspaceDetectedStack = null;
 let folderRestricted = false;
 let folderCreating = false;
 

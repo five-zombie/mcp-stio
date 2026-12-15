@@ -1318,9 +1318,175 @@ async function refreshSettings() {
 function closeFolderPicker() {
   $("modal-folder").hidden = true;
   folderCreating = false;
+  folderBootstrapping = false;
+  folderDetectedStack = null;
   setFolderCreateMsg("", false);
+  const stackBox = $("folder-stack-box");
+  if (stackBox) stackBox.hidden = true;
   const nameInput = $("folder-create-name");
   if (nameInput) nameInput.value = "";
+}
+
+function renderStackBadges(host, stack) {
+  if (!host) return;
+  host.textContent = "";
+  if (!stack) return;
+  const langs = Array.isArray(stack.languages) ? stack.languages : [];
+  for (const lang of langs) {
+    const b = document.createElement("span");
+    b.className = "badge badge-emerald";
+    b.textContent = lang;
+    host.appendChild(b);
+  }
+  if (stack.package_manager) {
+    const pm = document.createElement("span");
+    pm.className = "badge badge-sky";
+    pm.textContent = stack.package_manager;
+    host.appendChild(pm);
+  }
+  if (stack.recommended_template) {
+    const tpl = document.createElement("span");
+    tpl.className = "badge badge-slate";
+    tpl.textContent = `template: ${stack.recommended_template}`;
+    host.appendChild(tpl);
+  }
+  if (stack.recommended_lsp) {
+    const lsp = document.createElement("span");
+    lsp.className = "badge badge-slate";
+    lsp.textContent = `LSP: ${stack.recommended_lsp}`;
+    host.appendChild(lsp);
+  }
+}
+
+function hasCustomWorkspaceStackConfig() {
+  const f = $("ws-edit-form");
+  if (!f) return false;
+  const existingIgnores = f.ignored_paths
+    ? f.ignored_paths.value.split(/\r?\n|,/).map((s) => s.trim()).filter(Boolean)
+    : [];
+  const existingSym = f.symbol_source ? f.symbol_source.value : "auto";
+  return existingIgnores.length > 0 || existingSym !== "auto";
+}
+
+function applyDetectedStackToWorkspaceForm(stack, silent = false) {
+  const f = $("ws-edit-form");
+  if (!f || !stack) return;
+  const recIgnores = Array.isArray(stack.recommended_ignored_paths)
+    ? stack.recommended_ignored_paths
+    : [];
+  if (f.ignored_paths && recIgnores.length > 0) {
+    f.ignored_paths.value = recIgnores.join("\n");
+  }
+  if (f.symbol_source && stack.recommended_symbol_source) {
+    f.symbol_source.value = stack.recommended_symbol_source;
+  }
+  if (!silent) {
+    toast("Applied recommended ignored paths & symbol source (click Save Settings to persist)", true);
+  }
+}
+
+async function inspectFolderStack(dirPath) {
+  const box = $("folder-stack-box");
+  const badges = $("folder-stack-badges");
+  const summary = $("folder-stack-summary");
+  const applyRow = $("folder-stack-apply-row");
+  const applyChk = $("folder-apply-stack-defaults");
+  const bootRow = $("folder-bootstrap-row");
+  const bootBtn = $("btn-bootstrap-folder");
+  const bootLbl = $("btn-bootstrap-folder-label");
+  if (!box || !badges || !summary || !applyRow || !applyChk || !bootRow) return;
+
+  folderDetectedStack = null;
+  if (!dirPath) {
+    box.hidden = true;
+    return;
+  }
+
+  box.hidden = false;
+  badges.textContent = "";
+  const scanBadge = document.createElement("span");
+  scanBadge.className = "badge badge-slate";
+  scanBadge.textContent = "Scanning...";
+  badges.appendChild(scanBadge);
+  summary.textContent = "Inspecting project markers and stack recommendations...";
+  applyRow.hidden = true;
+  bootRow.hidden = true;
+
+  const res = await api.post("/api/v1/fs/detect-stack", { path: dirPath }, api.csrf);
+  if (folderCurrentPath !== dirPath) return;
+
+  if (!res.ok || !res.data || !res.data.data || !res.data.data.stack) {
+    badges.textContent = "";
+    summary.textContent = "Select a project folder inside a trusted root to inspect stack recommendations or bootstrap a greenfield repo.";
+    return;
+  }
+
+  const stack = res.data.data.stack;
+  folderDetectedStack = stack;
+  const langs = Array.isArray(stack.languages) ? stack.languages : [];
+  renderStackBadges(badges, stack);
+
+  if (langs.length > 0) {
+    const ignores = Array.isArray(stack.recommended_ignored_paths)
+      ? stack.recommended_ignored_paths.join(", ")
+      : "";
+    const symSrc = stack.recommended_symbol_source || "auto";
+    summary.textContent = ignores
+      ? `Recommended symbol_source: ${symSrc} · ignored_paths: ${ignores}`
+      : `Recommended symbol_source: ${symSrc}`;
+    applyRow.hidden = false;
+    applyChk.checked = !hasCustomWorkspaceStackConfig();
+    bootRow.hidden = true;
+  } else {
+    const emptyBadge = document.createElement("span");
+    emptyBadge.className = "badge badge-amber";
+    emptyBadge.textContent = "Greenfield / Empty";
+    badges.appendChild(emptyBadge);
+    summary.textContent = "No language manifests detected in this folder yet. Initialize .git and .knowledges/ (README.md, map.json) in one click:";
+    applyRow.hidden = true;
+    applyChk.checked = false;
+    bootRow.hidden = false;
+    if (bootBtn) bootBtn.disabled = folderBootstrapping;
+    if (bootLbl) {
+      bootLbl.textContent = folderBootstrapping
+        ? "Bootstrapping..."
+        : "Bootstrap Greenfield (.git + .knowledges)";
+    }
+  }
+}
+
+async function bootstrapCurrentFolder() {
+  if (!folderCurrentPath || folderBootstrapping) return;
+  const bootBtn = $("btn-bootstrap-folder");
+  const bootLbl = $("btn-bootstrap-folder-label");
+  folderBootstrapping = true;
+  if (bootBtn) bootBtn.disabled = true;
+  if (bootLbl) bootLbl.textContent = "Bootstrapping...";
+
+  const f = $("ws-edit-form");
+  const rawKdir = f && f.knowledge_dir ? f.knowledge_dir.value.trim() : "";
+  const payload = { path: folderCurrentPath };
+  if (rawKdir) payload.knowledge_dir = rawKdir;
+
+  const res = await api.post("/api/v1/fs/bootstrap", payload, api.csrf);
+  folderBootstrapping = false;
+  if (bootBtn) bootBtn.disabled = false;
+  if (bootLbl) bootLbl.textContent = "Bootstrap Greenfield (.git + .knowledges)";
+
+  if (!res.ok || !res.data || !res.data.data) {
+    toast(errMsg(res.data, "Failed to bootstrap project folder"), false);
+    return;
+  }
+
+  const info = res.data.data;
+  const created = Array.isArray(info.created_files) ? info.created_files : [];
+  const parts = [];
+  if (info.git_initialized) parts.push(".git initialized");
+  else if (info.git_already_present) parts.push(".git already present");
+  if (created.length > 0) parts.push(`created ${created.join(", ")}`);
+  else parts.push(`${info.knowledge_dir || ".knowledges"} already initialized`);
+  toast(`Greenfield bootstrap complete (${parts.join("; ")})`, true);
+  await browseFolder(folderCurrentPath);
 }
 
 function resolveFolderTrustedRoot(current, roots) {
@@ -1496,20 +1662,21 @@ async function browseFolder(path) {
       ? "No subfolders in this directory yet. Create a project folder above or choose this folder."
       : "No subfolders in this directory yet.";
     list.appendChild(li);
-    return;
+  } else {
+    for (const entry of d.entries) {
+      const li = document.createElement("li");
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `folder-item ${entry.hidden ? "is-hidden-dir" : ""}`;
+      btn.append(makeIcon("folder"));
+      const span = document.createElement("span");
+      span.textContent = entry.name;
+      btn.append(span);
+      btn.addEventListener("click", () => browseFolder(entry.path));
+      li.appendChild(btn);
+      list.appendChild(li);
+    }
   }
-  for (const entry of d.entries) {
-    const li = document.createElement("li");
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = `folder-item ${entry.hidden ? "is-hidden-dir" : ""}`;
-    btn.append(makeIcon("folder"));
-    const span = document.createElement("span");
-    span.textContent = entry.name;
-    btn.append(span);
-    btn.addEventListener("click", () => browseFolder(entry.path));
-    li.appendChild(btn);
-    list.appendChild(li);
-  }
+  await inspectFolderStack(folderCurrentPath);
 }
 

@@ -91,6 +91,9 @@ async function openWorkspace(id, initialTab = "listener", updateHash = true) {
   resetCmdForm();
   closeCmdLogs();
 
+  workspaceDetectedStack = null;
+  if ($("ws-stack-detect-box")) $("ws-stack-detect-box").hidden = true;
+
   await Promise.all([
     loadWorkspaceCommands(),
     loadWorkspaceKnowledges(),
@@ -105,7 +108,59 @@ async function openWorkspace(id, initialTab = "listener", updateHash = true) {
     loadTunnel(),
     loadWorkspaceRequests(),
     loadWorkspaceLogs(),
+    detectWorkspaceFormStack(currentWs.project_dir || "", true),
   ]);
+}
+
+async function detectWorkspaceFormStack(dirPath, silent = false) {
+  const box = $("ws-stack-detect-box");
+  const badges = $("ws-stack-badges");
+  const note = $("ws-stack-note");
+  const applyBtn = $("btn-ws-apply-stack");
+  if (!box || !badges || !note || !applyBtn) return;
+
+  const trimmed = String(dirPath || "").trim();
+  workspaceDetectedStack = null;
+  if (!trimmed) {
+    box.hidden = true;
+    return;
+  }
+
+  const res = await api.post("/api/v1/fs/detect-stack", { path: trimmed }, api.csrf);
+  if (!res.ok || !res.data || !res.data.data || !res.data.data.stack) {
+    box.hidden = true;
+    if (!silent) {
+      toast(errMsg(res.data, "Failed to detect stack for project folder"), false);
+    }
+    return;
+  }
+
+  const stack = res.data.data.stack;
+  workspaceDetectedStack = stack;
+  const langs = Array.isArray(stack.languages) ? stack.languages : [];
+  renderStackBadges(badges, stack);
+  box.hidden = false;
+
+  if (langs.length > 0) {
+    const ignores = Array.isArray(stack.recommended_ignored_paths)
+      ? stack.recommended_ignored_paths.join(", ")
+      : "";
+    const symSrc = stack.recommended_symbol_source || "auto";
+    note.textContent = ignores
+      ? `Recommended symbol_source: ${symSrc} · ignored_paths: ${ignores}`
+      : `Recommended symbol_source: ${symSrc}`;
+    applyBtn.hidden = false;
+  } else {
+    const emptyBadge = document.createElement("span");
+    emptyBadge.className = "badge badge-amber";
+    emptyBadge.textContent = "Greenfield / Empty";
+    badges.appendChild(emptyBadge);
+    note.textContent = "No language markers detected yet. Use Choose Folder -> Bootstrap Greenfield to initialize .git and .knowledges/.";
+    applyBtn.hidden = true;
+  }
+  if (!silent) {
+    toast("Stack detection refreshed", true);
+  }
 }
 
 function renderKnowledgeEmpty(msg = "Select a document on the left to inspect its contents in read-only mode.") {

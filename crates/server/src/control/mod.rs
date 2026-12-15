@@ -456,6 +456,10 @@ pub fn router(state: SharedState) -> Router {
         )
         .route("/api/v1/fs/browse", get(crate::workspaces_api::fs_browse))
         .route("/api/v1/fs/mkdir", post(crate::workspaces_api::fs_mkdir))
+        .route(
+            "/api/v1/fs/bootstrap",
+            post(crate::workspaces_api::fs_bootstrap),
+        )
         // F19 (T-19.2, T-19.3) — stack auto-detect, workspace templates & portable clone bundle
         .route(
             "/api/v1/fs/detect-stack",

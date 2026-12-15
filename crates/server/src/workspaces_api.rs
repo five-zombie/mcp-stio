@@ -2035,6 +2035,13 @@ pub struct FsMkdirBody {
     pub root: Option<String>,
 }
 
+#[derive(Deserialize)]
+pub struct FsBootstrapBody {
+    pub path: String,
+    #[serde(default)]
+    pub knowledge_dir: Option<String>,
+}
+
 /// `GET /api/v1/fs/browse?path=...` — directory picker for the web dashboard.
 /// When `trusted_dir_projects` is set, navigation is restricted to those roots.
 pub async fn fs_browse(
@@ -2113,6 +2120,269 @@ pub async fn fs_mkdir(
         })),
     )
         .into_response())
+}
+
+/// `POST /api/v1/fs/bootstrap` — idempotently initialize `.git` and `.knowledges/` (`README.md`, `map.json`)
+/// inside a validated project directory.
+pub async fn fs_bootstrap(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<FsBootstrapBody>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+
+    let trimmed = body.path.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_project_dir",
+            "path must not be empty",
+        ));
+    }
+    let canonical = resolve_project_dir(&state, trimmed)?;
+    let kdir = match body.knowledge_dir.as_deref() {
+        Some(raw) => workspaces::normalize_knowledge_dir(raw).map_err(map_ws_err)?,
+        None => workspaces::DEFAULT_KNOWLEDGE_DIR.to_string(),
+    };
+
+    let canon_for_io = canonical.clone();
+    let kdir_for_io = kdir.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        bootstrap_project_dir_on_disk(std::path::Path::new(&canon_for_io), &kdir_for_io)
+    })
+    .await
+    .map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "failed to bootstrap project directory",
+        )
+    })??;
+
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let uid = auth.user_id.to_string();
+        audit_conn_target(
+            &state.control.logger,
+            conn.conn(),
+            "user",
+            Some(&uid),
+            "fs.project_dir.bootstrap",
+            Some("fs"),
+            Some(&canonical),
+            now,
+        );
+    }
+
+    Ok(Json(json!({ "data": outcome })).into_response())
+}
+
+fn write_file_if_missing_no_follow(
+    path: &std::path::Path,
+    content: &[u8],
+) -> Result<bool, ApiError> {
+    use std::io::Write;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "invalid_knowledge_path",
+                    "target knowledge entry is a symlink or non-regular file",
+                ));
+            }
+            return Ok(false);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {
+            return Err(ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "io_error",
+                "failed to inspect knowledge file metadata",
+            ));
+        }
+    }
+
+    let mut file = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "permission_denied",
+                "permission denied when writing knowledge bootstrap file",
+            ));
+        }
+        Err(_) => {
+            return Err(ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "io_error",
+                "failed to create knowledge bootstrap file",
+            ));
+        }
+    };
+    file.write_all(content).map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "io_error",
+            "failed to write knowledge bootstrap file",
+        )
+    })?;
+    Ok(true)
+}
+
+fn bootstrap_project_dir_on_disk(
+    canon_dir: &std::path::Path,
+    knowledge_dir: &str,
+) -> Result<Value, ApiError> {
+    if !canon_dir.is_dir() {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_project_dir",
+            "project directory does not exist",
+        ));
+    }
+
+    // 1. Idempotent `git init` via array args (no shell).
+    let dot_git = canon_dir.join(".git");
+    let (git_initialized, git_already_present) = if dot_git.exists() {
+        (false, true)
+    } else {
+        let output = std::process::Command::new("git")
+            .arg("init")
+            .current_dir(canon_dir)
+            .output()
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "git_init_failed",
+                    "failed to invoke git init",
+                )
+            })?;
+        if !output.status.success() {
+            return Err(ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "git_init_failed",
+                "git init exited with non-zero status",
+            ));
+        }
+        (true, false)
+    };
+
+    // 2. Idempotent `<knowledge_dir>/` skeleton (`README.md` + `map.json`) with symlink containment guard.
+    let kdir_path = canon_dir.join(knowledge_dir);
+    if let Ok(meta) = std::fs::symlink_metadata(&kdir_path)
+        && (meta.file_type().is_symlink() || !meta.is_dir())
+    {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_knowledge_path",
+            "knowledge directory path is a symlink or non-directory",
+        ));
+    }
+    std::fs::create_dir_all(&kdir_path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::PermissionDenied => ApiError::new(
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+            "permission denied when creating knowledge directory",
+        ),
+        _ => ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "io_error",
+            "failed to create knowledge directory",
+        ),
+    })?;
+
+    let canon_kdir = std::fs::canonicalize(&kdir_path).map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "io_error",
+            "failed to resolve knowledge directory",
+        )
+    })?;
+    if !canon_kdir.starts_with(canon_dir) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "untrusted_project_dir",
+            "knowledge directory escaped project boundary",
+        ));
+    }
+
+    let project_title = canon_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Project");
+
+    let mut created_files: Vec<String> = Vec::new();
+    let mut existing_files: Vec<String> = Vec::new();
+
+    let readme_rel = format!("{knowledge_dir}/README.md");
+    let readme_content = format!(
+        "# {project_title} Knowledge Base
+
+Central technical, feature, and roadmap documentation for `{project_title}`.
+
+## Structure
+
+- `docs/` — Technical architecture, data model, and decisions.
+- `features/<name>_prd.md` — Product requirements per feature.
+- `features/<name>_plan.md` — Implementation plan per feature.
+- `roadmap.md` — Project roadmap.
+"
+    );
+    if write_file_if_missing_no_follow(&canon_kdir.join("README.md"), readme_content.as_bytes())? {
+        created_files.push(readme_rel);
+    } else {
+        existing_files.push(readme_rel);
+    }
+
+    let map_rel = format!("{knowledge_dir}/map.json");
+    let map_json = serde_json::to_string_pretty(&json!({
+        "title": project_title,
+        "sections": {
+            "docs": {
+                "title": "Docs",
+                "order": 1,
+                "docs": {}
+            },
+            "features": {
+                "title": "Features",
+                "order": 2,
+                "docs": {}
+            }
+        },
+        "roadmap": "roadmap.md"
+    }))
+    .unwrap_or_else(|_| "{}".to_string());
+    if write_file_if_missing_no_follow(
+        &canon_kdir.join("map.json"),
+        format!(
+            "{map_json}
+"
+        )
+        .as_bytes(),
+    )? {
+        created_files.push(map_rel);
+    } else {
+        existing_files.push(map_rel);
+    }
+
+    Ok(json!({
+        "path": canon_dir.to_string_lossy(),
+        "knowledge_dir": knowledge_dir,
+        "git_initialized": git_initialized,
+        "git_already_present": git_already_present,
+        "created_files": created_files,
+        "existing_files": existing_files,
+    }))
 }
 
 fn validate_project_folder_name(raw: &str) -> Result<String, ApiError> {
@@ -4278,6 +4548,211 @@ mod tests {
                 .unwrap();
         assert_eq!(name_b, "auto-root-proj");
         assert!(std::path::Path::new(&path_b).is_dir());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn f30_fs_bootstrap_initializes_git_and_knowledges_idempotently_and_enforces_guards() {
+        let dir = std::env::temp_dir().join(format!(
+            "mcp-studio-fs-bootstrap-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let trusted_root = dir.join("trusted");
+        let greenfield = trusted_root.join("fresh-service");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&greenfield).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let db_path = dir.join("t.db");
+        let db = mcp_studio_storage::db::Db::open(&db_path).unwrap();
+        mcp_studio_storage::db::migrate(&db, &db_path, &dir.join("b"), 1).unwrap();
+        let rt = ToolRuntime::new_with_options(
+            db,
+            60_000,
+            b"test-pepper-bootstrap".to_vec(),
+            mcp_studio_storage::secrets::MasterKey::ephemeral([0x5Au8; 32], 1),
+            vec![trusted_root.clone()],
+        );
+        let cfg = Config {
+            trusted_dir_projects: vec![trusted_root.clone()],
+            ..Default::default()
+        };
+        let logger = Arc::new(Logger::new(crate::config::Level::Error));
+        let state = http::build_state(&cfg, &dir.to_string_lossy(), rt, Some("tok-1"), logger);
+        let h = mcp_studio_storage::accounts::hash_password("kobar-strong-2026").unwrap();
+        let (tok, csrf) = {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            mcp_studio_storage::accounts::create_user(db.conn(), "admin", "Admin", &h, 10).unwrap();
+            let t = mcp_studio_storage::accounts::new_token();
+            let c = mcp_studio_storage::accounts::new_token();
+            let th = mcp_studio_storage::accounts::token_hash(&t);
+            let ch = mcp_studio_storage::accounts::token_hash(&c);
+            mcp_studio_storage::accounts::insert_session(
+                db.conn(),
+                &mcp_studio_storage::accounts::NewSession {
+                    token_hash: &th,
+                    csrf_hash: &ch,
+                    user_id: 1,
+                    now: now_ms(),
+                    expires_at: now_ms() + 3_600_000,
+                    ip: Some("127.0.0.1"),
+                    user_agent: None,
+                },
+            )
+            .unwrap();
+            (t, c)
+        };
+        let cookie = format!("mcp_studio_session={tok}");
+        let app = control::router(state.clone());
+
+        // 1. Unauthenticated -> 401; missing CSRF -> 403
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/fs/bootstrap")
+                    .header(header::HOST, CP_HOST)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "path": greenfield.to_string_lossy() }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let no_csrf = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/fs/bootstrap")
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "path": greenfield.to_string_lossy() }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+
+        // 2. Outside trusted_dir_projects -> 422 untrusted_project_dir
+        let untrusted_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/fs/bootstrap")
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "path": outside.to_string_lossy() }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(untrusted_res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            read_json(untrusted_res).await["error"]["code"],
+            "untrusted_project_dir"
+        );
+        assert!(!outside.join(".git").exists());
+        assert!(!outside.join(".knowledges").exists());
+
+        // 3. First bootstrap on greenfield directory initializes .git + .knowledges/{README.md,map.json}
+        let first_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/fs/bootstrap")
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "path": greenfield.to_string_lossy() }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first_res.status(), StatusCode::OK);
+        let first_j = read_json(first_res).await;
+        assert_eq!(first_j["data"]["git_initialized"], true);
+        assert_eq!(first_j["data"]["git_already_present"], false);
+        let created_files = first_j["data"]["created_files"].as_array().unwrap();
+        assert_eq!(created_files.len(), 2);
+        assert!(greenfield.join(".git").exists());
+        assert!(greenfield.join(".knowledges/README.md").is_file());
+        assert!(greenfield.join(".knowledges/map.json").is_file());
+
+        // 4. Customize README.md and re-run bootstrap -> strictly idempotent (never overwrites existing files)
+        let custom_readme = "# Custom Existing README
+";
+        std::fs::write(greenfield.join(".knowledges/README.md"), custom_readme).unwrap();
+        let second_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/fs/bootstrap")
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "path": greenfield.to_string_lossy() }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second_res.status(), StatusCode::OK);
+        let second_j = read_json(second_res).await;
+        assert_eq!(second_j["data"]["git_initialized"], false);
+        assert_eq!(second_j["data"]["git_already_present"], true);
+        assert!(
+            second_j["data"]["created_files"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            second_j["data"]["existing_files"].as_array().unwrap().len(),
+            2
+        );
+        assert_eq!(
+            std::fs::read_to_string(greenfield.join(".knowledges/README.md")).unwrap(),
+            custom_readme
+        );
+
+        // Audit entries recorded for fs.project_dir.bootstrap
+        {
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            let count: i64 = conn
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM audit_log WHERE action = 'fs.project_dir.bootstrap'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 2);
+        }
 
         std::fs::remove_dir_all(&dir).ok();
     }

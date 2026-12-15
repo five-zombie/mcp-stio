@@ -776,9 +776,32 @@ function bind() {
   $("folder-up").addEventListener("click", () => {
     if (folderParentPath !== null && folderParentPath !== undefined) browseFolder(folderParentPath);
   });
-  $("btn-select-folder").addEventListener("click", () => {
-    if (folderTargetInput && folderCurrentPath) folderTargetInput.value = folderCurrentPath;
+  $("btn-select-folder").addEventListener("click", async () => {
+    if (folderTargetInput && folderCurrentPath) {
+      const chosenPath = folderCurrentPath;
+      const chosenStack = folderDetectedStack;
+      const shouldApply = Boolean($("folder-apply-stack-defaults")?.checked);
+      folderTargetInput.value = chosenPath;
+      closeFolderPicker();
+      if (shouldApply && chosenStack) {
+        applyDetectedStackToWorkspaceForm(chosenStack, false);
+      }
+      await detectWorkspaceFormStack(chosenPath, true);
+      return;
+    }
     closeFolderPicker();
+  });
+  $("btn-bootstrap-folder")?.addEventListener("click", async () => {
+    await bootstrapCurrentFolder();
+  });
+  $("btn-ws-detect-stack")?.addEventListener("click", async () => {
+    const dirVal = $("ws-edit-form")?.project_dir?.value || "";
+    await detectWorkspaceFormStack(dirVal, false);
+  });
+  $("btn-ws-apply-stack")?.addEventListener("click", () => {
+    if (workspaceDetectedStack) {
+      applyDetectedStackToWorkspaceForm(workspaceDetectedStack, false);
+    }
   });
   $("folder-create-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
