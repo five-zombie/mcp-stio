@@ -58,15 +58,15 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "profile.get",
-        description: "Read the active combined Global User Profile (SQLite) and Project Profile (<knowledge_dir>/project-profile.md), compact constitution digest, audit_due status, and offline-safe audit skill recommendations (D41).",
+        description: "Read the active combined Global User Profile (SQLite) and Project Profile (<knowledge_dir>/project-profile.md), compact constitution digest, audit_due status, audit skill recommendations, and onboarding_instructions when profiling is incomplete. If onboarding_instructions.required is true, follow it strictly: ask ONE question per turn, never bulk-dump a form, and never pre-fill from external memory (D41).",
     },
     ToolDef {
         name: "profile.set_user",
-        description: "Create or update the singleton Global User Profile in SQLite (role, engineering_maturity, autonomy_level, tradeoff_bias, communication_style, pushback_level, negative_constraints; never written to git repos, D41).",
+        description: "Create or update the singleton Global User Profile in SQLite (role, engineering_maturity, autonomy_level, tradeoff_bias, communication_style, pushback_level, negative_constraints; never written to git repos). STRICT GATEKEEPER RULE: NEVER pre-fill or guess fields from external memory/instructions without interviewing the user first, and NEVER bulk-dump all questions at once—ask ONE question per turn, summarize, and get explicit user confirmation before calling (D41).",
     },
     ToolDef {
         name: "profile.set_project",
-        description: "Create or update Tier 0 <knowledge_dir>/project-profile.md with structured YAML frontmatter, auto-sync map.json & README.md, optionally record offline-safe audit skills, and return phase recalibration hints (D41).",
+        description: "Create or update Tier 0 <knowledge_dir>/project-profile.md with structured YAML frontmatter, auto-sync map.json & README.md, optionally record offline-safe audit skills, and return phase recalibration hints. STRICT GATEKEEPER RULE: NEVER bulk-dump all project profile questions/fields at once or assume answers—interview ONE question per turn, summarize for explicit confirmation, and call only with user_confirmed=true and confidence_score>=80 (D41).",
     },
     ToolDef {
         name: "profile.skip",

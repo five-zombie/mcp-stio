@@ -318,38 +318,51 @@ impl ToolRuntime {
                     Value::Null,
                 )
             } else if !can_manage_tickets {
+                let reason = if profiling_required {
+                    "Your session is a 'worker' (ticket.create delegation is OFF in Dashboard -> Connected Sessions) and workspace profiling is still incomplete (saving project-profile.md via profile.set_project also requires Delegate knowledge.write). WAIT and poll workflow.status every ~15s until a Lead Planner/Operator completes onboarding or delegates your session — do NOT call ticket.create or plan.create. If the user explicitly asks to start profiling here, NEVER pre-fill from external memory and NEVER bulk-dump a form: interview strictly ONE question per turn (see profile.get -> onboarding_instructions).".to_string()
+                } else {
+                    "Your session is a 'worker' (ticket.create delegation is OFF in Dashboard -> Connected Sessions) and no open tickets are ready to claim yet. WAIT and poll workflow.status (or ticket.list) every ~15s until the Lead Planner or Operator creates/promotes tickets — do NOT call ticket.create or plan.create (will return 403 ticket_create_not_delegated).".to_string()
+                };
                 (
-                if profiling_required { "profile_onboarding" } else if !tier1_ready { "bootstrap_knowledge" } else if !in_progress.is_empty() || !pending.is_empty() { "execution" } else { "planning" },
-                "wait",
-                "workflow.status",
-                "Your session is a 'worker' (ticket.create delegation is OFF in Dashboard -> Connected Sessions) and no open tickets are ready to claim yet. WAIT and poll workflow.status (or ticket.list) every ~15s until the Lead Planner or Operator creates/promotes tickets — do NOT call ticket.create or plan.create (will return 403 ticket_create_not_delegated).".to_string(),
-                json!(15_000),
-            )
+                    if profiling_required {
+                        "profile_onboarding"
+                    } else if !tier1_ready {
+                        "bootstrap_knowledge"
+                    } else if !in_progress.is_empty() || !pending.is_empty() {
+                        "execution"
+                    } else {
+                        "planning"
+                    },
+                    "wait",
+                    "workflow.status",
+                    reason,
+                    json!(15_000),
+                )
             } else if profiling_required {
                 let (tool_name, reason) = if user_profiling_required && project_profiling_required {
                     (
                         "profile.set_user",
                         format!(
-                            "Fresh (greenfield) workspace: Global User Profile and Tier 0 {knowledge_dir}/project-profile.md are missing (planning/knowledge tools are hard-blocked). Project profiling is MANDATORY for fresh projects (must reach >= 80% shared definition confidence and explicit user_confirmed=true). Global User Profile is optional only if the user confirms 'yes, skip user-profiling'. Act as a gatekeeper: interview ONE question at a time (prompt 'mcp-studio-profile-onboarding'), clarify vague/contradictory answers, confirm the summary, then save via profile.set_user + profile.set_project."
+                            "Fresh (greenfield) workspace: Global User Profile and Tier 0 {knowledge_dir}/project-profile.md are missing (planning/knowledge tools are hard-blocked). Project profiling is MANDATORY for fresh projects (must reach >= 80% shared definition confidence and explicit user_confirmed=true). Global User Profile is optional only if the user confirms 'yes, skip user-profiling'. STRICT GATEKEEPER RULE: NEVER pre-fill/guess profile values from external memory and NEVER bulk-dump multiple questions or a form in one message. Interview strictly ONE question per turn (see profile.get -> onboarding_instructions & prompt 'mcp-studio-profile-onboarding'), clarify vague/contradictory answers, confirm the summary, then save via profile.set_user + profile.set_project."
                         ),
                     )
                 } else if user_profiling_required {
                     (
                         "profile.set_user",
-                        "Fresh (greenfield) workspace: Global User Profile is missing (blocked until completed or explicitly confirmed skipped). Interview the user ONE question at a time as a gatekeeper, clarify vague or contradictory preferences, confirm the summary, then call profile.set_user. If the user asks to skip, ask them to press or type 'yes, skip user-profiling' BEFORE calling profile.skip(scope='user', confirmation='yes, skip user-profiling').".to_string(),
+                        "Fresh (greenfield) workspace: Global User Profile is missing (blocked until completed or explicitly confirmed skipped). STRICT GATEKEEPER RULE: NEVER pre-fill/guess fields from external memory and NEVER bulk-dump questions in one message. Interview the user strictly ONE question per turn as a gatekeeper, clarify vague or contradictory preferences, confirm the summary, then call profile.set_user. If the user asks to skip, ask them to press or type 'yes, skip user-profiling' BEFORE calling profile.skip(scope='user', confirmation='yes, skip user-profiling').".to_string(),
                     )
                 } else if is_brownfield {
                     (
                         "profile.set_project",
                         format!(
-                            "Existing (brownfield) workspace: Tier 0 {knowledge_dir}/project-profile.md is missing (planning/knowledge tools are blocked until aligned). Follow the brownfield profiling protocol: (1) inspect {knowledge_dir}/ if present via knowledge.list/knowledge.read; (2) ask the user's permission to inspect source files (file.list, file.read, code.grep, symbol.*) to verify project profiling accurately; (3) present the draft project profile AND ask the user about any missing/unclear items; (4) save via profile.set_project(user_confirmed=true, confidence_score>=80) ONLY once shared definition confidence is >= 80% and the user confirms."
+                            "Existing (brownfield) workspace: Tier 0 {knowledge_dir}/project-profile.md is missing (planning/knowledge tools are blocked until aligned). Follow the brownfield profiling protocol (NEVER bulk-dump a form): (1) inspect {knowledge_dir}/ if present via knowledge.list/knowledge.read; (2) ask the user's permission to inspect source files (file.list, file.read, code.grep, symbol.*) to verify project profiling accurately; (3) present the draft project profile AND ask about missing/unclear items ONE question per turn; (4) save via profile.set_project(user_confirmed=true, confidence_score>=80) ONLY once shared definition confidence is >= 80% and the user confirms."
                         ),
                     )
                 } else {
                     (
                         "profile.set_project",
                         format!(
-                            "Fresh (greenfield) workspace: Tier 0 {knowledge_dir}/project-profile.md is MANDATORY and cannot be skipped. Run the project onboarding interview ONE question at a time as a gatekeeper, challenge ambiguities, present the summary for confirmation, and call profile.set_project(user_confirmed=true, confidence_score>=80) once shared definition confidence is >= 80%."
+                            "Fresh (greenfield) workspace: Tier 0 {knowledge_dir}/project-profile.md is MANDATORY and cannot be skipped. STRICT GATEKEEPER RULE: NEVER pre-fill/guess values from external memory and NEVER bulk-dump multiple questions/fields in one message. Run the project onboarding interview strictly ONE question per turn as a gatekeeper, challenge ambiguities, present the summary for confirmation, and call profile.set_project(user_confirmed=true, confidence_score>=80) once shared definition confidence is >= 80%."
                         ),
                     )
                 };

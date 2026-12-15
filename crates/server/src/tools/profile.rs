@@ -165,6 +165,43 @@ impl ToolRuntime {
                     .unwrap_or("service");
                 let recommended =
                     mcp_studio_core::profile::recommended_audit_skills(stack_hint, type_hint);
+                let user_profiling_needed =
+                    project_mode == "greenfield" && user_profile.is_none() && !user_profile_skipped;
+                let project_profiling_needed = project_profile.is_none()
+                    && (project_mode == "greenfield" || !profiling_skipped);
+                let onboarding_instructions = if user_profiling_needed || project_profiling_needed {
+                    let (next_scope, next_question_hint) = if user_profiling_needed {
+                        (
+                            "user",
+                            "Ask ONLY User Profile Q1 right now: ask about the user's day-to-day role (solo_dev, tech_lead, team_engineer, founder, learner) and overall engineering maturity. Wait for the user's reply before asking Q2. If the user asks to skip, ask them to confirm 'yes, skip user-profiling' first.".to_string(),
+                        )
+                    } else if project_mode == "greenfield" {
+                        (
+                            "project",
+                            "Ask ONLY Project Profile Q1 (Vision & Core Flow) right now: ask what the user is building and how the core workflow works from start to finish. Wait for their reply before asking Q2.".to_string(),
+                        )
+                    } else {
+                        (
+                            "project",
+                            format!(
+                                "Brownfield project: first inspect {knowledge_dir}/ if present, then ask the user's permission to inspect source files to verify profiling accurately before drafting. Clarify missing items ONE question per turn."
+                            ),
+                        )
+                    };
+                    json!({
+                        "required": true,
+                        "mode": "one_question_per_turn",
+                        "next_scope": next_scope,
+                        "forbidden": [
+                            "Do NOT bulk-dump multiple profiling questions or a full form in a single message.",
+                            "Do NOT pre-fill, guess, or propose a complete user_profile/project_profile draft from external AI memory or system instructions before interviewing the user."
+                        ],
+                        "next_question_hint": next_question_hint,
+                        "prompt_ref": "mcp-studio-profile-onboarding",
+                    })
+                } else {
+                    Value::Null
+                };
 
                 Ok(json!({
                     "workspace_id": workspace_id,
@@ -178,6 +215,7 @@ impl ToolRuntime {
                     "changes_since_audit": changes_since_audit,
                     "audit_due": audit_due,
                     "recommended_audit_skills": recommended,
+                    "onboarding_instructions": onboarding_instructions,
                 }))
             }
             "profile.set_user" => {
