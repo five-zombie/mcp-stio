@@ -487,11 +487,15 @@ impl ToolRuntime {
         };
         {
             let conn = mcp_studio_core::lock(&self.db);
-            let _ = mcp_studio_storage::commands::invalidate_ticket_verifications(
+            mcp_studio_storage::commands::invalidate_ticket_verifications(
                 conn.conn(),
                 workspace_id,
                 tid,
-            );
+            )
+            .map_err(|e| {
+                self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                ToolFailure::new("db_error", e.to_string())
+            })?;
         }
         self.record_ws_metric(workspace_id, |m| {
             m.patch_ops = m.patch_ops.saturating_add(1);
@@ -1237,11 +1241,15 @@ impl ToolRuntime {
         };
         {
             let conn = mcp_studio_core::lock(&self.db);
-            let _ = mcp_studio_storage::commands::invalidate_ticket_verifications(
+            mcp_studio_storage::commands::invalidate_ticket_verifications(
                 conn.conn(),
                 workspace_id,
                 tid,
-            );
+            )
+            .map_err(|e| {
+                self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                ToolFailure::new("db_error", e.to_string())
+            })?;
         }
         self.record_ws_metric(workspace_id, |m| {
             m.patch_ops = m.patch_ops.saturating_add(1);
@@ -2017,11 +2025,15 @@ impl ToolRuntime {
 
         {
             let conn = mcp_studio_core::lock(&self.db);
-            let _ = mcp_studio_storage::commands::invalidate_ticket_verifications(
+            mcp_studio_storage::commands::invalidate_ticket_verifications(
                 conn.conn(),
                 workspace_id,
                 tid,
-            );
+            )
+            .map_err(|e| {
+                self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                ToolFailure::new("db_error", e.to_string())
+            })?;
             if let Err(e) = mcp_studio_storage::profile::record_workspace_audit_change(
                 conn.conn(),
                 workspace_id,
@@ -2131,11 +2143,15 @@ impl ToolRuntime {
             match commit_res {
                 Ok(entries) => {
                     let conn = mcp_studio_core::lock(&self.db);
-                    let _ = mcp_studio_storage::commands::invalidate_ticket_verifications(
+                    mcp_studio_storage::commands::invalidate_ticket_verifications(
                         conn.conn(),
                         workspace_id,
                         &tid,
-                    );
+                    )
+                    .map_err(|e| {
+                        self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                        ToolFailure::new("db_error", e.to_string())
+                    })?;
                     if let Err(e) = repo::release_ticket_locks(conn.conn(), workspace_id, &tid) {
                         self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
                         eprintln!(

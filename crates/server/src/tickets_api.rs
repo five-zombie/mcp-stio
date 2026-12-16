@@ -1672,11 +1672,23 @@ pub async fn ticket_override_verification(
                     "database error",
                 ),
             })?;
-            let _ = mcp_studio_storage::profile::record_workspace_audit_change(
-                conn.conn(),
-                &ws.id,
-                now,
-            );
+            if let Err(e) =
+                mcp_studio_storage::profile::record_workspace_audit_change(conn.conn(), &ws.id, now)
+            {
+                state
+                    .runtime
+                    .metrics
+                    .persist_errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                state.control.logger.warn(
+                    "failed to record workspace audit change on ticket.verification_override",
+                    &[
+                        crate::logging::field("workspace_id", &ws.id),
+                        crate::logging::field("ticket_id", &transitioned.id),
+                        crate::logging::field("error", &e.to_string()),
+                    ],
+                );
+            }
             transitioned
         } else {
             existing
@@ -3705,6 +3717,11 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(audit_count, 1);
+            let changes_count =
+                mcp_studio_storage::profile::get_workspace_audit_changes(conn.conn(), &ws.id)
+                    .unwrap();
+            // 1 from buffer.commit on t1 + 1 from ticket.update(done) on t1 + 1 from override-verification on t2
+            assert_eq!(changes_count, 3);
         }
 
         std::fs::remove_dir_all(&dir).ok();

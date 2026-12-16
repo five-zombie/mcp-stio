@@ -793,8 +793,20 @@ pub async fn webhooks_test(
             &rec.id,
             mcp_studio_storage::webhooks::WEBHOOK_SECRET_NAME,
         )
-        .ok()
-        .flatten()
+        .map_err(|e| {
+            state.control.logger.error(
+                "failed to decrypt webhook secret for test delivery",
+                &[
+                    crate::logging::field("webhook_id", &rec.id),
+                    crate::logging::field("error", &e.to_string()),
+                ],
+            );
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "secret_decrypt_failed",
+                "failed to decrypt webhook signing secret",
+            )
+        })?
         .map(|z| z.to_vec());
         (rec, sec)
     };
@@ -2381,6 +2393,36 @@ mod tests {
                 expected_sig.to_ascii_lowercase()
             )),
             "{raw_req}"
+        );
+
+        // 5b. Fail-closed: corrupting encrypted secret ciphertext blocks unsigned test delivery (500 secret_decrypt_failed)
+        {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            db.conn()
+                .execute(
+                    "UPDATE secrets SET ciphertext = X'DEADBEEF' WHERE owner_type = 'webhook' AND owner_id = ?1",
+                    rusqlite::params![&wh_id],
+                )
+                .unwrap();
+        }
+        let corrupt_test_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/v1/webhooks/{wh_id}/test"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(corrupt_test_res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            read_json(corrupt_test_res).await["error"]["code"],
+            "secret_decrypt_failed"
         );
 
         // 6. DELETE /api/v1/webhooks/{id} removes webhook + encrypted secret atomically
