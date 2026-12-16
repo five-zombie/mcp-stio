@@ -808,6 +808,49 @@ impl BufferStore {
         }
     }
 
+    /// Drop every in-memory buffer and on-disk `.journal` file whose key starts with `prefix`
+    /// (used to purge stale/orphan journals on `buffer.discard` or preflight rollback, `I2-A.3`).
+    pub fn discard_prefix(&mut self, prefix: &str) -> Result<usize, BufferError> {
+        if !safe_component(prefix) {
+            return Err(BufferError::InvalidTicket(prefix.to_string()));
+        }
+        let mut purged = 0usize;
+        let mem_keys: Vec<String> = self
+            .buffers
+            .keys()
+            .filter(|k| k.starts_with(prefix))
+            .cloned()
+            .collect();
+        for key in mem_keys {
+            self.buffers.remove(&key);
+            purged = purged.saturating_add(1);
+        }
+        let entries = match std::fs::read_dir(&self.dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(purged),
+            Err(e) => return Err(io_err(e)),
+        };
+        for entry in entries {
+            let entry = entry.map_err(io_err)?;
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            let Some(stem) = name_str.strip_suffix(".journal") else {
+                continue;
+            };
+            if !stem.starts_with(prefix) {
+                continue;
+            }
+            match std::fs::remove_file(entry.path()) {
+                Ok(()) => purged = purged.saturating_add(1),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(io_err(e)),
+            }
+        }
+        Ok(purged)
+    }
+
     /// Create a copy-on-write branch from buffer `src` to `dst` (T-2.5).
     /// RAM contents are shared (`Arc`) until the first patch on the branch; the
     /// journal is copied so a branch reload is equivalent. `dst` must not exist.

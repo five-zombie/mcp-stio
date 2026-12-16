@@ -17,10 +17,12 @@ use mcp_studio_storage::tickets as repo;
 use mcp_studio_storage::tickets::DEFAULT_WORKSPACE;
 use mcp_studio_storage::tickets::TicketError;
 
+mod agent_support;
 mod batch;
 mod commands;
 mod editor;
 mod git;
+pub mod groups;
 mod knowledge_memory;
 mod plans;
 mod profile;
@@ -41,9 +43,11 @@ pub fn requires_ticket_create_delegation(tool: &str) -> bool {
         "ticket.create"
             | "ticket.delete"
             | "ticket.freeze"
+            | "ticket.review_request"
             | "ticket.approve_request"
             | "ticket.reject_request"
             | "ticket.release_ownership"
+            | "ticket.set_priority"
             | "plan.create"
             | "plan.update"
             | "plan.promote"
@@ -77,6 +81,10 @@ pub const TOOLS: &[ToolDef] = &[
         description: "Reset the server-side workspace audit change counter after completing an audit pass (D41).",
     },
     ToolDef {
+        name: "profile.defer_audit",
+        description: "Temporarily defer audit_due for a bounded number of changes (1..=25) during a lead-acknowledged fix wave, or clear an active deferral.",
+    },
+    ToolDef {
         name: "plan.create",
         description: "Create a multi-ticket Plan (sprint, milestone, epic, hotfix) with milestones and draft_tickets before promoting to the Task Board (D32).",
     },
@@ -106,19 +114,31 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "ticket.request",
-        description: "Worker bugfix request without ticket.create delegation (D40): requires reason, knowledge_refs, files manifest (path/symbol), and urgency ('normal' unlimited | 'emergency' max 5 active/session with 1-minute lead review window).",
+        description: "Worker bugfix request without ticket.create delegation (D40/I2-C.4): requires reason, knowledge_refs, files manifest (path/symbol), and urgency ('normal' unlimited | 'emergency' max 5 active/session with 3-minute lead review window).",
+    },
+    ToolDef {
+        name: "ticket.review_request",
+        description: "Lead Planner marks a 'requested' ticket as 'under_review' (or resumes back to 'requested' with resume=true), pausing the emergency auto-escalation timer while evaluating.",
     },
     ToolDef {
         name: "ticket.approve_request",
-        description: "Lead Planner approves a 'requested' bugfix ticket into 'open' (optionally open_to_others=true to clear created_by_session_id, D40).",
+        description: "Lead Planner approves a 'requested', 'under_review', or 'emergency' ticket into 'open' (optionally open_to_others=true to clear created_by_session_id and release locks, D40/I2-C.1).",
     },
     ToolDef {
         name: "ticket.reject_request",
-        description: "Lead Planner rejects a 'requested' bugfix ticket into 'cancelled' with a mandatory reason and notifies the creator session (D40).",
+        description: "Lead Planner rejects a 'requested' or 'under_review' bugfix ticket into 'cancelled' with a mandatory reason and notifies the creator session (D40).",
     },
     ToolDef {
         name: "ticket.release_ownership",
-        description: "Lead Planner clears created_by_session_id and opens a creator-locked requested/emergency/open ticket to all workers (D40).",
+        description: "Lead Planner clears created_by_session_id and opens a creator-locked requested/under_review/emergency/open ticket to all workers (D40).",
+    },
+    ToolDef {
+        name: "ticket.extend_claim",
+        description: "Extend a held or active ticket claim window (allowed once per claim for workers, max 10 minutes = 600000 ms; Lead Planner may also extend a specific ticket deadline).",
+    },
+    ToolDef {
+        name: "ticket.set_priority",
+        description: "Lead Planner steers an unclaimed/open ticket to a specific worker session (priority_session_id) so workflow.status surfaces it in my_priority and prevents lost claim races.",
     },
     ToolDef {
         name: "ticket.claim",
@@ -158,7 +178,7 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "ticket.check",
-        description: "Check pending notices + reference staleness before committing.",
+        description: "Check pending notices, reference staleness, and optional structured compiler/linter diagnostics (auto|cargo|tsc|ruff|go; with optional background go test integration).",
     },
     ToolDef {
         name: "ticket.notices",
@@ -194,7 +214,7 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "buffer.patch",
-        description: "Apply a byte-range patch to an open virtual buffer.",
+        description: "Apply a byte-range, snippet-anchored, or whole-file replace ('mode: replace' or omitting start/end) patch to an open virtual buffer (guards against accidental start=0, end=0 prepends on non-empty update buffers).",
     },
     ToolDef {
         name: "buffer.preview",
@@ -202,7 +222,7 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "buffer.commit",
-        description: "Atomically commit an active ticket buffer after preflight; reports excluded pending tickets.",
+        description: "Atomically commit an active ticket buffer after syntax preflight (overridable via skip_syntax_preflight) and optional LSP check_diagnostics; reports excluded pending tickets.",
     },
     ToolDef {
         name: "buffer.discard",
@@ -265,6 +285,10 @@ pub const TOOLS: &[ToolDef] = &[
         description: "Execute an ordered sequence of MCP tool steps in a single request (supports return_only_final to minimize context, T-10.3).",
     },
     ToolDef {
+        name: "tools.schema",
+        description: "Return the full inputSchema and description of one tool ('tool') or of every tool you may call in one group ('group', e.g. 'group.editor' or 'editor') on demand (tools:read).",
+    },
+    ToolDef {
         name: "knowledge.list",
         description: "List documents under the workspace <knowledge_dir>/ directory (knowledges:read).",
     },
@@ -311,6 +335,10 @@ pub const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "job.status",
         description: "Check the status, heartbeat, exit_code, and latest output tail of a background job.",
+    },
+    ToolDef {
+        name: "job.log",
+        description: "Read paginated output log chunks (offset/limit cursor) of a background job without truncation.",
     },
     ToolDef {
         name: "job.wait",
@@ -411,6 +439,10 @@ pub const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "gh.pr_comment",
         description: "Comment on a GitHub pull request via gh CLI under gh:write (audited, D33).",
+    },
+    ToolDef {
+        name: "agent_support.create_issue",
+        description: "Create a GitHub issue on an allowlisted repository via the configured GitHub App bot identity (<app-slug>[bot]) with structured agent attribution metadata (gh:write, audited).",
     },
 ];
 
@@ -553,6 +585,8 @@ pub struct ToolRuntime {
     pub jobs: Arc<mcp_studio_core::jobs::BackgroundJobs>,
     /// Supervised Dashboard-registered workspace command runner.
     pub commands: Arc<mcp_studio_core::commands::CommandSupervisor>,
+    /// Active `(workspace_id, alias) -> ticket_ids` bindings for recording command verification evidence (`T-32.1`).
+    pub active_command_tickets: Mutex<HashMap<(String, String), Vec<String>>>,
     /// Virtual editor runtime (BufferStore + CommitPipeline + AST symbols, D28 / T-9.5).
     pub virtual_editor: Mutex<crate::virtual_editor::VirtualEditorManager>,
     /// Adaptive resource governor enforcing 75%-80% RAM ceilings & cooperative reclaim (F29 / D48).
@@ -565,6 +599,13 @@ pub struct ToolRuntime {
     pub default_max_tool_answer_chars: AtomicUsize,
     /// Outbound SSRF policy for JWKS/OAuth fetches (default blocks loopback/private/metadata).
     ssrf_policy: Mutex<mcp_studio_core::proxy::SsrfPolicy>,
+    /// In-memory cache for GitHub App Installation Access Token (`AS-A.2`).
+    pub agent_support_cache: Mutex<crate::agent_support::InstallationTokenCache>,
+    /// Per-workspace sliding-window rate limiter for `agent_support.create_issue` (`AS-B.2`).
+    pub agent_support_limiter: Mutex<crate::agent_support::AgentSupportRateLimiter>,
+    #[cfg(test)]
+    pub(crate) github_api_test_endpoint:
+        Mutex<Option<(String, mcp_studio_core::proxy::SsrfPolicy)>>,
     /// Boot-time durable queue recovery policy & summary (F20: T-20.1).
     replay_policy: Mutex<mcp_studio_core::queue::ReplayPolicy>,
     boot_replay: Mutex<Option<BootReplaySummary>>,
@@ -629,7 +670,7 @@ impl ToolRuntime {
         trusted_dir_projects: Vec<PathBuf>,
         governor: Arc<mcp_studio_core::resources::ResourceGovernor>,
     ) -> Arc<ToolRuntime> {
-        Arc::new(ToolRuntime {
+        let rt = Arc::new(ToolRuntime {
             db: Mutex::new(db),
             metrics: Metrics::default(),
             ws_metrics: Mutex::new(HashMap::new()),
@@ -646,6 +687,7 @@ impl ToolRuntime {
             master_key,
             jobs: mcp_studio_core::jobs::BackgroundJobs::new(),
             commands: mcp_studio_core::commands::CommandSupervisor::new(),
+            active_command_tickets: Mutex::new(HashMap::new()),
             virtual_editor: Mutex::new(crate::virtual_editor::VirtualEditorManager::new(
                 std::env::temp_dir().join(format!("mcp-studio-buffers-{}", std::process::id())),
             )),
@@ -654,10 +696,23 @@ impl ToolRuntime {
             symbol_info_budget: AtomicUsize::new(32_768),
             default_max_tool_answer_chars: AtomicUsize::new(32_768),
             ssrf_policy: Mutex::new(mcp_studio_core::proxy::SsrfPolicy::default()),
+            agent_support_cache: Mutex::new(crate::agent_support::InstallationTokenCache::default()),
+            agent_support_limiter: Mutex::new(
+                crate::agent_support::AgentSupportRateLimiter::default(),
+            ),
+            #[cfg(test)]
+            github_api_test_endpoint: Mutex::new(None),
             replay_policy: Mutex::new(mcp_studio_core::queue::ReplayPolicy::None),
             boot_replay: Mutex::new(None),
             queue: OnceLock::new(),
-        })
+        });
+        let weak_rt = Arc::downgrade(&rt);
+        rt.commands.set_status_hook(Arc::new(move |snap| {
+            if let Some(runtime) = weak_rt.upgrade() {
+                runtime.on_command_snapshot_updated(snap);
+            }
+        }));
+        rt
     }
 
     /// Register a weak-referenced ControlState reclaim callback (`HttpTraceStore`, `ReadCache`,
@@ -1270,10 +1325,36 @@ impl ToolRuntime {
             Err(e) => Err(e),
             Ok(_mem_guard) => {
                 if job.tool == "job.wait" {
-                    self.handle_job_wait(&job.workspace_id, &job.args).await
+                    self.handle_job_wait(
+                        &job.workspace_id,
+                        &job.agent_id,
+                        job.session_id.as_deref(),
+                        &job.args,
+                    )
+                    .await
+                } else if job.tool == "ticket.check" {
+                    self.handle_ticket_check_async(
+                        &job.workspace_id,
+                        &job.agent_id,
+                        job.session_id.as_deref(),
+                        &job.args,
+                    )
+                    .await
+                } else if job.tool == "agent_support.create_issue" {
+                    self.handle_agent_support_create_issue_async(
+                        &job.workspace_id,
+                        &job.agent_id,
+                        &job.args,
+                    )
+                    .await
                 } else if job.tool == "cmd.exec" {
-                    self.handle_cmd_exec(&job.workspace_id, &job.agent_id, &job.args)
-                        .await
+                    self.handle_cmd_exec(
+                        &job.workspace_id,
+                        &job.agent_id,
+                        job.session_id.as_deref(),
+                        &job.args,
+                    )
+                    .await
                 } else if job.tool == "cmd.kill" {
                     self.handle_cmd_kill(&job.workspace_id, &job.args).await
                 } else if job.tool.starts_with("git.") || job.tool.starts_with("gh.") {
@@ -1557,6 +1638,12 @@ impl ToolRuntime {
         // Tools that touch VirtualEditorManager or filesystem outside DB lock are handled
         // via dedicated helpers so `self.db` and `self.virtual_editor` locks never nest.
         match tool {
+            "ticket.check" => {
+                return self.handle_ticket_check_sync(workspace_id, agent_id, session_id, args);
+            }
+            "ticket.update" => {
+                return self.handle_ticket_update(workspace_id, agent_id, session_id, args, now);
+            }
             "ticket.delete" => return self.handle_ticket_delete(workspace_id, agent_id, args, now),
             "buffer.open" => {
                 return self.handle_buffer_open(workspace_id, agent_id, session_id, args, now);
@@ -1621,7 +1708,8 @@ impl ToolRuntime {
             | "profile.set_user"
             | "profile.set_project"
             | "profile.skip"
-            | "profile.mark_audit_done" => {
+            | "profile.mark_audit_done"
+            | "profile.defer_audit" => {
                 return self.handle_profile_tool(workspace_id, tool, session_id, args, now);
             }
             "plan.create" | "plan.update" | "plan.list" | "plan.read" | "plan.validate"
@@ -1650,6 +1738,15 @@ impl ToolRuntime {
             }
             "cmd.list" => return self.handle_cmd_list(workspace_id),
             "cmd.status" => return self.handle_cmd_status(workspace_id, args),
+            "agent_support.create_issue" => {
+                return self.execute_agent_support_create_issue(workspace_id, agent_id, args);
+            }
+            "tools.schema" => {
+                return Err(ToolFailure::new(
+                    "invalid_params",
+                    "tools.schema must be invoked directly via MCP tools/call, not inside batch.exec",
+                ));
+            }
             _ => {}
         }
 
@@ -1657,12 +1754,17 @@ impl ToolRuntime {
         let conn = conn.conn();
 
         // Phase 9 (T-9.4 / D29): auto renew_lease when an active session/agent invokes a tool on its own
-        // non-expired claimed/in_progress ticket (never silently renews an already-expired ticket).
+        // non-expired, non-held claimed/in_progress ticket (never silently renews an expired or held ticket).
         if let Some(tid) = arg("ticket_id")
-            && !matches!(tool, "ticket.claim" | "ticket.release")
+            && !matches!(
+                tool,
+                "ticket.claim" | "ticket.release" | "ticket.extend_claim"
+            )
             && let Ok(Some(t)) = repo::get_ticket(conn, workspace_id, &tid)
             && ticket_owned_by(&t, agent_id, session_id)
             && matches!(t.state.as_str(), "claimed" | "in_progress")
+            && t.claim_hold_at.is_none()
+            && t.claim_paused_at.is_none()
             && t.claim_expires_at.is_none_or(|exp| exp > now)
         {
             let renew_ttl = match t.claim_expires_at {
@@ -2150,6 +2252,40 @@ impl ToolRuntime {
                     "knowledge_refs": normalized_refs,
                 }))
             }
+            "ticket.review_request" => {
+                let tid = arg("ticket_id")
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "ticket_id is required"))?;
+                let resume = args
+                    .get("resume")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let t = if resume {
+                    repo::resume_ticket_request_from_review(
+                        conn,
+                        workspace_id,
+                        &tid,
+                        "oauth",
+                        Some(agent_id),
+                        now,
+                    )
+                } else {
+                    repo::start_ticket_request_review(
+                        conn,
+                        workspace_id,
+                        &tid,
+                        "oauth",
+                        Some(agent_id),
+                        now,
+                    )
+                }
+                .map_err(fail)?;
+                Ok(json!({
+                    "ticket_id": t.id,
+                    "state": t.state,
+                    "emergency_at": t.emergency_at,
+                    "escalation_paused_remaining_ms": t.escalation_paused_remaining_ms,
+                }))
+            }
             "ticket.approve_request" => {
                 let tid = arg("ticket_id")
                     .ok_or_else(|| ToolFailure::new("invalid_params", "ticket_id is required"))?;
@@ -2253,6 +2389,47 @@ impl ToolRuntime {
                 let reason = arg("reason")
                     .filter(|s| !s.trim().is_empty())
                     .ok_or_else(|| ToolFailure::new("invalid_params", "reason is required"))?;
+                if reason.to_ascii_lowercase().contains("duplicate_resolved") {
+                    let req_t = repo::get_ticket(conn, workspace_id, &tid)
+                        .map_err(fail)?
+                        .ok_or_else(|| ToolFailure::new("not_found", "ticket not found"))?;
+                    let req_targets = repo::parse_ticket_files(&req_t.files_json);
+                    let dup_source = arg("duplicate_of_ticket_id");
+                    let verified = if let Some(ref src_tid) = dup_source {
+                        repo::verify_ticket_applied_for_targets(
+                            conn,
+                            workspace_id,
+                            src_tid,
+                            &req_targets,
+                        )
+                        .map_err(fail)?
+                    } else {
+                        let done_tickets =
+                            repo::list_tickets(conn, workspace_id, Some("done")).map_err(fail)?;
+                        let mut any_verified = false;
+                        for dt in done_tickets {
+                            if dt.id != tid
+                                && repo::verify_ticket_applied_for_targets(
+                                    conn,
+                                    workspace_id,
+                                    &dt.id,
+                                    &req_targets,
+                                )
+                                .unwrap_or(false)
+                            {
+                                any_verified = true;
+                                break;
+                            }
+                        }
+                        any_verified
+                    };
+                    if !verified {
+                        return Err(ToolFailure::new(
+                            "duplicate_not_applied",
+                            "cannot reject as duplicate_resolved: no verified applied edit_provenance and disk file match found for the requested targets",
+                        ));
+                    }
+                }
                 let t = repo::reject_ticket_request(
                     conn,
                     workspace_id,
@@ -2287,6 +2464,70 @@ impl ToolRuntime {
                     "ticket_id": t.id,
                     "state": t.state,
                     "created_by_session_id": t.created_by_session_id,
+                }))
+            }
+            "ticket.extend_claim" => {
+                let tid = arg("ticket_id")
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "ticket_id is required"))?;
+                let extend_ms = args
+                    .get("extend_ms")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(domain::MAX_CLAIM_EXTEND_MS);
+                let is_lead = match session_id {
+                    Some(sid) if !sid.trim().is_empty() => {
+                        mcp_studio_storage::mcp_sessions::has_ticket_create_delegate(
+                            conn,
+                            workspace_id,
+                            sid,
+                            now,
+                        )
+                        .unwrap_or(false)
+                    }
+                    _ => false,
+                };
+                let t = repo::extend_ticket_claim(
+                    conn,
+                    workspace_id,
+                    &tid,
+                    agent_id,
+                    session_id,
+                    is_lead,
+                    extend_ms,
+                    now,
+                )
+                .map_err(fail)?;
+                Ok(json!({
+                    "ticket_id": t.id,
+                    "state": t.state,
+                    "claim_expires_at": t.claim_expires_at,
+                    "claim_hold_at": t.claim_hold_at,
+                    "claim_extended_count": t.claim_extended_count,
+                    "max_extend_count": domain::MAX_CLAIM_EXTEND_COUNT,
+                    "max_extend_ms": domain::MAX_CLAIM_EXTEND_MS,
+                }))
+            }
+            "ticket.set_priority" => {
+                let tid = arg("ticket_id")
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "ticket_id is required"))?;
+                let prio_sid = args
+                    .get("priority_session_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let t = repo::set_ticket_priority_session(
+                    conn,
+                    workspace_id,
+                    &tid,
+                    prio_sid,
+                    "oauth",
+                    Some(agent_id),
+                    now,
+                )
+                .map_err(fail)?;
+                Ok(json!({
+                    "ticket_id": t.id,
+                    "state": t.state,
+                    "priority_session_id": t.priority_session_id,
                 }))
             }
             "ticket.release" => {
@@ -2328,126 +2569,7 @@ impl ToolRuntime {
                 repo::release_ticket_locks(conn, workspace_id, &tid).map_err(fail)?;
                 Ok(json!({ "ticket_id": t.id, "state": t.state }))
             }
-            "ticket.update" => {
-                let tid = arg("ticket_id")
-                    .ok_or_else(|| ToolFailure::new("invalid_params", "ticket_id is required"))?;
-                let to = arg("state")
-                    .ok_or_else(|| ToolFailure::new("invalid_params", "state is required"))?;
-                let state = domain::TicketState::parse(&to)
-                    .ok_or_else(|| ToolFailure::new("invalid_params", "unknown state"))?;
-                let reason = arg("reason").unwrap_or_default();
-
-                if state == domain::TicketState::Claimed {
-                    return Err(ToolFailure::new(
-                        "invalid_state",
-                        "use ticket.claim to claim a ticket",
-                    ));
-                }
-                if let Some(existing) = repo::get_ticket(conn, workspace_id, &tid).map_err(fail)? {
-                    if existing.state == "requested" {
-                        return Err(ToolFailure::new(
-                            "request_review_pending",
-                            "requested tickets cannot be transitioned via ticket.update; use ticket.approve_request or ticket.reject_request",
-                        ));
-                    }
-                    if let Some(ref creator_sid) = existing.created_by_session_id {
-                        if state == domain::TicketState::Open {
-                            return Err(ToolFailure::new(
-                                "creator_ownership_locked",
-                                format!(
-                                    "ticket '{tid}' is bound to creator session and must be completed by the creator unless Lead Planner calls ticket.release_ownership"
-                                ),
-                            ));
-                        }
-                        if session_id != Some(creator_sid.as_str()) {
-                            return Err(ToolFailure::new(
-                                "creator_ownership_locked",
-                                format!(
-                                    "ticket '{tid}' is reserved for creator session '{creator_sid}'"
-                                ),
-                            ));
-                        }
-                        if state == domain::TicketState::Cancelled {
-                            return Err(ToolFailure::new(
-                                "creator_ownership_locked",
-                                format!(
-                                    "ticket '{tid}' is bound to creator session and cannot be cancelled via ticket.update without Lead Planner action"
-                                ),
-                            ));
-                        }
-                    }
-                    if (existing.owner_agent.is_some() || existing.mcp_session_id.is_some())
-                        && !ticket_owned_by(&existing, agent_id, session_id)
-                    {
-                        return Err(ToolFailure::new(
-                            "ticket_not_owned",
-                            format!("ticket '{tid}' is owned by another session"),
-                        ));
-                    }
-                }
-
-                // Commit (→ review) requires base_versions (D24 optimistic locking).
-                if state == domain::TicketState::Review {
-                    let stale =
-                        repo::commit_stale_check(conn, workspace_id, &tid, &[]).map_err(fail)?;
-                    // explicit base_versions are validated below when provided.
-                    let bases: Vec<(String, i64)> = args
-                        .get("base_versions")
-                        .and_then(|v| v.as_object())
-                        .map(|m| {
-                            m.iter()
-                                .filter_map(|(k, v)| v.as_i64().map(|n| (k.clone(), n)))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let stale = if bases.is_empty() && !args.get("base_versions").is_some() {
-                        stale // without base_versions → use baseline refs
-                    } else {
-                        repo::commit_stale_check(conn, workspace_id, &tid, &bases).map_err(fail)?
-                    };
-                    if !stale.is_empty() {
-                        return Err(ToolFailure::new(
-                            "stale_reference",
-                            serde_json::to_string(&json!({
-                                "message": "stale reference: re-read the latest plan version before committing",
-                                "stale": stale,
-                            }))
-                            .unwrap_or_default(),
-                        ));
-                    }
-                }
-
-                let t = repo::transition(
-                    conn,
-                    workspace_id,
-                    &tid,
-                    state,
-                    domain::Actor::Agent,
-                    Some(agent_id),
-                    &reason,
-                    now,
-                )
-                .map_err(fail)?;
-                if t.state == "done"
-                    && let Err(e) = mcp_studio_storage::profile::record_workspace_audit_change(
-                        conn,
-                        workspace_id,
-                        now,
-                    )
-                {
-                    self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
-                    eprintln!(
-                        "{}",
-                        json!({
-                            "level": "warn",
-                            "msg": "failed to record workspace audit change on ticket.update(done)",
-                            "workspace_id": workspace_id,
-                            "error": e.to_string(),
-                        })
-                    );
-                }
-                Ok(json!({ "ticket_id": t.id, "state": t.state }))
-            }
+            "ticket.update" => unreachable!("handled prior to db lock"),
             "ticket.list" => {
                 let state = arg("state");
                 let list =
@@ -2479,6 +2601,10 @@ impl ToolRuntime {
                                 "created_by_session_id": t.created_by_session_id,
                                 "request_urgency": t.request_urgency,
                                 "emergency_at": t.emergency_at,
+                                "claim_expires_at": t.claim_expires_at,
+                                "claim_hold_at": t.claim_hold_at,
+                                "claim_extended_count": t.claim_extended_count,
+                                "priority_session_id": t.priority_session_id,
                                 "files": repo::parse_ticket_files(&t.files_json),
                                 "plan_version": t.plan_version,
                                 "frozen": t.plan_frozen,
@@ -2674,6 +2800,36 @@ impl ToolRuntime {
                     .map_err(fail)?;
                 let notes = repo::list_ticket_notes(conn, workspace_id, &tid).map_err(fail)?;
                 let contracts = repo::list_contracts(conn, workspace_id, &tid).map_err(fail)?;
+                let db_stamp = mcp_studio_storage::commands::compute_workspace_tree_stamp(
+                    conn,
+                    workspace_id,
+                    &tid,
+                )
+                .unwrap_or_default();
+                let tree_stamp = format!("{db_stamp}:bclean");
+                let verification_gates =
+                    mcp_studio_storage::commands::evaluate_ticket_verification_gates(
+                        conn,
+                        workspace_id,
+                        &tid,
+                        &tree_stamp,
+                    )
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|g| {
+                        json!({
+                            "command_id": g.command_id,
+                            "alias": g.alias,
+                            "command": g.command,
+                            "mode": g.mode,
+                            "status": g.status,
+                            "verified_ok": g.verified_ok,
+                            "stale": g.stale,
+                            "exit_code": g.exit_code,
+                            "ran_at": g.ran_at,
+                        })
+                    })
+                    .collect::<Vec<_>>();
                 Ok(json!({
                     "ticket_id": plan.id,
                     "plan_id": plan.plan_id,
@@ -2702,143 +2858,10 @@ impl ToolRuntime {
                         "version": c.version,
                     })).collect::<Vec<_>>(),
                     "notes": notes.iter().map(operator_note_json).collect::<Vec<_>>(),
+                    "verification_gates": verification_gates,
                     "acked_notices": acked,
                     "acked_operator_notes": acked_notes,
                 }))
-            }
-            "ticket.check" => {
-                // the session/agent's pending notices + their tickets' reference staleness
-                // + optional structured compiler/linter diagnostics (`T-15.4` / `D37`).
-                let all_tickets = repo::list_tickets(conn, workspace_id, None).map_err(fail)?;
-                let owned_tickets: Vec<repo::Ticket> = all_tickets
-                    .into_iter()
-                    .filter(|t| ticket_owned_by(t, agent_id, session_id))
-                    .collect();
-                let owned: Vec<String> = owned_tickets.iter().map(|t| t.id.clone()).collect();
-                let notices = repo::pending_notices(conn, workspace_id, &owned).map_err(fail)?;
-                let mut stale = Vec::new();
-                for t in &owned {
-                    stale.extend(
-                        repo::commit_stale_check(conn, workspace_id, t, &[]).map_err(fail)?,
-                    );
-                }
-
-                let run_check = args
-                    .get("run_check")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                let checker_hint = arg("checker");
-                let raw_output = arg("raw_output");
-
-                if run_check || checker_hint.is_some() || raw_output.is_some() {
-                    let ws = mcp_studio_storage::workspaces::get(conn, workspace_id)
-                        .map_err(|e| ToolFailure::new("db_error", e.to_string()))?
-                        .ok_or_else(|| ToolFailure::new("not_found", "workspace not found"))?;
-                    let proj_dir = PathBuf::from(&ws.project_dir);
-
-                    let (detected_tool, raw_text) = if let Some(raw) = raw_output {
-                        let (label, _) = crate::diagnostics_parser::parse_auto(
-                            checker_hint.as_deref(),
-                            &raw,
-                            &proj_dir,
-                        );
-                        (label.to_string(), raw)
-                    } else {
-                        if ws.project_dir.trim().is_empty() {
-                            return Err(ToolFailure::new(
-                                "invalid_params",
-                                "workspace project_dir is not configured",
-                            ));
-                        }
-                        let (tool_label, output) =
-                            crate::diagnostics_parser::run_workspace_checker(
-                                &proj_dir,
-                                checker_hint.as_deref(),
-                            )
-                            .map_err(|e| ToolFailure::new("checker_failed", e))?;
-                        (tool_label.to_string(), output)
-                    };
-
-                    let (parsed_tool, mut diags) = crate::diagnostics_parser::parse_auto(
-                        Some(detected_tool.as_str()),
-                        &raw_text,
-                        &proj_dir,
-                    );
-                    let effective_tool = if parsed_tool == "auto" {
-                        detected_tool
-                    } else {
-                        parsed_tool.to_string()
-                    };
-
-                    // Optional path filter (explicit `paths` array or `scope_to_ticket: true`)
-                    let mut path_filter: std::collections::HashSet<String> = args
-                        .get("paths")
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|v| v.as_str())
-                                .map(|p| {
-                                    crate::diagnostics_parser::normalize_diag_path(p, &proj_dir)
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-
-                    if args
-                        .get("scope_to_ticket")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false)
-                    {
-                        for t in &owned_tickets {
-                            for ft in repo::parse_ticket_files(&t.files_json) {
-                                path_filter.insert(crate::diagnostics_parser::normalize_diag_path(
-                                    &ft.path, &proj_dir,
-                                ));
-                            }
-                        }
-                    }
-
-                    if !path_filter.is_empty() {
-                        diags.retain(|d| path_filter.contains(&d.file));
-                    }
-
-                    crate::diagnostics_parser::enrich_diagnostics_with_symbols(
-                        conn,
-                        workspace_id,
-                        &proj_dir,
-                        &mut diags,
-                    );
-
-                    let total = diags.len();
-                    let errors = diags.iter().filter(|d| d.severity == "error").count();
-                    let warnings = diags.iter().filter(|d| d.severity == "warning").count();
-                    let max_diags = args
-                        .get("max_diagnostics")
-                        .and_then(|v| v.as_u64())
-                        .map(|n| (n as usize).clamp(1, 200))
-                        .unwrap_or(50);
-                    let truncated = diags.len() > max_diags;
-                    if truncated {
-                        diags.truncate(max_diags);
-                    }
-
-                    Ok(json!({
-                        "notices": notices.iter().map(notice_json).collect::<Vec<_>>(),
-                        "stale": stale,
-                        "diagnostics": diags,
-                        "diagnostic_summary": {
-                            "checker": effective_tool,
-                            "total": total,
-                            "errors": errors,
-                            "warnings": warnings,
-                            "truncated": truncated,
-                        }
-                    }))
-                } else {
-                    Ok(
-                        json!({ "notices": notices.iter().map(notice_json).collect::<Vec<_>>(), "stale": stale }),
-                    )
-                }
             }
             "ticket.notices" => {
                 let owned: Vec<String> = repo::list_tickets(conn, workspace_id, None)
@@ -2988,6 +3011,32 @@ impl ToolRuntime {
                 let snap = self.jobs.status(workspace_id, &jid).map_err(map_job_err)?;
                 Ok(job_snapshot_json(&snap, false))
             }
+            "job.log" => {
+                let jid = arg("job_id")
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "job_id is required"))?;
+                let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
+                let limit = args
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize)
+                    .unwrap_or(mcp_studio_core::jobs::DEFAULT_JOB_LOG_LIMIT_BYTES);
+                let page = self
+                    .jobs
+                    .read_log(workspace_id, &jid, offset, limit)
+                    .map_err(map_job_err)?;
+                Ok(json!({
+                    "job_id": page.job_id,
+                    "status": page.status.as_str(),
+                    "offset": page.offset,
+                    "next_offset": page.next_offset,
+                    "base_offset": page.base_offset,
+                    "total_bytes": page.total_bytes,
+                    "has_more": page.has_more,
+                    "eof": page.eof,
+                    "truncated_before": page.truncated_before,
+                    "chunk": page.chunk,
+                }))
+            }
             "job.cancel" => {
                 let jid = arg("job_id")
                     .ok_or_else(|| ToolFailure::new("invalid_params", "job_id is required"))?;
@@ -3009,9 +3058,404 @@ impl ToolRuntime {
         }
     }
 
+    #[allow(clippy::type_complexity)]
+    fn load_ticket_check_context(
+        &self,
+        workspace_id: &str,
+        agent_id: &str,
+        session_id: Option<&str>,
+    ) -> Result<
+        (
+            Vec<repo::Ticket>,
+            Vec<repo::Notice>,
+            Vec<Value>,
+            Option<String>,
+        ),
+        ToolFailure,
+    > {
+        let conn = mcp_studio_core::lock(&self.db);
+        let conn = conn.conn();
+        let all_tickets = repo::list_tickets(conn, workspace_id, None).map_err(fail)?;
+        let owned_tickets: Vec<repo::Ticket> = all_tickets
+            .into_iter()
+            .filter(|t| ticket_owned_by(t, agent_id, session_id))
+            .collect();
+        let owned: Vec<String> = owned_tickets.iter().map(|t| t.id.clone()).collect();
+        let notices = repo::pending_notices(conn, workspace_id, &owned).map_err(fail)?;
+        let mut stale = Vec::new();
+        for t in &owned {
+            stale.extend(repo::commit_stale_check(conn, workspace_id, t, &[]).map_err(fail)?);
+        }
+        let project_dir = mcp_studio_storage::workspaces::get(conn, workspace_id)
+            .map_err(|e| ToolFailure::new("db_error", e.to_string()))?
+            .map(|ws| ws.project_dir);
+        Ok((owned_tickets, notices, stale, project_dir))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_ticket_check_diagnostics(
+        &self,
+        workspace_id: &str,
+        proj_dir: &std::path::Path,
+        owned_tickets: &[repo::Ticket],
+        args: &Value,
+        detected_tool: String,
+        raw_text: &str,
+    ) -> (
+        String,
+        Vec<crate::diagnostics_parser::StructuredDiagnostic>,
+        usize,
+        usize,
+        usize,
+        bool,
+    ) {
+        let (parsed_tool, mut diags) =
+            crate::diagnostics_parser::parse_auto(Some(detected_tool.as_str()), raw_text, proj_dir);
+        let effective_tool = if parsed_tool == "auto" {
+            detected_tool
+        } else {
+            parsed_tool.to_string()
+        };
+
+        let mut path_filter: std::collections::HashSet<String> = args
+            .get("paths")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str())
+                    .map(|p| crate::diagnostics_parser::normalize_diag_path(p, proj_dir))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if args
+            .get("scope_to_ticket")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            for t in owned_tickets {
+                for ft in repo::parse_ticket_files(&t.files_json) {
+                    path_filter.insert(crate::diagnostics_parser::normalize_diag_path(
+                        &ft.path, proj_dir,
+                    ));
+                }
+            }
+        }
+
+        if !path_filter.is_empty() {
+            diags.retain(|d| path_filter.contains(&d.file));
+        }
+
+        {
+            let conn = mcp_studio_core::lock(&self.db);
+            crate::diagnostics_parser::enrich_diagnostics_with_symbols(
+                conn.conn(),
+                workspace_id,
+                proj_dir,
+                &mut diags,
+            );
+        }
+
+        let total = diags.len();
+        let errors = diags.iter().filter(|d| d.severity == "error").count();
+        let warnings = diags.iter().filter(|d| d.severity == "warning").count();
+        let max_diags = args
+            .get("max_diagnostics")
+            .and_then(|v| v.as_u64())
+            .map(|n| (n as usize).clamp(1, 200))
+            .unwrap_or(50);
+        let truncated = diags.len() > max_diags;
+        if truncated {
+            diags.truncate(max_diags);
+        }
+        (effective_tool, diags, total, errors, warnings, truncated)
+    }
+
+    fn start_go_test_job(
+        &self,
+        workspace_id: &str,
+        agent_id: &str,
+        proj_dir: &std::path::Path,
+        args: &Value,
+    ) -> Result<mcp_studio_core::jobs::JobSnapshot, ToolFailure> {
+        if !self.is_job_command_allowed(workspace_id, "go") {
+            self.record_ws_metric(workspace_id, |m| {
+                m.policy_denied += 1;
+            });
+            return Err(ToolFailure::new(
+                "policy_denied",
+                "program 'go' is not allowed by workspace command policy",
+            ));
+        }
+        if !self.trusted_dir_projects.is_empty() {
+            mcp_studio_core::policy::validate_project_dir(proj_dir, &self.trusted_dir_projects)
+                .map_err(|e| ToolFailure::new("untrusted_dir", e.to_string()))?;
+        }
+        let timeout_ms = args.get("timeout_ms").and_then(|v| v.as_i64());
+        self.jobs
+            .start_command(mcp_studio_core::jobs::StartCommandReq {
+                workspace_id: workspace_id.to_string(),
+                agent_id: agent_id.to_string(),
+                program: "go".to_string(),
+                args: vec!["test".to_string(), "./...".to_string()],
+                cwd: Some(proj_dir.to_path_buf()),
+                label: Some("ticket.check: go test ./...".to_string()),
+                timeout_ms,
+            })
+            .map_err(map_job_err)
+    }
+
+    async fn handle_ticket_check_async(
+        &self,
+        workspace_id: &str,
+        agent_id: &str,
+        session_id: Option<&str>,
+        args: &Value,
+    ) -> Result<Value, ToolFailure> {
+        let (owned_tickets, notices, stale, raw_proj_dir_opt) =
+            self.load_ticket_check_context(workspace_id, agent_id, session_id)?;
+
+        let run_check = args
+            .get("run_check")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let run_tests = args
+            .get("run_tests")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let checker_hint = args
+            .get("checker")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        let raw_output = args
+            .get("raw_output")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+
+        if !(run_check || checker_hint.is_some() || raw_output.is_some() || run_tests) {
+            return Ok(json!({
+                "notices": notices.iter().map(notice_json).collect::<Vec<_>>(),
+                "stale": stale,
+            }));
+        }
+
+        let raw_proj_dir =
+            raw_proj_dir_opt.ok_or_else(|| ToolFailure::new("not_found", "workspace not found"))?;
+        let proj_dir = PathBuf::from(&raw_proj_dir);
+        let _claim_pause =
+            ClaimPauseGuard::for_owned_tickets(self, workspace_id, agent_id, session_id, now_ms());
+
+        let (detected_tool, raw_text) = if let Some(raw) = raw_output {
+            let (label, _) =
+                crate::diagnostics_parser::parse_auto(checker_hint.as_deref(), &raw, &proj_dir);
+            (label.to_string(), raw)
+        } else {
+            if raw_proj_dir.trim().is_empty() {
+                return Err(ToolFailure::new(
+                    "invalid_params",
+                    "workspace project_dir is not configured",
+                ));
+            }
+            let dir_for_task = proj_dir.clone();
+            let hint_for_task = checker_hint.clone();
+            let (tool_label, output) = tokio::task::spawn_blocking(move || {
+                crate::diagnostics_parser::run_workspace_checker(
+                    &dir_for_task,
+                    hint_for_task.as_deref(),
+                )
+            })
+            .await
+            .map_err(|e| ToolFailure::new("checker_failed", format!("checker worker failed: {e}")))?
+            .map_err(|e| ToolFailure::new("checker_failed", e))?;
+            (tool_label.to_string(), output)
+        };
+
+        let (effective_tool, diags, total, errors, warnings, truncated) = self
+            .finalize_ticket_check_diagnostics(
+                workspace_id,
+                &proj_dir,
+                &owned_tickets,
+                args,
+                detected_tool,
+                &raw_text,
+            );
+
+        let mut resp = json!({
+            "notices": notices.iter().map(notice_json).collect::<Vec<_>>(),
+            "stale": stale,
+            "diagnostics": diags,
+            "diagnostic_summary": {
+                "checker": effective_tool,
+                "total": total,
+                "errors": errors,
+                "warnings": warnings,
+                "truncated": truncated,
+            }
+        });
+
+        if run_tests && effective_tool == "go" {
+            if raw_proj_dir.trim().is_empty() {
+                return Err(ToolFailure::new(
+                    "invalid_params",
+                    "workspace project_dir is not configured",
+                ));
+            }
+            let test_job_json = if errors > 0 {
+                json!({
+                    "skipped": true,
+                    "reason": "skipped go test ./... because go build reported compile errors",
+                })
+            } else {
+                let snap = self.start_go_test_job(workspace_id, agent_id, &proj_dir, args)?;
+                let wait_for_tests = args
+                    .get("wait_for_tests")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                if wait_for_tests {
+                    let max_wait_ms = args
+                        .get("max_wait_ms")
+                        .and_then(|v| v.as_u64())
+                        .map(|ms| ms.clamp(100, 120_000))
+                        .unwrap_or(15_000);
+                    let (waited, heartbeat) = self
+                        .jobs
+                        .wait(workspace_id, &snap.id, Some(max_wait_ms))
+                        .await
+                        .map_err(map_job_err)?;
+                    job_snapshot_json(&waited, heartbeat)
+                } else {
+                    json!({
+                        "job_id": snap.id,
+                        "status": snap.status.as_str(),
+                        "label": snap.label,
+                        "timeout_ms": snap.timeout_ms,
+                        "poll_after_ms": mcp_studio_core::jobs::HEARTBEAT_INTERVAL_MS,
+                    })
+                }
+            };
+            if let Some(obj) = resp.as_object_mut() {
+                obj.insert("test_job".to_string(), test_job_json);
+            }
+        }
+
+        Ok(resp)
+    }
+
+    /// Synchronous fallback used when `ticket.check` is invoked inside `batch.exec`.
+    fn handle_ticket_check_sync(
+        &self,
+        workspace_id: &str,
+        agent_id: &str,
+        session_id: Option<&str>,
+        args: &Value,
+    ) -> Result<Value, ToolFailure> {
+        let (owned_tickets, notices, stale, raw_proj_dir_opt) =
+            self.load_ticket_check_context(workspace_id, agent_id, session_id)?;
+
+        let run_check = args
+            .get("run_check")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let run_tests = args
+            .get("run_tests")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let checker_hint = args
+            .get("checker")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        let raw_output = args
+            .get("raw_output")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+
+        if !(run_check || checker_hint.is_some() || raw_output.is_some() || run_tests) {
+            return Ok(json!({
+                "notices": notices.iter().map(notice_json).collect::<Vec<_>>(),
+                "stale": stale,
+            }));
+        }
+
+        let raw_proj_dir =
+            raw_proj_dir_opt.ok_or_else(|| ToolFailure::new("not_found", "workspace not found"))?;
+        let proj_dir = PathBuf::from(&raw_proj_dir);
+        let (detected_tool, raw_text) = if let Some(raw) = raw_output {
+            let (label, _) =
+                crate::diagnostics_parser::parse_auto(checker_hint.as_deref(), &raw, &proj_dir);
+            (label.to_string(), raw)
+        } else {
+            if raw_proj_dir.trim().is_empty() {
+                return Err(ToolFailure::new(
+                    "invalid_params",
+                    "workspace project_dir is not configured",
+                ));
+            }
+            let (tool_label, output) = crate::diagnostics_parser::run_workspace_checker(
+                &proj_dir,
+                checker_hint.as_deref(),
+            )
+            .map_err(|e| ToolFailure::new("checker_failed", e))?;
+            (tool_label.to_string(), output)
+        };
+
+        let (effective_tool, diags, total, errors, warnings, truncated) = self
+            .finalize_ticket_check_diagnostics(
+                workspace_id,
+                &proj_dir,
+                &owned_tickets,
+                args,
+                detected_tool,
+                &raw_text,
+            );
+
+        let mut resp = json!({
+            "notices": notices.iter().map(notice_json).collect::<Vec<_>>(),
+            "stale": stale,
+            "diagnostics": diags,
+            "diagnostic_summary": {
+                "checker": effective_tool,
+                "total": total,
+                "errors": errors,
+                "warnings": warnings,
+                "truncated": truncated,
+            }
+        });
+
+        if run_tests && effective_tool == "go" {
+            if raw_proj_dir.trim().is_empty() {
+                return Err(ToolFailure::new(
+                    "invalid_params",
+                    "workspace project_dir is not configured",
+                ));
+            }
+            let test_job_json = if errors > 0 {
+                json!({
+                    "skipped": true,
+                    "reason": "skipped go test ./... because go build reported compile errors",
+                })
+            } else {
+                let snap = self.start_go_test_job(workspace_id, agent_id, &proj_dir, args)?;
+                json!({
+                    "job_id": snap.id,
+                    "status": snap.status.as_str(),
+                    "label": snap.label,
+                    "timeout_ms": snap.timeout_ms,
+                    "poll_after_ms": mcp_studio_core::jobs::HEARTBEAT_INTERVAL_MS,
+                })
+            };
+            if let Some(obj) = resp.as_object_mut() {
+                obj.insert("test_job".to_string(), test_job_json);
+            }
+        }
+
+        Ok(resp)
+    }
+
     async fn handle_job_wait(
         &self,
         workspace_id: &str,
+        agent_id: &str,
+        session_id: Option<&str>,
         args: &Value,
     ) -> Result<Value, ToolFailure> {
         let jid = args
@@ -3019,12 +3463,97 @@ impl ToolRuntime {
             .and_then(|v| v.as_str())
             .ok_or_else(|| ToolFailure::new("invalid_params", "job_id is required"))?;
         let max_wait_ms = args.get("max_wait_ms").and_then(|v| v.as_u64());
+        let _claim_pause =
+            ClaimPauseGuard::for_owned_tickets(self, workspace_id, agent_id, session_id, now_ms());
         let (snap, heartbeat) = self
             .jobs
             .wait(workspace_id, jid, max_wait_ms)
             .await
             .map_err(map_job_err)?;
         Ok(job_snapshot_json(&snap, heartbeat))
+    }
+}
+
+/// RAII guard that pauses claim deadlines for active tickets during in-flight `buffer.commit`
+/// or `job.wait` calls and shifts `claim_expires_at` forward when the operation finishes (I2-C.3).
+pub(super) struct ClaimPauseGuard<'a> {
+    rt: &'a ToolRuntime,
+    workspace_id: String,
+    ticket_ids: Vec<String>,
+}
+
+impl<'a> ClaimPauseGuard<'a> {
+    pub(super) fn for_ticket(
+        rt: &'a ToolRuntime,
+        workspace_id: &str,
+        ticket_id: &str,
+        now: i64,
+    ) -> Self {
+        let mut paused = Vec::new();
+        {
+            let conn = mcp_studio_core::lock(&rt.db);
+            if repo::pause_claim_timer(conn.conn(), workspace_id, ticket_id, now).unwrap_or(false) {
+                paused.push(ticket_id.to_string());
+            }
+        }
+        Self {
+            rt,
+            workspace_id: workspace_id.to_string(),
+            ticket_ids: paused,
+        }
+    }
+
+    pub(super) fn for_owned_tickets(
+        rt: &'a ToolRuntime,
+        workspace_id: &str,
+        agent_id: &str,
+        session_id: Option<&str>,
+        now: i64,
+    ) -> Self {
+        let mut paused = Vec::new();
+        {
+            let conn = mcp_studio_core::lock(&rt.db);
+            if let Ok(list) = repo::list_tickets(conn.conn(), workspace_id, None) {
+                for t in list {
+                    if matches!(t.state.as_str(), "claimed" | "in_progress" | "unfinished")
+                        && ticket_owned_by(&t, agent_id, session_id)
+                        && repo::pause_claim_timer(conn.conn(), workspace_id, &t.id, now)
+                            .unwrap_or(false)
+                    {
+                        paused.push(t.id);
+                    }
+                }
+            }
+        }
+        Self {
+            rt,
+            workspace_id: workspace_id.to_string(),
+            ticket_ids: paused,
+        }
+    }
+}
+
+impl Drop for ClaimPauseGuard<'_> {
+    fn drop(&mut self) {
+        if self.ticket_ids.is_empty() {
+            return;
+        }
+        let now = now_ms();
+        let conn = mcp_studio_core::lock(&self.rt.db);
+        for tid in &self.ticket_ids {
+            if let Err(e) = repo::resume_claim_timer(conn.conn(), &self.workspace_id, tid, now) {
+                eprintln!(
+                    "{}",
+                    json!({
+                        "level": "warn",
+                        "msg": "failed to resume claim timer after in-flight operation",
+                        "workspace_id": self.workspace_id,
+                        "ticket_id": tid,
+                        "error": e.to_string(),
+                    })
+                );
+            }
+        }
     }
 }
 
@@ -3150,6 +3679,249 @@ impl ToolRuntime {
             ));
         }
         Ok(())
+    }
+
+    fn handle_ticket_update(
+        &self,
+        workspace_id: &str,
+        agent_id: &str,
+        session_id: Option<&str>,
+        args: &Value,
+        now: i64,
+    ) -> Result<Value, ToolFailure> {
+        let tid = args
+            .get("ticket_id")
+            .and_then(|v| v.as_str())
+            .map(String::from)
+            .ok_or_else(|| ToolFailure::new("invalid_params", "ticket_id is required"))?;
+        let to = args
+            .get("state")
+            .and_then(|v| v.as_str())
+            .map(String::from)
+            .ok_or_else(|| ToolFailure::new("invalid_params", "state is required"))?;
+        let state = domain::TicketState::parse(&to)
+            .ok_or_else(|| ToolFailure::new("invalid_params", "unknown state"))?;
+        let reason = args
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+
+        if state == domain::TicketState::Claimed {
+            return Err(ToolFailure::new(
+                "invalid_state",
+                "use ticket.claim to claim a ticket",
+            ));
+        }
+
+        let is_lead = {
+            let conn = mcp_studio_core::lock(&self.db);
+            session_id.is_some_and(|sid| {
+                mcp_studio_storage::mcp_sessions::has_ticket_create_delegate(
+                    conn.conn(),
+                    workspace_id,
+                    sid,
+                    now,
+                )
+                .unwrap_or(false)
+            })
+        };
+
+        // Compute combined virtual-buffer + SQLite tree stamp before locking `self.db` (`T-32.2`).
+        let tree_stamp = if state == domain::TicketState::Done {
+            Some(self.effective_ticket_tree_stamp(workspace_id, &tid)?)
+        } else {
+            None
+        };
+
+        let conn_guard = mcp_studio_core::lock(&self.db);
+        let conn = conn_guard.conn();
+
+        if let Some(existing) = repo::get_ticket(conn, workspace_id, &tid).map_err(fail)? {
+            if existing.state == "requested" {
+                if state == domain::TicketState::UnderReview && is_lead {
+                    let t = repo::start_ticket_request_review(
+                        conn,
+                        workspace_id,
+                        &tid,
+                        "oauth",
+                        Some(agent_id),
+                        now,
+                    )
+                    .map_err(fail)?;
+                    return Ok(json!({
+                        "ticket_id": t.id,
+                        "state": t.state,
+                        "emergency_at": t.emergency_at,
+                        "escalation_paused_remaining_ms": t.escalation_paused_remaining_ms,
+                    }));
+                }
+                return Err(ToolFailure::new(
+                    "request_review_pending",
+                    "requested tickets cannot be transitioned via ticket.update; use ticket.review_request, ticket.approve_request, or ticket.reject_request",
+                ));
+            }
+            if existing.state == "under_review" {
+                if state == domain::TicketState::Requested && is_lead {
+                    let t = repo::resume_ticket_request_from_review(
+                        conn,
+                        workspace_id,
+                        &tid,
+                        "oauth",
+                        Some(agent_id),
+                        now,
+                    )
+                    .map_err(fail)?;
+                    return Ok(json!({
+                        "ticket_id": t.id,
+                        "state": t.state,
+                        "emergency_at": t.emergency_at,
+                    }));
+                }
+                return Err(ToolFailure::new(
+                    "request_review_pending",
+                    "under_review tickets cannot be transitioned via ticket.update; use ticket.approve_request or ticket.reject_request",
+                ));
+            }
+            if let Some(ref creator_sid) = existing.created_by_session_id {
+                if state == domain::TicketState::Open {
+                    return Err(ToolFailure::new(
+                        "creator_ownership_locked",
+                        format!(
+                            "ticket '{tid}' is bound to creator session and must be completed by the creator unless Lead Planner calls ticket.release_ownership"
+                        ),
+                    ));
+                }
+                if session_id != Some(creator_sid.as_str()) {
+                    return Err(ToolFailure::new(
+                        "creator_ownership_locked",
+                        format!("ticket '{tid}' is reserved for creator session '{creator_sid}'"),
+                    ));
+                }
+                if state == domain::TicketState::Cancelled {
+                    return Err(ToolFailure::new(
+                        "creator_ownership_locked",
+                        format!(
+                            "ticket '{tid}' is bound to creator session and cannot be cancelled via ticket.update without Lead Planner action"
+                        ),
+                    ));
+                }
+            }
+            if (existing.owner_agent.is_some() || existing.mcp_session_id.is_some())
+                && !ticket_owned_by(&existing, agent_id, session_id)
+            {
+                return Err(ToolFailure::new(
+                    "ticket_not_owned",
+                    format!("ticket '{tid}' is owned by another session"),
+                ));
+            }
+        }
+
+        // Commit (→ review) requires base_versions (D24 optimistic locking).
+        if state == domain::TicketState::Review {
+            let stale = repo::commit_stale_check(conn, workspace_id, &tid, &[]).map_err(fail)?;
+            let bases: Vec<(String, i64)> = args
+                .get("base_versions")
+                .and_then(|v| v.as_object())
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, v)| v.as_i64().map(|n| (k.clone(), n)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let stale = if bases.is_empty() && args.get("base_versions").is_none() {
+                stale
+            } else {
+                repo::commit_stale_check(conn, workspace_id, &tid, &bases).map_err(fail)?
+            };
+            if !stale.is_empty() {
+                return Err(ToolFailure::new(
+                    "stale_reference",
+                    serde_json::to_string(&json!({
+                        "message": "stale reference: re-read the latest plan version before committing",
+                        "stale": stale,
+                    }))
+                    .unwrap_or_default(),
+                ));
+            }
+        }
+
+        // T-32.2: Enforce automated verification gates before transitioning to `done`.
+        if let Some(ref stamp) = tree_stamp {
+            let gates = mcp_studio_storage::commands::evaluate_ticket_verification_gates(
+                conn,
+                workspace_id,
+                &tid,
+                stamp,
+            )
+            .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
+            let failing: Vec<&mcp_studio_storage::commands::TicketVerificationGateStatus> =
+                gates.iter().filter(|g| !g.verified_ok).collect();
+            if !failing.is_empty() {
+                let missing_aliases: Vec<&str> = failing.iter().map(|g| g.alias.as_str()).collect();
+                let summary_parts: Vec<String> = failing
+                    .iter()
+                    .map(|g| format!("{} ({})", g.alias, g.status))
+                    .collect();
+                let required_commands: Vec<Value> = gates
+                    .iter()
+                    .map(|g| {
+                        json!({
+                            "command_id": g.command_id,
+                            "alias": g.alias,
+                            "command": g.command,
+                            "status": g.status,
+                            "verified_ok": g.verified_ok,
+                            "stale": g.stale,
+                            "exit_code": g.exit_code,
+                            "ran_at": g.ran_at,
+                        })
+                    })
+                    .collect();
+                return Err(ToolFailure::new(
+                    "verification_gate_failed",
+                    serde_json::to_string(&json!({
+                        "code": "verification_gate_failed",
+                        "ticket_id": tid,
+                        "message": format!(
+                            "ticket '{tid}' cannot transition to 'done': required verification commands not satisfied: {}. Run cmd.exec for each required alias and ensure exit_code == 0.",
+                            summary_parts.join(", ")
+                        ),
+                        "missing_aliases": missing_aliases,
+                        "required_commands": required_commands,
+                    }))
+                    .unwrap_or_default(),
+                ));
+            }
+        }
+
+        let t = repo::transition(
+            conn,
+            workspace_id,
+            &tid,
+            state,
+            domain::Actor::Agent,
+            Some(agent_id),
+            &reason,
+            now,
+        )
+        .map_err(fail)?;
+        if t.state == "done"
+            && let Err(e) =
+                mcp_studio_storage::profile::record_workspace_audit_change(conn, workspace_id, now)
+        {
+            self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+            eprintln!(
+                "{}",
+                json!({
+                    "level": "warn",
+                    "msg": "failed to record workspace audit change on ticket.update(done)",
+                    "workspace_id": workspace_id,
+                    "error": e.to_string(),
+                })
+            );
+        }
+        Ok(json!({ "ticket_id": t.id, "state": t.state }))
     }
 
     fn handle_ticket_delete(
@@ -3484,20 +4256,24 @@ pub fn pending_notices_for_workspace_with_session(
         }));
     }
     // Server-side audit cadence piggyback notice (F23 / D41).
-    let (proj_dir_opt, knowledge_dir, changes_since_audit) = {
+    let (proj_dir_opt, knowledge_dir, changes_since_audit, deferral) = {
         let conn = mcp_studio_core::lock(&rt.db);
         (
             workspace_project_dir(conn.conn(), workspace_id),
             workspace_knowledge_dir(conn.conn(), workspace_id),
             mcp_studio_storage::profile::get_workspace_audit_changes(conn.conn(), workspace_id)
                 .unwrap_or(0),
+            mcp_studio_storage::profile::get_workspace_audit_deferral(conn.conn(), workspace_id)
+                .unwrap_or_default(),
         )
     };
     if let Some(dir) = proj_dir_opt
         && let Ok(Some(proj)) = crate::knowledges::read_project_profile_in(&dir, &knowledge_dir)
-        && proj
-            .audit_cadence
-            .is_due(changes_since_audit, proj.audit_every_n)
+        && mcp_studio_core::profile::is_audit_due(
+            Some(&proj),
+            changes_since_audit,
+            deferral.deferred_until_changes,
+        )
     {
         out.push(json!({
             "kind": "audit_due",
@@ -3552,6 +4328,20 @@ fn fail(e: TicketError) -> ToolFailure {
             format!(
                 "duplicate active bugfix ticket '{existing_ticket_id}' (state='{state}') already covers the same target"
             ),
+        ),
+        TicketError::ClaimHoldActive { ticket_id } => ToolFailure::new(
+            "claim_on_hold",
+            format!(
+                "ticket '{ticket_id}' is on hold after claim window expired; call ticket.extend_claim (allowed once, max 10 minutes) to continue"
+            ),
+        ),
+        TicketError::ClaimExtendExhausted => ToolFailure::new(
+            "claim_extend_exhausted",
+            "claim time extension limit reached: a ticket claim can only be extended once",
+        ),
+        TicketError::DuplicateNotApplied { reason } => ToolFailure::new(
+            "duplicate_not_applied",
+            format!("cannot close request as duplicate_resolved: {reason}"),
         ),
         other => ToolFailure::new("ticket_error", other.to_string()),
     }
@@ -4119,6 +4909,34 @@ mod tests {
         assert_eq!(waited["exit_code"], 0);
         assert!(waited["output_tail"].as_str().unwrap().contains("done-a9"));
 
+        // 2b. job.log returns paginated chunks with cursor metadata
+        let log_p1 = rt
+            .call(
+                "agent-bg",
+                &json!({
+                    "name": "job.log",
+                    "arguments": { "job_id": jid, "offset": 0, "limit": 4 }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(log_p1["offset"], 0);
+        assert_eq!(log_p1["chunk"], "done");
+        assert_eq!(log_p1["has_more"], true);
+        let log_p2 = rt
+            .call(
+                "agent-bg",
+                &json!({
+                    "name": "job.log",
+                    "arguments": { "job_id": jid, "offset": log_p1["next_offset"], "limit": 64 }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(log_p2["has_more"], false);
+        assert_eq!(log_p2["eof"], true);
+        assert!(log_p2["chunk"].as_str().unwrap().contains("-a9"));
+
         // 3. The piggyback completion notice appears in pending_notices_for_workspace (single delivery)
         let notices = pending_notices_for_workspace(&rt, DEFAULT_WORKSPACE, "agent-bg");
         assert!(
@@ -4592,13 +5410,13 @@ mod tests {
             .unwrap();
         assert!(prev["content"].as_str().unwrap().contains("42"));
 
-        // 7. Expire T2 via claim_expires_at in the past + janitor tick -> T2 pending (expired),
+        // 7. Expire T2 via claim_hold_at + claim_expires_at in the past + janitor tick -> T2 pending (expired),
         //    T3 cascaded to pending (reference pending), T2 buffer frozen.
         {
             let db = mcp_studio_core::lock(&rt.db);
             db.conn()
                 .execute(
-                    "UPDATE tickets SET claim_expires_at = 1 WHERE workspace_id = ?1 AND id = ?2",
+                    "UPDATE tickets SET claim_hold_at = 1, claim_expires_at = 2 WHERE workspace_id = ?1 AND id = ?2",
                     params![&ws_id, &t2],
                 )
                 .unwrap();
@@ -8875,6 +9693,993 @@ pub fn api_pong() -> i32 { 3 }
             .await
             .expect("ticket.release must succeed under L3 Critical");
         assert_eq!(rel_ok["state"], "open");
+
+        std::fs::remove_dir_all(&proj).ok();
+    }
+
+    #[tokio::test]
+    async fn plan_c_mcp_hold_extend_under_review_and_priority_steering() {
+        let rt = runtime();
+        let proj = std::env::temp_dir().join(format!("mcp-plan-c-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&proj);
+        std::fs::create_dir_all(proj.join(".knowledges")).unwrap();
+        std::fs::create_dir_all(proj.join("src")).unwrap();
+        std::fs::write(proj.join(".knowledges/plan.md"), "# Plan\n").unwrap();
+        std::fs::write(
+            proj.join("src/lib.rs"),
+            "pub fn alpha() -> i32 { 1 }\npub fn beta() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        seed_test_project_profile(&proj);
+
+        let ws_id = {
+            let db = mcp_studio_core::lock(&rt.db);
+            let ws = mcp_studio_storage::workspaces::create(
+                db.conn(),
+                &mcp_studio_storage::workspaces::NewWorkspace {
+                    slug: format!("ws-planc-{}", std::process::id()),
+                    title: "Plan C WS".into(),
+                    description: String::new(),
+                    project_dir: proj.to_string_lossy().into_owned(),
+                    host: "127.0.0.1".into(),
+                    preferred_port: None,
+                    mcp_name: "mcp-planc".into(),
+                    mcp_version: "0.1.0".into(),
+                    mcp_instructions: String::new(),
+                    auth_mode: "none".into(),
+                    auto_start: false,
+                    symbol_source: "treesitter".into(),
+                    ignored_paths_json: "[]".into(),
+                },
+                100,
+            )
+            .unwrap();
+            mcp_studio_storage::profile::set_workspace_profiling_skipped(
+                db.conn(),
+                &ws.id,
+                true,
+                100,
+            )
+            .unwrap();
+            mcp_studio_storage::profile::set_user_profile_skipped(db.conn(), true, 100).unwrap();
+            ws.id
+        };
+
+        let lead_sid = delegate_test_ticket_session(&rt, &ws_id);
+        let worker_sid = "sess-plan-c-w1".to_string();
+        let worker2_sid = "sess-plan-c-w2".to_string();
+        let ts_now = now_ms();
+        {
+            let db = mcp_studio_core::lock(&rt.db);
+            mcp_studio_storage::mcp_sessions::upsert_session(
+                db.conn(),
+                &ws_id,
+                &worker_sid,
+                mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID,
+                Some("worker-sess"),
+                "2025-06-18",
+                3_600_000,
+                ts_now,
+            )
+            .unwrap();
+            mcp_studio_storage::mcp_sessions::upsert_session(
+                db.conn(),
+                &ws_id,
+                &worker2_sid,
+                mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID,
+                Some("worker-2-sess"),
+                "2025-06-18",
+                3_600_000,
+                ts_now,
+            )
+            .unwrap();
+        }
+
+        // 1. Worker submits emergency request -> 3-min window -> Lead calls ticket.review_request -> under_review
+        let req = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "worker-1",
+                Some(&worker_sid),
+                &json!({
+                    "name": "ticket.request",
+                    "arguments": {
+                        "title": "Beta bug",
+                        "reason": "beta returns wrong value",
+                        "urgency": "emergency",
+                        "knowledge_refs": [".knowledges/plan.md"],
+                        "files": [{ "op": "update", "path": "src/lib.rs", "symbol": "beta" }]
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        let req_id = req["ticket_id"].as_str().unwrap().to_string();
+        assert_eq!(req["review_window_ms"], 180_000);
+
+        let rev = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "lead",
+                Some(&lead_sid),
+                &json!({
+                    "name": "ticket.review_request",
+                    "arguments": { "ticket_id": req_id }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rev["state"], "under_review");
+        assert_eq!(rev["emergency_at"], Value::Null);
+
+        // Rejecting as `duplicate_resolved` without applied provenance fails
+        let dup_err = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "lead",
+                Some(&lead_sid),
+                &json!({
+                    "name": "ticket.reject_request",
+                    "arguments": { "ticket_id": req_id, "reason": "duplicate_resolved" }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(dup_err.code, "duplicate_not_applied");
+
+        // Approve under_review ticket
+        let app = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "lead",
+                Some(&lead_sid),
+                &json!({
+                    "name": "ticket.approve_request",
+                    "arguments": { "ticket_id": req_id, "open_to_others": true }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(app["state"], "open");
+
+        // 2. Priority steering: steer req_id to worker2_sid -> worker sees ready_to_claim empty, worker2 sees my_priority
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "lead",
+            Some(&lead_sid),
+            &json!({
+                "name": "ticket.set_priority",
+                "arguments": { "ticket_id": req_id, "priority_session_id": worker2_sid }
+            }),
+        )
+        .await
+        .unwrap();
+        let w1_ws = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "worker-1",
+                Some(&worker_sid),
+                &json!({ "name": "workflow.status", "arguments": {} }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            w1_ws["tickets"]["my_priority"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            w1_ws["tickets"]["ready_to_claim"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        let w2_ws = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "worker-2",
+                Some(&worker2_sid),
+                &json!({ "name": "workflow.status", "arguments": {} }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(w2_ws["tickets"]["my_priority"].as_array().unwrap().len(), 1);
+        assert_eq!(w2_ws["next_recommended_action"]["tool"], "ticket.claim");
+
+        // 3. Worker-2 claims, opens buffer, patches, then claim expires -> enters hold -> extends once -> commits!
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "worker-2",
+            Some(&worker2_sid),
+            &json!({ "name": "ticket.claim", "arguments": { "ticket_id": req_id } }),
+        )
+        .await
+        .unwrap();
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "worker-2",
+            Some(&worker2_sid),
+            &json!({
+                "name": "ticket.update",
+                "arguments": { "ticket_id": req_id, "state": "in_progress" }
+            }),
+        )
+        .await
+        .unwrap();
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "worker-2",
+            Some(&worker2_sid),
+            &json!({
+                "name": "buffer.open",
+                "arguments": { "ticket_id": req_id, "path": "src/lib.rs", "expires_in_ms": 180_000 }
+            }),
+        )
+        .await
+        .unwrap();
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "worker-2",
+            Some(&worker2_sid),
+            &json!({
+                "name": "buffer.patch",
+                "arguments": {
+                    "ticket_id": req_id,
+                    "path": "src/lib.rs",
+                    "target": "pub fn beta() -> i32 { 2 }",
+                    "replacement": "pub fn beta() -> i32 { 20 }"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Simulate 3-min window elapsing -> janitor puts ticket on hold (buffer NOT frozen)
+        {
+            let db = mcp_studio_core::lock(&rt.db);
+            db.conn()
+                .execute(
+                    "UPDATE tickets SET claim_expires_at = 1 WHERE workspace_id = ?1 AND id = ?2",
+                    params![&ws_id, &req_id],
+                )
+                .unwrap();
+        }
+        rt.run_janitor_tick(now_ms()).unwrap();
+
+        let held_status = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "worker-2",
+                Some(&worker2_sid),
+                &json!({ "name": "workflow.status", "arguments": {} }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            held_status["next_recommended_action"]["tool"],
+            "ticket.extend_claim"
+        );
+
+        let patch_held = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "worker-2",
+                Some(&worker2_sid),
+                &json!({
+                    "name": "buffer.patch",
+                    "arguments": {
+                        "ticket_id": req_id,
+                        "path": "src/lib.rs",
+                        "target": "20",
+                        "replacement": "21"
+                    }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(patch_held.code, "claim_on_hold");
+
+        // Extend once (max 10 min) -> second extend rejected -> buffer commit succeeds with held edits!
+        let ext_ok = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "worker-2",
+                Some(&worker2_sid),
+                &json!({
+                    "name": "ticket.extend_claim",
+                    "arguments": { "ticket_id": req_id, "extend_ms": 600_000 }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ext_ok["claim_extended_count"], 1);
+
+        let ext_2nd = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "worker-2",
+                Some(&worker2_sid),
+                &json!({
+                    "name": "ticket.extend_claim",
+                    "arguments": { "ticket_id": req_id, "extend_ms": 60_000 }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(ext_2nd.code, "claim_extend_exhausted");
+
+        let commit_ok = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "worker-2",
+                Some(&worker2_sid),
+                &json!({
+                    "name": "buffer.commit",
+                    "arguments": { "ticket_id": req_id }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(commit_ok["committed"], true);
+        assert!(
+            std::fs::read_to_string(proj.join("src/lib.rs"))
+                .unwrap()
+                .contains("pub fn beta() -> i32 { 20 }")
+        );
+
+        std::fs::remove_dir_all(&proj).ok();
+    }
+
+    #[tokio::test]
+    async fn i2_plan_a_unified_stitch_replace_guard_and_discard_recovery() {
+        let rt = runtime();
+        rt.start_queue();
+
+        let proj = std::env::temp_dir().join(format!(
+            "mcp_studio_i2_plan_a_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(proj.join(".knowledges")).unwrap();
+        std::fs::create_dir_all(proj.join("src")).unwrap();
+        std::fs::write(proj.join(".knowledges/plan.md"), "# Plan A\n").unwrap();
+        std::fs::write(
+            proj.join("src/multi.rs"),
+            "pub fn one() -> i32 { 1 }\npub fn two() -> i32 { 2 }\npub fn three() -> i32 { 3 }\n",
+        )
+        .unwrap();
+        std::fs::write(proj.join("src/target.rs"), "pub fn orig() -> i32 { 0 }\n").unwrap();
+        seed_test_project_profile(&proj);
+
+        let ws_id = {
+            let db = mcp_studio_core::lock(&rt.db);
+            let ws = mcp_studio_storage::workspaces::create(
+                db.conn(),
+                &mcp_studio_storage::workspaces::NewWorkspace {
+                    slug: format!("ws-plana-{}", std::process::id()),
+                    title: "Plan A WS".into(),
+                    description: String::new(),
+                    project_dir: proj.to_string_lossy().into_owned(),
+                    host: "127.0.0.1".into(),
+                    preferred_port: None,
+                    mcp_name: "mcp-plana".into(),
+                    mcp_version: "0.1.0".into(),
+                    mcp_instructions: String::new(),
+                    auth_mode: "none".into(),
+                    auto_start: false,
+                    symbol_source: "treesitter".into(),
+                    ignored_paths_json: "[]".into(),
+                },
+                100,
+            )
+            .unwrap();
+            mcp_studio_storage::profile::set_workspace_profiling_skipped(
+                db.conn(),
+                &ws.id,
+                true,
+                100,
+            )
+            .unwrap();
+            mcp_studio_storage::profile::set_user_profile_skipped(db.conn(), true, 100).unwrap();
+            ws.id
+        };
+        let sid = delegate_test_ticket_session(&rt, &ws_id);
+
+        // 1. I2-A.1: Three sequential length-shifting patches -> buffer.preview == disk bytes after commit.
+        let t_multi = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "agent-1",
+                Some(&sid),
+                &json!({
+                    "name": "ticket.create",
+                    "arguments": {
+                        "title": "Multi-patch parity",
+                        "knowledge_refs": [".knowledges/plan.md"],
+                        "files": [{ "op": "update", "path": "src/multi.rs" }]
+                    }
+                }),
+            )
+            .await
+            .unwrap()["ticket_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "agent-1",
+            Some(&sid),
+            &json!({ "name": "ticket.claim", "arguments": { "ticket_id": t_multi } }),
+        )
+        .await
+        .unwrap();
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "agent-1",
+            Some(&sid),
+            &json!({ "name": "buffer.open", "arguments": { "ticket_id": t_multi, "path": "src/multi.rs" } }),
+        )
+        .await
+        .unwrap();
+        for (old, new) in [
+            ("{ 1 }", "{ 100001 }"),
+            ("{ 2 }", "{ 200002 }"),
+            ("{ 3 }", "{ 300003 }"),
+        ] {
+            rt.call_in_workspace_with_session(
+                &ws_id,
+                "agent-1",
+                Some(&sid),
+                &json!({
+                    "name": "buffer.patch",
+                    "arguments": {
+                        "ticket_id": t_multi,
+                        "path": "src/multi.rs",
+                        "target": old,
+                        "replacement": new
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        }
+        let multi_preview = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "agent-1",
+                Some(&sid),
+                &json!({ "name": "buffer.preview", "arguments": { "ticket_id": t_multi, "path": "src/multi.rs" } }),
+            )
+            .await
+            .unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let multi_commit = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "agent-1",
+                Some(&sid),
+                &json!({ "name": "buffer.commit", "arguments": { "ticket_id": t_multi } }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(multi_commit["committed"], true);
+        assert_eq!(
+            std::fs::read_to_string(proj.join("src/multi.rs")).unwrap(),
+            multi_preview
+        );
+
+        // 2. I2-A.2: patch(start=0, end=0) rejected on non-empty update buffer without corrupting content,
+        //    while mode="replace" and omitted start/end replace the entire file cleanly.
+        let t_rep = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "agent-1",
+                Some(&sid),
+                &json!({
+                    "name": "ticket.create",
+                    "arguments": {
+                        "title": "Whole-file replace and prepend guard",
+                        "knowledge_refs": [".knowledges/plan.md"],
+                        "files": [{ "op": "update", "path": "src/target.rs" }]
+                    }
+                }),
+            )
+            .await
+            .unwrap()["ticket_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "agent-1",
+            Some(&sid),
+            &json!({ "name": "ticket.claim", "arguments": { "ticket_id": t_rep } }),
+        )
+        .await
+        .unwrap();
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "agent-1",
+            Some(&sid),
+            &json!({ "name": "buffer.open", "arguments": { "ticket_id": t_rep, "path": "src/target.rs" } }),
+        )
+        .await
+        .unwrap();
+
+        let guard_err = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "agent-1",
+                Some(&sid),
+                &json!({
+                    "name": "buffer.patch",
+                    "arguments": {
+                        "ticket_id": t_rep,
+                        "path": "src/target.rs",
+                        "start": 0,
+                        "end": 0,
+                        "replacement": "pub fn fresh() -> i32 { 9 }\n"
+                    }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(guard_err.code, "buffer_error");
+        assert!(guard_err.message.contains("refusing to prepend"));
+
+        let after_guard_preview = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "agent-1",
+                Some(&sid),
+                &json!({ "name": "buffer.preview", "arguments": { "ticket_id": t_rep, "path": "src/target.rs" } }),
+            )
+            .await
+            .unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(after_guard_preview, "pub fn orig() -> i32 { 0 }\n");
+
+        // Explicit mode='replace' replaces cleanly without prepending.
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "agent-1",
+            Some(&sid),
+            &json!({
+                "name": "buffer.patch",
+                "arguments": {
+                    "ticket_id": t_rep,
+                    "path": "src/target.rs",
+                    "mode": "replace",
+                    "replacement": "pub fn fresh_v1() -> i32 { 9 }\n"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Omitting start/end/target also performs whole-file replacement cleanly.
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "agent-1",
+            Some(&sid),
+            &json!({
+                "name": "buffer.patch",
+                "arguments": {
+                    "ticket_id": t_rep,
+                    "path": "src/target.rs",
+                    "replacement": "pub fn fresh_v2() -> i32 { 99 }\n"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let rep_preview = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "agent-1",
+                Some(&sid),
+                &json!({ "name": "buffer.preview", "arguments": { "ticket_id": t_rep, "path": "src/target.rs" } }),
+            )
+            .await
+            .unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(rep_preview, "pub fn fresh_v2() -> i32 { 99 }\n");
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "agent-1",
+            Some(&sid),
+            &json!({ "name": "buffer.commit", "arguments": { "ticket_id": t_rep } }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(proj.join("src/target.rs")).unwrap(),
+            "pub fn fresh_v2() -> i32 { 99 }\n"
+        );
+
+        // 3. I2-A.3: preflight fail -> buffer.discard -> reopen -> re-patch -> commit succeeds without first-committer-wins.
+        let t_rec = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "agent-1",
+                Some(&sid),
+                &json!({
+                    "name": "ticket.create",
+                    "arguments": {
+                        "title": "Preflight fail discard recovery",
+                        "knowledge_refs": [".knowledges/plan.md"],
+                        "files": [{ "op": "create", "path": "src/created_recover.rs" }]
+                    }
+                }),
+            )
+            .await
+            .unwrap()["ticket_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "agent-1",
+            Some(&sid),
+            &json!({ "name": "ticket.claim", "arguments": { "ticket_id": t_rec } }),
+        )
+        .await
+        .unwrap();
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "agent-1",
+            Some(&sid),
+            &json!({ "name": "buffer.open", "arguments": { "ticket_id": t_rec, "path": "src/created_recover.rs" } }),
+        )
+        .await
+        .unwrap();
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "agent-1",
+            Some(&sid),
+            &json!({
+                "name": "buffer.patch",
+                "arguments": {
+                    "ticket_id": t_rec,
+                    "path": "src/created_recover.rs",
+                    "replacement": "pub fn broken( -> {\n"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let pf_err = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "agent-1",
+                Some(&sid),
+                &json!({ "name": "buffer.commit", "arguments": { "ticket_id": t_rec } }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(pf_err.code, "commit_failed");
+        assert!(pf_err.message.contains("preflight failed"));
+
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "agent-1",
+            Some(&sid),
+            &json!({ "name": "buffer.discard", "arguments": { "ticket_id": t_rec, "path": "src/created_recover.rs" } }),
+        )
+        .await
+        .unwrap();
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "agent-1",
+            Some(&sid),
+            &json!({ "name": "buffer.open", "arguments": { "ticket_id": t_rec, "path": "src/created_recover.rs" } }),
+        )
+        .await
+        .unwrap();
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "agent-1",
+            Some(&sid),
+            &json!({
+                "name": "buffer.patch",
+                "arguments": {
+                    "ticket_id": t_rec,
+                    "path": "src/created_recover.rs",
+                    "replacement": "pub fn recovered() -> i32 { 7 }\n"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let rec_commit = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "agent-1",
+                Some(&sid),
+                &json!({ "name": "buffer.commit", "arguments": { "ticket_id": t_rec } }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rec_commit["committed"], true);
+        assert_eq!(
+            std::fs::read_to_string(proj.join("src/created_recover.rs")).unwrap(),
+            "pub fn recovered() -> i32 { 7 }\n"
+        );
+
+        std::fs::remove_dir_all(&proj).ok();
+    }
+
+    #[tokio::test]
+    async fn i2_b_go_preflight_skip_flag_and_go_checker_with_import_cycle_and_tests() {
+        let rt = runtime();
+        rt.start_queue();
+
+        let proj = std::env::temp_dir().join(format!(
+            "mcp-studio-i2-b-go-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(proj.join(".knowledges")).unwrap();
+        std::fs::write(proj.join(".knowledges/plan.md"), "# Plan B Test\n").unwrap();
+        seed_test_project_profile(&proj);
+        std::fs::create_dir_all(proj.join("pkg")).unwrap();
+        std::fs::write(proj.join("go.mod"), "module example.com/i2b\n\ngo 1.22\n").unwrap();
+        std::fs::write(
+            proj.join("pkg/math.go"),
+            "package pkg\n\nfunc Add(a, b int) int {\n\treturn a + b\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("pkg/math_test.go"),
+            "package pkg\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) {\n\tif Add(2, 3) != 5 {\n\t\tt.Fatal(\"unexpected\")\n\t}\n}\n",
+        )
+        .unwrap();
+
+        let ws_id = {
+            let db = mcp_studio_core::lock(&rt.db);
+            let ws = mcp_studio_storage::workspaces::create(
+                db.conn(),
+                &mcp_studio_storage::workspaces::NewWorkspace {
+                    slug: format!("ws-planb-{}", std::process::id()),
+                    title: "I2-B Go Workspace".into(),
+                    description: String::new(),
+                    project_dir: proj.to_string_lossy().into_owned(),
+                    host: "127.0.0.1".into(),
+                    preferred_port: None,
+                    mcp_name: "mcp-planb".into(),
+                    mcp_version: "0.1.0".into(),
+                    mcp_instructions: String::new(),
+                    auth_mode: "none".into(),
+                    auto_start: false,
+                    symbol_source: "treesitter".into(),
+                    ignored_paths_json: "[]".into(),
+                },
+                100,
+            )
+            .unwrap();
+            mcp_studio_storage::profile::set_workspace_profiling_skipped(
+                db.conn(),
+                &ws.id,
+                true,
+                100,
+            )
+            .unwrap();
+            mcp_studio_storage::profile::set_user_profile_skipped(db.conn(), true, 100).unwrap();
+            ws.id
+        };
+        let sid = delegate_test_ticket_session(&rt, &ws_id);
+        let ws_id = ws_id.as_str();
+        let sid = sid.as_str();
+
+        // 1. I2-B.1 & I2-B.2: broken Go file is still rejected when `check_diagnostics: false`
+        //    (error reports tree-sitter-go version + gofmt -e), and only bypasses syntax gate
+        //    when `skip_syntax_preflight: true` is passed explicitly.
+        let tid = rt
+            .call_in_workspace_with_session(
+                ws_id,
+                "agent-go",
+                Some(sid),
+                &json!({
+                    "name": "ticket.create",
+                    "arguments": {
+                        "title": "Edit Go file",
+                        "knowledge_refs": [".knowledges/plan.md"],
+                        "files": [{ "op": "create", "path": "pkg/broken.go" }]
+                    }
+                }),
+            )
+            .await
+            .unwrap()["ticket_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        rt.call_in_workspace_with_session(
+            ws_id,
+            "agent-go",
+            Some(sid),
+            &json!({ "name": "ticket.claim", "arguments": { "ticket_id": tid } }),
+        )
+        .await
+        .unwrap();
+        rt.call_in_workspace_with_session(
+            ws_id,
+            "agent-go",
+            Some(sid),
+            &json!({ "name": "buffer.open", "arguments": { "ticket_id": tid, "path": "pkg/broken.go" } }),
+        )
+        .await
+        .unwrap();
+        rt.call_in_workspace_with_session(
+            ws_id,
+            "agent-go",
+            Some(sid),
+            &json!({
+                "name": "buffer.patch",
+                "arguments": {
+                    "ticket_id": tid,
+                    "path": "pkg/broken.go",
+                    "replacement": "package pkg\n\nfunc Broken( {\n"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+        let err = rt
+            .call_in_workspace_with_session(
+                ws_id,
+                "agent-go",
+                Some(sid),
+                &json!({
+                    "name": "buffer.commit",
+                    "arguments": {
+                        "ticket_id": tid,
+                        "check_diagnostics": false
+                    }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "commit_failed");
+        assert!(
+            err.message.contains("tree-sitter-go v"),
+            "syntax error must report tree-sitter-go version: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("gofmt -e"),
+            "syntax error must include gofmt -e verification: {}",
+            err.message
+        );
+        assert!(!proj.join("pkg/broken.go").exists());
+
+        // Explicit `skip_syntax_preflight: true` overrides the syntax gate independently of `check_diagnostics`.
+        let skipped = rt
+            .call_in_workspace_with_session(
+                ws_id,
+                "agent-go",
+                Some(sid),
+                &json!({
+                    "name": "buffer.commit",
+                    "arguments": {
+                        "ticket_id": tid,
+                        "check_diagnostics": false,
+                        "skip_syntax_preflight": true
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(skipped["committed"], true);
+        assert_eq!(skipped["syntax_preflight_skipped"], true);
+        assert!(proj.join("pkg/broken.go").exists());
+        std::fs::remove_file(proj.join("pkg/broken.go")).unwrap();
+
+        // 2. I2-B.3: Clean Go workspace with `checker: "auto"` + `run_tests: true` runs go build,
+        //    go vet, and `go test ./...` via background job integration.
+        let clean_check = rt
+            .call_in_workspace_with_session(
+                ws_id,
+                "agent-go",
+                Some(sid),
+                &json!({
+                    "name": "ticket.check",
+                    "arguments": {
+                        "checker": "auto",
+                        "run_tests": true,
+                        "max_wait_ms": 15000
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(clean_check["diagnostic_summary"]["checker"], "go");
+        assert_eq!(clean_check["diagnostic_summary"]["errors"], 0);
+        assert_eq!(clean_check["test_job"]["status"], "succeeded");
+        assert_eq!(clean_check["test_job"]["exit_code"], 0);
+
+        // 3. I2-B.3: Cross-file type error maps to enclosing Go symbol via `checker: "go"`.
+        std::fs::write(
+            proj.join("pkg/caller.go"),
+            "package pkg\n\nfunc BadCaller() int {\n\treturn Add(\"wrong\", 2)\n}\n",
+        )
+        .unwrap();
+        let type_check = rt
+            .call_in_workspace_with_session(
+                ws_id,
+                "agent-go",
+                Some(sid),
+                &json!({
+                    "name": "ticket.check",
+                    "arguments": {
+                        "checker": "go",
+                        "run_tests": true
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(type_check["diagnostic_summary"]["checker"], "go");
+        assert!(type_check["diagnostic_summary"]["errors"].as_u64().unwrap() >= 1);
+        assert_eq!(type_check["diagnostics"][0]["file"], "pkg/caller.go");
+        assert_eq!(type_check["diagnostics"][0]["symbol"], "BadCaller");
+        assert_eq!(type_check["test_job"]["skipped"], true);
+        std::fs::remove_file(proj.join("pkg/caller.go")).unwrap();
+
+        // 4. I2-B.3: Cross-package import cycle detected under both `checker: "auto"` and `checker: "go"`.
+        std::fs::create_dir_all(proj.join("cyca")).unwrap();
+        std::fs::create_dir_all(proj.join("cycb")).unwrap();
+        std::fs::write(
+            proj.join("cyca/a.go"),
+            "package cyca\nimport \"example.com/i2b/cycb\"\nfunc A() int { return cycb.B() }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("cycb/b.go"),
+            "package cycb\nimport \"example.com/i2b/cyca\"\nfunc B() int { return cyca.A() }\n",
+        )
+        .unwrap();
+
+        for checker in ["auto", "go"] {
+            let cyc_check = rt
+                .call_in_workspace_with_session(
+                    ws_id,
+                    "agent-go",
+                    Some(sid),
+                    &json!({
+                        "name": "ticket.check",
+                        "arguments": { "checker": checker }
+                    }),
+                )
+                .await
+                .unwrap();
+            assert_eq!(cyc_check["diagnostic_summary"]["checker"], "go");
+            assert!(cyc_check["diagnostic_summary"]["errors"].as_u64().unwrap() >= 1);
+            let has_cycle = cyc_check["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["code"] == "import_cycle");
+            assert!(
+                has_cycle,
+                "checker={checker} must report import_cycle diagnostic: {cyc_check}"
+            );
+        }
 
         std::fs::remove_dir_all(&proj).ok();
     }

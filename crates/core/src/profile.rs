@@ -118,6 +118,18 @@ impl AuditCadence {
     }
 }
 
+/// Evaluate `audit_due` while honoring any active bounded deferral window.
+pub fn is_audit_due(
+    project_profile: Option<&ProjectProfile>,
+    changes_since_audit: u32,
+    deferred_until_changes: Option<u32>,
+) -> bool {
+    if deferred_until_changes.is_some_and(|until| changes_since_audit < until) {
+        return false;
+    }
+    project_profile.is_some_and(|p| p.audit_cadence.is_due(changes_since_audit, p.audit_every_n))
+}
+
 /// Definition of Done preset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -750,5 +762,16 @@ mod tests {
         assert!(digest.contains("principles=[KISS>YAGNI>SRP]"));
         assert!(digest.contains("status=DUE NOW"));
         assert!(digest.len() < 800);
+    }
+
+    #[test]
+    fn is_audit_due_honors_deferral() {
+        let proj = ProjectProfile {
+            audit_cadence: AuditCadence::EveryChange,
+            ..ProjectProfile::default()
+        };
+        assert!(is_audit_due(Some(&proj), 2, None));
+        assert!(!is_audit_due(Some(&proj), 2, Some(5)));
+        assert!(is_audit_due(Some(&proj), 5, Some(5)));
     }
 }

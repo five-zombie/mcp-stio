@@ -74,16 +74,17 @@ pub fn build_state(
         .runtime
         .commands
         .set_status_hook(Arc::new(move |snap| {
-            if let Some(st) = weak_cmd.upgrade()
-                && st.control.has_live_subscribers()
-            {
-                let payload = serde_json::json!({
-                    "workspace_id": snap.workspace_id,
-                    "alias": snap.alias,
-                    "runtime": crate::commands_api::runtime_snapshot_json(snap, false),
-                });
-                st.control
-                    .publish_event("workspace.command_updated", payload.to_string());
+            if let Some(st) = weak_cmd.upgrade() {
+                st.runtime.on_command_snapshot_updated(snap);
+                if st.control.has_live_subscribers() {
+                    let payload = serde_json::json!({
+                        "workspace_id": snap.workspace_id,
+                        "alias": snap.alias,
+                        "runtime": crate::commands_api::runtime_snapshot_json(snap, false),
+                    });
+                    st.control
+                        .publish_event("workspace.command_updated", payload.to_string());
+                }
             }
         }));
     let weak_reclaim = Arc::downgrade(&state);

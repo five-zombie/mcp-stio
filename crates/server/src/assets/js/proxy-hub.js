@@ -69,6 +69,12 @@ function renderProxyList() {
     authBadge.className = "badge badge-slate";
     authBadge.textContent = enabledAuth.length ? enabledAuth.join("+") : "passthrough";
     sub.append(slugCode, authBadge);
+    if (px.mcp_mode === "coordinated") {
+      const modeBadge = document.createElement("span");
+      modeBadge.className = "badge badge-indigo";
+      modeBadge.textContent = "coordinated";
+      sub.append(modeBadge);
+    }
     if (px.tunnel && px.tunnel.hostname) {
       const tunBadge = document.createElement("span");
       tunBadge.className = px.tunnel.runtime_status === "running" ? "badge badge-emerald" : "badge badge-slate";
@@ -218,7 +224,14 @@ function renderProxyDetail(px) {
   tf.clear_tunnel_token.checked = false;
   tf.confirm_target_handles_auth.checked = Boolean(px.confirm_target_handles_auth);
   const prov = tf.provider.value;
-  $("px-tunnel-guard-warn").hidden = prov === "none" || Boolean(px.allows_public_tunnel);
+  const isCoordinated = px.mcp_mode === "coordinated";
+  const guardWarnEl = $("px-tunnel-guard-warn");
+  if (guardWarnEl) {
+    guardWarnEl.hidden = prov === "none" || Boolean(px.allows_public_tunnel);
+    guardWarnEl.textContent = isCoordinated
+      ? "Coordinated MCP mode forbids public passthrough. Enable Edge Auth (OAuth 2.1 or Bearer Token) and disable public passthrough in Security & Headers."
+      : "Public tunnel with passthrough access requires confirming that the upstream server handles its own authentication, or enable OAuth / Bearer Token in Security & Headers.";
+  }
   if (prov === "none") {
     $("px-tunnel-status-line").textContent = "Tunnel: disabled (local only)";
   } else if (prov === "external") {
@@ -255,6 +268,10 @@ function renderProxyDetail(px) {
   const tgf = $("px-target-form");
   tgf.target_url.value = px.target_url || "";
   tgf.timeout_ms.value = String(px.timeout_ms || 30000);
+  if (tgf.mcp_mode) {
+    tgf.mcp_mode.value = px.mcp_mode || "transparent";
+    syncProxyMcpModeHint(tgf.mcp_mode.value);
+  }
   tgf.allow_localhost_target.checked = Boolean(px.allow_localhost_target);
   const pathWrap = $("px-test-path-wrap");
   if (pathWrap) pathWrap.hidden = true;
@@ -284,11 +301,26 @@ function renderProxyDetail(px) {
     of.access_token_ttl_days.value = (oauth && oauth.access_token_ttl_secs)
       ? String(Math.max(1, Math.round(oauth.access_token_ttl_secs / 86400)))
       : "";
+    if (of.scopes) {
+      of.scopes.value = oauth && Array.isArray(oauth.scopes) ? oauth.scopes.join(", ") : "";
+    }
+  }
+  const tokForm = $("px-token-create-form");
+  if (tokForm && tokForm.grant_agent_support) {
+    tokForm.grant_agent_support.checked = isCoordinated;
   }
   renderProxyAuthMethods();
 
   // Tab 4: Danger placeholder
   $("px-delete-form").confirm_slug.placeholder = px.slug;
+}
+
+function syncProxyMcpModeHint(mode) {
+  const hint = $("px-mcp-mode-hint");
+  if (!hint) return;
+  hint.textContent = mode === "coordinated"
+    ? "Coordinated MCP: merges local agent_support.create_issue into tools/list (when Agent Support is enabled and caller has gh:write / agent_support:write) and executes it locally. Public exposure requires Edge Auth (Bearer or OAuth) without public passthrough."
+    : "Forward Only: passes all HTTP/SSE and JSON-RPC traffic directly to the upstream target without MCP inspection.";
 }
 
 function syncProxyCustomRoutingUI() {
@@ -406,8 +438,9 @@ function syncProxyTunnelProviderUI(provider, runProbe = true) {
   const skipVerify = skipNextProxyTunnelAutoVerify;
   skipNextProxyTunnelAutoVerify = false;
 
+  const isCoordinated = Boolean(currentProxy && currentProxy.mcp_mode === "coordinated");
   if (hostField) hostField.hidden = isNone;
-  if (confirmWrap) confirmWrap.hidden = isNone;
+  if (confirmWrap) confirmWrap.hidden = isNone || isCoordinated;
   if (guardWarn) {
     guardWarn.hidden = isNone || Boolean(currentProxy && currentProxy.allows_public_tunnel);
   }
@@ -817,7 +850,9 @@ async function loadProxyTokens(proxyId) {
     pref.textContent = `${t.prefix}…${t.revoked_at ? " (revoked)" : ""}`;
     const meta = document.createElement("span");
     meta.className = "muted xs";
-    meta.textContent = t.expires_at ? `expires ${new Date(t.expires_at).toLocaleDateString()}` : "permanent";
+    const expText = t.expires_at ? `expires ${new Date(t.expires_at).toLocaleDateString()}` : "permanent";
+    const scopeText = Array.isArray(t.scopes) && t.scopes.length ? ` · scopes: ${t.scopes.join(", ")}` : "";
+    meta.textContent = `${expText}${scopeText}`;
     main.append(pref, meta);
     li.appendChild(main);
 

@@ -221,6 +221,53 @@ impl QuiesceGate {
     pub fn blocked_count(&self, path: &str) -> usize {
         self.files.get(path).map(|g| g.blocked.len()).unwrap_or(0)
     }
+
+    /// Remove any active hold, queued wait, or blocked access for `commit_id` on `path`.
+    /// Used on buffer discard/rollback so stale gate entries cannot linger (`I2-A.3`).
+    pub fn cancel(&mut self, path: &str, commit_id: &str, now_ms: i64) {
+        let is_holder = self
+            .files
+            .get(path)
+            .and_then(|g| g.holder.as_ref())
+            .is_some_and(|h| h.commit_id == commit_id);
+        if is_holder {
+            self.finish(path, commit_id, now_ms);
+        }
+        let mut remove_path = false;
+        if let Some(gate) = self.files.get_mut(path) {
+            gate.waiting.retain(|c| c != commit_id);
+            gate.blocked.retain(|op| op.ticket_id != commit_id);
+            remove_path = gate.is_empty();
+        }
+        if remove_path {
+            self.files.remove(path);
+        }
+    }
+
+    /// Remove all holds, queued waits, and blocked accesses whose commit/ticket id starts with `prefix`.
+    pub fn cancel_prefix(&mut self, prefix: &str, now_ms: i64) {
+        let paths: Vec<String> = self.files.keys().cloned().collect();
+        for path in paths {
+            let holder_id = self
+                .files
+                .get(&path)
+                .and_then(|g| g.holder.as_ref())
+                .filter(|h| h.commit_id.starts_with(prefix))
+                .map(|h| h.commit_id.clone());
+            if let Some(cid) = holder_id {
+                self.finish(&path, &cid, now_ms);
+            }
+            let mut remove_path = false;
+            if let Some(gate) = self.files.get_mut(&path) {
+                gate.waiting.retain(|c| !c.starts_with(prefix));
+                gate.blocked.retain(|op| !op.ticket_id.starts_with(prefix));
+                remove_path = gate.is_empty();
+            }
+            if remove_path {
+                self.files.remove(&path);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

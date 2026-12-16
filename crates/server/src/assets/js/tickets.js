@@ -439,6 +439,8 @@ function renderTicketDetailEmpty() {
   const body = $("ticket-detail-body");
   if (empty) empty.hidden = false;
   if (body) body.hidden = true;
+  const diffFiles = $("td-diff-files");
+  if (diffFiles) diffFiles.textContent = "";
 }
 
 async function loadWsSessions() {
@@ -883,6 +885,169 @@ async function loadTicketDetail(ticketId) {
     return;
   }
   renderTicketDetail(res.data.data);
+  await loadTicketDiff(ticketId);
+}
+
+async function loadTicketDiff(ticketId) {
+  if (!currentWs || !ticketId) return;
+  const host = $("td-diff-files");
+  const sumEl = $("td-diff-summary");
+  if (sumEl) {
+    sumEl.className = "badge badge-slate";
+    sumEl.textContent = "Loading...";
+  }
+  const res = await api.get(
+    `/api/v1/workspaces/${currentWs.id}/tickets/${encodeURIComponent(ticketId)}/diff`
+  );
+  if (selectedTicketId !== ticketId) return;
+  if (!res.ok || !res.data || !res.data.data) {
+    if (sumEl) {
+      sumEl.className = "badge badge-rose";
+      sumEl.textContent = "Unavailable";
+    }
+    if (host) {
+      host.textContent = "";
+      const p = document.createElement("p");
+      p.className = "muted xs";
+      p.textContent = errMsg(res.data, "Failed to load ticket diff.");
+      host.appendChild(p);
+    }
+    return;
+  }
+  renderTicketDiff(res.data.data);
+}
+
+function prefillEarlyActionNoteForFile(fileEntry) {
+  const form = $("ticket-note-form");
+  if (!form) return;
+  if (form.category) {
+    form.category.value = "early_action";
+  }
+  const syms = Array.isArray(fileEntry.symbols) ? fileEntry.symbols : [];
+  const targetRef = syms.length > 0 ? `${fileEntry.path}#${syms[0]}` : String(fileEntry.path || "");
+  const prefix = `[${targetRef}] `;
+  const ta = form.note;
+  if (ta) {
+    const existing = ta.value.trim();
+    if (!existing) {
+      ta.value = prefix;
+    } else if (!existing.startsWith(prefix.trim())) {
+      ta.value = `${prefix}${existing}`;
+    }
+    ta.focus();
+  }
+  form.scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+function renderTicketDiff(data) {
+  const host = $("td-diff-files");
+  const sumEl = $("td-diff-summary");
+  const redEl = $("td-diff-redacted");
+  const truncEl = $("td-diff-truncated");
+  if (!host) return;
+
+  const files = Array.isArray(data.files) ? data.files : [];
+  const summary = data.summary || {};
+  const added = Number(summary.total_lines_added ?? 0);
+  const removed = Number(summary.total_lines_removed ?? 0);
+
+  if (sumEl) {
+    sumEl.className = files.length > 0 ? "badge badge-sky" : "badge badge-slate";
+    sumEl.textContent = `${files.length} file${files.length === 1 ? "" : "s"} · +${added} / -${removed}`;
+  }
+  if (redEl) redEl.hidden = !summary.redacted;
+  if (truncEl) truncEl.hidden = !summary.truncated;
+
+  host.textContent = "";
+  if (files.length === 0) {
+    const emptyMsg = document.createElement("p");
+    emptyMsg.className = "muted xs";
+    emptyMsg.textContent = "No uncommitted virtual buffer changes or committed provenance diffs recorded for this ticket yet.";
+    host.appendChild(emptyMsg);
+    return;
+  }
+
+  for (const f of files) {
+    const card = document.createElement("div");
+    card.className = "diff-file-card";
+
+    const head = document.createElement("div");
+    head.className = "diff-file-head";
+
+    const left = document.createElement("div");
+    left.className = "chip-group";
+
+    const opBadge = document.createElement("span");
+    opBadge.className = fileOpBadgeClass(f.op);
+    opBadge.textContent = String(f.op || "update").toUpperCase();
+    left.appendChild(opBadge);
+
+    const pathCode = document.createElement("code");
+    const syms = Array.isArray(f.symbols) ? f.symbols : [];
+    pathCode.textContent = syms.length > 0 ? `${f.path} (${syms.join(", ")})` : String(f.path || "");
+    left.appendChild(pathCode);
+
+    const srcBadge = document.createElement("span");
+    srcBadge.className = f.source === "virtual_buffer" ? "badge badge-indigo" : "badge badge-slate";
+    srcBadge.textContent = f.source === "virtual_buffer" ? "virtual buffer" : "committed";
+    left.appendChild(srcBadge);
+
+    if (f.frozen) {
+      const frzBadge = document.createElement("span");
+      frzBadge.className = "badge badge-amber";
+      frzBadge.textContent = "frozen";
+      left.appendChild(frzBadge);
+    }
+
+    const stats = document.createElement("span");
+    stats.className = "muted xs mono";
+    stats.textContent = `+${Number(f.lines_added ?? 0)} / -${Number(f.lines_removed ?? 0)}`;
+    left.appendChild(stats);
+
+    const right = document.createElement("div");
+    right.className = "btn-row";
+    const flagBtn = document.createElement("button");
+    flagBtn.type = "button";
+    flagBtn.className = "btn btn-ghost btn-sm";
+    flagBtn.textContent = "Flag in Note";
+    flagBtn.addEventListener("click", () => prefillEarlyActionNoteForFile(f));
+    right.appendChild(flagBtn);
+
+    head.append(left, right);
+    card.appendChild(head);
+
+    const viewer = document.createElement("div");
+    viewer.className = "diff-viewer";
+    const rawDiff = String(f.unified_diff || "");
+    if (!rawDiff) {
+      const noLines = document.createElement("span");
+      noLines.className = "diff-line muted";
+      noLines.textContent = f.staged_delete
+        ? "(staged for atomic file deletion)"
+        : "(buffer open with no textual diff yet)";
+      viewer.appendChild(noLines);
+    } else {
+      for (const line of rawDiff.split("\n")) {
+        const lineEl = document.createElement("span");
+        if (line.startsWith("+++ ") || line.startsWith("--- ")) {
+          lineEl.className = "diff-line diff-line-meta";
+        } else if (line.startsWith("@@ ")) {
+          lineEl.className = "diff-line diff-line-hunk";
+        } else if (line.startsWith("+")) {
+          lineEl.className = "diff-line diff-line-add";
+        } else if (line.startsWith("-")) {
+          lineEl.className = "diff-line diff-line-del";
+        } else {
+          lineEl.className = "diff-line";
+        }
+        lineEl.textContent = line === "" ? " " : line;
+        viewer.appendChild(lineEl);
+      }
+    }
+
+    card.appendChild(viewer);
+    host.appendChild(card);
+  }
 }
 
 function renderTicketDetail(detail) {
@@ -1099,6 +1264,91 @@ function renderTicketDetail(detail) {
       left.append(sym, meta);
       li.appendChild(left);
       contractsList.appendChild(li);
+    }
+  }
+
+  const verPanel = $("td-verification-panel");
+  if (verPanel) {
+    const gates = Array.isArray(detail.verification_gates) ? detail.verification_gates : [];
+    const summary = detail.verification_summary || {};
+    verPanel.hidden = gates.length === 0;
+    if (gates.length > 0) {
+      const sumBadge = $("td-verification-summary");
+      const reqCount = Number(summary.required_count ?? gates.length);
+      const passCount = Number(summary.passed_count ?? gates.filter((g) => g.verified_ok).length);
+      const allPassed = Boolean(summary.all_passed);
+      if (sumBadge) {
+        sumBadge.textContent = `${passCount} / ${reqCount} passed`;
+        sumBadge.className = allPassed ? "badge badge-emerald" : "badge badge-amber";
+      }
+      const ovBadge = $("td-verification-overridden");
+      if (ovBadge) {
+        ovBadge.hidden = !summary.overridden;
+      }
+
+      const gateList = $("td-verification-gates");
+      if (gateList) {
+        gateList.textContent = "";
+        for (const g of gates) {
+          const li = document.createElement("li");
+          li.className = "item-row";
+
+          const left = document.createElement("div");
+          left.className = "item-row-main";
+
+          const head = document.createElement("div");
+          head.className = "chip-group";
+          const aliasCode = document.createElement("code");
+          aliasCode.textContent = g.alias;
+          const stBadge = document.createElement("span");
+          if (g.status === "passed") {
+            stBadge.className = "badge badge-emerald";
+          } else if (g.status === "stale") {
+            stBadge.className = "badge badge-amber";
+          } else {
+            stBadge.className = "badge badge-rose";
+          }
+          stBadge.textContent = g.status;
+          head.append(aliasCode, stBadge);
+
+          const meta = document.createElement("span");
+          meta.className = "muted xs";
+          const metaParts = [g.command];
+          if (g.exit_code !== null && g.exit_code !== undefined) {
+            metaParts.push(`exit: ${g.exit_code}`);
+          }
+          if (g.ran_at) {
+            metaParts.push(`ran: ${new Date(g.ran_at).toLocaleTimeString()}`);
+          }
+          meta.textContent = metaParts.join(" · ");
+          left.append(head, meta);
+
+          const actions = document.createElement("div");
+          actions.className = "btn-row";
+          const runBtn = document.createElement("button");
+          runBtn.type = "button";
+          runBtn.className = "btn btn-secondary btn-sm";
+          runBtn.textContent = "Run";
+          runBtn.addEventListener("click", async () => {
+            await runWorkspaceCommandAction({ id: g.command_id, alias: g.alias }, "start", true, t.id);
+            setTimeout(() => {
+              if (selectedTicketId === t.id) {
+                loadTicketDetail(t.id);
+              }
+            }, 600);
+          });
+          actions.appendChild(runBtn);
+
+          li.append(left, actions);
+          gateList.appendChild(li);
+        }
+      }
+
+      const ovForm = $("ticket-override-form");
+      if (ovForm) {
+        const canOverride = !allPassed && t.state !== "done" && t.state !== "cancelled";
+        ovForm.hidden = !canOverride;
+      }
     }
   }
 

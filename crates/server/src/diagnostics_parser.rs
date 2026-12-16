@@ -1,8 +1,9 @@
-//! Structured compiler & linter diagnostics parser (`T-15.4` / `D37`).
+//! Structured compiler & linter diagnostics parser (`T-15.4` / `D37` / `I2-B.3`).
 //!
 //! Parses structured outputs from `cargo check --message-format=json`,
-//! `tsc --noEmit`, and `ruff check --output-format=json` into concise
-//! `(file, line, column, symbol)` records for `ticket.check`.
+//! `tsc --noEmit`, `ruff check --output-format=json`, and Go (`go build ./...`
+//! and `go vet ./...`) into concise `(file, line, column, symbol)` records for
+//! `ticket.check`.
 
 use std::fs;
 use std::io::Read;
@@ -19,6 +20,7 @@ use serde_json::Value;
 
 const MAX_CHECKER_OUTPUT_BYTES: usize = 1024 * 1024;
 const DEFAULT_CHECKER_TIMEOUT_MS: u64 = 30_000;
+const GO_VET_SECTION_MARKER: &str = "# [go-vet]";
 
 /// Single normalized compiler or linter diagnostic mapped to a file, line, and AST symbol.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -315,6 +317,251 @@ pub fn parse_ruff_json(raw: &str, project_dir: &Path) -> Vec<StructuredDiagnosti
     out
 }
 
+/// Read the `module <path>` declaration from `<project_dir>/go.mod` if present.
+fn read_go_module_path(project_dir: &Path) -> Option<String> {
+    let content = fs::read_to_string(project_dir.join("go.mod")).ok()?;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("module ") {
+            let module_path = rest.split_whitespace().next()?.trim_matches('"');
+            if !module_path.is_empty() {
+                return Some(module_path.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Resolve a Go package import path + source filename (from an import-cycle chain)
+/// to a workspace-relative path when it exists inside `project_dir`.
+fn resolve_go_cycle_file(
+    pkg: &str,
+    from_file: Option<&str>,
+    module_path: Option<&str>,
+    project_dir: &Path,
+) -> String {
+    if let (Some(file_name), Some(mod_path)) = (from_file, module_path) {
+        let candidate = if pkg == mod_path {
+            file_name.to_string()
+        } else if let Some(rel_pkg) = pkg.strip_prefix(mod_path).and_then(|s| s.strip_prefix('/')) {
+            format!("{rel_pkg}/{file_name}")
+        } else {
+            String::new()
+        };
+        if !candidate.is_empty() && project_dir.join(&candidate).is_file() {
+            return normalize_diag_path(&candidate, project_dir);
+        }
+    }
+    "go.mod".to_string()
+}
+
+/// Parse a single Go compiler/vet diagnostic line:
+/// - `pkg/b.go:3:16: cannot use "bad" ...`
+/// - `pkg/b.go:3: syntax error: ...`
+fn parse_go_file_line(
+    line: &str,
+    project_dir: &Path,
+    severity: &str,
+    code: &str,
+) -> Option<StructuredDiagnostic> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let go_idx = trimmed.find(".go:")?;
+    let file_part = trimmed[..go_idx + 3].trim();
+    if file_part.is_empty() || file_part.contains(' ') {
+        return None;
+    }
+    let rest = &trimmed[go_idx + 4..];
+    let (coords, msg_part) = rest.split_once(": ")?;
+    let message = msg_part.trim();
+    if message.is_empty() {
+        return None;
+    }
+    let (line_num, col_num) = if let Some((l_str, c_str)) = coords.split_once(':') {
+        let l: usize = l_str.trim().parse().ok()?;
+        let c: usize = c_str.trim().parse().ok()?;
+        (l, c)
+    } else {
+        let l: usize = coords.trim().parse().ok()?;
+        (l, 1)
+    };
+    Some(StructuredDiagnostic {
+        tool: "go".to_string(),
+        severity: severity.to_string(),
+        code: Some(code.to_string()),
+        message: message.to_string(),
+        file: normalize_diag_path(file_part, project_dir),
+        line: line_num.max(1),
+        column: col_num.max(1),
+        end_line: None,
+        end_column: None,
+        symbol: None,
+        symbol_kind: None,
+    })
+}
+
+/// Parse `go build ./...` and `go vet ./...` output into structured diagnostics (`I2-B.3`).
+/// Handles standard `file.go:line:col: message` lines, multi-line `import cycle not allowed`
+/// chains, and package-level Go build errors.
+pub fn parse_go_output(raw: &str, project_dir: &Path) -> Vec<StructuredDiagnostic> {
+    let mut out = Vec::new();
+    let module_path = read_go_module_path(project_dir);
+    let lines: Vec<&str> = raw.lines().collect();
+    let mut idx = 0usize;
+    let mut in_vet = false;
+
+    while idx < lines.len() {
+        let line = lines[idx];
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            idx += 1;
+            continue;
+        }
+        if trimmed == GO_VET_SECTION_MARKER {
+            in_vet = true;
+            idx += 1;
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            idx += 1;
+            continue;
+        }
+
+        // Multi-line import cycle block emitted by `go build` / `go vet`:
+        //   package example.com/mod/a
+        //   	imports example.com/mod/b from a.go
+        //   	imports example.com/mod/a from b.go: import cycle not allowed
+        if let Some(root_pkg) = trimmed
+            .strip_prefix("package ")
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.contains(' '))
+        {
+            let mut chain: Vec<String> = vec![root_pkg.to_string()];
+            let mut first_from_file: Option<String> = None;
+            let mut is_cycle = false;
+            let mut j = idx + 1;
+            while j < lines.len() {
+                let sub = lines[j];
+                let sub_trimmed = sub.trim();
+                let is_indented_import = (sub.starts_with('\t') || sub.starts_with("  "))
+                    && sub_trimmed.starts_with("imports ");
+                if !is_indented_import {
+                    break;
+                }
+                if sub_trimmed.contains("import cycle not allowed") {
+                    is_cycle = true;
+                }
+                let clean = sub_trimmed
+                    .strip_prefix("imports ")
+                    .unwrap_or(sub_trimmed)
+                    .split(": import cycle not allowed")
+                    .next()
+                    .unwrap_or(sub_trimmed)
+                    .trim();
+                if first_from_file.is_none()
+                    && let Some((_, from_part)) = clean.split_once(" from ")
+                {
+                    let fname = from_part.trim();
+                    if !fname.is_empty() {
+                        first_from_file = Some(fname.to_string());
+                    }
+                }
+                if !clean.is_empty() {
+                    chain.push(clean.to_string());
+                }
+                j += 1;
+            }
+            if is_cycle {
+                let file = resolve_go_cycle_file(
+                    root_pkg,
+                    first_from_file.as_deref(),
+                    module_path.as_deref(),
+                    project_dir,
+                );
+                out.push(StructuredDiagnostic {
+                    tool: "go".to_string(),
+                    severity: "error".to_string(),
+                    code: Some("import_cycle".to_string()),
+                    message: format!("import cycle not allowed: {}", chain.join(" -> ")),
+                    file,
+                    line: 1,
+                    column: 1,
+                    end_line: None,
+                    end_column: None,
+                    symbol: None,
+                    symbol_kind: None,
+                });
+                idx = j;
+                continue;
+            }
+        }
+
+        if trimmed.contains("import cycle not allowed") {
+            out.push(StructuredDiagnostic {
+                tool: "go".to_string(),
+                severity: "error".to_string(),
+                code: Some("import_cycle".to_string()),
+                message: trimmed.to_string(),
+                file: "go.mod".to_string(),
+                line: 1,
+                column: 1,
+                end_line: None,
+                end_column: None,
+                symbol: None,
+                symbol_kind: None,
+            });
+            idx += 1;
+            continue;
+        }
+
+        let (severity, code) = if in_vet {
+            ("warning", "go_vet")
+        } else {
+            ("error", "go_build")
+        };
+        if let Some(diag) = parse_go_file_line(trimmed, project_dir, severity, code) {
+            out.push(diag);
+            idx += 1;
+            continue;
+        }
+
+        if trimmed.starts_with("go: ")
+            || trimmed.contains("cannot find package")
+            || trimmed.contains("found packages ")
+            || trimmed.contains("no Go files in ")
+            || trimmed.contains("build constraints exclude all Go files")
+        {
+            out.push(StructuredDiagnostic {
+                tool: "go".to_string(),
+                severity: "error".to_string(),
+                code: Some("go_build".to_string()),
+                message: trimmed.to_string(),
+                file: "go.mod".to_string(),
+                line: 1,
+                column: 1,
+                end_line: None,
+                end_column: None,
+                symbol: None,
+                symbol_kind: None,
+            });
+        }
+
+        idx += 1;
+    }
+
+    out
+}
+
+fn looks_like_go_output(raw: &str, project_dir: &Path) -> bool {
+    raw.contains(GO_VET_SECTION_MARKER)
+        || raw.contains("import cycle not allowed")
+        || raw
+            .lines()
+            .any(|l| parse_go_file_line(l, project_dir, "error", "go_build").is_some())
+}
+
 /// Parse structured diagnostics automatically or according to an explicit checker hint.
 pub fn parse_auto(
     checker_hint: Option<&str>,
@@ -330,6 +577,7 @@ pub fn parse_auto(
         Some("cargo" | "rustc") => ("cargo", parse_cargo_json(raw, project_dir)),
         Some("tsc" | "typescript") => ("tsc", parse_tsc_output(raw, project_dir)),
         Some("ruff" | "python") => ("ruff", parse_ruff_json(raw, project_dir)),
+        Some("go" | "golang") => ("go", parse_go_output(raw, project_dir)),
         _ => {
             if raw.contains("\"compiler-message\"") {
                 ("cargo", parse_cargo_json(raw, project_dir))
@@ -341,6 +589,8 @@ pub fn parse_auto(
                 || raw.contains(" - warning TS")
             {
                 ("tsc", parse_tsc_output(raw, project_dir))
+            } else if looks_like_go_output(raw, project_dir) {
+                ("go", parse_go_output(raw, project_dir))
             } else {
                 ("auto", Vec::new())
             }
@@ -436,62 +686,12 @@ impl Drop for ChildReaper {
     }
 }
 
-/// Execute a workspace type-checker/linter from a strict allowlist (`cargo`, `tsc`, `ruff`)
-/// with bounded output capture and timeout protection.
-pub fn run_workspace_checker(
+fn run_command_bounded(
+    chosen: &str,
+    cmd: &mut Command,
     project_dir: &Path,
-    checker_opt: Option<&str>,
-) -> Result<(&'static str, String), String> {
-    let (chosen, mut cmd): (&'static str, Command) = match checker_opt
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("cargo") => {
-            let mut c = Command::new("cargo");
-            c.args(["check", "--message-format=json", "--quiet"]);
-            ("cargo", c)
-        }
-        Some("tsc") => {
-            let mut c = Command::new("tsc");
-            c.args(["--noEmit", "--pretty", "false"]);
-            ("tsc", c)
-        }
-        Some("ruff") => {
-            let mut c = Command::new("ruff");
-            c.args(["check", "--output-format=json", "."]);
-            ("ruff", c)
-        }
-        Some("auto") | None => {
-            if project_dir.join("Cargo.toml").is_file() {
-                let mut c = Command::new("cargo");
-                c.args(["check", "--message-format=json", "--quiet"]);
-                ("cargo", c)
-            } else if project_dir.join("tsconfig.json").is_file() {
-                let mut c = Command::new("tsc");
-                c.args(["--noEmit", "--pretty", "false"]);
-                ("tsc", c)
-            } else if project_dir.join("pyproject.toml").is_file()
-                || project_dir.join("ruff.toml").is_file()
-            {
-                let mut c = Command::new("ruff");
-                c.args(["check", "--output-format=json", "."]);
-                ("ruff", c)
-            } else {
-                return Err(
-                    "no supported checker config found (expected Cargo.toml, tsconfig.json, or pyproject.toml/ruff.toml)"
-                        .to_string(),
-                );
-            }
-        }
-        Some(other) => {
-            return Err(format!(
-                "unsupported checker '{other}': expected auto, cargo, tsc, or ruff"
-            ));
-        }
-    };
-
+    timeout_ms: u64,
+) -> Result<(bool, String), String> {
     let mut child = cmd
         .current_dir(project_dir)
         .stdin(Stdio::null())
@@ -536,19 +736,19 @@ pub fn run_workspace_checker(
     }
 
     let mut guard = ChildReaper(Some(child));
-    let deadline = Instant::now() + Duration::from_millis(DEFAULT_CHECKER_TIMEOUT_MS);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut succeeded = false;
     while let Some(ch) = guard.0.as_mut() {
         match ch.try_wait() {
-            Ok(Some(_)) => {
+            Ok(Some(status)) => {
+                succeeded = status.success();
                 guard.0.take();
                 break;
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
                     drop(guard);
-                    return Err(format!(
-                        "{chosen} checker timed out after {DEFAULT_CHECKER_TIMEOUT_MS}ms"
-                    ));
+                    return Err(format!("{chosen} checker timed out after {timeout_ms}ms"));
                 }
                 thread::sleep(Duration::from_millis(20));
             }
@@ -569,6 +769,112 @@ pub fn run_workspace_checker(
         }
         combined.push_str(&String::from_utf8_lossy(&bytes));
     }
+    Ok((succeeded, combined))
+}
+
+fn go_build_null_output() -> &'static str {
+    if cfg!(windows) { "NUL" } else { "/dev/null" }
+}
+
+/// Run `go build -o <null> ./...` followed by `go vet ./...` when the build succeeds (`I2-B.3`).
+/// Writing build outputs to the OS null device avoids leaving compiled binaries in `project_dir`.
+fn run_go_checker(project_dir: &Path) -> Result<(&'static str, String), String> {
+    let started = Instant::now();
+    let mut build_cmd = Command::new("go");
+    build_cmd.args(["build", "-o", go_build_null_output(), "./..."]);
+    let (build_ok, build_out) = run_command_bounded(
+        "go",
+        &mut build_cmd,
+        project_dir,
+        DEFAULT_CHECKER_TIMEOUT_MS,
+    )?;
+    if !build_ok {
+        return Ok(("go", build_out));
+    }
+
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let remaining_ms = DEFAULT_CHECKER_TIMEOUT_MS
+        .saturating_sub(elapsed_ms)
+        .max(5_000);
+    let mut vet_cmd = Command::new("go");
+    vet_cmd.args(["vet", "./..."]);
+    let (_, vet_out) = run_command_bounded("go", &mut vet_cmd, project_dir, remaining_ms)?;
+
+    let mut combined = build_out;
+    if !vet_out.trim().is_empty() {
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str(GO_VET_SECTION_MARKER);
+        combined.push('\n');
+        combined.push_str(&vet_out);
+    }
+    Ok(("go", combined))
+}
+
+/// Execute a workspace type-checker/linter from a strict allowlist (`cargo`, `tsc`, `ruff`, `go`)
+/// with bounded output capture and timeout protection.
+pub fn run_workspace_checker(
+    project_dir: &Path,
+    checker_opt: Option<&str>,
+) -> Result<(&'static str, String), String> {
+    let (chosen, mut cmd): (&'static str, Command) = match checker_opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("cargo") => {
+            let mut c = Command::new("cargo");
+            c.args(["check", "--message-format=json", "--quiet"]);
+            ("cargo", c)
+        }
+        Some("tsc") => {
+            let mut c = Command::new("tsc");
+            c.args(["--noEmit", "--pretty", "false"]);
+            ("tsc", c)
+        }
+        Some("ruff") => {
+            let mut c = Command::new("ruff");
+            c.args(["check", "--output-format=json", "."]);
+            ("ruff", c)
+        }
+        Some("go" | "golang") => {
+            return run_go_checker(project_dir);
+        }
+        Some("auto") | None => {
+            if project_dir.join("Cargo.toml").is_file() {
+                let mut c = Command::new("cargo");
+                c.args(["check", "--message-format=json", "--quiet"]);
+                ("cargo", c)
+            } else if project_dir.join("tsconfig.json").is_file() {
+                let mut c = Command::new("tsc");
+                c.args(["--noEmit", "--pretty", "false"]);
+                ("tsc", c)
+            } else if project_dir.join("pyproject.toml").is_file()
+                || project_dir.join("ruff.toml").is_file()
+            {
+                let mut c = Command::new("ruff");
+                c.args(["check", "--output-format=json", "."]);
+                ("ruff", c)
+            } else if project_dir.join("go.mod").is_file() {
+                return run_go_checker(project_dir);
+            } else {
+                return Err(
+                    "no supported checker config found (expected Cargo.toml, tsconfig.json, pyproject.toml/ruff.toml, or go.mod)"
+                        .to_string(),
+                );
+            }
+        }
+        Some(other) => {
+            return Err(format!(
+                "unsupported checker '{other}': expected auto, cargo, tsc, ruff, or go"
+            ));
+        }
+    };
+
+    let (_, combined) =
+        run_command_bounded(chosen, &mut cmd, project_dir, DEFAULT_CHECKER_TIMEOUT_MS)?;
     Ok((chosen, combined))
 }
 
@@ -629,5 +935,137 @@ mod tests {
         assert_eq!(diags[0].file, "scripts/build.py");
         assert_eq!(diags[0].line, 3);
         assert_eq!(diags[0].column, 8);
+    }
+
+    #[test]
+    fn i2_b3_parses_go_build_vet_and_import_cycle_diagnostics() {
+        let dir = std::env::temp_dir().join(format!(
+            "mcp-diag-go-parse-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join("a")).unwrap();
+        fs::write(dir.join("go.mod"), "module example.com/demo\n\ngo 1.22\n").unwrap();
+        fs::write(dir.join("a/a.go"), "package a\n").unwrap();
+
+        let sample = "# example.com/demo/pkg\n\
+pkg/b.go:3:16: cannot use \"bad\" (untyped string constant) as int value in argument to Helper\n\
+package example.com/demo/a\n\
+\timports example.com/demo/b from a.go\n\
+\timports example.com/demo/a from b.go: import cycle not allowed\n\
+# [go-vet]\n\
+pkg/foo.go:4:14: fmt.Printf format %d has arg \"x\" of wrong type string\n";
+
+        let (tool, diags) = parse_auto(None, sample, &dir);
+        assert_eq!(tool, "go");
+        assert_eq!(diags.len(), 3);
+
+        assert_eq!(diags[0].tool, "go");
+        assert_eq!(diags[0].severity, "error");
+        assert_eq!(diags[0].code.as_deref(), Some("go_build"));
+        assert_eq!(diags[0].file, "pkg/b.go");
+        assert_eq!(diags[0].line, 3);
+        assert_eq!(diags[0].column, 16);
+
+        assert_eq!(diags[1].tool, "go");
+        assert_eq!(diags[1].severity, "error");
+        assert_eq!(diags[1].code.as_deref(), Some("import_cycle"));
+        assert_eq!(diags[1].file, "a/a.go");
+        assert!(diags[1].message.contains("import cycle not allowed"));
+
+        assert_eq!(diags[2].tool, "go");
+        assert_eq!(diags[2].severity, "warning");
+        assert_eq!(diags[2].code.as_deref(), Some("go_vet"));
+        assert_eq!(diags[2].file, "pkg/foo.go");
+        assert_eq!(diags[2].line, 4);
+        assert_eq!(diags[2].column, 14);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn i2_b3_run_workspace_checker_go_detects_clean_vet_and_cycle_without_stray_binaries() {
+        let base = std::env::temp_dir().join(format!(
+            "mcp-diag-go-run-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+
+        // 1. Clean single-main Go project: `checker=auto` detects `go.mod`, passes, and writes no binary.
+        let clean = base.join("clean");
+        fs::create_dir_all(&clean).unwrap();
+        fs::write(
+            clean.join("go.mod"),
+            "module example.com/clean\n\ngo 1.22\n",
+        )
+        .unwrap();
+        fs::write(
+            clean.join("main.go"),
+            "package main\n\nimport \"fmt\"\n\nfunc main() { fmt.Println(\"ok\") }\n",
+        )
+        .unwrap();
+        let (tool, out) = run_workspace_checker(&clean, Some("auto")).unwrap();
+        assert_eq!(tool, "go");
+        assert!(parse_go_output(&out, &clean).is_empty(), "out={out}");
+        assert!(
+            !clean.join("clean").exists() && !clean.join("clean.exe").exists(),
+            "go build checker must not leave compiled binaries inside workspace"
+        );
+
+        // 2. Import cycle: detected by both `auto` and explicit `go`.
+        let cycle = base.join("cycle");
+        fs::create_dir_all(cycle.join("a")).unwrap();
+        fs::create_dir_all(cycle.join("b")).unwrap();
+        fs::write(cycle.join("go.mod"), "module example.com/cyc\n\ngo 1.22\n").unwrap();
+        fs::write(
+            cycle.join("a/a.go"),
+            "package a\nimport \"example.com/cyc/b\"\nfunc A() int { return b.B() }\n",
+        )
+        .unwrap();
+        fs::write(
+            cycle.join("b/b.go"),
+            "package b\nimport \"example.com/cyc/a\"\nfunc B() int { return a.A() }\n",
+        )
+        .unwrap();
+        let (tool_c, out_c) = run_workspace_checker(&cycle, Some("go")).unwrap();
+        assert_eq!(tool_c, "go");
+        let diags_c = parse_go_output(&out_c, &cycle);
+        assert!(
+            !diags_c.is_empty(),
+            "expected cycle diagnostic, out={out_c}"
+        );
+        assert_eq!(diags_c[0].code.as_deref(), Some("import_cycle"));
+
+        // 3. `go vet` finding on buildable code.
+        let vet_ws = base.join("vet");
+        fs::create_dir_all(vet_ws.join("pkg")).unwrap();
+        fs::write(
+            vet_ws.join("go.mod"),
+            "module example.com/vetws\n\ngo 1.22\n",
+        )
+        .unwrap();
+        fs::write(
+            vet_ws.join("pkg/foo.go"),
+            "package pkg\nimport \"fmt\"\nfunc Foo() {\n\tfmt.Printf(\"%d\", \"not-int\")\n}\n",
+        )
+        .unwrap();
+        let (tool_v, out_v) = run_workspace_checker(&vet_ws, Some("auto")).unwrap();
+        assert_eq!(tool_v, "go");
+        let diags_v = parse_go_output(&out_v, &vet_ws);
+        assert!(
+            !diags_v.is_empty(),
+            "expected go vet diagnostic, out={out_v}"
+        );
+        assert_eq!(diags_v[0].severity, "warning");
+        assert_eq!(diags_v[0].code.as_deref(), Some("go_vet"));
+        assert_eq!(diags_v[0].file, "pkg/foo.go");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -8,6 +8,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod accounts;
+pub mod agent_support;
 pub mod auth;
 pub mod commands;
 pub mod db;

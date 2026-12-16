@@ -633,7 +633,21 @@ fn janitor_releases_expired_claim() {
     })
     .unwrap();
 
-    let (released, _deleted) = with_conn(&db, |c| janitor_run(c, now + 200)).unwrap();
+    // First janitor tick past claim expiry enters grace hold (does NOT reject immediately).
+    let (released_hold, _deleted) = with_conn(&db, |c| janitor_run(c, now + 200)).unwrap();
+    assert_eq!(released_hold, 0);
+    let t_hold = with_conn(&db, |c| get_ticket(c, DEFAULT_WORKSPACE, &t.id).unwrap()).unwrap();
+    assert_eq!(t_hold.state, "claimed");
+    assert!(t_hold.claim_hold_at.is_some());
+
+    // After grace hold expires without extend, janitor releases to `open`.
+    let (released, _deleted) = with_conn(&db, |c| {
+        janitor_run(
+            c,
+            now + 200 + mcp_studio_core::tickets::CLAIM_HOLD_GRACE_MS + 1,
+        )
+    })
+    .unwrap();
     assert_eq!(released, 1);
     let t2 = with_conn(&db, |c| get_ticket(c, DEFAULT_WORKSPACE, &t.id).unwrap()).unwrap();
     assert_eq!(t2.state, "open");
@@ -1068,8 +1082,24 @@ fn virtual_session_expired_to_pending_and_reference_cascade() {
     })
     .unwrap();
 
-    // Janitor detects an expired virtual session (has active ticket_locks) -> pending + cascade.
-    let (moved, _del) = with_conn(&db, |c| janitor_run(c, now + 70_000)).unwrap();
+    // First janitor tick past expiry moves virtual session to grace hold (not pending immediately).
+    let (moved_hold, _del) = with_conn(&db, |c| janitor_run(c, now + 70_000)).unwrap();
+    assert_eq!(moved_hold, 0);
+    let p_hold = with_conn(&db, |c| {
+        get_ticket(c, DEFAULT_WORKSPACE, &parent.id).unwrap()
+    })
+    .unwrap();
+    assert_eq!(p_hold.state, "claimed");
+    assert!(p_hold.claim_hold_at.is_some());
+
+    // After grace hold expires without extend, janitor moves to `pending` + cascade.
+    let (moved, _del) = with_conn(&db, |c| {
+        janitor_run(
+            c,
+            now + 70_000 + mcp_studio_core::tickets::CLAIM_HOLD_GRACE_MS + 1,
+        )
+    })
+    .unwrap();
     assert_eq!(moved, 3);
 
     let p_after = with_conn(&db, |c| {
@@ -1878,4 +1908,384 @@ fn aud_t4_01_t4_02_unfinished_reclaim_and_renew_lease_timestamps() {
     assert_eq!(reclaimed.state, "claimed");
     assert_eq!(reclaimed.owner_agent.as_deref(), Some("agent-b"));
     assert_eq!(reclaimed.mcp_session_id.as_deref(), Some("sess-b"));
+}
+
+#[test]
+fn plan_c_emergency_approval_duplicate_guard_hold_extend_and_under_review() {
+    let (_dir, db, now) = setup();
+    let sess1 = "sess-plan-c-1";
+    let sess2 = "sess-plan-c-2";
+
+    // I2-C.4: 3-minute request escalation window & `under_review` stops escalation timer.
+    let req_review = with_conn(&db, |c| {
+        create_ticket_request(
+            c,
+            DEFAULT_WORKSPACE,
+            &TicketRequestInput {
+                title: "Under review panic",
+                description: "",
+                reason: "needs careful lead check",
+                evidence: "line 42",
+                urgency: RequestUrgency::Emergency,
+                creator_session_id: sess1,
+                blocked_ticket_id: None,
+                files_json: r#"[{"op":"update","path":"src/review.rs"}]"#,
+                knowledge_refs_json: r#"[".knowledges/plan.md"]"#,
+            },
+            now,
+        )
+    })
+    .unwrap();
+    assert_eq!(req_review.emergency_at, Some(now + 180_000));
+
+    // Before 3 minutes (e.g. +120s), janitor does NOT escalate.
+    let (_, _, esc_120) = with_conn(&db, |c| janitor_run_with_events(c, now + 120_000)).unwrap();
+    assert!(esc_120.is_empty());
+
+    // Lead starts evaluation -> state = `under_review`, escalation timer stopped.
+    let under_rev = with_conn(&db, |c| {
+        start_ticket_request_review(
+            c,
+            DEFAULT_WORKSPACE,
+            &req_review.id,
+            "user",
+            Some("lead"),
+            now + 125_000,
+        )
+    })
+    .unwrap();
+    assert_eq!(under_rev.state, "under_review");
+    assert_eq!(under_rev.emergency_at, None);
+    assert_eq!(under_rev.escalation_paused_remaining_ms, Some(55_000));
+
+    // Even well past 3 minutes (+300s), `under_review` does NOT escalate to `emergency`.
+    let (_, _, esc_300) = with_conn(&db, |c| janitor_run_with_events(c, now + 300_000)).unwrap();
+    assert!(esc_300.is_empty());
+    let still_ur = with_conn(&db, |c| {
+        get_ticket(c, DEFAULT_WORKSPACE, &req_review.id).unwrap()
+    })
+    .unwrap();
+    assert_eq!(still_ur.state, "under_review");
+
+    // I2-C.1: approve_ticket_request works from `emergency` -> `open`.
+    let req_emg = with_conn(&db, |c| {
+        create_ticket_request(
+            c,
+            DEFAULT_WORKSPACE,
+            &TicketRequestInput {
+                title: "Auto escalated emergency",
+                description: "",
+                reason: "panic in emg",
+                evidence: "trace",
+                urgency: RequestUrgency::Emergency,
+                creator_session_id: sess1,
+                blocked_ticket_id: None,
+                files_json: r#"[{"op":"update","path":"src/emg.rs"}]"#,
+                knowledge_refs_json: r#"[".knowledges/plan.md"]"#,
+            },
+            now + 301_000,
+        )
+    })
+    .unwrap();
+    let (_, _, esc_emg) = with_conn(&db, |c| {
+        janitor_run_with_events(c, now + 301_000 + EMERGENCY_REVIEW_WINDOW_MS)
+    })
+    .unwrap();
+    assert_eq!(esc_emg.len(), 1);
+    let approved_emg = with_conn(&db, |c| {
+        approve_ticket_request(
+            c,
+            DEFAULT_WORKSPACE,
+            &req_emg.id,
+            true,
+            None,
+            None,
+            "user",
+            Some("lead"),
+            now + 500_000,
+        )
+    })
+    .unwrap();
+    assert_eq!(approved_emg.state, "open");
+    assert!(approved_emg.created_by_session_id.is_none());
+
+    // I2-C.2: `duplicate_resolved` must NOT cancel overlapping request if done bugfix has no applied provenance.
+    let done_no_prov = with_conn(&db, |c| {
+        create_ticket_with_manifest(
+            c,
+            DEFAULT_WORKSPACE,
+            "Bugfix without commit",
+            "",
+            Some(TicketCategory::Bugfix),
+            r#"[{"op":"update","path":"src/review.rs"}]"#,
+            r#"[".knowledges/plan.md"]"#,
+            None,
+            now + 501_000,
+        )
+    })
+    .unwrap();
+    with_conn(&db, |c| {
+        try_claim_with_session(
+            c,
+            DEFAULT_WORKSPACE,
+            &done_no_prov.id,
+            "a1",
+            Some(sess2),
+            now + 502_000,
+            180_000,
+        )?;
+        transition(
+            c,
+            DEFAULT_WORKSPACE,
+            &done_no_prov.id,
+            TicketState::InProgress,
+            Actor::Agent,
+            Some("a1"),
+            "work",
+            now + 503_000,
+        )?;
+        transition(
+            c,
+            DEFAULT_WORKSPACE,
+            &done_no_prov.id,
+            TicketState::Review,
+            Actor::Agent,
+            Some("a1"),
+            "rev",
+            now + 504_000,
+        )?;
+        transition(
+            c,
+            DEFAULT_WORKSPACE,
+            &done_no_prov.id,
+            TicketState::Done,
+            Actor::Agent,
+            Some("a1"),
+            "done",
+            now + 505_000,
+        )
+    })
+    .unwrap();
+    let req_still_alive = with_conn(&db, |c| {
+        get_ticket(c, DEFAULT_WORKSPACE, &req_review.id).unwrap()
+    })
+    .unwrap();
+    assert_eq!(
+        req_still_alive.state, "under_review",
+        "request must NOT be cancelled as duplicate_resolved without applied provenance"
+    );
+
+    // When a bugfix DOES have applied provenance (and disk file if project_dir exists), duplicate_resolved triggers.
+    let done_with_prov = with_conn(&db, |c| {
+        create_ticket_with_manifest(
+            c,
+            DEFAULT_WORKSPACE,
+            "Bugfix with applied edit",
+            "",
+            Some(TicketCategory::Bugfix),
+            r#"[{"op":"update","path":"src/review.rs"}]"#,
+            r#"[".knowledges/plan.md"]"#,
+            None,
+            now + 506_000,
+        )
+    })
+    .unwrap();
+    with_conn(&db, |c| {
+        try_claim_with_session(
+            c,
+            DEFAULT_WORKSPACE,
+            &done_with_prov.id,
+            "a1",
+            Some(sess2),
+            now + 507_000,
+            180_000,
+        )?;
+        crate::edit_provenance::record_entry(
+            c,
+            DEFAULT_WORKSPACE,
+            &done_with_prov.id,
+            "a1",
+            "src/review.rs",
+            "published",
+            "h0",
+            "h1",
+            "old",
+            "@@ -1 +1 @@",
+            now + 508_000,
+        )?;
+        transition(
+            c,
+            DEFAULT_WORKSPACE,
+            &done_with_prov.id,
+            TicketState::InProgress,
+            Actor::Agent,
+            Some("a1"),
+            "work",
+            now + 509_000,
+        )?;
+        transition(
+            c,
+            DEFAULT_WORKSPACE,
+            &done_with_prov.id,
+            TicketState::Review,
+            Actor::Agent,
+            Some("a1"),
+            "rev",
+            now + 510_000,
+        )?;
+        transition(
+            c,
+            DEFAULT_WORKSPACE,
+            &done_with_prov.id,
+            TicketState::Done,
+            Actor::Agent,
+            Some("a1"),
+            "done",
+            now + 511_000,
+        )
+    })
+    .unwrap();
+    let dup_closed = with_conn(&db, |c| {
+        get_ticket(c, DEFAULT_WORKSPACE, &req_review.id).unwrap()
+    })
+    .unwrap();
+    assert_eq!(dup_closed.state, "cancelled");
+    assert_eq!(dup_closed.pending_reason, "duplicate_resolved");
+
+    // I2-C.3: 3-min claim -> hold (not rejected) -> 1x extend max 10 min -> 2nd extend rejected; pause protects in-flight.
+    let work_t = with_conn(&db, |c| {
+        create_ticket_with_manifest(
+            c,
+            DEFAULT_WORKSPACE,
+            "Hold and extend ticket",
+            "",
+            Some(TicketCategory::Feature),
+            r#"[{"op":"update","path":"src/work.rs"}]"#,
+            r#"[".knowledges/plan.md"]"#,
+            None,
+            now + 600_000,
+        )
+    })
+    .unwrap();
+    // Priority steering blocks sess1 when steered to sess2.
+    with_conn(&db, |c| {
+        set_ticket_priority_session(
+            c,
+            DEFAULT_WORKSPACE,
+            &work_t.id,
+            Some(sess2),
+            "user",
+            Some("lead"),
+            now + 601_000,
+        )
+    })
+    .unwrap();
+    let prio_err = with_conn(&db, |c| {
+        try_claim_with_session(
+            c,
+            DEFAULT_WORKSPACE,
+            &work_t.id,
+            "a1",
+            Some(sess1),
+            now + 602_000,
+            180_000,
+        )
+    })
+    .unwrap_err();
+    assert!(matches!(prio_err, TicketError::CreatorOwnershipLocked(_)));
+
+    let t_claim = now + 603_000;
+    with_conn(&db, |c| {
+        try_claim_with_session(
+            c,
+            DEFAULT_WORKSPACE,
+            &work_t.id,
+            "a2",
+            Some(sess2),
+            t_claim,
+            180_000,
+        )
+    })
+    .unwrap()
+    .unwrap();
+
+    // Pause while in-flight protects claim even past 180s.
+    with_conn(&db, |c| {
+        pause_claim_timer(c, DEFAULT_WORKSPACE, &work_t.id, t_claim + 170_000)
+    })
+    .unwrap();
+    let (rel_paused, _) = with_conn(&db, |c| janitor_run(c, t_claim + 250_000)).unwrap();
+    assert_eq!(rel_paused, 0);
+    with_conn(&db, |c| {
+        resume_claim_timer(c, DEFAULT_WORKSPACE, &work_t.id, t_claim + 250_000)
+    })
+    .unwrap();
+    let after_resume = with_conn(&db, |c| {
+        get_ticket(c, DEFAULT_WORKSPACE, &work_t.id).unwrap()
+    })
+    .unwrap();
+    assert!(after_resume.claim_expires_at.unwrap() > t_claim + 250_000);
+
+    // Expire the shifted lease -> enters hold, NOT released/rejected.
+    let exp_time = after_resume.claim_expires_at.unwrap() + 1;
+    let (rel_hold, _) = with_conn(&db, |c| janitor_run(c, exp_time)).unwrap();
+    assert_eq!(rel_hold, 0);
+    let held = with_conn(&db, |c| {
+        get_ticket(c, DEFAULT_WORKSPACE, &work_t.id).unwrap()
+    })
+    .unwrap();
+    assert_eq!(held.state, "claimed");
+    assert!(held.claim_hold_at.is_some());
+
+    // Extending > 10 minutes fails; extending <= 10 minutes once succeeds and clears hold.
+    let too_long = with_conn(&db, |c| {
+        extend_ticket_claim(
+            c,
+            DEFAULT_WORKSPACE,
+            &work_t.id,
+            "a2",
+            Some(sess2),
+            false,
+            MAX_CLAIM_EXTEND_MS + 1,
+            exp_time + 1_000,
+        )
+    })
+    .unwrap_err();
+    assert!(matches!(too_long, TicketError::Duplicate(_)));
+
+    let extended = with_conn(&db, |c| {
+        extend_ticket_claim(
+            c,
+            DEFAULT_WORKSPACE,
+            &work_t.id,
+            "a2",
+            Some(sess2),
+            false,
+            MAX_CLAIM_EXTEND_MS,
+            exp_time + 1_000,
+        )
+    })
+    .unwrap();
+    assert_eq!(extended.claim_hold_at, None);
+    assert_eq!(extended.claim_extended_count, 1);
+    assert_eq!(
+        extended.claim_expires_at,
+        Some(exp_time + 1_000 + MAX_CLAIM_EXTEND_MS)
+    );
+
+    // Second extend by worker is rejected.
+    let second_ext = with_conn(&db, |c| {
+        extend_ticket_claim(
+            c,
+            DEFAULT_WORKSPACE,
+            &work_t.id,
+            "a2",
+            Some(sess2),
+            false,
+            60_000,
+            exp_time + 2_000,
+        )
+    })
+    .unwrap_err();
+    assert!(matches!(second_ext, TicketError::ClaimExtendExhausted));
 }

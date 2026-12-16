@@ -473,7 +473,7 @@ window.MCP_STUDIO_DOCS_I18N.en = {
             {
               type: "code",
               lang: "json",
-              code: "// Optional repo-checked file: mcp-studio.workspace.json (never stores secrets)\n{\n  \"slug\": \"backend-api\",\n  \"title\": \"Backend API Service\",\n  \"preferred_port\": 19450,\n  \"symbol_source\": \"auto\",\n  \"ignored_paths\": [\"target\", \"node_modules\", \".env*\"],\n  \"cors\": { \"mode\": \"auto\" }\n}",
+              code: "// Optional repo-checked file: mcp-studio.workspace.json (never stores secrets)\n{\n  \"slug\": \"backend-api\",\n  \"title\": \"Backend API Service\",\n  \"preferred_port\": 19450,\n  \"symbol_source\": \"auto\",\n  \"tool_list_mode\": \"grouped\",\n  \"ignored_paths\": [\"target\", \"node_modules\", \".env*\"],\n  \"cors\": { \"mode\": \"auto\" }\n}",
             },
           ],
         },
@@ -486,8 +486,47 @@ window.MCP_STUDIO_DOCS_I18N.en = {
       lead: "Coordinate multiple AI agents in parallel on the same repository using intent-driven manifests, eager symbol locks, AST-aware virtual buffers, and atomic commits.",
       readTime: 8,
       updated: "2026-12-15",
-      tags: ["tickets", "plans", "virtual-editor", "ast", "batch-exec", "knowledges"],
+      tags: ["tickets", "plans", "virtual-editor", "ast", "batch-exec", "tool-groups", "tools-schema", "knowledges"],
       sections: [
+        {
+          id: "mcp-tool-groups",
+          heading: "MCP Tool Groups & On-Demand Schema (Default)",
+          blocks: [
+            {
+              type: "p",
+              text: "By default (`tool_list_mode: \"grouped\"`), `tools/list` exposes **12 built-in tools**—10 domain group facades (`group.*`), `batch.exec`, and `tools.schema`—plus conditional `group.upstream` when upstream MCP servers are connected. This shrinks `tools/list` by ~88% compared to listing all 97 tools individually while keeping 100% of capabilities callable.",
+            },
+            {
+              type: "table",
+              headers: ["Tool / Group", "Domain Scope", "Canonical Actions"],
+              rows: [
+                ["group.workflow", "Workflow, sessions & profiling", "`workflow.status`, `session.alias`, `profile.*`"],
+                ["group.plans", "Multi-ticket Plan DAG", "`plan.create`, `plan.update`, `plan.list`, `plan.read`, `plan.validate`, `plan.promote`"],
+                ["group.tickets", "Task board, claims & bugfix requests", "`ticket.*`, `escalate_to_architect`"],
+                ["group.files", "Read-only file inspection", "`file.read`, `file.list`, `code.grep`"],
+                ["group.editor", "Virtual Editor buffers & CoW branches", "`buffer.*`, `virtual.merge`"],
+                ["group.symbols", "AST symbol queries & codemods", "`symbol.*`"],
+                ["group.knowledge", "Knowledge docs & project memories", "`knowledge.*`, `memory.*`"],
+                ["group.jobs", "Background jobs & command aliases", "`job.*`, `cmd.*`"],
+                ["group.git", "Local workspace Git operations", "`git.*`"],
+                ["group.github", "GitHub Actions, PRs & Agent Support Bot", "`gh.*`, `agent_support.create_issue`"],
+                ["batch.exec", "Multi-step pipeline", "Runs canonical tool names sequentially (rejects nested `group.*`)."],
+                ["tools.schema", "On-demand schema lookup", "Returns exact `inputSchema` & `required_scope` for one `tool` or one `group`."],
+                ["group.upstream", "Connected upstream MCP tools (conditional)", "Appears only when workspace has >= 1 permitted `<upstream>.<tool>`."],
+              ],
+            },
+            {
+              type: "code",
+              lang: "json",
+              code: "// Call any canonical tool via its owning group\n{\n  \"jsonrpc\": \"2.0\",\n  \"id\": 10,\n  \"method\": \"tools/call\",\n  \"params\": {\n    \"name\": \"group.tickets\",\n    \"arguments\": {\n      \"session_id\": \"550e8400-e29b-41d4-a716-446655440000\",\n      \"action\": \"ticket.claim\",\n      \"arguments\": { \"ticket_id\": \"t_abc123\" }\n    }\n  }\n}\n\n// Inspect exact fields on demand via tools.schema\n{\n  \"name\": \"tools.schema\",\n  \"arguments\": { \"session_id\": \"550e8400-e29b-41d4-a716-446655440000\", \"group\": \"editor\" }\n}",
+            },
+            {
+              type: "callout",
+              variant: "info",
+              text: "Security parity is strict: every `group.*` call unwraps to its canonical tool before scope, workspace tool policy, Policy DSL, quota, session delegation (`knowledge_write`, `ticket_create`, `lsp_exec`), and `job.start` binary checks. Cross-group calls or nested `group.*` fail with JSON-RPC `-32602`. Switch between **Grouped (Recommended)** and **Flat (All Tools)** anytime in **Workspace -> Listener & Path -> MCP Tool List Mode** or via `tool_list_mode` in `mcp-studio.workspace.json`.",
+            },
+          ],
+        },
         {
           id: "guided-workflow",
           heading: "Guided 4-Stage Workflow & Session Roles",
@@ -618,7 +657,7 @@ window.MCP_STUDIO_DOCS_I18N.en = {
                 ["tickets:read / tickets:write", "Inspect task board & plans (`tickets:read`) vs claim, transition, request, or promote tickets (`tickets:write`)."],
                 ["knowledges:read / knowledges:write", "Read `.knowledges/` & memories (`knowledges:read`) vs scaffold or write docs/memories (`knowledges:write` + session delegation)."],
                 ["tools:job & cmd:<alias>", "Execute background commands (`job.start`, `cmd.exec`, `cmd.kill`). Requires matching `cmd:<alias>` scope for workspace commands."],
-                ["git:read / git:write / gh:read / gh:write", "Structured Git status/diff/commit/push and GitHub Actions/PR tools with destructive-flag blocks."],
+                ["git:read / git:write / gh:read / gh:write", "Structured Git status/diff/commit/push, GitHub Actions/PR tools, and `agent_support.create_issue` bot issue reporting with destructive-flag blocks."],
                 ["proxy:write", "Invoke non-read-only tools on connected upstream MCP servers."],
               ],
             },
@@ -659,9 +698,9 @@ window.MCP_STUDIO_DOCS_I18N.en = {
       category: "Gateway",
       title: "Standalone MCP Proxy Hub (#proxy-hub)",
       lead: "Expose external local or remote MCP servers (such as Serena or Tessel MCP) through dedicated reverse proxy listeners with encrypted header injection and optional Edge Auth.",
-      readTime: 5,
-      updated: "2026-12-15",
-      tags: ["proxy-hub", "reverse-proxy", "serena", "ssrf", "passthrough", "edge-auth"],
+      readTime: 6,
+      updated: "2026-12-16",
+      tags: ["proxy-hub", "reverse-proxy", "serena", "ssrf", "passthrough", "edge-auth", "coordinated", "agent-support"],
       sections: [
         {
           id: "why-standalone-proxy",
@@ -708,6 +747,39 @@ window.MCP_STUDIO_DOCS_I18N.en = {
               type: "callout",
               variant: "warning",
               text: "When exposing a `passthrough` proxy over a public tunnel, MCP Studio requires explicit confirmation (`confirm_target_handles_auth`) so an unauthenticated local MCP server cannot be exposed accidentally.",
+            },
+          ],
+        },
+        {
+          id: "proxy-mcp-mode-coordinated",
+          heading: "MCP Mode: Transparent vs. Coordinated MCP",
+          blocks: [
+            {
+              type: "p",
+              text: "In **Proxy & Target -> Upstream Target**, each standalone proxy chooses an **MCP Mode** (`mcp_mode`):",
+            },
+            {
+              type: "table",
+              headers: ["MCP Mode", "JSON-RPC Handling", "Public Exposure Guard"],
+              rows: [
+                [
+                  "`transparent` (Forward Only — Default)",
+                  "Forwards all HTTP/SSE and JSON-RPC traffic untouched to `target_url` with zero MCP payload inspection.",
+                  "Allows Edge Auth (`bearer`/`oauth`) or `passthrough` with `confirm_target_handles_auth`.",
+                ],
+                [
+                  "`coordinated` (Drive / Coordinated MCP)",
+                  "Merges local `agent_support.create_issue` into upstream `tools/list` (JSON and Streamable SSE) and executes `tools/call` for `agent_support.create_issue` locally without forwarding to `target_url`. All other tools, `initialize`, and SSE streams pass through unchanged.",
+                  "Strictly requires Edge Auth (`bearer` or `oauth`) with public `passthrough` disabled (`confirm_target_handles_auth` cannot bypass Edge Auth).",
+                ],
+              ],
+            },
+            {
+              type: "ul",
+              items: [
+                "**Scope Separation:** In `coordinated` mode, Edge Bearer tokens (`mcs_*`) and OAuth 2.1 JWTs must hold `gh:write` or `agent_support:write` to see or invoke `agent_support.create_issue`; tokens without that scope continue forwarding all upstream MCP tools normally.",
+                "**Explicit Repo & Per-Proxy Isolation:** Coordinated `agent_support.create_issue` calls require an explicit `repo` (`owner/repo`) matching `allowed_repos`, enforce an isolated rate limit per `proxy:{proxy_id}`, append proxy attribution metadata, and record secret-free audit logs.",
+              ],
             },
           ],
         },
@@ -773,6 +845,100 @@ window.MCP_STUDIO_DOCS_I18N.en = {
               type: "callout",
               variant: "tip",
               text: "Set CORS mode to `auto` on your workspace or proxy so browser-based MCP clients on your configured public domain automatically receive `Access-Control-Allow-Origin`, `Vary: Origin`, and exposed `Mcp-Session-Id` headers without opening wildcard origins.",
+            },
+          ],
+        },
+      ],
+    },
+    {
+      slug: "agent-support-github-app",
+      category: "Agent Workflow",
+      title: "Agent Support Bot & GitHub Issue Reporting (GitHub App)",
+      lead: "Let connected MCP agents file GitHub issues on allowlisted repositories under a dedicated bot identity (<app-slug>[bot]) using agent_support.create_issue instead of personal user tokens.",
+      readTime: 5,
+      updated: "2026-12-16",
+      tags: ["agent-support", "github-app", "create_issue", "bot", "gh:write", "audit"],
+      sections: [
+        {
+          id: "agent-support-overview",
+          heading: "Why Use a GitHub App Bot Identity",
+          blocks: [
+            {
+              type: "p",
+              text: "When AI coding agents encounter upstream bugs or operational blockers, `agent_support.create_issue` files GitHub issues under your configured GitHub App installation (`<app-slug>[bot]`) rather than a personal developer account. MCP Studio signs short-lived `RS256` JWTs (`<= 10 min`), exchanges them for cached Installation Access Tokens, and keeps the `.pem` private key AEAD-encrypted (`XChaCha20-Poly1305`) at rest.",
+            },
+            {
+              type: "callout",
+              variant: "tip",
+              text: "Configure the GitHub App once in **Global Settings -> Agent Support Bot** (`#settings`) so every workspace can share the same allowlisted bot integration without storing GitHub keys inside project files.",
+            },
+          ],
+        },
+        {
+          id: "github-app-installation-setup",
+          heading: "GitHub App Installation Setup & Dashboard Configuration",
+          blocks: [
+            {
+              type: "ol",
+              items: [
+                "**Create the GitHub App:** In GitHub, open **Settings -> Developer settings -> GitHub Apps -> New GitHub App** and grant **Repository permissions -> Issues: Read & write** (`Metadata: Read-only` is selected automatically).",
+                "**Generate Private Key (.pem):** Under **Private keys**, click **Generate a private key** to download the `.pem` file and record the **App ID**.",
+                "**Install on Target Repositories:** Click **Install App**, select **Only select repositories** (recommended), choose the target repositories, and copy the numeric **Installation ID** from the installation URL (`/settings/installations/<id>`).",
+                "**Save in MCP Studio:** Open **Global Settings -> Agent Support Bot**, enable the tool, enter **App ID**, **Installation ID**, paste the **Private Key (.pem)**, list **Allowed Repositories** (`owner/repo`), optionally set **Default Labels**, and click **Save Agent Support**.",
+                "**Verify Connection:** Click **Test Connection** to confirm the bot login (`<app-slug>[bot]`), installation account, `issues:write` permission, and token issuance succeed before granting agents `gh:write`.",
+              ],
+            },
+            {
+              type: "callout",
+              variant: "warning",
+              text: "The stored `.pem` private key is write-only: Control Plane responses (`GET /api/control/agent-support`) return only `has_private_key` and a masked label (`•••••••• (PEM configured)`), never plaintext or ciphertext key bytes.",
+            },
+          ],
+        },
+        {
+          id: "agent-support-create-issue-tool",
+          heading: "MCP Tool Reference: `agent_support.create_issue`",
+          blocks: [
+            {
+              type: "p",
+              text: "Callers on a Workspace `/mcp` endpoint must authenticate with a workspace Bearer token or OAuth 2.1 grant that includes the `gh:write` scope and must have `agent_support.create_issue` allowed by workspace tool policy. On a **Standalone Proxy Hub** instance set to **MCP Mode: Coordinated MCP** (`mcp_mode: \"coordinated\"`), callers need `gh:write` or `agent_support:write` (or loopback dev passthrough) and must always pass an explicit `repo`.",
+            },
+            {
+              type: "table",
+              headers: ["Parameter", "Type", "Required", "Description & Constraints"],
+              rows: [
+                ["`agent_name`", "string", "Yes", "Reporting AI agent name (e.g. `Antigravity`). Single line, no control characters, max 100 chars."],
+                ["`agent_model`", "string", "Yes", "Reporting model identifier (e.g. `Gemini 4 Hydrogen`). Single line, no control characters, max 120 chars."],
+                ["`title`", "string", "Yes", "Concise single-line GitHub issue title. No control characters, max 256 chars."],
+                ["`body`", "string", "Yes", "Markdown issue description (max 32 KiB). Structured attribution metadata is appended automatically."],
+                ["`repo`", "string", "No", "Target `owner/repo`. Defaults to the active workspace `git remote get-url origin` if omitted; must be in `allowed_repos`."],
+                ["`labels`", "string[]", "No", "Optional extra GitHub labels merged case-insensitively with `default_labels` (max 20 labels, 50 bytes each)."],
+                ["`session_id`", "string | null", "No", "Persistent MCP session UUID (if using session-bound requests)."],
+              ],
+            },
+            {
+              type: "code",
+              lang: "json",
+              code: "{\n  \"jsonrpc\": \"2.0\",\n  \"id\": 1,\n  \"method\": \"tools/call\",\n  \"params\": {\n    \"name\": \"agent_support.create_issue\",\n    \"arguments\": {\n      \"agent_name\": \"Antigravity\",\n      \"agent_model\": \"Gemini 4 Hydrogen\",\n      \"repo\": \"five-zombie/mcp-stio\",\n      \"title\": \"Fix SSE reconnect backoff on tunnel timeout\",\n      \"body\": \"## Summary\\nObserved stalled reconnect after 30s idle window.\\n\\n## Reproduction\\n1. Start workspace tunnel...\",\n      \"labels\": [\"bug\", \"tunnel\"]\n    }\n  }\n}",
+            },
+            {
+              type: "p",
+              text: "On success, the tool returns `{ repo, issue_number, html_url, author_login, labels }`, where `author_login` reflects `<app-slug>[bot]`.",
+            },
+          ],
+        },
+        {
+          id: "agent-support-guardrails",
+          heading: "Security Guardrails, Rate Limits & Attribution",
+          blocks: [
+            {
+              type: "ul",
+              items: [
+                "**Strict Repository Allowlist:** Requests targeting any repository outside `allowed_repos` (or workspaces with an empty allowlist) fail immediately with `repo_not_allowed`.",
+                "**Per-Workspace Rate Limit:** Capped at **10 issues per 5-minute sliding window** per workspace (`rate_limited` with `retry_after_ms`) to prevent runaway loops.",
+                "**Automatic Attribution Footer:** MCP Studio appends a structured metadata section (`Agent Name`, `Agent Model`, `Workspace`, and UTC `Timestamp`) to every issue body.",
+                "**Secret-Free Audit Trail:** Both successful (`agent_support.create_issue`) and failed (`agent_support.create_issue.failed`) calls are logged to the audit table without tokens or private keys.",
+              ],
             },
           ],
         },

@@ -25,6 +25,9 @@ use tokio::sync::Notify;
 pub const MAX_JOBS: usize = 256;
 pub const MAX_CONCURRENT_PER_WORKSPACE: usize = 8;
 pub const MAX_OUTPUT_TAIL_BYTES: usize = 16 * 1024;
+pub const MAX_LOG_BYTES: usize = 2 * 1024 * 1024;
+pub const DEFAULT_JOB_LOG_LIMIT_BYTES: usize = 32 * 1024;
+pub const MAX_JOB_LOG_LIMIT_BYTES: usize = 256 * 1024;
 pub const DEFAULT_JOB_TIMEOUT_MS: i64 = 120_000;
 pub const MIN_JOB_TIMEOUT_MS: i64 = 1_000;
 pub const MAX_JOB_TIMEOUT_MS: i64 = 600_000;
@@ -91,6 +94,20 @@ pub struct JobSnapshot {
 }
 
 #[derive(Debug, Clone)]
+pub struct JobLogPage {
+    pub job_id: String,
+    pub status: JobStatus,
+    pub offset: u64,
+    pub next_offset: u64,
+    pub base_offset: u64,
+    pub total_bytes: u64,
+    pub has_more: bool,
+    pub eof: bool,
+    pub truncated_before: bool,
+    pub chunk: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct JobNotice {
     pub job_id: String,
     pub workspace_id: String,
@@ -136,6 +153,104 @@ pub struct StartCommandReq {
     pub timeout_ms: Option<i64>,
 }
 
+#[derive(Default)]
+struct LogBuffer {
+    buf: VecDeque<u8>,
+    base_offset: u64,
+    total_bytes: u64,
+}
+
+impl LogBuffer {
+    fn new() -> Self {
+        Self {
+            buf: VecDeque::with_capacity(JOB_PIPE_READ_CHUNK_BYTES),
+            base_offset: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn push_chunk(&mut self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        self.total_bytes = self.total_bytes.saturating_add(data.len() as u64);
+        if data.len() >= MAX_LOG_BYTES {
+            let drop_from_buf = self.buf.len() as u64;
+            let drop_from_data = (data.len() - MAX_LOG_BYTES) as u64;
+            self.base_offset = self
+                .base_offset
+                .saturating_add(drop_from_buf)
+                .saturating_add(drop_from_data);
+            self.buf.clear();
+            self.buf.extend(&data[data.len() - MAX_LOG_BYTES..]);
+        } else {
+            let overflow = (self.buf.len() + data.len()).saturating_sub(MAX_LOG_BYTES);
+            if overflow > 0 {
+                drop(self.buf.drain(..overflow));
+                self.base_offset = self.base_offset.saturating_add(overflow as u64);
+            }
+            self.buf.extend(data);
+        }
+    }
+
+    fn tail_bytes(&self) -> (Vec<u8>, bool) {
+        let truncated = self.total_bytes > MAX_OUTPUT_TAIL_BYTES as u64;
+        let skip = self.buf.len().saturating_sub(MAX_OUTPUT_TAIL_BYTES);
+        let bytes = self.slice_range(skip, self.buf.len().saturating_sub(skip));
+        (bytes, truncated)
+    }
+
+    fn slice_range(&self, rel_start: usize, len: usize) -> Vec<u8> {
+        if len == 0 || rel_start >= self.buf.len() {
+            return Vec::new();
+        }
+        let take = len.min(self.buf.len() - rel_start);
+        let (a, b) = self.buf.as_slices();
+        let mut out = Vec::with_capacity(take);
+        if rel_start < a.len() {
+            let from_a = (a.len() - rel_start).min(take);
+            out.extend_from_slice(&a[rel_start..rel_start + from_a]);
+            let rem = take - from_a;
+            if rem > 0 {
+                out.extend_from_slice(&b[..rem]);
+            }
+        } else {
+            let b_start = rel_start - a.len();
+            out.extend_from_slice(&b[b_start..b_start + take]);
+        }
+        out
+    }
+
+    fn read_page(
+        &self,
+        job_id: &str,
+        status: JobStatus,
+        requested_offset: u64,
+        limit: usize,
+    ) -> JobLogPage {
+        let clamped_limit = limit.clamp(1, MAX_JOB_LOG_LIMIT_BYTES);
+        let start_offset = requested_offset.max(self.base_offset).min(self.total_bytes);
+        let rel_start = start_offset.saturating_sub(self.base_offset) as usize;
+        let avail = self.buf.len().saturating_sub(rel_start);
+        let take = avail.min(clamped_limit);
+        let bytes = self.slice_range(rel_start, take);
+        let next_offset = start_offset.saturating_add(bytes.len() as u64);
+        let has_more = next_offset < self.total_bytes;
+        JobLogPage {
+            job_id: job_id.to_string(),
+            status,
+            offset: start_offset,
+            next_offset,
+            base_offset: self.base_offset,
+            total_bytes: self.total_bytes,
+            has_more,
+            eof: !has_more && status.is_terminal(),
+            truncated_before: requested_offset < self.base_offset,
+            chunk: String::from_utf8_lossy(&bytes).into_owned(),
+        }
+    }
+}
+
 struct JobEntry {
     id: String,
     workspace_id: String,
@@ -150,6 +265,7 @@ struct JobEntry {
     timeout_ms: i64,
     output_tail: Vec<u8>,
     output_truncated: bool,
+    log: Arc<Mutex<LogBuffer>>,
     error: Option<String>,
     cancel_flag: Arc<AtomicBool>,
     notify: Arc<Notify>,
@@ -242,6 +358,7 @@ impl BackgroundJobs {
         let job_id = new_job_id();
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let notify = Arc::new(Notify::new());
+        let log = Arc::new(Mutex::new(LogBuffer::new()));
 
         let snapshot = {
             let mut g = crate::lock(&self.inner);
@@ -282,6 +399,7 @@ impl BackgroundJobs {
                 timeout_ms,
                 output_tail: Vec::new(),
                 output_truncated: false,
+                log: Arc::clone(&log),
                 error: None,
                 cancel_flag: cancel_flag.clone(),
                 notify: notify.clone(),
@@ -304,6 +422,7 @@ impl BackgroundJobs {
                 timeout_ms,
                 cancel_flag,
                 notify,
+                log,
             );
         });
 
@@ -386,6 +505,26 @@ impl BackgroundJobs {
             }
         }
         count
+    }
+
+    /// Read a paginated slice of a job's retained output log (scoped to `workspace_id`).
+    pub fn read_log(
+        &self,
+        workspace_id: &str,
+        job_id: &str,
+        offset: u64,
+        limit: usize,
+    ) -> Result<JobLogPage, JobError> {
+        let (status, log) = {
+            let g = crate::lock(&self.inner);
+            let entry = g.jobs.get(job_id).ok_or(JobError::NotFound)?;
+            if entry.workspace_id != workspace_id {
+                return Err(JobError::NotFound);
+            }
+            (entry.status, Arc::clone(&entry.log))
+        };
+        let buf = crate::lock(&log);
+        Ok(buf.read_page(job_id, status, offset, limit))
     }
 
     /// Cancel an active job: set the cancel flag so the worker promptly `kill()`s + `wait()`s.
@@ -499,6 +638,7 @@ fn run_command_worker(
     timeout_ms: i64,
     cancel_flag: Arc<AtomicBool>,
     _notify: Arc<Notify>,
+    out_buf: Arc<Mutex<LogBuffer>>,
 ) {
     let mut cmd = Command::new(&program);
     cmd.args(&args)
@@ -529,10 +669,6 @@ fn run_command_worker(
     };
 
     // Read stdout & stderr on separate threads so the pipe does not deadlock on large output.
-    let out_buf = Arc::new(Mutex::new((
-        VecDeque::<u8>::with_capacity(JOB_PIPE_READ_CHUNK_BYTES),
-        false,
-    )));
     let out_reader = child.stdout.take().map(|r| {
         let buf = Arc::clone(&out_buf);
         std::thread::spawn(move || drain_capped(r, &buf))
@@ -620,11 +756,7 @@ fn run_command_worker(
 
     let (tail, truncated) = {
         let g = crate::lock(&out_buf);
-        let (a, b) = g.0.as_slices();
-        let mut out = Vec::with_capacity(a.len() + b.len());
-        out.extend_from_slice(a);
-        out.extend_from_slice(b);
-        (out, g.1)
+        g.tail_bytes()
     };
     mgr.finish_job(
         &job_id,
@@ -637,27 +769,14 @@ fn run_command_worker(
     );
 }
 
-fn drain_capped<R: Read>(mut reader: R, target: &Mutex<(VecDeque<u8>, bool)>) {
+fn drain_capped<R: Read>(mut reader: R, target: &Mutex<LogBuffer>) {
     let mut chunk = [0u8; JOB_PIPE_READ_CHUNK_BYTES];
     loop {
         match reader.read(&mut chunk) {
             Ok(0) | Err(_) => break,
             Ok(n) => {
                 let mut g = crate::lock(target);
-                let (buf, truncated) = &mut *g;
-                let data = &chunk[..n];
-                if data.len() >= MAX_OUTPUT_TAIL_BYTES {
-                    buf.clear();
-                    buf.extend(&data[data.len() - MAX_OUTPUT_TAIL_BYTES..]);
-                    *truncated = true;
-                } else {
-                    let overflow = (buf.len() + data.len()).saturating_sub(MAX_OUTPUT_TAIL_BYTES);
-                    if overflow > 0 {
-                        drop(buf.drain(..overflow));
-                        *truncated = true;
-                    }
-                    buf.extend(data);
-                }
+                g.push_chunk(&chunk[..n]);
             }
         }
     }
@@ -754,16 +873,54 @@ mod tests {
         let tail_start = payload.len() - marker.len();
         payload[tail_start..].copy_from_slice(marker);
 
-        let target = Mutex::new((VecDeque::<u8>::new(), false));
+        let target = Mutex::new(LogBuffer::new());
         drain_capped(std::io::Cursor::new(payload), &target);
 
         let g = crate::lock(&target);
-        assert!(g.1);
-        assert_eq!(g.0.len(), MAX_OUTPUT_TAIL_BYTES);
-        let (a, b) = g.0.as_slices();
-        let mut out = Vec::with_capacity(a.len() + b.len());
-        out.extend_from_slice(a);
-        out.extend_from_slice(b);
-        assert!(out.ends_with(marker));
+        let (tail, truncated) = g.tail_bytes();
+        assert!(truncated);
+        assert_eq!(tail.len(), MAX_OUTPUT_TAIL_BYTES);
+        assert!(tail.ends_with(marker));
+    }
+
+    #[test]
+    fn log_buffer_paging_and_ring_wrap() {
+        let mut payload = Vec::new();
+        for i in 0..2_500 {
+            payload.extend_from_slice(format!("line-{i:04}: output-payload\n").as_bytes());
+        }
+        let target = Mutex::new(LogBuffer::new());
+        drain_capped(std::io::Cursor::new(payload.clone()), &target);
+
+        let g = crate::lock(&target);
+        assert_eq!(g.total_bytes, payload.len() as u64);
+        assert_eq!(g.base_offset, 0);
+
+        let mut reconstructed = String::new();
+        let mut offset = 0u64;
+        loop {
+            let page = g.read_page("job-1", JobStatus::Succeeded, offset, 4096);
+            assert!(!page.truncated_before);
+            reconstructed.push_str(&page.chunk);
+            if !page.has_more {
+                assert!(page.eof);
+                assert_eq!(page.next_offset, g.total_bytes);
+                break;
+            }
+            assert!(!page.eof);
+            offset = page.next_offset;
+        }
+        assert_eq!(reconstructed.as_bytes(), payload.as_slice());
+        drop(g);
+
+        // Push > MAX_LOG_BYTES to verify bounded ring-buffer eviction & base_offset
+        let big = vec![b'z'; MAX_LOG_BYTES + 500];
+        drain_capped(std::io::Cursor::new(big), &target);
+        let g = crate::lock(&target);
+        assert!(g.base_offset > 0);
+        let page = g.read_page("job-1", JobStatus::Running, 0, 1024);
+        assert!(page.truncated_before);
+        assert_eq!(page.offset, g.base_offset);
+        assert!(!page.eof);
     }
 }

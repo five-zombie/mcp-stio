@@ -196,6 +196,7 @@ pub fn command_item_json(
         "mode": cmd.mode,
         "auto_start": cmd.auto_start,
         "enabled": cmd.enabled,
+        "require_for_ticket_done": cmd.require_for_ticket_done,
         "timeout_ms": cmd.timeout_ms,
         "description": cmd.description,
         "created_at": cmd.created_at,
@@ -304,6 +305,8 @@ pub struct CreateCommandBody {
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default)]
+    pub require_for_ticket_done: bool,
+    #[serde(default)]
     pub timeout_ms: Option<i64>,
     #[serde(default)]
     pub description: String,
@@ -317,6 +320,7 @@ pub struct PatchCommandBody {
     pub mode: Option<String>,
     pub auto_start: Option<bool>,
     pub enabled: Option<bool>,
+    pub require_for_ticket_done: Option<bool>,
     pub timeout_ms: Option<Option<i64>>,
     pub description: Option<String>,
 }
@@ -325,6 +329,8 @@ pub struct PatchCommandBody {
 pub struct StartCommandBody {
     #[serde(default)]
     pub restart: bool,
+    #[serde(default)]
+    pub ticket_id: Option<String>,
 }
 
 /// `GET /api/v1/workspaces/{id}/commands`
@@ -386,6 +392,7 @@ pub async fn commands_create(
         enabled: body.enabled,
         timeout_ms: body.timeout_ms,
         description: body.description,
+        require_for_ticket_done: body.require_for_ticket_done,
     };
 
     let created = {
@@ -434,6 +441,7 @@ pub async fn commands_patch(
         enabled: body.enabled,
         timeout_ms: body.timeout_ms,
         description: body.description,
+        require_for_ticket_done: body.require_for_ticket_done,
     };
 
     let (old_alias, updated) = {
@@ -578,6 +586,25 @@ pub async fn commands_start(
             "workspace project_dir or cwd_rel is missing or outside trusted_dir_projects",
         )
     })?;
+
+    let target_tickets: Vec<String> = if let Some(tid) = parsed
+        .ticket_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        vec![tid.to_string()]
+    } else {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        mcp_studio_storage::tickets::list_tickets(conn.conn(), &id, Some("in_progress"))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|t| t.id)
+            .collect()
+    };
+    state
+        .runtime
+        .bind_command_tickets(&id, &cmd.alias, target_tickets);
 
     let snap = state
         .runtime
@@ -772,6 +799,7 @@ mod tests {
                     enabled: true,
                     timeout_ms: None,
                     description: "Auto-started dev service".into(),
+                    require_for_ticket_done: false,
                 },
                 1000,
             )
@@ -788,6 +816,7 @@ mod tests {
                     enabled: true,
                     timeout_ms: Some(15_000),
                     description: "One-shot build".into(),
+                    require_for_ticket_done: false,
                 },
                 1001,
             )
@@ -804,6 +833,7 @@ mod tests {
                     enabled: false,
                     timeout_ms: None,
                     description: String::new(),
+                    require_for_ticket_done: false,
                 },
                 1002,
             )

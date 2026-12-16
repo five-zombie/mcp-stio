@@ -58,6 +58,11 @@ fn map_ws_err(e: WorkspaceError) -> ApiError {
             "invalid_config",
             "knowledge_dir must be a safe relative subfolder (default '.knowledges', dot-prefixed recommended) and cannot be root, absolute, or reserved (.git, .github, .vscode, .idea, .venv, node_modules, target, .knl-data)",
         ),
+        WorkspaceError::InvalidToolListMode => ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_config",
+            "tool_list_mode must be grouped or flat",
+        ),
         WorkspaceError::InvalidJson => ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_config",
@@ -148,6 +153,13 @@ fn workspace_detail_json(ws: &Workspace, rt: Option<&WorkspaceRuntime>) -> Value
         "require_plan_approval": ws.require_plan_approval,
         "knowledge_dir": ws.knowledge_dir,
         "knowledge_dir_warning": workspaces::knowledge_dir_warning(&ws.knowledge_dir),
+        "tool_list_mode": ws.tool_list_mode,
+        "tool_list_counts": {
+            "groups": crate::tools::groups::TOOL_GROUPS.len(),
+            "grouped": crate::tools::groups::TOOL_GROUPS.len()
+                + crate::tools::groups::UNGROUPED_TOOLS.len(),
+            "flat": crate::tools::TOOLS.len(),
+        },
         "ignored_paths": ignored,
         "runtime": runtime_json(rt),
         "created_at": ws.created_at,
@@ -200,6 +212,8 @@ pub struct CreateWorkspaceBody {
     pub ignored_paths: Vec<String>,
     #[serde(default)]
     pub knowledge_dir: Option<String>,
+    #[serde(default)]
+    pub tool_list_mode: Option<String>,
     /// Optional workspace template preset id (`rust-service`, `web-ts`, `python-uv`, `godot-game`, `proxy-gateway`).
     #[serde(default)]
     pub template: Option<String>,
@@ -219,6 +233,9 @@ fn default_symbol_source() -> String {
 }
 fn default_knowledge_dir() -> String {
     workspaces::DEFAULT_KNOWLEDGE_DIR.into()
+}
+fn default_tool_list_mode() -> String {
+    workspaces::DEFAULT_TOOL_LIST_MODE.into()
 }
 
 fn resolve_project_dir(state: &SharedState, raw: &str) -> Result<String, ApiError> {
@@ -333,6 +350,15 @@ pub async fn workspaces_create(
         Some(raw) => Some(workspaces::normalize_knowledge_dir(raw).map_err(map_ws_err)?),
         None => None,
     };
+    let custom_tool_list_mode = match body.tool_list_mode.as_deref().map(str::trim) {
+        Some(raw) if !raw.is_empty() => {
+            if !workspaces::valid_tool_list_mode(raw) {
+                return Err(map_ws_err(WorkspaceError::InvalidToolListMode));
+            }
+            Some(raw.to_string())
+        }
+        _ => None,
+    };
 
     let explicit_slug = body
         .slug
@@ -386,14 +412,19 @@ pub async fn workspaces_create(
                 .unwrap_or_else(|_| "[]".into()),
         };
         let mut ws = workspaces::create(conn.conn(), &spec, now).map_err(map_ws_err)?;
-        if let Some(ref kdir) = custom_knowledge_dir
-            && kdir != &ws.knowledge_dir
+        if custom_knowledge_dir
+            .as_ref()
+            .is_some_and(|kdir| kdir != &ws.knowledge_dir)
+            || custom_tool_list_mode
+                .as_ref()
+                .is_some_and(|m| m != &ws.tool_list_mode)
         {
             ws = workspaces::update(
                 conn.conn(),
                 &ws.id,
                 &workspaces::WorkspacePatch {
-                    knowledge_dir: Some(kdir.clone()),
+                    knowledge_dir: custom_knowledge_dir.clone(),
+                    tool_list_mode: custom_tool_list_mode.clone(),
                     ..Default::default()
                 },
                 now,
@@ -512,6 +543,7 @@ pub struct PatchWorkspaceBody {
     pub ignored_paths: Option<Vec<String>>,
     pub require_plan_approval: Option<bool>,
     pub knowledge_dir: Option<String>,
+    pub tool_list_mode: Option<String>,
 }
 
 /// `PATCH /api/v1/workspaces/{id}` — change the safe workspace config.
@@ -548,6 +580,7 @@ pub async fn workspaces_patch(
             .map(|v| serde_json::to_string(&v).unwrap_or_else(|_| "[]".into())),
         require_plan_approval: body.require_plan_approval,
         knowledge_dir: body.knowledge_dir,
+        tool_list_mode: body.tool_list_mode,
     };
 
     let (ws, rt) = {
@@ -974,6 +1007,7 @@ pub async fn workspaces_export(
             "auth_mode": exp.auth_mode,
             "auto_start": exp.auto_start,
             "symbol_source": exp.symbol_source,
+            "tool_list_mode": exp.tool_list_mode,
             "ignored_paths": ignored,
             "response_headers": resp_headers,
             "require_headers": req_headers,
@@ -1020,6 +1054,8 @@ pub struct WorkspaceConfigFile {
     pub require_plan_approval: bool,
     #[serde(default = "default_knowledge_dir")]
     pub knowledge_dir: String,
+    #[serde(default = "default_tool_list_mode")]
+    pub tool_list_mode: String,
     #[serde(default)]
     pub ignored_paths: Vec<String>,
     #[serde(default = "default_ws_config_cors")]
@@ -1056,6 +1092,7 @@ pub fn build_workspace_config_file(
         symbol_source: bundle.symbol_source,
         require_plan_approval: bundle.require_plan_approval,
         knowledge_dir: bundle.knowledge_dir,
+        tool_list_mode: bundle.tool_list_mode,
         ignored_paths: bundle.ignored_paths,
         cors: bundle.cors,
         response_headers: bundle.response_headers,
@@ -1081,6 +1118,7 @@ pub fn compute_config_sync_diff(
         "symbol_source",
         "require_plan_approval",
         "knowledge_dir",
+        "tool_list_mode",
         "ignored_paths",
         "cors",
         "response_headers",
@@ -1235,6 +1273,13 @@ pub fn read_workspace_config_from_disk(
             "mcp-studio.workspace.json contains an invalid policy_dsl",
         )
     })?;
+    if !workspaces::valid_tool_list_mode(cfg.tool_list_mode.trim()) {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_config_file",
+            "mcp-studio.workspace.json tool_list_mode must be 'grouped' or 'flat'",
+        ));
+    }
     if !cfg.cors.is_object() || !cfg.response_headers.is_object() {
         return Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -1340,6 +1385,7 @@ pub fn apply_workspace_config_from_disk(
         ignored_paths_json: Some(ignored_json),
         require_plan_approval: Some(incoming.require_plan_approval),
         knowledge_dir: Some(incoming.knowledge_dir.clone()),
+        tool_list_mode: Some(incoming.tool_list_mode.clone()),
         ..Default::default()
     };
     workspaces::update(conn, &ws.id, &patch, now).map_err(map_ws_err)?;
@@ -4753,6 +4799,236 @@ mod tests {
                 .unwrap();
             assert_eq!(count, 2);
         }
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn g4a_workspace_tool_list_mode_api_and_config_sync() {
+        let dir = std::env::temp_dir().join(format!(
+            "mcp-studio-g4a-tlm-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let proj = dir.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let db_path = dir.join("t.db");
+        let db = mcp_studio_storage::db::Db::open(&db_path).unwrap();
+        mcp_studio_storage::db::migrate(&db, &db_path, &dir.join("b"), 1).unwrap();
+        let rt = ToolRuntime::new_with_options(
+            db,
+            60_000,
+            b"test-pepper-g4a".to_vec(),
+            mcp_studio_storage::secrets::MasterKey::ephemeral([0x5Bu8; 32], 1),
+            vec![dir.clone()],
+        );
+        let cfg = Config {
+            trusted_dir_projects: vec![dir.clone()],
+            ..Default::default()
+        };
+        let state = http::build_state(
+            &cfg,
+            &dir.to_string_lossy(),
+            rt,
+            Some("tok-g4a"),
+            Arc::new(Logger::new(crate::config::Level::Error)),
+        );
+        let h = mcp_studio_storage::accounts::hash_password("kobar-strong-2026").unwrap();
+        let (tok, csrf) = {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            mcp_studio_storage::accounts::create_user(db.conn(), "admin", "Admin", &h, 10).unwrap();
+            let t = mcp_studio_storage::accounts::new_token();
+            let c = mcp_studio_storage::accounts::new_token();
+            let th = mcp_studio_storage::accounts::token_hash(&t);
+            let ch = mcp_studio_storage::accounts::token_hash(&c);
+            mcp_studio_storage::accounts::insert_session(
+                db.conn(),
+                &mcp_studio_storage::accounts::NewSession {
+                    token_hash: &th,
+                    csrf_hash: &ch,
+                    user_id: 1,
+                    now: now_ms(),
+                    expires_at: now_ms() + 3_600_000,
+                    ip: Some("127.0.0.1"),
+                    user_agent: None,
+                },
+            )
+            .unwrap();
+            (t, c)
+        };
+        let cookie = format!("mcp_studio_session={tok}");
+        let app = control::router(state.clone());
+
+        // 1. Create workspace -> defaults to tool_list_mode = "grouped"
+        let create_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/workspaces")
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "title": "Tool List Mode WS",
+                            "project_dir": proj.to_string_lossy(),
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_res.status(), StatusCode::CREATED);
+        let created = read_json(create_res).await;
+        let ws_id = created["data"]["id"].as_str().unwrap().to_string();
+        assert_eq!(created["data"]["tool_list_mode"], "grouped");
+
+        // 2. PATCH with invalid tool_list_mode -> 422 invalid_config
+        let bad_patch = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri(format!("/api/v1/workspaces/{ws_id}"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "tool_list_mode": "bogus" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_patch.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            read_json(bad_patch).await["error"]["code"],
+            "invalid_config"
+        );
+
+        // 3. PATCH to "flat" -> persisted in GET detail and list
+        let ok_patch = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri(format!("/api/v1/workspaces/{ws_id}"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "tool_list_mode": "flat" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_patch.status(), StatusCode::OK);
+        assert_eq!(read_json(ok_patch).await["data"]["tool_list_mode"], "flat");
+
+        let get_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/v1/workspaces/{ws_id}"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_res.status(), StatusCode::OK);
+        assert_eq!(read_json(get_res).await["data"]["tool_list_mode"], "flat");
+
+        // 4. Config-as-Code export writes tool_list_mode, diff detects change, apply restores "grouped"
+        let exp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/v1/workspaces/{ws_id}/config-sync/export"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exp.status(), StatusCode::OK);
+        let cfg_path = proj.join(WORKSPACE_CONFIG_FILENAME);
+        let mut disk_val: Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(disk_val["tool_list_mode"], "flat");
+
+        disk_val["tool_list_mode"] = json!("grouped");
+        std::fs::write(&cfg_path, serde_json::to_string_pretty(&disk_val).unwrap()).unwrap();
+
+        let diff = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/v1/workspaces/{ws_id}/config-sync/diff"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(diff.status(), StatusCode::OK);
+        let diff_j = read_json(diff).await;
+        assert_eq!(diff_j["data"]["changes"].as_array().unwrap().len(), 1);
+        assert_eq!(diff_j["data"]["changes"][0]["field"], "tool_list_mode");
+
+        let apply = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/v1/workspaces/{ws_id}/config-sync/apply"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(apply.status(), StatusCode::OK);
+        assert_eq!(
+            read_json(apply).await["data"]["workspace"]["tool_list_mode"],
+            "grouped"
+        );
+
+        // 5. Invalid tool_list_mode in mcp-studio.workspace.json is rejected on diff/apply
+        disk_val["tool_list_mode"] = json!("unsupported");
+        std::fs::write(&cfg_path, serde_json::to_string_pretty(&disk_val).unwrap()).unwrap();
+        let bad_disk = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/v1/workspaces/{ws_id}/config-sync/diff"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_disk.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            read_json(bad_disk).await["error"]["code"],
+            "invalid_config_file"
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }

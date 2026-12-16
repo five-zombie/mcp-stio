@@ -29,6 +29,47 @@ pub const MIN_TIMEOUT_MS: i64 = 1_000;
 pub const MAX_TIMEOUT_MS: i64 = 300_000;
 pub const SECRET_HEADER_PREFIX: &str = "hdr:";
 pub const SECRET_TUNNEL_TOKEN: &str = "tunnel_token";
+pub const MCP_MODE_TRANSPARENT: &str = "transparent";
+pub const MCP_MODE_COORDINATED: &str = "coordinated";
+/// Explicit scopes recognized on Proxy Hub tokens/OAuth grants for coordinated local tools.
+pub const PROXY_AGENT_SUPPORT_SCOPES: &[&str] = &["gh:write", "agent_support:write"];
+
+pub fn normalize_mcp_mode(raw: &str) -> Result<String, ProxyHubError> {
+    let norm = raw.trim().to_ascii_lowercase();
+    if matches!(norm.as_str(), MCP_MODE_TRANSPARENT | MCP_MODE_COORDINATED) {
+        Ok(norm)
+    } else {
+        Err(ProxyHubError::Invalid(
+            "mcp_mode must be 'transparent' or 'coordinated'".to_string(),
+        ))
+    }
+}
+
+pub fn normalize_proxy_scopes(raw: &[String]) -> Result<Vec<String>, ProxyHubError> {
+    let mut out = Vec::with_capacity(raw.len());
+    for item in raw {
+        let s = item.trim().to_ascii_lowercase();
+        if s.is_empty() {
+            continue;
+        }
+        if !PROXY_AGENT_SUPPORT_SCOPES.contains(&s.as_str()) {
+            return Err(ProxyHubError::Invalid(format!(
+                "unsupported proxy scope '{s}'; allowed scopes: {}",
+                PROXY_AGENT_SUPPORT_SCOPES.join(", ")
+            )));
+        }
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    Ok(out)
+}
+
+pub fn has_agent_support_scope(scopes: &[String]) -> bool {
+    scopes
+        .iter()
+        .any(|s| PROXY_AGENT_SUPPORT_SCOPES.contains(&s.as_str()))
+}
 
 #[derive(Debug)]
 pub enum ProxyHubError {
@@ -165,6 +206,7 @@ pub struct ProxyInstance {
     pub preferred_port: Option<i64>,
     pub target_url: String,
     pub transport: String,
+    pub mcp_mode: String,
     pub timeout_ms: i64,
     pub allow_localhost_target: bool,
     pub forwarded_headers_json: String,
@@ -198,6 +240,7 @@ pub struct ProxyInstancePatch {
     pub preferred_port: Option<Option<u16>>,
     pub target_url: Option<String>,
     pub transport: Option<String>,
+    pub mcp_mode: Option<String>,
     pub timeout_ms: Option<i64>,
     pub allow_localhost_target: Option<bool>,
     pub forwarded_headers_json: Option<String>,
@@ -257,6 +300,8 @@ pub struct ProxyApiToken {
     pub id: String,
     pub proxy_id: String,
     pub prefix: String,
+    #[serde(default)]
+    pub scopes: Vec<String>,
     pub expires_at: Option<i64>,
     pub last_used_at: Option<i64>,
     pub revoked_at: Option<i64>,
@@ -293,19 +338,20 @@ fn row_to_proxy(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProxyInstance> {
         preferred_port: r.get(5)?,
         target_url: r.get(6)?,
         transport: r.get(7)?,
-        timeout_ms: r.get(8)?,
-        allow_localhost_target: r.get::<_, i64>(9)? != 0,
-        forwarded_headers_json: r.get(10)?,
-        confirm_target_handles_auth: r.get::<_, i64>(11)? != 0,
-        cors_json: r.get(12)?,
-        enabled: r.get::<_, i64>(13)? != 0,
-        auto_start: r.get::<_, i64>(14)? != 0,
-        created_at: r.get(15)?,
-        updated_at: r.get(16)?,
+        mcp_mode: r.get(8)?,
+        timeout_ms: r.get(9)?,
+        allow_localhost_target: r.get::<_, i64>(10)? != 0,
+        forwarded_headers_json: r.get(11)?,
+        confirm_target_handles_auth: r.get::<_, i64>(12)? != 0,
+        cors_json: r.get(13)?,
+        enabled: r.get::<_, i64>(14)? != 0,
+        auto_start: r.get::<_, i64>(15)? != 0,
+        created_at: r.get(16)?,
+        updated_at: r.get(17)?,
     })
 }
 
-const SELECT_PROXY_COLS: &str = "id, slug, title, description, host, preferred_port, target_url,     transport, timeout_ms, allow_localhost_target, forwarded_headers_json,     confirm_target_handles_auth, cors_json, enabled, auto_start, created_at, updated_at";
+const SELECT_PROXY_COLS: &str = "id, slug, title, description, host, preferred_port, target_url,     transport, mcp_mode, timeout_ms, allow_localhost_target, forwarded_headers_json,     confirm_target_handles_auth, cors_json, enabled, auto_start, created_at, updated_at";
 
 /// Create a standalone proxy instance with default `passthrough` auth, `none` tunnel, and `stopped` runtime.
 pub fn create_proxy(
@@ -498,6 +544,9 @@ pub fn update_proxy(
         }
         cur.transport = norm;
     }
+    if let Some(ref mm) = patch.mcp_mode {
+        cur.mcp_mode = normalize_mcp_mode(mm)?;
+    }
     if let Some(ms) = patch.timeout_ms {
         if !(MIN_TIMEOUT_MS..=MAX_TIMEOUT_MS).contains(&ms) {
             return Err(ProxyHubError::Invalid(format!(
@@ -532,10 +581,10 @@ pub fn update_proxy(
     conn.execute(
         "UPDATE proxy_instances SET
             title = ?2, description = ?3, host = ?4, preferred_port = ?5,
-            target_url = ?6, transport = ?7, timeout_ms = ?8,
-            allow_localhost_target = ?9, forwarded_headers_json = ?10,
-            confirm_target_handles_auth = ?11, cors_json = ?12,
-            enabled = ?13, auto_start = ?14, updated_at = ?15
+            target_url = ?6, transport = ?7, mcp_mode = ?8, timeout_ms = ?9,
+            allow_localhost_target = ?10, forwarded_headers_json = ?11,
+            confirm_target_handles_auth = ?12, cors_json = ?13,
+            enabled = ?14, auto_start = ?15, updated_at = ?16
          WHERE id = ?1",
         params![
             id,
@@ -545,6 +594,7 @@ pub fn update_proxy(
             cur.preferred_port,
             cur.target_url,
             cur.transport,
+            cur.mcp_mode,
             cur.timeout_ms,
             i64::from(cur.allow_localhost_target),
             cur.forwarded_headers_json,
@@ -956,24 +1006,44 @@ pub fn set_auth_methods(
     list_auth_methods(conn, proxy_id)
 }
 
-/// Returns true when the proxy is safe to expose publicly via tunnel:
-/// either at least one edge auth method (`bearer`/`oauth`) is active for public traffic,
-/// OR `confirm_target_handles_auth` is explicitly enabled while `passthrough` is active.
+/// Returns true when the proxy is safe to expose publicly via tunnel or non-loopback bind:
+/// - In `transparent` mode: either Edge Auth (`bearer`/`oauth`) is active for public traffic,
+///   OR `confirm_target_handles_auth` is explicitly enabled while `passthrough` is active.
+/// - In `coordinated` mode: Edge Auth (`bearer`/`oauth`) MUST be active for public traffic AND
+///   `passthrough` MUST NOT be enabled for public traffic (`confirm_target_handles_auth` cannot
+///   bypass Edge Auth because local MCP Studio tools such as `agent_support.create_issue` are exposed).
 pub fn proxy_allows_public_tunnel(
     conn: &Connection,
     proxy: &ProxyInstance,
 ) -> Result<bool, ProxyHubError> {
     let methods = list_auth_methods(conn, &proxy.id)?;
+    Ok(proxy_methods_allow_public_exposure(
+        &proxy.mcp_mode,
+        proxy.confirm_target_handles_auth,
+        &methods,
+    ))
+}
+
+/// Pure helper evaluating public-exposure auth safety for a given `mcp_mode`,
+/// `confirm_target_handles_auth`, and auth method list (also used to validate candidate updates).
+pub fn proxy_methods_allow_public_exposure(
+    mcp_mode: &str,
+    confirm_target_handles_auth: bool,
+    methods: &[ProxyAuthMethod],
+) -> bool {
     let has_edge_public = methods
         .iter()
         .any(|m| m.matches_context(true) && matches!(m.method.as_str(), "bearer" | "oauth"));
-    if has_edge_public {
-        return Ok(true);
-    }
     let has_passthrough_public = methods
         .iter()
         .any(|m| m.matches_context(true) && m.method == "passthrough");
-    Ok(has_passthrough_public && proxy.confirm_target_handles_auth)
+    if mcp_mode == MCP_MODE_COORDINATED {
+        return has_edge_public && !has_passthrough_public;
+    }
+    if has_edge_public {
+        return true;
+    }
+    has_passthrough_public && confirm_target_handles_auth
 }
 
 pub fn create_token(
@@ -983,16 +1053,29 @@ pub fn create_token(
     now: i64,
     pepper: &[u8],
 ) -> Result<CreatedProxyToken, ProxyHubError> {
+    create_token_with_scopes(conn, proxy_id, expires_at, &[], now, pepper)
+}
+
+pub fn create_token_with_scopes(
+    conn: &Connection,
+    proxy_id: &str,
+    expires_at: Option<i64>,
+    scopes: &[String],
+    now: i64,
+    pepper: &[u8],
+) -> Result<CreatedProxyToken, ProxyHubError> {
     if get_proxy(conn, proxy_id)?.is_none() {
         return Err(ProxyHubError::NotFound);
     }
+    let clean_scopes = normalize_proxy_scopes(scopes)?;
+    let scopes_json = serde_json::to_string(&clean_scopes).unwrap_or_else(|_| "[]".to_string());
     let (plaintext, prefix) = generate_token();
     let hash = hash_token(&plaintext, pepper);
     let id = new_id("pxtok");
     conn.execute(
-        "INSERT INTO proxy_api_tokens (id, proxy_id, token_hash, prefix, expires_at, last_used_at, revoked_at, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL, ?6)",
-        params![id, proxy_id, hash, prefix, expires_at, now],
+        "INSERT INTO proxy_api_tokens (id, proxy_id, token_hash, prefix, scopes_json, expires_at, last_used_at, revoked_at, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, ?7)",
+        params![id, proxy_id, hash, prefix, scopes_json, expires_at, now],
     )
     .map_err(map_db)?;
     Ok(CreatedProxyToken {
@@ -1000,6 +1083,7 @@ pub fn create_token(
             id,
             proxy_id: proxy_id.to_string(),
             prefix,
+            scopes: clean_scopes,
             expires_at,
             last_used_at: None,
             revoked_at: None,
@@ -1012,7 +1096,7 @@ pub fn create_token(
 pub fn list_tokens(conn: &Connection, proxy_id: &str) -> Result<Vec<ProxyApiToken>, ProxyHubError> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, proxy_id, prefix, expires_at, last_used_at, revoked_at, created_at
+            "SELECT id, proxy_id, prefix, scopes_json, expires_at, last_used_at, revoked_at, created_at
              FROM proxy_api_tokens
              WHERE proxy_id = ?1
              ORDER BY created_at DESC",
@@ -1020,14 +1104,17 @@ pub fn list_tokens(conn: &Connection, proxy_id: &str) -> Result<Vec<ProxyApiToke
         .map_err(map_db)?;
     let rows = stmt
         .query_map(params![proxy_id], |r| {
+            let scopes_raw: String = r.get(3)?;
+            let scopes: Vec<String> = serde_json::from_str(&scopes_raw).unwrap_or_default();
             Ok(ProxyApiToken {
                 id: r.get(0)?,
                 proxy_id: r.get(1)?,
                 prefix: r.get(2)?,
-                expires_at: r.get(3)?,
-                last_used_at: r.get(4)?,
-                revoked_at: r.get(5)?,
-                created_at: r.get(6)?,
+                scopes,
+                expires_at: r.get(4)?,
+                last_used_at: r.get(5)?,
+                revoked_at: r.get(6)?,
+                created_at: r.get(7)?,
             })
         })
         .map_err(map_db)?
@@ -1046,19 +1133,22 @@ pub fn verify_token(
     let hash = hash_token(raw_token, pepper);
     let rec = conn
         .query_row(
-            "SELECT id, proxy_id, prefix, expires_at, last_used_at, revoked_at, created_at
+            "SELECT id, proxy_id, prefix, scopes_json, expires_at, last_used_at, revoked_at, created_at
              FROM proxy_api_tokens
              WHERE token_hash = ?1 AND proxy_id = ?2",
             params![hash, proxy_id],
             |r| {
+                let scopes_raw: String = r.get(3)?;
+                let scopes: Vec<String> = serde_json::from_str(&scopes_raw).unwrap_or_default();
                 Ok(ProxyApiToken {
                     id: r.get(0)?,
                     proxy_id: r.get(1)?,
                     prefix: r.get(2)?,
-                    expires_at: r.get(3)?,
-                    last_used_at: r.get(4)?,
-                    revoked_at: r.get(5)?,
-                    created_at: r.get(6)?,
+                    scopes,
+                    expires_at: r.get(4)?,
+                    last_used_at: r.get(5)?,
+                    revoked_at: r.get(6)?,
+                    created_at: r.get(7)?,
                 })
             },
         )
@@ -1117,7 +1207,7 @@ pub fn revoke_token(
 }
 
 /// Rotate an active proxy API token in a single transaction: revokes the old token
-/// and creates a fresh token with the same expiration policy.
+/// and creates a fresh token with the same expiration policy and scopes.
 pub fn rotate_token(
     conn: &Connection,
     proxy_id: &str,
@@ -1125,16 +1215,16 @@ pub fn rotate_token(
     now: i64,
     pepper: &[u8],
 ) -> Result<CreatedProxyToken, ProxyHubError> {
-    let found: Option<(Option<i64>, Option<i64>)> = conn
+    let found: Option<(Option<i64>, Option<i64>, String)> = conn
         .query_row(
-            "SELECT expires_at, revoked_at FROM proxy_api_tokens
+            "SELECT expires_at, revoked_at, scopes_json FROM proxy_api_tokens
              WHERE id = ?1 AND proxy_id = ?2",
             params![token_id, proxy_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()
         .map_err(map_db)?;
-    let Some((expires_at, revoked_at)) = found else {
+    let Some((expires_at, revoked_at, scopes_raw)) = found else {
         return Err(ProxyHubError::TokenNotFound);
     };
     if revoked_at.is_some() {
@@ -1143,13 +1233,14 @@ pub fn rotate_token(
     if expires_at.is_some_and(|exp| now >= exp) {
         return Err(ProxyHubError::TokenExpired);
     }
+    let scopes: Vec<String> = serde_json::from_str(&scopes_raw).unwrap_or_default();
 
     conn.execute_batch("BEGIN IMMEDIATE;").map_err(map_db)?;
     let res = (|| -> Result<CreatedProxyToken, ProxyHubError> {
         if !revoke_token(conn, proxy_id, token_id, now)? {
             return Err(ProxyHubError::TokenRevoked);
         }
-        create_token(conn, proxy_id, expires_at, now, pepper)
+        create_token_with_scopes(conn, proxy_id, expires_at, &scopes, now, pepper)
     })();
     match res {
         Ok(created) => {
@@ -2734,5 +2825,126 @@ mod tests {
             )
             .unwrap();
         assert_eq!(ssg_after_del, 0);
+    }
+
+    #[test]
+    fn as_d1_coordinated_mcp_mode_public_guard_and_token_scopes() {
+        let db = test_db();
+        let c = db.conn();
+        let pepper = [0x33u8; 32];
+        let px = create_proxy(
+            c,
+            &NewProxyInstance {
+                slug: Some("px-coord-guard".into()),
+                title: "Coordinated Guard".into(),
+                description: String::new(),
+                host: "127.0.0.1".into(),
+                preferred_port: Some(19944),
+                target_url: "https://upstream.example/mcp".into(),
+                transport: "streamable".into(),
+                timeout_ms: DEFAULT_TIMEOUT_MS,
+                allow_localhost_target: false,
+                auto_start: false,
+            },
+            1_000,
+        )
+        .unwrap();
+        assert_eq!(px.mcp_mode, MCP_MODE_TRANSPARENT);
+
+        // Invalid mcp_mode is rejected.
+        let invalid = update_proxy(
+            c,
+            &px.id,
+            &ProxyInstancePatch {
+                mcp_mode: Some("invalid-mode".into()),
+                ..Default::default()
+            },
+            1_100,
+        )
+        .unwrap_err();
+        assert!(matches!(invalid, ProxyHubError::Invalid(_)));
+
+        // Switch to coordinated + confirm_target_handles_auth=true still CANNOT allow public passthrough.
+        let px_coord = update_proxy(
+            c,
+            &px.id,
+            &ProxyInstancePatch {
+                mcp_mode: Some(MCP_MODE_COORDINATED.into()),
+                confirm_target_handles_auth: Some(true),
+                ..Default::default()
+            },
+            1_200,
+        )
+        .unwrap();
+        assert_eq!(px_coord.mcp_mode, MCP_MODE_COORDINATED);
+        assert!(!proxy_allows_public_tunnel(c, &px_coord).unwrap());
+
+        // Enabling bearer AND passthrough for public traffic is STILL rejected in coordinated mode.
+        set_auth_methods(
+            c,
+            &px.id,
+            &[
+                ProxyAuthMethod {
+                    method: "passthrough".into(),
+                    applies_to: "all".into(),
+                    enabled: true,
+                    updated_at: 1_300,
+                },
+                ProxyAuthMethod {
+                    method: "bearer".into(),
+                    applies_to: "all".into(),
+                    enabled: true,
+                    updated_at: 1_300,
+                },
+            ],
+            1_300,
+        )
+        .unwrap();
+        assert!(!proxy_allows_public_tunnel(c, &px_coord).unwrap());
+
+        // Restricting passthrough to local_only + bearer for public_only allows public tunnel.
+        set_auth_methods(
+            c,
+            &px.id,
+            &[
+                ProxyAuthMethod {
+                    method: "passthrough".into(),
+                    applies_to: "local_only".into(),
+                    enabled: true,
+                    updated_at: 1_400,
+                },
+                ProxyAuthMethod {
+                    method: "bearer".into(),
+                    applies_to: "public_only".into(),
+                    enabled: true,
+                    updated_at: 1_400,
+                },
+            ],
+            1_400,
+        )
+        .unwrap();
+        assert!(proxy_allows_public_tunnel(c, &px_coord).unwrap());
+
+        // Scoped proxy API tokens: default empty, explicit gh:write preserved across rotate, invalid rejected.
+        let tok_default = create_token(c, &px.id, None, 1_500, &pepper).unwrap();
+        assert!(tok_default.token.scopes.is_empty());
+        assert!(!has_agent_support_scope(&tok_default.token.scopes));
+
+        let bad_scope =
+            create_token_with_scopes(c, &px.id, None, &["tickets:write".into()], 1_501, &pepper)
+                .unwrap_err();
+        assert!(matches!(bad_scope, ProxyHubError::Invalid(_)));
+
+        let tok_scoped =
+            create_token_with_scopes(c, &px.id, None, &["GH:WRITE".into()], 1_502, &pepper)
+                .unwrap();
+        assert_eq!(tok_scoped.token.scopes, vec!["gh:write".to_string()]);
+        assert!(has_agent_support_scope(&tok_scoped.token.scopes));
+
+        let verified = verify_token(c, &px.id, &tok_scoped.plaintext, 1_510, &pepper).unwrap();
+        assert_eq!(verified.scopes, vec!["gh:write".to_string()]);
+
+        let rotated = rotate_token(c, &px.id, &tok_scoped.token.id, 1_520, &pepper).unwrap();
+        assert_eq!(rotated.token.scopes, vec!["gh:write".to_string()]);
     }
 }

@@ -166,14 +166,26 @@ async fn mcp_with_token_initialize_then_filtered_tools_list() {
     let tools = j["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
     assert!(
-        !names
-            .iter()
-            .any(|n| n.starts_with("ticket.") || *n == "job.start" || *n == "job.cancel"),
-        "token tools:read must not see ticket or mutation job tools: {names:?}"
+        !names.contains(&"group.tickets"),
+        "token tools:read must not see group.tickets: {names:?}"
     );
-    assert!(names.contains(&"job.status"));
-    assert!(names.contains(&"job.wait"));
-    assert!(names.contains(&"job.list"));
+    assert!(names.contains(&"group.jobs"));
+    let job_actions: Vec<&str> = tools
+        .iter()
+        .find(|t| t["name"] == "group.jobs")
+        .unwrap()["inputSchema"]["properties"]["action"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        !job_actions.contains(&"job.start") && !job_actions.contains(&"job.cancel"),
+        "token tools:read must not see mutation job actions: {job_actions:?}"
+    );
+    assert!(job_actions.contains(&"job.status"));
+    assert!(job_actions.contains(&"job.wait"));
+    assert!(job_actions.contains(&"job.list"));
 }
 
 #[tokio::test]
@@ -1395,6 +1407,8 @@ async fn mcp_prompts_resources_and_tool_schemas_guide_agents() {
     let instr = init_json["result"]["instructions"].as_str().unwrap();
     assert!(instr.contains("workflow.status"));
     assert!(instr.contains("ticket.claim"));
+    assert!(instr.contains("group.workflow"));
+    assert!(instr.contains("tools.schema"));
 
     let post_rpc = |id: i64, method: &str, params: serde_json::Value| {
         let app = app.clone();
@@ -1426,15 +1440,32 @@ async fn mcp_prompts_resources_and_tool_schemas_guide_agents() {
         }
     };
 
-    // 1. tools/list includes full parameter schemas for ticket.create and buffer.open
+    // 1. Default grouped tools/list exposes only caller-permitted groups; tools.schema returns full schema on demand
     let tools_res = post_rpc(2, "tools/list", serde_json::json!({})).await;
     assert_eq!(tools_res.status(), StatusCode::OK);
     let tools_json = json_body(tools_res).await;
     let tools_arr = tools_json["result"]["tools"].as_array().unwrap();
-    let tc_schema = tools_arr
-        .iter()
-        .find(|t| t["name"] == "ticket.create")
-        .unwrap();
+    assert!(tools_arr.len() <= 12);
+    assert!(tools_arr.iter().any(|t| t["name"] == "group.tickets"));
+    assert!(tools_arr.iter().any(|t| t["name"] == "tools.schema"));
+
+    let schema_res = post_rpc(
+        21,
+        "tools/call",
+        serde_json::json!({
+            "name": "tools.schema",
+            "arguments": { "session_id": null, "tool": "ticket.create" }
+        }),
+    )
+    .await;
+    assert_eq!(schema_res.status(), StatusCode::OK);
+    let schema_json = json_body(schema_res).await;
+    let tc_schema: serde_json::Value = serde_json::from_str(
+        schema_json["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(
         tc_schema["inputSchema"]["required"],
         serde_json::json!(["session_id", "title", "files", "knowledge_refs"])
@@ -2263,6 +2294,38 @@ async fn f23_profile_onboarding_initialize_digest_and_active_resource_e2e() {
         serde_json::from_str(md_j["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(md_data["audit_due"], false);
     assert_eq!(md_data["changes_since_audit"], 0);
+
+    // 9. profile.defer_audit suppresses audit_due across changes until threshold
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        mcp_studio_storage::profile::record_workspace_audit_change(conn.conn(), &ws_id, now_test)
+            .unwrap();
+    }
+    let defer_resp = post_rpc(
+        app.clone(),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "profile.defer_audit",
+                "arguments": {
+                    "session_id": body_sid,
+                    "defer_for_changes": 2,
+                    "reason": "fix wave"
+                }
+            }
+        }),
+        Some(&http_sid),
+    )
+    .await;
+    assert_eq!(defer_resp.status(), StatusCode::OK);
+    let defer_j = json_body(defer_resp).await;
+    let defer_data: serde_json::Value =
+        serde_json::from_str(defer_j["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(defer_data["audit_due"], false);
+    assert_eq!(defer_data["audit_deferred"], true);
+    assert_eq!(defer_data["audit_deferred_until_changes"], 3);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -3336,4 +3399,511 @@ async fn t29_4_mcp_memory_pressure_returns_http_503_with_retry_after_header() {
     let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(v["error"]["data"]["code"], "memory_pressure");
     assert!(v["error"]["data"]["retry_after_ms"].as_u64().unwrap() > 0);
+}
+
+#[tokio::test]
+async fn mcp_tool_groups_g1_g4a_e2e_security_parity_and_modes() {
+    let all_scopes: Vec<&str> = mcp_studio_storage::auth::ALLOWED_SCOPES.to_vec();
+    let (state, full_token) = bearer_state(&all_scopes);
+    let limited_token = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        mcp_studio_storage::auth::create_token(
+            conn.conn(),
+            auth::default_workspace(),
+            &["tools:read".to_string(), "tickets:read".to_string()],
+            None,
+            1,
+            &state.runtime.token_pepper,
+        )
+        .unwrap()
+        .plaintext
+    };
+    let app = mcp_router(state.max_body).with_state(state.clone());
+
+    let init = |tok: String| {
+        let app = app.clone();
+        async move {
+            let res = app
+                .oneshot(request(Method::POST, "/mcp", Some(&tok), None))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            res.headers()
+                .get(mcp::SESSION_HEADER)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string()
+        }
+    };
+    let full_sid_hdr = init(full_token.clone()).await;
+    let limited_sid_hdr = init(limited_token.clone()).await;
+
+    let rpc =
+        |tok: String, hdr_sid: String, id: i64, method: &'static str, params: serde_json::Value| {
+            let app = app.clone();
+            async move {
+                let body = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": method,
+                    "params": params,
+                })
+                .to_string();
+                let req = Request::builder()
+                    .method(Method::POST)
+                    .uri("/mcp")
+                    .header("host", HOST)
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {tok}"))
+                    .header(mcp::SESSION_HEADER, &hdr_sid)
+                    .body(Body::from(body))
+                    .unwrap();
+                app.oneshot(req).await.unwrap()
+            }
+        };
+
+    // 1. Default grouped mode with full scope returns exactly 12 built-in tools
+    let list_full = rpc(
+        full_token.clone(),
+        full_sid_hdr.clone(),
+        1,
+        "tools/list",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(list_full.status(), StatusCode::OK);
+    let full_tools = json_body(list_full).await["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(full_tools.len(), 12);
+
+    // 2. Limited scope (tools:read + tickets:read) sees only read actions in group.tickets and hides group.git/group.editor
+    let list_lim = rpc(
+        limited_token.clone(),
+        limited_sid_hdr.clone(),
+        2,
+        "tools/list",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(list_lim.status(), StatusCode::OK);
+    let lim_tools = json_body(list_lim).await["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let lim_names: Vec<&str> = lim_tools
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(lim_names.contains(&"group.tickets"));
+    assert!(!lim_names.contains(&"group.git"));
+    assert!(!lim_names.contains(&"group.editor"));
+    let lim_ticket_actions: Vec<&str> = lim_tools
+        .iter()
+        .find(|t| t["name"] == "group.tickets")
+        .unwrap()["inputSchema"]["properties"]["action"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(lim_ticket_actions.contains(&"ticket.list"));
+    assert!(!lim_ticket_actions.contains(&"ticket.claim"));
+
+    // 3. Flat mode exposes all canonical tools; switching back restores 12
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        mcp_studio_storage::workspaces::update(
+            conn.conn(),
+            auth::default_workspace(),
+            &mcp_studio_storage::workspaces::WorkspacePatch {
+                tool_list_mode: Some("flat".to_string()),
+                ..Default::default()
+            },
+            now_ms(),
+        )
+        .unwrap();
+    }
+    let list_flat = rpc(
+        full_token.clone(),
+        full_sid_hdr.clone(),
+        3,
+        "tools/list",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(list_flat.status(), StatusCode::OK);
+    let flat_tools = json_body(list_flat).await["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(flat_tools.len(), crate::tools::TOOLS.len());
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        mcp_studio_storage::workspaces::update(
+            conn.conn(),
+            auth::default_workspace(),
+            &mcp_studio_storage::workspaces::WorkspacePatch {
+                tool_list_mode: Some("grouped".to_string()),
+                ..Default::default()
+            },
+            now_ms(),
+        )
+        .unwrap();
+    }
+
+    // 4. tools.schema on-demand: returns group schema, rejects denied tool with 403 tool_denied
+    let grp_schema_res = rpc(
+        full_token.clone(),
+        full_sid_hdr.clone(),
+        4,
+        "tools/call",
+        serde_json::json!({
+            "name": "tools.schema",
+            "arguments": { "session_id": null, "group": "editor" }
+        }),
+    )
+    .await;
+    assert_eq!(grp_schema_res.status(), StatusCode::OK);
+    let grp_schema_env = json_body(grp_schema_res).await;
+    let body_sid = grp_schema_env["result"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let grp_schema: serde_json::Value = serde_json::from_str(
+        grp_schema_env["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(grp_schema["group"], "group.editor");
+    assert_eq!(grp_schema["tools"].as_array().unwrap().len(), 10);
+
+    let denied_schema = rpc(
+        limited_token.clone(),
+        limited_sid_hdr.clone(),
+        5,
+        "tools/call",
+        serde_json::json!({
+            "name": "tools.schema",
+            "arguments": { "session_id": null, "tool": "git.push" }
+        }),
+    )
+    .await;
+    assert_eq!(denied_schema.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        json_body(denied_schema).await["error"]["data"]["code"],
+        "tool_denied"
+    );
+
+    // 5. Executing ticket.list via group.tickets matches direct canonical call
+    let via_group = rpc(
+        full_token.clone(),
+        full_sid_hdr.clone(),
+        6,
+        "tools/call",
+        serde_json::json!({
+            "name": "group.tickets",
+            "arguments": {
+                "session_id": body_sid,
+                "action": "ticket.list",
+                "arguments": {}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(via_group.status(), StatusCode::OK);
+    let direct = rpc(
+        full_token.clone(),
+        full_sid_hdr.clone(),
+        7,
+        "tools/call",
+        serde_json::json!({
+            "name": "ticket.list",
+            "arguments": { "session_id": body_sid }
+        }),
+    )
+    .await;
+    assert_eq!(direct.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(via_group).await["result"]["content"][0]["text"],
+        json_body(direct).await["result"]["content"][0]["text"]
+    );
+
+    // 6. Reject cross-group, nested group/batch, group inside batch.exec, and session_id_conflict with -32602
+    for (id, params) in [
+        (
+            8,
+            serde_json::json!({
+                "name": "group.files",
+                "arguments": { "session_id": body_sid, "action": "git.push", "arguments": {} }
+            }),
+        ),
+        (
+            9,
+            serde_json::json!({
+                "name": "group.tickets",
+                "arguments": { "session_id": body_sid, "action": "group.files", "arguments": {} }
+            }),
+        ),
+        (
+            10,
+            serde_json::json!({
+                "name": "group.tickets",
+                "arguments": { "session_id": body_sid, "action": "batch.exec", "arguments": {} }
+            }),
+        ),
+        (
+            11,
+            serde_json::json!({
+                "name": "batch.exec",
+                "arguments": {
+                    "session_id": body_sid,
+                    "steps": [{ "name": "group.tickets", "arguments": { "action": "ticket.list" } }]
+                }
+            }),
+        ),
+        (
+            12,
+            serde_json::json!({
+                "name": "group.tickets",
+                "arguments": {
+                    "session_id": body_sid,
+                    "action": "ticket.list",
+                    "arguments": { "session_id": "650e8400-e29b-41d4-a716-446655440000" }
+                }
+            }),
+        ),
+    ] {
+        let res = rpc(
+            full_token.clone(),
+            full_sid_hdr.clone(),
+            id,
+            "tools/call",
+            params,
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "case {id}");
+        let j = json_body(res).await;
+        assert_eq!(j["error"]["code"], -32602, "case {id}: {j}");
+    }
+
+    // 7. Security parity through group.*:
+    // 7a. Scope enforcement (limited token calling ticket.claim via group.tickets -> 403)
+    let lim_claim = rpc(
+        limited_token.clone(),
+        limited_sid_hdr.clone(),
+        13,
+        "tools/call",
+        serde_json::json!({
+            "name": "group.tickets",
+            "arguments": {
+                "session_id": null,
+                "action": "ticket.claim",
+                "arguments": { "ticket_id": "t_1" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(lim_claim.status(), StatusCode::FORBIDDEN);
+
+    // 7b. Session delegations: knowledge_write, ticket_create, and strict lsp_exec
+    let kw_denied = rpc(
+        full_token.clone(),
+        full_sid_hdr.clone(),
+        14,
+        "tools/call",
+        serde_json::json!({
+            "name": "group.knowledge",
+            "arguments": {
+                "session_id": body_sid,
+                "action": "knowledge.write",
+                "arguments": { "path": ".knowledges/a.md", "content": "x" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(kw_denied.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        json_body(kw_denied).await["error"]["data"]["code"],
+        "knowledge_write_not_delegated"
+    );
+
+    let tc_denied = rpc(
+        full_token.clone(),
+        full_sid_hdr.clone(),
+        15,
+        "tools/call",
+        serde_json::json!({
+            "name": "group.tickets",
+            "arguments": {
+                "session_id": body_sid,
+                "action": "ticket.create",
+                "arguments": { "title": "x", "files": [], "knowledge_refs": [] }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(tc_denied.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        json_body(tc_denied).await["error"]["data"]["code"],
+        "ticket_create_not_delegated"
+    );
+
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        mcp_studio_storage::workspaces::update(
+            conn.conn(),
+            auth::default_workspace(),
+            &mcp_studio_storage::workspaces::WorkspacePatch {
+                symbol_source: Some("lsp".to_string()),
+                ..Default::default()
+            },
+            now_ms(),
+        )
+        .unwrap();
+    }
+    let lsp_denied = rpc(
+        full_token.clone(),
+        full_sid_hdr.clone(),
+        16,
+        "tools/call",
+        serde_json::json!({
+            "name": "group.symbols",
+            "arguments": {
+                "session_id": body_sid,
+                "action": "symbol.find",
+                "arguments": { "name": "foo" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(lsp_denied.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        json_body(lsp_denied).await["error"]["data"]["code"],
+        "lsp_not_delegated"
+    );
+
+    // 7c. job.start forbidden binary ('sh') and dynamic cmd:{program} scope via group.jobs
+    let sh_denied = rpc(
+        full_token.clone(),
+        full_sid_hdr.clone(),
+        17,
+        "tools/call",
+        serde_json::json!({
+            "name": "group.jobs",
+            "arguments": {
+                "session_id": body_sid,
+                "action": "job.start",
+                "arguments": { "program": "sh", "args": ["-c", "echo hi"] }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(sh_denied.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        json_body(sh_denied).await["error"]["data"]["code"],
+        "policy_denied"
+    );
+
+    let cmd_scope_denied = rpc(
+        full_token.clone(),
+        full_sid_hdr.clone(),
+        18,
+        "tools/call",
+        serde_json::json!({
+            "name": "group.jobs",
+            "arguments": {
+                "session_id": body_sid,
+                "action": "job.start",
+                "arguments": { "program": "echo", "args": ["hi"] }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(cmd_scope_denied.status(), StatusCode::FORBIDDEN);
+    let cmd_scope_body = json_body(cmd_scope_denied).await;
+    assert_eq!(cmd_scope_body["error"]["data"]["code"], "forbidden");
+    assert!(
+        cmd_scope_body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("cmd:echo"),
+        "{cmd_scope_body}"
+    );
+
+    // 7d. Policy DSL (canonical tool + normalized path) and ToolPolicy denylist via group.files
+    let dsl_json = serde_json::json!({
+        "mode": "deny_overrides",
+        "default_effect": "allow",
+        "rules": [{
+            "id": "deny-secret-read",
+            "effect": "deny",
+            "tools": ["file.read"],
+            "paths": ["secrets/*"],
+            "reason": "secret files blocked by policy"
+        }]
+    })
+    .to_string();
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        mcp_studio_storage::workspaces::set_policy_dsl(
+            conn.conn(),
+            auth::default_workspace(),
+            &dsl_json,
+            now_ms(),
+        )
+        .unwrap();
+    }
+
+    let dsl_denied = rpc(
+        full_token.clone(),
+        full_sid_hdr.clone(),
+        19,
+        "tools/call",
+        serde_json::json!({
+            "name": "group.files",
+            "arguments": {
+                "session_id": body_sid,
+                "action": "file.read",
+                "arguments": { "path": "secrets/key.txt" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(dsl_denied.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        json_body(dsl_denied).await["error"]["data"]["code"],
+        "policy_denied"
+    );
+
+    state.runtime.set_tool_policy(
+        auth::default_workspace(),
+        mcp_studio_core::policy::ToolPolicy {
+            allowlist: None,
+            denylist: ["file.list"].iter().map(|s| s.to_string()).collect(),
+        },
+    );
+    let tool_denied = rpc(
+        full_token.clone(),
+        full_sid_hdr.clone(),
+        20,
+        "tools/call",
+        serde_json::json!({
+            "name": "group.files",
+            "arguments": {
+                "session_id": body_sid,
+                "action": "file.list",
+                "arguments": {}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(tool_denied.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        json_body(tool_denied).await["error"]["data"]["code"],
+        "tool_denied"
+    );
 }

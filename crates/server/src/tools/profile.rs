@@ -111,7 +111,13 @@ impl ToolRuntime {
 
         match tool {
             "profile.get" => {
-                let (user_profile, changes_since_audit, profiling_skipped, user_profile_skipped) = {
+                let (
+                    user_profile,
+                    changes_since_audit,
+                    deferral,
+                    profiling_skipped,
+                    user_profile_skipped,
+                ) = {
                     let conn = mcp_studio_core::lock(&self.db);
                     let u = mcp_studio_storage::profile::get_user_profile(conn.conn())
                         .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
@@ -120,6 +126,11 @@ impl ToolRuntime {
                         workspace_id,
                     )
                     .unwrap_or(0);
+                    let d = mcp_studio_storage::profile::get_workspace_audit_deferral(
+                        conn.conn(),
+                        workspace_id,
+                    )
+                    .unwrap_or_default();
                     let sk = mcp_studio_storage::profile::is_workspace_profiling_skipped(
                         conn.conn(),
                         workspace_id,
@@ -127,7 +138,7 @@ impl ToolRuntime {
                     .unwrap_or(false);
                     let usk = mcp_studio_storage::profile::is_user_profile_skipped(conn.conn())
                         .unwrap_or(false);
-                    (u, c, sk, usk)
+                    (u, c, d, sk, usk)
                 };
                 let project_mode = if proj_dir
                     .as_deref()
@@ -142,9 +153,12 @@ impl ToolRuntime {
                         .ok()
                         .flatten()
                 });
-                let audit_due = project_profile
-                    .as_ref()
-                    .is_some_and(|p| p.audit_cadence.is_due(changes_since_audit, p.audit_every_n));
+                let audit_deferred = deferral.is_active(changes_since_audit);
+                let audit_due = mcp_studio_core::profile::is_audit_due(
+                    project_profile.as_ref(),
+                    changes_since_audit,
+                    deferral.deferred_until_changes,
+                );
                 let compact_digest = mcp_studio_core::profile::build_compact_constitution_digest(
                     user_profile.as_ref(),
                     project_profile.as_ref(),
@@ -214,6 +228,9 @@ impl ToolRuntime {
                     "compact_digest": compact_digest,
                     "changes_since_audit": changes_since_audit,
                     "audit_due": audit_due,
+                    "audit_deferred": audit_deferred,
+                    "audit_deferred_until_changes": deferral.deferred_until_changes,
+                    "audit_deferred_reason": deferral.reason,
                     "recommended_audit_skills": recommended,
                     "onboarding_instructions": onboarding_instructions,
                 }))
@@ -555,7 +572,64 @@ impl ToolRuntime {
                     "workspace_id": workspace_id,
                     "changes_since_audit": 0,
                     "audit_due": false,
+                    "audit_deferred": false,
                     "reset_at": now,
+                }))
+            }
+            "profile.defer_audit" => {
+                let clear = args.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
+                if clear {
+                    let changes_since_audit = {
+                        let conn = mcp_studio_core::lock(&self.db);
+                        mcp_studio_storage::profile::clear_workspace_audit_deferral(
+                            conn.conn(),
+                            workspace_id,
+                            now,
+                        )
+                        .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
+                        mcp_studio_storage::profile::get_workspace_audit_changes(
+                            conn.conn(),
+                            workspace_id,
+                        )
+                        .unwrap_or(0)
+                    };
+                    return Ok(json!({
+                        "workspace_id": workspace_id,
+                        "changes_since_audit": changes_since_audit,
+                        "audit_deferred": false,
+                        "audit_deferred_until_changes": Value::Null,
+                        "audit_deferred_reason": Value::Null,
+                        "updated_at": now,
+                    }));
+                }
+                let defer_for_changes = args
+                    .get("defer_for_changes")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v.min(u32::MAX as u64) as u32)
+                    .unwrap_or(5);
+                let reason = args
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("lead-acknowledged fix wave");
+                let (changes_since_audit, deferral) = {
+                    let conn = mcp_studio_core::lock(&self.db);
+                    mcp_studio_storage::profile::set_workspace_audit_deferral(
+                        conn.conn(),
+                        workspace_id,
+                        defer_for_changes,
+                        reason,
+                        now,
+                    )
+                    .map_err(|e| ToolFailure::new("db_error", e.to_string()))?
+                };
+                Ok(json!({
+                    "workspace_id": workspace_id,
+                    "changes_since_audit": changes_since_audit,
+                    "audit_due": false,
+                    "audit_deferred": deferral.is_active(changes_since_audit),
+                    "audit_deferred_until_changes": deferral.deferred_until_changes,
+                    "audit_deferred_reason": deferral.reason,
+                    "deferred_at": deferral.deferred_at,
                 }))
             }
             _ => Err(ToolFailure::new("unknown_tool", "unknown profile tool")),

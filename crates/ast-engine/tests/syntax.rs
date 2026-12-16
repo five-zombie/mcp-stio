@@ -1,6 +1,9 @@
 //! Syntax preflight (T-2.4) + definition name range (T-2.7).
 
-use mcp_studio_ast_engine::{check_syntax, definition_name_range};
+use mcp_studio_ast_engine::{
+    AstLanguage, TREE_SITTER_GO_VERSION, check_syntax, check_syntax_in, definition_name_range,
+    go_grammar_info,
+};
 
 #[test]
 fn valid_rust_passes() {
@@ -35,4 +38,18 @@ fn definition_name_range_points_to_name_token() {
             .expect("parse")
             .is_none()
     );
+}
+
+#[test]
+fn i2_b1_go_syntax_error_includes_tree_sitter_go_version() {
+    assert!(!TREE_SITTER_GO_VERSION.is_empty());
+    assert_ne!(TREE_SITTER_GO_VERSION, "unknown");
+    let info = go_grammar_info();
+    assert!(info.contains("tree-sitter-go v"), "info={info}");
+    assert!(info.contains("ABI v"), "info={info}");
+
+    let err = check_syntax_in("package main\nfunc Broken( {\n", AstLanguage::Go).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("tree-sitter-go v"), "msg={msg}");
+    assert!(msg.contains(TREE_SITTER_GO_VERSION), "msg={msg}");
 }

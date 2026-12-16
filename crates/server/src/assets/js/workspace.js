@@ -601,6 +601,31 @@ async function submitWorkspaceSettingsPatch(body) {
   }
 }
 
+function updateToolListModeSummary(mode, counts) {
+  const box = $("ws-tool-list-mode-summary");
+  if (!box) return;
+  const c = counts || (currentWs && currentWs.tool_list_counts) || null;
+  const groupedCount = c && Number.isFinite(c.grouped) ? c.grouped : null;
+  const groupsCount = c && Number.isFinite(c.groups) ? c.groups : null;
+  const flatCount = c && Number.isFinite(c.flat) ? c.flat : null;
+  if (mode === "flat") {
+    const countPart = flatCount !== null ? `all ${flatCount}` : "all";
+    box.textContent =
+      `Exposes ${countPart} built-in tools individually in tools/list (plus every connected upstream tool). Use only for legacy MCP clients that require flat tool discovery.`;
+  } else {
+    const countPart =
+      groupedCount !== null && groupsCount !== null
+        ? `${groupedCount} built-in tools (${groupsCount} domain groups + batch.exec + tools.schema`
+        : "compact domain group facades (+ batch.exec + tools.schema";
+    const pctPart =
+      groupedCount !== null && flatCount
+        ? `, ~${Math.round((1 - groupedCount / flatCount) * 100)}% smaller tools/list`
+        : "";
+    box.textContent =
+      `Exposes ${countPart}; +1 group.upstream if upstreams are active) in tools/list, covering 100% of built-in tools${pctPart}.`;
+  }
+}
+
 function fillGeneralForm(d) {
   const f = $("ws-edit-form");
   f.title.value = d.title || "";
@@ -609,6 +634,10 @@ function fillGeneralForm(d) {
   f.host.value = d.host || "127.0.0.1";
   f.preferred_port.value = d.preferred_port || "";
   f.symbol_source.value = d.symbol_source || "auto";
+  if (f.tool_list_mode) {
+    f.tool_list_mode.value = d.tool_list_mode === "flat" ? "flat" : "grouped";
+    updateToolListModeSummary(f.tool_list_mode.value, d.tool_list_counts);
+  }
   if (f.knowledge_dir) {
     f.knowledge_dir.value = d.knowledge_dir || ".knowledges";
     updateKnowledgeDirInlineWarning(f.knowledge_dir.value);
@@ -2271,5 +2300,193 @@ async function saveGlobalCfSettings(extra = {}) {
   setCfRemoteMsg("global-cf", "Global Cloudflare settings saved.", "ok");
   toast("Global Cloudflare settings saved", true);
   return true;
+}
+
+function parseAgentSupportList(raw) {
+  return String(raw || "")
+    .split(/[\n,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function renderAgentSupportTestDiagnostics(diag, errorText = "") {
+  const badge = $("agent-support-test-badge");
+  const botEl = $("agent-support-chk-bot");
+  const accEl = $("agent-support-chk-account");
+  const permsEl = $("agent-support-chk-perms");
+  const expEl = $("agent-support-chk-expiry");
+  const reasonEl = $("agent-support-test-reason");
+
+  if (!diag && !errorText) {
+    if (badge) { badge.className = "badge badge-slate"; badge.textContent = "Untested"; }
+    if (botEl) { botEl.className = "badge badge-slate"; botEl.textContent = "-"; }
+    if (accEl) { accEl.className = "badge badge-slate"; accEl.textContent = "-"; }
+    if (permsEl) { permsEl.className = "badge badge-slate"; permsEl.textContent = "-"; }
+    if (expEl) { expEl.className = "badge badge-slate"; expEl.textContent = "-"; }
+    if (reasonEl) {
+      reasonEl.textContent = "";
+      reasonEl.classList.remove("is-error", "is-ok");
+    }
+    return;
+  }
+
+  if (errorText) {
+    if (badge) { badge.className = "badge badge-rose"; badge.textContent = "Failed"; }
+    if (botEl) { botEl.className = "badge badge-rose"; botEl.textContent = "Failed"; }
+    if (accEl) { accEl.className = "badge badge-slate"; accEl.textContent = "-"; }
+    if (permsEl) { permsEl.className = "badge badge-slate"; permsEl.textContent = "-"; }
+    if (expEl) { expEl.className = "badge badge-slate"; expEl.textContent = "-"; }
+    if (reasonEl) {
+      reasonEl.textContent = errorText;
+      reasonEl.classList.add("is-error");
+      reasonEl.classList.remove("is-ok");
+    }
+    return;
+  }
+
+  if (badge) {
+    badge.className = diag.ok ? "badge badge-emerald" : "badge badge-rose";
+    badge.textContent = diag.ok ? "Connected" : "Failed";
+  }
+  if (botEl) {
+    botEl.className = "badge badge-emerald";
+    botEl.textContent = diag.bot_login || diag.app_slug || diag.app_id || "Verified";
+  }
+  if (accEl) {
+    accEl.className = "badge badge-emerald";
+    accEl.textContent = diag.installation_account
+      ? `${diag.installation_account} (#${diag.installation_id || ""})`
+      : (diag.installation_id || "-");
+  }
+  if (permsEl) {
+    const permsObj = diag.permissions && typeof diag.permissions === "object" ? diag.permissions : {};
+    const issuesPerm = permsObj.issues || "none";
+    const sel = diag.repository_selection || "unknown";
+    const hasIssuesWrite = issuesPerm === "write";
+    permsEl.className = hasIssuesWrite ? "badge badge-emerald" : "badge badge-amber";
+    permsEl.textContent = `${sel} · issues:${issuesPerm}`;
+  }
+  if (expEl) {
+    expEl.className = "badge badge-slate";
+    expEl.textContent = diag.token_expires_at || "issued";
+  }
+  if (reasonEl) {
+    const appLabel = diag.app_name || diag.app_slug || diag.app_id || "GitHub App";
+    reasonEl.textContent = `Verified ${appLabel} (${diag.bot_login || "bot"}) installation #${diag.installation_id || "-"}.`;
+    reasonEl.classList.remove("is-error");
+    reasonEl.classList.add("is-ok");
+  }
+}
+
+function renderAgentSupportSettings(data) {
+  const form = $("agent-support-form");
+  if (!form || !data) return;
+  form.enabled.checked = Boolean(data.enabled);
+  form.app_id.value = data.app_id || "";
+  form.installation_id.value = data.installation_id || "";
+  form.private_key.value = "";
+  form.allowed_repos.value = Array.isArray(data.allowed_repos) ? data.allowed_repos.join("\n") : "";
+  form.default_labels.value = Array.isArray(data.default_labels) ? data.default_labels.join(", ") : "";
+
+  const badge = $("agent-support-key-badge");
+  const maskedEl = $("agent-support-key-masked");
+  const clearBtn = $("agent-support-btn-clear-key");
+  if (data.has_private_key) {
+    if (badge) {
+      badge.className = "badge badge-emerald";
+      badge.textContent = data.enabled ? "Configured & Enabled" : "Key saved (Disabled)";
+    }
+    if (maskedEl) maskedEl.textContent = data.private_key_masked || "•••••••• (PEM configured)";
+    form.private_key.placeholder = "Private key saved (paste a new PEM to replace)";
+    if (clearBtn) clearBtn.hidden = false;
+  } else {
+    if (badge) {
+      badge.className = "badge badge-amber";
+      badge.textContent = "Key not set";
+    }
+    if (maskedEl) maskedEl.textContent = "";
+    form.private_key.placeholder = "-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----";
+    if (clearBtn) clearBtn.hidden = true;
+  }
+}
+
+async function loadAgentSupportSettings() {
+  const res = await api.get("/api/control/agent-support");
+  if (res.ok && res.data && res.data.data) {
+    renderAgentSupportSettings(res.data.data);
+  }
+}
+
+async function saveAgentSupportSettings(extra = {}) {
+  const form = $("agent-support-form");
+  if (!form) return false;
+  const body = {
+    enabled: Boolean(form.enabled.checked),
+    provider: "github_app",
+    app_id: form.app_id.value.trim(),
+    installation_id: form.installation_id.value.trim(),
+    allowed_repos: parseAgentSupportList(form.allowed_repos.value),
+    default_labels: parseAgentSupportList(form.default_labels.value),
+    ...extra,
+  };
+  if (!extra.clear_private_key) {
+    const pem = form.private_key.value.trim();
+    if (pem) body.private_key = pem;
+  }
+  const res = await api.put("/api/control/agent-support", body, api.csrf);
+  if (!res.ok || !res.data || !res.data.data) {
+    const msg = errMsg(res.data, "Failed to save Agent Support settings.");
+    setCfRemoteMsg("agent-support", msg, "error");
+    toast(msg, false);
+    return false;
+  }
+  renderAgentSupportSettings(res.data.data);
+  if (extra.clear_private_key) {
+    renderAgentSupportTestDiagnostics(null);
+  }
+  const okMsg = extra.clear_private_key
+    ? "Stored private key cleared and Agent Support settings updated."
+    : "Agent Support settings saved.";
+  setCfRemoteMsg("agent-support", okMsg, "ok");
+  toast(okMsg, true);
+  return true;
+}
+
+async function testAgentSupportConnection() {
+  const form = $("agent-support-form");
+  const btn = $("agent-support-btn-test");
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Testing...";
+  }
+  try {
+    const body = {};
+    if (form) {
+      const appId = form.app_id.value.trim();
+      const instId = form.installation_id.value.trim();
+      const pem = form.private_key.value.trim();
+      if (appId) body.app_id = appId;
+      if (instId) body.installation_id = instId;
+      if (pem) body.private_key = pem;
+    }
+    const res = await api.post("/api/control/agent-support/test", body, api.csrf);
+    if (res.ok && res.data && res.data.data) {
+      const diag = res.data.data;
+      renderAgentSupportTestDiagnostics(diag);
+      const msg = `Connected as ${diag.bot_login || diag.app_slug || "GitHub App"}`;
+      setCfRemoteMsg("agent-support", msg, "ok");
+      toast(msg, true);
+    } else {
+      const msg = errMsg(res.data, "GitHub App connection test failed.");
+      renderAgentSupportTestDiagnostics(null, msg);
+      setCfRemoteMsg("agent-support", msg, "error");
+      toast(msg, false);
+    }
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "Test Connection";
+    }
+  }
 }
 

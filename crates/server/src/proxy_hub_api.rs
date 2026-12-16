@@ -166,13 +166,12 @@ fn sync_proxy_cloudflare_status(
     }
 
     let (synced_status, synced_err) = if !allows_public_tunnel {
-        (
-            "degraded",
-            Some(
-                "public tunnel requires Edge Auth (bearer/oauth) or confirm_target_handles_auth = true when using passthrough"
-                    .to_string(),
-            ),
-        )
+        let msg = if px.mcp_mode == repo::MCP_MODE_COORDINATED {
+            "Coordinated MCP mode requires Edge Auth (bearer/oauth) without public passthrough"
+        } else {
+            "public tunnel requires Edge Auth (bearer/oauth) or confirm_target_handles_auth = true when using passthrough"
+        };
+        ("degraded", Some(msg.to_string()))
     } else if listener_running {
         ("running", None)
     } else {
@@ -268,6 +267,7 @@ fn build_proxy_view(state: &SharedState, px: &ProxyInstance) -> Value {
         "preferred_port": px.preferred_port,
         "target_url": px.target_url,
         "transport": px.transport,
+        "mcp_mode": px.mcp_mode,
         "timeout_ms": px.timeout_ms,
         "allow_localhost_target": px.allow_localhost_target,
         "forwarded_headers": forwarded_headers,
@@ -353,6 +353,8 @@ pub struct CreateProxyReq {
     #[serde(default)]
     pub transport: Option<String>,
     #[serde(default)]
+    pub mcp_mode: Option<String>,
+    #[serde(default)]
     pub timeout_ms: Option<i64>,
     #[serde(default)]
     pub allow_localhost_target: Option<bool>,
@@ -369,6 +371,26 @@ pub async fn proxies_create(
     let (_, sess) = session_from(&state, &headers, now)?;
     require_csrf(&headers, &sess)?;
 
+    let requested_mcp_mode = match body.mcp_mode.as_deref() {
+        Some(raw) => match repo::normalize_mcp_mode(raw) {
+            Ok(m) => Some(m),
+            Err(e) => return Ok(map_repo_err(e)),
+        },
+        None => None,
+    };
+    let host_val = body
+        .host
+        .unwrap_or_else(|| mcp_studio_core::DEFAULT_BIND_HOST.to_string());
+    if requested_mcp_mode.as_deref() == Some(repo::MCP_MODE_COORDINATED)
+        && !mcp_studio_storage::workspaces::is_loopback_host(&host_val)
+    {
+        return Ok(err_resp(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_config",
+            "Coordinated MCP mode requires Edge Auth (bearer/oauth) for non-loopback hosts; create on loopback first and enable Edge Auth",
+        ));
+    }
+
     let created = {
         let db = mcp_studio_core::lock(&state.runtime.db);
         let res = repo::create_proxy(
@@ -377,9 +399,7 @@ pub async fn proxies_create(
                 slug: body.slug,
                 title: body.title,
                 description: body.description.unwrap_or_default(),
-                host: body
-                    .host
-                    .unwrap_or_else(|| mcp_studio_core::DEFAULT_BIND_HOST.to_string()),
+                host: host_val,
                 preferred_port: body.preferred_port,
                 target_url: body.target_url.unwrap_or_default(),
                 transport: body.transport.unwrap_or_else(|| "streamable".to_string()),
@@ -388,7 +408,24 @@ pub async fn proxies_create(
                 auto_start: body.auto_start.unwrap_or(false),
             },
             now,
-        );
+        )
+        .and_then(|px| {
+            if let Some(ref mode) = requested_mcp_mode
+                && mode != repo::MCP_MODE_TRANSPARENT
+            {
+                repo::update_proxy(
+                    db.conn(),
+                    &px.id,
+                    &ProxyInstancePatch {
+                        mcp_mode: Some(mode.clone()),
+                        ..Default::default()
+                    },
+                    now,
+                )
+            } else {
+                Ok(px)
+            }
+        });
         if let Ok(ref px) = res {
             audit_proxy(&state, db.conn(), sess.user_id, "proxy.create", &px.id, now);
         }
@@ -439,6 +476,7 @@ pub struct PatchProxyReq {
     pub preferred_port: Option<Option<u16>>,
     pub target_url: Option<String>,
     pub transport: Option<String>,
+    pub mcp_mode: Option<String>,
     pub timeout_ms: Option<i64>,
     pub allow_localhost_target: Option<bool>,
     pub forwarded_headers: Option<BTreeMap<String, String>>,
@@ -495,6 +533,14 @@ pub async fn proxies_patch(
         None => None,
     };
 
+    let normalized_mcp_mode = match body.mcp_mode.as_deref() {
+        Some(raw) => match repo::normalize_mcp_mode(raw) {
+            Ok(m) => Some(m),
+            Err(e) => return Ok(map_repo_err(e)),
+        },
+        None => None,
+    };
+
     let patch = ProxyInstancePatch {
         title: body.title,
         description: body.description,
@@ -502,6 +548,7 @@ pub async fn proxies_patch(
         preferred_port: body.preferred_port,
         target_url: body.target_url,
         transport: body.transport,
+        mcp_mode: normalized_mcp_mode,
         timeout_ms: body.timeout_ms,
         allow_localhost_target: body.allow_localhost_target,
         forwarded_headers_json,
@@ -513,6 +560,36 @@ pub async fn proxies_patch(
 
     let updated = {
         let db = mcp_studio_core::lock(&state.runtime.db);
+        let cur = match ensure_proxy(&state, db.conn(), &id) {
+            Ok(px) => px,
+            Err(resp) => return Ok(resp),
+        };
+        let next_mode = patch.mcp_mode.as_deref().unwrap_or(&cur.mcp_mode);
+        let next_host = patch
+            .host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&cur.host);
+        let next_confirm = patch
+            .confirm_target_handles_auth
+            .unwrap_or(cur.confirm_target_handles_auth);
+        let has_public_tunnel = repo::get_tunnel(db.conn(), &id)
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.provider != "none");
+        let has_public_exposure =
+            !mcp_studio_storage::workspaces::is_loopback_host(next_host) || has_public_tunnel;
+        if next_mode == repo::MCP_MODE_COORDINATED && has_public_exposure {
+            let methods = repo::list_auth_methods(db.conn(), &id).unwrap_or_default();
+            if !repo::proxy_methods_allow_public_exposure(next_mode, next_confirm, &methods) {
+                return Ok(err_resp(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "invalid_config",
+                    "Coordinated MCP mode does not allow public passthrough; enable Edge Auth (bearer or oauth) and disable public passthrough first",
+                ));
+            }
+        }
         let res = repo::update_proxy(db.conn(), &id, &patch, now);
         if let Ok(ref px) = res {
             if let Some(ref sec_map) = body.set_secret_headers {
@@ -1343,14 +1420,38 @@ pub async fn proxy_auth_put(
 
     let res = {
         let db = mcp_studio_core::lock(&state.runtime.db);
-        if let Err(resp) = ensure_proxy(&state, db.conn(), &id) {
-            return Ok(resp);
-        }
+        let px = match ensure_proxy(&state, db.conn(), &id) {
+            Ok(px) => px,
+            Err(resp) => return Ok(resp),
+        };
         if requires_oauth && !repo::proxy_has_dedicated_hostname(db.conn(), &id).unwrap_or(false) {
             return Ok(err_resp(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "invalid_config",
                 "OAuth 2.1 requires a dedicated public hostname configured on this proxy",
+            ));
+        }
+        let has_public_tunnel = repo::get_tunnel(db.conn(), &id)
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.provider != "none");
+        let has_public_exposure =
+            !mcp_studio_storage::workspaces::is_loopback_host(&px.host) || has_public_tunnel;
+        let next_confirm = body
+            .confirm_target_handles_auth
+            .unwrap_or(px.confirm_target_handles_auth);
+        if px.mcp_mode == repo::MCP_MODE_COORDINATED
+            && has_public_exposure
+            && !repo::proxy_methods_allow_public_exposure(
+                &px.mcp_mode,
+                next_confirm,
+                &desired_methods,
+            )
+        {
+            return Ok(err_resp(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_config",
+                "Coordinated MCP mode cannot expose passthrough publicly; keep Edge Auth (bearer or oauth) enabled and disable public passthrough",
             ));
         }
         let mres = repo::set_auth_methods(db.conn(), &id, &desired_methods, now);
@@ -1506,6 +1607,8 @@ pub async fn proxy_tokens_list(
 pub struct CreateProxyTokenReq {
     #[serde(default)]
     pub expires_in_days: Option<i64>,
+    #[serde(default)]
+    pub scopes: Vec<String>,
 }
 
 pub async fn proxy_tokens_create(
@@ -1535,7 +1638,14 @@ pub async fn proxy_tokens_create(
 
     let res = {
         let db = mcp_studio_core::lock(&state.runtime.db);
-        let r = repo::create_token(db.conn(), &id, expires_at, now, &state.runtime.token_pepper);
+        let r = repo::create_token_with_scopes(
+            db.conn(),
+            &id,
+            expires_at,
+            &req.scopes,
+            now,
+            &state.runtime.token_pepper,
+        );
         if r.is_ok() {
             audit_proxy(
                 &state,
@@ -1672,6 +1782,8 @@ pub struct PutProxyOAuthReq {
     pub jwks_cache_ttl_ms: i64,
     #[serde(default)]
     pub access_token_ttl_secs: Option<i64>,
+    #[serde(default)]
+    pub scopes: Option<Vec<String>>,
 }
 
 fn default_jwks_ttl() -> i64 {
@@ -1724,11 +1836,19 @@ pub async fn proxy_oauth_put(
         ));
     }
 
+    let clean_scopes = match body.scopes.as_deref() {
+        Some(raw) => match repo::normalize_proxy_scopes(raw) {
+            Ok(s) => s,
+            Err(e) => return Ok(map_repo_err(e)),
+        },
+        None => Vec::new(),
+    };
+
     let cfg = ProxyOAuthConfig {
         proxy_id: id.clone(),
         issuer: issuer_val,
         client_id: body.client_id.filter(|s| !s.trim().is_empty()),
-        scopes: Vec::new(),
+        scopes: clean_scopes,
         audience: body.audience.filter(|s| !s.trim().is_empty()),
         resource: body.resource.filter(|s| !s.trim().is_empty()),
         pkce_required: body.pkce_required,
@@ -2474,5 +2594,114 @@ mod tests {
         .await;
         assert_eq!(st, axum::http::StatusCode::OK);
         assert_eq!(del_resp["deleted"].as_bool(), Some(true));
+    }
+
+    #[tokio::test]
+    async fn as_d1_api_mcp_mode_public_edge_auth_guard_and_scoped_tokens() {
+        let (app, cookie, csrf) = setup_control_router();
+
+        // 1. Create defaults to transparent
+        let (st, created) = send(
+            &app,
+            Method::POST,
+            "/api/v1/proxies",
+            &cookie,
+            Some(&csrf),
+            Some(json!({ "title": "Coordinated API Proxy" })),
+        )
+        .await;
+        assert_eq!(st, axum::http::StatusCode::CREATED, "body: {created}");
+        assert_eq!(created["proxy"]["mcp_mode"].as_str(), Some("transparent"));
+        let pid = created["proxy"]["id"].as_str().unwrap().to_string();
+
+        // 2. Configure external public tunnel while auth is still passthrough + confirm=true
+        let (st_tun, tun_resp) = send(
+            &app,
+            Method::PUT,
+            &format!("/api/v1/proxies/{pid}/tunnel"),
+            &cookie,
+            Some(&csrf),
+            Some(json!({
+                "provider": "external",
+                "hostname": "coord-guard.example.test",
+                "confirm_target_handles_auth": true
+            })),
+        )
+        .await;
+        assert_eq!(st_tun, axum::http::StatusCode::OK, "body: {tun_resp}");
+
+        // 3. Switching to coordinated while publicly exposed with passthrough MUST fail with 422
+        let (st_deny, deny_resp) = send(
+            &app,
+            Method::PATCH,
+            &format!("/api/v1/proxies/{pid}"),
+            &cookie,
+            Some(&csrf),
+            Some(json!({ "mcp_mode": "coordinated" })),
+        )
+        .await;
+        assert_eq!(
+            st_deny,
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            "body: {deny_resp}"
+        );
+        assert_eq!(deny_resp["error"]["code"].as_str(), Some("invalid_config"));
+
+        // 4. Enable Edge Bearer auth (disabling public passthrough), then switch to coordinated succeeds!
+        let (st_auth, _) = send(
+            &app,
+            Method::PUT,
+            &format!("/api/v1/proxies/{pid}/auth"),
+            &cookie,
+            Some(&csrf),
+            Some(json!({ "mode": "bearer", "applies_to": "all" })),
+        )
+        .await;
+        assert_eq!(st_auth, axum::http::StatusCode::OK);
+
+        let (st_ok, ok_resp) = send(
+            &app,
+            Method::PATCH,
+            &format!("/api/v1/proxies/{pid}"),
+            &cookie,
+            Some(&csrf),
+            Some(json!({ "mcp_mode": "coordinated" })),
+        )
+        .await;
+        assert_eq!(st_ok, axum::http::StatusCode::OK, "body: {ok_resp}");
+        assert_eq!(ok_resp["proxy"]["mcp_mode"].as_str(), Some("coordinated"));
+        assert_eq!(
+            ok_resp["proxy"]["allows_public_tunnel"].as_bool(),
+            Some(true)
+        );
+
+        // 5. Attempting to re-enable public passthrough while coordinated + public tunnel is rejected!
+        let (st_re_pass, re_pass_resp) = send(
+            &app,
+            Method::PUT,
+            &format!("/api/v1/proxies/{pid}/auth"),
+            &cookie,
+            Some(&csrf),
+            Some(json!({ "mode": "passthrough", "applies_to": "all" })),
+        )
+        .await;
+        assert_eq!(
+            st_re_pass,
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            "body: {re_pass_resp}"
+        );
+
+        // 6. Create scoped proxy token with gh:write
+        let (st_tok, tok_resp) = send(
+            &app,
+            Method::POST,
+            &format!("/api/v1/proxies/{pid}/tokens"),
+            &cookie,
+            Some(&csrf),
+            Some(json!({ "expires_in_days": 30, "scopes": ["gh:write"] })),
+        )
+        .await;
+        assert_eq!(st_tok, axum::http::StatusCode::CREATED, "body: {tok_resp}");
+        assert_eq!(tok_resp["token"]["scopes"], json!(["gh:write"]));
     }
 }

@@ -496,6 +496,7 @@ fn workspace_json(w: &ws_repo::Workspace) -> Value {
         "project_dir": w.project_dir,
         "host": w.host,
         "preferred_port": w.preferred_port,
+        "tool_list_mode": w.tool_list_mode,
     })
 }
 

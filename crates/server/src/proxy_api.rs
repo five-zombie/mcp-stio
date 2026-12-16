@@ -857,15 +857,61 @@ mod tests {
             .await
             .unwrap();
         let list_body = read_json(list_res).await;
-        let names: Vec<String> = list_body["result"]["tools"]
-            .as_array()
-            .unwrap()
+        let tools_arr = list_body["result"]["tools"].as_array().unwrap();
+        let names: Vec<String> = tools_arr
             .iter()
             .filter_map(|t| t["name"].as_str().map(|s| s.to_string()))
             .collect();
-        assert!(names.contains(&"alpha.search".to_string()));
-        assert!(names.contains(&"beta.search".to_string()));
-        assert!(names.contains(&"alpha.mutate".to_string()));
+        assert!(
+            names.contains(&"group.upstream".to_string()),
+            "expected group.upstream in grouped tools/list: {names:?}"
+        );
+        let upstream_actions: Vec<String> = tools_arr
+            .iter()
+            .find(|t| t["name"] == "group.upstream")
+            .unwrap()["inputSchema"]["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+            .collect();
+        assert!(upstream_actions.contains(&"alpha.search".to_string()));
+        assert!(upstream_actions.contains(&"beta.search".to_string()));
+        assert!(upstream_actions.contains(&"alpha.mutate".to_string()));
+
+        // Calling through `group.upstream` routes to the same canonical upstream tool + cache
+        let grp_call_res = mcp_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/mcp")
+                    .header("content-type", "application/json")
+                    .header("mcp-session-id", &sid)
+                    .body(Body::from(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 22,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "group.upstream",
+                                "arguments": {
+                                    "session_id": null,
+                                    "action": "alpha.search",
+                                    "arguments": { "q": "hello" }
+                                }
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let grp_cb = read_json(grp_call_res).await;
+        assert_eq!(grp_cb["result"]["from"], "up_a");
+        assert_eq!(grp_cb["result"]["auth_present"], true);
+        assert_eq!(grp_cb["result"]["api_key"], "[REDACTED]");
 
         // 5. Call `alpha.search` twice → the second call hits the read-only cache + the secret is redacted
         for req_id in [3, 4] {

@@ -37,6 +37,7 @@ pub struct Workspace {
     pub cors_json: String,
     pub require_plan_approval: bool,
     pub knowledge_dir: String,
+    pub tool_list_mode: String,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -87,6 +88,7 @@ pub struct WorkspacePatch {
     pub ignored_paths_json: Option<String>,
     pub require_plan_approval: Option<bool>,
     pub knowledge_dir: Option<String>,
+    pub tool_list_mode: Option<String>,
 }
 
 /// Workspace config export representation — WITHOUT tokens/secrets (workspaces.md).
@@ -109,6 +111,7 @@ pub struct WorkspaceExport {
     pub require_headers_json: String,
     pub cors_json: String,
     pub knowledge_dir: String,
+    pub tool_list_mode: String,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -121,6 +124,7 @@ pub enum WorkspaceError {
     InsecureAuthNone,
     InvalidSymbolSource,
     InvalidKnowledgeDir,
+    InvalidToolListMode,
     InvalidJson,
     DuplicateSlug,
     NotFound,
@@ -162,6 +166,9 @@ impl std::fmt::Display for WorkspaceError {
                     "knowledge_dir must be a safe relative subfolder (default '.knowledges', dot-prefixed recommended e.g. '.specs') and cannot be root, absolute, or a reserved directory (.git, .github, .vscode, .idea, .venv, node_modules, target, .knl-data)"
                 )
             }
+            WorkspaceError::InvalidToolListMode => {
+                write!(f, "tool_list_mode must be grouped or flat")
+            }
             WorkspaceError::InvalidJson => write!(f, "config JSON format is not valid"),
             WorkspaceError::DuplicateSlug => write!(f, "workspace slug is already in use"),
             WorkspaceError::NotFound => write!(f, "workspace not found"),
@@ -183,6 +190,7 @@ fn map_ws_err(e: rusqlite::Error) -> WorkspaceError {
 
 pub const MIN_WORKSPACE_TITLE_LEN: usize = 5;
 pub const DEFAULT_KNOWLEDGE_DIR: &str = ".knowledges";
+pub const DEFAULT_TOOL_LIST_MODE: &str = "grouped";
 
 const FORBIDDEN_KNOWLEDGE_ROOT_SEGMENTS: &[&str] = &[
     ".git",
@@ -347,6 +355,10 @@ pub fn valid_symbol_source(s: &str) -> bool {
     matches!(s, "auto" | "knl-view" | "lsp" | "treesitter")
 }
 
+pub fn valid_tool_list_mode(mode: &str) -> bool {
+    matches!(mode, "grouped" | "flat")
+}
+
 /// Resolve the effective MCP server display name for a workspace.
 /// Uses the full workspace `title` when `mcp_name` is empty or still holds the
 /// legacy auto-generated `mcp-studio-{slug}` prefix.
@@ -378,6 +390,7 @@ const SELECT_JOIN: &str =
     COALESCE(p.require_headers_json, '[]'),
     COALESCE(p.cors_json, '{\"mode\":\"auto\"}'),
     w.require_plan_approval, COALESCE(NULLIF(w.knowledge_dir, ''), '.knowledges'),
+    COALESCE(NULLIF(w.tool_list_mode, ''), 'grouped'),
     w.created_at, w.updated_at
   FROM workspaces w
   LEFT JOIN workspace_http_policy p ON p.workspace_id = w.id";
@@ -405,8 +418,9 @@ fn row_to_workspace(r: &rusqlite::Row<'_>) -> rusqlite::Result<Workspace> {
         cors_json: r.get(18)?,
         require_plan_approval: r.get::<_, i64>(19)? != 0,
         knowledge_dir: r.get(20)?,
-        created_at: r.get(21)?,
-        updated_at: r.get(22)?,
+        tool_list_mode: r.get(21)?,
+        created_at: r.get(22)?,
+        updated_at: r.get(23)?,
     })
 }
 
@@ -717,6 +731,16 @@ pub fn update(
         Some(raw) => normalize_knowledge_dir(raw)?,
         None => existing.knowledge_dir,
     };
+    let tool_list_mode = match &patch.tool_list_mode {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if !valid_tool_list_mode(trimmed) {
+                return Err(WorkspaceError::InvalidToolListMode);
+            }
+            trimmed.to_string()
+        }
+        None => existing.tool_list_mode,
+    };
 
     conn.execute_batch("BEGIN IMMEDIATE;").map_err(map_ws_err)?;
     let res = (|| -> Result<(), WorkspaceError> {
@@ -726,7 +750,7 @@ pub fn update(
                     mcp_name = ?7, mcp_version = ?8, mcp_instructions = ?9,
                     enabled = ?10, auto_start = ?11, maintenance = ?12,
                     symbol_source = ?13, require_plan_approval = ?14,
-                    knowledge_dir = ?15, updated_at = ?16
+                    knowledge_dir = ?15, tool_list_mode = ?16, updated_at = ?17
               WHERE id = ?1",
             params![
                 id,
@@ -744,6 +768,7 @@ pub fn update(
                 symbol_source,
                 i64::from(require_plan_approval),
                 knowledge_dir,
+                tool_list_mode,
                 now,
             ],
         )
@@ -1456,6 +1481,8 @@ pub struct PortableWorkspaceBundle {
     pub require_plan_approval: bool,
     #[serde(default = "default_portable_knowledge_dir")]
     pub knowledge_dir: String,
+    #[serde(default = "default_portable_tool_list_mode")]
+    pub tool_list_mode: String,
     #[serde(default)]
     pub ignored_paths: Vec<String>,
     #[serde(default = "default_portable_cors")]
@@ -1484,6 +1511,9 @@ fn default_portable_symbol_source() -> String {
 }
 fn default_portable_knowledge_dir() -> String {
     DEFAULT_KNOWLEDGE_DIR.to_string()
+}
+fn default_portable_tool_list_mode() -> String {
+    DEFAULT_TOOL_LIST_MODE.to_string()
 }
 fn default_portable_cors() -> serde_json::Value {
     serde_json::json!({ "mode": "auto" })
@@ -1525,6 +1555,7 @@ pub fn export_portable_bundle(
         symbol_source: ws.symbol_source,
         require_plan_approval: ws.require_plan_approval,
         knowledge_dir: ws.knowledge_dir,
+        tool_list_mode: ws.tool_list_mode,
         ignored_paths,
         cors,
         response_headers,
@@ -1550,9 +1581,17 @@ pub fn apply_portable_bundle_policies(
         .unwrap_or_else(|_| DEFAULT_POLICY_DSL_JSON.into());
 
     let kdir = normalize_knowledge_dir(&bundle.knowledge_dir)?;
+    let tlm = bundle.tool_list_mode.trim();
+    let tlm = if tlm.is_empty() {
+        DEFAULT_TOOL_LIST_MODE
+    } else if valid_tool_list_mode(tlm) {
+        tlm
+    } else {
+        return Err(WorkspaceError::InvalidToolListMode);
+    };
     conn.execute(
-        "UPDATE workspaces SET require_plan_approval = ?2, knowledge_dir = ?3, updated_at = ?4 WHERE id = ?1",
-        params![workspace_id, i64::from(bundle.require_plan_approval), kdir, now],
+        "UPDATE workspaces SET require_plan_approval = ?2, knowledge_dir = ?3, tool_list_mode = ?4, updated_at = ?5 WHERE id = ?1",
+        params![workspace_id, i64::from(bundle.require_plan_approval), kdir, tlm, now],
     )
     .map_err(|e| WorkspaceError::Db(map(e).to_string()))?;
 
@@ -1633,12 +1672,15 @@ pub fn clone_workspace(
     };
 
     let created = create(conn, &spec, now)?;
-    if src.knowledge_dir != DEFAULT_KNOWLEDGE_DIR {
-        let _updated_kdir = update(
+    if src.knowledge_dir != DEFAULT_KNOWLEDGE_DIR || src.tool_list_mode != DEFAULT_TOOL_LIST_MODE {
+        let _updated_ws = update(
             conn,
             &created.id,
             &WorkspacePatch {
-                knowledge_dir: Some(src.knowledge_dir.clone()),
+                knowledge_dir: (src.knowledge_dir != DEFAULT_KNOWLEDGE_DIR)
+                    .then(|| src.knowledge_dir.clone()),
+                tool_list_mode: (src.tool_list_mode != DEFAULT_TOOL_LIST_MODE)
+                    .then(|| src.tool_list_mode.clone()),
                 ..Default::default()
             },
             now,
@@ -1682,6 +1724,7 @@ pub fn export_config(ws: &Workspace) -> WorkspaceExport {
         require_headers_json: ws.require_headers_json.clone(),
         cors_json: ws.cors_json.clone(),
         knowledge_dir: ws.knowledge_dir.clone(),
+        tool_list_mode: ws.tool_list_mode.clone(),
     }
 }
 
@@ -2105,6 +2148,50 @@ mod tests {
             ssg_cnt, 0,
             "single session grants must be deleted with workspace"
         );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn tool_list_mode_defaults_validates_clones_and_exports() {
+        let (dir, c) = conn();
+        let ws = create(&c, &sample_spec("tlm-ws", "/tmp/tlm"), 100).unwrap();
+        assert_eq!(ws.tool_list_mode, DEFAULT_TOOL_LIST_MODE);
+
+        let err = update(
+            &c,
+            &ws.id,
+            &WorkspacePatch {
+                tool_list_mode: Some("invalid".into()),
+                ..Default::default()
+            },
+            101,
+        )
+        .unwrap_err();
+        assert_eq!(err, WorkspaceError::InvalidToolListMode);
+
+        let ws_flat = update(
+            &c,
+            &ws.id,
+            &WorkspacePatch {
+                tool_list_mode: Some("flat".into()),
+                ..Default::default()
+            },
+            102,
+        )
+        .unwrap();
+        assert_eq!(ws_flat.tool_list_mode, "flat");
+        assert_eq!(export_config(&ws_flat).tool_list_mode, "flat");
+
+        let cloned = clone_workspace(&c, &ws.id, Some("tlm-ws-copy"), None, 103).unwrap();
+        assert_eq!(cloned.tool_list_mode, "flat");
+
+        let bundle = export_portable_bundle(&c, &ws.id).unwrap();
+        assert_eq!(bundle.tool_list_mode, "flat");
+        let target = create(&c, &sample_spec("tlm-target", "/tmp/tlm2"), 104).unwrap();
+        assert_eq!(target.tool_list_mode, "grouped");
+        apply_portable_bundle_policies(&c, &target.id, &bundle, 105).unwrap();
+        assert_eq!(get(&c, &target.id).unwrap().unwrap().tool_list_mode, "flat");
 
         std::fs::remove_dir_all(&dir).ok();
     }

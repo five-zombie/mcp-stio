@@ -31,6 +31,12 @@ pub const PROMPTS: &[PromptSpec] = &[
         description: "Complete step-by-step skill covering session handshake, role detection (Lead Planner vs Worker), when to wait vs start, <knowledge_dir>/ docs, Plan/Ticket creation, and safe AST coding.",
         body: "# MCP Studio End-to-End Agent Workflow & Coding Skill\n\n\
 Follow this exact sequence every time you connect to an MCP Studio workspace:\n\n\
+## Tool Invocation Format (Grouped Mode & `tools.schema`)\n\
+- By default (`tool_list_mode = \"grouped\"`), `tools/list` publishes **10 domain group tools** (`group.workflow`, `group.plans`, `group.tickets`, `group.files`, `group.editor`, `group.symbols`, `group.knowledge`, `group.jobs`, `group.git`, `group.github`) plus standalone `batch.exec`, `tools.schema`, and conditional `group.upstream`.\n\
+- Invoke any tool through its owning group using `action` (canonical tool name) + `arguments` + `session_id`:\n\
+  `{\"name\": \"group.workflow\", \"arguments\": {\"session_id\": null, \"action\": \"workflow.status\", \"arguments\": {}}}`\n\
+- Need exact field names or enums before calling? Call `tools.schema` on demand with `{\"session_id\": \"<uuid>\", \"tool\": \"ticket.create\"}` or `{\"session_id\": \"<uuid>\", \"group\": \"editor\"}`.\n\
+- Direct canonical calls and `batch.exec` `steps[].name` continue to use canonical tool names (never nest `group.*` inside `group.*` or `batch.exec`).\n\n\
 ## Phase 1 — Handshake & Role Orientation (Mandatory First Step)\n\
 1. **Claim/reuse your session:** Pass `\"session_id\": null` ONLY on your very first `tools/call`. Save the returned `session_id` UUID and pass that exact UUID on every subsequent tool call. Optionally call `session.alias` (e.g. `{\"alias\": \"Planner\"}` or `{\"alias\": \"Coder-1\"}`) so the operator sees your name in the Dashboard.\n\
 2. **Call `workflow.status` immediately:** Inspect `session_role`, `current_stage`, `tickets.ready_to_claim`, and `next_recommended_action`.\n\
@@ -81,7 +87,8 @@ Coding starts ONLY after `ticket.claim` succeeds for your `session_id`:\n\
 ## 1. Prerequisites\n\
 1. Your session MUST have `ticket.create` delegation enabled in Dashboard -> Workspace -> **Connected Sessions** (`session_role.can_manage_tickets == true`).\n\
 2. Relevant specification documents MUST already exist under `<knowledge_dir>/` (check with `workflow.status` or `knowledge.list`).\n\n\
-## 2. When to Use `plan.create` vs `ticket.create`\n\
+## 2. When to Use `plan.create` vs `ticket.create` (via `group.plans` / `group.tickets`)\n\
+- In grouped mode, call `plan.*` via `group.plans` and `ticket.*` via `group.tickets` (`{\"session_id\": \"<uuid>\", \"action\": \"ticket.create\", \"arguments\": {...}}`). Call `tools.schema({\"group\": \"tickets\"})` if you need exact parameter schemas.\n\\
 - **2 or more tickets / sprint / milestone / dependent tasks:** Use `plan.create` -> `plan.validate` -> `plan.promote`.\n\
 - **1 isolated bugfix or cleanup on an already-documented feature:** Use `ticket.create` directly.\n\
 - **If `tickets.ready_to_claim` already has matching open tickets:** Do NOT create duplicates — call `ticket.claim` instead.\n\n\
@@ -108,8 +115,8 @@ Coding starts ONLY after `ticket.claim` succeeds for your `session_id`:\n\
 ## 4. Worker Bug Requests (`ticket.request`) & Lead Review (`D40`)\n\
 - Workers without `ticket_create_delegated` may file bugfixes via `ticket.request` (`reason`, `knowledge_refs`, `files`, optional `evidence`/`blocked_ticket_id`, `urgency: \"normal\" | \"emergency\"`).\n\
 - `normal` requests have no per-session cap and wait for Lead review (`ticket.approve_request` / `ticket.reject_request`).\n\
-- `emergency` requests are capped at **5 active per `created_by_session_id`** and auto-escalate to `emergency` after **1 minute (`60_000 ms`)** if unreviewed.\n\
-- Approved creator-owned and `emergency` tickets must be completed by `created_by_session_id` unless Lead calls `ticket.release_ownership`.\n",
+- `emergency` requests are capped at **5 active per `created_by_session_id`** and auto-escalate to `emergency` after **3 minutes (`180_000 ms`)** if unreviewed (calling `ticket.review_request` moves it to `under_review` and stops the timer while evaluating).\n\
+- `ticket.approve_request` handles `requested`, `under_review`, and `emergency` tickets; creator-owned and `emergency` tickets stay bound to `created_by_session_id` unless `open_to_others=true` or Lead calls `ticket.release_ownership`.\n",
     },
     PromptSpec {
         name: "mcp-studio-coding-loop",
@@ -120,6 +127,7 @@ Coding starts ONLY after `ticket.claim` succeeds for your `session_id`:\n\
 - **FORBIDDEN before `ticket.claim`:** You may read files/symbols (`symbol.list`, `symbol.find`, `symbol.references`, `knowledge.read`) at any time, but you CANNOT open buffers or mutate code until you have claimed a ticket (`ticket.claim`).\n\
 - **ALLOWED immediately after `ticket.claim`:** Once a ticket is claimed by your `session_id` (state `claimed`, `in_progress`, or `unfinished`), coding is unlocked for the exact `files` / `symbol` entries declared in that ticket's manifest.\n\n\
 ## 2. Step-by-Step Coding Loop\n\
+- In grouped mode, invoke `ticket.*` through `group.tickets`, `buffer.*`/`virtual.merge` through `group.editor`, and `symbol.*` through `group.symbols` (`{\"session_id\": \"<uuid>\", \"action\": \"<tool>\", \"arguments\": {...}}`). Use `tools.schema` to inspect exact fields on demand.\n\\
 1. `ticket.claim` -> claims the ticket and eagerly locks its manifest `files`/`symbol`s.\n\
 2. `ticket.update` (`state: \"in_progress\"`) -> signals to the Dashboard and other agents that active coding has started.\n\
 3. `buffer.open` (`ticket_id`, `path`, optional `expires_in_ms`) -> opens an isolated RAM+journal virtual buffer (default 10 min, max 30 min / `1800000` ms); active tool calls automatically renew your lease.\n\
@@ -521,6 +529,24 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
             &[],
         ),
         "profile.mark_audit_done" => schema_with(session_prop, vec![], &[]),
+        "profile.defer_audit" => schema_with(
+            session_prop,
+            vec![
+                (
+                    "defer_for_changes",
+                    i("Number of additional changes to defer audit_due for (1..=25, default 5)."),
+                ),
+                (
+                    "reason",
+                    s("Lead-acknowledged reason for deferring (e.g. 'active fix wave')."),
+                ),
+                (
+                    "clear",
+                    b("If true, clear any active audit deferral immediately (default false)."),
+                ),
+            ],
+            &[],
+        ),
         "plan.create" => schema_with(
             session_prop,
             vec![
@@ -712,10 +738,31 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
             ],
             &["title", "reason", "files", "knowledge_refs"],
         ),
+        "ticket.review_request" => schema_with(
+            session_prop,
+            vec![
+                (
+                    "ticket_id",
+                    s(
+                        "ID of the 'requested' ticket to mark 'under_review' (or 'under_review' ticket when resume=true).",
+                    ),
+                ),
+                (
+                    "resume",
+                    b(
+                        "If true, return 'under_review' back to 'requested' and resume the remaining escalation timer (default false).",
+                    ),
+                ),
+            ],
+            &["ticket_id"],
+        ),
         "ticket.approve_request" => schema_with(
             session_prop,
             vec![
-                ("ticket_id", s("ID of the 'requested' ticket to approve.")),
+                (
+                    "ticket_id",
+                    s("ID of the 'requested', 'under_review', or 'emergency' ticket to approve."),
+                ),
                 (
                     "open_to_others",
                     json!({ "type": "boolean", "default": false, "description": "If true, clears created_by_session_id so any worker can claim; if false, keeps ownership bound to the creator session." }),
@@ -734,10 +781,19 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
         "ticket.reject_request" => schema_with(
             session_prop,
             vec![
-                ("ticket_id", s("ID of the 'requested' ticket to reject.")),
+                (
+                    "ticket_id",
+                    s("ID of the 'requested' or 'under_review' ticket to reject."),
+                ),
                 (
                     "reason",
                     s("REQUIRED explanation for rejecting the request."),
+                ),
+                (
+                    "duplicate_of_ticket_id",
+                    s(
+                        "Optional completed ticket ID when rejecting as duplicate_resolved (verified against applied provenance on disk).",
+                    ),
                 ),
             ],
             &["ticket_id", "reason"],
@@ -748,12 +804,41 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
                 (
                     "ticket_id",
                     s(
-                        "ID of the requested/emergency/creator-locked ticket to open to all workers.",
+                        "ID of the requested/under_review/emergency/creator-locked ticket to open to all workers.",
                     ),
                 ),
                 (
                     "reason",
                     s("Optional reason for releasing creator ownership."),
+                ),
+            ],
+            &["ticket_id"],
+        ),
+        "ticket.extend_claim" => schema_with(
+            session_prop,
+            vec![
+                (
+                    "ticket_id",
+                    s("ID of the held or active claimed/in_progress ticket to extend."),
+                ),
+                (
+                    "extend_ms",
+                    i(
+                        "Additional time in milliseconds (1..=600000, default 600000 = 10 minutes). Workers may extend once per claim.",
+                    ),
+                ),
+            ],
+            &["ticket_id"],
+        ),
+        "ticket.set_priority" => schema_with(
+            session_prop,
+            vec![
+                ("ticket_id", s("ID of the open/unclaimed ticket to steer.")),
+                (
+                    "priority_session_id",
+                    s(
+                        "Target worker session UUID to prioritize (omit or pass empty string to clear).",
+                    ),
                 ),
             ],
             &["ticket_id"],
@@ -813,17 +898,17 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
                 (
                     "run_check",
                     b(
-                        "Run workspace compiler/linter check (cargo, tsc, or ruff) and return structured diagnostics mapped to (file, line, symbol).",
+                        "Run workspace compiler/linter check (cargo, tsc, ruff, or go) and return structured diagnostics mapped to (file, line, symbol).",
                     ),
                 ),
                 (
                     "checker",
-                    json!({ "type": "string", "enum": ["auto", "cargo", "tsc", "ruff"], "description": "Optional checker tool override." }),
+                    json!({ "type": "string", "enum": ["auto", "cargo", "tsc", "ruff", "go"], "description": "Optional checker tool override ('auto' detects Cargo.toml, tsconfig.json, pyproject.toml/ruff.toml, or go.mod)." }),
                 ),
                 (
                     "raw_output",
                     s(
-                        "Optional raw compiler/linter output (cargo JSON, tsc text, or ruff JSON) to parse into structured diagnostics without spawning a subprocess.",
+                        "Optional raw compiler/linter output (cargo JSON, tsc text, ruff JSON, or go build/vet text) to parse into structured diagnostics without spawning a subprocess.",
                     ),
                 ),
                 (
@@ -839,6 +924,22 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
                 (
                     "max_diagnostics",
                     json!({ "type": "integer", "minimum": 1, "maximum": 200, "description": "Maximum structured diagnostics returned (default 50)." }),
+                ),
+                (
+                    "run_tests",
+                    b(
+                        "When true with the Go checker (and zero build errors), runs `go test ./...` as a background job (job.start/job.wait) subject to workspace job command policy.",
+                    ),
+                ),
+                (
+                    "wait_for_tests",
+                    b(
+                        "When true (default when run_tests=true), waits up to max_wait_ms for the background `go test ./...` job and returns its snapshot; set false to return job_id immediately.",
+                    ),
+                ),
+                (
+                    "max_wait_ms",
+                    json!({ "type": "integer", "minimum": 100, "maximum": 120000, "description": "Maximum milliseconds to wait when run_tests=true and wait_for_tests=true (default 15000)." }),
                 ),
             ],
             &[],
@@ -1055,15 +1156,29 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
                 ("ticket_id", s("Claimed ticket ID.")),
                 ("path", s("Open virtual buffer file path.")),
                 (
+                    "mode",
+                    json!({
+                        "type": "string",
+                        "enum": ["range", "snippet", "replace"],
+                        "description": "Patch mode: 'range' (byte offsets start..end), 'snippet' (exact target anchor), or 'replace' (explicit whole-file replacement). Omitting mode, target, start, and end defaults to whole-file replacement."
+                    }),
+                ),
+                (
                     "start",
                     i(
-                        "0-based UTF-8 byte start offset in the current buffer (required unless 'target' snippet is provided).",
+                        "0-based UTF-8 byte start offset in the current buffer (required for mode='range').",
                     ),
                 ),
                 (
                     "end",
                     i(
-                        "0-based UTF-8 byte end offset in the current buffer (required unless 'target' snippet is provided).",
+                        "0-based UTF-8 byte end offset in the current buffer (required for mode='range'). On non-empty update buffers, start=0 and end=0 is rejected unless allow_prepend=true.",
+                    ),
+                ),
+                (
+                    "allow_prepend",
+                    b(
+                        "Explicit confirmation flag required to insert at start=0, end=0 on a non-empty update buffer (default false; use mode='replace' to replace the entire file).",
                     ),
                 ),
                 (
@@ -1100,10 +1215,15 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
             session_prop,
             vec![
                 ("ticket_id", s("Claimed ticket ID.")),
-                ("path", s("Open virtual buffer file path.")),
+                (
+                    "path",
+                    s(
+                        "Optional open virtual buffer file path to discard individually (omit to discard all open buffers for the ticket).",
+                    ),
+                ),
                 ("branch", s("Optional CoW branch name.")),
             ],
-            &["ticket_id", "path"],
+            &["ticket_id"],
         ),
         "buffer.commit" => schema_with(
             session_prop,
@@ -1127,7 +1247,13 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
                 (
                     "check_diagnostics",
                     b(
-                        "When true, runs warm LSP overlay diagnostics before publish and rejects new compiler errors.",
+                        "When true, runs warm LSP overlay diagnostics before publish and rejects new compiler errors. Controls LSP/checker diagnostics only; does not bypass syntax preflight.",
+                    ),
+                ),
+                (
+                    "skip_syntax_preflight",
+                    b(
+                        "When true, explicitly bypasses the tree-sitter syntax preflight gate before publish (independent of check_diagnostics; default false).",
                     ),
                 ),
             ],
@@ -1412,7 +1538,7 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
                             "type": "object",
                             "properties": {
                                 "id": s("Optional step identifier referenced by later steps as $step.<id>.<field_path>."),
-                                "name": s("MCP tool name to invoke."),
+                                "name": s("Canonical MCP tool name to invoke (group.* facades are not allowed inside batch.exec)."),
                                 "when": json!({
                                     "type": "object",
                                     "description": "Optional conditional predicate ({ ref, eq, ne, gt, gte, lt, lte, contains, regex, in, exists, truthy, all, any, not }). Skips step when false."
@@ -1443,6 +1569,24 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
                 ),
             ],
             &["steps"],
+        ),
+        "tools.schema" => schema_with(
+            session_prop,
+            vec![
+                (
+                    "group",
+                    s(
+                        "Group whose callable tools to describe (e.g. 'group.editor' or 'editor'). Mutually exclusive with 'tool'.",
+                    ),
+                ),
+                (
+                    "tool",
+                    s(
+                        "Single canonical tool name to describe (e.g. 'ticket.create'). Mutually exclusive with 'group'.",
+                    ),
+                ),
+            ],
+            &[],
         ),
         "memory.list" => schema_with(
             session_prop,
@@ -1601,6 +1745,23 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
             vec![("job_id", s("Background job ID returned by job.start."))],
             &["job_id"],
         ),
+        "job.log" => schema_with(
+            session_prop,
+            vec![
+                ("job_id", s("Background job ID returned by job.start.")),
+                (
+                    "offset",
+                    i(
+                        "Byte cursor offset to read from (default 0; pass next_offset from previous page).",
+                    ),
+                ),
+                (
+                    "limit",
+                    i("Maximum bytes to return in this page (1..=262144, default 32768)."),
+                ),
+            ],
+            &["job_id"],
+        ),
         "job.wait" => schema_with(
             session_prop,
             vec![
@@ -1623,12 +1784,20 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
         "cmd.list" => schema_with(session_prop, vec![], &[]),
         "cmd.status" => schema_with(
             session_prop,
-            vec![(
-                "alias",
-                s(
-                    "Registered workspace command alias configured in the Dashboard (e.g. 'dev', 'air', 'build').",
+            vec![
+                (
+                    "alias",
+                    s(
+                        "Registered workspace command alias configured in the Dashboard (e.g. 'dev', 'air', 'build').",
+                    ),
                 ),
-            )],
+                (
+                    "ticket_id",
+                    s(
+                        "Optional ticket ID to associate completed verification evidence with when polling status.",
+                    ),
+                ),
+            ],
             &["alias"],
         ),
         "cmd.exec" => schema_with(
@@ -1638,6 +1807,12 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
                     "alias",
                     s(
                         "Registered workspace command alias configured in the Dashboard (e.g. 'dev', 'air', 'build').",
+                    ),
+                ),
+                (
+                    "ticket_id",
+                    s(
+                        "Optional ticket ID to bind verification evidence to (defaults to your active in_progress ticket in this workspace).",
                     ),
                 ),
                 (
@@ -1778,6 +1953,44 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
                 ("body", s("Comment text.")),
             ],
             &["number", "body"],
+        ),
+        "agent_support.create_issue" => schema_with(
+            session_prop,
+            vec![
+                (
+                    "agent_name",
+                    s("Name of the reporting AI agent (e.g. 'Antigravity'; max 100 chars)."),
+                ),
+                (
+                    "agent_model",
+                    s(
+                        "Model identifier of the reporting AI agent (e.g. 'Gemini 4 Neon'; max 120 chars).",
+                    ),
+                ),
+                (
+                    "repo",
+                    s(
+                        "Optional target GitHub repository in 'owner/repo' format (defaults to active workspace 'git remote get-url origin'); must match configured allowed_repos.",
+                    ),
+                ),
+                (
+                    "title",
+                    s("Concise single-line issue title (max 256 chars)."),
+                ),
+                (
+                    "body",
+                    s(
+                        "Markdown issue description (max 32 KiB); structured agent attribution metadata is appended automatically.",
+                    ),
+                ),
+                (
+                    "labels",
+                    str_arr(
+                        "Optional list of GitHub issue labels merged with configured default_labels.",
+                    ),
+                ),
+            ],
+            &["agent_name", "agent_model", "title", "body"],
         ),
         _ => schema_with(session_prop, vec![], &[]),
     }

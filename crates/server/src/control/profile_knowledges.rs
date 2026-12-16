@@ -231,7 +231,7 @@ pub(super) async fn ws_profile_get(
 ) -> Result<Response, ApiError> {
     let now = now_ms();
     let (_, _auth) = session_from(&state, &headers, now)?;
-    let (ws, user_profile, changes_since_audit, profiling_skipped) = {
+    let (ws, user_profile, changes_since_audit, deferral, profiling_skipped) = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
         let ws = mcp_studio_storage::workspaces::get(conn.conn(), &id)
             .map_err(|_| {
@@ -249,9 +249,11 @@ pub(super) async fn ws_profile_get(
             .flatten();
         let changes =
             mcp_studio_storage::profile::get_workspace_audit_changes(conn.conn(), &id).unwrap_or(0);
+        let deferral = mcp_studio_storage::profile::get_workspace_audit_deferral(conn.conn(), &id)
+            .unwrap_or_default();
         let skipped = mcp_studio_storage::profile::is_workspace_profiling_skipped(conn.conn(), &id)
             .unwrap_or(false);
-        (ws, user_profile, changes, skipped)
+        (ws, user_profile, changes, deferral, skipped)
     };
     let project_mode = if !ws.project_dir.trim().is_empty()
         && crate::knowledges::is_brownfield_project_in(
@@ -272,9 +274,12 @@ pub(super) async fn ws_profile_get(
         .ok()
         .flatten()
     };
-    let audit_due = project_profile
-        .as_ref()
-        .is_some_and(|p| p.audit_cadence.is_due(changes_since_audit, p.audit_every_n));
+    let audit_deferred = deferral.is_active(changes_since_audit);
+    let audit_due = mcp_studio_core::profile::is_audit_due(
+        project_profile.as_ref(),
+        changes_since_audit,
+        deferral.deferred_until_changes,
+    );
     let compact_digest = mcp_studio_core::profile::build_compact_constitution_digest(
         user_profile.as_ref(),
         project_profile.as_ref(),
@@ -301,6 +306,9 @@ pub(super) async fn ws_profile_get(
             "compact_digest": compact_digest,
             "changes_since_audit": changes_since_audit,
             "audit_due": audit_due,
+            "audit_deferred": audit_deferred,
+            "audit_deferred_until_changes": deferral.deferred_until_changes,
+            "audit_deferred_reason": deferral.reason,
             "recommended_audit_skills": recommended,
         }
     }))

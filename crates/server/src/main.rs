@@ -443,7 +443,7 @@ async fn run(cfg: config::Config, env: EnvLookup) {
                                 "workspace_id": ws_id,
                                 "ticket_id": tid,
                                 "created_by_session_id": creator_sid,
-                                "reason": "lead_review_timeout_60s",
+                                "reason": "lead_review_timeout_180s",
                                 "escalated_at": now,
                             })
                             .to_string();

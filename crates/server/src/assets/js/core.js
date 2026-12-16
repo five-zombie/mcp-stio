@@ -709,7 +709,7 @@ async function applyHashRoute() {
   }
   if (h === "#settings") {
     navigate("settings", false);
-    await Promise.all([refreshSessions(), refreshSettings(), refreshMfaStatus(), loadGlobalCfSettings()]);
+    await Promise.all([refreshSessions(), refreshSettings(), refreshMfaStatus(), loadGlobalCfSettings(), loadAgentSupportSettings()]);
     return;
   }
   navigate("workspaces", false);
@@ -784,6 +784,7 @@ async function loadDashboard() {
     refreshMfaStatus(),
     refreshSettings(),
     loadGlobalCfSettings(),
+    loadAgentSupportSettings(),
     refreshAudit(),
   ]);
   startLiveStream();

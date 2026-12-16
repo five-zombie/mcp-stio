@@ -44,7 +44,14 @@ pub enum StitchError {
         len: usize,
     },
     /// Two edits touch the same bytes (different units but overlapping).
-    Overlap { first: String, second: String },
+    Overlap {
+        first: String,
+        first_start: usize,
+        first_end: usize,
+        second: String,
+        second_start: usize,
+        second_end: usize,
+    },
     /// Offset shift result was negative (should not happen; guarded explicitly).
     RebaseUnderflow { block: String },
 }
@@ -64,10 +71,17 @@ impl fmt::Display for StitchError {
                 f,
                 "unit '{block}' range [{start},{end}) is outside trunk contents ({len} bytes)"
             ),
-            StitchError::Overlap { first, second } => {
+            StitchError::Overlap {
+                first,
+                first_start,
+                first_end,
+                second,
+                second_start,
+                second_end,
+            } => {
                 write!(
                     f,
-                    "edits for units '{first}' and '{second}' overlap in bytes"
+                    "edits for units '{first}' [{first_start}..{first_end}) and '{second}' [{second_start}..{second_end}) overlap in bytes"
                 )
             }
             StitchError::RebaseUnderflow { block } => {
@@ -83,10 +97,15 @@ impl std::error::Error for StitchError {}
 /// must not overlap.
 pub fn apply_edits(base: &[u8], edits: &[BlockEdit]) -> Result<Vec<u8>, StitchError> {
     let mut sorted: Vec<&BlockEdit> = edits.iter().collect();
-    sorted.sort_by_key(|a| (a.start, a.end));
+    sorted.sort_by(|a, b| {
+        (a.start, a.end, a.block.as_str()).cmp(&(b.start, b.end, b.block.as_str()))
+    });
 
+    let mut prev_start = 0usize;
     let mut prev_end = 0usize;
     let mut prev_block: Option<&str> = None;
+    let mut added_bytes = 0usize;
+    let mut removed_bytes = 0usize;
     for e in &sorted {
         if e.start > e.end || e.end > base.len() {
             return Err(StitchError::OutOfRange {
@@ -99,14 +118,25 @@ pub fn apply_edits(base: &[u8], edits: &[BlockEdit]) -> Result<Vec<u8>, StitchEr
         if e.start < prev_end {
             return Err(StitchError::Overlap {
                 first: prev_block.unwrap_or_default().to_string(),
+                first_start: prev_start,
+                first_end: prev_end,
                 second: e.block.clone(),
+                second_start: e.start,
+                second_end: e.end,
             });
         }
+        prev_start = e.start;
         prev_end = e.end;
         prev_block = Some(e.block.as_str());
+        added_bytes = added_bytes.saturating_add(e.replacement.len());
+        removed_bytes = removed_bytes.saturating_add(e.end - e.start);
     }
 
-    let mut out = Vec::with_capacity(base.len());
+    let capacity = base
+        .len()
+        .saturating_sub(removed_bytes)
+        .saturating_add(added_bytes);
+    let mut out = Vec::with_capacity(capacity);
     let mut pos = 0usize;
     for e in &sorted {
         out.extend_from_slice(&base[pos..e.start]);
@@ -177,7 +207,11 @@ pub fn stitch(
             } else {
                 return Err(StitchError::Overlap {
                     first: c.block.clone(),
+                    first_start: c.start,
+                    first_end: c.end,
                     second: p.block.clone(),
+                    second_start: p.start,
+                    second_end: p.end,
                 });
             }
         }
@@ -296,6 +330,283 @@ pub fn stitch_semantic(
     }
 
     stitch(base, &merged_committed, &remaining_pending)
+}
+
+/// Unified pure deterministic stitching entrypoint shared by `buffer.preview` and
+/// `buffer.commit` (`I2-A.1`).
+///
+/// Sorts units by byte offset, rejects overlapping units with explicit conflicting byte ranges,
+/// merges compatible semantic import/re-export blocks when `lang` is known, and guarantees
+/// bit-for-bit identical output between preview and commit.
+pub fn stitch_buffer(
+    base: &[u8],
+    committed: &[BlockEdit],
+    pending: &[BlockEdit],
+    lang: Option<AstLanguage>,
+) -> Result<Vec<u8>, StitchError> {
+    match lang {
+        Some(l) => stitch_semantic(base, committed, pending, l),
+        None => stitch(base, committed, pending),
+    }
+}
+
+/// Compose a sequential patch `[current_start, current_end) -> replacement` expressed against
+/// the current stitched buffer (`apply_edits(base, existing)`) into a canonical sorted, disjoint
+/// list of base-relative [`BlockEdit`]s for the same ticket (`I2-A.1`).
+///
+/// Invariant: `apply_edits(base, &compose_live_edit(...)?)` is byte-for-byte identical to
+/// splicing `replacement` at `[current_start, current_end)` of `apply_edits(base, existing)`.
+pub fn compose_live_edit(
+    base: &[u8],
+    existing: &[BlockEdit],
+    current_start: usize,
+    current_end: usize,
+    replacement: &str,
+    ticket_id: &str,
+    block_hint: &str,
+) -> Result<Vec<BlockEdit>, StitchError> {
+    let mut sorted: Vec<BlockEdit> = existing.to_vec();
+    sorted.sort_by(|a, b| {
+        (a.start, a.end, a.block.as_str()).cmp(&(b.start, b.end, b.block.as_str()))
+    });
+
+    let mut prev_start = 0usize;
+    let mut prev_end = 0usize;
+    let mut prev_block: Option<&str> = None;
+    let mut spans: Vec<(usize, usize, i128, i128)> = Vec::with_capacity(sorted.len());
+    let mut delta: i128 = 0;
+
+    for e in &sorted {
+        if e.start > e.end || e.end > base.len() {
+            return Err(StitchError::OutOfRange {
+                block: e.block.clone(),
+                start: e.start,
+                end: e.end,
+                len: base.len(),
+            });
+        }
+        if e.start < prev_end {
+            return Err(StitchError::Overlap {
+                first: prev_block.unwrap_or_default().to_string(),
+                first_start: prev_start,
+                first_end: prev_end,
+                second: e.block.clone(),
+                second_start: e.start,
+                second_end: e.end,
+            });
+        }
+        let delta_before = delta;
+        let c_start_i = (e.start as i128).saturating_add(delta_before);
+        let c_start = usize::try_from(c_start_i).map_err(|_| StitchError::RebaseUnderflow {
+            block: e.block.clone(),
+        })?;
+        let c_end = c_start.checked_add(e.replacement.len()).ok_or_else(|| {
+            StitchError::RebaseUnderflow {
+                block: e.block.clone(),
+            }
+        })?;
+        let step_delta = (e.replacement.len() as i128) - ((e.end - e.start) as i128);
+        let delta_after = delta_before.saturating_add(step_delta);
+        spans.push((c_start, c_end, delta_before, delta_after));
+        delta = delta_after;
+        prev_start = e.start;
+        prev_end = e.end;
+        prev_block = Some(e.block.as_str());
+    }
+
+    let current_len_i = (base.len() as i128).saturating_add(delta);
+    let current_len = usize::try_from(current_len_i).map_err(|_| StitchError::RebaseUnderflow {
+        block: block_hint.to_string(),
+    })?;
+    if current_start > current_end || current_end > current_len {
+        return Err(StitchError::OutOfRange {
+            block: block_hint.to_string(),
+            start: current_start,
+            end: current_end,
+            len: current_len,
+        });
+    }
+
+    // Partition `sorted` monotonically into `before` (0..first_touched),
+    // `touched` (first_touched..after_start), and `after` (after_start..len).
+    let mut first_touched = 0usize;
+    while first_touched < sorted.len() {
+        let e = &sorted[first_touched];
+        let (c_start, c_end, _, _) = spans[first_touched];
+        let strictly_before = if current_start < current_end {
+            c_end <= current_start
+        } else {
+            c_end < current_start || (c_end == current_start && e.start < e.end && c_start < c_end)
+        };
+        if strictly_before {
+            first_touched += 1;
+        } else {
+            break;
+        }
+    }
+
+    let mut after_start = first_touched;
+    while after_start < sorted.len() {
+        let e = &sorted[after_start];
+        let (c_start, c_end, _, _) = spans[after_start];
+        let strictly_after = if current_start < current_end {
+            c_start >= current_end
+        } else {
+            c_start > current_end || (c_start == current_end && e.start < e.end && c_start < c_end)
+        };
+        if strictly_after {
+            break;
+        }
+        after_start += 1;
+    }
+
+    let delta_before_touched = if first_touched == 0 {
+        0i128
+    } else {
+        spans[first_touched - 1].3
+    };
+
+    let (b_start, b_end, composed_repl, composed_block) = if first_touched == after_start {
+        let bs = usize::try_from((current_start as i128).saturating_sub(delta_before_touched))
+            .map_err(|_| StitchError::RebaseUnderflow {
+                block: block_hint.to_string(),
+            })?;
+        let be = usize::try_from((current_end as i128).saturating_sub(delta_before_touched))
+            .map_err(|_| StitchError::RebaseUnderflow {
+                block: block_hint.to_string(),
+            })?;
+        let blk = if !block_hint.is_empty() {
+            block_hint.to_string()
+        } else {
+            format!("range:{bs}:{be}")
+        };
+        (bs, be, replacement.to_string(), blk)
+    } else {
+        let first_idx = first_touched;
+        let last_idx = after_start - 1;
+        let first_edit = &sorted[first_idx];
+        let last_edit = &sorted[last_idx];
+        let (c_first, _, _, _) = spans[first_idx];
+        let (c_last, c_last_end, _, delta_after_last) = spans[last_idx];
+
+        let (bs, prefix) = if current_start <= c_first {
+            let bs = usize::try_from((current_start as i128).saturating_sub(delta_before_touched))
+                .map_err(|_| StitchError::RebaseUnderflow {
+                    block: block_hint.to_string(),
+                })?;
+            (bs, "")
+        } else {
+            let rel_s = current_start - c_first;
+            if rel_s > first_edit.replacement.len()
+                || !first_edit.replacement.is_char_boundary(rel_s)
+            {
+                return Err(StitchError::OutOfRange {
+                    block: first_edit.block.clone(),
+                    start: current_start,
+                    end: current_end,
+                    len: current_len,
+                });
+            }
+            (first_edit.start, &first_edit.replacement[..rel_s])
+        };
+
+        let (be, suffix) = if current_end >= c_last_end {
+            let be = usize::try_from((current_end as i128).saturating_sub(delta_after_last))
+                .map_err(|_| StitchError::RebaseUnderflow {
+                    block: block_hint.to_string(),
+                })?;
+            (be, "")
+        } else {
+            let rel_e = current_end - c_last;
+            if rel_e > last_edit.replacement.len() || !last_edit.replacement.is_char_boundary(rel_e)
+            {
+                return Err(StitchError::OutOfRange {
+                    block: last_edit.block.clone(),
+                    start: current_start,
+                    end: current_end,
+                    len: current_len,
+                });
+            }
+            (last_edit.end, &last_edit.replacement[rel_e..])
+        };
+
+        let mut merged_repl =
+            String::with_capacity(prefix.len() + replacement.len() + suffix.len());
+        merged_repl.push_str(prefix);
+        merged_repl.push_str(replacement);
+        merged_repl.push_str(suffix);
+
+        let blk = if !block_hint.is_empty() {
+            block_hint.to_string()
+        } else if first_idx == last_idx {
+            first_edit.block.clone()
+        } else if bs == 0 && be == base.len() {
+            "__file__".to_string()
+        } else {
+            format!("range:{bs}:{be}")
+        };
+        (bs, be, merged_repl, blk)
+    };
+
+    if b_start > b_end || b_end > base.len() {
+        return Err(StitchError::OutOfRange {
+            block: composed_block,
+            start: b_start,
+            end: b_end,
+            len: base.len(),
+        });
+    }
+
+    let mut out = Vec::with_capacity(first_touched + 1 + (sorted.len() - after_start));
+    out.extend(sorted[..first_touched].iter().cloned());
+    out.push(BlockEdit {
+        ticket_id: ticket_id.to_string(),
+        block: composed_block.clone(),
+        start: b_start,
+        end: b_end,
+        replacement: composed_repl,
+    });
+    out.extend(sorted[after_start..].iter().cloned());
+
+    // Coalesce same-ticket edits that share the exact same `block` unit key into one contiguous
+    // span so a ticket never self-conflicts with `first-committer-wins` at commit time.
+    let first_same = out.iter().position(|e| e.block == composed_block);
+    let last_same = out.iter().rposition(|e| e.block == composed_block);
+    if let (Some(lo), Some(hi)) = (first_same, last_same)
+        && lo < hi
+    {
+        let span_start = out[lo].start;
+        let span_end = out[hi].end;
+        let shifted: Vec<BlockEdit> = out[lo..=hi]
+            .iter()
+            .map(|e| BlockEdit {
+                ticket_id: e.ticket_id.clone(),
+                block: e.block.clone(),
+                start: e.start - span_start,
+                end: e.end - span_start,
+                replacement: e.replacement.clone(),
+            })
+            .collect();
+        let stitched_span = apply_edits(&base[span_start..span_end], &shifted)?;
+        let span_text = String::from_utf8(stitched_span).map_err(|_| StitchError::OutOfRange {
+            block: composed_block.clone(),
+            start: span_start,
+            end: span_end,
+            len: base.len(),
+        })?;
+        out.splice(
+            lo..=hi,
+            std::iter::once(BlockEdit {
+                ticket_id: ticket_id.to_string(),
+                block: composed_block,
+                start: span_start,
+                end: span_end,
+                replacement: span_text,
+            }),
+        );
+    }
+
+    Ok(out)
 }
 
 /// Attempt a deterministic 3-way semantic merge of an import or re-export block.
@@ -708,7 +1019,21 @@ mod tests {
         }];
 
         let err = stitch(base, &committed, &pending).unwrap_err();
-        assert!(matches!(err, StitchError::Overlap { .. }));
+        assert!(matches!(
+            err,
+            StitchError::Overlap {
+                first_start: 0,
+                first_end: 4,
+                second_start: 2,
+                second_end: 6,
+                ..
+            }
+        ));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("[0..4)") && msg.contains("[2..6)"),
+            "msg={msg}"
+        );
     }
 
     #[test]
@@ -743,7 +1068,79 @@ mod tests {
             },
         ];
         let err = apply_edits(b"abcdef", &edits).unwrap_err();
-        assert!(matches!(err, StitchError::Overlap { .. }));
+        assert!(matches!(
+            err,
+            StitchError::Overlap {
+                first_start: 0,
+                first_end: 3,
+                second_start: 2,
+                second_end: 4,
+                ..
+            }
+        ));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("[0..3)") && msg.contains("[2..4)"),
+            "msg={msg}"
+        );
+    }
+
+    #[test]
+    fn i2_a1_compose_live_edit_matches_sequential_patches_and_overlap_merges() {
+        let base = b"package main\n\nfunc alpha() int { return 1 }\nfunc beta() int { return 2 }\nfunc gamma() int { return 3 }\n";
+        let mut live = String::from_utf8(base.to_vec()).unwrap();
+        let mut edits: Vec<BlockEdit> = Vec::new();
+
+        // Apply 3 sequential patches that each grow the buffer and shift downstream offsets.
+        for (needle, repl) in [
+            ("return 1", "return 100000"),
+            ("return 2", "return 200000"),
+            ("return 3", "return 300000"),
+        ] {
+            let start = live.find(needle).unwrap();
+            let end = start + needle.len();
+            edits = compose_live_edit(base, &edits, start, end, repl, "t1", "").unwrap();
+            live.replace_range(start..end, repl);
+            let stitched = stitch_buffer(base, &[], &edits, Some(AstLanguage::Go)).unwrap();
+            assert_eq!(stitched, live.as_bytes());
+        }
+        assert_eq!(
+            edits.len(),
+            3,
+            "disjoint patches remain 3 base-relative units"
+        );
+
+        // Follow-up overlapping patch spanning across two edited units collapses cleanly.
+        let s = live.find("100000").unwrap();
+        let e = live.find("200000").unwrap() + "200000".len();
+        edits = compose_live_edit(
+            base,
+            &edits,
+            s,
+            e,
+            "11 }\nfunc beta() int { return 22",
+            "t1",
+            "",
+        )
+        .unwrap();
+        live.replace_range(s..e, "11 }\nfunc beta() int { return 22");
+        let stitched = stitch_buffer(base, &[], &edits, Some(AstLanguage::Go)).unwrap();
+        assert_eq!(stitched, live.as_bytes());
+    }
+
+    #[test]
+    fn i2_a1_compose_live_edit_on_empty_new_file_avoids_duplicate_file_unit() {
+        let base = b"";
+        let e1 = compose_live_edit(base, &[], 0, 0, "fn a() {}\n", "t1", "__file__").unwrap();
+        let e2 = compose_live_edit(base, &e1, 10, 10, "fn b() {}\n", "t1", "__file__").unwrap();
+        let e3 = compose_live_edit(base, &e2, 0, 0, "// top\n", "t1", "__file__").unwrap();
+        assert_eq!(e3.len(), 1);
+        assert_eq!(e3[0].block, "__file__");
+        let out = stitch_buffer(base, &[], &e3, Some(AstLanguage::Rust)).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "// top\nfn a() {}\nfn b() {}\n"
+        );
     }
 
     #[test]

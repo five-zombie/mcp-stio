@@ -126,6 +126,14 @@ impl ToolRuntime {
                 ));
             }
 
+            if ticket.claim_hold_at.is_some() {
+                return Err(ToolFailure::new(
+                    "claim_on_hold",
+                    format!(
+                        "ticket '{tid}' is on hold after its claim window expired; call ticket.extend_claim (allowed once, max 10 minutes) to continue your held work"
+                    ),
+                ));
+            }
             let mut restored_children = Vec::new();
             if ticket.state == "pending" {
                 let (resumed, restored) = repo::resume_pending_ticket_with_session(
@@ -275,10 +283,33 @@ impl ToolRuntime {
                     format!("ticket '{ticket_id}' is not owned by this session/agent"),
                 ));
             }
+            if ticket.claim_hold_at.is_some() {
+                return Err(ToolFailure::new(
+                    "claim_on_hold",
+                    format!(
+                        "ticket '{ticket_id}' is on hold after its claim window expired; call ticket.extend_claim (allowed once, max 10 minutes) to continue your held work"
+                    ),
+                ));
+            }
             if let Some(exp) = ticket.claim_expires_at
                 && exp <= now
+                && ticket.claim_paused_at.is_none()
             {
-                // Expire immediately to `pending` + cascade to references/dependents.
+                if ticket.claim_extended_count == 0 {
+                    // Enter grace hold instead of rejecting/freezing immediately (I2-C.3).
+                    drop(ticket);
+                    drop(conn);
+                    self.run_janitor_tick(now).map_err(|e| {
+                        ToolFailure::new("db_error", format!("janitor tick failed: {e}"))
+                    })?;
+                    return Err(ToolFailure::new(
+                        "claim_on_hold",
+                        format!(
+                            "ticket '{ticket_id}' claim window expired and entered hold; call ticket.extend_claim (allowed once, max 10 minutes) to resume your held work"
+                        ),
+                    ));
+                }
+                // Extended claim already used once and expired again -> expire to `pending` + cascade.
                 repo::expire_virtual_session_to_pending(conn.conn(), workspace_id, ticket_id, now)
                     .map_err(fail)?;
                 true
@@ -345,10 +376,14 @@ impl ToolRuntime {
             .get("ticket_id")
             .and_then(|v| v.as_str())
             .ok_or_else(|| ToolFailure::new("ticket_required", "ticket_id is required"))?;
-        let rel_path = args
+        let raw_rel_path = args
             .get("path")
             .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .ok_or_else(|| ToolFailure::new("invalid_params", "path is required"))?;
+        let rel_path = domain::normalize_manifest_path(raw_rel_path)
+            .map_err(|e| ToolFailure::new("invalid_params", e.to_string()))?;
         let unit = args.get("unit").and_then(|v| v.as_str()).unwrap_or("");
         let replacement = args
             .get("replacement")
@@ -357,24 +392,63 @@ impl ToolRuntime {
         let branch = args.get("branch").and_then(|v| v.as_str());
         let expected_hash = args.get("expected_hash").and_then(|v| v.as_str());
         let target_snippet = args.get("target").and_then(|v| v.as_str());
+        let mode = args
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(m) = mode
+            && !matches!(m, "range" | "snippet" | "replace")
+        {
+            return Err(ToolFailure::new(
+                "invalid_params",
+                "mode must be 'range', 'snippet', or 'replace'",
+            ));
+        }
+        let allow_prepend = args
+            .get("allow_prepend")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let has_start = args.get("start").is_some();
+        let has_end = args.get("end").is_some();
 
         self.verify_active_virtual_ticket(
             workspace_id,
             tid,
             agent_id,
             session_id,
-            rel_path,
+            &rel_path,
             unit,
             now,
         )?;
 
-        let out = if let Some(target) = target_snippet {
+        let out = if mode == Some("replace")
+            || (mode.is_none() && target_snippet.is_none() && !has_start && !has_end)
+        {
+            let mut ve = mcp_studio_core::lock(&self.virtual_editor);
+            ve.replace_buffer(
+                workspace_id,
+                tid,
+                branch,
+                &rel_path,
+                replacement,
+                expected_hash,
+                now,
+            )
+            .map_err(|e| ToolFailure::new("buffer_error", e))?
+        } else if mode == Some("snippet") || (mode.is_none() && target_snippet.is_some()) {
+            let target = target_snippet.ok_or_else(|| {
+                ToolFailure::new(
+                    "invalid_params",
+                    "target snippet is required for mode='snippet'",
+                )
+            })?;
             let mut ve = mcp_studio_core::lock(&self.virtual_editor);
             ve.patch_buffer_snippet(
                 workspace_id,
                 tid,
                 branch,
-                rel_path,
+                &rel_path,
                 unit,
                 target,
                 replacement,
@@ -386,28 +460,39 @@ impl ToolRuntime {
             let start = args.get("start").and_then(|v| v.as_u64()).ok_or_else(|| {
                 ToolFailure::new(
                     "invalid_params",
-                    "either 'target' snippet or 'start'+'end' byte offsets are required",
+                    "start byte offset is required for range patch (or omit both start and end / set mode='replace' for full-file replacement)",
                 )
             })? as usize;
-            let end =
-                args.get("end").and_then(|v| v.as_u64()).ok_or_else(|| {
-                    ToolFailure::new("invalid_params", "end byte offset is required")
-                })? as usize;
+            let end = args.get("end").and_then(|v| v.as_u64()).ok_or_else(|| {
+                ToolFailure::new(
+                    "invalid_params",
+                    "end byte offset is required for range patch",
+                )
+            })? as usize;
             let mut ve = mcp_studio_core::lock(&self.virtual_editor);
             ve.patch_buffer(
                 workspace_id,
                 tid,
                 branch,
-                rel_path,
+                &rel_path,
                 unit,
                 start,
                 end,
                 replacement,
                 expected_hash,
+                allow_prepend,
                 now,
             )
             .map_err(|e| ToolFailure::new("buffer_error", e))?
         };
+        {
+            let conn = mcp_studio_core::lock(&self.db);
+            let _ = mcp_studio_storage::commands::invalidate_ticket_verifications(
+                conn.conn(),
+                workspace_id,
+                tid,
+            );
+        }
         self.record_ws_metric(workspace_id, |m| {
             m.patch_ops = m.patch_ops.saturating_add(1);
             m.total_patch_bytes = m.total_patch_bytes.saturating_add(out.patch_bytes as u64);
@@ -445,10 +530,14 @@ impl ToolRuntime {
             .get("ticket_id")
             .and_then(|v| v.as_str())
             .ok_or_else(|| ToolFailure::new("ticket_required", "ticket_id is required"))?;
-        let rel_path = args
+        let raw_rel_path = args
             .get("path")
             .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .ok_or_else(|| ToolFailure::new("invalid_params", "path is required"))?;
+        let rel_path = domain::normalize_manifest_path(raw_rel_path)
+            .map_err(|e| ToolFailure::new("invalid_params", e.to_string()))?;
         let branch = args.get("branch").and_then(|v| v.as_str());
         let mode = args
             .get("mode")
@@ -458,10 +547,10 @@ impl ToolRuntime {
         let content = {
             let mut ve = mcp_studio_core::lock(&self.virtual_editor);
             if mode.eq_ignore_ascii_case("skeleton") {
-                ve.preview_buffer_skeleton(workspace_id, tid, branch, rel_path)
+                ve.preview_buffer_skeleton(workspace_id, tid, branch, &rel_path)
                     .map_err(|e| ToolFailure::new("buffer_error", e))?
             } else {
-                ve.preview_buffer(workspace_id, tid, branch, rel_path)
+                ve.preview_buffer(workspace_id, tid, branch, &rel_path)
                     .map_err(|e| ToolFailure::new("buffer_error", e))?
             }
         };
@@ -805,16 +894,62 @@ impl ToolRuntime {
             .get("ticket_id")
             .and_then(|v| v.as_str())
             .ok_or_else(|| ToolFailure::new("ticket_required", "ticket_id is required"))?;
+        let norm_path = match args
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         {
+            Some(raw) => Some(
+                domain::normalize_manifest_path(raw)
+                    .map_err(|e| ToolFailure::new("invalid_params", e.to_string()))?,
+            ),
+            None => None,
+        };
+        let branch = args
+            .get("branch")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if let Some(b) = branch {
             let mut ve = mcp_studio_core::lock(&self.virtual_editor);
-            ve.discard_buffer(workspace_id, tid)
+            ve.drop_branch(workspace_id, tid, norm_path.as_deref(), b)
                 .map_err(|e| ToolFailure::new("buffer_error", e))?;
+            return Ok(json!({
+                "ticket_id": tid,
+                "path": norm_path,
+                "branch": b,
+                "discarded": true,
+                "locks_released": 0,
+            }));
         }
-        let released = {
+
+        let release_locks = {
+            let mut ve = mcp_studio_core::lock(&self.virtual_editor);
+            if let Some(ref p) = norm_path {
+                let has_remaining = ve
+                    .discard_buffer_path(workspace_id, tid, p)
+                    .map_err(|e| ToolFailure::new("buffer_error", e))?;
+                !has_remaining
+            } else {
+                ve.discard_buffer(workspace_id, tid)
+                    .map_err(|e| ToolFailure::new("buffer_error", e))?;
+                true
+            }
+        };
+        let released = if release_locks {
             let conn = mcp_studio_core::lock(&self.db);
             repo::release_ticket_locks(conn.conn(), workspace_id, tid).map_err(fail)?
+        } else {
+            0
         };
-        Ok(json!({ "ticket_id": tid, "discarded": true, "locks_released": released }))
+        Ok(json!({
+            "ticket_id": tid,
+            "path": norm_path,
+            "discarded": true,
+            "locks_released": released,
+        }))
     }
 
     fn preview_workspace_symbol_rename(
@@ -1100,6 +1235,14 @@ impl ToolRuntime {
             ve.apply_symbol_op(workspace_id, tid, branch, rel_path, op, now)
                 .map_err(|e| ToolFailure::new("symbol_edit_error", e))?
         };
+        {
+            let conn = mcp_studio_core::lock(&self.db);
+            let _ = mcp_studio_storage::commands::invalidate_ticket_verifications(
+                conn.conn(),
+                workspace_id,
+                tid,
+            );
+        }
         self.record_ws_metric(workspace_id, |m| {
             m.patch_ops = m.patch_ops.saturating_add(1);
             m.total_patch_bytes = m.total_patch_bytes.saturating_add(out.patch_bytes as u64);
@@ -1287,6 +1430,14 @@ impl ToolRuntime {
         };
 
         if !matches.is_empty() {
+            {
+                let conn = mcp_studio_core::lock(&self.db);
+                let _ = mcp_studio_storage::commands::invalidate_ticket_verifications(
+                    conn.conn(),
+                    workspace_id,
+                    tid,
+                );
+            }
             self.record_ws_metric(workspace_id, |m| {
                 m.patch_ops = m.patch_ops.saturating_add(1);
                 m.total_patch_bytes = m.total_patch_bytes.saturating_add(patch_bytes as u64);
@@ -1558,7 +1709,7 @@ impl ToolRuntime {
             .and_then(|v| v.as_str())
             .ok_or_else(|| ToolFailure::new("ticket_required", "ticket_id is required"))?;
 
-        // Run janitor tick first so expired virtual sessions move to `pending` and freeze.
+        // Run janitor tick first so expired virtual sessions move to hold or `pending`.
         self.run_janitor_tick(now)
             .map_err(|e| ToolFailure::new("db_error", format!("janitor tick failed: {e}")))?;
 
@@ -1580,6 +1731,14 @@ impl ToolRuntime {
             }
             (t, PathBuf::from(&ws.project_dir), ws.symbol_source)
         };
+        if ticket.claim_hold_at.is_some() {
+            return Err(ToolFailure::new(
+                "claim_on_hold",
+                format!(
+                    "ticket '{tid}' is on hold after its claim window expired; call ticket.extend_claim (allowed once, max 10 minutes) before committing"
+                ),
+            ));
+        }
         if ticket.state == "pending" {
             let mut ve = mcp_studio_core::lock(&self.virtual_editor);
             ve.freeze_ticket(workspace_id, tid);
@@ -1595,6 +1754,9 @@ impl ToolRuntime {
                 format!("ticket '{tid}' is not owned by this session/agent"),
             ));
         }
+
+        // Pause claim timer while preflight/diagnostics and disk commit run (I2-C.3).
+        let _claim_pause = super::ClaimPauseGuard::for_ticket(self, workspace_id, tid, now);
 
         // Optimistic contract-version staleness check (D24).
         {
@@ -1630,6 +1792,10 @@ impl ToolRuntime {
             .get("check_diagnostics")
             .and_then(|v| v.as_bool())
             .unwrap_or_else(|| symbol_source_mode.eq_ignore_ascii_case("lsp"));
+        let skip_syntax_preflight = args
+            .get("skip_syntax_preflight")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let diag_resolver = if run_diag_gate {
             let mode = mcp_studio_ast_engine::SymbolSourceMode::parse(&symbol_source_mode)
                 .unwrap_or(mcp_studio_ast_engine::SymbolSourceMode::Auto);
@@ -1650,8 +1816,11 @@ impl ToolRuntime {
                 &proj_dir,
                 tid,
                 &manifest,
-                auto_format,
-                diag_resolver.as_ref(),
+                crate::virtual_editor::CommitOptions {
+                    auto_format,
+                    skip_syntax_preflight,
+                    diagnostic_resolver: diag_resolver.as_ref(),
+                },
                 now,
             )
             .map_err(|e| ToolFailure::new("commit_failed", e))?
@@ -1848,6 +2017,11 @@ impl ToolRuntime {
 
         {
             let conn = mcp_studio_core::lock(&self.db);
+            let _ = mcp_studio_storage::commands::invalidate_ticket_verifications(
+                conn.conn(),
+                workspace_id,
+                tid,
+            );
             if let Err(e) = mcp_studio_storage::profile::record_workspace_audit_change(
                 conn.conn(),
                 workspace_id,
@@ -1871,6 +2045,7 @@ impl ToolRuntime {
             "ticket_id": tid,
             "path": first_path,
             "bytes": first_bytes,
+            "syntax_preflight_skipped": skip_syntax_preflight,
             "committed_files": committed_files,
             "excluded_pending": excluded_pending,
         }))
@@ -1944,11 +2119,23 @@ impl ToolRuntime {
             let manifest = repo::parse_ticket_files(&t.files_json);
             let commit_res = {
                 let mut ve = mcp_studio_core::lock(&self.virtual_editor);
-                ve.commit_ticket(workspace_id, &proj_dir, &tid, &manifest, false, None, now)
+                ve.commit_ticket(
+                    workspace_id,
+                    &proj_dir,
+                    &tid,
+                    &manifest,
+                    crate::virtual_editor::CommitOptions::default(),
+                    now,
+                )
             };
             match commit_res {
                 Ok(entries) => {
                     let conn = mcp_studio_core::lock(&self.db);
+                    let _ = mcp_studio_storage::commands::invalidate_ticket_verifications(
+                        conn.conn(),
+                        workspace_id,
+                        &tid,
+                    );
                     if let Err(e) = repo::release_ticket_locks(conn.conn(), workspace_id, &tid) {
                         self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
                         eprintln!(

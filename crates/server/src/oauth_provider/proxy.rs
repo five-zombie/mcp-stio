@@ -189,6 +189,30 @@ fn authenticate_proxy_token_client(
     Ok(())
 }
 
+pub(crate) fn proxy_supported_oauth_scopes(rt: &ToolRuntime, proxy_id: &str) -> Vec<String> {
+    let conn = mcp_studio_core::lock(&rt.db);
+    let is_coordinated = proxy_repo::get_proxy(conn.conn(), proxy_id)
+        .ok()
+        .flatten()
+        .is_some_and(|p| p.mcp_mode == proxy_repo::MCP_MODE_COORDINATED);
+    if !is_coordinated {
+        return Vec::new();
+    }
+    let configured = proxy_repo::get_oauth_config(conn.conn(), proxy_id)
+        .ok()
+        .flatten()
+        .map(|c| c.scopes)
+        .unwrap_or_default();
+    if !configured.is_empty() {
+        configured
+    } else {
+        proxy_repo::PROXY_AGENT_SUPPORT_SCOPES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
+    }
+}
+
 pub async fn proxy_authorization_server_metadata(
     State(state): State<SharedState>,
     proxy_id: String,
@@ -201,6 +225,7 @@ pub async fn proxy_authorization_server_metadata(
             .into_response();
     }
     let issuer = crate::proxy_hub::proxy_resource_base(&state, &proxy_id);
+    let scopes_supported = proxy_supported_oauth_scopes(&state.runtime, &proxy_id);
     if is_loopback_origin(&issuer) {
         state.control.logger.warn(
             "Proxy OAuth metadata advertised with loopback issuer; external clients require an active tunnel",
@@ -219,7 +244,7 @@ pub async fn proxy_authorization_server_metadata(
             "registration_endpoint": format!("{issuer}/oauth/register"),
             "revocation_endpoint": format!("{issuer}/oauth/revoke"),
             "jwks_uri": format!("{issuer}/.well-known/jwks.json"),
-            "scopes_supported": Vec::<String>::new(),
+            "scopes_supported": scopes_supported,
             "response_types_supported": ["code"],
             "response_modes_supported": ["query"],
             "grant_types_supported": ["authorization_code", "refresh_token"],
@@ -964,7 +989,8 @@ fn issue_proxy_token_pair(
     } else {
         json!([issuer, audience])
     };
-    let claims = json!({
+    let issued_scopes = proxy_supported_oauth_scopes(&state.runtime, proxy_id);
+    let mut claims = json!({
         "iss": issuer,
         "sub": format!("user:{user_id}:{client_id}"),
         "aud": aud_claim,
@@ -975,6 +1001,11 @@ fn issue_proxy_token_pair(
         "exp": exp_secs,
         "jti": jti,
     });
+    if !issued_scopes.is_empty()
+        && let Some(obj) = claims.as_object_mut()
+    {
+        obj.insert("scope".to_string(), json!(issued_scopes.join(" ")));
+    }
     let mut header = Header::new(Algorithm::ES256);
     header.kid = Some(mat.kid);
     let enc_key = EncodingKey::from_ec_der(&mat.pkcs8_der);

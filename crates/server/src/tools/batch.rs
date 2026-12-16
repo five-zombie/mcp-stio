@@ -85,6 +85,14 @@ impl ToolRuntime {
                     "nested batch.exec is not allowed",
                 ));
             }
+            if step_tool.starts_with(super::groups::GROUP_PREFIX) {
+                return Err(ToolFailure::new(
+                    "invalid_params",
+                    format!(
+                        "step {idx} tool '{step_tool}' cannot invoke a group.* facade inside batch.exec; use canonical tool names"
+                    ),
+                ));
+            }
             if !self.is_tool_allowed(workspace_id, step_tool) {
                 return Err(ToolFailure::new(
                     "tool_denied",

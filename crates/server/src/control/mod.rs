@@ -438,6 +438,16 @@ pub fn router(state: SharedState) -> Router {
             "/api/v1/system/cloudflare/verify",
             post(crate::cloudflare_api::global_cf_settings_verify),
         )
+        // Agent Support GitHub App Bot configuration & connection verification (AS-A.3)
+        .route(
+            "/api/control/agent-support",
+            get(crate::agent_support::agent_support_get)
+                .put(crate::agent_support::agent_support_put),
+        )
+        .route(
+            "/api/control/agent-support/test",
+            post(crate::agent_support::agent_support_test),
+        )
         // F18 (T-18.1) — operational backup & restore (scoped to <data_dir>/backups/<name>)
         .route("/api/v1/system/backup", post(system_backup))
         .route("/api/v1/system/restore", post(system_restore))
@@ -880,8 +890,16 @@ pub fn router(state: SharedState) -> Router {
             get(crate::tickets_api::ticket_get).delete(crate::tickets_api::ticket_delete),
         )
         .route(
+            "/api/v1/workspaces/{id}/tickets/{ticket_id}/diff",
+            get(crate::tickets_api::ticket_diff),
+        )
+        .route(
             "/api/v1/workspaces/{id}/tickets/{ticket_id}/notes",
             post(crate::tickets_api::ticket_add_note),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/tickets/{ticket_id}/review-request",
+            post(crate::tickets_api::ticket_review_request),
         )
         .route(
             "/api/v1/workspaces/{id}/tickets/{ticket_id}/approve-request",
@@ -894,6 +912,18 @@ pub fn router(state: SharedState) -> Router {
         .route(
             "/api/v1/workspaces/{id}/tickets/{ticket_id}/release-ownership",
             post(crate::tickets_api::ticket_release_ownership),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/tickets/{ticket_id}/extend-claim",
+            post(crate::tickets_api::ticket_extend_claim),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/tickets/{ticket_id}/priority",
+            post(crate::tickets_api::ticket_set_priority),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/tickets/{ticket_id}/override-verification",
+            post(crate::tickets_api::ticket_override_verification),
         )
         // F9 D29 (T-9.9) — Active agent sessions & alias rename
         .route(
@@ -1669,7 +1699,7 @@ impl ApiError {
         &self.message
     }
 
-    fn with_retry_after(mut self, secs: i64) -> ApiError {
+    pub(crate) fn with_retry_after(mut self, secs: i64) -> ApiError {
         self.retry_after = Some(secs);
         self
     }
@@ -4724,6 +4754,203 @@ mod tests {
                 String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec())
                     .unwrap();
             assert!(body.contains(needle), "asset {uri} missing {needle}");
+        }
+    }
+
+    #[tokio::test]
+    async fn as_c_dashboard_agent_support_ui_and_docs_served() {
+        let state = test_state(None);
+        let app = router(state);
+
+        let html_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header(header::HOST, "127.0.0.1:8787")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(html_res.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            html_res
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        for needle in [
+            r#"data-settings-tab="agent-support""#,
+            r#"id="settings-tab-agent-support""#,
+            r#"id="agent-support-form""#,
+            r#"name="app_id""#,
+            r#"name="installation_id""#,
+            r#"name="private_key""#,
+            r#"name="allowed_repos""#,
+            r#"name="default_labels""#,
+            r#"id="agent-support-key-badge""#,
+            r#"id="agent-support-key-masked""#,
+            r#"id="agent-support-btn-test""#,
+            r#"id="agent-support-btn-clear-key""#,
+        ] {
+            assert!(html.contains(needle), "index.html missing {needle}");
+        }
+
+        for (uri, needles) in [
+            (
+                "/assets/js/workspace.js",
+                vec![
+                    "loadAgentSupportSettings",
+                    "saveAgentSupportSettings",
+                    "testAgentSupportConnection",
+                    "/api/control/agent-support",
+                    "/api/control/agent-support/test",
+                ],
+            ),
+            (
+                "/assets/js/bindings.js",
+                vec![
+                    "agent-support-form",
+                    "agent-support-btn-test",
+                    "agent-support-btn-clear-key",
+                    "agent-support-github-app",
+                ],
+            ),
+            (
+                "/assets/js/docs-en.js",
+                vec![
+                    "agent-support-github-app",
+                    "agent_support.create_issue",
+                    "Installation ID",
+                ],
+            ),
+            (
+                "/assets/js/docs-id.js",
+                vec![
+                    "agent-support-github-app",
+                    "agent_support.create_issue",
+                    "Installation ID",
+                ],
+            ),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header(header::HOST, "127.0.0.1:8787")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "asset {uri} failed");
+            let body =
+                String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec())
+                    .unwrap();
+            for needle in needles {
+                assert!(body.contains(needle), "asset {uri} missing {needle}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn g4b_dashboard_tool_groups_ui_and_docs_served() {
+        let state = test_state(None);
+        let app = router(state);
+
+        let html_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header(header::HOST, "127.0.0.1:8787")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(html_res.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            html_res
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        for needle in [
+            r#"name="tool_list_mode""#,
+            r#"id="ws-tool-list-mode""#,
+            r#"id="ws-tool-list-mode-summary""#,
+            r#"value="grouped""#,
+            r#"value="flat""#,
+            "MCP Tool List Mode",
+        ] {
+            assert!(html.contains(needle), "index.html missing {needle}");
+        }
+
+        for (uri, needles) in [
+            (
+                "/assets/js/workspace.js",
+                vec![
+                    "updateToolListModeSummary",
+                    "ws-tool-list-mode-summary",
+                    "tool_list_mode",
+                ],
+            ),
+            (
+                "/assets/js/bindings.js",
+                vec![
+                    "wsEditForm.tool_list_mode",
+                    "updateToolListModeSummary",
+                    "tool_list_mode",
+                ],
+            ),
+            (
+                "/assets/js/docs-en.js",
+                vec![
+                    "mcp-tool-groups",
+                    "group.tickets",
+                    "tools.schema",
+                    "tool_list_mode",
+                ],
+            ),
+            (
+                "/assets/js/docs-id.js",
+                vec![
+                    "mcp-tool-groups",
+                    "group.tickets",
+                    "tools.schema",
+                    "tool_list_mode",
+                ],
+            ),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header(header::HOST, "127.0.0.1:8787")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "asset {uri} failed");
+            let body =
+                String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec())
+                    .unwrap();
+            for needle in needles {
+                assert!(body.contains(needle), "asset {uri} missing {needle}");
+            }
         }
     }
 

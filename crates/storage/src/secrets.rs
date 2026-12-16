@@ -427,7 +427,41 @@ pub fn verify_master_key_against_secrets(
         let _pt = decrypt_split(key, aad.as_bytes(), &nonce, &ciphertext)?;
         verified += 1;
     }
+    if has_agent_support_table(conn)?
+        && let Some(blob) = load_agent_support_blob(conn)?
+    {
+        let _pt = decrypt(key, crate::agent_support::AGENT_SUPPORT_AAD, &blob)
+            .map_err(|_| SecretStoreError::Crypto)?;
+        verified += 1;
+    }
     Ok(verified)
+}
+
+fn has_agent_support_table(conn: &rusqlite::Connection) -> Result<bool, SecretStoreError> {
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'agent_support_config'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(map_db)?;
+    Ok(count > 0)
+}
+
+fn load_agent_support_blob(
+    conn: &rusqlite::Connection,
+) -> Result<Option<Vec<u8>>, SecretStoreError> {
+    use rusqlite::OptionalExtension;
+    let blob: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT encrypted_private_key FROM agent_support_config WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(map_db)?
+        .flatten();
+    Ok(blob.filter(|b| !b.is_empty()))
 }
 
 pub fn current_key_version(conn: &rusqlite::Connection) -> Result<u32, SecretStoreError> {
@@ -628,6 +662,24 @@ pub fn rotate_all_secrets(
             .map_err(map_db)?;
         }
 
+        let mut rotated = items.len();
+        if has_agent_support_table(conn)?
+            && let Some(blob) = load_agent_support_blob(conn)?
+        {
+            let pt = Zeroizing::new(
+                decrypt(old_key, crate::agent_support::AGENT_SUPPORT_AAD, &blob)
+                    .map_err(|_| SecretStoreError::Crypto)?,
+            );
+            let new_blob = encrypt(new_key, crate::agent_support::AGENT_SUPPORT_AAD, &pt)
+                .map_err(|_| SecretStoreError::Crypto)?;
+            conn.execute(
+                "UPDATE agent_support_config SET encrypted_private_key = ?1, updated_at = ?2 WHERE id = 1",
+                rusqlite::params![new_blob, now],
+            )
+            .map_err(map_db)?;
+            rotated += 1;
+        }
+
         conn.execute(
             "INSERT INTO app_meta (key, value) VALUES ('key_version', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -635,7 +687,7 @@ pub fn rotate_all_secrets(
         )
         .map_err(map_db)?;
 
-        Ok(items.len())
+        Ok(rotated)
     })();
 
     match res {
@@ -660,7 +712,16 @@ pub fn reset_all_secrets(
 ) -> Result<usize, SecretStoreError> {
     conn.execute_batch("BEGIN IMMEDIATE;").map_err(map_db)?;
     let res = (|| -> Result<usize, SecretStoreError> {
-        let deleted = conn.execute("DELETE FROM secrets", []).map_err(map_db)?;
+        let mut deleted = conn.execute("DELETE FROM secrets", []).map_err(map_db)?;
+        if has_agent_support_table(conn)? {
+            let cleared = conn
+                .execute(
+                    "UPDATE agent_support_config SET encrypted_private_key = NULL, enabled = 0 WHERE id = 1 AND encrypted_private_key IS NOT NULL",
+                    [],
+                )
+                .map_err(map_db)?;
+            deleted += cleared;
+        }
         conn.execute(
             "INSERT INTO app_meta (key, value) VALUES ('key_version', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",

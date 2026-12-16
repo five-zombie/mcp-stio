@@ -375,6 +375,16 @@
                     <input name="timeout_ms" type="number" min="1000" max="300000" value="30000">
                   </label>
                 </div>
+                <div class="form-row">
+                  <label class="field">
+                    <span>MCP Mode</span>
+                    <select name="mcp_mode">
+                      <option value="transparent">Transparent (Forward Only — Default)</option>
+                      <option value="coordinated">Coordinated MCP (Drive + Agent Support)</option>
+                    </select>
+                  </label>
+                </div>
+                <p id="px-mcp-mode-hint" class="muted xs">Forward Only: passes all HTTP/SSE and JSON-RPC traffic directly to the upstream target without MCP inspection.</p>
                 <div class="checkbox-grid">
                   <label class="checkbox-row">
                     <input type="checkbox" name="allow_localhost_target" checked>
@@ -828,6 +838,10 @@
                     <span>Access Token Expiry (days, blank = 365 days)</span>
                     <input name="access_token_ttl_days" type="number" min="1" max="3650" placeholder="365 (1 year default)">
                   </label>
+                  <label class="field">
+                    <span>Coordinated Scopes (optional)</span>
+                    <input name="scopes" placeholder="gh:write, agent_support:write" autocomplete="off" spellcheck="false">
+                  </label>
                 </div>
                 <div class="btn-row">
                   <button id="px-btn-save-oauth" type="submit" class="btn btn-primary">Save Custom Overrides</button>
@@ -852,16 +866,24 @@
             </div>
             <pre id="px-token-once" class="code-box code-emerald" hidden></pre>
             <ul id="px-tokens-list" class="item-list"></ul>
-            <form id="px-token-create-form" class="form-row">
-              <label class="field">
-                <span>Expiry (days, blank = 365 days)</span>
-                <input name="expires_in_days" type="number" min="1" max="3650" placeholder="365 (1 year)">
-              </label>
-              <div class="form-actions">
-                <button type="submit" class="btn btn-primary">
-                  <span class="ico" data-icon="key"></span>
-                  <span>Generate Token</span>
-                </button>
+            <form id="px-token-create-form" class="form-stack">
+              <div class="form-row">
+                <label class="field">
+                  <span>Expiry (days, blank = 365 days)</span>
+                  <input name="expires_in_days" type="number" min="1" max="3650" placeholder="365 (1 year)">
+                </label>
+                <div class="form-actions">
+                  <button type="submit" class="btn btn-primary">
+                    <span class="ico" data-icon="key"></span>
+                    <span>Generate Token</span>
+                  </button>
+                </div>
+              </div>
+              <div class="checkbox-grid">
+                <label id="px-token-scope-agent-support-wrap" class="checkbox-row">
+                  <input type="checkbox" name="grant_agent_support">
+                  <span>Allow <code>agent_support.create_issue</code> in Coordinated MCP mode (<code>gh:write</code>)</span>
+                </label>
               </div>
             </form>
           </article>
@@ -1084,6 +1106,14 @@
                 </label>
               </div>
               <label class="field">
+                <span>MCP Tool List Mode</span>
+                <select name="tool_list_mode" id="ws-tool-list-mode">
+                  <option value="grouped">Grouped (Recommended)</option>
+                  <option value="flat">Flat (All Tools)</option>
+                </select>
+                <span id="ws-tool-list-mode-summary" class="muted xs">Grouped mode exposes domain group facades plus batch.exec and tools.schema (and group.upstream when upstreams are active), covering 100% of built-in tools.</span>
+              </label>
+              <label class="field">
                 <span>Knowledge Directory (default <code>.knowledges</code>, dot-prefixed recommended)</span>
                 <input name="knowledge_dir" placeholder=".knowledges" autocomplete="off" spellcheck="false">
                 <span class="muted xs">Default is <code>.knowledges</code>. Dot-prefixed folders (e.g. <code>.specs</code>, <code>.ai-context</code>) are strongly recommended so internal AI specs do not collide with end-user documentation like <code>docs/</code>. Changing this setting does not move existing files on disk.</span>
@@ -1173,6 +1203,10 @@
                 <label class="check-field">
                   <input name="enabled" type="checkbox" checked>
                   <span>Enabled (allow Dashboard &amp; MCP execution)</span>
+                </label>
+                <label class="check-field">
+                  <input name="require_for_ticket_done" type="checkbox">
+                  <span>Required for Ticket Done (block <code>done</code> until exit 0 on latest tree)</span>
                 </label>
               </div>
               <div class="form-actions">
@@ -1394,6 +1428,45 @@
                 <div class="detail-group">
                   <strong class="xs">Symbol Contracts</strong>
                   <ul id="td-contracts" class="item-list"></ul>
+                </div>
+
+                <div id="td-verification-panel" class="detail-group" hidden>
+                  <div class="meta-row xs">
+                    <strong class="xs">Verification Gate Checklist</strong>
+                    <span id="td-verification-summary" class="badge badge-slate">0 / 0 passed</span>
+                    <span id="td-verification-overridden" class="badge badge-amber" hidden>Overridden</span>
+                  </div>
+                  <p class="muted xs">Required workspace commands must exit <code>0</code> against the current file tree before this ticket can transition to <code>done</code>.</p>
+                  <ul id="td-verification-gates" class="item-list"></ul>
+                  <form id="ticket-override-form" class="form-stack" hidden>
+                    <label class="field">
+                      <span>Operator Override Reason (audited in <code>audit_log</code>)</span>
+                      <input name="reason" maxlength="512" placeholder="Explain why required verification gates are bypassed..." autocomplete="off">
+                    </label>
+                    <label class="check-field">
+                      <input name="mark_done" type="checkbox" checked>
+                      <span>Transition ticket directly to <code>done</code> upon override</span>
+                    </label>
+                    <div class="form-actions">
+                      <button type="submit" class="btn btn-secondary btn-sm">Override Gate &amp; Complete</button>
+                    </div>
+                  </form>
+                </div>
+
+                <hr class="divider">
+
+                <div id="td-diff-panel" class="detail-group">
+                  <div class="card-head-row">
+                    <div class="meta-row xs">
+                      <strong class="xs">Unified Diff Inspector</strong>
+                      <span id="td-diff-summary" class="badge badge-slate">0 files</span>
+                      <span id="td-diff-redacted" class="badge badge-amber" hidden>Redacted</span>
+                      <span id="td-diff-truncated" class="badge badge-amber" hidden>Truncated</span>
+                    </div>
+                    <button id="btn-td-refresh-diff" type="button" class="btn btn-secondary btn-sm">Refresh Diff</button>
+                  </div>
+                  <p class="muted xs">Read-only unified diff across active virtual buffers and committed provenance for this ticket. Use <strong>Flag in Note</strong> to pre-fill an early-action note.</p>
+                  <div id="td-diff-files" class="form-stack"></div>
                 </div>
 
                 <hr class="divider">
@@ -2162,6 +2235,7 @@
         <div class="tabs" role="tablist">
           <button type="button" class="tab is-active" data-settings-tab="account"><span class="ico" data-icon="shield"></span><span>Account &amp; Security</span></button>
           <button type="button" class="tab" data-settings-tab="cloudflare"><span class="ico" data-icon="globe"></span><span>Cloudflare Tunnel</span></button>
+          <button type="button" class="tab" data-settings-tab="agent-support"><span class="ico" data-icon="plug"></span><span>Agent Support Bot</span></button>
           <button type="button" class="tab" data-settings-tab="instance"><span class="ico" data-icon="cpu"></span><span>Instance &amp; Runtime</span></button>
         </div>
 
@@ -2392,7 +2466,136 @@
           </div>
         </div>
 
-        <!-- SETTINGS TAB 3: INSTANCE & RUNTIME INFO -->
+        <!-- SETTINGS TAB 3: AGENT SUPPORT BOT (GITHUB APP) -->
+        <div id="settings-tab-agent-support" class="tab-panel" hidden>
+          <div class="panel-grid">
+            <article class="card">
+              <div class="card-head-row">
+                <div>
+                  <h2>Agent Support Bot (GitHub App)</h2>
+                  <p class="muted xs">Allow connected MCP agents to open GitHub issues under your bot identity (<code>&lt;app-slug&gt;[bot]</code>) via <code>agent_support.create_issue</code> without using personal tokens.</p>
+                </div>
+                <span id="agent-support-key-badge" class="badge badge-slate">Key not set</span>
+              </div>
+
+              <form id="agent-support-form" class="form-stack" autocomplete="off">
+                <label class="check-field">
+                  <input type="checkbox" name="enabled">
+                  <span>Enable <code>agent_support.create_issue</code> MCP tool</span>
+                </label>
+
+                <div class="form-row">
+                  <label class="field">
+                    <span>App ID</span>
+                    <input name="app_id" placeholder="e.g. 123456" autocomplete="off" spellcheck="false">
+                  </label>
+                  <label class="field">
+                    <span>Installation ID</span>
+                    <input name="installation_id" inputmode="numeric" placeholder="e.g. 98765432" autocomplete="off" spellcheck="false">
+                  </label>
+                </div>
+
+                <div class="field">
+                  <div class="btn-row-between">
+                    <span>Private Key (.pem)</span>
+                    <span id="agent-support-key-masked" class="muted xs mono"></span>
+                  </div>
+                  <textarea name="private_key" class="mono" rows="4" spellcheck="false" autocomplete="off" placeholder="-----BEGIN PRIVATE KEY-----&#10;...&#10;-----END PRIVATE KEY-----"></textarea>
+                  <div class="form-actions">
+                    <button id="agent-support-btn-clear-key" type="button" class="btn btn-danger-soft btn-sm" hidden>Clear Stored Key</button>
+                    <span class="muted xs">Write-only RSA private key encrypted at rest (XChaCha20-Poly1305) and never returned in plaintext. Leave blank to keep the existing key.</span>
+                  </div>
+                </div>
+
+                <label class="field">
+                  <span>Allowed Repositories (<code>owner/repo</code>)</span>
+                  <textarea name="allowed_repos" class="mono" rows="3" spellcheck="false" autocomplete="off" placeholder="five-zombie/mcp-stio"></textarea>
+                  <span class="muted xs">One <code>owner/repo</code> per line (or comma-separated). Issues targeting repositories outside this allowlist are strictly rejected.</span>
+                </label>
+
+                <label class="field">
+                  <span>Default Labels</span>
+                  <input name="default_labels" placeholder="agent-support, triage" autocomplete="off" spellcheck="false">
+                  <span class="muted xs">Comma-separated labels automatically merged with per-call <code>labels</code> (max 20 total).</span>
+                </label>
+
+                <div class="form-actions">
+                  <button type="submit" class="btn btn-primary">Save Agent Support</button>
+                  <button id="agent-support-btn-test" type="button" class="btn btn-secondary">Test Connection</button>
+                </div>
+                <p id="agent-support-msg" class="cf-remote-msg xs" role="status" aria-live="polite" hidden></p>
+              </form>
+
+              <hr class="divider">
+
+              <div class="probe-box">
+                <div class="probe-head">
+                  <strong class="xs">GitHub App Connection Diagnostics</strong>
+                  <span id="agent-support-test-badge" class="badge badge-slate">Untested</span>
+                </div>
+                <div class="probe-rows">
+                  <div class="probe-row">
+                    <span class="muted">Bot Identity</span>
+                    <span id="agent-support-chk-bot" class="badge badge-slate">-</span>
+                  </div>
+                  <div class="probe-row">
+                    <span class="muted">Installation Account</span>
+                    <span id="agent-support-chk-account" class="badge badge-slate">-</span>
+                  </div>
+                  <div class="probe-row">
+                    <span class="muted">Repository Selection &amp; Permissions</span>
+                    <span id="agent-support-chk-perms" class="badge badge-slate">-</span>
+                  </div>
+                  <div class="probe-row">
+                    <span class="muted">Installation Token Expiry</span>
+                    <span id="agent-support-chk-expiry" class="badge badge-slate">-</span>
+                  </div>
+                </div>
+                <p id="agent-support-test-reason" class="cf-remote-msg xs"></p>
+              </div>
+            </article>
+
+            <article class="card">
+              <div class="card-head">
+                <h2>GitHub App Setup &amp; Guardrails</h2>
+                <p class="muted xs">Configure a dedicated least-privilege GitHub App installation for automated agent issue reporting.</p>
+              </div>
+
+              <div class="probe-box">
+                <div class="probe-head">
+                  <strong>Quick Setup Checklist</strong>
+                  <span class="badge badge-emerald">Least-Privilege</span>
+                </div>
+                <ol class="scope-note-list">
+                  <li>Open GitHub <strong>Settings &rarr; Developer settings &rarr; GitHub Apps &rarr; New GitHub App</strong>.</li>
+                  <li>Set <strong>Repository permissions</strong> to <code>Issues: Read &amp; write</code> (<code>Metadata: Read-only</code> is included automatically); disable webhooks if unused.</li>
+                  <li>Generate and download a <strong>Private key (.pem)</strong> and note the numeric <strong>App ID</strong>.</li>
+                  <li>Click <strong>Install App</strong> on your target organization/repositories and copy the <strong>Installation ID</strong> from the URL (<code>/installations/&lt;id&gt;</code>).</li>
+                  <li>Enter credentials on the left, list allowed <code>owner/repo</code> slugs, save, and click <strong>Test Connection</strong>.</li>
+                </ol>
+              </div>
+
+              <div class="probe-box">
+                <div class="probe-head">
+                  <strong>Security &amp; Attribution Boundaries</strong>
+                  <span class="badge badge-indigo">Enforced</span>
+                </div>
+                <ul class="scope-note-list">
+                  <li><strong>Scope Gate:</strong> Callers must hold the <code>gh:write</code> MCP token or OAuth scope.</li>
+                  <li><strong>Allowlist Lock:</strong> Both explicit <code>repo</code> arguments and inferred <code>git remote get-url origin</code> slugs must match <code>Allowed Repositories</code>.</li>
+                  <li><strong>Rate &amp; Size Limits:</strong> Capped at 10 issues per 5 minutes per workspace; 32 KiB max body; single-line control-character checks on title/agent fields.</li>
+                  <li><strong>Auto-Attribution:</strong> Appends <code>Agent Name</code>, <code>Agent Model</code>, <code>Workspace</code>, and UTC timestamp to each issue and records secret-free audit logs.</li>
+                </ul>
+              </div>
+
+              <div class="form-actions">
+                <button id="agent-support-btn-open-docs" type="button" class="btn btn-secondary btn-sm">Read Agent Support Guide &rarr;</button>
+              </div>
+            </article>
+          </div>
+        </div>
+
+        <!-- SETTINGS TAB 4: INSTANCE & RUNTIME INFO -->
         <div id="settings-tab-instance" class="tab-panel" hidden>
           <article class="card">
             <div class="card-head">

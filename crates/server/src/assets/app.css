@@ -2358,6 +2358,54 @@ input[readonly] {
   background: var(--accent-soft);
 }
 
+.diff-file-card {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+.diff-file-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+}
+.diff-viewer {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.45;
+  max-height: 320px;
+  overflow: auto;
+  margin: 0;
+  padding: 6px 0;
+  background: var(--surface);
+}
+.diff-line {
+  display: block;
+  padding: 1px 10px;
+  white-space: pre;
+  min-width: max-content;
+}
+.diff-line-add {
+  background: var(--emerald-soft);
+  color: var(--emerald);
+}
+.diff-line-del {
+  background: var(--rose-soft);
+  color: var(--rose);
+}
+.diff-line-hunk {
+  background: var(--sky-soft);
+  color: var(--sky);
+}
+.diff-line-meta {
+  color: var(--muted);
+  font-weight: 600;
+}
+
 @media (max-width: 900px) {
   .cf-host-row { grid-template-columns: 1fr; }
   .cf-host-dot { display: none; }

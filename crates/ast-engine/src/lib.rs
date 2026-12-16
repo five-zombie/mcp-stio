@@ -24,11 +24,11 @@ pub use symbol::{
     SyntaxError,
 };
 pub use treesitter::{
-    AstTransformMatch, ImportDecl, ImportDeclKind, TreeSitterSource, ast_boundaries,
-    ast_boundaries_in, ast_transform_in, check_syntax, check_syntax_in, definition_name_range,
-    definition_name_range_in, enclosing_symbol, enclosing_symbol_in, extract_file_index,
-    find_definition, find_definition_in, find_references, find_references_in, list_imports_in,
-    list_symbols, list_symbols_in, public_contract_hash, public_contract_hash_detail,
-    public_contract_hash_detail_in, public_contract_hash_in, render_capture_template,
-    render_skeleton, render_skeleton_in,
+    AstTransformMatch, ImportDecl, ImportDeclKind, TREE_SITTER_GO_VERSION, TreeSitterSource,
+    ast_boundaries, ast_boundaries_in, ast_transform_in, check_syntax, check_syntax_in,
+    definition_name_range, definition_name_range_in, enclosing_symbol, enclosing_symbol_in,
+    extract_file_index, find_definition, find_definition_in, find_references, find_references_in,
+    go_grammar_info, list_imports_in, list_symbols, list_symbols_in, public_contract_hash,
+    public_contract_hash_detail, public_contract_hash_detail_in, public_contract_hash_in,
+    render_capture_template, render_skeleton, render_skeleton_in,
 };

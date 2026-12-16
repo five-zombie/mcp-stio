@@ -336,25 +336,54 @@ pub(super) async fn mcp_post_for(
         }
     }
 
+    let mut route_detail = format!("rpc={}", parsed.method);
     let resp = match parsed.method.as_str() {
         "ping" => to_response(mcp::ping_result(parsed.req_id)),
         "tools/list" => {
             if let Err(d) = auth::check_scope(&principal, "tools:read") {
                 return apply_response_headers(auth_denied(d), &response_headers);
             }
-            let mut list_val = tools::tools_list_json_filtered(
-                &state.runtime,
-                &principal.workspace_id,
-                &principal.scopes,
-            );
+            let tool_list_mode = {
+                let conn = mcp_studio_core::lock(&state.runtime.db);
+                match mcp_studio_storage::workspaces::get(conn.conn(), &principal.workspace_id) {
+                    Ok(Some(w)) => w.tool_list_mode,
+                    Ok(None) => mcp_studio_storage::workspaces::DEFAULT_TOOL_LIST_MODE.to_string(),
+                    Err(e) => {
+                        return apply_response_headers(
+                            to_response(mcp::HandleResult::error(
+                                500,
+                                parsed.req_id.as_ref(),
+                                -32603,
+                                &format!("failed to load workspace tool_list_mode: {e}"),
+                            )),
+                            &response_headers,
+                        );
+                    }
+                }
+            };
             let upstream_tools = state.control.proxy.aggregated_tools_json(
                 &state,
                 &principal.workspace_id,
                 &principal.scopes,
             );
-            if let Some(arr) = list_val.get_mut("tools").and_then(|v| v.as_array_mut()) {
-                arr.extend(upstream_tools);
-            }
+            let list_val = if tool_list_mode == "flat" {
+                let mut v = tools::tools_list_json_filtered(
+                    &state.runtime,
+                    &principal.workspace_id,
+                    &principal.scopes,
+                );
+                if let Some(arr) = v.get_mut("tools").and_then(|v| v.as_array_mut()) {
+                    arr.extend(upstream_tools);
+                }
+                v
+            } else {
+                tools::groups::tools_list_json_grouped(
+                    &state.runtime,
+                    &principal.workspace_id,
+                    &principal.scopes,
+                    &upstream_tools,
+                )
+            };
             to_response(mcp::HandleResult::ok(parsed.req_id.as_ref(), list_val))
         }
         "prompts/list" => {
@@ -445,6 +474,67 @@ pub(super) async fn mcp_post_for(
             }
         }
         "tools/call" => {
+            // G-3 (features/mcp-tool-groups.md §5.2): parse params and unwrap `group.<domain>`
+            // (or `group.upstream`) facades BEFORE session, scope, Policy DSL, quota, delegation,
+            // and `job.start` binary checks so every gate enforces parity on the canonical target.
+            let raw_params = match crate::mcp::extract_params(&body) {
+                Ok(p) => p,
+                Err(e) => return apply_response_headers(to_response(e), &response_headers),
+            };
+            let raw_name = raw_params
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let (effective_params, called_name, invoked_via) = match raw_name.as_deref() {
+                Some(n) if n.starts_with(tools::groups::GROUP_PREFIX) => {
+                    let outer_args = raw_params
+                        .get("arguments")
+                        .unwrap_or(&serde_json::Value::Null);
+                    let resolved =
+                        match tools::groups::resolve_group_invocation(n, outer_args, |action| {
+                            state.control.proxy.is_upstream_tool(
+                                &state,
+                                &principal.workspace_id,
+                                action,
+                            )
+                        }) {
+                            Ok(inv) => inv,
+                            Err(msg) => {
+                                return apply_response_headers(
+                                    to_response(mcp::HandleResult::error(
+                                        400,
+                                        parsed.req_id.as_ref(),
+                                        -32602,
+                                        &msg,
+                                    )),
+                                    &response_headers,
+                                );
+                            }
+                        };
+                    let canonical = resolved.canonical;
+                    let group = resolved.group;
+                    let normalized = serde_json::json!({
+                        "name": canonical,
+                        "arguments": resolved.arguments,
+                    });
+                    (normalized, Some(canonical), Some(group))
+                }
+                _ => (raw_params, raw_name, None),
+            };
+            if let (Some(grp), Some(cname)) = (invoked_via.as_deref(), called_name.as_deref()) {
+                route_detail = format!("rpc=tools/call tool={cname} invoked_via={grp}");
+            }
+            let effective_body_session = if invoked_via.is_some() {
+                match extract_args_session_id(effective_params.get("arguments")) {
+                    BodySessionId::Missing => body_session,
+                    other => other,
+                }
+            } else {
+                body_session
+            };
+
             // AUD-22: `session_id` in request body takes strict precedence (ignoring `Mcp-Session-Id`
             // header when present). When `session_id` is `null`, reuse any persistent session already
             // bound to the transport `Mcp-Session-Id` header before minting a new UUID so parallel
@@ -458,7 +548,7 @@ pub(super) async fn mcp_post_for(
                 .map(str::to_string);
             let (resolved_existing_sid, replace_stale_header_binding) = if principal.single_session
             {
-                if let BodySessionId::Invalid(msg) = body_session {
+                if let BodySessionId::Invalid(msg) = effective_body_session {
                     return apply_response_headers(
                         to_response(mcp::HandleResult::error(
                             400,
@@ -472,7 +562,7 @@ pub(super) async fn mcp_post_for(
                 // Read-only peek so delegation gates see the pinned session without mutating DB on denied calls.
                 (peek_single_session_id(&state, &principal, now), false)
             } else {
-                match body_session {
+                match effective_body_session {
                     BodySessionId::Missing => {
                         return apply_response_headers(
                             to_response(mcp::HandleResult::error(
@@ -542,8 +632,25 @@ pub(super) async fn mcp_post_for(
                 }
             });
 
+            // Reject `group.*` steps inside `batch.exec` with JSON-RPC `-32602` before scope checks.
+            let effective_args = effective_params.get("arguments");
+            if called_name.as_deref() == Some("batch.exec")
+                && let Some(bad_group) = tools::groups::first_group_batch_step(effective_args)
+            {
+                return apply_response_headers(
+                    to_response(mcp::HandleResult::error(
+                        400,
+                        parsed.req_id.as_ref(),
+                        -32602,
+                        &format!(
+                            "batch.exec step '{bad_group}' cannot invoke a group.* facade; use canonical tool names"
+                        ),
+                    )),
+                    &response_headers,
+                );
+            }
+
             // Scope + tool allowlist/denylist are checked BEFORE queue / proxy.
-            let called_name = tool_name(&body);
             let is_upstream = called_name.as_deref().is_some_and(|n| {
                 state
                     .control
@@ -580,7 +687,7 @@ pub(super) async fn mcp_post_for(
                 }
                 // Phase 17 (T-17.2): evaluate deterministic workspace Policy DSL before admission to queue.
                 {
-                    let (arg_path, arg_branch) = extract_body_path_and_branch(&body);
+                    let (arg_path, arg_branch) = extract_args_path_and_branch(effective_args);
                     let effective_branch = arg_branch
                         .or_else(|| state.runtime.workspace_git_branch(&principal.workspace_id));
                     let pctx = mcp_studio_core::policy::PolicyContext {
@@ -731,14 +838,14 @@ pub(super) async fn mcp_post_for(
                         &effective_agent_id,
                         pre_auth_session_id,
                         now,
-                        &body,
+                        effective_args,
                     )
                 {
                     return apply_response_headers(auth_denied(d), &response_headers);
                 }
                 // Phase 9 (D28 / T-9.6): enforce forbidden binary blocklist & dynamic `cmd:{program}` scope on job.start.
                 if name == "job.start"
-                    && let Some(prog) = tool_arg_str(&body, "program")
+                    && let Some(prog) = args_str(effective_args, "program")
                 {
                     if mcp_studio_core::policy::is_forbidden_job_program(&prog) {
                         return apply_response_headers(
@@ -828,188 +935,237 @@ pub(super) async fn mcp_post_for(
                 m.total_target_file_bytes
                     .saturating_sub(m.total_patch_bytes)
             };
-            match crate::mcp::extract_params(&body) {
-                Ok(params) => {
-                    if is_upstream && let Some(name) = called_name {
-                        let mut args = params
-                            .get("arguments")
-                            .cloned()
-                            .unwrap_or_else(|| serde_json::json!({}));
-                        if let Some(obj) = args.as_object_mut() {
-                            obj.remove("session_id");
-                            obj.remove("session-id");
+            {
+                let params = effective_params;
+                if is_upstream && let Some(name) = called_name {
+                    let mut args = params
+                        .get("arguments")
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!({}));
+                    if let Some(obj) = args.as_object_mut() {
+                        obj.remove("session_id");
+                        obj.remove("session-id");
+                    }
+                    let idem = headers
+                        .get("x-idempotency-key")
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.to_string())
+                        .or_else(|| {
+                            args.get("idempotency_key")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string())
+                        });
+                    let st_bg = state.clone();
+                    let ws_bg = principal.workspace_id.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        st_bg.control.proxy.call_upstream_tool(
+                            &st_bg,
+                            &ws_bg,
+                            &name,
+                            &args,
+                            idem.as_deref(),
+                            now,
+                        )
+                    })
+                    .await;
+                    let dur_ms = call_started.elapsed().as_millis() as u64;
+                    match res {
+                        Ok(Ok(mut val)) => {
+                            if let Some(obj) = val.as_object_mut() {
+                                obj.insert(
+                                    "session_id".to_string(),
+                                    serde_json::Value::String(effective_session_id.clone()),
+                                );
+                            }
+                            let out_bytes = val.to_string().len();
+                            state.runtime.record_tool_usage_analytics(
+                                &principal.workspace_id,
+                                &agent_id,
+                                &effective_session_id,
+                                body.len(),
+                                out_bytes,
+                                0,
+                                dur_ms,
+                                now_ms(),
+                            );
+                            to_response(mcp::HandleResult::ok(parsed.req_id.as_ref(), val))
                         }
-                        let idem = headers
-                            .get("x-idempotency-key")
-                            .and_then(|v| v.to_str().ok())
-                            .map(|s| s.to_string())
-                            .or_else(|| {
-                                args.get("idempotency_key")
-                                    .and_then(|v| v.as_str())
-                                    .map(|s| s.to_string())
-                            });
-                        let st_bg = state.clone();
-                        let ws_bg = principal.workspace_id.clone();
-                        let res = tokio::task::spawn_blocking(move || {
-                            st_bg.control.proxy.call_upstream_tool(
-                                &st_bg,
-                                &ws_bg,
-                                &name,
-                                &args,
-                                idem.as_deref(),
-                                now,
-                            )
-                        })
-                        .await;
-                        let dur_ms = call_started.elapsed().as_millis() as u64;
-                        match res {
-                            Ok(Ok(mut val)) => {
-                                if let Some(obj) = val.as_object_mut() {
-                                    obj.insert(
-                                        "session_id".to_string(),
-                                        serde_json::Value::String(effective_session_id.clone()),
-                                    );
-                                }
-                                let out_bytes = val.to_string().len();
-                                state.runtime.record_tool_usage_analytics(
-                                    &principal.workspace_id,
-                                    &agent_id,
-                                    &effective_session_id,
-                                    body.len(),
-                                    out_bytes,
-                                    0,
-                                    dur_ms,
-                                    now_ms(),
-                                );
-                                to_response(mcp::HandleResult::ok(parsed.req_id.as_ref(), val))
-                            }
-                            Ok(Err(e)) => {
-                                let msg = format!("{}: {}", e.code, e.message);
-                                state.runtime.record_tool_usage_analytics(
-                                    &principal.workspace_id,
-                                    &agent_id,
-                                    &effective_session_id,
-                                    body.len(),
-                                    msg.len(),
-                                    0,
-                                    dur_ms,
-                                    now_ms(),
-                                );
-                                to_response(mcp::HandleResult {
-                                    status: 200,
-                                    body: serde_json::json!({
-                                        "jsonrpc": "2.0",
-                                        "id": parsed.req_id.clone().unwrap_or(serde_json::Value::Null),
-                                        "error": {
-                                            "code": -32000,
-                                            "message": msg,
-                                            "data": {
-                                                "code": e.code,
-                                                "session_id": effective_session_id,
-                                            }
-                                        }
-                                    }),
-                                    session_id: None,
-                                })
-                            }
-                            Err(_) => to_response(mcp::HandleResult {
+                        Ok(Err(e)) => {
+                            let msg = format!("{}: {}", e.code, e.message);
+                            state.runtime.record_tool_usage_analytics(
+                                &principal.workspace_id,
+                                &agent_id,
+                                &effective_session_id,
+                                body.len(),
+                                msg.len(),
+                                0,
+                                dur_ms,
+                                now_ms(),
+                            );
+                            to_response(mcp::HandleResult {
                                 status: 200,
                                 body: serde_json::json!({
                                     "jsonrpc": "2.0",
                                     "id": parsed.req_id.clone().unwrap_or(serde_json::Value::Null),
                                     "error": {
-                                        "code": -32603,
-                                        "message": "upstream proxy worker failed",
+                                        "code": -32000,
+                                        "message": msg,
                                         "data": {
-                                            "code": "upstream_worker_failed",
+                                            "code": e.code,
                                             "session_id": effective_session_id,
                                         }
                                     }
                                 }),
                                 session_id: None,
-                            }),
+                            })
                         }
-                    } else {
-                        let res = tools::call_agent_in_workspace_with_session(
+                        Err(_) => to_response(mcp::HandleResult {
+                            status: 200,
+                            body: serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": parsed.req_id.clone().unwrap_or(serde_json::Value::Null),
+                                "error": {
+                                    "code": -32603,
+                                    "message": "upstream proxy worker failed",
+                                    "data": {
+                                        "code": "upstream_worker_failed",
+                                        "session_id": effective_session_id,
+                                    }
+                                }
+                            }),
+                            session_id: None,
+                        }),
+                    }
+                } else if called_name.as_deref() == Some(tools::groups::TOOLS_SCHEMA_TOOL) {
+                    let args = params
+                        .get("arguments")
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!({}));
+                    let upstream_tools = state.control.proxy.aggregated_tools_json(
+                        &state,
+                        &principal.workspace_id,
+                        &principal.scopes,
+                    );
+                    let res = tools::groups::tools_schema_json(
+                        &state.runtime,
+                        &principal.workspace_id,
+                        &principal.scopes,
+                        &args,
+                        &upstream_tools,
+                    );
+                    let dur_ms = call_started.elapsed().as_millis() as u64;
+                    let out_bytes = match &res {
+                        Ok(v) => v.to_string().len(),
+                        Err(e) => e.message.len(),
+                    };
+                    state.runtime.record_tool_usage_analytics(
+                        &principal.workspace_id,
+                        &agent_id,
+                        &effective_session_id,
+                        body.len(),
+                        out_bytes,
+                        0,
+                        dur_ms,
+                        now_ms(),
+                    );
+                    match res {
+                        Err(e) if e.code == "tool_denied" => auth_denied(AuthDenied {
+                            status: 403,
+                            code: "tool_denied",
+                            message: e.message,
+                            challenge: None,
+                        }),
+                        other => to_response_with_notices(
+                            parsed.req_id,
+                            other,
                             &state.runtime,
                             &principal.workspace_id,
                             &agent_id,
                             Some(&effective_session_id),
-                            &params,
-                        )
-                        .await;
-                        if let Ok(ref val) = res
-                            && let Some(name) = called_name.as_deref()
-                        {
-                            match name {
-                                "ticket.request" => {
-                                    let ev_payload = serde_json::json!({
+                        ),
+                    }
+                } else {
+                    let res = tools::call_agent_in_workspace_with_session(
+                        &state.runtime,
+                        &principal.workspace_id,
+                        &agent_id,
+                        Some(&effective_session_id),
+                        &params,
+                    )
+                    .await;
+                    if let Ok(ref val) = res
+                        && let Some(name) = called_name.as_deref()
+                    {
+                        match name {
+                            "ticket.request" => {
+                                let ev_payload = serde_json::json!({
+                                    "workspace_id": principal.workspace_id,
+                                    "ticket_id": val.get("ticket_id"),
+                                    "state": val.get("state"),
+                                    "urgency": val.get("urgency"),
+                                    "created_by_session_id": val.get("created_by_session_id"),
+                                })
+                                .to_string();
+                                state
+                                    .control
+                                    .publish_event("ticket.requested", ev_payload.clone());
+                                state.control.publish_event("ticket.updated", ev_payload);
+                            }
+                            "ticket.review_request"
+                            | "ticket.approve_request"
+                            | "ticket.reject_request"
+                            | "ticket.release_ownership"
+                            | "ticket.extend_claim"
+                            | "ticket.set_priority"
+                            | "ticket.create"
+                            | "ticket.claim"
+                            | "ticket.release"
+                            | "ticket.update"
+                            | "ticket.delete" => {
+                                state.control.publish_event(
+                                    "ticket.updated",
+                                    serde_json::json!({
                                         "workspace_id": principal.workspace_id,
                                         "ticket_id": val.get("ticket_id"),
                                         "state": val.get("state"),
-                                        "urgency": val.get("urgency"),
-                                        "created_by_session_id": val.get("created_by_session_id"),
+                                        "tool": name,
                                     })
-                                    .to_string();
-                                    state
-                                        .control
-                                        .publish_event("ticket.requested", ev_payload.clone());
-                                    state.control.publish_event("ticket.updated", ev_payload);
-                                }
-                                "ticket.approve_request"
-                                | "ticket.reject_request"
-                                | "ticket.release_ownership"
-                                | "ticket.create"
-                                | "ticket.claim"
-                                | "ticket.release"
-                                | "ticket.update"
-                                | "ticket.delete" => {
-                                    state.control.publish_event(
-                                        "ticket.updated",
-                                        serde_json::json!({
-                                            "workspace_id": principal.workspace_id,
-                                            "ticket_id": val.get("ticket_id"),
-                                            "state": val.get("state"),
-                                            "tool": name,
-                                        })
-                                        .to_string(),
-                                    );
-                                }
-                                _ => {}
+                                    .to_string(),
+                                );
                             }
+                            _ => {}
                         }
-                        let dur_ms = call_started.elapsed().as_millis() as u64;
-                        let out_bytes = match &res {
-                            Ok(v) => v.to_string().len(),
-                            Err(e) => e.message.len(),
-                        };
-                        let after_saved = {
-                            let m = state.runtime.metrics_for(&principal.workspace_id);
-                            m.total_target_file_bytes
-                                .saturating_sub(m.total_patch_bytes)
-                        };
-                        let delta_saved = after_saved.saturating_sub(before_saved);
-                        state.runtime.record_tool_usage_analytics(
-                            &principal.workspace_id,
-                            &agent_id,
-                            &effective_session_id,
-                            body.len(),
-                            out_bytes,
-                            delta_saved,
-                            dur_ms,
-                            now_ms(),
-                        );
-                        to_response_with_notices(
-                            parsed.req_id,
-                            res,
-                            &state.runtime,
-                            &principal.workspace_id,
-                            &agent_id,
-                            Some(&effective_session_id),
-                        )
                     }
+                    let dur_ms = call_started.elapsed().as_millis() as u64;
+                    let out_bytes = match &res {
+                        Ok(v) => v.to_string().len(),
+                        Err(e) => e.message.len(),
+                    };
+                    let after_saved = {
+                        let m = state.runtime.metrics_for(&principal.workspace_id);
+                        m.total_target_file_bytes
+                            .saturating_sub(m.total_patch_bytes)
+                    };
+                    let delta_saved = after_saved.saturating_sub(before_saved);
+                    state.runtime.record_tool_usage_analytics(
+                        &principal.workspace_id,
+                        &agent_id,
+                        &effective_session_id,
+                        body.len(),
+                        out_bytes,
+                        delta_saved,
+                        dur_ms,
+                        now_ms(),
+                    );
+                    to_response_with_notices(
+                        parsed.req_id,
+                        res,
+                        &state.runtime,
+                        &principal.workspace_id,
+                        &agent_id,
+                        Some(&effective_session_id),
+                    )
                 }
-                Err(e) => to_response(e),
             }
         }
         other => to_response(mcp::HandleResult::error(
@@ -1025,7 +1181,7 @@ pub(super) async fn mcp_post_for(
         "POST",
         "/mcp",
         resp.status(),
-        &format!("rpc={}", parsed.method),
+        &route_detail,
     );
     apply_response_headers(resp, &response_headers)
 }

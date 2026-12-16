@@ -13,8 +13,17 @@ pub const DEFAULT_VIRTUAL_SESSION_TTL_MS: i64 = 600_000;
 /// Maximum virtual editor session lease TTL: 30 minutes (AUD-17).
 pub const MAX_VIRTUAL_SESSION_TTL_MS: i64 = 1_800_000;
 
-/// Lead Planner review window before an `emergency`-urgency request auto-escalates: 1 minute (D40).
-pub const EMERGENCY_REVIEW_WINDOW_MS: i64 = 60_000;
+/// Lead Planner review window before an `emergency`-urgency request auto-escalates: 3 minutes (I2-C.4).
+pub const EMERGENCY_REVIEW_WINDOW_MS: i64 = 180_000;
+
+/// Grace hold window after a claim lease expires before final release/pending (I2-C.3).
+pub const CLAIM_HOLD_GRACE_MS: i64 = 180_000;
+
+/// Maximum additional time an AI may request when extending a held/active claim: 10 minutes (I2-C.3).
+pub const MAX_CLAIM_EXTEND_MS: i64 = 600_000;
+
+/// Maximum number of claim time extensions allowed per claim by a worker: 1 (I2-C.3).
+pub const MAX_CLAIM_EXTEND_COUNT: i64 = 1;
 
 /// Maximum active `emergency` tickets (pending escalation or escalated) per creator session (D40).
 pub const MAX_ACTIVE_EMERGENCY_PER_SESSION: u32 = 5;
@@ -47,6 +56,7 @@ impl RequestUrgency {
 pub enum TicketState {
     Open,
     Requested,
+    UnderReview,
     Emergency,
     Claimed,
     InProgress,
@@ -63,6 +73,7 @@ impl TicketState {
         match self {
             TicketState::Open => "open",
             TicketState::Requested => "requested",
+            TicketState::UnderReview => "under_review",
             TicketState::Emergency => "emergency",
             TicketState::Claimed => "claimed",
             TicketState::InProgress => "in_progress",
@@ -79,6 +90,7 @@ impl TicketState {
         Some(match s {
             "open" => TicketState::Open,
             "requested" => TicketState::Requested,
+            "under_review" => TicketState::UnderReview,
             "emergency" => TicketState::Emergency,
             "claimed" => TicketState::Claimed,
             "in_progress" => TicketState::InProgress,
@@ -106,6 +118,7 @@ impl TicketState {
 pub enum Actor {
     Agent,
     System,
+    User,
 }
 
 /// Valid transition table (D23 & D28): `unfinished` and automatic entry to `pending` are system-only.
@@ -133,18 +146,24 @@ pub fn can_transition(from: TicketState, to: TicketState, actor: Actor) -> bool 
         | (Pending, InProgress)
         | (Pending, Open)
         | (Pending, Cancelled)
-        // Worker bug request & emergency lifecycle (D40).
+        // Worker bug request & emergency lifecycle (D40 / I2-C.4).
         | (Requested, Open)
+        | (Requested, UnderReview)
         | (Requested, Cancelled)
+        | (UnderReview, Requested)
+        | (UnderReview, Open)
+        | (UnderReview, Cancelled)
         | (Emergency, Claimed)
         | (Emergency, Open)
         | (Emergency, Cancelled) => true,
-        // Automatic promotion to `emergency` by system janitor after 1-minute review window (D40).
+        // Automatic promotion to `emergency` by system janitor after 3-minute review window (never from `under_review`).
         (Requested, Emergency) => actor == Actor::System,
         // Automatic `pending` when a virtual session expires or on reference cascade (D28).
         (Open, Pending) | (Claimed, Pending) | (InProgress, Pending) | (Blocked, Pending) => {
             actor == Actor::System
         }
+        // Operator verification-gate override may complete an active ticket directly (T-32.2).
+        (InProgress, Done) | (Claimed, Done) | (Unfinished, Done) => actor == Actor::User,
         // `unfinished` only by the system, and only from an already-committed ticket (D23).
         (Review, Unfinished) | (Done, Unfinished) => actor == Actor::System,
         _ => false,
@@ -283,6 +302,7 @@ pub fn plan_propagation(
             | TicketState::InProgress
             | TicketState::Open
             | TicketState::Requested
+            | TicketState::UnderReview
             | TicketState::Emergency
             | TicketState::Blocked
             | TicketState::Pending
@@ -1314,7 +1334,9 @@ mod tests {
             Some(RequestUrgency::Emergency)
         );
         assert_eq!(RequestUrgency::parse("urgent"), None);
-        assert_eq!(EMERGENCY_REVIEW_WINDOW_MS, 60_000);
+        assert_eq!(EMERGENCY_REVIEW_WINDOW_MS, 180_000);
+        assert_eq!(MAX_CLAIM_EXTEND_MS, 600_000);
+        assert_eq!(MAX_CLAIM_EXTEND_COUNT, 1);
         assert_eq!(MAX_ACTIVE_EMERGENCY_PER_SESSION, 5);
 
         assert_eq!(
@@ -1322,17 +1344,42 @@ mod tests {
             Some(TicketState::Requested)
         );
         assert_eq!(
+            TicketState::parse("under_review"),
+            Some(TicketState::UnderReview)
+        );
+        assert_eq!(
             TicketState::parse("emergency"),
             Some(TicketState::Emergency)
         );
         assert!(!TicketState::Requested.allows_work());
+        assert!(!TicketState::UnderReview.allows_work());
         assert!(!TicketState::Emergency.allows_work());
 
-        // Requested -> Emergency is system-only (1-minute janitor escalation)
+        // Requested -> Emergency is system-only; UnderReview -> Emergency is forbidden (timer stopped)
         assert!(can_transition(
             TicketState::Requested,
             TicketState::Emergency,
             Actor::System
+        ));
+        assert!(!can_transition(
+            TicketState::UnderReview,
+            TicketState::Emergency,
+            Actor::System
+        ));
+        assert!(can_transition(
+            TicketState::Requested,
+            TicketState::UnderReview,
+            Actor::Agent
+        ));
+        assert!(can_transition(
+            TicketState::UnderReview,
+            TicketState::Open,
+            Actor::Agent
+        ));
+        assert!(can_transition(
+            TicketState::UnderReview,
+            TicketState::Cancelled,
+            Actor::Agent
         ));
         assert!(!can_transition(
             TicketState::Requested,

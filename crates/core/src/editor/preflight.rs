@@ -1,10 +1,159 @@
-//! Preflight before commit (T-2.4, F2d).
+//! Preflight before commit (T-2.4, F2d, I2-B.1).
 //!
-//! MVP: reject clearly broken code via a Rust syntax check (`ast-engine`).
-//! A full compile check (e.g. `cargo check`) is not run — expensive and requires
-//! a target workspace; the F2d boundary is "invalid code does not enter trunk".
+//! MVP: reject clearly broken code via a syntax check (`ast-engine`).
+//! For Go files (`I2-B.1`), when `tree-sitter-go` reports an `ERROR`/`MISSING`
+//! node, run `gofmt -e` with a bounded timeout as the authoritative Go parser
+//! verifier before rejecting the commit, and include the `tree-sitter-go`
+//! crate/grammar version in syntax error messages.
 
-use mcp_studio_ast_engine::{AstLanguage, check_syntax_in};
+use std::io::{Read, Write};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use mcp_studio_ast_engine::{AstLanguage, SyntaxError, check_syntax_in, go_grammar_info};
+
+const GOFMT_TIMEOUT_MS: u64 = 3_000;
+const MAX_GOFMT_STDERR_BYTES: usize = 64 * 1024;
+
+struct ChildReaper(Option<Child>);
+
+impl Drop for ChildReaper {
+    fn drop(&mut self) {
+        if let Some(mut ch) = self.0.take() {
+            crate::terminate_child(&mut ch);
+        }
+    }
+}
+
+enum GofmtCheck {
+    Valid,
+    Invalid(String),
+    TimedOut,
+    Unavailable(String),
+}
+
+fn run_gofmt_syntax_check(source: &str, gofmt_bin: &str, timeout: Duration) -> GofmtCheck {
+    let mut child = match Command::new(gofmt_bin)
+        .arg("-e")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(ch) => ch,
+        Err(e) => return GofmtCheck::Unavailable(e.to_string()),
+    };
+
+    let stdin_pipe = child.stdin.take();
+    let stderr_pipe = child.stderr.take();
+
+    if let Some(mut stdin) = stdin_pipe {
+        let payload = source.as_bytes().to_vec();
+        thread::spawn(move || {
+            if let Err(e) = stdin.write_all(&payload)
+                && e.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                eprintln!("mcp-studio: gofmt -e stdin write warning: {e}");
+            }
+        });
+    }
+
+    let (tx_err, rx_err) = mpsc::channel();
+    if let Some(err) = stderr_pipe {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Err(e) = err
+                .take(MAX_GOFMT_STDERR_BYTES as u64)
+                .read_to_end(&mut buf)
+            {
+                eprintln!("mcp-studio: failed reading gofmt -e stderr: {e}");
+            }
+            if tx_err.send(buf).is_err() {
+                // Caller timed out and dropped receiver.
+            }
+        });
+    }
+
+    let mut guard = ChildReaper(Some(child));
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        let Some(ch) = guard.0.as_mut() else {
+            return GofmtCheck::Unavailable("gofmt process handle missing".to_string());
+        };
+        match ch.try_wait() {
+            Ok(Some(st)) => {
+                guard.0.take();
+                break st;
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    drop(guard);
+                    return GofmtCheck::TimedOut;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                drop(guard);
+                return GofmtCheck::Unavailable(format!("wait failed: {e}"));
+            }
+        }
+    };
+
+    if status.success() {
+        return GofmtCheck::Valid;
+    }
+
+    let stderr_text = rx_err
+        .recv_timeout(Duration::from_millis(200))
+        .ok()
+        .map(|b| String::from_utf8_lossy(&b).trim().to_string())
+        .unwrap_or_default();
+    GofmtCheck::Invalid(stderr_text)
+}
+
+/// Evaluate a `tree-sitter-go` syntax check result with an authoritative bounded
+/// `gofmt -e` fallback (`I2-B.1`).
+///
+/// - Fast path: if `ts_res` is `Ok(())`, returns `Ok(())` without spawning `gofmt`.
+/// - Fallback: when `tree-sitter-go` reports an error, verifies `source` via `gofmt -e`;
+///   if `gofmt -e` exits 0, the tree-sitter error was a false positive and preflight passes.
+/// - Error reporting: always includes `tree-sitter-go` crate/grammar version.
+pub fn verify_go_syntax_with_fallback(
+    source: &str,
+    ts_res: Result<(), SyntaxError>,
+    gofmt_bin: &str,
+    timeout: Duration,
+) -> Result<(), String> {
+    let Err(ts_err) = ts_res else {
+        return Ok(());
+    };
+    let ts_msg = ts_err.to_string();
+    let base_msg = if ts_msg.contains("tree-sitter-go") {
+        ts_msg
+    } else {
+        format!("{ts_msg} [{}]", go_grammar_info())
+    };
+
+    match run_gofmt_syntax_check(source, gofmt_bin, timeout) {
+        GofmtCheck::Valid => Ok(()),
+        GofmtCheck::Invalid(stderr) => {
+            if stderr.is_empty() {
+                Err(format!("{base_msg}; gofmt -e rejected syntax"))
+            } else {
+                Err(format!("{base_msg}; gofmt -e: {stderr}"))
+            }
+        }
+        GofmtCheck::TimedOut => Err(format!(
+            "{base_msg}; gofmt -e fallback timed out after {}ms",
+            timeout.as_millis()
+        )),
+        GofmtCheck::Unavailable(reason) => Err(format!(
+            "{base_msg}; gofmt -e fallback unavailable: {reason}"
+        )),
+    }
+}
 
 /// `Ok(())` if `bytes` are valid UTF-8 with valid Rust syntax; otherwise an
 /// error message explaining why (for the commit pipeline to reject).
@@ -16,7 +165,16 @@ pub fn syntax_preflight(bytes: &[u8]) -> Result<(), String> {
 pub fn syntax_preflight_in(bytes: &[u8], lang: AstLanguage) -> Result<(), String> {
     let source =
         std::str::from_utf8(bytes).map_err(|_| "file contents are not valid UTF-8".to_string())?;
-    check_syntax_in(source, lang).map_err(|e| e.to_string())
+    let ts_res = check_syntax_in(source, lang);
+    if lang == AstLanguage::Go {
+        return verify_go_syntax_with_fallback(
+            source,
+            ts_res,
+            "gofmt",
+            Duration::from_millis(GOFMT_TIMEOUT_MS),
+        );
+    }
+    ts_res.map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -36,5 +194,105 @@ mod tests {
     #[test]
     fn non_utf8_rejected() {
         assert!(syntax_preflight(&[0xff, 0xfe, 0x00]).is_err());
+    }
+
+    #[test]
+    fn i2_b1_valid_go_passes_and_false_positive_recovers_via_gofmt_fallback() {
+        let valid_go = "package main\n\nfunc Add(a, b int) int {\n\treturn a + b\n}\n";
+        assert!(syntax_preflight_in(valid_go.as_bytes(), AstLanguage::Go).is_ok());
+
+        // Simulate a tree-sitter-go ERROR false positive on valid Go source:
+        // authoritative `gofmt -e` accepts it so preflight passes.
+        let simulated_ts_err = Err(SyntaxError {
+            message: "error node: ERROR".to_string(),
+            start_byte: 14,
+            end_byte: 30,
+        });
+        assert!(
+            verify_go_syntax_with_fallback(
+                valid_go,
+                simulated_ts_err,
+                "gofmt",
+                Duration::from_millis(GOFMT_TIMEOUT_MS),
+            )
+            .is_ok(),
+            "valid Go code must pass when gofmt -e overrides a tree-sitter-go false positive"
+        );
+    }
+
+    #[test]
+    fn i2_b1_broken_go_rejected_with_grammar_version_and_gofmt_details() {
+        let broken_go = b"package main\n\nfunc Broken( {\n";
+        let err = syntax_preflight_in(broken_go, AstLanguage::Go).unwrap_err();
+        assert!(
+            err.contains("tree-sitter-go v"),
+            "error must include tree-sitter-go crate version: {err}"
+        );
+        assert!(
+            err.contains("gofmt -e"),
+            "error must include gofmt -e confirmation: {err}"
+        );
+    }
+
+    #[test]
+    fn i2_b1_missing_gofmt_fallback_still_reports_grammar_version() {
+        let valid_go = "package main\nfunc main() {}\n";
+        let simulated_ts_err = Err(SyntaxError {
+            message: "error node: ERROR".to_string(),
+            start_byte: 0,
+            end_byte: 5,
+        });
+        let err = verify_go_syntax_with_fallback(
+            valid_go,
+            simulated_ts_err,
+            "__nonexistent_gofmt_binary_for_test__",
+            Duration::from_millis(500),
+        )
+        .unwrap_err();
+        assert!(err.contains("tree-sitter-go v"), "err={err}");
+        assert!(err.contains("gofmt -e fallback unavailable"), "err={err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn i2_b1_gofmt_fallback_enforces_bounded_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "mcp-preflight-timeout-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_gofmt = dir.join("fake-gofmt");
+        std::fs::write(&fake_gofmt, "#!/bin/sh\nsleep 5\n").unwrap();
+        let mut perms = std::fs::metadata(&fake_gofmt).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_gofmt, perms).unwrap();
+
+        let simulated_ts_err = Err(SyntaxError {
+            message: "error node: ERROR".to_string(),
+            start_byte: 0,
+            end_byte: 5,
+        });
+        let started = Instant::now();
+        let err = verify_go_syntax_with_fallback(
+            "package main\nfunc main() {}\n",
+            simulated_ts_err,
+            fake_gofmt.to_str().unwrap(),
+            Duration::from_millis(120),
+        )
+        .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timeout must terminate slow gofmt quickly"
+        );
+        assert!(err.contains("timed out"), "err={err}");
+        assert!(err.contains("tree-sitter-go v"), "err={err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

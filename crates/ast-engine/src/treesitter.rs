@@ -1267,15 +1267,37 @@ pub fn check_syntax(source: &str) -> Result<(), SyntaxError> {
     check_syntax_in(source, AstLanguage::Rust)
 }
 
+/// Resolved `tree-sitter-go` crate version embedded at build time (`I2-B.1`).
+pub const TREE_SITTER_GO_VERSION: &str = env!("MCP_STUDIO_TREE_SITTER_GO_VERSION");
+
+/// Human-readable `tree-sitter-go` crate and ABI version descriptor (`I2-B.1`).
+pub fn go_grammar_info() -> String {
+    let lang = ts_language(AstLanguage::Go);
+    format!(
+        "tree-sitter-go v{} (ABI v{})",
+        TREE_SITTER_GO_VERSION,
+        lang.abi_version()
+    )
+}
+
 /// Check syntax for `lang`: `Err(SyntaxError)` when the AST contains an `ERROR`/`MISSING` node.
 pub fn check_syntax_in(source: &str, lang: AstLanguage) -> Result<(), SyntaxError> {
     let tree = parse_in(source, lang).map_err(|e| SyntaxError {
-        message: e.to_string(),
+        message: if lang == AstLanguage::Go {
+            format!("{e} [{}]", go_grammar_info())
+        } else {
+            e.to_string()
+        },
         start_byte: 0,
         end_byte: 0,
     })?;
     match first_syntax_error(tree.root_node()) {
-        Some(e) => Err(e),
+        Some(mut e) => {
+            if lang == AstLanguage::Go {
+                e.message = format!("{} [{}]", e.message, go_grammar_info());
+            }
+            Err(e)
+        }
         None => Ok(()),
     }
 }

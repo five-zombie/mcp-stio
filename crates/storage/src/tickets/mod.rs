@@ -10,10 +10,11 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::db::DbError;
 use mcp_studio_core::tickets::{
-    Actor, CurrentContract, EMERGENCY_REVIEW_WINDOW_MS, FileTarget,
-    MAX_ACTIVE_EMERGENCY_PER_SESSION, MAX_VIRTUAL_SESSION_TTL_MS, MutationEvent, NoteCategory,
-    NoticeKind, PropagationAction, ReadRow, RefRow, RequestUrgency, TicketCategory, TicketState,
-    can_transition, plan_propagation, stale_refs,
+    Actor, CLAIM_HOLD_GRACE_MS, CurrentContract, EMERGENCY_REVIEW_WINDOW_MS, FileTarget,
+    MAX_ACTIVE_EMERGENCY_PER_SESSION, MAX_CLAIM_EXTEND_COUNT, MAX_CLAIM_EXTEND_MS,
+    MAX_VIRTUAL_SESSION_TTL_MS, MutationEvent, NoteCategory, NoticeKind, PropagationAction,
+    ReadRow, RefRow, RequestUrgency, TicketCategory, TicketState, can_transition, plan_propagation,
+    stale_refs,
 };
 
 mod contracts;
@@ -59,9 +60,14 @@ pub struct Ticket {
     pub request_evidence: String,
     pub blocked_ticket_id: Option<String>,
     pub emergency_at: Option<i64>,
+    pub escalation_paused_remaining_ms: Option<i64>,
     pub files_json: String,
     pub knowledge_refs_json: String,
     pub claim_expires_at: Option<i64>,
+    pub claim_hold_at: Option<i64>,
+    pub claim_extended_count: i64,
+    pub claim_paused_at: Option<i64>,
+    pub priority_session_id: Option<String>,
     pub expires_at: Option<i64>,
     pub plan_version: i64,
     pub contract_mutations: i64,
@@ -150,6 +156,13 @@ pub enum TicketError {
         existing_ticket_id: String,
         state: String,
     },
+    ClaimHoldActive {
+        ticket_id: String,
+    },
+    ClaimExtendExhausted,
+    DuplicateNotApplied {
+        reason: String,
+    },
 }
 
 impl std::fmt::Display for TicketError {
@@ -189,6 +202,17 @@ impl std::fmt::Display for TicketError {
                 f,
                 "duplicate active bugfix ticket '{existing_ticket_id}' (state='{state}') already covers the same target"
             ),
+            TicketError::ClaimHoldActive { ticket_id } => write!(
+                f,
+                "ticket '{ticket_id}' is on hold after claim window expired; call ticket.extend_claim (allowed once, max 10 minutes) to resume"
+            ),
+            TicketError::ClaimExtendExhausted => write!(
+                f,
+                "claim time extension limit reached: a ticket claim can only be extended once"
+            ),
+            TicketError::DuplicateNotApplied { reason } => {
+                write!(f, "cannot close request as duplicate_resolved: {reason}")
+            }
         }
     }
 }
@@ -372,7 +396,8 @@ pub fn get_ticket(conn: &Connection, ws: &str, id: &str) -> Result<Option<Ticket
     conn.query_row(
         "SELECT id, workspace_id, plan_id, milestone, title, description, ticket_type, state, pending_reason, owner_agent,
                 mcp_session_id, created_by_session_id, request_urgency, request_reason, request_evidence,
-                blocked_ticket_id, emergency_at, files_json, knowledge_refs_json, claim_expires_at, expires_at,
+                blocked_ticket_id, emergency_at, escalation_paused_remaining_ms, files_json, knowledge_refs_json,
+                claim_expires_at, claim_hold_at, claim_extended_count, claim_paused_at, priority_session_id, expires_at,
                 plan_version, contract_mutations, plan_frozen, plan_frozen_reason, created_at, updated_at
          FROM tickets WHERE workspace_id = ?1 AND id = ?2",
         params![ws, id],
@@ -401,16 +426,21 @@ fn row_to_ticket(row: &rusqlite::Row) -> rusqlite::Result<Ticket> {
         request_evidence: row.get(14)?,
         blocked_ticket_id: row.get(15)?,
         emergency_at: row.get(16)?,
-        files_json: row.get(17)?,
-        knowledge_refs_json: row.get(18)?,
-        claim_expires_at: row.get(19)?,
-        expires_at: row.get(20)?,
-        plan_version: row.get(21)?,
-        contract_mutations: row.get(22)?,
-        plan_frozen: row.get::<_, i64>(23)? != 0,
-        plan_frozen_reason: row.get(24)?,
-        created_at: row.get(25)?,
-        updated_at: row.get(26)?,
+        escalation_paused_remaining_ms: row.get(17)?,
+        files_json: row.get(18)?,
+        knowledge_refs_json: row.get(19)?,
+        claim_expires_at: row.get(20)?,
+        claim_hold_at: row.get(21)?,
+        claim_extended_count: row.get(22)?,
+        claim_paused_at: row.get(23)?,
+        priority_session_id: row.get(24)?,
+        expires_at: row.get(25)?,
+        plan_version: row.get(26)?,
+        contract_mutations: row.get(27)?,
+        plan_frozen: row.get::<_, i64>(28)? != 0,
+        plan_frozen_reason: row.get(29)?,
+        created_at: row.get(30)?,
+        updated_at: row.get(31)?,
     })
 }
 
@@ -423,7 +453,8 @@ pub fn list_tickets(
         .prepare(
             "SELECT id, workspace_id, plan_id, milestone, title, description, ticket_type, state, pending_reason, owner_agent,
                     mcp_session_id, created_by_session_id, request_urgency, request_reason, request_evidence,
-                    blocked_ticket_id, emergency_at, files_json, knowledge_refs_json, claim_expires_at, expires_at,
+                    blocked_ticket_id, emergency_at, escalation_paused_remaining_ms, files_json, knowledge_refs_json,
+                    claim_expires_at, claim_hold_at, claim_extended_count, claim_paused_at, priority_session_id, expires_at,
                     plan_version, contract_mutations, plan_frozen, plan_frozen_reason, created_at, updated_at
              FROM tickets WHERE workspace_id = ?1 AND (?2 IS NULL OR state = ?2)
              ORDER BY created_at DESC LIMIT 500",
@@ -602,18 +633,39 @@ fn transition_inner(
     } else {
         String::new()
     };
-    let next_claim_expires = if matches!(
+    let reset_claim_meta = matches!(
         to,
         TicketState::Open | TicketState::Pending | TicketState::Done | TicketState::Cancelled
-    ) {
+    );
+    let next_claim_expires = if reset_claim_meta {
         None
     } else {
         t.claim_expires_at
+    };
+    let next_claim_hold = if reset_claim_meta {
+        None
+    } else {
+        t.claim_hold_at
+    };
+    let next_claim_extended = if reset_claim_meta {
+        0
+    } else {
+        t.claim_extended_count
+    };
+    let next_claim_paused = if reset_claim_meta {
+        None
+    } else {
+        t.claim_paused_at
     };
     let next_emergency_at = if matches!(to, TicketState::Done | TicketState::Cancelled) {
         None
     } else {
         t.emergency_at
+    };
+    let next_escalation_paused = if matches!(to, TicketState::Done | TicketState::Cancelled) {
+        None
+    } else {
+        t.escalation_paused_remaining_ms
     };
     conn.execute(
         "UPDATE tickets
@@ -622,16 +674,24 @@ fn transition_inner(
                 owner_agent = ?3,
                 mcp_session_id = ?4,
                 claim_expires_at = ?5,
-                emergency_at = ?6,
-                updated_at = ?7
-          WHERE workspace_id = ?8 AND id = ?9",
+                claim_hold_at = ?6,
+                claim_extended_count = ?7,
+                claim_paused_at = ?8,
+                emergency_at = ?9,
+                escalation_paused_remaining_ms = ?10,
+                updated_at = ?11
+          WHERE workspace_id = ?12 AND id = ?13",
         params![
             to.as_str(),
             pending_reason,
             owner,
             session,
             next_claim_expires,
+            next_claim_hold,
+            next_claim_extended,
+            next_claim_paused,
             next_emergency_at,
+            next_escalation_paused,
             now,
             ws,
             ticket_id
@@ -646,10 +706,10 @@ fn transition_inner(
     }
     audit(
         conn,
-        if actor == Actor::System {
-            "system"
-        } else {
-            "oauth"
+        match actor {
+            Actor::System => "system",
+            Actor::User => "user",
+            Actor::Agent => "oauth",
         },
         actor_id,
         "ticket.transition",
@@ -671,7 +731,9 @@ fn transition_inner(
     if to == TicketState::Done {
         // Count of restored children is not needed by transition_inner; errors propagate via `?`.
         let _restored = restore_unblocked_pending_children(conn, ws, ticket_id, now)?;
-        // D40: close any remaining overlapping `requested`/`emergency` bugfix requests as `duplicate_resolved`.
+        // D40 / I2-C.2: close overlapping `requested`/`under_review`/`emergency` bugfix requests as
+        // `duplicate_resolved` ONLY when the completed bugfix ticket has verified applied edits
+        // (active non-no-op `edit_provenance` and disk file presence when project_dir exists).
         if t.ticket_type.as_deref() == Some("bugfix") {
             let done_targets = parse_ticket_files(&t.files_json);
             if !done_targets.is_empty() {
@@ -681,7 +743,7 @@ fn transition_inner(
                          WHERE workspace_id = ?1
                            AND id <> ?2
                            AND ticket_type = 'bugfix'
-                           AND state IN ('requested','emergency')",
+                           AND state IN ('requested','under_review','emergency')",
                     )
                     .map_err(|e| from_db(db_err(e)))?;
                 let candidates: Vec<(String, String)> = dup_stmt
@@ -691,11 +753,13 @@ fn transition_inner(
                     .map_err(|e| from_db(db_err(e)))?;
                 for (dup_id, dup_files) in candidates {
                     let dup_targets = parse_ticket_files(&dup_files);
-                    if targets_overlap(&done_targets, &dup_targets) {
+                    if targets_overlap(&done_targets, &dup_targets)
+                        && verify_ticket_applied_for_targets(conn, ws, ticket_id, &dup_targets)?
+                    {
                         conn.execute(
                             "UPDATE tickets
                              SET state = 'cancelled', pending_reason = 'duplicate_resolved',
-                                 emergency_at = NULL, updated_at = ?1
+                                 emergency_at = NULL, escalation_paused_remaining_ms = NULL, updated_at = ?1
                              WHERE workspace_id = ?2 AND id = ?3",
                             params![now, ws, &dup_id],
                         )
@@ -790,7 +854,7 @@ pub fn try_claim_with_session(
         .map_err(|e| from_db(db_err(e)))?;
     let result = (|| {
         let t = get_ticket(conn, ws, ticket_id)?.ok_or(TicketError::NotFound)?;
-        if t.state == "requested" {
+        if t.state == "requested" || t.state == "under_review" {
             return Err(TicketError::RequestReviewPending {
                 emergency_at: t.emergency_at,
             });
@@ -805,6 +869,14 @@ pub fn try_claim_with_session(
         {
             return Err(TicketError::CreatorOwnershipLocked(format!(
                 "ticket '{ticket_id}' is reserved for creator session '{creator_sid}' unless released by Lead Planner"
+            )));
+        }
+        // I2-C.3: `priority_session_id` steering prevents other workers from racing/prepping a steered ticket.
+        if let Some(ref prio_sid) = t.priority_session_id
+            && mcp_session_id != Some(prio_sid.as_str())
+        {
+            return Err(TicketError::CreatorOwnershipLocked(format!(
+                "ticket '{ticket_id}' is prioritized for session '{prio_sid}'"
             )));
         }
 
@@ -875,7 +947,8 @@ pub fn try_claim_with_session(
         let lease_expiry = now.saturating_add(lease_ms.max(0));
         conn.execute(
             "UPDATE tickets SET state = 'claimed', owner_agent = ?1, mcp_session_id = ?2,
-                 claim_expires_at = ?3, updated_at = ?4
+                 claim_expires_at = ?3, claim_hold_at = NULL, claim_extended_count = 0,
+                 claim_paused_at = NULL, priority_session_id = NULL, updated_at = ?4
              WHERE workspace_id = ?5 AND id = ?6 AND state IN ('open','emergency','unfinished')",
             params![agent_id, mcp_session_id, lease_expiry, now, ws, ticket_id],
         )
@@ -910,11 +983,249 @@ pub fn renew_lease(
         .execute(
             "UPDATE tickets SET claim_expires_at = ?1, updated_at = ?2
              WHERE workspace_id = ?3 AND id = ?4 AND owner_agent = ?5
-               AND state IN ('claimed','in_progress')",
+               AND state IN ('claimed','in_progress')
+               AND claim_hold_at IS NULL",
             params![lease_expiry, now, ws, ticket_id, agent_id],
         )
         .map_err(|e| from_db(db_err(e)))?;
     Ok(n > 0)
+}
+
+/// Pause claim deadline while an in-flight `buffer.commit` or `job.wait` executes (I2-C.3).
+pub fn pause_claim_timer(
+    conn: &Connection,
+    ws: &str,
+    ticket_id: &str,
+    now: i64,
+) -> Result<bool, TicketError> {
+    let n = conn
+        .execute(
+            "UPDATE tickets
+             SET claim_paused_at = ?1, updated_at = ?1
+             WHERE workspace_id = ?2 AND id = ?3
+               AND state IN ('claimed','in_progress','unfinished')
+               AND claim_expires_at IS NOT NULL
+               AND claim_hold_at IS NULL
+               AND claim_paused_at IS NULL",
+            params![now, ws, ticket_id],
+        )
+        .map_err(|e| from_db(db_err(e)))?;
+    Ok(n > 0)
+}
+
+/// Resume claim deadline after an in-flight `buffer.commit` or `job.wait`, shifting
+/// `claim_expires_at` forward by the elapsed pause duration (I2-C.3).
+pub fn resume_claim_timer(
+    conn: &Connection,
+    ws: &str,
+    ticket_id: &str,
+    now: i64,
+) -> Result<bool, TicketError> {
+    let Some(t) = get_ticket(conn, ws, ticket_id)? else {
+        return Ok(false);
+    };
+    let Some(paused_at) = t.claim_paused_at else {
+        return Ok(false);
+    };
+    let delta = now.saturating_sub(paused_at).max(0);
+    let next_exp = t.claim_expires_at.map(|exp| exp.saturating_add(delta));
+    let n = conn
+        .execute(
+            "UPDATE tickets
+             SET claim_expires_at = ?1, claim_paused_at = NULL, updated_at = ?2
+             WHERE workspace_id = ?3 AND id = ?4 AND claim_paused_at IS NOT NULL",
+            params![next_exp, now, ws, ticket_id],
+        )
+        .map_err(|e| from_db(db_err(e)))?;
+    Ok(n > 0)
+}
+
+/// Extend a held or active claim window (I2-C.3):
+/// - Workers may extend **at most once** (`MAX_CLAIM_EXTEND_COUNT = 1`) for up to **10 minutes** (`MAX_CLAIM_EXTEND_MS = 600_000`).
+/// - Lead Planner / Operator (`is_lead_override = true`) may extend any specific claimed/in_progress/held ticket.
+// maps 1:1 to claim extension ownership, bounds, and timestamp
+#[allow(clippy::too_many_arguments)]
+pub fn extend_ticket_claim(
+    conn: &Connection,
+    ws: &str,
+    ticket_id: &str,
+    agent_id: &str,
+    session_id: Option<&str>,
+    is_lead_override: bool,
+    extend_ms: i64,
+    now: i64,
+) -> Result<Ticket, TicketError> {
+    if extend_ms <= 0 || extend_ms > MAX_CLAIM_EXTEND_MS {
+        return Err(TicketError::Duplicate(format!(
+            "extend_ms must be in 1..={MAX_CLAIM_EXTEND_MS} ms (max 10 minutes)"
+        )));
+    }
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|e| from_db(db_err(e)))?;
+    let result = (|| {
+        let t = get_ticket(conn, ws, ticket_id)?.ok_or(TicketError::NotFound)?;
+        if !matches!(t.state.as_str(), "claimed" | "in_progress" | "unfinished") {
+            return Err(TicketError::InvalidTransition {
+                from: t.state,
+                to: "claimed".into(),
+            });
+        }
+        let owned = match session_id {
+            Some(sid) if !sid.trim().is_empty() => t.mcp_session_id.as_deref() == Some(sid),
+            _ => t.owner_agent.as_deref() == Some(agent_id),
+        };
+        if !owned && !is_lead_override {
+            return Err(TicketError::CreatorOwnershipLocked(format!(
+                "ticket '{ticket_id}' is not owned by this session/agent"
+            )));
+        }
+        if !is_lead_override && t.claim_extended_count >= MAX_CLAIM_EXTEND_COUNT {
+            return Err(TicketError::ClaimExtendExhausted);
+        }
+        let base = if t.claim_hold_at.is_some() {
+            now
+        } else {
+            t.claim_expires_at.unwrap_or(now).max(now)
+        };
+        let next_exp = base.saturating_add(extend_ms);
+        let next_count = if is_lead_override && !owned {
+            t.claim_extended_count
+        } else {
+            t.claim_extended_count.saturating_add(1)
+        };
+        conn.execute(
+            "UPDATE tickets
+             SET claim_expires_at = ?1,
+                 claim_hold_at = NULL,
+                 claim_extended_count = ?2,
+                 claim_paused_at = NULL,
+                 updated_at = ?3
+             WHERE workspace_id = ?4 AND id = ?5",
+            params![next_exp, next_count, now, ws, ticket_id],
+        )
+        .map_err(|e| from_db(db_err(e)))?;
+        audit(
+            conn,
+            if is_lead_override && !owned {
+                "lead"
+            } else {
+                "oauth"
+            },
+            Some(agent_id),
+            "ticket.claim_extended",
+            Some(ws),
+            Some("ticket"),
+            Some(ticket_id),
+            &serde_json::json!({
+                "was_on_hold": t.claim_hold_at.is_some(),
+                "extend_ms": extend_ms,
+                "claim_expires_at": next_exp,
+                "claim_extended_count": next_count,
+                "lead_override": is_lead_override && !owned,
+            })
+            .to_string(),
+            now,
+        )?;
+        get_ticket(conn, ws, ticket_id)?.ok_or(TicketError::NotFound)
+    })();
+    commit_or_rollback(conn, result)
+}
+
+/// Set or clear `priority_session_id` steering on an open/unclaimed ticket (I2-C.3).
+pub fn set_ticket_priority_session(
+    conn: &Connection,
+    ws: &str,
+    ticket_id: &str,
+    priority_session_id: Option<&str>,
+    actor_type: &str,
+    actor_id: Option<&str>,
+    now: i64,
+) -> Result<Ticket, TicketError> {
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|e| from_db(db_err(e)))?;
+    let result = (|| {
+        let t = get_ticket(conn, ws, ticket_id)?.ok_or(TicketError::NotFound)?;
+        if !matches!(
+            t.state.as_str(),
+            "open" | "requested" | "under_review" | "emergency" | "blocked" | "pending"
+        ) {
+            return Err(TicketError::InvalidTransition {
+                from: t.state,
+                to: "open".into(),
+            });
+        }
+        let clean = priority_session_id.map(str::trim).filter(|s| !s.is_empty());
+        conn.execute(
+            "UPDATE tickets SET priority_session_id = ?1, updated_at = ?2
+             WHERE workspace_id = ?3 AND id = ?4",
+            params![clean, now, ws, ticket_id],
+        )
+        .map_err(|e| from_db(db_err(e)))?;
+        audit(
+            conn,
+            actor_type,
+            actor_id,
+            "ticket.set_priority",
+            Some(ws),
+            Some("ticket"),
+            Some(ticket_id),
+            &serde_json::json!({ "priority_session_id": clean }).to_string(),
+            now,
+        )?;
+        get_ticket(conn, ws, ticket_id)?.ok_or(TicketError::NotFound)
+    })();
+    commit_or_rollback(conn, result)
+}
+
+/// Verify that `ticket_id` has at least one active (non-reverted, non-no-op) `edit_provenance`
+/// record covering `targets`, and when `workspaces.project_dir` exists on disk, verify the
+/// file presence on disk before allowing `duplicate_resolved` cancellation (I2-C.2).
+pub fn verify_ticket_applied_for_targets(
+    conn: &Connection,
+    ws: &str,
+    ticket_id: &str,
+    targets: &[FileTarget],
+) -> Result<bool, TicketError> {
+    let provs = crate::edit_provenance::list_provenance(conn, ws, None, Some(ticket_id), 200)?;
+    let proj_dir_opt: Option<String> = conn
+        .query_row(
+            "SELECT project_dir FROM workspaces WHERE id = ?1",
+            params![ws],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| from_db(db_err(e)))?;
+    let proj_root = proj_dir_opt
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_dir());
+
+    for target in targets {
+        for entry in &provs {
+            if entry.reverted_at.is_some() || entry.path != target.path {
+                continue;
+            }
+            let meaningful = entry.op == "deleted" || entry.before_hash != entry.after_hash;
+            if !meaningful {
+                continue;
+            }
+            if let Some(ref root) = proj_root {
+                let abs = root.join(&entry.path);
+                if entry.op == "deleted" {
+                    if !abs.exists() {
+                        return Ok(true);
+                    }
+                } else if abs.exists() {
+                    return Ok(true);
+                }
+            } else {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Release all `ticket_locks` owned by the ticket (on commit, discard, release, or `pending`).
@@ -961,7 +1272,8 @@ fn expire_virtual_session_to_pending_inner(
     ) {
         conn.execute(
             "UPDATE tickets SET state = 'pending', pending_reason = 'expired',
-                 claim_expires_at = NULL, updated_at = ?1
+                 claim_expires_at = NULL, claim_hold_at = NULL, claim_extended_count = 0,
+                 claim_paused_at = NULL, updated_at = ?1
              WHERE workspace_id = ?2 AND id = ?3",
             params![now, ws, ticket_id],
         )
@@ -1106,7 +1418,8 @@ pub fn resume_pending_ticket_with_session(
         conn.execute(
             "UPDATE tickets SET state = 'claimed', pending_reason = '', owner_agent = ?1,
                  mcp_session_id = COALESCE(?2, mcp_session_id),
-                 claim_expires_at = ?3, updated_at = ?4
+                 claim_expires_at = ?3, claim_hold_at = NULL, claim_extended_count = 0,
+                 claim_paused_at = NULL, updated_at = ?4
              WHERE workspace_id = ?5 AND id = ?6",
             params![agent_id, mcp_session_id, now + ttl_ms, now, ws, ticket_id],
         )
@@ -1215,16 +1528,76 @@ fn restore_unblocked_pending_children(
     Ok(restored)
 }
 
-/// Janitor (D16, D28, D40):
-/// 1. Escalates due `emergency`-urgency requests (> 1 minute without Lead review) to `emergency`.
-/// 2. Expired virtual sessions (active `ticket_locks`) are moved to `pending` (`expired`) + reference cascade.
-/// 3. Expired regular claims are released back to `open`.
-/// 4. Expired tickets in `open`/`blocked`/`cancelled` state are deleted with audit.
+/// Janitor (D16, D28, D40, I2-C.3, I2-C.4):
+/// 1. Escalates due `emergency`-urgency `requested` tickets (> 3 min without Lead review) to `emergency`
+///    (skipping `under_review` where escalation timer is paused).
+/// 2. First expiry of a non-paused claim puts the ticket into grace hold (`claim_hold_at = now`,
+///    `claim_expires_at = now + CLAIM_HOLD_GRACE_MS`) instead of rejecting immediately, so the AI
+///    can extend once (max 10 minutes) and continue its held work.
+/// 3. Expired held/already-extended virtual sessions (`ticket_locks`) move to `pending` (`expired`) + cascade.
+/// 4. Expired held/already-extended regular claims release back to `open`.
+/// 5. Expired tickets in `open`/`blocked`/`cancelled` state are deleted with audit.
 pub fn janitor_run_with_events(
     conn: &Connection,
     now: i64,
 ) -> Result<(u32, u32, Vec<EscalatedEmergency>), TicketError> {
     let escalated = escalate_due_emergency_requests(conn, now)?;
+
+    // Stage 1 (I2-C.3): transition newly-expired active claims (not paused, not yet held,
+    // and never extended) into grace hold instead of releasing/pending immediately.
+    {
+        conn.execute_batch("BEGIN IMMEDIATE;")
+            .map_err(|e| from_db(db_err(e)))?;
+        let hold_res = (|| -> Result<(), TicketError> {
+            let mut to_hold: Vec<(String, String)> = Vec::new();
+            {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT workspace_id, id FROM tickets
+                         WHERE claim_expires_at IS NOT NULL AND claim_expires_at < ?1
+                           AND state IN ('claimed','in_progress')
+                           AND claim_paused_at IS NULL
+                           AND claim_hold_at IS NULL
+                           AND claim_extended_count = 0",
+                    )
+                    .map_err(|e| from_db(db_err(e)))?;
+                let rows = stmt
+                    .query_map(params![now], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .map_err(|e| from_db(db_err(e)))?;
+                for r in rows {
+                    to_hold.push(r.map_err(|e| from_db(db_err(e)))?);
+                }
+            }
+            let grace_exp = now.saturating_add(CLAIM_HOLD_GRACE_MS);
+            for (ws_id, tid) in &to_hold {
+                conn.execute(
+                    "UPDATE tickets
+                     SET claim_hold_at = ?1, claim_expires_at = ?2, updated_at = ?1
+                     WHERE workspace_id = ?3 AND id = ?4 AND claim_hold_at IS NULL",
+                    params![now, grace_exp, ws_id, tid],
+                )
+                .map_err(|e| from_db(db_err(e)))?;
+                audit(
+                    conn,
+                    "system",
+                    None,
+                    "ticket.claim_hold",
+                    Some(ws_id),
+                    Some("ticket"),
+                    Some(tid),
+                    &serde_json::json!({
+                        "reason": "claim_window_expired_entered_hold",
+                        "grace_expires_at": grace_exp,
+                    })
+                    .to_string(),
+                    now,
+                )?;
+            }
+            Ok(())
+        })();
+        commit_or_rollback(conn, hold_res)?;
+    }
+
     let mut virtual_expired: Vec<(String, String)> = Vec::new();
     {
         let mut stmt = conn
@@ -1233,7 +1606,9 @@ pub fn janitor_run_with_events(
                  FROM tickets t
                  JOIN ticket_locks l ON l.workspace_id = t.workspace_id AND l.ticket_id = t.id
                  WHERE t.claim_expires_at IS NOT NULL AND t.claim_expires_at < ?1
-                   AND t.state IN ('claimed','in_progress')",
+                   AND t.state IN ('claimed','in_progress')
+                   AND t.claim_paused_at IS NULL
+                   AND (t.claim_hold_at IS NOT NULL OR t.claim_extended_count >= 1)",
             )
             .map_err(|e| from_db(db_err(e)))?;
         let rows = stmt
@@ -1258,7 +1633,9 @@ pub fn janitor_run_with_events(
                 .prepare(
                     "SELECT workspace_id, id FROM tickets
                      WHERE claim_expires_at IS NOT NULL AND claim_expires_at < ?1
-                       AND state IN ('claimed','in_progress')",
+                       AND state IN ('claimed','in_progress')
+                       AND claim_paused_at IS NULL
+                       AND (claim_hold_at IS NOT NULL OR claim_extended_count >= 1)",
                 )
                 .map_err(|e| from_db(db_err(e)))?;
             let rows = stmt
@@ -1283,9 +1660,13 @@ pub fn janitor_run_with_events(
         }
         let released = conn
             .execute(
-                "UPDATE tickets SET state = 'open', owner_agent = NULL, mcp_session_id = NULL, claim_expires_at = NULL, updated_at = ?1
+                "UPDATE tickets SET state = 'open', owner_agent = NULL, mcp_session_id = NULL,
+                     claim_expires_at = NULL, claim_hold_at = NULL, claim_extended_count = 0,
+                     claim_paused_at = NULL, updated_at = ?1
                  WHERE claim_expires_at IS NOT NULL AND claim_expires_at < ?1
-                   AND state IN ('claimed','in_progress')",
+                   AND state IN ('claimed','in_progress')
+                   AND claim_paused_at IS NULL
+                   AND (claim_hold_at IS NOT NULL OR claim_extended_count >= 1)",
                 params![now],
             )
             .map_err(|e| from_db(db_err(e)))?;

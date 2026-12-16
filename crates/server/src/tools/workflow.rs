@@ -46,6 +46,7 @@ impl ToolRuntime {
             sess_rec,
             user_profile,
             changes_since_audit,
+            deferral,
             profiling_skipped,
             user_profile_skipped,
         ) = {
@@ -86,6 +87,11 @@ impl ToolRuntime {
             let changes_since_audit =
                 mcp_studio_storage::profile::get_workspace_audit_changes(conn.conn(), workspace_id)
                     .unwrap_or(0);
+            let deferral = mcp_studio_storage::profile::get_workspace_audit_deferral(
+                conn.conn(),
+                workspace_id,
+            )
+            .unwrap_or_default();
             let profiling_skipped = mcp_studio_storage::profile::is_workspace_profiling_skipped(
                 conn.conn(),
                 workspace_id,
@@ -103,6 +109,7 @@ impl ToolRuntime {
                 sess_rec,
                 user_profile,
                 changes_since_audit,
+                deferral,
                 profiling_skipped,
                 user_profile_skipped,
             )
@@ -160,9 +167,12 @@ impl ToolRuntime {
             !project_profile_ready
         };
         let profiling_required = user_profiling_required || project_profiling_required;
-        let audit_due = project_profile
-            .as_ref()
-            .is_some_and(|p| p.audit_cadence.is_due(changes_since_audit, p.audit_every_n));
+        let audit_deferred = deferral.is_active(changes_since_audit);
+        let audit_due = mcp_studio_core::profile::is_audit_due(
+            project_profile.as_ref(),
+            changes_since_audit,
+            deferral.deferred_until_changes,
+        );
         let compact_digest = mcp_studio_core::profile::build_compact_constitution_digest(
             user_profile.as_ref(),
             project_profile.as_ref(),
@@ -189,7 +199,11 @@ impl ToolRuntime {
                 "state": t.state,
                 "request_urgency": t.request_urgency,
                 "created_by_session_id": t.created_by_session_id,
+                "priority_session_id": t.priority_session_id,
                 "emergency_at": t.emergency_at,
+                "on_hold": t.claim_hold_at.is_some(),
+                "claim_hold_at": t.claim_hold_at,
+                "claim_extended_count": t.claim_extended_count,
                 "files": repo::parse_ticket_files(&t.files_json),
             });
             if let Some(sid) = session_id
@@ -199,7 +213,7 @@ impl ToolRuntime {
                 my_active_tickets.push(summary.clone());
             }
             match t.state.as_str() {
-                "requested" => {
+                "requested" | "under_review" => {
                     requested_tickets.push(summary);
                 }
                 "emergency" => {
@@ -211,6 +225,11 @@ impl ToolRuntime {
                 "open" => {
                     if deps_not_done.contains(&t.id) {
                         blocked.push(summary);
+                    } else if let Some(ref prio_sid) = t.priority_session_id {
+                        if session_id == Some(prio_sid.as_str()) {
+                            my_priority_tickets.push(summary.clone());
+                            ready_to_claim.push(summary);
+                        }
                     } else if let Some(ref creator_sid) = t.created_by_session_id {
                         if session_id == Some(creator_sid.as_str()) {
                             my_priority_tickets.push(summary.clone());
@@ -258,6 +277,9 @@ impl ToolRuntime {
         let (current_stage, action_mode, next_tool, next_reason, poll_after_ms) =
             if can_manage_tickets && !requested_tickets.is_empty() {
                 let first_id = requested_tickets[0]["id"].as_str().unwrap_or("");
+                let first_state = requested_tickets[0]["state"]
+                    .as_str()
+                    .unwrap_or("requested");
                 let urg = requested_tickets[0]["request_urgency"]
                     .as_str()
                     .unwrap_or("normal");
@@ -266,7 +288,7 @@ impl ToolRuntime {
                     "review_request",
                     "ticket.approve_request",
                     format!(
-                        "Worker bugfix request '{first_id}' (urgency='{urg}') awaits Lead Planner review. Inspect via ticket.read and call ticket.approve_request or ticket.reject_request before creating new plans/tickets."
+                        "Worker bugfix request '{first_id}' (state='{first_state}', urgency='{urg}') awaits Lead Planner review. Inspect via ticket.read; call ticket.review_request to pause the emergency timer while evaluating, then ticket.approve_request or ticket.reject_request before creating new plans/tickets."
                     ),
                     Value::Null,
                 )
@@ -278,14 +300,25 @@ impl ToolRuntime {
                     "claim",
                     "ticket.claim",
                     format!(
-                        "Your requested/emergency bugfix ticket '{first_id}' (state='{first_state}') is ready for you to claim and must be completed by your session. Call ticket.claim immediately."
+                        "Your prioritized/requested/emergency ticket '{first_id}' (state='{first_state}') is ready for you to claim. Call ticket.claim immediately."
                     ),
                     Value::Null,
                 )
             } else if !my_active_tickets.is_empty() {
                 let first_id = my_active_tickets[0]["id"].as_str().unwrap_or("");
                 let first_state = my_active_tickets[0]["state"].as_str().unwrap_or("");
-                if first_state == "claimed" {
+                let first_on_hold = my_active_tickets[0]["on_hold"].as_bool().unwrap_or(false);
+                if first_on_hold {
+                    (
+                        "execution",
+                        "extend_claim",
+                        "ticket.extend_claim",
+                        format!(
+                            "Your active ticket '{first_id}' is on hold after its claim window expired. Call ticket.extend_claim(ticket_id='{first_id}') (allowed once, max 10 minutes) to continue your held work."
+                        ),
+                        Value::Null,
+                    )
+                } else if first_state == "claimed" {
                     (
                         "execution",
                         "code",
@@ -488,6 +521,9 @@ impl ToolRuntime {
             "audit_cadence": project_profile.as_ref().map(|p| p.audit_cadence.as_str()),
             "changes_since_audit": changes_since_audit,
             "audit_due": audit_due,
+            "audit_deferred": audit_deferred,
+            "audit_deferred_until_changes": deferral.deferred_until_changes,
+            "audit_deferred_reason": deferral.reason,
             "audit_skills": project_profile.as_ref().map(|p| p.audit_skills.clone()).unwrap_or_default(),
             "dod": project_profile.as_ref().map(|p| json!({
                 "preset": p.dod_preset.as_str(),
@@ -536,7 +572,7 @@ impl ToolRuntime {
                 "rules": [
                     "Call workflow.status first to inspect session_role and active stage.",
                     "Worker sessions (can_manage_tickets=false) MUST wait and poll workflow.status when ready_to_claim is empty; never call ticket.create or plan.create without Dashboard delegation.",
-                    "If a worker discovers a concrete bug outside active ticket scope, submit ticket.request (bugfix, reason, knowledge_refs, files, urgency='normal'|'emergency'; emergency max 5 active/session, 1-minute auto-escalation).",
+                    "If a worker discovers a concrete bug outside active ticket scope, submit ticket.request (bugfix, reason, knowledge_refs, files, urgency='normal'|'emergency'; emergency max 5 active/session, 3-minute auto-escalation unless paused under_review).",
                     format!("Do not create tickets before relevant {knowledge_dir}/ docs exist (Tier 1 -> Tier 2 -> Tier 3)."),
                     "Use plan.create -> plan.validate -> plan.promote for multi-ticket sprints or milestones (>= 2 tickets); use ticket.create only for 1 isolated task.",
                     "If ready_to_claim or my_priority is non-empty, call ticket.claim instead of creating duplicate tickets."

@@ -135,6 +135,36 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "cloudflare_global_settings",
         sql: include_str!("migrations/0024_cloudflare_global_settings.sql"),
     },
+    Migration {
+        version: 25,
+        name: "ticket_verification_gates",
+        sql: include_str!("migrations/0025_ticket_verification_gates.sql"),
+    },
+    Migration {
+        version: 26,
+        name: "audit_deferral",
+        sql: include_str!("migrations/0026_audit_deferral.sql"),
+    },
+    Migration {
+        version: 27,
+        name: "ticket_under_review_and_claim_hold",
+        sql: include_str!("migrations/0027_ticket_under_review_and_claim_hold.sql"),
+    },
+    Migration {
+        version: 28,
+        name: "agent_support_config",
+        sql: include_str!("migrations/0028_agent_support_config.sql"),
+    },
+    Migration {
+        version: 29,
+        name: "proxy_hub_mcp_mode",
+        sql: include_str!("migrations/0029_proxy_hub_mcp_mode.sql"),
+    },
+    Migration {
+        version: 30,
+        name: "workspace_tool_list_mode",
+        sql: include_str!("migrations/0030_workspace_tool_list_mode.sql"),
+    },
 ];
 
 pub struct Migration {
@@ -354,6 +384,10 @@ pub fn migrate(
     }
 
     for m in pending {
+        let needs_fk_off = m.sql.contains("-- pragma:rebuild_with_fk_off");
+        if needs_fk_off {
+            db.exec("PRAGMA foreign_keys=OFF;")?;
+        }
         let step = (|| -> Result<(), DbError> {
             // m.name is an internal constant (identifier [-a-z0-9]) — safe as an SQL literal.
             db.exec(&format!(
@@ -377,7 +411,13 @@ pub fn migrate(
         if let Err(err) = step {
             // Best-effort rollback: the connection may already be in an error state.
             rollback_db(db);
+            if needs_fk_off && let Err(fk_err) = db.exec("PRAGMA foreign_keys=ON;") {
+                eprintln!("mcp-studio-storage: failed to restore foreign_keys=ON: {fk_err}");
+            }
             return Err(err);
+        }
+        if needs_fk_off {
+            db.exec("PRAGMA foreign_keys=ON;")?;
         }
 
         report.applied += 1;

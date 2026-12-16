@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::buffer::{BufferStore, safe_relative};
 use super::diff::format_bytes_in_memory;
 use super::gate::{Begin, BlockedOp, QuiesceGate};
-use super::stitcher::{BlockEdit, StitchError, stitch, stitch_semantic};
+use super::stitcher::{BlockEdit, StitchError, stitch_buffer};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -216,12 +216,12 @@ impl CommitPipeline {
         let auto_format = self.auto_format;
         let stitched = (|| -> Result<Vec<u8>, CommitError> {
             let detected_lang = mcp_studio_ast_engine::AstLanguage::from_path(req.path);
-            let stitched = match detected_lang {
-                Some(lang) => {
-                    stitch_semantic(req.base_trunk, &req.committed_since_base, &req.edits, lang)?
-                }
-                None => stitch(req.base_trunk, &req.committed_since_base, &req.edits)?,
-            };
+            let stitched = stitch_buffer(
+                req.base_trunk,
+                &req.committed_since_base,
+                &req.edits,
+                detected_lang,
+            )?;
             preflight(&stitched).map_err(CommitError::Preflight)?;
             let formatted = if auto_format {
                 format_bytes_in_memory(&stitched, detected_lang)

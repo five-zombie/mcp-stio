@@ -30,7 +30,7 @@ use mcp_studio_core::editor::diff::{
     CompactDiff, SnippetPatchOutcome, apply_snippet_patch, build_unified_diff, sha256_bytes,
 };
 use mcp_studio_core::editor::preflight::syntax_preflight_in;
-use mcp_studio_core::editor::stitcher::BlockEdit;
+use mcp_studio_core::editor::stitcher::{BlockEdit, compose_live_edit, stitch_buffer};
 use mcp_studio_core::editor::symbol::{
     InsertPosition, plan_delete_in, plan_insert_in, plan_rename_in, plan_replace_in,
 };
@@ -48,6 +48,19 @@ pub struct VirtualSessionInfo {
     pub op: FileOp,
     pub created: bool,
     pub staged_delete: bool,
+}
+
+/// Read-only snapshot of an open virtual buffer session for Dashboard Unified Diff inspection (`F33`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TicketBufferInspection {
+    pub path: String,
+    pub op: String,
+    pub is_new_file: bool,
+    pub staged_delete: bool,
+    pub frozen: bool,
+    pub edit_count: usize,
+    pub before_text: String,
+    pub after_text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +108,14 @@ pub enum SymbolOp {
         symbol: String,
         force: bool,
     },
+}
+
+/// Execution flags for [`VirtualEditorManager::commit_ticket`] (`I2-B.2`).
+#[derive(Default)]
+pub struct CommitOptions<'a> {
+    pub auto_format: bool,
+    pub skip_syntax_preflight: bool,
+    pub diagnostic_resolver: Option<&'a CompositeSymbolSource>,
 }
 
 /// Summary of memory reclaimed during a [`VirtualEditorManager::reclaim`] pass (`D48`).
@@ -255,6 +276,61 @@ fn prune_orphan_committed_logs(ws: &mut WorkspaceVirtualState) -> usize {
     ws.committed_log
         .retain(|path, _| active_paths.contains(path.as_str()));
     before.saturating_sub(ws.committed_log.len())
+}
+
+/// Unified pure stitching entrypoint shared by `buffer.preview`, `inspect_ticket_buffers`,
+/// and `buffer.commit` (`I2-A.1`), guaranteeing 100% byte identity between preview and commit.
+fn stitch_session_bytes(
+    ws: &WorkspaceVirtualState,
+    rel_path: &str,
+    sess: &TicketBufferSession,
+) -> Result<Vec<u8>, String> {
+    let committed_since_base: &[BlockEdit] = ws
+        .committed_log
+        .get(rel_path)
+        .and_then(|log| log.get(sess.base_commit_idx..))
+        .unwrap_or(&[]);
+    let detected_lang = AstLanguage::from_path(rel_path);
+    stitch_buffer(
+        &sess.base_trunk,
+        committed_since_base,
+        &sess.edits,
+        detected_lang,
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Clean up pins, gate waits, and any stale/uncommitted `committed_log` entries belonging to
+/// `ticket_id` after a failed preflight/commit rollback (`I2-A.3`).
+fn purge_failed_commit_state(
+    ws: &mut WorkspaceVirtualState,
+    ticket_id: &str,
+    ticket_paths: &[String],
+    now_ms: i64,
+) {
+    for path in ticket_paths {
+        let sid = session_store_id(ticket_id, path);
+        ws.pipeline.gate_mut().cancel(path, &sid, now_ms);
+        if ws.store.paths(&sid).is_ok()
+            && let Err(e) = ws.store.set_pinned(&sid, false)
+        {
+            eprintln!("mcp-studio: failed to unpin buffer during failed commit cleanup: {e}");
+        }
+        if let Some(sess) = ws.sessions.get(&(ticket_id.to_string(), path.clone()))
+            && let Some(log) = ws.committed_log.get_mut(path)
+            && sess.base_commit_idx < log.len()
+        {
+            let mut idx = sess.base_commit_idx;
+            while idx < log.len() {
+                if log[idx].ticket_id == ticket_id {
+                    log.remove(idx);
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+    }
+    prune_orphan_committed_logs(ws);
 }
 
 pub struct VirtualEditorManager {
@@ -608,6 +684,41 @@ impl VirtualEditorManager {
         ws.store.tick(now_ms);
         let base_trunk = intern_shared_trunk(ws, rel_path, base_trunk);
         let store_id = session_store_id(ticket_id, rel_path);
+        let sess_key = (ticket_id.to_string(), rel_path.to_string());
+
+        // Idempotent reopen of an active session whose disk base is unchanged (e.g. resuming a
+        // pending ticket) keeps its composed edits & SSD journal in sync (`I2-A.1`).
+        if let Some(existing) = ws.sessions.get_mut(&sess_key)
+            && existing.base_trunk.as_ref() == base_trunk.as_ref()
+        {
+            existing.targets = targets.to_vec();
+            existing.staged_delete = is_whole_file_delete;
+            existing.frozen = false;
+            let existing_base = Arc::clone(&existing.base_trunk);
+            ensure_materialized_in(
+                &mut ws.store,
+                &ws.project_dir,
+                &store_id,
+                rel_path,
+                &existing_base,
+            )?;
+            return Ok(VirtualSessionInfo {
+                ticket_id: ticket_id.to_string(),
+                path: rel_path.to_string(),
+                owner: owner.to_string(),
+                op: primary_op,
+                created: existing.is_new_file,
+                staged_delete: is_whole_file_delete,
+            });
+        }
+
+        // Fresh open or reopen after discard/disk change: purge any leftover journal or gate
+        // wait entry for this `(ticket_id, rel_path)` so stale units cannot bleed across opens (`I2-A.3`).
+        ws.store
+            .discard(&store_id)
+            .map_err(|e| format!("failed clearing stale buffer journal: {e}"))?;
+        ws.pipeline.gate_mut().cancel(rel_path, &store_id, now_ms);
+
         let trunk = SessionTrunk {
             rel_path,
             base_trunk: &base_trunk,
@@ -623,7 +734,7 @@ impl VirtualEditorManager {
         let base_commit_idx = ws.committed_log.get(rel_path).map(|v| v.len()).unwrap_or(0);
 
         ws.sessions.insert(
-            (ticket_id.to_string(), rel_path.to_string()),
+            sess_key,
             TicketBufferSession {
                 targets: targets.to_vec(),
                 base_trunk,
@@ -857,7 +968,8 @@ impl VirtualEditorManager {
     }
 
     /// Apply a raw byte-range patch to an open ticket file buffer (or CoW branch).
-    /// Enforces `FileTarget` bounds: rejects whole-file delete targets and symbol-scoped targets.
+    /// Enforces `FileTarget` bounds and guards against accidental `start=0, end=0` prepends
+    /// on non-empty `update` buffers unless `allow_prepend` is explicitly `true` (`I2-A.2`).
     #[allow(clippy::too_many_arguments)] // maps directly to buffer.patch tool arguments
     pub fn patch_buffer(
         &mut self,
@@ -870,6 +982,7 @@ impl VirtualEditorManager {
         end: usize,
         replacement: &str,
         expected_hash: Option<&str>,
+        allow_prepend: bool,
         now_ms: i64,
     ) -> Result<PatchBufferOutput, String> {
         let branch_name = match branch {
@@ -931,6 +1044,13 @@ impl VirtualEditorManager {
                 .to_string());
             }
         }
+        if start == 0 && end == 0 && !sess.is_new_file && !before_bytes.is_empty() && !allow_prepend
+        {
+            return Err(format!(
+                "refusing to prepend at start=0, end=0 on non-empty update buffer '{rel_path}' ({} bytes); use mode='replace' (or omit start/end) to replace the entire file, or pass allow_prepend=true to explicitly insert at byte 0",
+                before_bytes.len()
+            ));
+        }
         let before_str = String::from_utf8_lossy(&before_bytes).into_owned();
         if !sess.has_whole_file_write()
             && !is_patch_allowed_for_symbol_scoped_targets(
@@ -950,6 +1070,24 @@ impl VirtualEditorManager {
             ));
         }
 
+        let block_hint = if !unit.is_empty() {
+            unit
+        } else if sess.is_new_file {
+            "__file__"
+        } else {
+            ""
+        };
+        let next_edits = compose_live_edit(
+            &sess.base_trunk,
+            &sess.edits,
+            start,
+            end,
+            replacement,
+            ticket_id,
+            block_hint,
+        )
+        .map_err(|e| format!("buffer patch failed: {e}"))?;
+
         ws.store
             .patch(&store_id, rel_path, start, end, replacement)
             .map_err(|e| format!("buffer patch failed: {e}"))?;
@@ -961,22 +1099,126 @@ impl VirtualEditorManager {
         let after_str = String::from_utf8_lossy(&after_bytes).into_owned();
         let diff = build_unified_diff(rel_path, &before_str, &after_str, 3);
 
-        let block_key = if !unit.is_empty() {
-            unit.to_string()
-        } else if sess.is_new_file {
-            "__file__".to_string()
-        } else {
-            format!("range:{start}:{end}")
-        };
         let patch_bytes = replacement.len();
         let target_bytes = sess.base_trunk.len();
-        sess.edits.push(BlockEdit {
-            ticket_id: ticket_id.to_string(),
-            block: block_key,
-            start,
-            end,
-            replacement: replacement.to_string(),
-        });
+        sess.edits = next_edits;
+        Ok(PatchBufferOutput {
+            edit_count: sess.edits.len(),
+            patch_bytes,
+            target_bytes,
+            diff,
+        })
+    }
+
+    /// Explicitly replace the entire contents of an open whole-file virtual buffer (or CoW branch)
+    /// without risk of offset drift or accidental prepend (`I2-A.2`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn replace_buffer(
+        &mut self,
+        workspace_id: &str,
+        ticket_id: &str,
+        branch: Option<&str>,
+        rel_path: &str,
+        replacement: &str,
+        expected_hash: Option<&str>,
+        now_ms: i64,
+    ) -> Result<PatchBufferOutput, String> {
+        let branch_name = match branch {
+            Some(b) if !b.trim().is_empty() => Some(validate_branch_name(b)?),
+            _ => None,
+        };
+        let ws = self
+            .workspaces
+            .get_mut(workspace_id)
+            .ok_or_else(|| "no open buffer for this workspace".to_string())?;
+        let (store_id, sess) = match &branch_name {
+            Some(b) => (
+                branch_store_id(ticket_id, rel_path, b),
+                ws.branches
+                    .get_mut(&(ticket_id.to_string(), rel_path.to_string(), b.clone()))
+                    .ok_or_else(|| {
+                        format!("branch '{b}' not found for ticket '{ticket_id}' on '{rel_path}'")
+                    })?,
+            ),
+            None => (
+                session_store_id(ticket_id, rel_path),
+                ws.sessions
+                    .get_mut(&(ticket_id.to_string(), rel_path.to_string()))
+                    .ok_or_else(|| {
+                        format!("no open buffer for ticket '{ticket_id}' on '{rel_path}'")
+                    })?,
+            ),
+        };
+        if sess.frozen {
+            return Err("buffer is frozen because ticket is pending".to_string());
+        }
+        if sess.staged_delete {
+            return Err(format!(
+                "file '{rel_path}' is marked for deletion (op: 'delete') and cannot be patched"
+            ));
+        }
+        if !sess.has_whole_file_write() {
+            return Err(format!(
+                "whole-file replace requires a whole-file create/update target in the ticket manifest; file '{rel_path}' is scoped to AST symbol(s) {:?}",
+                sess.targets
+                    .iter()
+                    .filter_map(|t| t.symbol.as_deref())
+                    .collect::<Vec<_>>()
+            ));
+        }
+        ws.store.tick(now_ms);
+        ensure_materialized_in(
+            &mut ws.store,
+            &ws.project_dir,
+            &store_id,
+            rel_path,
+            &sess.base_trunk,
+        )?;
+        let before_bytes = ws
+            .store
+            .preview(&store_id, rel_path)
+            .map_err(|e| format!("buffer read failed: {e}"))?;
+        if let Some(exp) = expected_hash
+            && !exp.trim().is_empty()
+        {
+            let actual = sha256_bytes(&before_bytes);
+            if exp.trim() != actual {
+                return Err(serde_json::json!({
+                    "error": "hash_mismatch",
+                    "expected_hash": exp.trim(),
+                    "actual_hash": actual,
+                })
+                .to_string());
+            }
+        }
+        let before_len = before_bytes.len();
+        let before_str = String::from_utf8_lossy(&before_bytes).into_owned();
+
+        let next_edits = compose_live_edit(
+            &sess.base_trunk,
+            &sess.edits,
+            0,
+            before_len,
+            replacement,
+            ticket_id,
+            "__file__",
+        )
+        .map_err(|e| format!("buffer replace failed: {e}"))?;
+
+        ws.store
+            .patch(&store_id, rel_path, 0, before_len, replacement)
+            .map_err(|e| format!("buffer replace failed: {e}"))?;
+
+        let after_bytes = ws
+            .store
+            .preview(&store_id, rel_path)
+            .map_err(|e| format!("buffer read failed: {e}"))?;
+        let after_str = String::from_utf8_lossy(&after_bytes).into_owned();
+        let diff = build_unified_diff(rel_path, &before_str, &after_str, 3);
+
+        let patch_bytes = replacement.len();
+        let target_bytes = sess.base_trunk.len();
+        sess.edits = next_edits;
         Ok(PatchBufferOutput {
             edit_count: sess.edits.len(),
             patch_bytes,
@@ -1073,25 +1315,30 @@ impl VirtualEditorManager {
                             .collect::<Vec<_>>()
                     ));
                 }
+                let block_hint = if !unit.is_empty() {
+                    unit
+                } else if sess.is_new_file {
+                    "__file__"
+                } else {
+                    ""
+                };
+                let next_edits = compose_live_edit(
+                    &sess.base_trunk,
+                    &sess.edits,
+                    start_byte,
+                    end_byte,
+                    replacement,
+                    ticket_id,
+                    block_hint,
+                )
+                .map_err(|e| format!("buffer patch failed: {e}"))?;
+
                 ws.store
                     .patch(&store_id, rel_path, start_byte, end_byte, replacement)
                     .map_err(|e| format!("buffer patch failed: {e}"))?;
-                let block_key = if !unit.is_empty() {
-                    unit.to_string()
-                } else if sess.is_new_file {
-                    "__file__".to_string()
-                } else {
-                    format!("range:{start_byte}:{end_byte}")
-                };
                 let patch_bytes = replacement.len();
                 let target_bytes = sess.base_trunk.len();
-                sess.edits.push(BlockEdit {
-                    ticket_id: ticket_id.to_string(),
-                    block: block_key,
-                    start: start_byte,
-                    end: end_byte,
-                    replacement: replacement.to_string(),
-                });
+                sess.edits = next_edits;
                 Ok(PatchBufferOutput {
                     edit_count: sess.edits.len(),
                     patch_bytes,
@@ -1196,38 +1443,6 @@ impl VirtualEditorManager {
             }
         }
 
-        let trunk_str = std::str::from_utf8(&sess.base_trunk)
-            .map_err(|_| "file is not valid UTF-8 for AST symbol editing".to_string())?;
-        let lang = AstLanguage::from_path(rel_path).unwrap_or(AstLanguage::Rust);
-
-        let planned: Vec<BlockEdit> = match op {
-            SymbolOp::Replace {
-                symbol,
-                new_content,
-            } => vec![
-                plan_replace_in(trunk_str, &symbol, &new_content, ticket_id, lang)
-                    .map_err(|e| e.to_string())?,
-            ],
-            SymbolOp::Insert {
-                symbol,
-                position,
-                text,
-            } => vec![
-                plan_insert_in(trunk_str, &symbol, position, &text, ticket_id, lang)
-                    .map_err(|e| e.to_string())?,
-            ],
-            SymbolOp::Rename { old_name, new_name } => {
-                plan_rename_in(trunk_str, &old_name, &new_name, ticket_id, lang)
-                    .map_err(|e| e.to_string())?
-            }
-            SymbolOp::Delete { symbol, force } => {
-                vec![
-                    plan_delete_in(trunk_str, &symbol, force, ticket_id, lang)
-                        .map_err(|e| e.to_string())?,
-                ]
-            }
-        };
-
         ws.store.tick(now_ms);
         ensure_materialized_in(
             &mut ws.store,
@@ -1240,9 +1455,53 @@ impl VirtualEditorManager {
             .store
             .preview(&store_id, rel_path)
             .map_err(|e| format!("buffer read failed: {e}"))?;
-        let before_str = String::from_utf8_lossy(&before_bytes).into_owned();
-        let mut sorted = planned.clone();
+        let before_str = String::from_utf8(before_bytes)
+            .map_err(|_| "file is not valid UTF-8 for AST symbol editing".to_string())?;
+        let lang = AstLanguage::from_path(rel_path).unwrap_or(AstLanguage::Rust);
+
+        let planned: Vec<BlockEdit> = match op {
+            SymbolOp::Replace {
+                symbol,
+                new_content,
+            } => vec![
+                plan_replace_in(&before_str, &symbol, &new_content, ticket_id, lang)
+                    .map_err(|e| e.to_string())?,
+            ],
+            SymbolOp::Insert {
+                symbol,
+                position,
+                text,
+            } => vec![
+                plan_insert_in(&before_str, &symbol, position, &text, ticket_id, lang)
+                    .map_err(|e| e.to_string())?,
+            ],
+            SymbolOp::Rename { old_name, new_name } => {
+                plan_rename_in(&before_str, &old_name, &new_name, ticket_id, lang)
+                    .map_err(|e| e.to_string())?
+            }
+            SymbolOp::Delete { symbol, force } => {
+                vec![
+                    plan_delete_in(&before_str, &symbol, force, ticket_id, lang)
+                        .map_err(|e| e.to_string())?,
+                ]
+            }
+        };
+
+        let mut sorted = planned;
         sorted.sort_by_key(|a| std::cmp::Reverse(a.start));
+        let mut next_edits = sess.edits.clone();
+        for e in &sorted {
+            next_edits = compose_live_edit(
+                &sess.base_trunk,
+                &next_edits,
+                e.start,
+                e.end,
+                &e.replacement,
+                ticket_id,
+                &e.block,
+            )
+            .map_err(|err| format!("buffer patch failed: {err}"))?;
+        }
         let mut patch_bytes = 0usize;
         for e in &sorted {
             patch_bytes = patch_bytes.saturating_add(e.replacement.len());
@@ -1257,7 +1516,7 @@ impl VirtualEditorManager {
         let after_str = String::from_utf8_lossy(&after_bytes).into_owned();
         let diff = build_unified_diff(rel_path, &before_str, &after_str, 3);
         let target_bytes = sess.base_trunk.len();
-        sess.edits.extend(planned);
+        sess.edits = next_edits;
         Ok(PatchBufferOutput {
             edit_count: sess.edits.len(),
             patch_bytes,
@@ -1392,8 +1651,21 @@ impl VirtualEditorManager {
         }
 
         ws.store.tick(now_ms);
-        let mut sorted = planned.clone();
+        let mut sorted = planned;
         sorted.sort_by_key(|a| std::cmp::Reverse(a.start));
+        let mut next_edits = sess.edits.clone();
+        for e in &sorted {
+            next_edits = compose_live_edit(
+                &sess.base_trunk,
+                &next_edits,
+                e.start,
+                e.end,
+                &e.replacement,
+                ticket_id,
+                &e.block,
+            )
+            .map_err(|err| format!("buffer patch failed: {err}"))?;
+        }
         let mut patch_bytes = 0usize;
         for e in &sorted {
             patch_bytes = patch_bytes.saturating_add(e.replacement.len());
@@ -1402,11 +1674,12 @@ impl VirtualEditorManager {
                 .map_err(|err| format!("buffer patch failed: {err}"))?;
         }
         let target_bytes = sess.base_trunk.len();
-        sess.edits.extend(planned);
+        sess.edits = next_edits;
         Ok((matches, sess.edits.len(), patch_bytes, target_bytes))
     }
 
-    /// Materialize current buffer (or CoW branch) contents without touching disk.
+    /// Materialize current buffer (or CoW branch) contents without touching disk using the exact
+    /// same deterministic [`stitch_buffer`] function used by `buffer.commit` (`I2-A.1`).
     pub fn preview_buffer(
         &mut self,
         workspace_id: &str,
@@ -1422,44 +1695,49 @@ impl VirtualEditorManager {
             .workspaces
             .get_mut(workspace_id)
             .ok_or_else(|| "no open buffer for this workspace".to_string())?;
-        let (store_id, base_trunk) = match &branch_name {
+        let (store_id, sess) = match &branch_name {
             Some(b) => {
-                let Some(sess) =
-                    ws.branches
-                        .get(&(ticket_id.to_string(), rel_path.to_string(), b.clone()))
+                let Some(sess) = ws
+                    .branches
+                    .get(&(ticket_id.to_string(), rel_path.to_string(), b.clone()))
+                    .cloned()
                 else {
                     return Err(format!(
                         "branch '{b}' not found for ticket '{ticket_id}' on '{rel_path}'"
                     ));
                 };
-                (
-                    branch_store_id(ticket_id, rel_path, b),
-                    Some(Arc::clone(&sess.base_trunk)),
-                )
+                (branch_store_id(ticket_id, rel_path, b), sess)
             }
             None => {
-                let base_opt = if let Some(sess) = ws
+                let Some(sess) = ws
                     .sessions
                     .get(&(ticket_id.to_string(), rel_path.to_string()))
-                {
-                    if sess.staged_delete {
-                        return Err(format!(
-                            "file '{rel_path}' is staged for atomic deletion (op: 'delete')"
-                        ));
-                    }
-                    Some(Arc::clone(&sess.base_trunk))
-                } else {
-                    None
+                    .cloned()
+                else {
+                    return Err(format!(
+                        "no open buffer for ticket '{ticket_id}' on '{rel_path}'"
+                    ));
                 };
-                (session_store_id(ticket_id, rel_path), base_opt)
+                if sess.staged_delete {
+                    return Err(format!(
+                        "file '{rel_path}' is staged for atomic deletion (op: 'delete')"
+                    ));
+                }
+                (session_store_id(ticket_id, rel_path), sess)
             }
         };
-        if let Some(ref base) = base_trunk {
-            ensure_materialized_in(&mut ws.store, &ws.project_dir, &store_id, rel_path, base)?;
-        }
-        let bytes = ws
-            .store
+        ensure_materialized_in(
+            &mut ws.store,
+            &ws.project_dir,
+            &store_id,
+            rel_path,
+            &sess.base_trunk,
+        )?;
+        // Touch LRU timestamp in BufferStore so active previewed buffers stay hot.
+        ws.store
             .preview(&store_id, rel_path)
+            .map_err(|e| format!("buffer preview failed: {e}"))?;
+        let bytes = stitch_session_bytes(ws, rel_path, &sess)
             .map_err(|e| format!("buffer preview failed: {e}"))?;
         String::from_utf8(bytes).map_err(|_| "buffer content is not valid UTF-8".to_string())
     }
@@ -1488,6 +1766,123 @@ impl VirtualEditorManager {
                 uniq.into_iter().collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Estimate memory bytes required to materialize and diff open virtual buffers for `ticket_id` (`D48`).
+    pub fn estimate_ticket_buffer_bytes(&self, workspace_id: &str, ticket_id: &str) -> u64 {
+        const MIN_DIFF_CLAIM_BYTES: u64 = 4_096;
+        let Some(ws) = self.workspaces.get(workspace_id) else {
+            return MIN_DIFF_CLAIM_BYTES;
+        };
+        let total: u64 = ws
+            .sessions
+            .iter()
+            .filter(|((tid, _), _)| tid == ticket_id)
+            .map(|(_, sess)| {
+                (sess.base_trunk.len() as u64)
+                    .saturating_mul(2)
+                    .saturating_add(estimate_edits_bytes(&sess.edits))
+            })
+            .sum();
+        total.max(MIN_DIFF_CLAIM_BYTES)
+    }
+
+    /// Materialize `(before_text, after_text)` pairs for all active virtual buffer sessions of `(workspace_id, ticket_id)` (`F33`).
+    pub fn inspect_ticket_buffers(
+        &mut self,
+        workspace_id: &str,
+        ticket_id: &str,
+    ) -> Result<Vec<TicketBufferInspection>, String> {
+        let Some(ws) = self.workspaces.get_mut(workspace_id) else {
+            return Ok(Vec::new());
+        };
+        let mut paths: Vec<String> = ws
+            .sessions
+            .keys()
+            .filter(|(tid, _)| tid == ticket_id)
+            .map(|(_, p)| p.clone())
+            .collect();
+        paths.sort();
+
+        let mut out = Vec::with_capacity(paths.len());
+        for rel_path in paths {
+            let Some(sess) = ws
+                .sessions
+                .get(&(ticket_id.to_string(), rel_path.clone()))
+                .cloned()
+            else {
+                continue;
+            };
+            let before_text = String::from_utf8_lossy(&sess.base_trunk).into_owned();
+            if sess.staged_delete {
+                out.push(TicketBufferInspection {
+                    path: rel_path,
+                    op: "delete".to_string(),
+                    is_new_file: false,
+                    staged_delete: true,
+                    frozen: sess.frozen,
+                    edit_count: sess.edits.len(),
+                    before_text,
+                    after_text: String::new(),
+                });
+                continue;
+            }
+            let store_id = session_store_id(ticket_id, &rel_path);
+            ensure_materialized_in(
+                &mut ws.store,
+                &ws.project_dir,
+                &store_id,
+                &rel_path,
+                &sess.base_trunk,
+            )?;
+            let after_bytes = match stitch_session_bytes(ws, &rel_path, &sess) {
+                Ok(bytes) => bytes,
+                Err(_) => stitch_buffer(
+                    &sess.base_trunk,
+                    &[],
+                    &sess.edits,
+                    AstLanguage::from_path(&rel_path),
+                )
+                .map_err(|e| format!("buffer preview failed on '{rel_path}': {e}"))?,
+            };
+            let after_text = String::from_utf8_lossy(&after_bytes).into_owned();
+            let op = if sess.is_new_file { "create" } else { "update" };
+            out.push(TicketBufferInspection {
+                path: rel_path,
+                op: op.to_string(),
+                is_new_file: sess.is_new_file,
+                staged_delete: false,
+                frozen: sess.frozen,
+                edit_count: sess.edits.len(),
+                before_text,
+                after_text,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Deterministic fingerprint of uncommitted virtual buffer edits/deletes for `(workspace_id, ticket_id)`.
+    pub fn ticket_dirty_stamp(&self, workspace_id: &str, ticket_id: &str) -> String {
+        let Some(ws) = self.workspaces.get(workspace_id) else {
+            return "clean".to_string();
+        };
+        let mut parts: Vec<String> = ws
+            .sessions
+            .iter()
+            .filter(|((tid, _), _)| tid == ticket_id)
+            .map(|((_, path), sess)| {
+                format!(
+                    "{path}:{}:{}",
+                    sess.edits.len(),
+                    u8::from(sess.staged_delete)
+                )
+            })
+            .collect();
+        if parts.is_empty() {
+            return "clean".to_string();
+        }
+        parts.sort();
+        parts.join("|")
     }
 
     pub fn freeze_ticket(&mut self, workspace_id: &str, ticket_id: &str) {
@@ -1520,7 +1915,8 @@ impl VirtualEditorManager {
         }
     }
 
-    /// Discard all open file buffers, CoW branches & journals for `ticket_id`.
+    /// Discard all open file buffers, CoW branches, stale/orphan journals, and gate waits
+    /// for `ticket_id` (`I2-A.3`).
     pub fn discard_buffer(&mut self, workspace_id: &str, ticket_id: &str) -> Result<(), String> {
         if let Some(ws) = self.workspaces.get_mut(workspace_id) {
             let paths: Vec<String> = ws
@@ -1531,8 +1927,10 @@ impl VirtualEditorManager {
                 .collect();
             for p in &paths {
                 ws.sessions.remove(&(ticket_id.to_string(), p.clone()));
+                let sid = session_store_id(ticket_id, p);
+                ws.pipeline.gate_mut().cancel(p, &sid, 0);
                 ws.store
-                    .discard(&session_store_id(ticket_id, p))
+                    .discard(&sid)
                     .map_err(|e| format!("buffer discard failed: {e}"))?;
             }
             let branch_keys: Vec<(String, String)> = ws
@@ -1551,13 +1949,67 @@ impl VirtualEditorManager {
                     );
                 }
             }
+            // Purge any orphan on-disk journals and lingering gate waiters for this ticket.
+            let prefix = format!("{ticket_id}__f__");
+            ws.pipeline.gate_mut().cancel_prefix(&prefix, 0);
+            if let Err(e) = ws.store.discard_prefix(&prefix) {
+                eprintln!(
+                    "mcp-studio: failed to purge orphan journals for ticket {ticket_id}: {e}"
+                );
+            }
             prune_orphan_committed_logs(ws);
         }
         Ok(())
     }
 
+    /// Discard a single open file buffer (`rel_path`), its CoW branches, journal, and gate waits
+    /// for `ticket_id`. Returns `true` if `ticket_id` still has other open buffers (`I2-A.3`).
+    pub fn discard_buffer_path(
+        &mut self,
+        workspace_id: &str,
+        ticket_id: &str,
+        rel_path: &str,
+    ) -> Result<bool, String> {
+        let Some(ws) = self.workspaces.get_mut(workspace_id) else {
+            return Ok(false);
+        };
+        ws.sessions
+            .remove(&(ticket_id.to_string(), rel_path.to_string()));
+        let sid = session_store_id(ticket_id, rel_path);
+        ws.pipeline.gate_mut().cancel(rel_path, &sid, 0);
+        ws.store
+            .discard(&sid)
+            .map_err(|e| format!("buffer discard failed: {e}"))?;
+
+        let branch_names: Vec<String> = ws
+            .branches
+            .keys()
+            .filter(|(tid, p, _)| tid == ticket_id && p == rel_path)
+            .map(|(_, _, b)| b.clone())
+            .collect();
+        for b in branch_names {
+            ws.branches
+                .remove(&(ticket_id.to_string(), rel_path.to_string(), b.clone()));
+            if let Err(e) = ws.store.discard(&branch_store_id(ticket_id, rel_path, &b)) {
+                eprintln!(
+                    "mcp-studio: failed to discard branch journal for {ticket_id}/{rel_path}@{b}: {e}"
+                );
+            }
+        }
+        let branch_prefix = format!("{sid}__br__");
+        if let Err(e) = ws.store.discard_prefix(&branch_prefix) {
+            eprintln!(
+                "mcp-studio: failed to purge orphan branch journals for {ticket_id}/{rel_path}: {e}"
+            );
+        }
+        prune_orphan_committed_logs(ws);
+        let has_remaining = ws.sessions.keys().any(|(tid, _)| tid == ticket_id);
+        Ok(has_remaining)
+    }
+
     /// Commit all active file buffers (and any manifest whole-file `delete` targets) for `ticket_id`
-    /// via `CommitPipeline` (`QuiesceGate` + preflight + optional LSP overlay + formatter + atomic publish).
+    /// via two-phase validation + `CommitPipeline` (`QuiesceGate` + unified `stitch_buffer` +
+    /// preflight + optional LSP overlay + formatter + atomic publish, `I2-A.1` / `I2-A.3` / `I2-B.2`).
     #[allow(clippy::too_many_arguments)]
     pub fn commit_ticket(
         &mut self,
@@ -1565,8 +2017,7 @@ impl VirtualEditorManager {
         project_dir: &Path,
         ticket_id: &str,
         manifest: &[FileTarget],
-        auto_format: bool,
-        diagnostic_resolver: Option<&CompositeSymbolSource>,
+        options: CommitOptions<'_>,
         now_ms: i64,
     ) -> Result<Vec<CommittedFileEntry>, String> {
         let ws = self.ensure_workspace(workspace_id, project_dir)?;
@@ -1626,9 +2077,18 @@ impl VirtualEditorManager {
             }
         }
 
-        let mut committed_entries = Vec::new();
+        // Fail fast if any target file is already held by another commit before touching disk.
+        for p in ticket_paths.iter().chain(whole_file_deletes.iter()) {
+            if ws.pipeline.gate().is_held(p) {
+                return Err(format!("file '{p}' is currently held by another commit"));
+            }
+        }
 
-        // 1. Execute non-delete open sessions (create / update).
+        // Phase 1: Pure stitch + syntax preflight + optional LSP overlay diagnostics across ALL
+        // non-delete files BEFORE writing any file to disk or recording any `committed_log` unit.
+        // Uses the exact same `stitch_session_bytes` (`stitch_buffer`) as `buffer.preview`.
+        let mut prevalidated: Vec<(String, TicketBufferSession, Vec<BlockEdit>, Vec<u8>)> =
+            Vec::with_capacity(ticket_paths.len());
         for path in &ticket_paths {
             let Some(sess) = ws
                 .sessions
@@ -1640,62 +2100,94 @@ impl VirtualEditorManager {
             if sess.staged_delete {
                 continue;
             }
-            let base_trunk = sess.base_trunk.clone();
-            let edits = sess.edits.clone();
             let committed_since_base: Vec<BlockEdit> = ws
                 .committed_log
                 .get(path)
                 .map(|log| log.get(sess.base_commit_idx..).unwrap_or(&[]).to_vec())
                 .unwrap_or_default();
-
-            let store_id = session_store_id(ticket_id, path);
+            let stitched = match stitch_session_bytes(ws, path, &sess) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    purge_failed_commit_state(ws, ticket_id, &ticket_paths, now_ms);
+                    return Err(format!("commit failed on '{path}': {e}"));
+                }
+            };
             let detected_lang = AstLanguage::from_path(path);
+            let preflight_res = (|| -> Result<(), String> {
+                let text = std::str::from_utf8(&stitched)
+                    .map_err(|_| "file is not valid UTF-8".to_string())?;
+                if !options.skip_syntax_preflight
+                    && let Some(lang) = detected_lang
+                {
+                    syntax_preflight_in(&stitched, lang)?;
+                }
+                if let Some(resolver) = options.diagnostic_resolver {
+                    let file_resolver = resolver.clone().with_file_path(path);
+                    let diags = file_resolver
+                        .check_overlay_diagnostics(text, Duration::from_millis(800))
+                        .map_err(|e| e.to_string())?;
+                    let errors: Vec<String> = diags
+                        .into_iter()
+                        .filter(|d| d.severity == "error")
+                        .map(|d| format!("{}:{}: {}", d.line, d.column, d.message))
+                        .collect();
+                    if !errors.is_empty() {
+                        return Err(format!(
+                            "LSP diagnostic gate failed:\n{}",
+                            errors.join("\n")
+                        ));
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(e) = preflight_res {
+                purge_failed_commit_state(ws, ticket_id, &ticket_paths, now_ms);
+                return Err(format!("commit failed on '{path}': preflight failed: {e}"));
+            }
+            prevalidated.push((path.clone(), sess, committed_since_base, stitched));
+        }
+
+        let mut committed_entries = Vec::new();
+
+        // Phase 2: Execute non-delete open sessions (create / update) through CommitPipeline.
+        for (path, sess, committed_since_base, expected_stitched) in prevalidated {
+            let base_trunk = sess.base_trunk.clone();
+            let edits = sess.edits.clone();
+            let store_id = session_store_id(ticket_id, &path);
             let req = CommitRequest {
                 ticket_id: &store_id,
-                path,
+                path: &path,
                 base_trunk: &base_trunk,
                 edits: edits.clone(),
                 committed_since_base,
             };
 
             let before_disk_bytes =
-                std::fs::read(project_dir.join(path)).unwrap_or_else(|_| base_trunk.to_vec());
+                std::fs::read(project_dir.join(&path)).unwrap_or_else(|_| base_trunk.to_vec());
             let before_hash = sha256_bytes(&before_disk_bytes);
             let before_content = String::from_utf8_lossy(&before_disk_bytes).into_owned();
 
-            ws.pipeline.set_auto_format(auto_format);
+            ws.pipeline.set_auto_format(options.auto_format);
             let commit_res = ws.pipeline.commit(
                 &mut ws.store,
                 &req,
                 |bytes| {
-                    let text = std::str::from_utf8(bytes)
-                        .map_err(|_| "file is not valid UTF-8".to_string())?;
-                    if let Some(lang) = detected_lang {
-                        syntax_preflight_in(bytes, lang)?;
-                    }
-                    if let Some(resolver) = diagnostic_resolver {
-                        let file_resolver = resolver.clone().with_file_path(path);
-                        let diags = file_resolver
-                            .check_overlay_diagnostics(text, Duration::from_millis(800))
-                            .map_err(|e| e.to_string())?;
-                        let errors: Vec<String> = diags
-                            .into_iter()
-                            .filter(|d| d.severity == "error")
-                            .map(|d| format!("{}:{}: {}", d.line, d.column, d.message))
-                            .collect();
-                        if !errors.is_empty() {
-                            return Err(format!(
-                                "LSP diagnostic gate failed:\n{}",
-                                errors.join("\n")
-                            ));
-                        }
+                    if bytes != expected_stitched.as_slice() {
+                        return Err("internal stitch parity mismatch between preview and commit"
+                            .to_string());
                     }
                     Ok(())
                 },
                 now_ms,
             );
             ws.pipeline.set_auto_format(false);
-            let outcome = commit_res.map_err(|e| format!("commit failed on '{path}': {e}"))?;
+            let outcome = match commit_res {
+                Ok(out) => out,
+                Err(e) => {
+                    purge_failed_commit_state(ws, ticket_id, &ticket_paths, now_ms);
+                    return Err(format!("commit failed on '{path}': {e}"));
+                }
+            };
 
             match outcome {
                 CommitOutcome::Published {
@@ -1725,6 +2217,7 @@ impl VirtualEditorManager {
                 }
                 CommitOutcome::Deleted { .. } => {}
                 CommitOutcome::Deferred => {
+                    purge_failed_commit_state(ws, ticket_id, &ticket_paths, now_ms);
                     return Err(format!("file '{path}' is currently held by another commit"));
                 }
             }
@@ -2013,7 +2506,7 @@ mod tests {
         )
         .unwrap();
         let committed = mgr
-            .commit_ticket("ws1", &proj, "t2", &t_b, false, None, 102_000)
+            .commit_ticket("ws1", &proj, "t2", &t_b, CommitOptions::default(), 102_000)
             .unwrap();
         assert_eq!(committed.len(), 1);
         assert_eq!(
@@ -2072,8 +2565,15 @@ mod tests {
             2_000,
         )
         .unwrap();
-        mgr.commit_ticket("ws1", &proj, "t1", &targets, false, None, 3_000)
-            .unwrap();
+        mgr.commit_ticket(
+            "ws1",
+            &proj,
+            "t1",
+            &targets,
+            CommitOptions::default(),
+            3_000,
+        )
+        .unwrap();
 
         // While t2 is still open on src/lib.rs, committed_log MUST be retained for rebasing.
         assert!(
@@ -2093,6 +2593,330 @@ mod tests {
                 .committed_log
                 .contains_key("src/lib.rs"),
             "orphan committed_log must be pruned when no active sessions reference the path"
+        );
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn i2_a1_three_sequential_patches_preview_equals_committed_disk_bytes() {
+        let (base, proj) = temp_workspace("i2-a1-multi-patch");
+        let orig = concat!(
+            "package main\n\n",
+            "func first() int { return 1 }\n",
+            "func second() int { return 2 }\n",
+            "func third() int { return 3 }\n",
+        );
+        std::fs::write(proj.join("src/main.go"), orig).unwrap();
+
+        let mut mgr = VirtualEditorManager::new(base.join("journals"));
+        let targets = update_target("src/main.go");
+        mgr.open_buffer(
+            "ws1",
+            &proj,
+            "t1",
+            "agent-a",
+            "src/main.go",
+            &targets,
+            None,
+            1_000,
+        )
+        .unwrap();
+
+        // Three consecutive length-changing patches (each shifts downstream byte offsets).
+        mgr.patch_buffer_snippet(
+            "ws1",
+            "t1",
+            None,
+            "src/main.go",
+            "",
+            "return 1",
+            "return 100001",
+            None,
+            1_100,
+        )
+        .unwrap();
+        mgr.patch_buffer_snippet(
+            "ws1",
+            "t1",
+            None,
+            "src/main.go",
+            "",
+            "return 2",
+            "return 200002",
+            None,
+            1_200,
+        )
+        .unwrap();
+        mgr.patch_buffer_snippet(
+            "ws1",
+            "t1",
+            None,
+            "src/main.go",
+            "",
+            "return 3",
+            "return 300003",
+            None,
+            1_300,
+        )
+        .unwrap();
+
+        let preview = mgr
+            .preview_buffer("ws1", "t1", None, "src/main.go")
+            .unwrap();
+        let committed = mgr
+            .commit_ticket(
+                "ws1",
+                &proj,
+                "t1",
+                &targets,
+                CommitOptions::default(),
+                1_400,
+            )
+            .unwrap();
+        assert_eq!(committed.len(), 1);
+        let disk = std::fs::read_to_string(proj.join("src/main.go")).unwrap();
+        assert_eq!(
+            preview, disk,
+            "buffer.preview must be 100% byte-identical to disk after buffer.commit"
+        );
+        assert!(disk.contains("return 100001"));
+        assert!(disk.contains("return 200002"));
+        assert!(disk.contains("return 300003"));
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn i2_a2_zero_range_prepend_guard_and_whole_file_replace_mode() {
+        let (base, proj) = temp_workspace("i2-a2-replace-guard");
+        let orig = "pub fn old() -> i32 { 1 }\n";
+        std::fs::write(proj.join("src/lib.rs"), orig).unwrap();
+
+        let mut mgr = VirtualEditorManager::new(base.join("journals"));
+        let targets = update_target("src/lib.rs");
+        mgr.open_buffer(
+            "ws1",
+            &proj,
+            "t1",
+            "agent-a",
+            "src/lib.rs",
+            &targets,
+            None,
+            1_000,
+        )
+        .unwrap();
+
+        // Guard rejects start=0, end=0 on non-empty update buffer without allow_prepend=true.
+        let err = mgr
+            .patch_buffer(
+                "ws1",
+                "t1",
+                None,
+                "src/lib.rs",
+                "",
+                0,
+                0,
+                "pub fn replaced() -> i32 { 2 }\n",
+                None,
+                false,
+                1_100,
+            )
+            .unwrap_err();
+        assert!(err.contains("refusing to prepend"), "err={err}");
+        assert_eq!(
+            mgr.preview_buffer("ws1", "t1", None, "src/lib.rs").unwrap(),
+            orig,
+            "rejected prepend must leave buffer untouched"
+        );
+
+        // Explicit whole-file replace replaces the entire file cleanly without prepending.
+        let new_file = "pub fn replaced() -> i32 { 2 }\n";
+        mgr.replace_buffer("ws1", "t1", None, "src/lib.rs", new_file, None, 1_200)
+            .unwrap();
+        let preview = mgr.preview_buffer("ws1", "t1", None, "src/lib.rs").unwrap();
+        assert_eq!(preview, new_file);
+
+        // Explicit allow_prepend=true still permits intentional header insertion at byte 0.
+        mgr.patch_buffer(
+            "ws1",
+            "t1",
+            None,
+            "src/lib.rs",
+            "",
+            0,
+            0,
+            "// header\n",
+            None,
+            true,
+            1_300,
+        )
+        .unwrap();
+        let preview_with_header = mgr.preview_buffer("ws1", "t1", None, "src/lib.rs").unwrap();
+        assert_eq!(
+            preview_with_header,
+            "// header\npub fn replaced() -> i32 { 2 }\n"
+        );
+
+        mgr.commit_ticket(
+            "ws1",
+            &proj,
+            "t1",
+            &targets,
+            CommitOptions::default(),
+            1_400,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(proj.join("src/lib.rs")).unwrap(),
+            preview_with_header
+        );
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn i2_a3_preflight_fail_discard_reopen_repatch_commit_has_no_stale_conflict() {
+        let (base, proj) = temp_workspace("i2-a3-stale-purge");
+        let mut mgr = VirtualEditorManager::new(base.join("journals"));
+        let create_targets = vec![
+            FileTarget {
+                path: "src/good.rs".to_string(),
+                op: FileOp::Create,
+                symbol: None,
+            },
+            FileTarget {
+                path: "src/bad.rs".to_string(),
+                op: FileOp::Create,
+                symbol: None,
+            },
+        ];
+
+        // Open two new files (both use unit `__file__`); one valid, one broken syntax.
+        mgr.open_buffer(
+            "ws1",
+            &proj,
+            "t1",
+            "agent-a",
+            "src/good.rs",
+            &[create_targets[0].clone()],
+            Some(true),
+            1_000,
+        )
+        .unwrap();
+        mgr.open_buffer(
+            "ws1",
+            &proj,
+            "t1",
+            "agent-a",
+            "src/bad.rs",
+            &[create_targets[1].clone()],
+            Some(true),
+            1_000,
+        )
+        .unwrap();
+
+        mgr.replace_buffer(
+            "ws1",
+            "t1",
+            None,
+            "src/good.rs",
+            "pub fn ok() -> i32 { 1 }\n",
+            None,
+            1_100,
+        )
+        .unwrap();
+        mgr.replace_buffer(
+            "ws1",
+            "t1",
+            None,
+            "src/bad.rs",
+            "pub fn broken( -> {\n",
+            None,
+            1_100,
+        )
+        .unwrap();
+
+        // Commit fails preflight on src/bad.rs -> MUST NOT write src/good.rs or leave stale `__file__` units.
+        let fail_err = mgr
+            .commit_ticket(
+                "ws1",
+                &proj,
+                "t1",
+                &create_targets,
+                CommitOptions::default(),
+                1_200,
+            )
+            .unwrap_err();
+        assert!(fail_err.contains("preflight failed"), "err={fail_err}");
+        assert!(
+            !proj.join("src/good.rs").exists(),
+            "two-phase preflight failure must leave disk untouched"
+        );
+
+        // Discard -> reopen -> re-patch -> commit must succeed without `first-committer-wins`.
+        mgr.discard_buffer("ws1", "t1").unwrap();
+        mgr.open_buffer(
+            "ws1",
+            &proj,
+            "t1",
+            "agent-a",
+            "src/good.rs",
+            &[create_targets[0].clone()],
+            Some(true),
+            1_300,
+        )
+        .unwrap();
+        mgr.open_buffer(
+            "ws1",
+            &proj,
+            "t1",
+            "agent-a",
+            "src/bad.rs",
+            &[create_targets[1].clone()],
+            Some(true),
+            1_300,
+        )
+        .unwrap();
+        mgr.replace_buffer(
+            "ws1",
+            "t1",
+            None,
+            "src/good.rs",
+            "pub fn ok() -> i32 { 1 }\n",
+            None,
+            1_400,
+        )
+        .unwrap();
+        mgr.replace_buffer(
+            "ws1",
+            "t1",
+            None,
+            "src/bad.rs",
+            "pub fn fixed() -> i32 { 2 }\n",
+            None,
+            1_400,
+        )
+        .unwrap();
+
+        let committed = mgr
+            .commit_ticket(
+                "ws1",
+                &proj,
+                "t1",
+                &create_targets,
+                CommitOptions::default(),
+                1_500,
+            )
+            .unwrap();
+        assert_eq!(committed.len(), 2);
+        assert_eq!(
+            std::fs::read_to_string(proj.join("src/good.rs")).unwrap(),
+            "pub fn ok() -> i32 { 1 }\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(proj.join("src/bad.rs")).unwrap(),
+            "pub fn fixed() -> i32 { 2 }\n"
         );
 
         std::fs::remove_dir_all(&base).ok();

@@ -473,7 +473,7 @@ window.MCP_STUDIO_DOCS_I18N.id = {
             {
               type: "code",
               lang: "json",
-              code: "// Berkas opsional di repositori: mcp-studio.workspace.json (tidak pernah menyimpan secret)\n{\n  \"slug\": \"backend-api\",\n  \"title\": \"Backend API Service\",\n  \"preferred_port\": 19450,\n  \"symbol_source\": \"auto\",\n  \"ignored_paths\": [\"target\", \"node_modules\", \".env*\"],\n  \"cors\": { \"mode\": \"auto\" }\n}",
+              code: "// Berkas opsional di repositori: mcp-studio.workspace.json (tidak pernah menyimpan secret)\n{\n  \"slug\": \"backend-api\",\n  \"title\": \"Backend API Service\",\n  \"preferred_port\": 19450,\n  \"symbol_source\": \"auto\",\n  \"tool_list_mode\": \"grouped\",\n  \"ignored_paths\": [\"target\", \"node_modules\", \".env*\"],\n  \"cors\": { \"mode\": \"auto\" }\n}",
             },
           ],
         },
@@ -486,8 +486,47 @@ window.MCP_STUDIO_DOCS_I18N.id = {
       lead: "Koordinasikan banyak agen AI secara paralel pada repositori yang sama menggunakan manifest berbasis niat, penguncian simbol sejak awal, buffer virtual AST, dan commit atomik.",
       readTime: 8,
       updated: "2026-12-15",
-      tags: ["tiket", "plan", "virtual-editor", "ast", "batch-exec", "knowledges"],
+      tags: ["tiket", "plan", "virtual-editor", "ast", "batch-exec", "tool-groups", "tools-schema", "knowledges"],
       sections: [
+        {
+          id: "mcp-tool-groups",
+          heading: "MCP Tool Groups & Schema On-Demand (Default)",
+          blocks: [
+            {
+              type: "p",
+              text: "Secara default (`tool_list_mode: \"grouped\"`), `tools/list` hanya mempublikasikan **12 tool bawaan**—10 facade group per domain (`group.*`), `batch.exec`, dan `tools.schema`—serta `group.upstream` secara kondisional bila workspace memiliki upstream MCP aktif. Ukuran `tools/list` turun ~88% dibanding daftar datar 97 tool, sementara 100% kapabilitas tetap dapat dipakai penuh.",
+            },
+            {
+              type: "table",
+              headers: ["Tool / Group", "Cakupan Domain", "Daftar Action Kanonis"],
+              rows: [
+                ["group.workflow", "Alur kerja, sesi & profiling", "`workflow.status`, `session.alias`, `profile.*`"],
+                ["group.plans", "Siklus hidup Plan multi-tiket", "`plan.create`, `plan.update`, `plan.list`, `plan.read`, `plan.validate`, `plan.promote`"],
+                ["group.tickets", "Task board, klaim & request bugfix", "`ticket.*`, `escalate_to_architect`"],
+                ["group.files", "Inspeksi berkas baca-saja", "`file.read`, `file.list`, `code.grep`"],
+                ["group.editor", "Virtual Editor buffer & cabang CoW", "`buffer.*`, `virtual.merge`"],
+                ["group.symbols", "Navigasi simbol AST & codemod", "`symbol.*`"],
+                ["group.knowledge", "Dokumen knowledge & memori proyek", "`knowledge.*`, `memory.*`"],
+                ["group.jobs", "Background job & alias perintah", "`job.*`, `cmd.*`"],
+                ["group.git", "Operasi Git lokal workspace", "`git.*`"],
+                ["group.github", "GitHub Actions, PR & Agent Support Bot", "`gh.*`, `agent_support.create_issue`"],
+                ["batch.exec", "Pipeline multi-langkah", "Menjalankan nama tool kanonis secara berurutan (menolak `group.*` bersarang)."],
+                ["tools.schema", "Inspeksi schema on-demand", "Mengembalikan `inputSchema` & `required_scope` lengkap untuk satu `tool` atau satu `group`."],
+                ["group.upstream", "Tool upstream MCP (kondisional)", "Hanya muncul jika workspace memiliki >= 1 `<upstream>.<tool>` yang diizinkan."],
+              ],
+            },
+            {
+              type: "code",
+              lang: "json",
+              code: "// Panggil tool kanonis melalui group pemiliknya\n{\n  \"jsonrpc\": \"2.0\",\n  \"id\": 10,\n  \"method\": \"tools/call\",\n  \"params\": {\n    \"name\": \"group.tickets\",\n    \"arguments\": {\n      \"session_id\": \"550e8400-e29b-41d4-a716-446655440000\",\n      \"action\": \"ticket.claim\",\n      \"arguments\": { \"ticket_id\": \"t_abc123\" }\n    }\n  }\n}\n\n// Ambil schema detail secara on-demand lewat tools.schema\n{\n  \"name\": \"tools.schema\",\n  \"arguments\": { \"session_id\": \"550e8400-e29b-41d4-a716-446655440000\", \"group\": \"editor\" }\n}",
+            },
+            {
+              type: "callout",
+              variant: "info",
+              text: "Paritas keamanan tetap ketat: setiap panggilan `group.*` di-unwrap ke target kanonis sebelum validasi scope, policy workspace, Policy DSL, kuota, delegasi sesi (`knowledge_write`, `ticket_create`, `lsp_exec`), serta blokir binary `job.start`. Panggilan lintas-group atau `group.*` bersarang langsung ditolak dengan JSON-RPC `-32602`. Mode **Grouped (Recommended)** maupun **Flat (All Tools)** dapat diubah kapan saja lewat **Workspace -> Listener & Path -> MCP Tool List Mode** atau `tool_list_mode` di `mcp-studio.workspace.json`.",
+            },
+          ],
+        },
         {
           id: "guided-workflow",
           heading: "Alur Kerja Terpandu 4 Tahap & Peran Sesi",
@@ -618,7 +657,7 @@ window.MCP_STUDIO_DOCS_I18N.id = {
                 ["tickets:read / tickets:write", "Melihat task board & plan (`tickets:read`) vs mengklaim, mengubah status, mengajukan, atau mempromosikan tiket (`tickets:write`)."],
                 ["knowledges:read / knowledges:write", "Membaca `.knowledges/` & memori (`knowledges:read`) vs membuat kerangka atau menulis dokumen/memori (`knowledges:write` + delegasi sesi)."],
                 ["tools:job & cmd:<alias>", "Menjalankan perintah latar belakang (`job.start`, `cmd.exec`, `cmd.kill`). Memerlukan scope `cmd:<alias>` yang sesuai untuk perintah workspace."],
-                ["git:read / git:write / gh:read / gh:write", "Tool Git (status/diff/commit/push) dan GitHub Actions/PR terstruktur dengan pemblokiran flag destruktif."],
+                ["git:read / git:write / gh:read / gh:write", "Tool Git (status/diff/commit/push), GitHub Actions/PR terstruktur, serta `agent_support.create_issue` untuk pelaporan issue bot dengan pemblokiran flag destruktif."],
                 ["proxy:write", "Memanggil tool non-read-only pada server MCP upstream yang terhubung."],
               ],
             },
@@ -659,9 +698,9 @@ window.MCP_STUDIO_DOCS_I18N.id = {
       category: "Gerbang Proxy",
       title: "Standalone MCP Proxy Hub (#proxy-hub)",
       lead: "Ekspos server MCP eksternal lokal maupun remote (seperti Serena atau Tessel MCP) melalui listener reverse proxy mandiri dengan injeksi header terenkripsi dan Edge Auth opsional.",
-      readTime: 5,
-      updated: "2026-12-15",
-      tags: ["proxy-hub", "reverse-proxy", "serena", "ssrf", "passthrough", "edge-auth"],
+      readTime: 6,
+      updated: "2026-12-16",
+      tags: ["proxy-hub", "reverse-proxy", "serena", "ssrf", "passthrough", "edge-auth", "coordinated", "agent-support"],
       sections: [
         {
           id: "why-standalone-proxy",
@@ -708,6 +747,39 @@ window.MCP_STUDIO_DOCS_I18N.id = {
               type: "callout",
               variant: "warning",
               text: "Saat mengekspos proxy bermode `passthrough` melalui tunnel publik, MCP Studio mewajibkan konfirmasi eksplisit (`confirm_target_handles_auth`) agar server MCP lokal tanpa autentikasi tidak terekspos secara tidak sengaja.",
+            },
+          ],
+        },
+        {
+          id: "proxy-mcp-mode-coordinated",
+          heading: "MCP Mode: Transparent vs. Coordinated MCP",
+          blocks: [
+            {
+              type: "p",
+              text: "Pada **Proxy & Target -> Upstream Target**, setiap instance proxy mandiri memiliki pilihan **MCP Mode** (`mcp_mode`):",
+            },
+            {
+              type: "table",
+              headers: ["MCP Mode", "Penanganan JSON-RPC", "Guard Eksposur Publik"],
+              rows: [
+                [
+                  "`transparent` (Forward Only — Default)",
+                  "Meneruskan seluruh trafik HTTP/SSE dan JSON-RPC apa adanya ke `target_url` tanpa intersepsi isi MCP.",
+                  "Mengizinkan Edge Auth (`bearer`/`oauth`) atau `passthrough` dengan `confirm_target_handles_auth`.",
+                ],
+                [
+                  "`coordinated` (Drive / Coordinated MCP)",
+                  "Menggabungkan tool lokal `agent_support.create_issue` ke respons `tools/list` upstream (JSON maupun Streamable SSE) serta mengeksekusi `tools/call` untuk `agent_support.create_issue` secara lokal tanpa meneruskan ke `target_url`. Tool upstream lain, `initialize`, dan stream SSE tetap diteruskan utuh.",
+                  "Wajib menggunakan Edge Auth (`bearer` atau `oauth`) tanpa `passthrough` publik (`confirm_target_handles_auth` tidak dapat melewati guard Edge Auth).",
+                ],
+              ],
+            },
+            {
+              type: "ul",
+              items: [
+                "**Pemisahan Scope:** Pada mode `coordinated`, token Edge Bearer (`mcs_*`) maupun JWT OAuth 2.1 wajib memiliki scope `gh:write` atau `agent_support:write` untuk melihat dan memanggil `agent_support.create_issue`; token tanpa scope tersebut tetap meneruskan seluruh tool MCP upstream secara normal.",
+                "**Repo Eksplisit & Isolasi per Proxy:** Pemanggilan `agent_support.create_issue` melalui Proxy Hub mewajibkan argumen `repo` (`owner/repo`) eksplisit yang lolos `allowed_repos`, menerapkan rate limit terisolasi per `proxy:{proxy_id}`, menyisipkan atribusi nama proxy, serta mencatat audit log bebas rahasia.",
+              ],
             },
           ],
         },
@@ -773,6 +845,100 @@ window.MCP_STUDIO_DOCS_I18N.id = {
               type: "callout",
               variant: "tip",
               text: "Gunakan mode CORS `auto` pada workspace atau proxy agar klien MCP berbasis browser pada domain publik Anda otomatis menerima header `Access-Control-Allow-Origin`, `Vary: Origin`, dan `Mcp-Session-Id` tanpa membuka origin wildcard.",
+            },
+          ],
+        },
+      ],
+    },
+    {
+      slug: "agent-support-github-app",
+      category: "Alur Kerja Agen",
+      title: "Agent Support Bot & Pelaporan Issue GitHub (GitHub App)",
+      lead: "Izinkan agen MCP yang terhubung membuat issue GitHub pada repositori terdaftar dengan identitas bot (<app-slug>[bot]) melalui tool agent_support.create_issue tanpa memakai token akun pribadi.",
+      readTime: 5,
+      updated: "2026-12-16",
+      tags: ["agent-support", "github-app", "create_issue", "bot", "gh:write", "audit"],
+      sections: [
+        {
+          id: "agent-support-overview",
+          heading: "Mengapa Memakai Identitas Bot GitHub App",
+          blocks: [
+            {
+              type: "p",
+              text: "Saat agen AI menemukan bug atau kendala teknis, tool `agent_support.create_issue` membuka issue GitHub menggunakan identitas **GitHub App Installation** (`<app-slug>[bot]`), bukan akun pribadi pengembang. MCP Studio menandatangani JWT `RS256` berumur singkat (`<= 10 menit`), menukarkannya ke Installation Access Token yang di-cache di memori, serta menyimpan private key `.pem` dalam kondisi terenkripsi AEAD (`XChaCha20-Poly1305`).",
+            },
+            {
+              type: "callout",
+              variant: "tip",
+              text: "Konfigurasikan GitHub App cukup sekali di **Global Settings -> Agent Support Bot** (`#settings`) agar seluruh workspace dapat berbagi integrasi bot yang sama tanpa menaruh kunci GitHub di dalam folder proyek.",
+            },
+          ],
+        },
+        {
+          id: "github-app-installation-setup",
+          heading: "Panduan Penyiapan GitHub App Installation & Dashboard",
+          blocks: [
+            {
+              type: "ol",
+              items: [
+                "**Buat GitHub App:** Di GitHub, buka **Settings -> Developer settings -> GitHub Apps -> New GitHub App**, lalu beri izin **Repository permissions -> Issues: Read & write** (`Metadata: Read-only` otomatis ikut terpilih).",
+                "**Buat Private Key (.pem):** Pada bagian **Private keys**, klik **Generate a private key** untuk mengunduh berkas `.pem` dan catat **App ID** aplikasi Anda.",
+                "**Install ke Repositori Target:** Klik **Install App**, pilih **Only select repositories** (disarankan), pilih repositori target, lalu salin angka **Installation ID** dari URL instalasi (`/settings/installations/<id>`).",
+                "**Simpan di MCP Studio:** Buka **Global Settings -> Agent Support Bot**, aktifkan checkbox tool, isi **App ID**, **Installation ID**, tempel **Private Key (.pem)**, daftar **Allowed Repositories** (`owner/repo`), tambahkan **Default Labels** bila perlu, lalu klik **Save Agent Support**.",
+                "**Uji Koneksi:** Klik **Test Connection** untuk memverifikasi login bot (`<app-slug>[bot]`), akun instalasi, izin `issues:write`, dan penerbitan token instalasi sebelum memberi scope `gh:write` ke agen.",
+              ],
+            },
+            {
+              type: "callout",
+              variant: "warning",
+              text: "Private key `.pem` bersifat write-only: respons Control Plane (`GET /api/control/agent-support`) hanya mengembalikan `has_private_key` dan label bertopeng (`•••••••• (PEM configured)`), tidak pernah plaintext ataupun ciphertext kunci.",
+            },
+          ],
+        },
+        {
+          id: "agent-support-create-issue-tool",
+          heading: "Referensi MCP Tool: `agent_support.create_issue`",
+          blocks: [
+            {
+              type: "p",
+              text: "Pemanggil pada endpoint Workspace `/mcp` harus memiliki token Bearer atau grant OAuth 2.1 dengan scope `gh:write`, dan tool `agent_support.create_issue` harus diizinkan oleh kebijakan tool workspace. Pada instance **Standalone Proxy Hub** bermode **MCP Mode: Coordinated MCP** (`mcp_mode: \"coordinated\"`), pemanggil membutuhkan scope `gh:write` atau `agent_support:write` (atau passthrough lokal loopback) dan wajib menyertakan parameter `repo` secara eksplisit.",
+            },
+            {
+              type: "table",
+              headers: ["Parameter", "Tipe", "Wajib", "Deskripsi & Batasan"],
+              rows: [
+                ["`agent_name`", "string", "Ya", "Nama agen AI pelapor (mis. `Antigravity`). Satu baris, tanpa karakter kontrol, maks 100 karakter."],
+                ["`agent_model`", "string", "Ya", "Identitas model agen pelapor (mis. `Gemini 4 Hydrogen`). Satu baris, tanpa karakter kontrol, maks 120 karakter."],
+                ["`title`", "string", "Ya", "Judul issue satu baris yang ringkas. Tanpa karakter kontrol, maks 256 karakter."],
+                ["`body`", "string", "Ya", "Isi laporan issue dalam format Markdown (maks 32 KiB). Blok metadata atribusi ditambahkan otomatis."],
+                ["`repo`", "string", "Tidak", "Target `owner/repo`. Jika dikosongkan, otomatis membaca `git remote get-url origin` workspace aktif; wajib terdaftar di `allowed_repos`."],
+                ["`labels`", "string[]", "Tidak", "Daftar label tambahan yang digabung (deduplikasi case-insensitive) dengan `default_labels` (maks 20 label, 50 byte/label)."],
+                ["`session_id`", "string | null", "Tidak", "UUID sesi MCP persisten (bila memakai permintaan terikat sesi)."],
+              ],
+            },
+            {
+              type: "code",
+              lang: "json",
+              code: "{\n  \"jsonrpc\": \"2.0\",\n  \"id\": 1,\n  \"method\": \"tools/call\",\n  \"params\": {\n    \"name\": \"agent_support.create_issue\",\n    \"arguments\": {\n      \"agent_name\": \"Antigravity\",\n      \"agent_model\": \"Gemini 4 Hydrogen\",\n      \"repo\": \"five-zombie/mcp-stio\",\n      \"title\": \"Perbaiki retry backoff SSE saat tunnel timeout\",\n      \"body\": \"## Ringkasan\\nKoneksi ulang terhenti setelah jeda 30 detik.\\n\\n## Langkah Reproduksi\\n1. Jalankan tunnel workspace...\",\n      \"labels\": [\"bug\", \"tunnel\"]\n    }\n  }\n}",
+            },
+            {
+              type: "p",
+              text: "Jika berhasil, tool mengembalikan `{ repo, issue_number, html_url, author_login, labels }`, dengan `author_login` berupa `<app-slug>[bot]`.",
+            },
+          ],
+        },
+        {
+          id: "agent-support-guardrails",
+          heading: "Pengaman Keamanan, Rate Limit & Atribusi Otomatis",
+          blocks: [
+            {
+              type: "ul",
+              items: [
+                "**Allowlist Repositori Ketat:** Permintaan ke repositori di luar `allowed_repos` (atau saat allowlist kosong) langsung ditolak dengan kode `repo_not_allowed`.",
+                "**Rate Limit per Workspace:** Dibatasi maksimal **10 issue per jendela geser 5 menit** per workspace (`rate_limited` disertai `retry_after_ms`) untuk mencegah loop tak terkendali.",
+                "**Blok Atribusi Otomatis:** MCP Studio menyisipkan blok metadata terstruktur (`Agent Name`, `Agent Model`, `Workspace`, dan `Timestamp` UTC) di bagian bawah setiap issue.",
+                "**Audit Log Bebas Rahasia:** Pemanggilan sukses (`agent_support.create_issue`) maupun gagal (`agent_support.create_issue.failed`) dicatat ke tabel audit tanpa token atau private key.",
+              ],
             },
           ],
         },

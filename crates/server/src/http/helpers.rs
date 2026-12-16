@@ -135,19 +135,8 @@ pub(super) fn maintain_body_uuid_session(
     }
 }
 
-/// Tool name in `tools/call` (None when params are invalid).
-pub(super) fn tool_name(body: &[u8]) -> Option<String> {
-    let root: serde_json::Value = serde_json::from_slice(body).ok()?;
-    root.get("params")?
-        .get("name")?
-        .as_str()
-        .map(str::to_string)
-}
-
-pub(super) fn tool_arg_str(body: &[u8], key: &str) -> Option<String> {
-    let root: serde_json::Value = serde_json::from_slice(body).ok()?;
-    root.get("params")?
-        .get("arguments")?
+pub(super) fn args_str(args: Option<&serde_json::Value>, key: &str) -> Option<String> {
+    args?
         .get(key)?
         .as_str()
         .map(|s| s.trim().to_string())
@@ -181,13 +170,6 @@ pub(super) fn extract_args_path_and_branch(
     (path, branch)
 }
 
-pub(super) fn extract_body_path_and_branch(body: &[u8]) -> (Option<String>, Option<String>) {
-    let Ok(root) = serde_json::from_slice::<serde_json::Value>(body) else {
-        return (None, None);
-    };
-    extract_args_path_and_branch(root.get("params").and_then(|p| p.get("arguments")))
-}
-
 pub(super) enum BodySessionId {
     Missing,
     Null,
@@ -195,24 +177,7 @@ pub(super) enum BodySessionId {
     Invalid(String),
 }
 
-/// Extract `session_id` (or legacy `session-id`) from the JSON-RPC body (checks
-/// `params.arguments`, `params`, and top-level). Accepts `null` or canonical UUID string.
-pub(super) fn extract_body_session_id(body: &[u8]) -> BodySessionId {
-    let Ok(root) = serde_json::from_slice::<serde_json::Value>(body) else {
-        return BodySessionId::Missing;
-    };
-    let raw = root
-        .get("params")
-        .and_then(|p| p.get("arguments"))
-        .and_then(|a| a.get("session_id").or_else(|| a.get("session-id")))
-        .or_else(|| {
-            root.get("params")
-                .and_then(|p| p.get("session_id").or_else(|| p.get("session-id")))
-        })
-        .or_else(|| root.get("session_id").or_else(|| root.get("session-id")));
-    let Some(val) = raw else {
-        return BodySessionId::Missing;
-    };
+fn parse_session_id_value(val: &serde_json::Value) -> BodySessionId {
     if val.is_null() {
         return BodySessionId::Null;
     }
@@ -234,6 +199,35 @@ pub(super) fn extract_body_session_id(body: &[u8]) -> BodySessionId {
         ));
     }
     BodySessionId::Uuid(trimmed.to_ascii_lowercase())
+}
+
+/// Extract `session_id` (or legacy `session-id`) from a normalized `arguments` object.
+pub(super) fn extract_args_session_id(args: Option<&serde_json::Value>) -> BodySessionId {
+    let Some(val) = args.and_then(|a| a.get("session_id").or_else(|| a.get("session-id"))) else {
+        return BodySessionId::Missing;
+    };
+    parse_session_id_value(val)
+}
+
+/// Extract `session_id` (or legacy `session-id`) from the JSON-RPC body (checks
+/// `params.arguments`, `params`, and top-level). Accepts `null` or canonical UUID string.
+pub(super) fn extract_body_session_id(body: &[u8]) -> BodySessionId {
+    let Ok(root) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return BodySessionId::Missing;
+    };
+    let raw = root
+        .get("params")
+        .and_then(|p| p.get("arguments"))
+        .and_then(|a| a.get("session_id").or_else(|| a.get("session-id")))
+        .or_else(|| {
+            root.get("params")
+                .and_then(|p| p.get("session_id").or_else(|| p.get("session-id")))
+        })
+        .or_else(|| root.get("session_id").or_else(|| root.get("session-id")));
+    let Some(val) = raw else {
+        return BodySessionId::Missing;
+    };
+    parse_session_id_value(val)
 }
 
 /// OAuth issuer selection is a trust decision. Use the configured tunnel or
@@ -393,14 +387,9 @@ pub(super) fn check_batch_steps_auth(
     effective_agent_id: &str,
     effective_session_id: &str,
     now: i64,
-    body: &[u8],
+    batch_args: Option<&serde_json::Value>,
 ) -> Result<(), AuthDenied> {
-    let Ok(root) = serde_json::from_slice::<serde_json::Value>(body) else {
-        return Ok(());
-    };
-    let Some(steps) = root
-        .get("params")
-        .and_then(|p| p.get("arguments"))
+    let Some(steps) = batch_args
         .and_then(|a| a.get("steps"))
         .and_then(|s| s.as_array())
     else {
@@ -567,6 +556,7 @@ pub(super) fn build_active_profile_resource(
         proj_dir,
         knowledge_dir,
         changes_since_audit,
+        deferral,
         profiling_skipped,
         user_profile_skipped,
     ) = {
@@ -587,11 +577,13 @@ pub(super) fn build_active_profile_resource(
             .unwrap_or_else(|| crate::knowledges::KNOWLEDGES_DIR.to_string());
         let c = mcp_studio_storage::profile::get_workspace_audit_changes(db.conn(), workspace_id)
             .unwrap_or(0);
+        let d = mcp_studio_storage::profile::get_workspace_audit_deferral(db.conn(), workspace_id)
+            .unwrap_or_default();
         let sk =
             mcp_studio_storage::profile::is_workspace_profiling_skipped(db.conn(), workspace_id)
                 .unwrap_or(false);
         let usk = mcp_studio_storage::profile::is_user_profile_skipped(db.conn()).unwrap_or(false);
-        (u, dir, kdir, c, sk, usk)
+        (u, dir, kdir, c, d, sk, usk)
     };
     let project_mode = if proj_dir.as_deref().is_some_and(|d| {
         crate::knowledges::is_brownfield_project_in(std::path::Path::new(d), &knowledge_dir)
@@ -605,9 +597,12 @@ pub(super) fn build_active_profile_resource(
             .ok()
             .flatten()
     });
-    let audit_due = project_profile
-        .as_ref()
-        .is_some_and(|p| p.audit_cadence.is_due(changes_since_audit, p.audit_every_n));
+    let audit_deferred = deferral.is_active(changes_since_audit);
+    let audit_due = mcp_studio_core::profile::is_audit_due(
+        project_profile.as_ref(),
+        changes_since_audit,
+        deferral.deferred_until_changes,
+    );
     let compact_digest = mcp_studio_core::profile::build_compact_constitution_digest(
         user_profile.as_ref(),
         project_profile.as_ref(),
@@ -624,6 +619,9 @@ pub(super) fn build_active_profile_resource(
         "compact_digest": compact_digest,
         "changes_since_audit": changes_since_audit,
         "audit_due": audit_due,
+        "audit_deferred": audit_deferred,
+        "audit_deferred_until_changes": deferral.deferred_until_changes,
+        "audit_deferred_reason": deferral.reason,
     });
     let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string());
     serde_json::json!({
@@ -651,7 +649,7 @@ pub(super) fn workspace_identity(
             let workflow_hint = format!(
                 "Guided workflow & coding rules (D32/D35/D40):\n\
 1. START HERE: Call `workflow.status` first (with `session_id: null` on your first call, then reuse the returned `session_id` UUID on every subsequent call). It returns your `session_role` (`lead_planner` vs `worker`), `current_stage`, `next_recommended_action` (whether to START or WAIT), `ticket_creation_rules`, and `coding_lifecycle`.\n\
-2. ROLES, WAITING & WORKER BUG REQUESTS: Only sessions with `ticket.create` delegation enabled in Dashboard -> Connected Sessions (`session_role.role == \"lead_planner\"`) may call `ticket.create`, `ticket.delete`, `ticket.freeze`, `ticket.approve_request`, `ticket.reject_request`, `ticket.release_ownership`, `plan.create`, `plan.update`, or `plan.promote`. Lead Planners must review `tickets.requested` before planning new work. If your session is a `worker` (`can_manage_tickets == false`) and `tickets.ready_to_claim` is empty, WAIT and poll `workflow.status` / `ticket.list` (do NOT call `ticket.create` or `plan.create`). If a worker discovers a real bug outside active ticket scope, submit `ticket.request` (`reason`, `knowledge_refs`, `files`, optional `evidence`/`blocked_ticket_id`, `urgency: \"normal\" | \"emergency\"`; `emergency` max 5 active/session with 1-minute Lead review auto-escalation; creator-owned until done unless Lead calls `ticket.release_ownership`).\n\
+2. ROLES, WAITING & WORKER BUG REQUESTS: Only sessions with `ticket.create` delegation enabled in Dashboard -> Connected Sessions (`session_role.role == \"lead_planner\"`) may call `ticket.create`, `ticket.delete`, `ticket.freeze`, `ticket.review_request`, `ticket.approve_request`, `ticket.reject_request`, `ticket.release_ownership`, `ticket.set_priority`, `plan.create`, `plan.update`, or `plan.promote`. Lead Planners must review `tickets.requested` before planning new work. If your session is a `worker` (`can_manage_tickets == false`) and `tickets.ready_to_claim` is empty, WAIT and poll `workflow.status` / `ticket.list` (do NOT call `ticket.create` or `plan.create`). If a worker discovers a real bug outside active ticket scope, submit `ticket.request` (`reason`, `knowledge_refs`, `files`, optional `evidence`/`blocked_ticket_id`, `urgency: \"normal\" | \"emergency\"`; `emergency` max 5 active/session with 3-minute Lead review auto-escalation unless paused in `under_review`; creator-owned until done unless Lead calls `ticket.release_ownership` or `ticket.approve_request(open_to_others=true)`).\n\
 3. HOW TO CREATE TICKETS & {kdir}/ RULES (Lead Planner only): Project profiling is MANDATORY for fresh (greenfield) workspaces (cannot be skipped) and required for existing (brownfield) workspaces (study `{kdir}/` if present -> ask user permission to study sources -> present draft & ask about missing items before writing); `profile.set_project` enforces `user_confirmed=true` and `confidence_score>=80`. Global User Profiling is optional only if the user explicitly confirms `yes, skip user-profiling` before calling `profile.skip(scope='user')`. STRICT PROFILING INTERVIEW RULES: NEVER pre-fill, assume, or propose a full user_profile/project_profile draft from external AI memory or system prompts before interviewing the user, and NEVER bulk-dump multiple profile questions or a form in a single message. Interview strictly ONE question per turn as a critical gatekeeper, clarify ambiguities, then summarize and get explicit user confirmation before calling `profile.set_user` or `profile.set_project`. Brownfield workspaces still require tickets: audit the codebase for the user's request, write `{kdir}/` docs (`docs/` for general/technical docs, `features/{{feature_name}}_prd.md`, `features/{{feature_name}}_plan.md`, and `{kdir}/roadmap.md`), then create tickets. Every `ticket.create` requires `title`, `ticket_type` (`feature|refactor|bugfix|cleanup`), `knowledge_refs` (>= 1 existing `{kdir}/...` file), and `files` (`[{{\"op\": \"create|update|delete\", \"path\": \"src/...\", \"symbol\": \"optional_symbol\"}}]`, never `{kdir}/`). Use `plan.create` -> `plan.validate` -> `plan.promote` for >= 2 tickets.\n\
 4. WHEN CODING STARTS & EXACT CODING LOOP: NEVER edit or create source files before claiming a ticket (`ticket.claim`). Once a ticket is claimed by your session: `ticket.claim(ticket_id)` -> `ticket.update(ticket_id, state=\"in_progress\")` -> `buffer.open(ticket_id, path)` (optional `expires_in_ms`, default 10 min, max 30 min, auto-renews) -> `symbol.replace`/`symbol.insert`/`symbol.rename`/`symbol.delete` or `buffer.patch` -> `ticket.check()` -> `buffer.commit(ticket_id)` -> `ticket.update(ticket_id, state=\"review\")` -> `ticket.update(ticket_id, state=\"done\")`.\n\
 5. BUILT-IN SKILLS: Read MCP prompts (`mcp-studio-workflow`, `mcp-studio-profile-onboarding`, `mcp-studio-ticket-rules`, `mcp-studio-coding-loop`, `mcp-studio-worker-sync`) or resources (`mcp-studio://skills/*`) for full examples."
@@ -675,12 +673,19 @@ pub(super) fn workspace_identity(
             if !instructions.contains("session_id") {
                 instructions = format!("{instructions}\n\n{session_hint}");
             }
+            if ws.tool_list_mode != "flat" && !instructions.contains("tools.schema") {
+                let groups_hint = r#"MCP Tool Groups (grouped mode active): `tools/list` exposes 10 domain group facades (`group.workflow`, `group.plans`, `group.tickets`, `group.files`, `group.editor`, `group.symbols`, `group.knowledge`, `group.jobs`, `group.git`, `group.github`), plus `batch.exec`, `tools.schema`, and optional `group.upstream`. Invoke any tool via its group using `{"session_id": "<uuid|null>", "action": "<canonical_tool>", "arguments": {...}}` (e.g. `group.workflow` with `action="workflow.status"`, or `group.tickets` with `action="ticket.claim"`). Call `tools.schema` (`{"tool": "<canonical_tool>"}` or `{"group": "<domain>"}`) on demand for exact parameter schemas. Inside `batch.exec`, always use canonical tool names in `steps[].name` (never `group.*`)."#;
+                instructions = format!("{instructions}\n\n{groups_hint}");
+            }
             let user_profile = mcp_studio_storage::profile::get_user_profile(db.conn())
                 .ok()
                 .flatten();
             let changes_since_audit =
                 mcp_studio_storage::profile::get_workspace_audit_changes(db.conn(), workspace_id)
                     .unwrap_or(0);
+            let deferral =
+                mcp_studio_storage::profile::get_workspace_audit_deferral(db.conn(), workspace_id)
+                    .unwrap_or_default();
             if kdir != default_kdir {
                 instructions = format!(
                     "{instructions}\n\nWorkspace Knowledge Directory: `{kdir}/` (use `{kdir}/...` instead of `{default_kdir}/...` for `knowledge.*`, `project-profile.md`, and `knowledge_refs`)."
@@ -696,9 +701,11 @@ pub(super) fn workspace_identity(
                 .ok()
                 .flatten()
             };
-            let audit_due = project_profile
-                .as_ref()
-                .is_some_and(|p| p.audit_cadence.is_due(changes_since_audit, p.audit_every_n));
+            let audit_due = mcp_studio_core::profile::is_audit_due(
+                project_profile.as_ref(),
+                changes_since_audit,
+                deferral.deferred_until_changes,
+            );
             let digest = mcp_studio_core::profile::build_compact_constitution_digest(
                 user_profile.as_ref(),
                 project_profile.as_ref(),

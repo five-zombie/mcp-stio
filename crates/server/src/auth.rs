@@ -80,6 +80,7 @@ pub fn required_scope(tool: &str) -> &'static str {
         | "ticket.read" | "ticket.check" | "ticket.notices" | "ticket.history"
         | "ticket.request" => "tickets:read",
         "job.status"
+        | "job.log"
         | "job.wait"
         | "job.list"
         | "cmd.list"
@@ -92,10 +93,12 @@ pub fn required_scope(tool: &str) -> &'static str {
         | "symbol.find"
         | "symbol.references"
         | "batch.exec"
+        | "tools.schema"
         | "profile.get"
         | "profile.set_user"
         | "profile.skip"
-        | "profile.mark_audit_done" => "tools:read",
+        | "profile.mark_audit_done"
+        | "profile.defer_audit" => "tools:read",
         "job.start" | "job.cancel" | "cmd.exec" | "cmd.kill" => "tools:job",
         "buffer.open"
         | "buffer.patch"
@@ -121,7 +124,9 @@ pub fn required_scope(tool: &str) -> &'static str {
         "gh.actions_list" | "gh.actions_view" | "gh.actions_logs" | "gh.pr_list" | "gh.pr_view" => {
             "gh:read"
         }
-        "gh.actions_rerun" | "gh.pr_create" | "gh.pr_comment" => "gh:write",
+        "gh.actions_rerun" | "gh.pr_create" | "gh.pr_comment" | "agent_support.create_issue" => {
+            "gh:write"
+        }
         _ => "tickets:write",
     }
 }

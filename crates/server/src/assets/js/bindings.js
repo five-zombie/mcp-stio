@@ -41,7 +41,7 @@ function bind() {
         openDocsRoute(window.location.hash.startsWith("#docs") ? window.location.hash : "#docs", true);
       }
       if (target === "settings") {
-        await Promise.all([refreshSessions(), refreshSettings(), refreshMfaStatus(), loadGlobalCfSettings()]);
+        await Promise.all([refreshSessions(), refreshSettings(), refreshMfaStatus(), loadGlobalCfSettings(), loadAgentSupportSettings()]);
       }
     });
   }
@@ -74,7 +74,7 @@ function bind() {
       for (const b of document.querySelectorAll("[data-settings-tab]")) {
         b.classList.toggle("is-active", b.getAttribute("data-settings-tab") === target);
       }
-      for (const t of ["account", "cloudflare", "instance"]) {
+      for (const t of ["account", "cloudflare", "agent-support", "instance"]) {
         const panel = $(`settings-tab-${t}`);
         if (panel) panel.hidden = t !== target;
       }
@@ -90,6 +90,20 @@ function bind() {
   });
   $("global-cf-btn-verify")?.addEventListener("click", async () => {
     await verifyGlobalCfSettings();
+  });
+
+  $("agent-support-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    await saveAgentSupportSettings();
+  });
+  $("agent-support-btn-clear-key")?.addEventListener("click", async () => {
+    await saveAgentSupportSettings({ clear_private_key: true });
+  });
+  $("agent-support-btn-test")?.addEventListener("click", async () => {
+    await testAgentSupportConnection();
+  });
+  $("agent-support-btn-open-docs")?.addEventListener("click", () => {
+    openDocsRoute("#docs/agent-support-github-app", true);
   });
 
   $("btn-back-ws").addEventListener("click", () => {
@@ -506,7 +520,10 @@ function bind() {
         return true;
       },
     );
-    await verifyProxyTunnel(true);
+    await openProxy(currentProxy.id, "network", false);
+    if (currentProxyCfSyncStatus === "synced") {
+      await verifyProxyTunnel(true);
+    }
   });
 
   $("px-cors-form").addEventListener("submit", async (e) => {
@@ -552,12 +569,16 @@ function bind() {
     const f = e.target;
     const body = {
       target_url: f.target_url.value.trim(),
+      mcp_mode: f.mcp_mode ? f.mcp_mode.value : "transparent",
       timeout_ms: Number(f.timeout_ms.value) || 30000,
       allow_localhost_target: f.allow_localhost_target.checked,
     };
     const res = await api.patch(`/api/v1/proxies/${encodeURIComponent(currentProxy.id)}`, body, api.csrf);
     toast(res.ok ? "Target settings saved" : errMsg(res.data, "Failed to save target settings"), res.ok);
     if (res.ok && res.data.proxy) renderProxyDetail(res.data.proxy);
+  });
+  $("px-target-form").mcp_mode?.addEventListener("change", (e) => {
+    syncProxyMcpModeHint(e.target.value);
   });
   $("px-btn-test-target").addEventListener("click", () => runProxyTargetTest(""));
   $("px-btn-retest-path").addEventListener("click", () => {
@@ -651,12 +672,17 @@ function bind() {
     const f = e.target;
     const ttlDaysRaw = f.access_token_ttl_days ? f.access_token_ttl_days.value.trim() : "";
     const ttlDays = ttlDaysRaw ? parseInt(ttlDaysRaw, 10) : 0;
+    const scopesRaw = f.scopes ? f.scopes.value.trim() : "";
+    const scopes = scopesRaw
+      ? scopesRaw.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean)
+      : [];
     const body = {
       issuer: f.issuer.value.trim(),
       client_id: f.client_id.value.trim() || null,
       audience: f.audience.value.trim() || null,
       resource: f.resource.value.trim() || null,
       access_token_ttl_secs: ttlDays > 0 ? ttlDays * 86400 : null,
+      scopes,
     };
     const res = await api.put(
       `/api/v1/proxies/${encodeURIComponent(currentProxy.id)}/oauth`,
@@ -705,11 +731,18 @@ function bind() {
     e.preventDefault();
     if (!currentProxy) return;
     const daysRaw = e.target.expires_in_days.value.trim();
-    const body = daysRaw ? { expires_in_days: Number(daysRaw) } : {};
+    const grantAgentSupport = Boolean(e.target.grant_agent_support && e.target.grant_agent_support.checked);
+    const body = {
+      ...(daysRaw ? { expires_in_days: Number(daysRaw) } : {}),
+      scopes: grantAgentSupport ? ["gh:write"] : [],
+    };
     const res = await api.post(`/api/v1/proxies/${encodeURIComponent(currentProxy.id)}/tokens`, body, api.csrf);
     if (res.ok && res.data && res.data.plaintext) {
       showProxyTokenOnce(res.data.plaintext);
       e.target.reset();
+      if (e.target.grant_agent_support) {
+        e.target.grant_agent_support.checked = currentProxy.mcp_mode === "coordinated";
+      }
       toast("New proxy token created", true);
       loadProxyTokens(currentProxy.id);
     } else {
@@ -895,11 +928,16 @@ function bind() {
     await doWorkspaceAction(targetWs.id, targetWs.slug, "restart", payload);
   });
 
-  // Live warning on non-dot knowledge_dir + confirmation modal
+  // Live warning on non-dot knowledge_dir + MCP Tool List Mode summary
   const wsEditForm = $("ws-edit-form");
   if (wsEditForm && wsEditForm.knowledge_dir) {
     wsEditForm.knowledge_dir.addEventListener("input", () => {
       updateKnowledgeDirInlineWarning(wsEditForm.knowledge_dir.value);
+    });
+  }
+  if (wsEditForm && wsEditForm.tool_list_mode) {
+    wsEditForm.tool_list_mode.addEventListener("change", () => {
+      updateToolListModeSummary(wsEditForm.tool_list_mode.value);
     });
   }
   const closeKdirModalBtn = $("btn-close-kdir-warn");
@@ -946,6 +984,7 @@ function bind() {
       host: f.host.value.trim(),
       preferred_port: portVal ? parseInt(portVal, 10) : null,
       symbol_source: f.symbol_source.value,
+      tool_list_mode: f.tool_list_mode ? f.tool_list_mode.value : undefined,
       knowledge_dir: f.knowledge_dir ? rawKdir : undefined,
       ignored_paths: f.ignored_paths
         ? f.ignored_paths.value.split(/\r?\n|,/).map((s) => s.trim()).filter(Boolean)
@@ -1318,6 +1357,9 @@ function bind() {
     }
   });
   $("btn-refresh-tickets").addEventListener("click", () => Promise.all([loadPlans(), loadTickets(), loadWsSessions()]));
+  $("btn-td-refresh-diff")?.addEventListener("click", () => {
+    if (selectedTicketId) loadTicketDiff(selectedTicketId);
+  });
   $("btn-refresh-ws-sessions").addEventListener("click", () => loadWsSessions());
   $("ticket-filter-state").addEventListener("change", () => loadTickets());
   $("ticket-filter-plan").addEventListener("change", () => renderTicketList());
@@ -1390,6 +1432,35 @@ function bind() {
       await loadTickets();
     } else {
       toast(errMsg(res.data, "Failed to release ownership"), false);
+    }
+  });
+
+  $("ticket-override-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!currentWs || !selectedTicketId) return;
+    const f = e.target;
+    const reason = f.reason.value.trim();
+    if (!reason) {
+      toast("Override reason is required", false);
+      return;
+    }
+    const markDone = Boolean(f.mark_done && f.mark_done.checked);
+    const res = await api.post(
+      `/api/v1/workspaces/${currentWs.id}/tickets/${encodeURIComponent(selectedTicketId)}/override-verification`,
+      { reason, mark_done: markDone },
+      api.csrf
+    );
+    if (res.ok) {
+      f.reason.value = "";
+      toast(
+        markDone
+          ? "Verification gate overridden and ticket marked done"
+          : "Verification gate override recorded in audit log",
+        true
+      );
+      await loadTickets();
+    } else {
+      toast(errMsg(res.data, "Failed to override verification gate"), false);
     }
   });
 

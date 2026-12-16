@@ -54,6 +54,8 @@ const MAX_TRACE_BODY_PREVIEW: usize = 32 * 1024;
 const MAX_TRACE_JSON_PARSE_BYTES: usize = 128 * 1024;
 const MAX_TRACE_RAW_DEFERRED_BYTES: usize = MAX_TRACE_JSON_PARSE_BYTES + 1;
 const SSE_CHUNK_SIZE: usize = 4096;
+const MAX_SSE_MERGE_FRAME_BYTES: usize = 2 * 1024 * 1024;
+const AGENT_SUPPORT_TOOL_NAME: &str = "agent_support.create_issue";
 
 /// Key prefix used when storing proxy request traces in `ControlState::request_traces`.
 pub fn trace_key(proxy_id: &str) -> String {
@@ -253,7 +255,11 @@ impl ProxyHubSupervisor {
                 repo::proxy_allows_public_tunnel(db.conn(), &px).unwrap_or(false)
             };
             if !allowed {
-                let msg = "non-loopback bind requires edge auth (bearer/oauth) or confirm_target_handles_auth";
+                let msg = if px.mcp_mode == repo::MCP_MODE_COORDINATED {
+                    "non-loopback bind in coordinated MCP mode requires Edge Auth (bearer/oauth) without public passthrough"
+                } else {
+                    "non-loopback bind requires edge auth (bearer/oauth) or confirm_target_handles_auth"
+                };
                 self.record_error(state, proxy_id, msg, now);
                 return Err(ProxyHubActionError::new("insecure_config", msg));
             }
@@ -516,9 +522,14 @@ impl ProxyHubSupervisor {
             repo::proxy_allows_public_tunnel(db.conn(), &px).unwrap_or(false)
         };
         if !allowed {
+            let msg = if px.mcp_mode == repo::MCP_MODE_COORDINATED {
+                "public tunnel in coordinated MCP mode requires Edge Auth (bearer/oauth) without public passthrough"
+            } else {
+                "public tunnel requires Edge Auth (bearer/oauth) or confirm_target_handles_auth = true when using passthrough"
+            };
             return Err(ProxyHubActionError::new(
                 "public_requires_auth_or_confirm",
-                "public tunnel requires Edge Auth (bearer/oauth) or confirm_target_handles_auth = true when using passthrough",
+                msg,
             ));
         }
 
@@ -871,10 +882,12 @@ pub fn proxy_protected_resource_metadata(
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| base_clean.to_string()),
     };
+    let scopes_supported =
+        crate::oauth_provider::proxy_supported_oauth_scopes(&state.runtime, proxy_id);
     Some(json!({
         "resource": resource,
         "authorization_servers": [cfg.issuer],
-        "scopes_supported": Vec::<String>::new(),
+        "scopes_supported": scopes_supported,
         "bearer_methods_supported": ["header"],
     }))
 }
@@ -915,6 +928,36 @@ enum EdgeAuthOutcome {
     Passthrough,
     /// Edge-authenticated (`bearer` or `oauth`): strip client `Authorization` before forwarding.
     EdgeAuthenticated,
+}
+
+#[derive(Debug, Clone)]
+struct EdgeAuthContext {
+    outcome: EdgeAuthOutcome,
+    is_public: bool,
+    auth_method: &'static str,
+    audit_actor_type: &'static str,
+    actor_id: String,
+    scopes: Vec<String>,
+}
+
+impl EdgeAuthContext {
+    fn passthrough(is_public: bool) -> Self {
+        Self {
+            outcome: EdgeAuthOutcome::Passthrough,
+            is_public,
+            auth_method: "passthrough",
+            audit_actor_type: "system",
+            actor_id: "proxy:local".to_string(),
+            scopes: Vec::new(),
+        }
+    }
+
+    fn allows_agent_support(&self) -> bool {
+        match self.outcome {
+            EdgeAuthOutcome::Passthrough => !self.is_public,
+            EdgeAuthOutcome::EdgeAuthenticated => repo::has_agent_support_scope(&self.scopes),
+        }
+    }
 }
 
 fn bearer_token(headers: &HeaderMap) -> Option<String> {
@@ -981,7 +1024,7 @@ async fn authenticate_proxy_edge(
     req_path: &str,
     headers: &HeaderMap,
     now: i64,
-) -> Result<EdgeAuthOutcome, AuthDenied> {
+) -> Result<EdgeAuthContext, AuthDenied> {
     let is_public = auth::is_public_request(headers);
     let methods: Vec<ProxyAuthMethod> = {
         let db = mcp_studio_core::lock(&state.runtime.db);
@@ -1001,7 +1044,7 @@ async fn authenticate_proxy_edge(
 
     if !allow_bearer && !allow_oauth {
         if allow_passthrough {
-            return Ok(EdgeAuthOutcome::Passthrough);
+            return Ok(EdgeAuthContext::passthrough(is_public));
         }
         return Err(AuthDenied::new(
             403,
@@ -1015,7 +1058,7 @@ async fn authenticate_proxy_edge(
     match bearer_token(headers) {
         None => {
             if allow_passthrough {
-                return Ok(EdgeAuthOutcome::Passthrough);
+                return Ok(EdgeAuthContext::passthrough(is_public));
             }
             let msg = if allow_oauth && !allow_bearer {
                 "an OAuth access token is required"
@@ -1048,7 +1091,14 @@ async fn authenticate_proxy_edge(
                     repo::verify_token(db.conn(), proxy_id, &raw, now, &state.runtime.token_pepper)
                 };
                 match check {
-                    Ok(_) => Ok(EdgeAuthOutcome::EdgeAuthenticated),
+                    Ok(tok) => Ok(EdgeAuthContext {
+                        outcome: EdgeAuthOutcome::EdgeAuthenticated,
+                        is_public,
+                        auth_method: "bearer",
+                        audit_actor_type: "oauth",
+                        actor_id: tok.prefix,
+                        scopes: tok.scopes,
+                    }),
                     Err(e) => Err(make_proxy_unauthorized(
                         &resource_base,
                         req_path,
@@ -1063,7 +1113,8 @@ async fn authenticate_proxy_edge(
                     &resource_base,
                 )
                 .map_err(|e| make_proxy_unauthorized(&resource_base, req_path, true, e))?;
-                // Proxy never enforces MCP scopes.
+                // Edge auth never blocks upstream MCP calls based on local tool scopes;
+                // coordinated local tools inspect `principal.scopes` explicitly.
                 cfg.scopes.clear();
                 let jwks = if builtin {
                     crate::oauth_provider::proxy_jwks(&state.runtime, proxy_id, now)
@@ -1086,9 +1137,16 @@ async fn authenticate_proxy_edge(
                     )
                     .map_err(|e| AuthDenied::new(500, "internal_error", e.to_string()))?;
                 }
-                Ok(EdgeAuthOutcome::EdgeAuthenticated)
+                Ok(EdgeAuthContext {
+                    outcome: EdgeAuthOutcome::EdgeAuthenticated,
+                    is_public,
+                    auth_method: "oauth",
+                    audit_actor_type: "oauth",
+                    actor_id: principal.subject,
+                    scopes: principal.scopes,
+                })
             } else if allow_passthrough {
-                Ok(EdgeAuthOutcome::Passthrough)
+                Ok(EdgeAuthContext::passthrough(is_public))
             } else {
                 Err(make_proxy_unauthorized(
                     &resource_base,
@@ -1099,6 +1157,220 @@ async fn authenticate_proxy_edge(
             }
         }
     }
+}
+
+// ---------------------------------------------------------------- Coordinated MCP Mode (Plan D / AS-D.2)
+
+fn is_global_agent_support_enabled(state: &SharedState) -> bool {
+    let db = mcp_studio_core::lock(&state.runtime.db);
+    mcp_studio_storage::agent_support::get_config_view(db.conn())
+        .map(|cfg| cfg.enabled)
+        .unwrap_or(false)
+}
+
+fn proxy_agent_support_tool_json() -> Value {
+    json!({
+        "name": AGENT_SUPPORT_TOOL_NAME,
+        "description": "Create a GitHub issue on an allowlisted repository via the configured GitHub App bot identity (<app-slug>[bot]) with structured agent attribution metadata (gh:write or agent_support:write scope, audited). Requires explicit 'repo' ('owner/repo').",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "agent_name": {
+                    "type": "string",
+                    "description": "Name of the reporting AI agent (e.g. 'Antigravity'; max 100 chars)."
+                },
+                "agent_model": {
+                    "type": "string",
+                    "description": "Model identifier of the reporting AI agent (e.g. 'Gemini 4 Neon'; max 120 chars)."
+                },
+                "repo": {
+                    "type": "string",
+                    "description": "Required target GitHub repository in 'owner/repo' format; must match configured allowed_repos."
+                },
+                "title": {
+                    "type": "string",
+                    "description": "Concise single-line issue title (max 256 chars)."
+                },
+                "body": {
+                    "type": "string",
+                    "description": "Markdown issue description (max 32 KiB); structured agent attribution metadata is appended automatically."
+                },
+                "labels": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Optional list of GitHub issue labels merged with configured default_labels."
+                }
+            },
+            "required": ["agent_name", "agent_model", "repo", "title", "body"],
+            "additionalProperties": false
+        }
+    })
+}
+
+fn merge_tools_list_value(val: &mut Value, tool_def: &Value) -> bool {
+    let Some(arr) = val
+        .get_mut("result")
+        .and_then(|r| r.get_mut("tools"))
+        .and_then(Value::as_array_mut)
+    else {
+        return false;
+    };
+    let already_present = arr
+        .iter()
+        .any(|t| t.get("name").and_then(Value::as_str) == Some(AGENT_SUPPORT_TOOL_NAME));
+    if !already_present {
+        arr.push(tool_def.clone());
+        return true;
+    }
+    false
+}
+
+fn merge_tools_list_json_bytes(body: &[u8], tool_def: &Value) -> Option<Vec<u8>> {
+    let mut val: Value = serde_json::from_slice(body).ok()?;
+    if merge_tools_list_value(&mut val, tool_def) {
+        serde_json::to_vec(&val).ok()
+    } else {
+        None
+    }
+}
+
+fn find_sse_frame_end(buf: &[u8]) -> Option<(usize, &'static [u8])> {
+    let mut i = 0;
+    while i < buf.len() {
+        if i + 1 < buf.len() && buf[i] == b'\n' && buf[i + 1] == b'\n' {
+            return Some((i, b"\n\n"));
+        }
+        if i + 3 < buf.len()
+            && buf[i] == b'\r'
+            && buf[i + 1] == b'\n'
+            && buf[i + 2] == b'\r'
+            && buf[i + 3] == b'\n'
+        {
+            return Some((i, b"\r\n\r\n"));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn merge_tools_list_sse_frame(frame: &[u8], sep: &[u8], tool_def: &Value) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(frame).ok()?;
+    let line_ending = if sep == b"\r\n\r\n" { "\r\n" } else { "\n" };
+    let mut non_data_lines: Vec<&str> = Vec::new();
+    let mut data_lines: Vec<&str> = Vec::new();
+    for raw_line in text.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if let Some(rest) = line.strip_prefix("data:") {
+            data_lines.push(rest.strip_prefix(' ').unwrap_or(rest));
+        } else {
+            non_data_lines.push(line);
+        }
+    }
+    if data_lines.is_empty() {
+        return None;
+    }
+    let joined = data_lines.join("\n");
+    let mut val: Value = serde_json::from_str(&joined).ok()?;
+    if !merge_tools_list_value(&mut val, tool_def) {
+        return None;
+    }
+    let encoded = serde_json::to_string(&val).ok()?;
+    let mut out = String::with_capacity(encoded.len() + 64);
+    for line in non_data_lines {
+        out.push_str(line);
+        out.push_str(line_ending);
+    }
+    out.push_str("data: ");
+    out.push_str(&encoded);
+    out.push_str(std::str::from_utf8(sep).unwrap_or("\n\n"));
+    Some(out.into_bytes())
+}
+
+fn spawn_sse_tools_list_merger(
+    mut upstream_rx: mpsc::Receiver<Result<axum::body::Bytes, std::io::Error>>,
+    tool_def: Value,
+) -> mpsc::Receiver<Result<axum::body::Bytes, std::io::Error>> {
+    let (tx, rx) = mpsc::channel(32);
+    tokio::spawn(async move {
+        let mut pending: Vec<u8> = Vec::new();
+        while let Some(item) = upstream_rx.recv().await {
+            match item {
+                Ok(chunk) => {
+                    pending.extend_from_slice(&chunk);
+                    while let Some((end_idx, sep)) = find_sse_frame_end(&pending) {
+                        let frame_len = end_idx + sep.len();
+                        let out_bytes = if let Some(merged) =
+                            merge_tools_list_sse_frame(&pending[..end_idx], sep, &tool_def)
+                        {
+                            axum::body::Bytes::from(merged)
+                        } else {
+                            axum::body::Bytes::copy_from_slice(&pending[..frame_len])
+                        };
+                        pending.drain(..frame_len);
+                        if tx.send(Ok(out_bytes)).await.is_err() {
+                            return;
+                        }
+                    }
+                    if pending.len() > MAX_SSE_MERGE_FRAME_BYTES {
+                        let flushed = axum::body::Bytes::from(std::mem::take(&mut pending));
+                        if tx.send(Ok(flushed)).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                Err(e) => {
+                    if !pending.is_empty() {
+                        let flushed = axum::body::Bytes::from(std::mem::take(&mut pending));
+                        if tx.send(Ok(flushed)).await.is_err() {
+                            return;
+                        }
+                    }
+                    let _ = tx.send(Err(e)).await;
+                    return;
+                }
+            }
+        }
+        if !pending.is_empty() {
+            let _ = tx.send(Ok(axum::body::Bytes::from(pending))).await;
+        }
+    });
+    rx
+}
+
+fn build_coordinated_tool_call_response(
+    req_id: Option<Value>,
+    result: Result<Value, mcp_studio_core::queue::ToolFailure>,
+) -> (StatusCode, Vec<u8>) {
+    let id_val = req_id.unwrap_or(Value::Null);
+    let payload = match result {
+        Ok(val) => json!({
+            "jsonrpc": "2.0",
+            "id": id_val,
+            "result": {
+                "content": [{ "type": "text", "text": val.to_string() }],
+                "isError": false,
+            }
+        }),
+        Err(f) => {
+            let mut data = json!({ "code": f.code });
+            if let Some(ms) = f.retry_after_ms
+                && let Some(obj) = data.as_object_mut()
+            {
+                obj.insert("retry_after_ms".to_string(), json!(ms));
+            }
+            json!({
+                "jsonrpc": "2.0",
+                "id": id_val,
+                "error": {
+                    "code": -32000,
+                    "message": f.message,
+                    "data": data,
+                }
+            })
+        }
+    };
+    let bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+    (StatusCode::OK, bytes)
 }
 
 // ---------------------------------------------------------------- Transparent Reverse Forwarder (T-25.2)
@@ -1542,7 +1814,7 @@ async fn handle_proxy_request(
     }
 
     // 3. Edge Auth (passthrough default vs bearer / oauth)
-    let auth_outcome = match authenticate_proxy_edge(&state, &proxy_id, &path, &req_headers, ts_ms)
+    let auth_ctx = match authenticate_proxy_edge(&state, &proxy_id, &path, &req_headers, ts_ms)
         .await
     {
         Ok(o) => o,
@@ -1556,6 +1828,7 @@ async fn handle_proxy_request(
                 method.as_str(),
                 &path,
                 query.as_deref(),
+                None,
                 &req_headers,
                 &[],
                 status,
@@ -1566,6 +1839,33 @@ async fn handle_proxy_request(
             return resp;
         }
     };
+
+    // 3b. Fail-closed guard: Coordinated MCP mode forbids public passthrough without Edge Auth.
+    let is_coordinated = px.mcp_mode == repo::MCP_MODE_COORDINATED;
+    if is_coordinated && auth_ctx.is_public && auth_ctx.outcome == EdgeAuthOutcome::Passthrough {
+        let denied = AuthDenied::new(
+            403,
+            "coordinated_requires_edge_auth",
+            "Coordinated MCP mode does not allow public passthrough; enable Edge Auth (bearer or oauth) without public passthrough",
+        );
+        let resp = apply_cors_headers(proxy_auth_denied_response(denied), &cors_decision.headers);
+        record_proxy_trace(
+            &state,
+            &proxy_id,
+            ts_ms,
+            method.as_str(),
+            &path,
+            query.as_deref(),
+            None,
+            &req_headers,
+            &[],
+            403,
+            &[],
+            b"",
+            started.elapsed().as_millis() as u64,
+        );
+        return resp;
+    }
 
     // 4. Read request body (bounded)
     let max_read = state.max_body.saturating_add(2);
@@ -1580,6 +1880,98 @@ async fn handle_proxy_request(
             return apply_cors_headers(resp, &cors_decision.headers);
         }
     };
+
+    // 4b. Coordinated MCP JSON-RPC inspection on POST requests (`AS-D.2`).
+    let mut rpc_method_trace: Option<String> = None;
+    let mut should_merge_tools_list = false;
+    if is_coordinated
+        && method == Method::POST
+        && !body_bytes.is_empty()
+        && let Ok(rpc_root) = serde_json::from_slice::<Value>(&body_bytes)
+        && let Some(rpc_method) = rpc_root.get("method").and_then(Value::as_str)
+    {
+        rpc_method_trace = Some(rpc_method.to_string());
+        if rpc_method == "tools/call"
+            && rpc_root
+                .get("params")
+                .and_then(|p| p.get("name"))
+                .and_then(Value::as_str)
+                == Some(AGENT_SUPPORT_TOOL_NAME)
+        {
+            if !auth_ctx.allows_agent_support() {
+                let denied = AuthDenied::new(
+                    403,
+                    "insufficient_scope",
+                    "required scope: gh:write or agent_support:write",
+                );
+                let resp =
+                    apply_cors_headers(proxy_auth_denied_response(denied), &cors_decision.headers);
+                record_proxy_trace(
+                    &state,
+                    &proxy_id,
+                    ts_ms,
+                    method.as_str(),
+                    &path,
+                    query.as_deref(),
+                    rpc_method_trace.as_deref(),
+                    &req_headers,
+                    &body_bytes,
+                    403,
+                    &[],
+                    b"insufficient_scope",
+                    started.elapsed().as_millis() as u64,
+                );
+                return resp;
+            }
+            let req_id = rpc_root.get("id").cloned();
+            let args = rpc_root
+                .get("params")
+                .and_then(|p| p.get("arguments"))
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let exec_res = state
+                .runtime
+                .handle_proxy_agent_support_create_issue_async(
+                    &px.id,
+                    &px.title,
+                    &px.slug,
+                    auth_ctx.audit_actor_type,
+                    &auth_ctx.actor_id,
+                    auth_ctx.auth_method,
+                    &args,
+                )
+                .await;
+            let (st, resp_bytes) = build_coordinated_tool_call_response(req_id, exec_res);
+            let resp_headers = vec![("content-type".to_string(), "application/json".to_string())];
+            record_proxy_trace(
+                &state,
+                &proxy_id,
+                ts_ms,
+                method.as_str(),
+                &path,
+                query.as_deref(),
+                rpc_method_trace.as_deref(),
+                &req_headers,
+                &body_bytes,
+                st.as_u16(),
+                &resp_headers,
+                &resp_bytes,
+                started.elapsed().as_millis() as u64,
+            );
+            let resp = Response::builder()
+                .status(st)
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(Body::from(resp_bytes))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            return apply_cors_headers(resp, &cors_decision.headers);
+        }
+        if rpc_method == "tools/list"
+            && auth_ctx.allows_agent_support()
+            && is_global_agent_support_enabled(&state)
+        {
+            should_merge_tools_list = true;
+        }
+    }
 
     // 5. Resolve target URL & assemble forwarded headers
     let target_url = match resolve_forward_url(&px.target_url, &path, query.as_deref()) {
@@ -1608,7 +2000,7 @@ async fn handle_proxy_request(
             continue;
         }
         // Strip client Authorization when Edge Auth validated the request.
-        if lower == "authorization" && auth_outcome == EdgeAuthOutcome::EdgeAuthenticated {
+        if lower == "authorization" && auth_ctx.outcome == EdgeAuthOutcome::EdgeAuthenticated {
             continue;
         }
         // Injected headers override incoming headers of the same name.
@@ -1648,9 +2040,17 @@ async fn handle_proxy_request(
     match fwd_res {
         Ok(Ok(ForwardOutcome::Buffered {
             status,
-            headers,
-            body,
+            mut headers,
+            mut body,
         })) => {
+            if should_merge_tools_list
+                && status == 200
+                && let Some(merged) =
+                    merge_tools_list_json_bytes(&body, &proxy_agent_support_tool_json())
+            {
+                body = merged;
+                headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-length"));
+            }
             record_proxy_trace(
                 &state,
                 &proxy_id,
@@ -1658,6 +2058,7 @@ async fn handle_proxy_request(
                 method.as_str(),
                 &path,
                 query.as_deref(),
+                rpc_method_trace.as_deref(),
                 &req_headers,
                 &body_bytes,
                 status,
@@ -1685,6 +2086,11 @@ async fn handle_proxy_request(
             headers,
             rx,
         })) => {
+            let final_rx = if should_merge_tools_list && status == 200 {
+                spawn_sse_tools_list_merger(rx, proxy_agent_support_tool_json())
+            } else {
+                rx
+            };
             record_proxy_trace(
                 &state,
                 &proxy_id,
@@ -1692,6 +2098,7 @@ async fn handle_proxy_request(
                 method.as_str(),
                 &path,
                 query.as_deref(),
+                rpc_method_trace.as_deref(),
                 &req_headers,
                 &body_bytes,
                 status,
@@ -1709,7 +2116,7 @@ async fn handle_proxy_request(
                     builder = builder.header(hn, hv);
                 }
             }
-            let stream = ChannelBodyStream { rx };
+            let stream = ChannelBodyStream { rx: final_rx };
             let resp = builder
                 .body(Body::from_stream(stream))
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
@@ -1723,6 +2130,7 @@ async fn handle_proxy_request(
                 method.as_str(),
                 &path,
                 query.as_deref(),
+                rpc_method_trace.as_deref(),
                 &req_headers,
                 &body_bytes,
                 e.status.as_u16(),
@@ -1958,6 +2366,7 @@ fn record_proxy_trace(
     method: &str,
     path: &str,
     query: Option<&str>,
+    rpc_method: Option<&str>,
     req_headers: &HeaderMap,
     req_body: &[u8],
     status: u16,
@@ -1983,6 +2392,7 @@ fn record_proxy_trace(
     let method_owned = method.to_string();
     let path_owned = path.to_string();
     let query_owned = query.map(str::to_string);
+    let rpc_method_owned = rpc_method.map(str::to_string);
     let req_body_bytes = req_body.len();
     let resp_body_bytes = resp_body.len();
     let req_raw = req_body[..req_body.len().min(MAX_TRACE_RAW_DEFERRED_BYTES)].to_vec();
@@ -1999,7 +2409,7 @@ fn record_proxy_trace(
             method: method_owned,
             path: path_owned,
             query: query_owned,
-            rpc_method: None,
+            rpc_method: rpc_method_owned,
             status,
             duration_ms,
             request_headers: masked_req,
@@ -2975,5 +3385,722 @@ mod tests {
         }
 
         state.control.proxy_hub.stop_all(&state, now_ms());
+    }
+
+    #[tokio::test]
+    async fn as_d2_coordinated_tools_list_merge_json_and_sse_and_scope_gating() {
+        let state = test_state();
+        let now = 1_700_000_000_000i64;
+
+        // Mock upstream serving JSON on /mcp and Streamable SSE on /mcp-sse
+        let app = Router::new()
+            .route(
+                "/mcp",
+                post(|Json(body): Json<Value>| async move {
+                    let id = body.get("id").cloned().unwrap_or(json!(1));
+                    let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+                    let result = match method {
+                        "tools/list" => json!({
+                            "tools": [{ "name": "find_symbol", "description": "Upstream symbol tool" }]
+                        }),
+                        "tools/call" => json!({
+                            "content": [{ "type": "text", "text": "upstream-ok" }],
+                            "isError": false
+                        }),
+                        _ => json!({ "ok": true }),
+                    };
+                    Json(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+                }),
+            )
+            .route(
+                "/mcp-sse",
+                post(|Json(body): Json<Value>| async move {
+                    let id = body.get("id").cloned().unwrap_or(json!(1));
+                    let payload = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "tools": [{ "name": "find_symbol_sse", "description": "SSE tool" }]
+                        }
+                    });
+                    let sse = format!("event: message\ndata: {payload}\n\n");
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(axum::http::header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from(sse))
+                        .unwrap()
+                }),
+            );
+        let upstream_listener = TcpListener::bind(format!("{LOOPBACK}:0")).await.unwrap();
+        let upstream_port = upstream_listener.local_addr().unwrap().port();
+        let (up_stop_tx, up_stop_rx) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let _ = axum::serve(upstream_listener, app)
+                .with_graceful_shutdown(async move {
+                    match up_stop_rx.await {
+                        Ok(()) | Err(_) => {}
+                    }
+                })
+                .await;
+        });
+
+        let px = {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            repo::create_proxy(
+                db.conn(),
+                &NewProxyInstance {
+                    slug: Some("coord-merge-px".into()),
+                    title: "Coord Merge".into(),
+                    description: String::new(),
+                    host: LOOPBACK.into(),
+                    preferred_port: None,
+                    target_url: format!("{LOOPBACK}:{upstream_port}"),
+                    transport: "streamable".into(),
+                    timeout_ms: 10_000,
+                    allow_localhost_target: true,
+                    auto_start: false,
+                },
+                now,
+            )
+            .unwrap()
+        };
+
+        // Enable global Agent Support config
+        {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            mcp_studio_storage::agent_support::save_config(
+                db.conn(),
+                &state.runtime.master_key.key,
+                &mcp_studio_storage::agent_support::AgentSupportConfigInput {
+                    enabled: true,
+                    provider: mcp_studio_storage::agent_support::PROVIDER_GITHUB_APP.into(),
+                    app_id: "99001".into(),
+                    installation_id: "777001".into(),
+                    private_key_pem: Some(crate::agent_support::tests::TEST_PRIVATE_PEM.into()),
+                    clear_private_key: false,
+                    allowed_repos: vec!["five-zombie/mcp-stio".into()],
+                    default_labels: vec!["agent-support".into()],
+                },
+                now,
+            )
+            .unwrap();
+        }
+
+        let started = state
+            .control
+            .proxy_hub
+            .start(&state, &px.id, true, now)
+            .await
+            .unwrap();
+
+        let post_rpc = |port: u16,
+                        path: &'static str,
+                        auth: Option<String>,
+                        host_hdr: Option<&'static str>,
+                        body: Value| async move {
+            let url = local_url(port, path);
+            tokio::task::spawn_blocking(move || {
+                let mut req = ureq::post(&url).set("content-type", "application/json");
+                if let Some(a) = auth {
+                    req = req.set("authorization", &a);
+                }
+                if let Some(h) = host_hdr {
+                    req = req.set("x-forwarded-host", h);
+                }
+                match req.send_string(&body.to_string()) {
+                    Ok(r) => (r.status(), r.into_string().unwrap_or_default()),
+                    Err(ureq::Error::Status(code, r)) => {
+                        (code, r.into_string().unwrap_or_default())
+                    }
+                    Err(e) => panic!("request failed: {e}"),
+                }
+            })
+            .await
+            .unwrap()
+        };
+
+        // 1. Transparent mode NEVER injects agent_support.create_issue
+        let (st_t, raw_t) = post_rpc(
+            started.actual_port,
+            "/mcp",
+            None,
+            None,
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+        )
+        .await;
+        assert_eq!(st_t, 200);
+        let val_t: Value = serde_json::from_str(&raw_t).unwrap();
+        let names_t: Vec<&str> = val_t["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(names_t, vec!["find_symbol"]);
+
+        // 2. Switch to coordinated mode (passthrough still on):
+        //    Public request with passthrough MUST be rejected fail-closed with 403!
+        {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            repo::update_proxy(
+                db.conn(),
+                &px.id,
+                &ProxyInstancePatch {
+                    mcp_mode: Some(repo::MCP_MODE_COORDINATED.into()),
+                    ..Default::default()
+                },
+                now + 10,
+            )
+            .unwrap();
+        }
+        let (st_pub_deny, raw_pub_deny) = post_rpc(
+            started.actual_port,
+            "/mcp",
+            None,
+            Some("proxy.example.com"),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+        )
+        .await;
+        assert_eq!(st_pub_deny, 403);
+        assert!(raw_pub_deny.contains("coordinated_requires_edge_auth"));
+
+        // 3. Switch to Edge Bearer auth with 2 tokens: one upstream-only (no scopes), one with gh:write.
+        let (tok_plain, tok_scoped) = {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            repo::set_auth_methods(
+                db.conn(),
+                &px.id,
+                &[ProxyAuthMethod {
+                    method: "bearer".into(),
+                    applies_to: "all".into(),
+                    enabled: true,
+                    updated_at: now + 20,
+                }],
+                now + 20,
+            )
+            .unwrap();
+            let t1 = repo::create_token(
+                db.conn(),
+                &px.id,
+                None,
+                now + 21,
+                &state.runtime.token_pepper,
+            )
+            .unwrap();
+            let t2 = repo::create_token_with_scopes(
+                db.conn(),
+                &px.id,
+                None,
+                &["gh:write".into()],
+                now + 22,
+                &state.runtime.token_pepper,
+            )
+            .unwrap();
+            (t1.plaintext, t2.plaintext)
+        };
+
+        // 3a. Upstream-only Bearer token does NOT see agent_support.create_issue in tools/list
+        //     and gets 403 insufficient_scope on tools/call agent_support.create_issue.
+        let (st_no_scope, raw_no_scope) = post_rpc(
+            started.actual_port,
+            "/mcp",
+            Some(format!("Bearer {tok_plain}")),
+            None,
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
+        )
+        .await;
+        assert_eq!(st_no_scope, 200);
+        let val_no_scope: Value = serde_json::from_str(&raw_no_scope).unwrap();
+        let names_no_scope: Vec<&str> = val_no_scope["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(names_no_scope, vec!["find_symbol"]);
+
+        let (st_call_deny, raw_call_deny) = post_rpc(
+            started.actual_port,
+            "/mcp",
+            Some(format!("Bearer {tok_plain}")),
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "agent_support.create_issue", "arguments": {} }
+            }),
+        )
+        .await;
+        assert_eq!(st_call_deny, 403);
+        assert!(raw_call_deny.contains("insufficient_scope"));
+
+        // 3b. Scoped Bearer token (gh:write) gets merged tools/list on BOTH JSON and SSE endpoints!
+        let (st_json, raw_json) = post_rpc(
+            started.actual_port,
+            "/mcp",
+            Some(format!("Bearer {tok_scoped}")),
+            None,
+            json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/list" }),
+        )
+        .await;
+        assert_eq!(st_json, 200);
+        let val_json: Value = serde_json::from_str(&raw_json).unwrap();
+        let names_json: Vec<&str> = val_json["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(
+            names_json,
+            vec!["find_symbol", "agent_support.create_issue"]
+        );
+
+        let (st_sse, raw_sse) = post_rpc(
+            started.actual_port,
+            "/mcp-sse",
+            Some(format!("Bearer {tok_scoped}")),
+            None,
+            json!({ "jsonrpc": "2.0", "id": 6, "method": "tools/list" }),
+        )
+        .await;
+        assert_eq!(st_sse, 200);
+        assert!(raw_sse.contains("event: message"));
+        assert!(raw_sse.contains("find_symbol_sse"));
+        assert!(raw_sse.contains("agent_support.create_issue"));
+
+        // 3c. Disabling global Agent Support removes agent_support.create_issue from tools/list.
+        {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            mcp_studio_storage::agent_support::save_config(
+                db.conn(),
+                &state.runtime.master_key.key,
+                &mcp_studio_storage::agent_support::AgentSupportConfigInput {
+                    enabled: false,
+                    provider: mcp_studio_storage::agent_support::PROVIDER_GITHUB_APP.into(),
+                    app_id: "99001".into(),
+                    installation_id: "777001".into(),
+                    private_key_pem: None,
+                    clear_private_key: false,
+                    allowed_repos: vec!["five-zombie/mcp-stio".into()],
+                    default_labels: vec!["agent-support".into()],
+                },
+                now + 30,
+            )
+            .unwrap();
+        }
+        let (st_off, raw_off) = post_rpc(
+            started.actual_port,
+            "/mcp",
+            Some(format!("Bearer {tok_scoped}")),
+            None,
+            json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/list" }),
+        )
+        .await;
+        assert_eq!(st_off, 200);
+        let val_off: Value = serde_json::from_str(&raw_off).unwrap();
+        let names_off: Vec<&str> = val_off["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(names_off, vec!["find_symbol"]);
+
+        state.control.proxy_hub.stop_all(&state, now_ms());
+        let _ = up_stop_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn as_d2_coordinated_tools_call_local_intercept_rate_limit_and_audit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let state = test_state();
+        let now = 1_700_000_000_000i64;
+        let upstream_calls = Arc::new(AtomicUsize::new(0));
+        let up_counter = Arc::clone(&upstream_calls);
+
+        // Mock upstream MCP server counting requests
+        let upstream_app = Router::new().route(
+            "/mcp",
+            post(move |Json(body): Json<Value>| {
+                let c = Arc::clone(&up_counter);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    let id = body.get("id").cloned().unwrap_or(json!(1));
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "content": [{ "type": "text", "text": "upstream-handled" }] }
+                    }))
+                }
+            }),
+        );
+        let up_listener = TcpListener::bind(format!("{LOOPBACK}:0")).await.unwrap();
+        let up_port = up_listener.local_addr().unwrap().port();
+        let (up_stop_tx, up_stop_rx) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let _ = axum::serve(up_listener, upstream_app)
+                .with_graceful_shutdown(async move {
+                    match up_stop_rx.await {
+                        Ok(()) | Err(_) => {}
+                    }
+                })
+                .await;
+        });
+
+        // Mock GitHub API server recording created issue payloads
+        let gh_bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let gh_bodies_srv = Arc::clone(&gh_bodies);
+        let gh_app = Router::new()
+            .route(
+                "/app/installations/777001/access_tokens",
+                post(|| async {
+                    (
+                        StatusCode::CREATED,
+                        Json(json!({
+                            "token": "ghs_proxy_coord_mock_token",
+                            "expires_at": "2099-01-01T00:00:00Z"
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/repos/five-zombie/mcp-stio/issues",
+                post(move |Json(body): Json<Value>| {
+                    let store = Arc::clone(&gh_bodies_srv);
+                    async move {
+                        let num = {
+                            let mut g = store.lock().unwrap();
+                            g.push(body);
+                            g.len() as u64 + 100
+                        };
+                        (
+                            StatusCode::CREATED,
+                            Json(json!({
+                                "number": num,
+                                "html_url": format!("https://github.com/five-zombie/mcp-stio/issues/{num}"),
+                                "user": { "login": "mcp-studio-bot[bot]" }
+                            })),
+                        )
+                    }
+                }),
+            );
+        let gh_listener = TcpListener::bind(format!("{LOOPBACK}:0")).await.unwrap();
+        let gh_port = gh_listener.local_addr().unwrap().port();
+        let (gh_stop_tx, gh_stop_rx) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let _ = axum::serve(gh_listener, gh_app)
+                .with_graceful_shutdown(async move {
+                    match gh_stop_rx.await {
+                        Ok(()) | Err(_) => {}
+                    }
+                })
+                .await;
+        });
+        *mcp_studio_core::lock(&state.runtime.github_api_test_endpoint) = Some((
+            format!("http://{LOOPBACK}:{gh_port}"),
+            SsrfPolicy {
+                allow_private_dev: true,
+            },
+        ));
+
+        // Configure global Agent Support + 2 coordinated proxies (to verify rate-limit isolation)
+        let (px_a, tok_a, px_b, tok_b) = {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            mcp_studio_storage::agent_support::save_config(
+                db.conn(),
+                &state.runtime.master_key.key,
+                &mcp_studio_storage::agent_support::AgentSupportConfigInput {
+                    enabled: true,
+                    provider: mcp_studio_storage::agent_support::PROVIDER_GITHUB_APP.into(),
+                    app_id: "99001".into(),
+                    installation_id: "777001".into(),
+                    private_key_pem: Some(crate::agent_support::tests::TEST_PRIVATE_PEM.into()),
+                    clear_private_key: false,
+                    allowed_repos: vec!["five-zombie/mcp-stio".into()],
+                    default_labels: vec!["agent-support".into()],
+                },
+                now,
+            )
+            .unwrap();
+
+            let make_px = |slug: &str, title: &str| {
+                let p = repo::create_proxy(
+                    db.conn(),
+                    &NewProxyInstance {
+                        slug: Some(slug.into()),
+                        title: title.into(),
+                        description: String::new(),
+                        host: LOOPBACK.into(),
+                        preferred_port: None,
+                        target_url: format!("{LOOPBACK}:{up_port}"),
+                        transport: "streamable".into(),
+                        timeout_ms: 10_000,
+                        allow_localhost_target: true,
+                        auto_start: false,
+                    },
+                    now,
+                )
+                .unwrap();
+                let p = repo::update_proxy(
+                    db.conn(),
+                    &p.id,
+                    &ProxyInstancePatch {
+                        mcp_mode: Some(repo::MCP_MODE_COORDINATED.into()),
+                        ..Default::default()
+                    },
+                    now + 1,
+                )
+                .unwrap();
+                repo::set_auth_methods(
+                    db.conn(),
+                    &p.id,
+                    &[ProxyAuthMethod {
+                        method: "bearer".into(),
+                        applies_to: "all".into(),
+                        enabled: true,
+                        updated_at: now + 2,
+                    }],
+                    now + 2,
+                )
+                .unwrap();
+                let tok = repo::create_token_with_scopes(
+                    db.conn(),
+                    &p.id,
+                    None,
+                    &["agent_support:write".into()],
+                    now + 3,
+                    &state.runtime.token_pepper,
+                )
+                .unwrap();
+                (p, tok.plaintext)
+            };
+            let (pa, ta) = make_px("serena-coord", "Serena Coordinated");
+            let (pb, tb) = make_px("other-coord", "Other Coordinated");
+            (pa, ta, pb, tb)
+        };
+
+        let started_a = state
+            .control
+            .proxy_hub
+            .start(&state, &px_a.id, true, now)
+            .await
+            .unwrap();
+        let started_b = state
+            .control
+            .proxy_hub
+            .start(&state, &px_b.id, true, now)
+            .await
+            .unwrap();
+
+        let call_proxy = |port: u16, token: String, payload: Value| async move {
+            let url = local_url(port, "/mcp");
+            tokio::task::spawn_blocking(move || {
+                let r = ureq::post(&url)
+                    .set("authorization", &format!("Bearer {token}"))
+                    .set("content-type", "application/json")
+                    .send_string(&payload.to_string())
+                    .unwrap();
+                serde_json::from_str::<Value>(&r.into_string().unwrap()).unwrap()
+            })
+            .await
+            .unwrap()
+        };
+
+        // 1. Missing explicit `repo` is rejected locally without touching upstream
+        let err_missing_repo = call_proxy(
+            started_a.actual_port,
+            tok_a.clone(),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "agent_support.create_issue",
+                    "arguments": {
+                        "agent_name": "Antigravity",
+                        "agent_model": "Gemini 4 Neon",
+                        "title": "Missing repo test",
+                        "body": "Should fail because repo is required on proxy"
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(err_missing_repo["error"]["data"]["code"], "invalid_params");
+        assert_eq!(upstream_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Disallowed repo is rejected locally without touching upstream
+        let err_bad_repo = call_proxy(
+            started_a.actual_port,
+            tok_a.clone(),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "agent_support.create_issue",
+                    "arguments": {
+                        "agent_name": "Antigravity",
+                        "agent_model": "Gemini 4 Neon",
+                        "repo": "evil/repo",
+                        "title": "Bad repo test",
+                        "body": "Should fail allowlist"
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(err_bad_repo["error"]["data"]["code"], "repo_not_allowed");
+        assert_eq!(upstream_calls.load(Ordering::SeqCst), 0);
+
+        // 3. Valid call executes locally against mock GitHub API (zero upstream calls!)
+        let ok_resp = call_proxy(
+            started_a.actual_port,
+            tok_a.clone(),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "agent_support.create_issue",
+                    "arguments": {
+                        "agent_name": "Antigravity",
+                        "agent_model": "Gemini 4 Neon",
+                        "repo": "five-zombie/mcp-stio",
+                        "title": "Proxy coordinated bug report",
+                        "body": "Observed proxy issue",
+                        "labels": ["bug"]
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(upstream_calls.load(Ordering::SeqCst), 0);
+        let text_out = ok_resp["result"]["content"][0]["text"].as_str().unwrap();
+        let parsed_out: Value = serde_json::from_str(text_out).unwrap();
+        assert_eq!(parsed_out["issue_number"], 101);
+        assert_eq!(parsed_out["author_login"], "mcp-studio-bot[bot]");
+        assert_eq!(parsed_out["labels"], json!(["agent-support", "bug"]));
+
+        // Check GitHub issue payload attribution includes proxy title & slug
+        {
+            let recorded = gh_bodies.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            let body_sent = recorded[0]["body"].as_str().unwrap();
+            assert!(body_sent.contains("Proxy: Serena Coordinated (serena-coord)"));
+            assert!(body_sent.contains("Antigravity"));
+            assert!(body_sent.contains("Gemini 4 Neon"));
+        }
+
+        // Check secret-free audit log entry with proxy metadata
+        {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            let meta: String = db
+                .conn()
+                .query_row(
+                    "SELECT metadata_json FROM audit_log WHERE action = 'agent_support.create_issue' ORDER BY created_at DESC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(meta.contains(&px_a.id));
+            assert!(meta.contains("serena-coord"));
+            assert!(!meta.contains("ghs_proxy_coord_mock_token"));
+            assert!(!meta.contains("BEGIN PRIVATE KEY"));
+        }
+
+        // 4. Upstream tool still forwards cleanly to upstream server
+        let up_resp = call_proxy(
+            started_a.actual_port,
+            tok_a.clone(),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": { "name": "find_symbol", "arguments": { "query": "foo" } }
+            }),
+        )
+        .await;
+        assert_eq!(upstream_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(up_resp["result"]["content"][0]["text"], "upstream-handled");
+
+        // 5. Exhaust Proxy A's rate limit (remaining 9 of 10), confirm Proxy A is rate_limited
+        //    while Proxy B remains completely unaffected (`proxy:{proxy_id}` isolation).
+        for idx in 0..9 {
+            let r = call_proxy(
+                started_a.actual_port,
+                tok_a.clone(),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 100 + idx,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "agent_support.create_issue",
+                        "arguments": {
+                            "agent_name": "Antigravity",
+                            "agent_model": "Gemini 4 Neon",
+                            "repo": "five-zombie/mcp-stio",
+                            "title": format!("Rate limit test {idx}"),
+                            "body": "Body"
+                        }
+                    }
+                }),
+            )
+            .await;
+            assert!(r.get("result").is_some(), "expected ok on call {idx}: {r}");
+        }
+        let limited = call_proxy(
+            started_a.actual_port,
+            tok_a.clone(),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 200,
+                "method": "tools/call",
+                "params": {
+                    "name": "agent_support.create_issue",
+                    "arguments": {
+                        "agent_name": "Antigravity",
+                        "agent_model": "Gemini 4 Neon",
+                        "repo": "five-zombie/mcp-stio",
+                        "title": "Should be limited",
+                        "body": "Body"
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(limited["error"]["data"]["code"], "rate_limited");
+
+        let proxy_b_ok = call_proxy(
+            started_b.actual_port,
+            tok_b,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 201,
+                "method": "tools/call",
+                "params": {
+                    "name": "agent_support.create_issue",
+                    "arguments": {
+                        "agent_name": "Antigravity",
+                        "agent_model": "Gemini 4 Neon",
+                        "repo": "five-zombie/mcp-stio",
+                        "title": "Proxy B isolated",
+                        "body": "Body"
+                    }
+                }
+            }),
+        )
+        .await;
+        assert!(
+            proxy_b_ok.get("result").is_some(),
+            "proxy B must not share proxy A rate limit: {proxy_b_ok}"
+        );
+
+        state.control.proxy_hub.stop_all(&state, now_ms());
+        let _ = up_stop_tx.send(());
+        let _ = gh_stop_tx.send(());
     }
 }

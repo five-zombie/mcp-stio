@@ -632,13 +632,22 @@ pub fn expire_idle_sessions(
                         conn.execute(
                             "UPDATE tickets
                              SET state = 'open', pending_reason = '', owner_agent = NULL,
-                                 mcp_session_id = NULL, claim_expires_at = NULL, updated_at = ?1
+                                 mcp_session_id = NULL, claim_expires_at = NULL,
+                                 claim_hold_at = NULL, claim_extended_count = 0,
+                                 claim_paused_at = NULL, updated_at = ?1
                              WHERE workspace_id = ?2 AND id = ?3",
                             params![now, &ws_id, &tid],
                         )
                         .map_err(|e| TicketError::Db(db_err(e)))?;
                         reopened.push((ws_id.clone(), tid.clone()));
                     }
+                    conn.execute(
+                        "UPDATE tickets
+                         SET priority_session_id = NULL, updated_at = ?1
+                         WHERE workspace_id = ?2 AND priority_session_id = ?3",
+                        params![now, &ws_id, &session_key],
+                    )
+                    .map_err(|e| TicketError::Db(db_err(e)))?;
                     audit(
                         conn,
                         "system",

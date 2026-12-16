@@ -21,6 +21,7 @@ function resetCmdForm() {
   f.mode.value = "service";
   f.enabled.checked = true;
   f.auto_start.checked = false;
+  if (f.require_for_ticket_done) f.require_for_ticket_done.checked = false;
   const title = $("ws-cmd-form-title");
   if (title) title.textContent = "Add Workspace Command";
   const submitLabel = $("ws-cmd-submit-label");
@@ -41,6 +42,7 @@ function populateCmdForm(cmd) {
   f.description.value = cmd.description || "";
   f.auto_start.checked = Boolean(cmd.auto_start);
   f.enabled.checked = Boolean(cmd.enabled);
+  if (f.require_for_ticket_done) f.require_for_ticket_done.checked = Boolean(cmd.require_for_ticket_done);
   const title = $("ws-cmd-form-title");
   if (title) title.textContent = `Edit Command: ${cmd.alias}`;
   const submitLabel = $("ws-cmd-submit-label");
@@ -116,6 +118,13 @@ function renderWorkspaceCommands() {
     modeBadge.className = "badge badge-slate";
     modeBadge.textContent = cmd.mode;
     head.appendChild(modeBadge);
+
+    if (cmd.require_for_ticket_done) {
+      const reqBadge = document.createElement("span");
+      reqBadge.className = "badge badge-amber";
+      reqBadge.textContent = "gate: done";
+      head.appendChild(reqBadge);
+    }
 
     if (cmd.auto_start) {
       const autoBadge = document.createElement("span");
@@ -232,13 +241,16 @@ function renderWorkspaceCommands() {
   }
 }
 
-async function runWorkspaceCommandAction(cmd, action, restart) {
+async function runWorkspaceCommandAction(cmd, action, restart, ticketId = null) {
   if (!currentWs) return;
   const path =
     action === "kill"
       ? `/api/v1/workspaces/${currentWs.id}/commands/${encodeURIComponent(cmd.id)}/kill`
       : `/api/v1/workspaces/${currentWs.id}/commands/${encodeURIComponent(cmd.id)}/start`;
   const body = action === "kill" ? {} : { restart: Boolean(restart) };
+  if (action !== "kill" && ticketId) {
+    body.ticket_id = ticketId;
+  }
   const res = await api.post(path, body, api.csrf);
   if (res.ok) {
     const label = action === "kill" ? "stopped" : (restart ? "restarted" : "started");
@@ -307,6 +319,7 @@ function bindWorkspaceCommands() {
         mode: f.mode.value,
         auto_start: f.auto_start.checked,
         enabled: f.enabled.checked,
+        require_for_ticket_done: Boolean(f.require_for_ticket_done && f.require_for_ticket_done.checked),
         timeout_ms: timeoutVal,
         description: f.description.value.trim(),
       };

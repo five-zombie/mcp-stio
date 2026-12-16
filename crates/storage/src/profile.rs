@@ -207,12 +207,112 @@ pub fn reset_workspace_audit_counter(
     now: i64,
 ) -> Result<(), DbError> {
     conn.execute(
-        "INSERT INTO workspace_audit_state (workspace_id, changes_since_audit, last_audit_at, updated_at)
-         VALUES (?1, 0, ?2, ?2)
+        "INSERT INTO workspace_audit_state (workspace_id, changes_since_audit, last_audit_at, updated_at, audit_deferred_until_changes, audit_deferred_reason, audit_deferred_at)
+         VALUES (?1, 0, ?2, ?2, NULL, NULL, NULL)
          ON CONFLICT(workspace_id) DO UPDATE SET
             changes_since_audit = 0,
             last_audit_at = excluded.last_audit_at,
-            updated_at = excluded.updated_at",
+            updated_at = excluded.updated_at,
+            audit_deferred_until_changes = NULL,
+            audit_deferred_reason = NULL,
+            audit_deferred_at = NULL",
+        params![workspace_id, now],
+    )
+    .map_err(|e| DbError::Sql(e.to_string()))?;
+    Ok(())
+}
+
+/// Lead-acknowledged temporary deferral state for `audit_due`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AuditDeferralState {
+    pub deferred_until_changes: Option<u32>,
+    pub reason: Option<String>,
+    pub deferred_at: Option<i64>,
+}
+
+impl AuditDeferralState {
+    pub fn is_active(&self, changes_since_audit: u32) -> bool {
+        self.deferred_until_changes
+            .is_some_and(|until| changes_since_audit < until)
+    }
+}
+
+/// Read the current `audit_due` deferral state for a workspace.
+pub fn get_workspace_audit_deferral(
+    conn: &Connection,
+    workspace_id: &str,
+) -> Result<AuditDeferralState, DbError> {
+    let row: Option<(Option<i64>, Option<String>, Option<i64>)> = conn
+        .query_row(
+            "SELECT audit_deferred_until_changes, audit_deferred_reason, audit_deferred_at
+             FROM workspace_audit_state WHERE workspace_id = ?1",
+            params![workspace_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| DbError::Sql(e.to_string()))?;
+    Ok(match row {
+        Some((until, reason, at)) => AuditDeferralState {
+            deferred_until_changes: until.map(|v| v.max(0) as u32),
+            reason,
+            deferred_at: at,
+        },
+        None => AuditDeferralState::default(),
+    })
+}
+
+/// Defer `audit_due` for `defer_for_changes` additional changes (clamped to `1..=25`).
+pub fn set_workspace_audit_deferral(
+    conn: &Connection,
+    workspace_id: &str,
+    defer_for_changes: u32,
+    reason: &str,
+    now: i64,
+) -> Result<(u32, AuditDeferralState), DbError> {
+    let current = get_workspace_audit_changes(conn, workspace_id)?;
+    let clamped_delta = defer_for_changes.clamp(1, 25);
+    let until = current.saturating_add(clamped_delta);
+    let clean_reason: String = reason.trim().chars().take(240).collect();
+    let stored_reason = if clean_reason.is_empty() {
+        "lead-acknowledged fix wave".to_string()
+    } else {
+        clean_reason
+    };
+    conn.execute(
+        "INSERT INTO workspace_audit_state
+            (workspace_id, changes_since_audit, last_audit_at, updated_at, audit_deferred_until_changes, audit_deferred_reason, audit_deferred_at)
+         VALUES (?1, 0, NULL, ?2, ?3, ?4, ?2)
+         ON CONFLICT(workspace_id) DO UPDATE SET
+            updated_at = excluded.updated_at,
+            audit_deferred_until_changes = excluded.audit_deferred_until_changes,
+            audit_deferred_reason = excluded.audit_deferred_reason,
+            audit_deferred_at = excluded.audit_deferred_at",
+        params![workspace_id, now, i64::from(until), stored_reason],
+    )
+    .map_err(|e| DbError::Sql(e.to_string()))?;
+    Ok((
+        current,
+        AuditDeferralState {
+            deferred_until_changes: Some(until),
+            reason: Some(stored_reason),
+            deferred_at: Some(now),
+        },
+    ))
+}
+
+/// Clear any active `audit_due` deferral without resetting `changes_since_audit`.
+pub fn clear_workspace_audit_deferral(
+    conn: &Connection,
+    workspace_id: &str,
+    now: i64,
+) -> Result<(), DbError> {
+    conn.execute(
+        "UPDATE workspace_audit_state
+         SET audit_deferred_until_changes = NULL,
+             audit_deferred_reason = NULL,
+             audit_deferred_at = NULL,
+             updated_at = ?2
+         WHERE workspace_id = ?1",
         params![workspace_id, now],
     )
     .map_err(|e| DbError::Sql(e.to_string()))?;
@@ -363,5 +463,24 @@ mod tests {
         clear_user_profile(db.conn(), 2_800).unwrap();
         assert!(get_user_profile(db.conn()).unwrap().is_none());
         assert!(!is_user_profile_skipped(db.conn()).unwrap());
+
+        // Audit deferral: bounded, expires automatically, cleared on reset
+        assert_eq!(
+            record_workspace_audit_change(db.conn(), &ws.id, 2_900).unwrap(),
+            1
+        );
+        let (cur, def) =
+            set_workspace_audit_deferral(db.conn(), &ws.id, 2, "fix wave", 2_910).unwrap();
+        assert_eq!(cur, 1);
+        assert_eq!(def.deferred_until_changes, Some(3));
+        assert!(def.is_active(1));
+        assert!(def.is_active(2));
+        assert!(!def.is_active(3));
+        let loaded = get_workspace_audit_deferral(db.conn(), &ws.id).unwrap();
+        assert_eq!(loaded.deferred_until_changes, Some(3));
+        assert_eq!(loaded.reason.as_deref(), Some("fix wave"));
+        reset_workspace_audit_counter(db.conn(), &ws.id, 2_920).unwrap();
+        let after_reset = get_workspace_audit_deferral(db.conn(), &ws.id).unwrap();
+        assert_eq!(after_reset.deferred_until_changes, None);
     }
 }
