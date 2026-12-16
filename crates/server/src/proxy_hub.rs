@@ -1293,7 +1293,14 @@ fn spawn_sse_tools_list_merger(
     let (tx, rx) = mpsc::channel(32);
     tokio::spawn(async move {
         let mut pending: Vec<u8> = Vec::new();
-        while let Some(item) = upstream_rx.recv().await {
+        loop {
+            let item = tokio::select! {
+                _ = tx.closed() => return,
+                next = upstream_rx.recv() => match next {
+                    Some(item) => item,
+                    None => break,
+                },
+            };
             match item {
                 Ok(chunk) => {
                     pending.extend_from_slice(&chunk);
@@ -1325,13 +1332,15 @@ fn spawn_sse_tools_list_merger(
                             return;
                         }
                     }
-                    let _ = tx.send(Err(e)).await;
+                    if tx.send(Err(e)).await.is_err() {
+                        return;
+                    }
                     return;
                 }
             }
         }
-        if !pending.is_empty() {
-            let _ = tx.send(Ok(axum::body::Bytes::from(pending))).await;
+        if !pending.is_empty() && tx.send(Ok(axum::body::Bytes::from(pending))).await.is_err() {
+            // Downstream SSE consumer already disconnected.
         }
     });
     rx
@@ -4102,5 +4111,44 @@ mod tests {
         state.control.proxy_hub.stop_all(&state, now_ms());
         let _ = up_stop_tx.send(());
         let _ = gh_stop_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn sse_merger_stops_immediately_on_client_disconnect() {
+        let (upstream_tx, upstream_rx) =
+            mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(8);
+        let mut downstream_rx = spawn_sse_tools_list_merger(
+            upstream_rx,
+            json!({ "name": "agent_support.create_issue" }),
+        );
+
+        // First SSE frame is merged and delivered to the connected downstream client.
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "tools": [{ "name": "find_symbol" }] }
+        });
+        let frame = format!("event: message\ndata: {payload}\n\n");
+        upstream_tx
+            .send(Ok(axum::body::Bytes::from(frame)))
+            .await
+            .unwrap();
+        let first = downstream_rx.recv().await.unwrap().unwrap();
+        let first_text = std::str::from_utf8(&first).unwrap();
+        assert!(first_text.contains("agent_support.create_issue"));
+
+        // Simulate client disconnect by dropping the downstream receiver while upstream is idle.
+        drop(downstream_rx);
+
+        // The merger task must observe `tx.closed()` immediately and drop `upstream_rx`.
+        tokio::time::timeout(Duration::from_millis(250), upstream_tx.closed())
+            .await
+            .expect("SSE merger must drop upstream_rx promptly when client disconnects");
+        assert!(
+            upstream_tx
+                .send(Ok(axum::body::Bytes::from("data: ping\n\n")))
+                .await
+                .is_err()
+        );
     }
 }

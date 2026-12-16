@@ -14,6 +14,27 @@ Transport: **HTTP/streamable and HTTP+SSE** (`stdio` is not supported).
 
 ---
 
+## When to Use MCP Studio vs. a Solo Agent
+
+MCP Studio is built for **structured, specification-driven execution**. It expects a clear PRD, documented architecture, and a well-decomposed plan (`plan.create` → `plan.validate` → `plan.promote`) before code is written. When requirements and file/symbol boundaries are well-defined up front, multiple agents can execute in parallel with high precision and zero edit collisions.
+
+### The Core Trade-Off (and MCP Studio's Biggest Pitfall)
+
+- **Disorganized or half-baked plans produce messy results:** MCP Studio's hardest failure mode occurs when you start with an unclear, shifting, or half-formed plan. Because work is split across isolated tickets, strict `files`/`symbol` manifests, and separate agent sessions, an incomplete plan fragments context across workers and leads to far messier output than working with a single agent.
+- **Why a solo agent is better for incremental discovery:** A solo agent keeps the entire working context inside one continuous session. You can explore the codebase, discover edge cases, and build up your knowledge and plan incrementally as you go. MCP Studio, by contrast, requires you to think through module boundaries, contracts, and file ownership up front.
+
+### Decision Guide
+
+| Use a Solo Agent when… | Use MCP Studio when… |
+| --- | --- |
+| **Requirements are still exploratory or half-formed** — you are still figuring out *what* to build or *how* components should fit together. | **You have a clear PRD and structured plan** — specs exist in `.knowledges/` (or a Lead Planner will write and validate them before workers begin). |
+| **You want to build context incrementally** — prototyping, spiking unfamiliar APIs, or evolving the design step-by-step in one thread. | **You want parallel multi-agent execution** — multiple worker sessions tackling independent tickets on the same repo without overwriting each other. |
+| **The change is small or tightly coupled** — quick fixes, single-file tweaks, or exploratory refactors where ticket/manifest setup adds unnecessary ceremony. | **You need deterministic guardrails & verification** — eager file/AST-symbol locks, syntax preflight, required build/test gates before `done`, and full audit trails. |
+
+> **Practical Rule of Thumb:** Start **solo** while exploring and shaping your idea into a concrete PRD and plan. Once the design is settled and ready to be broken into well-scoped tickets, switch to **MCP Studio** for parallel, guarded execution.
+
+---
+
 ## How to Run
 
 ### Option A — Download, Verify SHA-256 & Install from GitHub Releases
