@@ -165,6 +165,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "workspace_tool_list_mode",
         sql: include_str!("migrations/0030_workspace_tool_list_mode.sql"),
     },
+    Migration {
+        version: 31,
+        name: "workspace_contract_subscriptions",
+        sql: include_str!("migrations/0031_workspace_contract_subscriptions.sql"),
+    },
 ];
 
 pub struct Migration {

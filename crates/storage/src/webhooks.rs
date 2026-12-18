@@ -16,6 +16,8 @@ pub const SUPPORTED_WEBHOOK_EVENTS: &[&str] = &[
     "ticket.emergency",
     "plan.promoted",
     "quota.exceeded",
+    "session.circuit_tripped",
+    "contract.upstream_changed",
     "*",
 ];
 

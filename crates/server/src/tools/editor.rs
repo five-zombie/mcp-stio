@@ -2052,6 +2052,26 @@ impl ToolRuntime {
             }
         }
 
+        // Phase 35 (T-35.2): evaluate cross-workspace contract watchers outside DB lock.
+        let watcher_paths: Vec<(String, bool)> = committed_entries
+            .iter()
+            .map(|e| match e {
+                crate::virtual_editor::CommittedFileEntry::Published { path, .. } => {
+                    (path.clone(), false)
+                }
+                crate::virtual_editor::CommittedFileEntry::Deleted { path, .. } => {
+                    (path.clone(), true)
+                }
+            })
+            .collect();
+        let contract_watcher_events = crate::contract_watchers_api::evaluate_provider_commit(
+            self,
+            workspace_id,
+            &proj_dir,
+            &watcher_paths,
+            now,
+        );
+
         Ok(json!({
             "committed": true,
             "ticket_id": tid,
@@ -2060,6 +2080,7 @@ impl ToolRuntime {
             "syntax_preflight_skipped": skip_syntax_preflight,
             "committed_files": committed_files,
             "excluded_pending": excluded_pending,
+            "contract_watcher_events": contract_watcher_events.len(),
         }))
     }
 

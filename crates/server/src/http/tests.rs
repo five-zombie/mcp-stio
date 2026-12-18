@@ -4232,3 +4232,590 @@ async fn g34_agent_loop_circuit_breaker_and_session_quota() {
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn g35_cross_workspace_contract_watchers_and_d21_isolation() {
+    use mcp_studio_storage::{accounts, workspaces};
+
+    const CP_HOST: &str = "127.0.0.1:8787";
+
+    let base_dir = std::env::temp_dir().join(format!(
+        "mcp-studio-g35-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let provider_dir = base_dir.join("provider_proj");
+    let consumer_dir = base_dir.join("consumer_proj");
+    std::fs::create_dir_all(provider_dir.join("src")).unwrap();
+    std::fs::create_dir_all(provider_dir.join("api")).unwrap();
+    std::fs::create_dir_all(&consumer_dir).unwrap();
+
+    std::fs::write(
+        provider_dir.join("src/api.rs"),
+        "pub fn create_order(x: i32) -> i32 {\n    x + 1\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        provider_dir.join("api/openapi.yaml"),
+        "openapi: 3.1.0\ninfo:\n  version: 1.0.0\n",
+    )
+    .unwrap();
+
+    let db_path = base_dir.join("t.db");
+    let db = mcp_studio_storage::db::Db::open(&db_path).unwrap();
+    mcp_studio_storage::db::migrate(&db, &db_path, &base_dir.join("b"), 1).unwrap();
+    mcp_studio_storage::db::seed_dev_workspace(db.conn()).unwrap();
+
+    let provider_id = auth::default_workspace().to_string();
+    let runtime = crate::tools::ToolRuntime::new_with_options(
+        db,
+        60_000,
+        crate::tools::DEV_PEPPER.to_vec(),
+        mcp_studio_storage::secrets::MasterKey::ephemeral([0x5Au8; 32], 1),
+        vec![base_dir.clone()],
+    );
+    runtime.start_queue();
+
+    let cfg = crate::config::Config::default();
+    let state = build_state(
+        &cfg,
+        &base_dir.to_string_lossy(),
+        runtime.clone(),
+        None,
+        Arc::new(crate::logging::Logger::new(crate::config::Level::Error)),
+    );
+
+    // Configure provider project_dir, create consumer workspace, bearer tokens, and operator session.
+    let (consumer_id, provider_token, consumer_token, op_cookie, op_csrf) = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        workspaces::update(
+            conn.conn(),
+            &provider_id,
+            &workspaces::WorkspacePatch {
+                project_dir: Some(provider_dir.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+            now_ms(),
+        )
+        .unwrap();
+        conn.conn()
+            .execute(
+                "UPDATE workspaces SET auth_mode = 'bearer' WHERE id = ?1",
+                params![provider_id],
+            )
+            .unwrap();
+        let consumer_ws = workspaces::create(
+            conn.conn(),
+            &workspaces::NewWorkspace {
+                slug: "consumer-app".to_string(),
+                title: "Consumer App".to_string(),
+                description: String::new(),
+                project_dir: consumer_dir.to_string_lossy().into_owned(),
+                host: mcp_studio_core::DEFAULT_BIND_HOST.to_string(),
+                preferred_port: Some(9935),
+                mcp_name: "consumer-app".to_string(),
+                mcp_version: "0.1.0".to_string(),
+                mcp_instructions: String::new(),
+                auth_mode: "bearer".to_string(),
+                auto_start: false,
+                symbol_source: "auto".to_string(),
+                ignored_paths_json: "[]".to_string(),
+            },
+            now_ms(),
+        )
+        .unwrap();
+
+        let full_scopes: Vec<String> = vec![
+            "tools:read".into(),
+            "tickets:read".into(),
+            "tickets:write".into(),
+        ];
+        let p_tok = mcp_studio_storage::auth::create_token(
+            conn.conn(),
+            &provider_id,
+            &full_scopes,
+            None,
+            1,
+            &runtime.token_pepper,
+        )
+        .unwrap()
+        .plaintext;
+        let c_tok = mcp_studio_storage::auth::create_token(
+            conn.conn(),
+            &consumer_ws.id,
+            &full_scopes,
+            None,
+            1,
+            &runtime.token_pepper,
+        )
+        .unwrap()
+        .plaintext;
+
+        let h = accounts::hash_password("strong-pass-2026").unwrap();
+        accounts::create_user(conn.conn(), "admin", "Admin", &h, 10).unwrap();
+        let t = accounts::new_token();
+        let c = accounts::new_token();
+        let th = accounts::token_hash(&t);
+        let ch = accounts::token_hash(&c);
+        accounts::insert_session(
+            conn.conn(),
+            &accounts::NewSession {
+                token_hash: &th,
+                csrf_hash: &ch,
+                user_id: 1,
+                now: now_ms(),
+                expires_at: now_ms() + 3_600_000,
+                ip: Some("127.0.0.1"),
+                user_agent: None,
+            },
+        )
+        .unwrap();
+        (
+            consumer_ws.id,
+            p_tok,
+            c_tok,
+            format!("{}={t}", crate::control::SESSION_COOKIE),
+            c,
+        )
+    };
+
+    let cp_app = crate::control::router(state.clone());
+    let provider_mcp =
+        mcp_router_for_workspace(provider_id.clone(), state.max_body).with_state(state.clone());
+    let consumer_mcp =
+        mcp_router_for_workspace(consumer_id.clone(), state.max_body).with_state(state.clone());
+    let mut sse_rx = state.control.subscribe_events();
+
+    // 1. Control Plane validation: missing CSRF -> 403, self-subscription -> 422
+    let no_csrf = cp_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!(
+                    "/api/v1/workspaces/{consumer_id}/contract-watchers"
+                ))
+                .header("host", CP_HOST)
+                .header("content-type", "application/json")
+                .header(axum::http::header::COOKIE, &op_cookie)
+                .body(Body::from(
+                    serde_json::json!({
+                        "provider_workspace_id": provider_id,
+                        "watch_kind": "symbol",
+                        "target_path": "src/api.rs",
+                        "target_symbol": "create_order",
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+
+    let self_sub = cp_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!(
+                    "/api/v1/workspaces/{consumer_id}/contract-watchers"
+                ))
+                .header("host", CP_HOST)
+                .header("content-type", "application/json")
+                .header(axum::http::header::COOKIE, &op_cookie)
+                .header("x-csrf-token", &op_csrf)
+                .body(Body::from(
+                    serde_json::json!({
+                        "provider_workspace_id": consumer_id,
+                        "watch_kind": "file",
+                        "target_path": "api/openapi.yaml",
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(self_sub.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 2. Create AST symbol watcher (auto_request_ticket=true) and file watcher (auto_request_ticket=false)
+    let sym_res = cp_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!(
+                    "/api/v1/workspaces/{consumer_id}/contract-watchers"
+                ))
+                .header("host", CP_HOST)
+                .header("content-type", "application/json")
+                .header(axum::http::header::COOKIE, &op_cookie)
+                .header("x-csrf-token", &op_csrf)
+                .body(Body::from(
+                    serde_json::json!({
+                        "provider_workspace_id": provider_id,
+                        "watch_kind": "symbol",
+                        "target_path": "src/api.rs",
+                        "target_symbol": "create_order",
+                        "auto_request_ticket": true,
+                        "enabled": true,
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sym_res.status(), StatusCode::CREATED);
+    let sym_json = json_body(sym_res).await;
+    assert!(
+        sym_json["data"]["last_known_hash"]
+            .as_str()
+            .unwrap()
+            .starts_with("public:")
+    );
+
+    let file_res = cp_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!(
+                    "/api/v1/workspaces/{consumer_id}/contract-watchers"
+                ))
+                .header("host", CP_HOST)
+                .header("content-type", "application/json")
+                .header(axum::http::header::COOKIE, &op_cookie)
+                .header("x-csrf-token", &op_csrf)
+                .body(Body::from(
+                    serde_json::json!({
+                        "provider_workspace_id": provider_id,
+                        "watch_kind": "file",
+                        "target_path": "api/openapi.yaml",
+                        "auto_request_ticket": false,
+                        "enabled": true,
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(file_res.status(), StatusCode::CREATED);
+    let file_json = json_body(file_res).await;
+    assert!(
+        file_json["data"]["last_known_hash"]
+            .as_str()
+            .unwrap()
+            .starts_with("file:")
+    );
+
+    // 3. Seed and claim a ticket on provider covering src/api.rs and api/openapi.yaml
+    let provider_tid = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let t = mcp_studio_storage::tickets::create_ticket_with_manifest(
+            conn.conn(),
+            &provider_id,
+            "Update provider API",
+            "Edit provider files",
+            None,
+            &serde_json::json!([
+                { "op": "update", "path": "src/api.rs" },
+                { "op": "update", "path": "api/openapi.yaml" }
+            ])
+            .to_string(),
+            "[]",
+            None,
+            now_ms(),
+        )
+        .unwrap();
+        t.id
+    };
+    state
+        .runtime
+        .call_in_workspace(
+            &provider_id,
+            "agent-provider",
+            &serde_json::json!({
+                "name": "ticket.claim",
+                "arguments": { "ticket_id": provider_tid }
+            }),
+        )
+        .await
+        .unwrap();
+
+    // 4. Internal refactor on provider (body changes x+1 -> x+2, public signature unchanged) -> ZERO events!
+    state
+        .runtime
+        .call_in_workspace(
+            &provider_id,
+            "agent-provider",
+            &serde_json::json!({
+                "name": "buffer.open",
+                "arguments": { "ticket_id": provider_tid, "path": "src/api.rs" }
+            }),
+        )
+        .await
+        .unwrap();
+    state
+        .runtime
+        .call_in_workspace(
+            &provider_id,
+            "agent-provider",
+            &serde_json::json!({
+                "name": "buffer.patch",
+                "arguments": {
+                    "ticket_id": provider_tid,
+                    "path": "src/api.rs",
+                    "replace_all": true,
+                    "replacement": "pub fn create_order(x: i32) -> i32 {\n    x + 2\n}\n"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    let commit_refactor = state
+        .runtime
+        .call_in_workspace(
+            &provider_id,
+            "agent-provider",
+            &serde_json::json!({
+                "name": "buffer.commit",
+                "arguments": { "ticket_id": provider_tid }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(commit_refactor["committed"], true);
+    assert_eq!(commit_refactor["contract_watcher_events"], 0);
+    assert!(
+        sse_rx.try_recv().is_err(),
+        "internal refactor must not emit contract.upstream_changed SSE"
+    );
+
+    // 5. Breaking public signature change + OpenAPI file change on provider -> 2 events + 1 auto-ticket + SSE + audit_log
+    state
+        .runtime
+        .call_in_workspace(
+            &provider_id,
+            "agent-provider",
+            &serde_json::json!({
+                "name": "buffer.open",
+                "arguments": { "ticket_id": provider_tid, "path": "src/api.rs" }
+            }),
+        )
+        .await
+        .unwrap();
+    state
+        .runtime
+        .call_in_workspace(
+            &provider_id,
+            "agent-provider",
+            &serde_json::json!({
+                "name": "buffer.patch",
+                "arguments": {
+                    "ticket_id": provider_tid,
+                    "path": "src/api.rs",
+                    "replace_all": true,
+                    "replacement": "pub fn create_order(x: i32, currency: &str) -> i64 {\n    let _ = currency;\n    i64::from(x) + 2\n}\n"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    state
+        .runtime
+        .call_in_workspace(
+            &provider_id,
+            "agent-provider",
+            &serde_json::json!({
+                "name": "buffer.open",
+                "arguments": { "ticket_id": provider_tid, "path": "api/openapi.yaml" }
+            }),
+        )
+        .await
+        .unwrap();
+    state
+        .runtime
+        .call_in_workspace(
+            &provider_id,
+            "agent-provider",
+            &serde_json::json!({
+                "name": "buffer.patch",
+                "arguments": {
+                    "ticket_id": provider_tid,
+                    "path": "api/openapi.yaml",
+                    "replace_all": true,
+                    "replacement": "openapi: 3.1.0\ninfo:\n  version: 2.0.0\n"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    let commit_breaking = state
+        .runtime
+        .call_in_workspace(
+            &provider_id,
+            "agent-provider",
+            &serde_json::json!({
+                "name": "buffer.commit",
+                "arguments": { "ticket_id": provider_tid }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(commit_breaking["committed"], true);
+    assert_eq!(commit_breaking["contract_watcher_events"], 2);
+
+    // 5a. SSE received 2 `contract.upstream_changed` events
+    let mut sse_cw_count = 0usize;
+    while let Ok((ev_name, payload)) = sse_rx.try_recv() {
+        if ev_name == "contract.upstream_changed" {
+            let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
+            assert_eq!(v["consumer_workspace_id"], consumer_id);
+            assert_eq!(v["provider_workspace_id"], provider_id);
+            sse_cw_count += 1;
+        }
+    }
+    assert_eq!(sse_cw_count, 2);
+
+    // 5b. Audit log recorded both changes; consumer workspace has exactly 1 `requested` ticket (for symbol watch only)
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let audit_n: i64 = conn
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM audit_log WHERE action = 'contract.upstream_changed' AND target_id = ?1",
+                params![consumer_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(audit_n, 2);
+
+        let consumer_tickets =
+            mcp_studio_storage::tickets::list_tickets(conn.conn(), &consumer_id, None).unwrap();
+        assert_eq!(consumer_tickets.len(), 1);
+        assert_eq!(consumer_tickets[0].state, "requested");
+        assert!(
+            consumer_tickets[0]
+                .title
+                .contains("src/api.rs::create_order")
+        );
+        assert!(
+            consumer_tickets[0]
+                .description
+                .contains("Read-only cross-workspace reference")
+        );
+    }
+
+    // 6. Consumer MCP agent receives piggyback `contract.upstream_changed` notices on first call, acked on second
+    let c_init = consumer_mcp
+        .clone()
+        .oneshot(request(Method::POST, "/mcp", Some(&consumer_token), None))
+        .await
+        .unwrap();
+    assert_eq!(c_init.status(), StatusCode::OK);
+    let c_hdr_sid = c_init
+        .headers()
+        .get(mcp::SESSION_HEADER)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    let call_consumer = |id: u64, body_sid: Option<String>| {
+        let app = consumer_mcp.clone();
+        let tok = consumer_token.clone();
+        let hsid = c_hdr_sid.clone();
+        async move {
+            let payload = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": "ticket.list",
+                    "arguments": {
+                        "session_id": body_sid
+                    }
+                }
+            });
+            app.oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/mcp")
+                    .header("host", HOST)
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {tok}"))
+                    .header(mcp::SESSION_HEADER, hsid)
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        }
+    };
+
+    let c_res1 = call_consumer(1, None).await;
+    assert_eq!(c_res1.status(), StatusCode::OK);
+    let c_body1 = json_body(c_res1).await;
+    let c_body_sid = c_body1["result"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let notices1 = c_body1["result"]["notices"].as_array().unwrap();
+    let cw_notices1: Vec<&serde_json::Value> = notices1
+        .iter()
+        .filter(|n| n["kind"] == "contract.upstream_changed")
+        .collect();
+    assert_eq!(
+        cw_notices1.len(),
+        2,
+        "expected 2 piggyback contract notices"
+    );
+
+    let c_res2 = call_consumer(2, Some(c_body_sid)).await;
+    assert_eq!(c_res2.status(), StatusCode::OK);
+    let c_body2 = json_body(c_res2).await;
+    let cw_notices2: Vec<&serde_json::Value> = c_body2["result"]["notices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|n| n["kind"] == "contract.upstream_changed")
+        .collect();
+    assert_eq!(
+        cw_notices2.len(),
+        0,
+        "contract notices must be acked after delivery"
+    );
+
+    // 7. Hard D21 isolation: consumer token rejected on provider MCP endpoint (zero cross-workspace write)
+    let cross_write = provider_mcp
+        .clone()
+        .oneshot(request(Method::POST, "/mcp", Some(&consumer_token), None))
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            cross_write.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ),
+        "consumer token must be rejected on provider workspace: {}",
+        cross_write.status()
+    );
+    assert!(!mcp_studio_core::policy::allow_cross_workspace(
+        &consumer_id,
+        &provider_id,
+        "buffer.commit",
+        true,
+        true
+    ));
+
+    // Keep provider_token used to avoid unused-variable warnings
+    assert!(!provider_token.is_empty());
+
+    std::fs::remove_dir_all(&base_dir).ok();
+}

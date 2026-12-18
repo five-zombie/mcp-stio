@@ -1356,7 +1356,53 @@ function bind() {
       toast(errMsg(res.data, "Failed to update plan approval policy"), false);
     }
   });
-  $("btn-refresh-tickets").addEventListener("click", () => Promise.all([loadPlans(), loadTickets(), loadWsSessions()]));
+  $("btn-refresh-tickets").addEventListener("click", () => Promise.all([loadPlans(), loadTickets(), loadContractWatchers(), loadWsSessions()]));
+  $("btn-refresh-contract-watchers")?.addEventListener("click", () => loadContractWatchers());
+  $("cw-watch-kind")?.addEventListener("change", (e) => {
+    const symInput = $("cw-target-symbol");
+    if (!symInput) return;
+    const isFile = e.target.value === "file";
+    symInput.disabled = isFile;
+    if (isFile) symInput.value = "";
+  });
+  $("ws-contract-watcher-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!currentWs) return;
+    const f = e.target;
+    const provider_workspace_id = f.provider_workspace_id.value.trim();
+    const watch_kind = f.watch_kind.value;
+    const target_path = f.target_path.value.trim();
+    const target_symbol = watch_kind === "symbol" ? f.target_symbol.value.trim() : "";
+    const auto_request_ticket = Boolean(f.auto_request_ticket.checked);
+    if (!provider_workspace_id || !target_path) {
+      toast("Provider workspace and target path are required", false);
+      return;
+    }
+    if (watch_kind === "symbol" && !target_symbol) {
+      toast("Target symbol is required for AST symbol watches", false);
+      return;
+    }
+    const res = await api.post(
+      `/api/v1/workspaces/${currentWs.id}/contract-watchers`,
+      {
+        provider_workspace_id,
+        watch_kind,
+        target_path,
+        target_symbol,
+        auto_request_ticket,
+        enabled: true,
+      },
+      api.csrf
+    );
+    if (res.ok) {
+      toast("Contract watcher added", true);
+      f.target_path.value = "";
+      f.target_symbol.value = "";
+      await loadContractWatchers();
+    } else {
+      toast(errMsg(res.data, "Failed to add contract watcher"), false);
+    }
+  });
   $("btn-td-refresh-diff")?.addEventListener("click", () => {
     if (selectedTicketId) loadTicketDiff(selectedTicketId);
   });

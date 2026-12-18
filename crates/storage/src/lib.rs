@@ -11,6 +11,7 @@ pub mod accounts;
 pub mod agent_support;
 pub mod auth;
 pub mod commands;
+pub mod contract_watchers;
 pub mod db;
 pub mod edit_provenance;
 pub mod mcp_sessions;

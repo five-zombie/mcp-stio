@@ -989,6 +989,17 @@ pub fn router(state: SharedState) -> Router {
             "/api/v1/workspaces/{id}/memories/{name}/rename",
             post(crate::memories_api::memories_rename),
         )
+        // F35 (T-35.1) — Cross-Workspace Contract Change Watchers
+        .route(
+            "/api/v1/workspaces/{id}/contract-watchers",
+            get(crate::contract_watchers_api::contract_watchers_list)
+                .post(crate::contract_watchers_api::contract_watchers_create),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/contract-watchers/{sub_id}",
+            axum::routing::patch(crate::contract_watchers_api::contract_watchers_patch)
+                .delete(crate::contract_watchers_api::contract_watchers_delete),
+        )
         .fallback(not_found)
         .layer(axum::extract::DefaultBodyLimit::max(max_body))
         .layer(axum::middleware::from_fn_with_state(state.clone(), guard))

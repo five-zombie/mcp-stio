@@ -499,6 +499,7 @@ fn default_webhook_events() -> Vec<String> {
         "plan.promoted".into(),
         "quota.exceeded".into(),
         "session.circuit_tripped".into(),
+        "contract.upstream_changed".into(),
     ]
 }
 

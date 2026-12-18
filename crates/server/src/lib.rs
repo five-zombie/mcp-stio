@@ -9,6 +9,7 @@ pub mod auth;
 pub mod cloudflare_api;
 pub mod commands_api;
 pub mod config;
+pub mod contract_watchers_api;
 pub mod control;
 pub mod dashboard_oauth;
 pub mod diagnostics_parser;

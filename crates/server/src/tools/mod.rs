@@ -32,6 +32,7 @@ mod workflow;
 pub type EscalatedEmergency = mcp_studio_storage::tickets::EscalatedEmergency;
 pub type ControlReclaimHook =
     Arc<dyn Fn(mcp_studio_core::resources::PressureLevel, i64, bool) -> u64 + Send + Sync>;
+pub type ContractEventHook = Arc<dyn Fn(&str, Value) + Send + Sync>;
 pub type JanitorTickEvents = (u32, u32, Vec<EscalatedEmergency>);
 
 /// Returns true when the tool mutates ticket lifecycle (`ticket.create`, `ticket.delete`,
@@ -596,6 +597,8 @@ pub struct ToolRuntime {
     pub governor: Arc<mcp_studio_core::resources::ResourceGovernor>,
     /// Optional callback registered by `http::build_state` to reclaim ControlState non-critical caches (`L1`).
     control_reclaim_hook: Mutex<Option<ControlReclaimHook>>,
+    /// Optional callback registered by `http::build_state` to publish cross-workspace contract change events (F35).
+    contract_event_hook: Mutex<Option<ContractEventHook>>,
     /// Maximum byte budget for symbol query payloads (`T-10.4`).
     pub symbol_info_budget: AtomicUsize,
     /// Maximum character budget for MCP tool text responses (`T-10.4`).
@@ -697,6 +700,7 @@ impl ToolRuntime {
             )),
             governor,
             control_reclaim_hook: Mutex::new(None),
+            contract_event_hook: Mutex::new(None),
             symbol_info_budget: AtomicUsize::new(32_768),
             default_max_tool_answer_chars: AtomicUsize::new(32_768),
             ssrf_policy: Mutex::new(mcp_studio_core::proxy::SsrfPolicy::default()),
@@ -724,6 +728,18 @@ impl ToolRuntime {
     pub fn set_control_reclaim_hook(&self, hook: ControlReclaimHook) {
         let mut slot = mcp_studio_core::lock(&self.control_reclaim_hook);
         *slot = Some(hook);
+    }
+
+    pub fn set_contract_event_hook(&self, hook: ContractEventHook) {
+        let mut slot = mcp_studio_core::lock(&self.contract_event_hook);
+        *slot = Some(hook);
+    }
+
+    pub fn emit_contract_change_event(&self, consumer_workspace_id: &str, payload: Value) {
+        let hook = mcp_studio_core::lock(&self.contract_event_hook).clone();
+        if let Some(cb) = hook {
+            cb(consumer_workspace_id, payload);
+        }
     }
 
     /// Single-flight cooperative reclaim coordinator (`D48` / `T-29.4`) executed in strict cost order
@@ -4356,11 +4372,62 @@ pub fn pending_notices_for_workspace_with_session(
             })
             .map(|t| t.id)
             .collect();
-        repo::pending_notices(conn.conn(), workspace_id, &owned)
+        let mut items: Vec<Value> = repo::pending_notices(conn.conn(), workspace_id, &owned)
             .unwrap_or_default()
             .iter()
             .map(notice_json)
-            .collect()
+            .collect();
+        // Phase 35 (T-35.2): piggyback pending cross-workspace contract change events once on delivery.
+        let cw_events = mcp_studio_storage::contract_watchers::list_pending_events_for_consumer(
+            conn.conn(),
+            workspace_id,
+            20,
+        )
+        .unwrap_or_default();
+        if !cw_events.is_empty() {
+            let ack_ids: Vec<String> = cw_events.iter().map(|e| e.id.clone()).collect();
+            for ev in &cw_events {
+                let target_desc = if ev.target_symbol.is_empty() {
+                    ev.target_path.clone()
+                } else {
+                    format!("{}::{}", ev.target_path, ev.target_symbol)
+                };
+                items.push(json!({
+                    "id": ev.id,
+                    "kind": "contract.upstream_changed",
+                    "subscription_id": ev.subscription_id,
+                    "provider_workspace_id": ev.provider_workspace_id,
+                    "watch_kind": ev.watch_kind,
+                    "target_path": ev.target_path,
+                    "target_symbol": ev.target_symbol,
+                    "previous_hash": ev.previous_hash,
+                    "new_hash": ev.new_hash,
+                    "created_ticket_id": ev.created_ticket_id,
+                    "created_at": ev.created_at,
+                    "message": format!(
+                        "Upstream contract changed in provider workspace '{}' at '{}': {} -> {}",
+                        ev.provider_workspace_id, target_desc, ev.previous_hash, ev.new_hash
+                    ),
+                }));
+            }
+            if let Err(e) = mcp_studio_storage::contract_watchers::ack_events(
+                conn.conn(),
+                workspace_id,
+                &ack_ids,
+            ) {
+                rt.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                eprintln!(
+                    "{}",
+                    json!({
+                        "level": "warn",
+                        "msg": "failed to ack delivered contract_watcher events",
+                        "workspace_id": workspace_id,
+                        "error": e.to_string(),
+                    })
+                );
+            }
+        }
+        items
     };
     for jn in rt.jobs.take_notices(workspace_id, agent_id) {
         out.push(json!({

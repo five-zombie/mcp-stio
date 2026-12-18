@@ -667,6 +667,210 @@ function renderWsSessions(sessions) {
 }
 
 
+
+function populateContractWatcherProviders() {
+  const sel = $("cw-provider-select");
+  if (!sel) return;
+  const prev = sel.value;
+  sel.textContent = "";
+  const placeholder = document.createElement("option");
+  placeholder.value = "";
+  placeholder.textContent = "Select provider workspace...";
+  sel.appendChild(placeholder);
+  const others = (allWorkspaces || []).filter((w) => currentWs && w.id !== currentWs.id);
+  for (const w of others) {
+    const opt = document.createElement("option");
+    opt.value = w.id;
+    opt.textContent = `${w.title || w.slug} (${w.slug})`;
+    sel.appendChild(opt);
+  }
+  if (prev && others.some((w) => w.id === prev)) {
+    sel.value = prev;
+  }
+}
+
+async function loadContractWatchers() {
+  if (!currentWs) return;
+  populateContractWatcherProviders();
+  const list = $("ws-contract-watchers-list");
+  const evList = $("ws-contract-events-list");
+  if (!list || !evList) return;
+  const res = await api.get(`/api/v1/workspaces/${currentWs.id}/contract-watchers`);
+  const data = (res.ok && res.data && res.data.data) || {};
+  const subs = Array.isArray(data.subscriptions) ? data.subscriptions : [];
+  const events = Array.isArray(data.events) ? data.events : [];
+  renderContractWatchers(subs, events);
+}
+
+function renderContractWatchers(subs, events) {
+  const list = $("ws-contract-watchers-list");
+  const evList = $("ws-contract-events-list");
+  if (!list || !evList) return;
+
+  list.textContent = "";
+  if (!subs.length) {
+    const li = document.createElement("li");
+    li.className = "txt-color-muted txt-xs py-2 px-1";
+    li.textContent = "No cross-workspace contract watchers configured.";
+    list.appendChild(li);
+  } else {
+    for (const s of subs) {
+      const li = document.createElement("li");
+      li.className = "item-row";
+      const main = document.createElement("div");
+      main.className = "item-row-main";
+
+      const top = document.createElement("div");
+      top.className = "chip-group";
+
+      const kindBadge = document.createElement("span");
+      kindBadge.className = s.watch_kind === "symbol" ? "badge badge-sky" : "badge badge-slate";
+      kindBadge.textContent = s.watch_kind === "symbol" ? "AST symbol" : "file hash";
+      top.appendChild(kindBadge);
+
+      const provBadge = document.createElement("span");
+      provBadge.className = "badge badge-slate";
+      provBadge.textContent = `provider: ${s.provider_slug || s.provider_workspace_id}`;
+      top.appendChild(provBadge);
+
+      const targetCode = document.createElement("code");
+      targetCode.textContent = s.target_symbol
+        ? `${s.target_path}::${s.target_symbol}`
+        : s.target_path;
+      top.appendChild(targetCode);
+
+      const stateBadge = document.createElement("span");
+      stateBadge.className = s.enabled ? "badge badge-emerald" : "badge badge-amber";
+      stateBadge.textContent = s.enabled ? "Enabled" : "Paused";
+      top.appendChild(stateBadge);
+
+      if (s.auto_request_ticket) {
+        const autoBadge = document.createElement("span");
+        autoBadge.className = "badge badge-sky";
+        autoBadge.textContent = "Auto-Ticket";
+        top.appendChild(autoBadge);
+      }
+
+      const sub = document.createElement("span");
+      sub.className = "muted xs";
+      const hashPreview = s.last_known_hash ? s.last_known_hash.slice(0, 24) : "-";
+      const changedTxt = s.last_changed_at
+        ? ` · last changed ${new Date(s.last_changed_at).toLocaleString()}`
+        : "";
+      sub.textContent = `hash: ${hashPreview}${changedTxt}`;
+
+      main.append(top, sub);
+
+      const actions = document.createElement("div");
+      actions.className = "btn-row";
+
+      const toggleBtn = document.createElement("button");
+      toggleBtn.type = "button";
+      toggleBtn.className = s.enabled ? "btn btn-secondary btn-sm" : "btn btn-emerald btn-sm";
+      toggleBtn.textContent = s.enabled ? "Pause" : "Enable";
+      toggleBtn.addEventListener("click", async () => {
+        if (!currentWs) return;
+        const r = await api.patch(
+          `/api/v1/workspaces/${currentWs.id}/contract-watchers/${encodeURIComponent(s.id)}`,
+          { enabled: !s.enabled },
+          api.csrf
+        );
+        if (r.ok) {
+          toast(s.enabled ? "Contract watcher paused" : "Contract watcher enabled", true);
+          await loadContractWatchers();
+        } else {
+          toast(errMsg(r.data, "Failed to update contract watcher"), false);
+        }
+      });
+
+      const autoBtn = document.createElement("button");
+      autoBtn.type = "button";
+      autoBtn.className = "btn btn-secondary btn-sm";
+      autoBtn.textContent = s.auto_request_ticket ? "Disable Auto-Ticket" : "Enable Auto-Ticket";
+      autoBtn.addEventListener("click", async () => {
+        if (!currentWs) return;
+        const r = await api.patch(
+          `/api/v1/workspaces/${currentWs.id}/contract-watchers/${encodeURIComponent(s.id)}`,
+          { auto_request_ticket: !s.auto_request_ticket },
+          api.csrf
+        );
+        if (r.ok) {
+          toast("Updated auto-ticket setting", true);
+          await loadContractWatchers();
+        } else {
+          toast(errMsg(r.data, "Failed to update auto-ticket setting"), false);
+        }
+      });
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn btn-danger-soft btn-sm";
+      delBtn.textContent = "Remove";
+      delBtn.addEventListener("click", async () => {
+        if (!currentWs) return;
+        const r = await api.del(
+          `/api/v1/workspaces/${currentWs.id}/contract-watchers/${encodeURIComponent(s.id)}`,
+          api.csrf
+        );
+        if (r.ok) {
+          toast("Contract watcher removed", true);
+          await loadContractWatchers();
+        } else {
+          toast(errMsg(r.data, "Failed to remove contract watcher"), false);
+        }
+      });
+
+      actions.append(toggleBtn, autoBtn, delBtn);
+      li.append(main, actions);
+      list.appendChild(li);
+    }
+  }
+
+  evList.textContent = "";
+  if (!events.length) {
+    const li = document.createElement("li");
+    li.className = "txt-color-muted txt-xs py-2 px-1";
+    li.textContent = "No upstream contract changes recorded yet.";
+    evList.appendChild(li);
+    return;
+  }
+  for (const ev of events) {
+    const li = document.createElement("li");
+    li.className = "item-row";
+    const main = document.createElement("div");
+    main.className = "item-row-main";
+    const top = document.createElement("div");
+    top.className = "chip-group";
+
+    const stBadge = document.createElement("span");
+    stBadge.className = ev.state === "pending" ? "badge badge-amber" : "badge badge-slate";
+    stBadge.textContent = ev.state;
+    top.appendChild(stBadge);
+
+    const code = document.createElement("code");
+    code.textContent = ev.target_symbol
+      ? `${ev.target_path}::${ev.target_symbol}`
+      : ev.target_path;
+    top.appendChild(code);
+
+    if (ev.created_ticket_id) {
+      const tBadge = document.createElement("span");
+      tBadge.className = "badge badge-sky";
+      tBadge.textContent = `ticket: ${ev.created_ticket_id}`;
+      top.appendChild(tBadge);
+    }
+
+    const sub = document.createElement("span");
+    sub.className = "muted xs";
+    const prevShort = (ev.previous_hash || "").slice(0, 18);
+    const nextShort = (ev.new_hash || "").slice(0, 18);
+    sub.textContent = `${prevShort} → ${nextShort} · ${new Date(ev.created_at).toLocaleString()}`;
+    main.append(top, sub);
+    li.appendChild(main);
+    evList.appendChild(li);
+  }
+}
+
 function planStatusBadgeClass(status) {
   if (status === "completed") return "badge badge-emerald";
   if (status === "promoted" || status === "ready") return "badge badge-sky";
@@ -1511,6 +1715,15 @@ function startLiveStream() {
     handleSseEvent("session.circuit_tripped", e, (ev) => {
       if (currentWs && ev.workspace_id === currentWs.id) {
         loadWsSessions();
+      }
+    });
+  });
+  liveSource.addEventListener("contract.upstream_changed", (e) => {
+    handleSseEvent("contract.upstream_changed", e, (ev) => {
+      const targetWs = ev.consumer_workspace_id || ev.workspace_id;
+      if (currentWs && targetWs === currentWs.id) {
+        loadContractWatchers();
+        loadTickets();
       }
     });
   });

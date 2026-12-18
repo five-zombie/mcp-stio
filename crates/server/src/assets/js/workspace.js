@@ -100,6 +100,7 @@ async function openWorkspace(id, initialTab = "listener", updateHash = true) {
     loadAuthMethods(),
     loadPlans(),
     loadTickets(),
+    loadContractWatchers(),
     loadWsSessions(),
     loadTokens(),
     loadOAuth(),

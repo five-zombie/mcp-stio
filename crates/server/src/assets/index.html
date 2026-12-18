@@ -1519,6 +1519,61 @@
               </div>
             </article>
           </div>
+
+          <article id="ws-contract-watchers-card" class="card mt-3">
+            <div class="card-head-row">
+              <div>
+                <h2>Cross-Workspace Contract Watchers</h2>
+                <p class="muted xs">Subscribe this workspace to public symbol signatures or contract files in another workspace. Read-only cross-workspace detection (D21): never grants cross-workspace write access.</p>
+              </div>
+              <button id="btn-refresh-contract-watchers" type="button" class="btn btn-secondary btn-sm">Refresh</button>
+            </div>
+            <form id="ws-contract-watcher-form" class="form-stack">
+              <div class="form-row">
+                <label class="field">
+                  <span>Provider Workspace</span>
+                  <select id="cw-provider-select" name="provider_workspace_id" required>
+                    <option value="">Select provider workspace...</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Watch Kind</span>
+                  <select id="cw-watch-kind" name="watch_kind">
+                    <option value="symbol">Public Symbol Signature (AST)</option>
+                    <option value="file">Contract File (SHA-256)</option>
+                  </select>
+                </label>
+              </div>
+              <div class="form-row">
+                <label class="field">
+                  <span>Target Path (relative in provider)</span>
+                  <input name="target_path" required placeholder="e.g. src/api.rs or api/openapi.yaml" autocomplete="off" spellcheck="false">
+                </label>
+                <label class="field">
+                  <span>Target Symbol (for AST symbol watch)</span>
+                  <input id="cw-target-symbol" name="target_symbol" placeholder="e.g. create_order" autocomplete="off" spellcheck="false">
+                </label>
+              </div>
+              <div class="form-row">
+                <label class="check">
+                  <input type="checkbox" name="auto_request_ticket">
+                  <span>Auto-create <code>requested</code> ticket in this workspace when contract changes</span>
+                </label>
+                <div class="form-actions">
+                  <button type="submit" class="btn btn-primary btn-sm">Add Contract Watcher</button>
+                </div>
+              </div>
+            </form>
+            <hr class="divider">
+            <div class="detail-group">
+              <h3>Active Subscriptions</h3>
+              <ul id="ws-contract-watchers-list" class="item-list"></ul>
+            </div>
+            <div class="detail-group mt-2">
+              <h3>Recent Upstream Contract Changes</h3>
+              <ul id="ws-contract-events-list" class="item-list"></ul>
+            </div>
+          </article>
         </div>
 
         <!-- TAB ACCESS & NETWORK: CLOUDFLARE API, TUNNEL, CORS, HEADERS & AUTHENTICATION -->

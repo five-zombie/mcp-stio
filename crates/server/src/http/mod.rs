@@ -104,6 +104,36 @@ pub fn build_state(
                 .saturating_add(logs.saturating_mul(512))
                 .saturating_add(live_ws.saturating_mul(1_024))
         }));
+    let weak_cw = Arc::downgrade(&state);
+    state
+        .runtime
+        .set_contract_event_hook(Arc::new(move |consumer_ws_id, payload| {
+            let Some(st) = weak_cw.upgrade() else {
+                return;
+            };
+            let payload_str = payload.to_string();
+            st.control
+                .publish_event("contract.upstream_changed", payload_str.clone());
+            if let Some(tid) = payload.get("created_ticket_id").and_then(|v| v.as_str()) {
+                let ticket_ev = serde_json::json!({
+                    "workspace_id": consumer_ws_id,
+                    "ticket_id": tid,
+                    "state": "requested",
+                    "urgency": "normal",
+                    "source": "contract_watcher",
+                })
+                .to_string();
+                st.control
+                    .publish_event("ticket.requested", ticket_ev.clone());
+                st.control.publish_event("ticket.updated", ticket_ev);
+            }
+            crate::observability::dispatch_webhooks_for_event(
+                &st,
+                Some(consumer_ws_id),
+                "contract.upstream_changed",
+                payload_str,
+            );
+        }));
     let weak = Arc::downgrade(&state);
     logger.set_workspace_log_hook(Arc::new(move |ws_id, entry| {
         if let Some(st) = weak.upgrade()
