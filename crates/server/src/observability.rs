@@ -190,6 +190,7 @@ pub async fn workspace_metrics(
                 "cancelled": m.cancelled,
                 "policy_denied": m.policy_denied,
                 "quota_exceeded": m.quota_exceeded,
+                "circuit_trips": m.circuit_trips,
                 "persist_errors": state.runtime.metrics.persist_errors.load(std::sync::atomic::Ordering::Relaxed),
             },
             "conflicts": {
@@ -400,6 +401,8 @@ pub async fn prometheus_metrics(
     out.push_str("# TYPE mcp_studio_workspace_policy_denied_total counter\n");
     out.push_str("# HELP mcp_studio_workspace_quota_exceeded_total Quota-rejected tool calls per workspace.\n");
     out.push_str("# TYPE mcp_studio_workspace_quota_exceeded_total counter\n");
+    out.push_str("# HELP mcp_studio_workspace_circuit_trips_total Agent runaway loop circuit breaker trips per workspace.\n");
+    out.push_str("# TYPE mcp_studio_workspace_circuit_trips_total counter\n");
     out.push_str(
         "# HELP mcp_studio_workspace_tokens_total Estimated input+output tokens per workspace.\n",
     );
@@ -427,6 +430,10 @@ pub async fn prometheus_metrics(
         out.push_str(&format!(
             "mcp_studio_workspace_quota_exceeded_total{{workspace=\"{lbl}\"}} {}\n",
             m.quota_exceeded
+        ));
+        out.push_str(&format!(
+            "mcp_studio_workspace_circuit_trips_total{{workspace=\"{lbl}\"}} {}\n",
+            m.circuit_trips
         ));
         out.push_str(&format!(
             "mcp_studio_workspace_tokens_total{{workspace=\"{lbl}\"}} {}\n",
@@ -491,6 +498,7 @@ fn default_webhook_events() -> Vec<String> {
         "ticket.frozen".into(),
         "plan.promoted".into(),
         "quota.exceeded".into(),
+        "session.circuit_tripped".into(),
     ]
 }
 

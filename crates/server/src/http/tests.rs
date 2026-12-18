@@ -3907,3 +3907,328 @@ async fn mcp_tool_groups_g1_g4a_e2e_security_parity_and_modes() {
         "tool_denied"
     );
 }
+
+#[tokio::test]
+async fn g34_agent_loop_circuit_breaker_and_session_quota() {
+    use mcp_studio_storage::accounts;
+
+    let (state, token) = bearer_state(&["tools:read", "tickets:read"]);
+    state.runtime.start_queue();
+    {
+        let mut guard = mcp_studio_core::lock(&state.runtime.session_guard);
+        guard.set_config(mcp_studio_core::policy::SessionGuardConfig {
+            enabled: true,
+            max_identical_calls: 3,
+            max_consecutive_errors: 3,
+            max_calls_per_minute: 5,
+            window_ms: 60_000,
+            cooldown_ms: 30_000,
+            max_tracked_sessions: 64,
+        });
+    }
+
+    // Create operator session + CSRF for Control Plane endpoints
+    let (op_cookie, op_csrf) = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        let h = accounts::hash_password("strong-pass-2026").unwrap();
+        accounts::create_user(db.conn(), "admin", "Admin", &h, 10).unwrap();
+        let t = accounts::new_token();
+        let c = accounts::new_token();
+        let th = accounts::token_hash(&t);
+        let ch = accounts::token_hash(&c);
+        accounts::insert_session(
+            db.conn(),
+            &accounts::NewSession {
+                token_hash: &th,
+                csrf_hash: &ch,
+                user_id: 1,
+                now: now_ms(),
+                expires_at: now_ms() + 3_600_000,
+                ip: Some("127.0.0.1"),
+                user_agent: None,
+            },
+        )
+        .unwrap();
+        (format!("{}={t}", crate::control::SESSION_COOKIE), c)
+    };
+
+    const CP_HOST: &str = "127.0.0.1:8787";
+    let ws_id = auth::default_workspace();
+    let mcp_app = mcp_router(state.max_body).with_state(state.clone());
+    let cp_app = crate::control::router(state.clone());
+    let mut sse_rx = state.control.subscribe_events();
+
+    // 1. Initialize MCP session
+    let init_res = mcp_app
+        .clone()
+        .oneshot(request(Method::POST, "/mcp", Some(&token), None))
+        .await
+        .unwrap();
+    assert_eq!(init_res.status(), StatusCode::OK);
+    let hdr_sid = init_res
+        .headers()
+        .get(mcp::SESSION_HEADER)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    let call_tool = |id: u64, body_sid: Option<String>, extra_args: serde_json::Value| {
+        let app = mcp_app.clone();
+        let tok = token.clone();
+        let hsid = hdr_sid.clone();
+        async move {
+            let mut args = extra_args;
+            if let Some(obj) = args.as_object_mut() {
+                obj.insert(
+                    "session_id".to_string(),
+                    body_sid
+                        .map(serde_json::Value::String)
+                        .unwrap_or(serde_json::Value::Null),
+                );
+            }
+            let payload = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": "ticket.list",
+                    "arguments": args
+                }
+            });
+            app.oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/mcp")
+                    .header("host", HOST)
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {tok}"))
+                    .header(mcp::SESSION_HEADER, hsid)
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        }
+    };
+
+    // 2. First 3 identical calls succeed; 4th trips the circuit breaker (429 + Retry-After + replan_hint)
+    let r1 = call_tool(1, None, serde_json::json!({})).await;
+    assert_eq!(r1.status(), StatusCode::OK);
+    let b1 = json_body(r1).await;
+    let body_sid = b1["result"]["session_id"].as_str().unwrap().to_string();
+
+    let r2 = call_tool(2, Some(body_sid.clone()), serde_json::json!({})).await;
+    assert_eq!(r2.status(), StatusCode::OK);
+    let r3 = call_tool(3, Some(body_sid.clone()), serde_json::json!({})).await;
+    assert_eq!(r3.status(), StatusCode::OK);
+
+    let r4 = call_tool(4, Some(body_sid.clone()), serde_json::json!({})).await;
+    assert_eq!(r4.status(), StatusCode::TOO_MANY_REQUESTS);
+    let retry_hdr = r4
+        .headers()
+        .get(axum::http::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    assert!(retry_hdr >= 1, "Retry-After header must be >= 1s");
+
+    let b4 = json_body(r4).await;
+    assert_eq!(b4["error"]["code"], -32029);
+    assert_eq!(b4["error"]["data"]["code"], "agent_loop_detected");
+    assert_eq!(b4["error"]["data"]["reason"], "identical_loop");
+    assert_eq!(b4["error"]["data"]["tool"], "ticket.list");
+    assert!(
+        b4["error"]["data"]["cooldown_remaining_ms"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+    );
+    assert!(
+        b4["error"]["data"]["replan_hint"]
+            .as_str()
+            .unwrap_or("")
+            .contains("ticket.list")
+    );
+
+    // 3. SSE stream received `session.circuit_tripped`
+    let mut saw_circuit_sse = false;
+    while let Ok((ev_name, payload)) = sse_rx.try_recv() {
+        if ev_name == "session.circuit_tripped" {
+            let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
+            assert_eq!(v["workspace_id"], ws_id);
+            assert_eq!(v["session_id"], body_sid);
+            assert_eq!(v["reason"], "identical_loop");
+            saw_circuit_sse = true;
+            break;
+        }
+    }
+    assert!(
+        saw_circuit_sse,
+        "expected session.circuit_tripped SSE event"
+    );
+
+    // 4. Prometheus metrics and workspace metrics report circuit_trips = 1
+    let prom_res = cp_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/metrics/prometheus")
+                .header("host", CP_HOST)
+                .header(axum::http::header::COOKIE, &op_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prom_res.status(), StatusCode::OK);
+    let prom_text = String::from_utf8(
+        prom_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        prom_text.contains("mcp_studio_workspace_circuit_trips_total{workspace=\"dev\"} 1"),
+        "{prom_text}"
+    );
+
+    let ws_metrics_res = cp_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/v1/workspaces/{ws_id}/metrics"))
+                .header("host", CP_HOST)
+                .header(axum::http::header::COOKIE, &op_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ws_metrics_res.status(), StatusCode::OK);
+    let ws_metrics_json = json_body(ws_metrics_res).await;
+    assert_eq!(ws_metrics_json["data"]["failures"]["circuit_trips"], 1);
+
+    // 5. GET /api/v1/workspaces/{id}/sessions exposes tripped circuit_breaker status
+    let sess_res = cp_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/v1/workspaces/{ws_id}/sessions"))
+                .header("host", CP_HOST)
+                .header(axum::http::header::COOKIE, &op_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sess_res.status(), StatusCode::OK);
+    let sess_json = json_body(sess_res).await;
+    let sess_item = sess_json["data"]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["session_id"] == body_sid)
+        .expect("active session must be listed");
+    assert_eq!(sess_item["circuit_breaker"]["status"], "tripped");
+    assert_eq!(sess_item["circuit_breaker"]["tripped"], true);
+    assert_eq!(
+        sess_item["circuit_breaker"]["trip_reason"],
+        "identical_loop"
+    );
+
+    // 6. POST /api/v1/workspaces/{id}/sessions/{session_id}/reset-breaker requires CSRF, resets breaker, and writes audit_log
+    let reset_no_csrf = cp_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!(
+                    "/api/v1/workspaces/{ws_id}/sessions/{body_sid}/reset-breaker"
+                ))
+                .header("host", CP_HOST)
+                .header(axum::http::header::COOKIE, &op_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reset_no_csrf.status(), StatusCode::FORBIDDEN);
+
+    let reset_ok = cp_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!(
+                    "/api/v1/workspaces/{ws_id}/sessions/{body_sid}/reset-breaker"
+                ))
+                .header("host", CP_HOST)
+                .header(axum::http::header::COOKIE, &op_cookie)
+                .header("x-csrf-token", &op_csrf)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reset_ok.status(), StatusCode::OK);
+    let reset_json = json_body(reset_ok).await;
+    assert_eq!(reset_json["data"]["reset"], true);
+    assert_eq!(reset_json["data"]["was_tracked"], true);
+    assert_eq!(reset_json["data"]["circuit_breaker"]["tripped"], false);
+    assert_eq!(reset_json["data"]["circuit_breaker"]["status"], "healthy");
+
+    let audit_count: i64 = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        conn.conn()
+            .query_row(
+                "SELECT COUNT(*) FROM audit_log WHERE action = 'session.circuit_breaker_reset' AND target_id = ?1",
+                params![body_sid],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(audit_count, 1);
+
+    // 7. After manual reset, session immediately resumes; distinct calls hit per-session quota (5/min) on 6th call
+    for i in 0..5 {
+        let ok_res = call_tool(
+            10 + i,
+            Some(body_sid.clone()),
+            serde_json::json!({ "cursor_hint": format!("page-{i}") }),
+        )
+        .await;
+        assert_eq!(ok_res.status(), StatusCode::OK, "call {i} should succeed");
+    }
+    let quota_res = call_tool(
+        20,
+        Some(body_sid.clone()),
+        serde_json::json!({ "cursor_hint": "page-5" }),
+    )
+    .await;
+    assert_eq!(quota_res.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(
+        quota_res
+            .headers()
+            .contains_key(axum::http::header::RETRY_AFTER)
+    );
+    let quota_json = json_body(quota_res).await;
+    assert_eq!(quota_json["error"]["code"], -32029);
+    assert_eq!(
+        quota_json["error"]["data"]["code"],
+        "session_tool_quota_exceeded"
+    );
+    assert!(
+        !quota_json["error"]["data"]["replan_hint"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty()
+    );
+}

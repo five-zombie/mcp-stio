@@ -1765,20 +1765,34 @@ pub async fn workspace_sessions_list(
     let (_, _auth) = session_from(&state, &headers, now)?;
     let ws = ensure_workspace(&state, &id)?;
 
-    let sessions: Vec<Value> = {
+    let raw_sessions = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
-        mcp_studio_storage::mcp_sessions::list_active_sessions(conn.conn(), &ws.id, now)
-            .map_err(|_| {
+        mcp_studio_storage::mcp_sessions::list_active_sessions(conn.conn(), &ws.id, now).map_err(
+            |_| {
                 ApiError::new(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "db_error",
                     "database error",
                 )
-            })?
-            .iter()
-            .map(session_record_json)
-            .collect()
+            },
+        )?
     };
+    let sessions: Vec<Value> = raw_sessions
+        .iter()
+        .map(|s| {
+            let mut obj = session_record_json(s);
+            let breaker = state
+                .runtime
+                .inspect_session_breaker(&ws.id, &s.session_key, now);
+            if let Some(map) = obj.as_object_mut() {
+                map.insert(
+                    "circuit_breaker".to_string(),
+                    serde_json::to_value(&breaker).unwrap_or_else(|_| json!({"status": "healthy"})),
+                );
+            }
+            obj
+        })
+        .collect();
 
     Ok((
         StatusCode::OK,
@@ -1924,6 +1938,83 @@ pub async fn workspace_session_set_lsp_exec_delegate(
     Ok((
         StatusCode::OK,
         Json(json!({ "data": { "session": session_record_json(&updated) } })),
+    )
+        .into_response())
+}
+
+/// `POST /api/v1/workspaces/{id}/sessions/{session_id}/reset-breaker` — operator reset for
+/// a session's runaway loop circuit breaker (CSRF-protected + audited, F34: T-34.2).
+pub async fn workspace_session_reset_breaker(
+    State(state): State<SharedState>,
+    Path((id, session_id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+    let ws = ensure_workspace(&state, &id)?;
+
+    let was_tracked = state.runtime.reset_session_breaker(&ws.id, &session_id);
+    let status = state
+        .runtime
+        .inspect_session_breaker(&ws.id, &session_id, now);
+
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let username = mcp_studio_storage::accounts::get_user(conn.conn())
+            .ok()
+            .flatten()
+            .map(|u| u.username)
+            .unwrap_or_else(|| format!("user:{}", auth.user_id));
+        let meta = json!({
+            "workspace_id": ws.id,
+            "session_id": session_id,
+            "was_tracked": was_tracked,
+        })
+        .to_string();
+        if let Err(e) = mcp_studio_storage::accounts::insert_audit(
+            conn.conn(),
+            "user",
+            Some(&username),
+            "session.circuit_breaker_reset",
+            Some("mcp_session"),
+            Some(&session_id),
+            None,
+            &meta,
+            now,
+        ) {
+            state
+                .runtime
+                .metrics
+                .persist_errors
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            state.control.logger.warn(
+                "failed to write audit_log for session.circuit_breaker_reset",
+                &[
+                    crate::logging::field("workspace_id", &ws.id),
+                    crate::logging::field("session_id", &session_id),
+                    crate::logging::field("error", &e.to_string()),
+                ],
+            );
+        }
+    }
+
+    state.control.publish_event(
+        "workspace.session_updated",
+        json!({ "workspace_id": ws.id, "session_id": session_id }).to_string(),
+    );
+
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "data": {
+                "workspace_id": ws.id,
+                "session_id": session_id,
+                "reset": true,
+                "was_tracked": was_tracked,
+                "circuit_breaker": status,
+            }
+        })),
     )
         .into_response())
 }

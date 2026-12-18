@@ -870,32 +870,51 @@ pub(super) fn to_response_with_notices(
         Err(f) => {
             let retry_after_ms = f.retry_after_ms;
             let is_memory_pressure = f.code == "memory_pressure";
+            let is_session_guard = matches!(
+                f.code.as_str(),
+                "agent_loop_detected" | "session_tool_quota_exceeded"
+            );
             let mut data = serde_json::json!({
                 "code": f.code,
                 "session_id": session_id,
                 "notices": notices,
                 "_operator_notes": operator_notes,
             });
-            if let Some(ms) = retry_after_ms
-                && let Some(obj) = data.as_object_mut()
-            {
-                obj.insert("retry_after_ms".to_string(), serde_json::json!(ms));
+            if let Some(obj) = data.as_object_mut() {
+                if let Some(ms) = retry_after_ms {
+                    obj.insert("retry_after_ms".to_string(), serde_json::json!(ms));
+                }
+                if let Some(serde_json::Value::Object(extra)) = f.data {
+                    for (k, v) in extra {
+                        if k != "newly_tripped" {
+                            obj.insert(k, v);
+                        }
+                    }
+                }
             }
+            let rpc_code = if is_session_guard { -32029 } else { -32000 };
+            let status = if is_memory_pressure {
+                503
+            } else if is_session_guard {
+                429
+            } else {
+                200
+            };
             let body = serde_json::json!({
                 "jsonrpc": "2.0",
                 "id": req_id.clone().unwrap_or(serde_json::Value::Null),
                 "error": {
-                    "code": -32000,
+                    "code": rpc_code,
                     "message": f.message,
                     "data": data,
                 }
             });
             let mut resp = to_response(mcp::HandleResult {
-                status: if is_memory_pressure { 503 } else { 200 },
+                status,
                 body,
                 session_id: None,
             });
-            if is_memory_pressure
+            if (is_memory_pressure || is_session_guard)
                 && let Some(ms) = retry_after_ms
                 && let Ok(val) =
                     axum::http::HeaderValue::from_str(&ms.div_ceil(1000).max(1).to_string())

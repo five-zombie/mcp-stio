@@ -1093,6 +1093,41 @@ pub(super) async fn mcp_post_for(
                         &params,
                     )
                     .await;
+                    if let Err(ref f) = res
+                        && f.code == "agent_loop_detected"
+                        && f.data
+                            .as_ref()
+                            .and_then(|d| d.get("newly_tripped"))
+                            .and_then(|v| v.as_bool())
+                            == Some(true)
+                    {
+                        let trip_payload = serde_json::json!({
+                            "event": "session.circuit_tripped",
+                            "workspace_id": principal.workspace_id,
+                            "session_id": effective_session_id,
+                            "agent_id": agent_id,
+                            "code": f.code,
+                            "reason": f.data.as_ref().and_then(|d| d.get("reason")),
+                            "tool": f.data.as_ref().and_then(|d| d.get("tool")),
+                            "cooldown_remaining_ms": f.data.as_ref().and_then(|d| d.get("cooldown_remaining_ms")),
+                            "replan_hint": f.data.as_ref().and_then(|d| d.get("replan_hint")),
+                        })
+                        .to_string();
+                        state
+                            .control
+                            .publish_event("session.circuit_tripped", trip_payload.clone());
+                        state.control.publish_event(
+                            "workspace.session_updated",
+                            serde_json::json!({ "workspace_id": principal.workspace_id })
+                                .to_string(),
+                        );
+                        crate::observability::dispatch_webhooks_for_event(
+                            &state,
+                            Some(&principal.workspace_id),
+                            "session.circuit_tripped",
+                            trip_payload,
+                        );
+                    }
                     if let Ok(ref val) = res
                         && let Some(name) = called_name.as_deref()
                     {

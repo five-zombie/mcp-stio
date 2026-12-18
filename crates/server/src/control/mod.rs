@@ -948,6 +948,10 @@ pub fn router(state: SharedState) -> Router {
             "/api/v1/workspaces/{id}/sessions/{session_id}/lsp-exec",
             axum::routing::patch(crate::tickets_api::workspace_session_set_lsp_exec_delegate),
         )
+        .route(
+            "/api/v1/workspaces/{id}/sessions/{session_id}/reset-breaker",
+            post(crate::tickets_api::workspace_session_reset_breaker),
+        )
         // Dashboard-managed workspace commands (auto-start, clean process-group kill, MCP alias exec)
         .route(
             "/api/v1/workspaces/{id}/commands",

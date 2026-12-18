@@ -549,6 +549,7 @@ pub struct WorkspaceMetrics {
     pub cancelled: u64,
     pub policy_denied: u64,
     pub quota_exceeded: u64,
+    pub circuit_trips: u64,
     pub total_latency_ms: u64,
     pub max_latency_ms: u64,
     pub patch_ops: u64,
@@ -569,6 +570,8 @@ pub struct ToolRuntime {
     pub job_command_policies: Mutex<HashMap<String, mcp_studio_core::policy::JobCommandPolicy>>,
     /// Per-workspace sliding-window quota tracker (F18: T-18.2).
     pub quotas: Mutex<mcp_studio_core::policy::QuotaTracker>,
+    /// Per-session runaway loop circuit breaker & rate quota tracker (F34: T-34.1/T-34.2).
+    pub session_guard: Mutex<mcp_studio_core::policy::SessionGuardTracker>,
     /// Project directories allowed for mutation (T-3.8; deny by default).
     pub trusted_dir_projects: Vec<PathBuf>,
     pub max_contract_mutations: u32,
@@ -677,6 +680,7 @@ impl ToolRuntime {
             tool_policies: Mutex::new(HashMap::new()),
             job_command_policies: Mutex::new(HashMap::new()),
             quotas: Mutex::new(mcp_studio_core::policy::QuotaTracker::default()),
+            session_guard: Mutex::new(mcp_studio_core::policy::SessionGuardTracker::default()),
             trusted_dir_projects,
             max_contract_mutations: 2,
             lease_ms: 30 * 60 * 1000,
@@ -1517,6 +1521,16 @@ impl ToolRuntime {
             .map(String::from);
 
         let now = now_ms();
+        let args_hash = mcp_studio_core::policy::fingerprint_tool_args(&tool_args);
+
+        // Phase 34 (T-34.2): per-session circuit breaker & quota gate BEFORE DB/worker Queue.
+        if let Some(sid) = session_id
+            && let Err(v) =
+                self.check_session_guard_admission(workspace_id, sid, &tool, args_hash, now)
+        {
+            return Err(v);
+        }
+
         let call_id = format!("c_{}", short_id());
 
         // Idempotency (T-1.4): isolated per workspace_id.
@@ -1580,6 +1594,7 @@ impl ToolRuntime {
             }
         }
 
+        let tool_for_guard = tool.clone();
         let job = Job {
             call_id,
             workspace_id: workspace_id.into(),
@@ -1597,8 +1612,112 @@ impl ToolRuntime {
         let rx = queue
             .submit(job)
             .map_err(|e| ToolFailure::new(e.code(), "backpressure: queue is full"))?;
-        rx.await
-            .unwrap_or_else(|_| Err(ToolFailure::new("cancelled", "worker is gone")))
+        let res = rx
+            .await
+            .unwrap_or_else(|_| Err(ToolFailure::new("cancelled", "worker is gone")));
+        if let Some(sid) = session_id
+            && let Some(err) = self.record_session_guard_outcome(
+                workspace_id,
+                sid,
+                &tool_for_guard,
+                args_hash,
+                res.is_err(),
+                now_ms(),
+            )
+        {
+            return Err(err);
+        }
+        res
+    }
+
+    fn session_guard_violation_to_failure(
+        v: mcp_studio_core::policy::SessionGuardViolation,
+    ) -> ToolFailure {
+        let retry_after_ms = v.retry_after_ms;
+        let data = json!({
+            "reason": v.reason.as_str(),
+            "tool": v.tool,
+            "replan_hint": v.replan_hint,
+            "cooldown_remaining_ms": v.cooldown_remaining_ms,
+            "retry_after_ms": v.retry_after_ms,
+            "newly_tripped": v.newly_tripped,
+        });
+        ToolFailure::new(&v.code, v.message)
+            .with_retry_after_ms(retry_after_ms)
+            .with_data(data)
+    }
+
+    pub fn check_session_guard_admission(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        tool_name: &str,
+        args_hash: u64,
+        now: i64,
+    ) -> Result<(), ToolFailure> {
+        let res = {
+            let mut guard = mcp_studio_core::lock(&self.session_guard);
+            guard.check_admission(workspace_id, session_id, tool_name, args_hash, now)
+        };
+        if let Err(v) = res {
+            self.metrics.tools_failed.fetch_add(1, Ordering::Relaxed);
+            self.record_ws_metric(workspace_id, |m| {
+                m.tools_failed += 1;
+                if v.reason == mcp_studio_core::policy::SessionGuardReason::SessionQuotaExceeded {
+                    m.quota_exceeded += 1;
+                } else if v.newly_tripped {
+                    m.circuit_trips += 1;
+                }
+            });
+            return Err(Self::session_guard_violation_to_failure(v));
+        }
+        Ok(())
+    }
+
+    pub fn record_session_guard_outcome(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        tool_name: &str,
+        args_hash: u64,
+        is_error: bool,
+        now: i64,
+    ) -> Option<ToolFailure> {
+        let tripped = {
+            let mut guard = mcp_studio_core::lock(&self.session_guard);
+            guard.record_outcome(
+                workspace_id,
+                session_id,
+                tool_name,
+                args_hash,
+                is_error,
+                now,
+            )
+        };
+        if let Some(v) = tripped {
+            if v.newly_tripped {
+                self.record_ws_metric(workspace_id, |m| {
+                    m.circuit_trips += 1;
+                });
+            }
+            return Some(Self::session_guard_violation_to_failure(v));
+        }
+        None
+    }
+
+    pub fn inspect_session_breaker(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        now: i64,
+    ) -> mcp_studio_core::policy::SessionBreakerStatus {
+        let mut guard = mcp_studio_core::lock(&self.session_guard);
+        guard.inspect_session(workspace_id, session_id, now)
+    }
+
+    pub fn reset_session_breaker(&self, workspace_id: &str, session_id: &str) -> bool {
+        let mut guard = mcp_studio_core::lock(&self.session_guard);
+        guard.reset_session(workspace_id, session_id)
     }
 
     /// Argument router → ticket handlers (sync; SQLite ops are fast, isolated per workspace).

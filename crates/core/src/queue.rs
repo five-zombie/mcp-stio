@@ -156,6 +156,7 @@ pub struct ToolFailure {
     pub code: String,
     pub message: String,
     pub retry_after_ms: Option<u64>,
+    pub data: Option<Value>,
 }
 
 impl ToolFailure {
@@ -164,11 +165,17 @@ impl ToolFailure {
             code: code.into(),
             message: message.into(),
             retry_after_ms: None,
+            data: None,
         }
     }
 
     pub fn with_retry_after_ms(mut self, retry_after_ms: u64) -> ToolFailure {
         self.retry_after_ms = Some(retry_after_ms);
+        self
+    }
+
+    pub fn with_data(mut self, data: Value) -> ToolFailure {
+        self.data = Some(data);
         self
     }
 }

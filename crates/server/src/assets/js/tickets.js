@@ -512,6 +512,20 @@ function renderWsSessions(sessions) {
     lspBadge.textContent = lspDelegated ? "lsp.exec: Delegated" : "lsp.exec: Blocked";
     top.appendChild(lspBadge);
 
+    const breaker = s.circuit_breaker || { status: "healthy", tripped: false, cooldown_remaining_ms: 0 };
+    const breakerTripped = Boolean(breaker.tripped);
+    const breakerBadge = document.createElement("span");
+    breakerBadge.className = breakerTripped ? "badge badge-rose" : "badge badge-emerald";
+    if (breakerTripped) {
+      const remSec = Math.max(1, Math.ceil((breaker.cooldown_remaining_ms || 0) / 1000));
+      const reasonTxt = breaker.trip_reason || "loop";
+      breakerBadge.textContent = `Breaker: Tripped (${reasonTxt} · ${remSec}s)`;
+      if (breaker.replan_hint) breakerBadge.title = breaker.replan_hint;
+    } else {
+      breakerBadge.textContent = "Breaker: Healthy";
+    }
+    top.appendChild(breakerBadge);
+
     const sub = document.createElement("span");
     sub.className = "muted xs";
     const agent = s.agent_id || "-";
@@ -627,7 +641,26 @@ function renderWsSessions(sessions) {
       }
     });
 
-    actions.append(delegateBtn, ticketDelegateBtn, lspDelegateBtn, renameForm);
+    const resetBreakerBtn = document.createElement("button");
+    resetBreakerBtn.type = "button";
+    resetBreakerBtn.className = breakerTripped ? "btn btn-danger-soft btn-sm" : "btn btn-secondary btn-sm";
+    resetBreakerBtn.textContent = "Reset Breaker";
+    resetBreakerBtn.addEventListener("click", async () => {
+      if (!currentWs) return;
+      const res = await api.post(
+        `/api/v1/workspaces/${currentWs.id}/sessions/${encodeURIComponent(s.session_id)}/reset-breaker`,
+        {},
+        api.csrf
+      );
+      if (res.ok) {
+        toast(`Reset circuit breaker for session ${s.alias || s.session_id}`, true);
+        await loadWsSessions();
+      } else {
+        toast(errMsg(res.data, "Failed to reset session circuit breaker"), false);
+      }
+    });
+
+    actions.append(delegateBtn, ticketDelegateBtn, lspDelegateBtn, resetBreakerBtn, renameForm);
     li.append(main, actions);
     list.appendChild(li);
   }
@@ -1469,6 +1502,13 @@ function startLiveStream() {
   liveSource.addEventListener("workspace.session_updated", (e) => {
     handleSseEvent("workspace.session_updated", e, (ev) => {
       refreshWorkspaces();
+      if (currentWs && ev.workspace_id === currentWs.id) {
+        loadWsSessions();
+      }
+    });
+  });
+  liveSource.addEventListener("session.circuit_tripped", (e) => {
+    handleSseEvent("session.circuit_tripped", e, (ev) => {
       if (currentWs && ev.workspace_id === currentWs.id) {
         loadWsSessions();
       }
