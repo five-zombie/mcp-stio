@@ -35,6 +35,46 @@ MCP Studio is built for **structured, specification-driven execution**. It expec
 
 ---
 
+## Supported Languages, Capabilities & Operational Limits
+
+### Programming Languages Matrix
+
+MCP Studio ships with **7 built-in `tree-sitter` grammars** compiled directly into the single binary (`mcp-studio-ast-engine`), plus optional `knl-view` graph tracing, optional stdio LSP sidecar delegation (`symbol_source = "lsp"` or `"auto"`), and structured compiler/linter checkers in `ticket.check`:
+
+| Language | File Extensions | Built-in `tree-sitter` AST (`symbol.*` & `public_contract_hash`) | Commit Syntax Preflight | `ticket.check` Compiler / Linter | Default LSP Sidecar Discovery (`symbol_source = "lsp"` / `"auto"`) |
+| --- | --- | --- | --- | --- | --- |
+| **Rust** | `.rs` | Full (`fn`, `struct`, `enum`, `trait`, `mod`, `impl` methods, `use` references) | `tree-sitter-rust` (`0.24`) | `cargo check --message-format=json` | `rust-analyzer` |
+| **TypeScript** | `.ts`, `.mts`, `.cts` | Full (functions, classes/methods, interfaces, types, enums, namespaces, imports/re-exports) | `tree-sitter-typescript` (`0.23`) | `tsc --noEmit` | `typescript-language-server --stdio` |
+| **TSX (React)** | `.tsx` | Full (TS symbols + JSX element/component references) | `tree-sitter-typescript` TSX (`0.23`) | `tsc --noEmit` | `typescript-language-server --stdio` |
+| **JavaScript** | `.js`, `.jsx`, `.mjs`, `.cjs` | Full (functions, classes/methods, arrow bindings, imports/exports) | `tree-sitter-javascript` (`0.25`) | `tsc --noEmit` (when `tsconfig.json` is present) | `typescript-language-server --stdio` |
+| **Python** | `.py`, `.pyi` | Full (`def` / `async def`, nested `class` methods, `import` / `from ... import`) | `tree-sitter-python` (`0.25`) | `ruff check --output-format=json` | `pyright-langserver --stdio` / `pylsp` |
+| **Go** | `.go` | Full (`func`, methods, `struct`, `interface`, grouped `import`, cross-package symbol mapping) | `tree-sitter-go` (`0.25`) + automatic `gofmt -e` fallback (`3s` timeout) | `go build ./...` + `go vet ./...` (including import-cycle detection) + optional `go test ./...` | `gopls` |
+| **GDScript (Godot 4)** | `.gd` | Full (`func`, `class`, `class_name`, `signal`, `enum`, `preload` imports) | `tree-sitter-gdscript` (`6.1`) | Via registered Workspace Command (`cmd.exec`) | `godot` / `gdtoolkit` (if configured) |
+| **Other Text / Config / Markup** | `.md`, `.json`, `.toml`, `.yaml`, `.sql`, `.html`, `.css`, `.sh`, etc. | Not parsed as AST symbols (use `file.read`, `code.grep`, `buffer.patch`) | Non-empty & valid UTF-8 check | Via registered Workspace Command (`cmd.exec`) | — |
+
+> **Note on AST-Scoped Edits:** `symbol.replace`, `symbol.insert`, `symbol.rename`, `symbol.delete`, and `symbol.transform` operate on files supported by the 7 built-in grammars above. All other UTF-8 text files can still be edited atomically with eager ticket locks via `buffer.open` → `buffer.patch` → `buffer.commit`.
+
+### Built-in Guardrails, Quotas & Operational Limits
+
+To prevent context bloat, runaway processes, memory exhaustion, and multi-agent collisions, MCP Studio enforces the following hard and configurable limits:
+
+| Category | Limit / Constraint | Default | Notes / Configuration |
+| --- | --- | --- | --- |
+| **Transport** | HTTP/streamable & HTTP+SSE only | — | `stdio` transport is unsupported; single-user web dashboard + multi-port workspace listeners |
+| **Inbound HTTP Payload** | Max request body size | `1 MiB` (`1,048,576` B) | Configurable via `MCP_STUDIO_MAX_BODY_BYTES` |
+| **Tool Exposure (`tools/list`)** | Grouped vs. Flat mode | `grouped` (**12** built-in tools) | 10 domain `group.*` facades + `batch.exec` + `tools.schema` (+ optional `group.upstream`); switchable to `flat` per workspace |
+| **Tool Output & Symbol Budget** | Max response / symbol payload | `32,768` chars / `8,192` B | Configurable via `--max-tool-answer-chars` & `--symbol-info-budget`; `file.read` supports `range` & `chunk` paging |
+| **Batch Execution (`batch.exec`)** | Max steps & `for_each` fan-out | `16` steps / `64` items | Sequential execution with `$step.<id>` piping; nested `batch.exec` or `group.*` steps are rejected |
+| **Virtual Buffer & RAM Governor** | Buffer lease TTL & RAM ceiling | `10 min` TTL (`30 min` max) / `75%` soft, `80%` hard RAM | Auto-renews on active tool calls; `256 MiB` default buffer budget with SSD delta-journal reload (`MIN_SQLITE_CACHE_KB = 2 MiB`) |
+| **Claim Window & Grace Hold** | Ticket claim lease & extension | `1x` extend (`+10 min` max) | Paused automatically while `buffer.commit`, `ticket.check`, or `job.wait` is in flight |
+| **Worker Emergency Requests** | Active emergency cap & review window | `5` active / session · `3 min` review | Auto-escalates to `emergency` after 3 minutes unless paused via `ticket.review_request` (`under_review`) |
+| **LSP Sidecar Pool** | Concurrent warm LSP processes & timeout | `4` sessions · `2.5s` RPC timeout (`120s` idle TTL) | Requires `symbol_source = "lsp"` (or `"auto"`) plus per-session **Delegate LSP** (`lsp_exec`) in Dashboard |
+| **Background Jobs (`job.start`)** | Command execution & log paging | Default-deny binary policy · `32 KiB` log page | Requires `tools:job` + `cmd:<program>` scope; interactive shells/interpreters (`sh`, `bash`, `python`, `node`, etc.) are blocked |
+| **Workspace Quotas** | Rate, CPU time, buffer, index & token caps | Unlimited (`0`) by default | Configurable per workspace (`max_tool_calls_per_minute`, `max_execution_ms_per_hour`, `max_buffer_bytes`, `max_index_symbols`, `max_daily_tokens`) |
+| **Security & Filesystem** | Path, symlink, SSRF & session isolation | Strict deny-by-default | Mutations restricted to `--trusted-dir`; symlinks escaping root and private/metadata IPs (SSRF) are blocked |
+
+---
+
 ## How to Run
 
 ### Option A — Download, Verify SHA-256 & Install from GitHub Releases
