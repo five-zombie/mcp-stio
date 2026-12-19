@@ -9,7 +9,7 @@ use std::path::Path;
 
 use rusqlite::Connection;
 
-pub const SCHEMA_EPOCH: &str = "v1-clean-2";
+pub const SCHEMA_EPOCH: &str = "v1-clean-7";
 
 /// Default SQLite page cache budget in KiB (`8 MiB`, negative PRAGMA value).
 pub const DEFAULT_SQLITE_CACHE_KB: i64 = 8_192;
@@ -17,158 +17,393 @@ pub const DEFAULT_SQLITE_CACHE_KB: i64 = 8_192;
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
-        name: "accounts_and_secrets",
-        sql: include_str!("migrations/0001_accounts_and_secrets.sql"),
+        name: "app_meta",
+        sql: include_str!("migrations/0001_app_meta.sql"),
     },
     Migration {
         version: 2,
-        name: "workspaces_and_ingress",
-        sql: include_str!("migrations/0002_workspaces_and_ingress.sql"),
+        name: "users",
+        sql: include_str!("migrations/0002_users.sql"),
     },
     Migration {
         version: 3,
-        name: "tasks_plans_and_editor",
-        sql: include_str!("migrations/0003_tasks_plans_and_editor.sql"),
+        name: "sessions",
+        sql: include_str!("migrations/0003_sessions.sql"),
     },
     Migration {
         version: 4,
-        name: "symbol_index",
-        sql: include_str!("migrations/0004_symbol_index.sql"),
+        name: "mfa_recovery_codes",
+        sql: include_str!("migrations/0004_mfa_recovery_codes.sql"),
     },
     Migration {
         version: 5,
-        name: "totp_mfa",
-        sql: include_str!("migrations/0005_totp_mfa.sql"),
+        name: "dashboard_oauth_config",
+        sql: include_str!("migrations/0005_dashboard_oauth_config.sql"),
     },
     Migration {
         version: 6,
-        name: "policy_dsl_and_ingress",
-        sql: include_str!("migrations/0006_policy_dsl_and_ingress.sql"),
+        name: "oauth_identities",
+        sql: include_str!("migrations/0006_oauth_identities.sql"),
     },
     Migration {
         version: 7,
-        name: "quotas_and_token_analytics",
-        sql: include_str!("migrations/0007_quotas_and_token_analytics.sql"),
+        name: "oauth_remembered_consents",
+        sql: include_str!("migrations/0007_oauth_remembered_consents.sql"),
     },
     Migration {
         version: 8,
-        name: "webhooks",
-        sql: include_str!("migrations/0008_webhooks.sql"),
+        name: "oauth_single_session_grants",
+        sql: include_str!("migrations/0008_oauth_single_session_grants.sql"),
     },
     Migration {
         version: 9,
-        name: "workspace_domains",
-        sql: include_str!("migrations/0009_workspace_domains.sql"),
+        name: "user_profile",
+        sql: include_str!("migrations/0009_user_profile.sql"),
     },
     Migration {
         version: 10,
-        name: "durable_queue_and_memory",
-        sql: include_str!("migrations/0010_durable_queue_and_memory.sql"),
+        name: "user_profile_state",
+        sql: include_str!("migrations/0010_user_profile_state.sql"),
     },
     Migration {
         version: 11,
-        name: "user_profile",
-        sql: include_str!("migrations/0011_user_profile.sql"),
+        name: "secrets",
+        sql: include_str!("migrations/0011_secrets.sql"),
     },
     Migration {
         version: 12,
-        name: "workspace_auth_methods",
-        sql: include_str!("migrations/0012_workspace_auth_methods.sql"),
+        name: "audit_log",
+        sql: include_str!("migrations/0012_audit_log.sql"),
     },
     Migration {
         version: 13,
-        name: "standalone_proxy_hub",
-        sql: include_str!("migrations/0013_standalone_proxy_hub.sql"),
+        name: "agent_support_config",
+        sql: include_str!("migrations/0013_agent_support_config.sql"),
     },
     Migration {
         version: 14,
-        name: "proxy_oauth_provider",
-        sql: include_str!("migrations/0014_proxy_oauth_provider.sql"),
+        name: "cloudflare_global_settings",
+        sql: include_str!("migrations/0014_cloudflare_global_settings.sql"),
     },
     Migration {
         version: 15,
-        name: "edit_provenance",
-        sql: include_str!("migrations/0015_edit_provenance.sql"),
+        name: "cloudflare_remote_tunnel_config",
+        sql: include_str!("migrations/0015_cloudflare_remote_tunnel_config.sql"),
     },
     Migration {
         version: 16,
-        name: "oauth_expiry_and_rt_grace",
-        sql: include_str!("migrations/0016_oauth_expiry_and_rt_grace.sql"),
+        name: "workspaces",
+        sql: include_str!("migrations/0016_workspaces.sql"),
     },
     Migration {
         version: 17,
-        name: "workspace_profiling_skip",
-        sql: include_str!("migrations/0017_workspace_profiling_skip.sql"),
+        name: "workspace_http_policy",
+        sql: include_str!("migrations/0017_workspace_http_policy.sql"),
     },
     Migration {
         version: 18,
-        name: "user_profile_skip",
-        sql: include_str!("migrations/0018_user_profile_skip.sql"),
+        name: "workspace_runtime",
+        sql: include_str!("migrations/0018_workspace_runtime.sql"),
     },
     Migration {
         version: 19,
-        name: "workspace_knowledge_dir",
-        sql: include_str!("migrations/0019_workspace_knowledge_dir.sql"),
+        name: "workspace_auth_methods",
+        sql: include_str!("migrations/0019_workspace_auth_methods.sql"),
     },
     Migration {
         version: 20,
-        name: "workspace_commands",
-        sql: include_str!("migrations/0020_workspace_commands.sql"),
+        name: "workspace_audit_state",
+        sql: include_str!("migrations/0020_workspace_audit_state.sql"),
     },
     Migration {
         version: 21,
-        name: "oauth_single_session_and_remember",
-        sql: include_str!("migrations/0021_oauth_single_session_and_remember.sql"),
+        name: "workspace_quotas",
+        sql: include_str!("migrations/0021_workspace_quotas.sql"),
     },
     Migration {
         version: 22,
-        name: "oauth_single_session_grants",
-        sql: include_str!("migrations/0022_oauth_single_session_grants.sql"),
+        name: "workspace_capability_policy",
+        sql: include_str!("migrations/0022_workspace_capability_policy.sql"),
     },
     Migration {
         version: 23,
-        name: "cloudflare_remote_tunnel",
-        sql: include_str!("migrations/0023_cloudflare_remote_tunnel.sql"),
+        name: "operations",
+        sql: include_str!("migrations/0023_operations.sql"),
     },
     Migration {
         version: 24,
-        name: "cloudflare_global_settings",
-        sql: include_str!("migrations/0024_cloudflare_global_settings.sql"),
+        name: "tunnel_config",
+        sql: include_str!("migrations/0024_tunnel_config.sql"),
     },
     Migration {
         version: 25,
-        name: "ticket_verification_gates",
-        sql: include_str!("migrations/0025_ticket_verification_gates.sql"),
+        name: "tunnel_runtime",
+        sql: include_str!("migrations/0025_tunnel_runtime.sql"),
     },
     Migration {
         version: 26,
-        name: "audit_deferral",
-        sql: include_str!("migrations/0026_audit_deferral.sql"),
+        name: "workspace_domains",
+        sql: include_str!("migrations/0026_workspace_domains.sql"),
     },
     Migration {
         version: 27,
-        name: "ticket_under_review_and_claim_hold",
-        sql: include_str!("migrations/0027_ticket_under_review_and_claim_hold.sql"),
+        name: "domain_history",
+        sql: include_str!("migrations/0027_domain_history.sql"),
     },
     Migration {
         version: 28,
-        name: "agent_support_config",
-        sql: include_str!("migrations/0028_agent_support_config.sql"),
+        name: "upstream_connections",
+        sql: include_str!("migrations/0028_upstream_connections.sql"),
     },
     Migration {
         version: 29,
-        name: "proxy_hub_mcp_mode",
-        sql: include_str!("migrations/0029_proxy_hub_mcp_mode.sql"),
+        name: "upstream_runtime",
+        sql: include_str!("migrations/0029_upstream_runtime.sql"),
     },
     Migration {
         version: 30,
-        name: "workspace_tool_list_mode",
-        sql: include_str!("migrations/0030_workspace_tool_list_mode.sql"),
+        name: "api_tokens",
+        sql: include_str!("migrations/0030_api_tokens.sql"),
     },
     Migration {
         version: 31,
+        name: "workspace_oauth_config",
+        sql: include_str!("migrations/0031_workspace_oauth_config.sql"),
+    },
+    Migration {
+        version: 32,
+        name: "oauth_dynamic_clients",
+        sql: include_str!("migrations/0032_oauth_dynamic_clients.sql"),
+    },
+    Migration {
+        version: 33,
+        name: "oauth_auth_codes",
+        sql: include_str!("migrations/0033_oauth_auth_codes.sql"),
+    },
+    Migration {
+        version: 34,
+        name: "oauth_refresh_tokens",
+        sql: include_str!("migrations/0034_oauth_refresh_tokens.sql"),
+    },
+    Migration {
+        version: 35,
+        name: "mcp_sessions",
+        sql: include_str!("migrations/0035_mcp_sessions.sql"),
+    },
+    Migration {
+        version: 36,
+        name: "mcp_session_delegations",
+        sql: include_str!("migrations/0036_mcp_session_delegations.sql"),
+    },
+    Migration {
+        version: 37,
+        name: "session_model_manifests",
+        sql: include_str!("migrations/0037_session_model_manifests.sql"),
+    },
+    Migration {
+        version: 38,
+        name: "session_capability_profiles",
+        sql: include_str!("migrations/0038_session_capability_profiles.sql"),
+    },
+    Migration {
+        version: 39,
+        name: "session_knowledge_reads",
+        sql: include_str!("migrations/0039_session_knowledge_reads.sql"),
+    },
+    Migration {
+        version: 40,
+        name: "workspace_commands",
+        sql: include_str!("migrations/0040_workspace_commands.sql"),
+    },
+    Migration {
+        version: 41,
+        name: "plans",
+        sql: include_str!("migrations/0041_plans.sql"),
+    },
+    Migration {
+        version: 42,
+        name: "tickets",
+        sql: include_str!("migrations/0042_tickets.sql"),
+    },
+    Migration {
+        version: 43,
+        name: "ticket_dependencies",
+        sql: include_str!("migrations/0043_ticket_dependencies.sql"),
+    },
+    Migration {
+        version: 44,
+        name: "ticket_locks",
+        sql: include_str!("migrations/0044_ticket_locks.sql"),
+    },
+    Migration {
+        version: 45,
+        name: "ticket_contracts",
+        sql: include_str!("migrations/0045_ticket_contracts.sql"),
+    },
+    Migration {
+        version: 46,
+        name: "ticket_refs",
+        sql: include_str!("migrations/0046_ticket_refs.sql"),
+    },
+    Migration {
+        version: 47,
+        name: "ticket_reads",
+        sql: include_str!("migrations/0047_ticket_reads.sql"),
+    },
+    Migration {
+        version: 48,
+        name: "ticket_notices",
+        sql: include_str!("migrations/0048_ticket_notices.sql"),
+    },
+    Migration {
+        version: 49,
+        name: "ticket_notes",
+        sql: include_str!("migrations/0049_ticket_notes.sql"),
+    },
+    Migration {
+        version: 50,
+        name: "ticket_command_verifications",
+        sql: include_str!("migrations/0050_ticket_command_verifications.sql"),
+    },
+    Migration {
+        version: 51,
+        name: "tool_calls",
+        sql: include_str!("migrations/0051_tool_calls.sql"),
+    },
+    Migration {
+        version: 52,
+        name: "metrics_rollup",
+        sql: include_str!("migrations/0052_metrics_rollup.sql"),
+    },
+    Migration {
+        version: 53,
+        name: "agent_token_usage",
+        sql: include_str!("migrations/0053_agent_token_usage.sql"),
+    },
+    Migration {
+        version: 54,
+        name: "edit_provenance",
+        sql: include_str!("migrations/0054_edit_provenance.sql"),
+    },
+    Migration {
+        version: 55,
+        name: "workspace_symbols",
+        sql: include_str!("migrations/0055_workspace_symbols.sql"),
+    },
+    Migration {
+        version: 56,
+        name: "workspace_symbol_refs",
+        sql: include_str!("migrations/0056_workspace_symbol_refs.sql"),
+    },
+    Migration {
+        version: 57,
+        name: "workspace_symbol_index_files",
+        sql: include_str!("migrations/0057_workspace_symbol_index_files.sql"),
+    },
+    Migration {
+        version: 58,
+        name: "durable_queue_jobs",
+        sql: include_str!("migrations/0058_durable_queue_jobs.sql"),
+    },
+    Migration {
+        version: 59,
+        name: "project_memories",
+        sql: include_str!("migrations/0059_project_memories.sql"),
+    },
+    Migration {
+        version: 60,
+        name: "memory_onboarding",
+        sql: include_str!("migrations/0060_memory_onboarding.sql"),
+    },
+    Migration {
+        version: 61,
+        name: "webhooks",
+        sql: include_str!("migrations/0061_webhooks.sql"),
+    },
+    Migration {
+        version: 62,
         name: "workspace_contract_subscriptions",
-        sql: include_str!("migrations/0031_workspace_contract_subscriptions.sql"),
+        sql: include_str!("migrations/0062_workspace_contract_subscriptions.sql"),
+    },
+    Migration {
+        version: 63,
+        name: "workspace_contract_events",
+        sql: include_str!("migrations/0063_workspace_contract_events.sql"),
+    },
+    Migration {
+        version: 64,
+        name: "proxy_instances",
+        sql: include_str!("migrations/0064_proxy_instances.sql"),
+    },
+    Migration {
+        version: 65,
+        name: "proxy_auth_methods",
+        sql: include_str!("migrations/0065_proxy_auth_methods.sql"),
+    },
+    Migration {
+        version: 66,
+        name: "proxy_api_tokens",
+        sql: include_str!("migrations/0066_proxy_api_tokens.sql"),
+    },
+    Migration {
+        version: 67,
+        name: "proxy_oauth_config",
+        sql: include_str!("migrations/0067_proxy_oauth_config.sql"),
+    },
+    Migration {
+        version: 68,
+        name: "proxy_oauth_dynamic_clients",
+        sql: include_str!("migrations/0068_proxy_oauth_dynamic_clients.sql"),
+    },
+    Migration {
+        version: 69,
+        name: "proxy_oauth_auth_codes",
+        sql: include_str!("migrations/0069_proxy_oauth_auth_codes.sql"),
+    },
+    Migration {
+        version: 70,
+        name: "proxy_oauth_refresh_tokens",
+        sql: include_str!("migrations/0070_proxy_oauth_refresh_tokens.sql"),
+    },
+    Migration {
+        version: 71,
+        name: "proxy_tunnels",
+        sql: include_str!("migrations/0071_proxy_tunnels.sql"),
+    },
+    Migration {
+        version: 72,
+        name: "proxy_runtime",
+        sql: include_str!("migrations/0072_proxy_runtime.sql"),
+    },
+    Migration {
+        version: 73,
+        name: "model_reputation",
+        sql: include_str!("migrations/0073_model_reputation.sql"),
+    },
+    Migration {
+        version: 74,
+        name: "model_effort_catalog",
+        sql: include_str!("migrations/0074_model_effort_catalog.sql"),
+    },
+    Migration {
+        version: 75,
+        name: "disputes",
+        sql: include_str!("migrations/0075_disputes.sql"),
+    },
+    Migration {
+        version: 76,
+        name: "dispute_votes",
+        sql: include_str!("migrations/0076_dispute_votes.sql"),
+    },
+    Migration {
+        version: 77,
+        name: "capability_probes",
+        sql: include_str!("migrations/0077_capability_probes.sql"),
+    },
+    Migration {
+        version: 78,
+        name: "session_probe_results",
+        sql: include_str!("migrations/0078_session_probe_results.sql"),
     },
 ];
 
@@ -1042,8 +1277,640 @@ mod tests {
         let err = migrate(&db, &db_path, &backup_dir, 20).unwrap_err();
         assert!(matches!(err, DbError::LegacySchemaEpoch(_)));
         let msg = err.to_string();
-        assert!(msg.contains("v1-clean-2"), "{msg}");
+        assert!(msg.contains("v1-clean-7"), "{msg}");
         assert!(msg.contains("--reset-dev-db"), "{msg}");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn f37_rejects_v1_clean_2_epoch_and_verifies_capability_schema() {
+        let dir = temp_dir("f37_schema");
+        let old_db_path = dir.join("old_v1_clean_2.db");
+        let backup_dir = dir.join("backups");
+
+        // Reject previous v1-clean-2 epoch cleanly with reset guidance.
+        let old_db = Db::open(&old_db_path).unwrap();
+        old_db
+            .exec(
+                "CREATE TABLE schema_migrations (
+                     version     INTEGER PRIMARY KEY,
+                     name        TEXT NOT NULL,
+                     applied_at  INTEGER NOT NULL
+                 );
+                 CREATE TABLE app_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO app_meta (key, value) VALUES ('schema_epoch', 'v1-clean-2');
+                 INSERT INTO schema_migrations (version, name, applied_at) VALUES (31, 'workspace_contract_subscriptions', 1);",
+            )
+            .unwrap();
+        let err = migrate(&old_db, &old_db_path, &backup_dir, 20).unwrap_err();
+        assert!(matches!(err, DbError::LegacySchemaEpoch(_)));
+        let msg = err.to_string();
+        assert!(msg.contains("v1-clean-7"), "{msg}");
+        assert!(msg.contains("--reset-dev-db"), "{msg}");
+
+        // Fresh DB applies all single-table migrations cleanly.
+        let db_path = dir.join("fresh.db");
+        let db = Db::open(&db_path).unwrap();
+        let expected_tables = MIGRATIONS.len() as u32;
+        let rep = migrate(&db, &db_path, &backup_dir, 100).unwrap();
+        assert_eq!(rep.applied, expected_tables);
+        assert_eq!(rep.to_version, expected_tables);
+        assert_eq!(
+            db.query_str("SELECT value FROM app_meta WHERE key = 'schema_epoch';")
+                .unwrap()
+                .as_deref(),
+            Some(SCHEMA_EPOCH)
+        );
+
+        let table_count = db
+            .query_int(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> 'schema_migrations';",
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(table_count, i64::from(expected_tables));
+
+        // Insert workspace + legacy-shaped ticket (omitting all 7 F37 columns) to verify defaults.
+        db.exec(
+            "INSERT INTO workspaces (id, slug, title, project_dir, mcp_name, mcp_version, auth_mode, created_at, updated_at)
+             VALUES ('ws-1', 'ws-1', 'WS 1', '/tmp/ws1', 'ws-1', '0.1.0', 'bearer', 1, 1);
+             INSERT INTO tickets (id, workspace_id, title, state, created_at, updated_at)
+             VALUES ('t-1', 'ws-1', 'Legacy ticket', 'open', 1, 1);",
+        )
+        .unwrap();
+
+        let defaults = db
+            .conn
+            .query_row(
+                "SELECT effort_estimate, min_context, min_reasoning, provider_policy,
+                        expertise_refs_json, env_requirements_json, completion_proof
+                 FROM tickets WHERE workspace_id = 'ws-1' AND id = 't-1';",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            defaults,
+            (
+                "xs".to_string(),
+                0,
+                "low".to_string(),
+                "any".to_string(),
+                "[]".to_string(),
+                "[]".to_string(),
+                "".to_string(),
+            )
+        );
+
+        // CHECK constraints reject invalid enums / negative values.
+        assert!(
+            db.exec(
+                "INSERT INTO tickets (id, workspace_id, title, state, effort_estimate, created_at, updated_at)
+                 VALUES ('t-bad', 'ws-1', 'Bad', 'open', 'xl', 1, 1);",
+            )
+            .is_err()
+        );
+        assert!(
+            db.exec(
+                "INSERT INTO tickets (id, workspace_id, title, state, min_context, created_at, updated_at)
+                 VALUES ('t-bad2', 'ws-1', 'Bad', 'open', -1, 1, 1);",
+            )
+            .is_err()
+        );
+        assert!(
+            db.exec(
+                "INSERT INTO session_model_manifests (workspace_id, session_key, model_entry_key, model_name, provider, family, effort, updated_at)
+                 VALUES ('ws-1', 's-1', 'k-1', 'm', 'p', 'f', 'turbo', 1);",
+            )
+            .is_err()
+        );
+        assert!(
+            db.exec(
+                "INSERT INTO workspace_capability_policy (workspace_id, xs_claim_window_ms, updated_at)
+                 VALUES ('ws-1', 0, 1);",
+            )
+            .is_err()
+        );
+
+        // Populate all 4 new F37 tables and verify ON DELETE CASCADE when workspace is removed.
+        db.exec(
+            "INSERT INTO workspace_capability_policy (workspace_id, updated_at) VALUES ('ws-1', 1);
+             INSERT INTO session_model_manifests (workspace_id, session_key, model_entry_key, model_name, provider, family, effort, updated_at)
+               VALUES ('ws-1', 's-1', 'google/gemini@medium', 'neon', 'google', 'gemini', 'medium', 1);
+             INSERT INTO session_capability_profiles (workspace_id, session_key, updated_at)
+               VALUES ('ws-1', 's-1', 1);
+             INSERT INTO session_knowledge_reads (workspace_id, session_key, path, read_at)
+               VALUES ('ws-1', 's-1', 'docs/architecture.md', 1);
+             DELETE FROM workspaces WHERE id = 'ws-1';",
+        )
+        .unwrap();
+
+        for tbl in [
+            "workspace_capability_policy",
+            "session_model_manifests",
+            "session_capability_profiles",
+            "session_knowledge_reads",
+            "tickets",
+        ] {
+            let cnt = db
+                .query_int(&format!("SELECT COUNT(*) FROM {tbl};"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(cnt, 0, "expected {tbl} to cascade delete");
+        }
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn f38_t38_1_rejects_v1_clean_3_and_verifies_reputation_and_provenance_schema() {
+        let dir = temp_dir("f38_t38_1_schema");
+        let old_db_path = dir.join("old_v1_clean_3.db");
+        let backup_dir = dir.join("backups");
+
+        // Reject previous v1-clean-3 epoch with reset guidance.
+        let old_db = Db::open(&old_db_path).unwrap();
+        old_db
+            .exec(
+                "CREATE TABLE schema_migrations (
+                     version     INTEGER PRIMARY KEY,
+                     name        TEXT NOT NULL,
+                     applied_at  INTEGER NOT NULL
+                 );
+                 CREATE TABLE app_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO app_meta (key, value) VALUES ('schema_epoch', 'v1-clean-3');
+                 INSERT INTO schema_migrations (version, name, applied_at) VALUES (72, 'proxy_runtime', 1);",
+            )
+            .unwrap();
+        let err = migrate(&old_db, &old_db_path, &backup_dir, 20).unwrap_err();
+        assert!(matches!(err, DbError::LegacySchemaEpoch(_)));
+        let msg = err.to_string();
+        assert!(msg.contains("v1-clean-7"), "{msg}");
+        assert!(msg.contains("--reset-dev-db"), "{msg}");
+
+        // Reject previous v1-clean-4 epoch with reset guidance.
+        let old4_path = dir.join("old_v1_clean_4.db");
+        let old4_db = Db::open(&old4_path).unwrap();
+        old4_db
+            .exec(
+                "CREATE TABLE schema_migrations (
+                     version     INTEGER PRIMARY KEY,
+                     name        TEXT NOT NULL,
+                     applied_at  INTEGER NOT NULL
+                 );
+                 CREATE TABLE app_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO app_meta (key, value) VALUES ('schema_epoch', 'v1-clean-4');
+                 INSERT INTO schema_migrations (version, name, applied_at) VALUES (74, 'model_effort_catalog', 1);",
+            )
+            .unwrap();
+        let err4 = migrate(&old4_db, &old4_path, &backup_dir, 21).unwrap_err();
+        assert!(matches!(err4, DbError::LegacySchemaEpoch(_)));
+        let msg4 = err4.to_string();
+        assert!(msg4.contains("v1-clean-7"), "{msg4}");
+        assert!(msg4.contains("--reset-dev-db"), "{msg4}");
+
+        // Fresh DB creates all single-table migrations cleanly.
+        let db_path = dir.join("fresh.db");
+        let db = Db::open(&db_path).unwrap();
+        let expected_tables = MIGRATIONS.len() as u32;
+        let rep = migrate(&db, &db_path, &backup_dir, 100).unwrap();
+        assert_eq!(rep.applied, expected_tables);
+        assert_eq!(rep.to_version, expected_tables);
+        assert_eq!(
+            db.query_str("SELECT value FROM app_meta WHERE key = 'schema_epoch';")
+                .unwrap()
+                .as_deref(),
+            Some(SCHEMA_EPOCH)
+        );
+
+        let table_count = db
+            .query_int(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> 'schema_migrations';",
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(table_count, i64::from(expected_tables));
+
+        // Seeded cross-provider catalog rows exist and reject invalid effort / inverted budget ranges.
+        let cat_count = db
+            .query_int("SELECT COUNT(*) FROM model_effort_catalog;")
+            .unwrap()
+            .unwrap();
+        assert!(
+            cat_count >= 35,
+            "expected seeded catalog rows, got {cat_count}"
+        );
+        assert!(
+            db.exec(
+                "INSERT INTO model_effort_catalog (provider, raw_label, normalized_effort)
+                 VALUES ('openai', 'turbo', 'ultra');",
+            )
+            .is_err()
+        );
+        assert!(
+            db.exec(
+                "INSERT INTO model_effort_catalog (provider, raw_label, normalized_effort, budget_min, budget_max)
+                 VALUES ('google', 'bad_range', 'high', 5000, 1000);",
+            )
+            .is_err()
+        );
+
+        // model_reputation, tickets.min_track_record, and workspace_capability_policy reputation cols enforce CHECKs.
+        db.exec(
+            "INSERT INTO workspaces (id, slug, title, project_dir, mcp_name, mcp_version, auth_mode, created_at, updated_at)
+             VALUES ('ws-rep', 'ws-rep', 'WS Rep', '/tmp/wsrep', 'ws-rep', '0.1.0', 'bearer', 1, 1);",
+        )
+        .unwrap();
+        assert!(
+            db.exec(
+                "INSERT INTO tickets (id, workspace_id, title, state, min_track_record, created_at, updated_at)
+                 VALUES ('t-bad-rep', 'ws-rep', 'Bad', 'open', 1.2, 1, 1);",
+            )
+            .is_err()
+        );
+        assert!(
+            db.exec(
+                "INSERT INTO workspace_capability_policy (workspace_id, reputation_decay_days, updated_at)
+                 VALUES ('ws-rep', 0, 1);",
+            )
+            .is_err()
+        );
+        assert!(
+            db.exec(
+                "INSERT INTO workspace_capability_policy (workspace_id, reputation_cold_start_rate, updated_at)
+                 VALUES ('ws-rep', 1.5, 1);",
+            )
+            .is_err()
+        );
+        assert!(
+            db.exec(
+                "INSERT INTO model_reputation (workspace_id, provider, family, version, effort, acceptance_rate, measured_at)
+                 VALUES ('ws-rep', 'google', 'gemini', '4', 'medium', 1.5, 100);",
+            )
+            .is_err()
+        );
+        assert!(
+            db.exec(
+                "INSERT INTO model_reputation (workspace_id, provider, family, version, effort, tickets_completed, measured_at)
+                 VALUES ('ws-rep', 'google', 'gemini', '4', 'turbo', 1, 100);",
+            )
+            .is_err()
+        );
+        assert!(
+            db.exec(
+                "INSERT INTO model_reputation (workspace_id, provider, family, version, effort, disputes_lost, measured_at)
+                 VALUES ('ws-rep', 'google', 'gemini', '4', 'high', -1, 100);",
+            )
+            .is_err()
+        );
+        db.exec(
+            "INSERT INTO model_reputation (workspace_id, provider, family, version, effort, tickets_completed, tickets_rejected, disputes_lost, acceptance_rate, measured_at)
+             VALUES ('ws-rep', 'google', 'gemini', '4', 'medium', 4, 1, 0, 0.8, 100);
+             INSERT INTO edit_provenance (workspace_id, ticket_id, agent_id, mcp_session_id, model_entry_key, path, op, before_hash, after_hash, created_at)
+             VALUES ('ws-rep', 't-1', 'agent-a', 'sess-a', 'google/gemini:4@medium', 'src/lib.rs', 'published', 'h0', 'h1', 100);
+             DELETE FROM workspaces WHERE id = 'ws-rep';",
+        )
+        .unwrap();
+        assert_eq!(
+            db.query_int("SELECT COUNT(*) FROM model_reputation;")
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.query_int("SELECT COUNT(*) FROM edit_provenance;")
+                .unwrap()
+                .unwrap(),
+            0
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn f39_t39_1_rejects_v1_clean_5_and_verifies_disputes_schema() {
+        let dir = temp_dir("f39_t39_1_schema");
+        let old_db_path = dir.join("old_v1_clean_5.db");
+        let backup_dir = dir.join("backups");
+
+        // Reject previous v1-clean-5 epoch cleanly with reset guidance.
+        let old_db = Db::open(&old_db_path).unwrap();
+        old_db
+            .exec(
+                "CREATE TABLE schema_migrations (
+                     version     INTEGER PRIMARY KEY,
+                     name        TEXT NOT NULL,
+                     applied_at  INTEGER NOT NULL
+                 );
+                 CREATE TABLE app_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO app_meta (key, value) VALUES ('schema_epoch', 'v1-clean-5');
+                 INSERT INTO schema_migrations (version, name, applied_at) VALUES (74, 'model_effort_catalog', 1);",
+            )
+            .unwrap();
+        let err = migrate(&old_db, &old_db_path, &backup_dir, 20).unwrap_err();
+        assert!(matches!(err, DbError::LegacySchemaEpoch(_)));
+        let msg = err.to_string();
+        assert!(msg.contains("v1-clean-7"), "{msg}");
+        assert!(msg.contains("--reset-dev-db"), "{msg}");
+
+        // Fresh DB creates all single-table migrations cleanly.
+        let db_path = dir.join("fresh.db");
+        let db = Db::open(&db_path).unwrap();
+        let expected_tables = MIGRATIONS.len() as u32;
+        let rep = migrate(&db, &db_path, &backup_dir, 100).unwrap();
+        assert_eq!(rep.applied, expected_tables);
+        assert_eq!(rep.to_version, expected_tables);
+        assert_eq!(
+            db.query_str("SELECT value FROM app_meta WHERE key = 'schema_epoch';")
+                .unwrap()
+                .as_deref(),
+            Some(SCHEMA_EPOCH)
+        );
+        let table_count = db
+            .query_int(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> 'schema_migrations';",
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(table_count, i64::from(expected_tables));
+
+        // Seed workspace, ticket (verifying active_dispute_id defaults to NULL), and policy defaults.
+        db.exec(
+            "INSERT INTO workspaces (id, slug, title, project_dir, mcp_name, mcp_version, auth_mode, created_at, updated_at)
+             VALUES ('ws-d', 'ws-d', 'WS D', '/tmp/wsd', 'ws-d', '0.1.0', 'bearer', 1, 1);
+             INSERT INTO tickets (id, workspace_id, title, state, created_at, updated_at)
+             VALUES ('t-d1', 'ws-d', 'Disputed ticket', 'open', 1, 1);
+             INSERT INTO workspace_capability_policy (workspace_id, updated_at)
+             VALUES ('ws-d', 1);",
+        )
+        .unwrap();
+        let active_dispute: Option<String> = db
+            .conn
+            .query_row(
+                "SELECT active_dispute_id FROM tickets WHERE id = 't-d1';",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(active_dispute, None);
+        let pol_defaults = db
+            .conn
+            .query_row(
+                "SELECT dispute_voting_window_ms, dispute_quorum_min_voters, disputes_per_wave_cap
+                 FROM workspace_capability_policy WHERE workspace_id = 'ws-d';",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(pol_defaults, (86_400_000, 3, 5));
+
+        // CHECK constraints on workspace_capability_policy dispute columns.
+        assert!(
+            db.exec(
+                "UPDATE workspace_capability_policy SET dispute_voting_window_ms = 0 WHERE workspace_id = 'ws-d';",
+            )
+            .is_err()
+        );
+        assert!(
+            db.exec(
+                "UPDATE workspace_capability_policy SET dispute_quorum_min_voters = 0 WHERE workspace_id = 'ws-d';",
+            )
+            .is_err()
+        );
+        assert!(
+            db.exec(
+                "UPDATE workspace_capability_policy SET disputes_per_wave_cap = 0 WHERE workspace_id = 'ws-d';",
+            )
+            .is_err()
+        );
+
+        // CHECK constraints on disputes table.
+        assert!(
+            db.exec(
+                "INSERT INTO disputes (id, workspace_id, subject_ticket_id, opened_by_session_id, scope_kind, created_at)
+                 VALUES ('d-bad-scope', 'ws-d', 't-d1', 's-1', 'architecture_taste', 1);",
+            )
+            .is_err()
+        );
+        assert!(
+            db.exec(
+                "INSERT INTO disputes (id, workspace_id, subject_ticket_id, opened_by_session_id, scope_kind, state, final, created_at)
+                 VALUES ('d-bad-final', 'ws-d', 't-d1', 's-1', 'test_result', 'voting', 1, 1);",
+            )
+            .is_err()
+        );
+        assert!(
+            db.exec(
+                "INSERT INTO disputes (id, workspace_id, subject_ticket_id, opened_by_session_id, scope_kind, state, created_at)
+                 VALUES ('d-bad-res', 'ws-d', 't-d1', 's-1', 'test_result', 'resolved', 1);",
+            )
+            .is_err()
+        );
+
+        // disagree_and_commit with final=0 may be reopened; finalized same issue_fingerprint is rejected by partial UNIQUE index.
+        db.exec(
+            "INSERT INTO disputes (id, workspace_id, subject_ticket_id, opened_by_session_id, scope_kind, wave_key, issue_fingerprint, state, resolution, final, created_at, resolved_at)
+             VALUES ('d-dac', 'ws-d', 't-d1', 's-lead', 'spec_compliance', 'wave-1', 'fp-abc', 'resolved', 'disagree_and_commit', 0, 1, 2);
+             INSERT INTO disputes (id, workspace_id, subject_ticket_id, opened_by_session_id, scope_kind, wave_key, issue_fingerprint, state, resolution, final, created_at, resolved_at)
+             VALUES ('d-final-1', 'ws-d', 't-d1', 's-lead', 'spec_compliance', 'wave-1', 'fp-abc', 'resolved', 'reject', 1, 3, 4);",
+        )
+        .unwrap();
+        assert!(
+            db.exec(
+                "INSERT INTO disputes (id, workspace_id, subject_ticket_id, opened_by_session_id, scope_kind, wave_key, issue_fingerprint, state, resolution, final, created_at, resolved_at)
+                 VALUES ('d-final-dup', 'ws-d', 't-d1', 's-lead2', 'spec_compliance', 'wave-1', 'fp-abc', 'resolved', 'approve', 1, 5, 6);",
+            )
+            .is_err()
+        );
+
+        // dispute_votes enforces CHECKs and UNIQUE (dispute_id, session_key).
+        assert!(
+            db.exec(
+                "INSERT INTO dispute_votes (id, workspace_id, dispute_id, session_key, voter_role, vote, created_at)
+                 VALUES ('v-bad-role', 'ws-d', 'd-dac', 's-w1', 'admin', 'up', 1);",
+            )
+            .is_err()
+        );
+        assert!(
+            db.exec(
+                "INSERT INTO dispute_votes (id, workspace_id, dispute_id, session_key, voter_role, vote, computed_weight, created_at)
+                 VALUES ('v-bad-wt', 'ws-d', 'd-dac', 's-w1', 'worker', 'up', -0.5, 1);",
+            )
+            .is_err()
+        );
+        db.exec(
+            "INSERT INTO dispute_votes (id, workspace_id, dispute_id, session_key, voter_role, vote, rationale, verified_evidence_count, computed_weight, created_at)
+             VALUES ('v-1', 'ws-d', 'd-dac', 's-w1', 'worker', 'up', 'test log line 42', 1, 0.8, 10);",
+        )
+        .unwrap();
+        assert!(
+            db.exec(
+                "INSERT INTO dispute_votes (id, workspace_id, dispute_id, session_key, voter_role, vote, created_at)
+                 VALUES ('v-dup', 'ws-d', 'd-dac', 's-w1', 'lead', 'down', 11);",
+            )
+            .is_err()
+        );
+
+        // Deleting workspace cascades through tickets -> disputes -> dispute_votes.
+        db.exec("DELETE FROM workspaces WHERE id = 'ws-d';")
+            .unwrap();
+        for tbl in [
+            "dispute_votes",
+            "disputes",
+            "tickets",
+            "workspace_capability_policy",
+        ] {
+            let cnt = db
+                .query_int(&format!("SELECT COUNT(*) FROM {tbl};"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(cnt, 0, "expected {tbl} to cascade delete");
+        }
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn f40_t40_1_rejects_v1_clean_6_and_verifies_probes_schema() {
+        let dir = temp_dir("f40_t40_1_schema");
+        let old_db_path = dir.join("old_v1_clean_6.db");
+        let backup_dir = dir.join("backups");
+
+        let old_db = Db::open(&old_db_path).unwrap();
+        old_db
+            .exec(
+                "CREATE TABLE schema_migrations (
+                     version     INTEGER PRIMARY KEY,
+                     name        TEXT NOT NULL,
+                     applied_at  INTEGER NOT NULL
+                 );
+                 CREATE TABLE app_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO app_meta (key, value) VALUES ('schema_epoch', 'v1-clean-6');
+                 INSERT INTO schema_migrations (version, name, applied_at) VALUES (76, 'dispute_votes', 1);",
+            )
+            .unwrap();
+        let err = migrate(&old_db, &old_db_path, &backup_dir, 20).unwrap_err();
+        assert!(matches!(err, DbError::LegacySchemaEpoch(_)));
+        let msg = err.to_string();
+        assert!(msg.contains("v1-clean-7"), "{msg}");
+        assert!(msg.contains("--reset-dev-db"), "{msg}");
+
+        let db_path = dir.join("fresh.db");
+        let db = Db::open(&db_path).unwrap();
+        let rep = migrate(&db, &db_path, &backup_dir, 100).unwrap();
+        assert_eq!(rep.applied, 78);
+        assert_eq!(rep.to_version, 78);
+        assert_eq!(
+            db.query_str("SELECT value FROM app_meta WHERE key = 'schema_epoch';")
+                .unwrap()
+                .as_deref(),
+            Some("v1-clean-7")
+        );
+        let table_count = db
+            .query_int(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> 'schema_migrations';",
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(table_count, 78);
+
+        // Seed workspace, command, ticket, probe, and probe result; enforce CHECKs & UNIQUE.
+        db.exec(
+            "INSERT INTO workspaces (id, slug, title, project_dir, mcp_name, mcp_version, auth_mode, created_at, updated_at)
+             VALUES ('ws-p', 'ws-p', 'WS Probe', '/tmp/wsp', 'ws-p', '0.1.0', 'bearer', 1, 1);
+             INSERT INTO workspace_commands (id, workspace_id, alias, command, mode, created_at, updated_at)
+             VALUES ('cmd-p', 'ws-p', 'probe-test', 'echo ok', 'oneshot', 1, 1);
+             INSERT INTO tickets (id, workspace_id, title, state, created_at, updated_at)
+             VALUES ('t-p1', 'ws-p', 'Probe ticket', 'open', 1, 1);",
+        )
+        .unwrap();
+
+        let defaults = db
+            .conn
+            .query_row(
+                "SELECT require_probe, probe_id, claimed_at, completed_at, actual_duration_ms
+                 FROM tickets WHERE id = 't-p1';",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<i64>>(2)?,
+                        r.get::<_, Option<i64>>(3)?,
+                        r.get::<_, Option<i64>>(4)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(defaults, (0, None, None, None, None));
+
+        // CHECK constraints reject negative duration and invalid probe params.
+        assert!(
+            db.exec("UPDATE tickets SET actual_duration_ms = -1 WHERE id = 't-p1';",)
+                .is_err()
+        );
+        assert!(
+            db.exec(
+                "INSERT INTO capability_probes (id, workspace_id, probe_key, command_id, ttl_ms, created_at, updated_at)
+                 VALUES ('p-bad-ttl', 'ws-p', 'bad-ttl', 'cmd-p', 0, 1, 1);",
+            )
+            .is_err()
+        );
+        assert!(
+            db.exec(
+                "INSERT INTO capability_probes (id, workspace_id, probe_key, command_id, reputation_bypass_rate, created_at, updated_at)
+                 VALUES ('p-bad-rate', 'ws-p', 'bad-rate', 'cmd-p', 1.2, 1, 1);",
+            )
+            .is_err()
+        );
+
+        db.exec(
+            "INSERT INTO capability_probes (id, workspace_id, probe_key, command_id, created_at, updated_at)
+             VALUES ('p-1', 'ws-p', 'rust-puzzle', 'cmd-p', 1, 1);
+             INSERT INTO session_probe_results (id, workspace_id, probe_id, session_key, exit_code, passed, elapsed_ms, ran_at, expires_at)
+             VALUES ('pr-1', 'ws-p', 'p-1', 'sess-1', 0, 1, 120, 10, 1000);",
+        )
+        .unwrap();
+        // UNIQUE (workspace_id, probe_key)
+        assert!(
+            db.exec(
+                "INSERT INTO capability_probes (id, workspace_id, probe_key, command_id, created_at, updated_at)
+                 VALUES ('p-dup', 'ws-p', 'rust-puzzle', 'cmd-p', 2, 2);",
+            )
+            .is_err()
+        );
+        // Cascade delete from workspace removes probes & results.
+        db.exec("DELETE FROM workspaces WHERE id = 'ws-p';")
+            .unwrap();
+        for tbl in [
+            "session_probe_results",
+            "capability_probes",
+            "workspace_commands",
+            "tickets",
+        ] {
+            let cnt = db
+                .query_int(&format!("SELECT COUNT(*) FROM {tbl};"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(cnt, 0, "expected {tbl} to cascade delete");
+        }
 
         std::fs::remove_dir_all(&dir).ok();
     }

@@ -21,7 +21,7 @@ use crate::secrets::{self, SecretOwnerType};
 /// Random token length (bytes) before hex encoding; 32 bytes = 256 bits.
 pub const TOKEN_BYTES: usize = 32;
 
-/// Owner ID and secret names for single-account TOTP MFA (`0005_totp_mfa.sql`).
+/// Owner ID and secret names for single-account TOTP MFA (`0004_mfa_recovery_codes.sql`, `0011_secrets.sql`).
 pub const MFA_OWNER_ID: &str = "1";
 pub const MFA_SECRET_NAME: &str = "totp_secret";
 pub const MFA_PENDING_SECRET_NAME: &str = "totp_pending";
