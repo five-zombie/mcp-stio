@@ -889,6 +889,29 @@ pub fn router(state: SharedState) -> Router {
             "/api/v1/workspaces/{id}/knowledges/file",
             get(ws_knowledges_file),
         )
+        // F42 (T-42.2 / FR-17) — Workspace Raw Assets (streaming upload, Range 206, CSP sandbox)
+        .route(
+            "/api/v1/workspaces/{id}/raw-assets",
+            get(crate::raw_assets_api::raw_assets_list)
+                .delete(crate::raw_assets_api::raw_assets_delete)
+                .patch(crate::raw_assets_api::raw_assets_rename)
+                .merge(
+                    post(crate::raw_assets_api::raw_assets_upload)
+                        .layer(axum::extract::DefaultBodyLimit::disable()),
+                ),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/raw-assets/content",
+            get(crate::raw_assets_api::raw_assets_content),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/raw-assets/extract",
+            get(crate::raw_assets_api::raw_assets_extract),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/raw-assets/video-frame",
+            get(crate::raw_assets_api::raw_assets_video_frame),
+        )
         // F12 — Guided Workflow Plans & Milestones (D32 / T-12.6)
         .route(
             "/api/v1/workspaces/{id}/plans",
@@ -1262,20 +1285,39 @@ fn effective_host(inst: &InstanceView) -> &str {
     }
 }
 
+/// Opt-in response extension marker allowing `/api/v1/workspaces/{id}/raw-assets/content`
+/// to preserve route-specific CSP `sandbox`, framing, and caching headers without weakening
+/// global Control Plane defaults on any other route.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PreserveRawAssetHeaders;
+
 fn with_security_headers(mut res: Response, is_https: bool) -> Response {
+    let preserve_asset_headers = res.extensions().get::<PreserveRawAssetHeaders>().is_some();
     let h = res.headers_mut();
-    h.insert("content-security-policy", HeaderValue::from_static(CSP));
+    if preserve_asset_headers {
+        h.entry("content-security-policy").or_insert_with(|| {
+            HeaderValue::from_static("default-src 'none'; frame-ancestors 'self'")
+        });
+        h.entry("x-frame-options")
+            .or_insert_with(|| HeaderValue::from_static("DENY"));
+        h.entry(header::CACHE_CONTROL)
+            .or_insert_with(|| HeaderValue::from_static("private, max-age=60"));
+        h.entry("cross-origin-resource-policy")
+            .or_insert_with(|| HeaderValue::from_static("same-origin"));
+    } else {
+        h.insert("content-security-policy", HeaderValue::from_static(CSP));
+        h.insert("x-frame-options", HeaderValue::from_static("DENY"));
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
     h.insert(
         "x-content-type-options",
         HeaderValue::from_static("nosniff"),
     );
-    h.insert("x-frame-options", HeaderValue::from_static("DENY"));
     h.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
     h.insert(
         "permissions-policy",
         HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
     );
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     if is_https {
         h.insert(
             header::STRICT_TRANSPORT_SECURITY,

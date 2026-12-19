@@ -32,6 +32,7 @@ pub mod proxy_api;
 pub mod proxy_hub;
 pub mod proxy_hub_api;
 pub mod raw_assets;
+pub mod raw_assets_api;
 pub mod raw_assets_extract;
 pub mod resources;
 pub mod tickets_api;
