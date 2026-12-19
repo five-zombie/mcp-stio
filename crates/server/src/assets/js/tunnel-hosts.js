@@ -41,7 +41,11 @@ function thFormatTimestamp(ms) {
   if (!ms) return "";
   try {
     return new Date(ms).toLocaleString();
-  } catch {
+  } catch (err) {
+    console.warn("[tunnel-hosts] failed to format timestamp", {
+      value: ms,
+      error: err instanceof Error ? err.message : String(err),
+    });
     return "";
   }
 }

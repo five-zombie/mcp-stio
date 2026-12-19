@@ -183,6 +183,21 @@ pub fn sample_host_metrics() -> HostMetricsSnapshot {
 }
 
 #[cfg(target_os = "linux")]
+fn read_cgroup_limit_file(path: &std::path::Path) -> Option<String> {
+    match std::fs::read_to_string(path) {
+        Ok(val) => Some(val),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            eprintln!(
+                "mcp-studio-server: failed to read cgroup limit {}: {e}",
+                path.display()
+            );
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn sample_cgroup_v2_memory_limit() -> Option<u64> {
     let cgroup_raw = std::fs::read_to_string("/proc/self/cgroup").ok()?;
     let rel = parse_cgroup_v2_rel_path(&cgroup_raw)?;
@@ -200,8 +215,8 @@ fn sample_cgroup_v2_memory_limit() -> Option<u64> {
         if !cur.starts_with(root) {
             break;
         }
-        let high = std::fs::read_to_string(cur.join("memory.high")).ok();
-        let max = std::fs::read_to_string(cur.join("memory.max")).ok();
+        let high = read_cgroup_limit_file(&cur.join("memory.high"));
+        let max = read_cgroup_limit_file(&cur.join("memory.max"));
         if let Some(lim) = parse_cgroup_memory_limit_bytes(high.as_deref(), max.as_deref()) {
             tightest = Some(tightest.map_or(lim, |prev| prev.min(lim)));
         }

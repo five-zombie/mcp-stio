@@ -523,12 +523,12 @@ fn terminate_lsp_child(child: &mut std::process::Child) {
 }
 
 fn shutdown_lsp_session(entry: &mut PooledLspEntry) {
-    if entry
+    if let Err(e) = entry
         .session
         .request_best_effort(entry.next_req_id, "shutdown", Value::Null)
-        .is_none()
     {
         // Server already closed or unresponsive; still attempt exit notification.
+        eprintln!("mcp-studio-ast-engine: LSP shutdown request warning: {e}");
     }
     if let Err(e) = entry.session.notify("exit", Value::Null) {
         eprintln!("mcp-studio-ast-engine: LSP exit notify warning: {e}");
@@ -672,10 +672,15 @@ impl LspStdioSession {
         }
     }
 
-    fn request_best_effort(&mut self, id: i64, method: &str, params: Value) -> Option<Value> {
+    fn request_best_effort(
+        &mut self,
+        id: i64,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, AstError> {
         let prev = self.timeout;
         self.timeout = Duration::from_millis(200);
-        let res = self.request(id, method, params).ok();
+        let res = self.request(id, method, params);
         self.timeout = prev;
         res
     }
