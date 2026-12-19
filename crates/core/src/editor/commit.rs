@@ -8,10 +8,12 @@
 //! the real syntax/compile check implementation lives in F2d.
 
 use std::fmt;
-use std::fs::File;
-use std::io::Write;
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use sha2::{Digest, Sha256};
 
 use super::buffer::{BufferStore, safe_relative};
 use super::diff::format_bytes_in_memory;
@@ -80,6 +82,48 @@ pub enum CommitOutcome {
         promoted: Option<String>,
     },
     /// The file is held by another commit; try again later.
+    Deferred,
+}
+
+/// Conflict policy for streaming binary asset copy (`F42` / `T-42.4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CopyConflictPolicy {
+    /// Fail with `destination_exists` if the destination file already exists (default).
+    #[default]
+    Reject,
+    /// Replace the existing destination file atomically, recording `before_hash`.
+    Overwrite,
+    /// Allocate a unique `<stem>-<n>.<ext>` filename without overwriting the existing file.
+    Rename,
+}
+
+impl CopyConflictPolicy {
+    pub fn parse(raw: Option<&str>) -> Result<Self, String> {
+        match raw.map(str::trim).filter(|s| !s.is_empty()) {
+            None => Ok(Self::Reject),
+            Some(v) => match v.to_ascii_lowercase().as_str() {
+                "reject" => Ok(Self::Reject),
+                "overwrite" => Ok(Self::Overwrite),
+                "rename" => Ok(Self::Rename),
+                _ => Err("on_conflict must be 'reject', 'overwrite', or 'rename'".to_string()),
+            },
+        }
+    }
+}
+
+/// Result of `CommitPipeline::copy_file_streaming`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CopyOutcome {
+    Copied {
+        dest_path: String,
+        bytes: u64,
+        sha256: String,
+        before_hash: Option<String>,
+        replaced: bool,
+        renamed: bool,
+        resumed: Vec<BlockedOp>,
+        promoted: Option<String>,
+    },
     Deferred,
 }
 
@@ -334,6 +378,242 @@ impl CommitPipeline {
             }
         }
     }
+
+    /// Stream-copy a file (including binary assets such as images/videos/PDFs) from
+    /// `source_abs` to `root/dest_rel` under `QuiesceGate` without loading the file into RAM
+    /// or `BufferStore` (`F42` / `T-42.4`).
+    pub fn copy_file_streaming(
+        &mut self,
+        source_abs: &Path,
+        dest_rel: &str,
+        ticket_id: &str,
+        conflict_policy: CopyConflictPolicy,
+        now_ms: i64,
+    ) -> Result<CopyOutcome, CommitError> {
+        let rel =
+            safe_relative(dest_rel).ok_or_else(|| CommitError::BadPath(dest_rel.to_string()))?;
+        let norm_dest = rel.to_string_lossy().replace('\\', "/");
+
+        match self.gate.begin(&norm_dest, ticket_id, now_ms) {
+            Begin::Deferred => return Ok(CopyOutcome::Deferred),
+            Begin::Acquired { .. } => {}
+        }
+
+        let res =
+            copy_file_streaming_inner(&self.root, source_abs, &norm_dest, &rel, conflict_policy);
+        let released = self.gate.finish(&norm_dest, ticket_id, now_ms);
+
+        match res {
+            Ok(copied) => Ok(CopyOutcome::Copied {
+                dest_path: copied.dest_path,
+                bytes: copied.bytes,
+                sha256: copied.sha256,
+                before_hash: copied.before_hash,
+                replaced: copied.replaced,
+                renamed: copied.renamed,
+                resumed: released.resumed,
+                promoted: released.promoted,
+            }),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+fn sha256_file_streaming(path: &Path) -> Result<String, CommitError> {
+    let mut f = File::open(path).map_err(|e| CommitError::Publish(e.to_string()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0_u8; 64 * 1024];
+    loop {
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| CommitError::Publish(e.to_string()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn split_rel_stem_ext(norm_dest: &str) -> (&str, Option<&str>) {
+    let name = match norm_dest.rsplit_once('/') {
+        Some((_, n)) => n,
+        None => norm_dest,
+    };
+    match name.rsplit_once('.') {
+        Some((_, ext)) => (&norm_dest[..norm_dest.len() - ext.len() - 1], Some(ext)),
+        None => (norm_dest, None),
+    }
+}
+
+fn candidate_renamed_rel(norm_dest: &str, idx: u32) -> String {
+    let (stem_path, ext) = split_rel_stem_ext(norm_dest);
+    match ext {
+        Some(e) => format!("{stem_path}-{idx}.{e}"),
+        None => format!("{stem_path}-{idx}"),
+    }
+}
+
+struct StreamCopyResult {
+    dest_path: String,
+    bytes: u64,
+    sha256: String,
+    before_hash: Option<String>,
+    replaced: bool,
+    renamed: bool,
+}
+
+fn copy_file_streaming_inner(
+    root: &Path,
+    source_abs: &Path,
+    norm_dest: &str,
+    rel: &Path,
+    conflict_policy: CopyConflictPolicy,
+) -> Result<StreamCopyResult, CommitError> {
+    let target = root.join(rel);
+    let dir = target
+        .parent()
+        .ok_or_else(|| CommitError::BadPath(norm_dest.to_string()))?;
+    std::fs::create_dir_all(dir).map_err(|e| CommitError::Publish(e.to_string()))?;
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| CommitError::BadPath(norm_dest.to_string()))?;
+
+    let existing_meta = match std::fs::symlink_metadata(&target) {
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(CommitError::BadPath(format!(
+                "destination '{norm_dest}' is a symlink"
+            )));
+        }
+        Ok(m) => Some(m),
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => return Err(CommitError::Publish(e.to_string())),
+    };
+
+    let (before_hash, replaced) = match (&existing_meta, conflict_policy) {
+        (Some(_), CopyConflictPolicy::Reject) => {
+            return Err(CommitError::Publish(format!(
+                "destination_exists: '{norm_dest}' already exists"
+            )));
+        }
+        (Some(_), CopyConflictPolicy::Overwrite) => (Some(sha256_file_streaming(&target)?), true),
+        (Some(_), CopyConflictPolicy::Rename) => (None, false),
+        (None, _) => (None, false),
+    };
+
+    let tmp = dir.join(format!(
+        ".{file_name}.tmp-{}-{}",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+
+    let stream_res = (|| -> Result<(u64, String), CommitError> {
+        let mut src = File::open(source_abs).map_err(|e| CommitError::Publish(e.to_string()))?;
+        let mut out = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp)
+            .map_err(|e| CommitError::Publish(e.to_string()))?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0_u8; 64 * 1024];
+        let mut total: u64 = 0;
+        loop {
+            let n = src
+                .read(&mut buf)
+                .map_err(|e| CommitError::Publish(e.to_string()))?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n])
+                .map_err(|e| CommitError::Publish(e.to_string()))?;
+            hasher.update(&buf[..n]);
+            total = total.saturating_add(n as u64);
+        }
+        out.sync_all()
+            .map_err(|e| CommitError::Publish(e.to_string()))?;
+        Ok((total, hex::encode(hasher.finalize())))
+    })();
+
+    let (bytes, sha256) = match stream_res {
+        Ok(v) => v,
+        Err(e) => {
+            crate::remove_temp_file(&tmp);
+            return Err(e);
+        }
+    };
+
+    let (final_dest, renamed) = match conflict_policy {
+        CopyConflictPolicy::Reject => match std::fs::hard_link(&tmp, &target) {
+            Ok(()) => {
+                crate::remove_temp_file(&tmp);
+                (norm_dest.to_string(), false)
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                crate::remove_temp_file(&tmp);
+                return Err(CommitError::Publish(format!(
+                    "destination_exists: '{norm_dest}' already exists"
+                )));
+            }
+            Err(e) => {
+                crate::remove_temp_file(&tmp);
+                return Err(CommitError::Publish(e.to_string()));
+            }
+        },
+        CopyConflictPolicy::Overwrite => {
+            if let Err(e) = std::fs::rename(&tmp, &target) {
+                crate::remove_temp_file(&tmp);
+                return Err(CommitError::Publish(e.to_string()));
+            }
+            (norm_dest.to_string(), false)
+        }
+        CopyConflictPolicy::Rename => {
+            let mut chosen = None;
+            for idx in 0_u32..=9999 {
+                let candidate_rel = if idx == 0 {
+                    norm_dest.to_string()
+                } else {
+                    candidate_renamed_rel(norm_dest, idx)
+                };
+                let candidate_abs = root.join(&candidate_rel);
+                match std::fs::hard_link(&tmp, &candidate_abs) {
+                    Ok(()) => {
+                        crate::remove_temp_file(&tmp);
+                        chosen = Some((candidate_rel, idx > 0));
+                        break;
+                    }
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                    Err(e) => {
+                        crate::remove_temp_file(&tmp);
+                        return Err(CommitError::Publish(e.to_string()));
+                    }
+                }
+            }
+            match chosen {
+                Some(pair) => pair,
+                None => {
+                    crate::remove_temp_file(&tmp);
+                    return Err(CommitError::Publish(
+                        "could not allocate unique renamed destination path".to_string(),
+                    ));
+                }
+            }
+        }
+    };
+
+    #[cfg(unix)]
+    if let Ok(d) = File::open(dir) {
+        crate::sync_dir_best_effort(&d);
+    }
+
+    Ok(StreamCopyResult {
+        dest_path: final_dest,
+        bytes,
+        sha256,
+        before_hash,
+        replaced,
+        renamed,
+    })
 }
 
 /// Write `bytes` to `root/rel_path` atomically: temp file + rename.
@@ -594,6 +874,207 @@ mod tests {
             "journal must be discarded after atomic delete"
         );
         assert!(!pipe.gate().is_held("src/a.rs"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn f42_copy_file_streaming_policies_sha256_and_gate() {
+        let root = temp_root("copy-streaming");
+        let src_dir = root.join("src_assets");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let src_v1 = src_dir.join("logo.png");
+        let src_v2 = src_dir.join("logo_v2.png");
+        let bytes_v1: Vec<u8> = [
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0xFF, 0x00, 0xFE, 0x01, 0x80, 0x7F,
+        ]
+        .to_vec();
+        let bytes_v2: Vec<u8> = [
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0xAA, 0xBB, 0xCC, 0xDD,
+        ]
+        .to_vec();
+        std::fs::write(&src_v1, &bytes_v1).unwrap();
+        std::fs::write(&src_v2, &bytes_v2).unwrap();
+        let expected_v1 = hex::encode(Sha256::digest(&bytes_v1));
+        let expected_v2 = hex::encode(Sha256::digest(&bytes_v2));
+
+        let mut pipe = CommitPipeline::new(&root, 1_000);
+
+        // 1. Path traversal rejected before touching disk.
+        let err = pipe
+            .copy_file_streaming(
+                &src_v1,
+                "../escape.png",
+                "t1",
+                CopyConflictPolicy::Reject,
+                10,
+            )
+            .unwrap_err();
+        assert!(matches!(err, CommitError::BadPath(_)), "{err:?}");
+
+        // 2. First copy succeeds and preserves source file.
+        let out = pipe
+            .copy_file_streaming(
+                &src_v1,
+                "public/logo.png",
+                "t1",
+                CopyConflictPolicy::Reject,
+                20,
+            )
+            .unwrap();
+        match out {
+            CopyOutcome::Copied {
+                dest_path,
+                bytes,
+                sha256,
+                before_hash,
+                replaced,
+                renamed,
+                ..
+            } => {
+                assert_eq!(dest_path, "public/logo.png");
+                assert_eq!(bytes, bytes_v1.len() as u64);
+                assert_eq!(sha256, expected_v1);
+                assert_eq!(before_hash, None);
+                assert!(!replaced);
+                assert!(!renamed);
+            }
+            CopyOutcome::Deferred => panic!("expected Copied"),
+        }
+        assert_eq!(
+            std::fs::read(root.join("public/logo.png")).unwrap(),
+            bytes_v1
+        );
+        assert_eq!(std::fs::read(&src_v1).unwrap(), bytes_v1);
+        assert!(!pipe.gate().is_held("public/logo.png"));
+
+        // 3. Reject policy fails with destination_exists without overwriting.
+        let dup = pipe
+            .copy_file_streaming(
+                &src_v2,
+                "public/logo.png",
+                "t1",
+                CopyConflictPolicy::Reject,
+                30,
+            )
+            .unwrap_err();
+        assert!(dup.to_string().contains("destination_exists"), "{dup}");
+        assert_eq!(
+            std::fs::read(root.join("public/logo.png")).unwrap(),
+            bytes_v1
+        );
+
+        // 4. Rename policy allocates public/logo-1.png and keeps original intact.
+        let renamed_out = pipe
+            .copy_file_streaming(
+                &src_v2,
+                "public/logo.png",
+                "t1",
+                CopyConflictPolicy::Rename,
+                40,
+            )
+            .unwrap();
+        match renamed_out {
+            CopyOutcome::Copied {
+                dest_path,
+                bytes,
+                sha256,
+                before_hash,
+                replaced,
+                renamed,
+                ..
+            } => {
+                assert_eq!(dest_path, "public/logo-1.png");
+                assert_eq!(bytes, bytes_v2.len() as u64);
+                assert_eq!(sha256, expected_v2);
+                assert_eq!(before_hash, None);
+                assert!(!replaced);
+                assert!(renamed);
+            }
+            CopyOutcome::Deferred => panic!("expected Copied"),
+        }
+        assert_eq!(
+            std::fs::read(root.join("public/logo.png")).unwrap(),
+            bytes_v1
+        );
+        assert_eq!(
+            std::fs::read(root.join("public/logo-1.png")).unwrap(),
+            bytes_v2
+        );
+
+        // 5. Overwrite policy replaces file atomically and records before_hash.
+        let ov = pipe
+            .copy_file_streaming(
+                &src_v2,
+                "public/logo.png",
+                "t1",
+                CopyConflictPolicy::Overwrite,
+                50,
+            )
+            .unwrap();
+        match ov {
+            CopyOutcome::Copied {
+                dest_path,
+                bytes,
+                sha256,
+                before_hash,
+                replaced,
+                renamed,
+                ..
+            } => {
+                assert_eq!(dest_path, "public/logo.png");
+                assert_eq!(bytes, bytes_v2.len() as u64);
+                assert_eq!(sha256, expected_v2);
+                assert_eq!(before_hash, Some(expected_v1.clone()));
+                assert!(replaced);
+                assert!(!renamed);
+            }
+            CopyOutcome::Deferred => panic!("expected Copied"),
+        }
+        assert_eq!(
+            std::fs::read(root.join("public/logo.png")).unwrap(),
+            bytes_v2
+        );
+
+        // 6. QuiesceGate deferral when another ticket holds the destination.
+        assert!(matches!(
+            pipe.gate_mut().begin("public/logo.png", "other_ticket", 55),
+            Begin::Acquired { .. }
+        ));
+        let deferred = pipe
+            .copy_file_streaming(
+                &src_v1,
+                "public/logo.png",
+                "t1",
+                CopyConflictPolicy::Overwrite,
+                60,
+            )
+            .unwrap();
+        assert_eq!(deferred, CopyOutcome::Deferred);
+        assert_eq!(
+            std::fs::read(root.join("public/logo.png")).unwrap(),
+            bytes_v2
+        );
+        let _ = pipe
+            .gate_mut()
+            .finish("public/logo.png", "other_ticket", 65);
+
+        // 7. Missing source cleans up without leaving temp files.
+        assert!(
+            pipe.copy_file_streaming(
+                &src_dir.join("missing.png"),
+                "public/missing.png",
+                "t1",
+                CopyConflictPolicy::Reject,
+                70,
+            )
+            .is_err()
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(root.join("public"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }
