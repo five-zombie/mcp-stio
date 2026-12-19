@@ -495,6 +495,11 @@ pub(super) async fn run_sync_and_record(
                 None,
                 finished_now,
             ) {
+                state
+                    .runtime
+                    .metrics
+                    .persist_errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 state.control.logger.warn(
                     "failed to persist Cloudflare sync outcome",
                     &[field("owner_id", &owner_id), field("error", &e.to_string())],
@@ -531,6 +536,11 @@ pub(super) async fn run_sync_and_record(
                 Some(&wire_err.message),
                 finished_now,
             ) {
+                state
+                    .runtime
+                    .metrics
+                    .persist_errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 state.control.logger.warn(
                     "failed to persist Cloudflare sync error outcome",
                     &[field("owner_id", &owner_id), field("error", &e.to_string())],

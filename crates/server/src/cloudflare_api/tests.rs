@@ -1589,6 +1589,11 @@ async fn f36_run_sync_and_record_preserves_wire_error_when_outcome_persist_fails
             .unwrap();
     }
 
+    let before = state
+        .runtime
+        .metrics
+        .persist_errors
+        .load(std::sync::atomic::Ordering::Relaxed);
     let dev_policy = SsrfPolicy {
         allow_private_dev: true,
     };
@@ -1598,6 +1603,12 @@ async fn f36_run_sync_and_record_preserves_wire_error_when_outcome_persist_fails
         .unwrap();
     assert_eq!(err.status(), StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(err.code(), "tunnel_locally_managed");
+    let after = state
+        .runtime
+        .metrics
+        .persist_errors
+        .load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(after, before + 1);
 
     std::fs::remove_dir_all(&dir).ok();
 }
