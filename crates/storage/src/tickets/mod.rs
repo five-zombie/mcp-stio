@@ -10,9 +10,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::db::DbError;
 use mcp_studio_core::capability::{
-    ClaimRejectionReason, ClaimWindowBehavior, DEFAULT_M_MAX_CLAIM_EXTENDS, DerivedModelTier,
-    EffortEstimate, ProviderPolicy, ReasoningEffort, TicketRequirements,
-    match_session_to_ticket_with_probe,
+    ClaimRejectionReason, ClaimWindowBehavior, DEFAULT_M_MAX_CLAIM_EXTENDS,
+    DEFAULT_S_CLAIM_WINDOW_MS, DerivedModelTier, EffortEstimate, ProviderPolicy, ReasoningEffort,
+    TicketRequirements, match_session_to_ticket_with_probe,
 };
 use mcp_studio_core::reputation::ReputationOutcome;
 use mcp_studio_core::tickets::{
@@ -1347,6 +1347,85 @@ pub fn try_claim_with_capability(
 /// Extend a claim lease; false when the ticket is not owned by the agent or is no longer claimed.
 pub fn renew_lease(
     conn: &Connection,
+/// Automatically extend an expired `effort = 's'` claim by the workspace's `s_claim_window_ms`
+/// without entering `claim_hold_at`, bounded by `MAX_CLAIM_EXTEND_COUNT` (F37 / T-37.2).
+///
+/// Returns `Ok(Some(new_claim_expires_at))` when extended, or `Ok(None)` when ineligible.
+pub fn auto_extend_s_claim(
+    conn: &Connection,
+    ws: &str,
+    ticket_id: &str,
+    now: i64,
+) -> Result<Option<i64>, TicketError> {
+    let meta = conn
+        .query_row(
+            "SELECT COALESCE(p.s_claim_window_ms, ?1), t.claim_extended_count
+             FROM tickets t
+             LEFT JOIN workspace_capability_policy p ON p.workspace_id = t.workspace_id
+             WHERE t.workspace_id = ?2 AND t.id = ?3
+               AND t.state IN ('claimed','in_progress')
+               AND t.effort_estimate = 's'
+               AND t.claim_expires_at IS NOT NULL AND t.claim_expires_at <= ?4
+               AND t.claim_hold_at IS NULL
+               AND t.claim_paused_at IS NULL
+               AND t.active_dispute_id IS NULL
+               AND t.claim_extended_count < ?5",
+            params![
+                DEFAULT_S_CLAIM_WINDOW_MS,
+                ws,
+                ticket_id,
+                now,
+                MAX_CLAIM_EXTEND_COUNT
+            ],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .optional()
+        .map_err(|e| from_db(db_err(e)))?;
+    let Some((window_ms, prev_count)) = meta else {
+        return Ok(None);
+    };
+    let next_exp = now.saturating_add(window_ms.max(0));
+    let n = conn
+        .execute(
+            "UPDATE tickets
+             SET claim_expires_at = ?1,
+                 claim_extended_count = claim_extended_count + 1,
+                 updated_at = ?2
+             WHERE workspace_id = ?3 AND id = ?4
+               AND state IN ('claimed','in_progress')
+               AND effort_estimate = 's'
+               AND claim_expires_at IS NOT NULL AND claim_expires_at <= ?2
+               AND claim_hold_at IS NULL
+               AND claim_paused_at IS NULL
+               AND active_dispute_id IS NULL
+               AND claim_extended_count < ?5",
+            params![next_exp, now, ws, ticket_id, MAX_CLAIM_EXTEND_COUNT],
+        )
+        .map_err(|e| from_db(db_err(e)))?;
+    if n == 0 {
+        return Ok(None);
+    }
+    audit(
+        conn,
+        "system",
+        None,
+        "ticket.claim_auto_extended",
+        Some(ws),
+        Some("ticket"),
+        Some(ticket_id),
+        &serde_json::json!({
+            "reason": "effort_s_auto_extend",
+            "effort_estimate": "s",
+            "window_ms": window_ms.max(0),
+            "claim_expires_at": next_exp,
+            "claim_extended_count": prev_count.saturating_add(1),
+        })
+        .to_string(),
+        now,
+    )?;
+    Ok(Some(next_exp))
+}
+
     ws: &str,
     ticket_id: &str,
     agent_id: &str,
@@ -1939,6 +2018,44 @@ pub fn janitor_run_with_events(
     // Stage 1 (I2-C.3): transition newly-expired active claims (not paused, not yet held,
     // and never extended) into grace hold instead of releasing/pending immediately.
     {
+    // Stage 0.5 (F37 / T-37.2): transparently auto-extend expired `effort = 's'` claims up to
+    // `MAX_CLAIM_EXTEND_COUNT` using `s_claim_window_ms` without entering grace hold.
+    {
+        conn.execute_batch("BEGIN IMMEDIATE;")
+            .map_err(|e| from_db(db_err(e)))?;
+        let auto_ext_res = (|| -> Result<(), TicketError> {
+            let mut to_auto_extend: Vec<(String, String)> = Vec::new();
+            {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT workspace_id, id
+                         FROM tickets
+                         WHERE claim_expires_at IS NOT NULL AND claim_expires_at < ?1
+                           AND state IN ('claimed','in_progress')
+                           AND effort_estimate = 's'
+                           AND claim_paused_at IS NULL
+                           AND claim_hold_at IS NULL
+                           AND active_dispute_id IS NULL
+                           AND claim_extended_count < ?2",
+                    )
+                    .map_err(|e| from_db(db_err(e)))?;
+                let rows = stmt
+                    .query_map(params![now, MAX_CLAIM_EXTEND_COUNT], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })
+                    .map_err(|e| from_db(db_err(e)))?;
+                for r in rows {
+                    to_auto_extend.push(r.map_err(|e| from_db(db_err(e)))?);
+                }
+            }
+            for (ws_id, tid) in &to_auto_extend {
+                auto_extend_s_claim(conn, ws_id, tid, now)?;
+            }
+            Ok(())
+        })();
+        commit_or_rollback(conn, auto_ext_res)?;
+    }
+
         conn.execute_batch("BEGIN IMMEDIATE;")
             .map_err(|e| from_db(db_err(e)))?;
         let hold_res = (|| -> Result<(), TicketError> {
@@ -1954,6 +2071,7 @@ pub fn janitor_run_with_events(
                            AND t.claim_paused_at IS NULL
                            AND t.claim_hold_at IS NULL
                            AND t.active_dispute_id IS NULL
+                           AND t.effort_estimate <> 's'
                            AND (
                                (t.effort_estimate IN ('m','l') AND t.claim_extended_count < COALESCE(p.m_max_claim_extends, ?2))
                                OR (t.effort_estimate NOT IN ('m','l') AND t.claim_extended_count < ?3)

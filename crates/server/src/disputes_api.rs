@@ -1088,6 +1088,24 @@ mod tests {
                     .method(Method::POST)
                     .uri(format!(
                         "/api/v1/workspaces/{}/disputes/{}/resolve",
+        {
+            let db = mcp_studio_core::lock(&rt.db);
+            let rep = mcp_studio_storage::reputation::get_reputation(
+                db.conn(),
+                &ws_a.id,
+                &ModelReputationKey {
+                    provider: "google".into(),
+                    family: "fam-s-author".into(),
+                    version: "1".into(),
+                    effort: ReasoningEffort::High,
+                },
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(rep.tickets_completed, 5);
+            assert_eq!(rep.disputes_lost, 1);
+            assert!((rep.acceptance_rate - (5.0 / 6.0)).abs() < 1e-9);
+        }
                         ws_a.id, d2_id
                     ))
                     .header(header::HOST, CP_HOST)

@@ -3324,11 +3324,19 @@ impl ToolRuntime {
                                 .map_err(|e| ToolFailure::new("invalid_params", e))?
                         }
                         _ if !raw_effort.is_empty() => {
-                            mcp_studio_core::capability::normalize_reasoning_effort(
+                            mcp_studio_storage::capability::normalize_reasoning_effort_from_catalog(
+                                conn,
                                 &provider,
                                 &raw_effort,
                             )
-                            .map_err(|e| ToolFailure::new("invalid_params", e))?
+                            .map_err(|e| match e {
+                                mcp_studio_storage::capability::CapabilityError::Validation(
+                                    msg,
+                                ) => ToolFailure::new("invalid_params", msg),
+                                mcp_studio_storage::capability::CapabilityError::Db(db) => {
+                                    ToolFailure::new("db_error", db.to_string())
+                                }
+                            })?
                         }
                         _ => mcp_studio_core::capability::ReasoningEffort::Medium,
                     };
@@ -12248,6 +12256,236 @@ pub fn api_pong() -> i32 { 3 }
             .await
             .unwrap();
         assert_eq!(l_ok["state"], "claimed");
+
+        std::fs::remove_dir_all(&proj).ok();
+    }
+
+    #[tokio::test]
+    async fn p1_catalog_normalization_and_effort_s_editor_auto_extend() {
+        let rt = runtime();
+        rt.start_queue();
+
+        let proj = std::env::temp_dir().join(format!(
+            "mcp_studio_p1_gate_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(proj.join(".knowledges")).unwrap();
+        std::fs::create_dir_all(proj.join("src")).unwrap();
+        std::fs::write(
+            proj.join(".knowledges/plan.md"),
+            "# Plan
+",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("src/s_task.rs"),
+            "pub fn s_task() -> bool { false }
+",
+        )
+        .unwrap();
+        seed_test_project_profile(&proj);
+
+        let planner_sid = "sess-p1-planner";
+        let worker_sid = "sess-p1-worker";
+        let now = now_ms();
+        let ws_id = {
+            let db = mcp_studio_core::lock(&rt.db);
+            let ws = mcp_studio_storage::workspaces::create(
+                db.conn(),
+                &mcp_studio_storage::workspaces::NewWorkspace {
+                    slug: format!("ws-p1-{}", std::process::id()),
+                    title: "P1 WS".into(),
+                    description: String::new(),
+                    project_dir: proj.to_string_lossy().into_owned(),
+                    host: "127.0.0.1".into(),
+                    preferred_port: None,
+                    mcp_name: "mcp-p1".into(),
+                    mcp_version: "0.1.0".into(),
+                    mcp_instructions: String::new(),
+                    auth_mode: "none".into(),
+                    auto_start: false,
+                    symbol_source: "treesitter".into(),
+                    ignored_paths_json: "[]".into(),
+                },
+                now,
+            )
+            .unwrap();
+            mcp_studio_storage::profile::set_workspace_profiling_skipped(
+                db.conn(),
+                &ws.id,
+                true,
+                now,
+            )
+            .unwrap();
+            mcp_studio_storage::profile::set_user_profile_skipped(db.conn(), true, now).unwrap();
+            for (sid, agent, is_planner) in [
+                (planner_sid, "planner-1", true),
+                (worker_sid, "worker-1", false),
+            ] {
+                mcp_studio_storage::mcp_sessions::upsert_session(
+                    db.conn(),
+                    &ws.id,
+                    sid,
+                    mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID,
+                    Some(agent),
+                    "2025-06-18",
+                    mcp_studio_storage::mcp_sessions::BODY_UUID_SESSION_IDLE_MS,
+                    now,
+                )
+                .unwrap();
+                if is_planner {
+                    mcp_studio_storage::mcp_sessions::set_ticket_create_delegate(
+                        db.conn(),
+                        &ws.id,
+                        sid,
+                        true,
+                        "user",
+                        Some("operator"),
+                        now,
+                    )
+                    .unwrap()
+                    .unwrap();
+                }
+            }
+            // Insert provider-specific override into model_effort_catalog (wildcard 'fast' is 'low').
+            db.conn()
+                .execute(
+                    "INSERT INTO model_effort_catalog (provider, raw_label, normalized_effort, budget_min, budget_max, notes, updated_at)
+                     VALUES ('custom-prov', 'fast', 'xhigh', NULL, NULL, 'Custom override', ?1)",
+                    params![now],
+                )
+                .unwrap();
+            ws.id
+        };
+
+        // 1. session.set_manifest resolves raw_effort using SQLite model_effort_catalog override.
+        let man = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "worker-1",
+                Some(worker_sid),
+                &json!({
+                    "name": "session.set_manifest",
+                    "arguments": {
+                        "available_window": "30min",
+                        "models": [{
+                            "model_name": "custom-model",
+                            "provider": "custom-prov",
+                            "family": "cm",
+                            "raw_effort": "fast",
+                            "context_window": 128000,
+                            "cost_class": "medium",
+                            "privacy": "cloud"
+                        }]
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        let saved_model = &man["models"][0];
+        assert_eq!(saved_model["effort"], "xhigh");
+        assert_eq!(saved_model["model_entry_key"], "custom-prov/cm@xhigh");
+
+        // 2. Expired effort=s claim auto-extends transparently during buffer.patch (no claim_on_hold).
+        let t_s = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "planner-1",
+                Some(planner_sid),
+                &json!({
+                    "name": "ticket.create",
+                    "arguments": {
+                        "title": "Effort S virtual edit auto-extend",
+                        "knowledge_refs": [".knowledges/plan.md"],
+                        "files": [{ "op": "update", "path": "src/s_task.rs" }],
+                        "effort_estimate": "s"
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        let t_s_id = t_s["ticket_id"].as_str().unwrap().to_string();
+
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "worker-1",
+            Some(worker_sid),
+            &json!({ "name": "ticket.claim", "arguments": { "ticket_id": t_s_id } }),
+        )
+        .await
+        .unwrap();
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "worker-1",
+            Some(worker_sid),
+            &json!({
+                "name": "buffer.open",
+                "arguments": {
+                    "ticket_id": t_s_id,
+                    "path": "src/s_task.rs",
+                    "expires_in_ms": 60000
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+        let past_exp = now_ms() - 1_000;
+        {
+            let db = mcp_studio_core::lock(&rt.db);
+            db.conn()
+                .execute(
+                    "UPDATE tickets SET claim_expires_at = ?1 WHERE workspace_id = ?2 AND id = ?3",
+                    params![past_exp, ws_id, t_s_id],
+                )
+                .unwrap();
+        }
+
+        let patch_ok = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "worker-1",
+                Some(worker_sid),
+                &json!({
+                    "name": "buffer.patch",
+                    "arguments": {
+                        "ticket_id": t_s_id,
+                        "path": "src/s_task.rs",
+                        "mode": "replace",
+                        "replacement": "pub fn s_task() -> bool { true }\n"
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(patch_ok["path"], "src/s_task.rs");
+
+        {
+            let db = mcp_studio_core::lock(&rt.db);
+            let t_after = repo::get_ticket(db.conn(), &ws_id, &t_s_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(t_after.claim_hold_at, None);
+            assert_eq!(t_after.claim_extended_count, 1);
+            assert!(
+                t_after.claim_expires_at.unwrap()
+                    >= now_ms() + mcp_studio_core::capability::DEFAULT_S_CLAIM_WINDOW_MS - 10_000
+            );
+            let auto_audit: i64 = db
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM audit_log
+                     WHERE workspace_id = ?1 AND target_id = ?2 AND action = 'ticket.claim_auto_extended'",
+                    params![ws_id, t_s_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(auto_audit, 1);
+        }
 
         std::fs::remove_dir_all(&proj).ok();
     }

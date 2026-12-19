@@ -100,6 +100,22 @@ impl ReasoningEffort {
 
 /// Maps provider-specific effort labels or thinking budgets to the shared canonical scale.
 ///
+/// Parses numeric thinking-budget expressions (`thinking_budget:<n>`, `budget_tokens:<n>`,
+/// `budget:<n>`, or bare `<n>`). Returns `Ok(None)` for non-numeric labels.
+pub fn parse_thinking_budget(provider: &str, raw: &str) -> Result<Option<i64>, String> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    if let Some(budget_str) = strip_budget_prefix(&normalized) {
+        let budget = budget_str.trim().parse::<i64>().map_err(|_| {
+            format!("invalid thinking budget '{raw}' for provider '{provider}': expected integer")
+        })?;
+        return Ok(Some(budget));
+    }
+    if let Ok(budget) = normalized.parse::<i64>() {
+        return Ok(Some(budget));
+    }
+    Ok(None)
+}
+
 /// Accepts canonical values (`low | medium | high | xhigh`), common provider labels
 /// (`minimal`, `none`, `off`, `med`, `standard`, `enabled`, `deep`, `max`, `extra_high`),
 /// and budget expressions (`thinking_budget:<n>`, `budget:<n>`, `budget_tokens:<n>`, or bare `<n>`).
@@ -109,10 +125,7 @@ pub fn normalize_reasoning_effort(provider: &str, raw: &str) -> Result<Reasoning
         return Err("reasoning effort must not be empty".to_string());
     }
 
-    if let Some(budget_str) = strip_budget_prefix(&normalized) {
-        let budget = budget_str.trim().parse::<i64>().map_err(|_| {
-            format!("invalid thinking budget '{raw}' for provider '{provider}': expected integer")
-        })?;
+    if let Some(budget) = parse_thinking_budget(provider, raw)? {
         return Ok(reasoning_from_thinking_budget(budget));
     }
 
@@ -127,14 +140,9 @@ pub fn normalize_reasoning_effort(provider: &str, raw: &str) -> Result<Reasoning
         "x-high" | "x_high" | "extra_high" | "extra-high" | "max" | "maximum" => {
             Ok(ReasoningEffort::XHigh)
         }
-        other => {
-            if let Ok(budget) = other.parse::<i64>() {
-                return Ok(reasoning_from_thinking_budget(budget));
-            }
-            Err(format!(
-                "unrecognized reasoning effort '{raw}' for provider '{provider}': expected low, medium, high, xhigh, or a thinking budget"
-            ))
-        }
+        _ => Err(format!(
+            "unrecognized reasoning effort '{raw}' for provider '{provider}': expected low, medium, high, xhigh, or a thinking budget"
+        )),
     }
 }
 
@@ -896,6 +904,16 @@ impl ModelManifestEntry {
     /// Validates fields, normalizes `raw_effort` if provided, and recomputes `verified_on_prem`
     /// exclusively from the workspace `OnPremAllowlist`.
     pub fn validate_and_verify(&self, allowlist: &OnPremAllowlist) -> Result<Self, String> {
+        self.validate_and_verify_with_effort(allowlist, None)
+    }
+
+    /// Same as `validate_and_verify`, optionally accepting an effort already resolved from
+    /// SQLite `model_effort_catalog` so storage validation honors runtime catalog entries.
+    pub fn validate_and_verify_with_effort(
+        &self,
+        allowlist: &OnPremAllowlist,
+        resolved_raw_effort: Option<ReasoningEffort>,
+    ) -> Result<Self, String> {
         let model_name = self.model_name.trim().to_string();
         let provider = self.provider.trim().to_ascii_lowercase();
         let family = self.family.trim().to_ascii_lowercase();
@@ -931,6 +949,8 @@ impl ModelManifestEntry {
 
         let effort = if raw_effort.is_empty() {
             self.effort
+        } else if let Some(resolved) = resolved_raw_effort {
+            resolved
         } else {
             normalize_reasoning_effort(&provider, &raw_effort)?
         };

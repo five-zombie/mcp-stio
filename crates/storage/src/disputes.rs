@@ -15,7 +15,9 @@ use mcp_studio_core::disputes::{
     VoteChoice, VoterRole, compute_issue_fingerprint, compute_vote_weight, evaluate_tally,
     normalize_evidence_ref_list, parse_evidence_ref, validate_text,
 };
-use mcp_studio_core::reputation::{compute_effective_reputation, lookup_reputation};
+use mcp_studio_core::reputation::{
+    ReputationOutcome, compute_effective_reputation, lookup_reputation,
+};
 
 use crate::db::{DbError, map_sql_err, rollback_tx};
 use crate::tickets::{audit, get_ticket, new_id};
@@ -532,6 +534,58 @@ pub fn open_dispute(
         .normalized("position_a", true)
         .map_err(DisputeError::Validation)?;
     if pos_a.evidence_refs.is_empty() {
+/// Records `ReputationOutcome::DisputeLost` on the subject ticket's attributed model when a
+/// final work-quality dispute resolves against the ticket author.
+///
+/// - External challenger opens (`!opener_is_author`) + finalized `Approve` => author lost.
+/// - Ticket author appeals (`opener_is_author`) + finalized `Reject` => author lost.
+/// - `Split`, `DisagreeAndCommit` (`final = false`), and `ClaimDecision` never penalize.
+fn record_dispute_lost_if_applicable(
+    conn: &Connection,
+    workspace_id: &str,
+    dispute: &DisputeRecord,
+    resolution: DisputeResolution,
+    is_final: bool,
+    now_ms: i64,
+) -> Result<(), DisputeError> {
+    if !is_final
+        || !matches!(
+            resolution,
+            DisputeResolution::Approve | DisputeResolution::Reject
+        )
+        || dispute.scope_kind == DisputeScopeKind::ClaimDecision
+    {
+        return Ok(());
+    }
+    let opener_is_author = is_session_ticket_author(
+        conn,
+        workspace_id,
+        &dispute.subject_ticket_id,
+        &dispute.opened_by_session_id,
+    )?;
+    let author_lost = (!opener_is_author && resolution == DisputeResolution::Approve)
+        || (opener_is_author && resolution == DisputeResolution::Reject);
+    if !author_lost {
+        return Ok(());
+    }
+    let Some(ticket) = get_ticket(conn, workspace_id, &dispute.subject_ticket_id)
+        .map_err(|e| DisputeError::Db(DbError::Sql(e.to_string())))?
+    else {
+        return Ok(());
+    };
+    crate::reputation::record_ticket_reputation_outcome(
+        conn,
+        workspace_id,
+        &ticket.id,
+        ticket.mcp_session_id.as_deref(),
+        ticket.selected_model_key.as_deref(),
+        ReputationOutcome::DisputeLost,
+        now_ms,
+    )
+    .map_err(|e| DisputeError::Db(DbError::Sql(e.to_string())))?;
+    Ok(())
+}
+
         return Err(DisputeError::EvidenceRequired(
             "opening a dispute requires at least one verified evidence_ref in position_a".into(),
         ));
@@ -990,6 +1044,14 @@ pub fn evaluate_due_disputes(
     now_ms: i64,
 ) -> Result<Vec<DisputeTallyResult>, DisputeError> {
     let sql = "SELECT workspace_id, id FROM disputes
+                record_dispute_lost_if_applicable(
+                    conn,
+                    workspace_id,
+                    &dispute,
+                    resolution,
+                    true,
+                    now_ms,
+                )?;
                WHERE state IN ('open','voting')
                  AND voting_closes_at IS NOT NULL
                  AND voting_closes_at <= ?1
@@ -1195,6 +1257,14 @@ pub fn disagree_and_commit(
             .map_err(|e| from_sql(e, sql))?;
         unfreeze_ticket_for_dispute(
             conn,
+        record_dispute_lost_if_applicable(
+            conn,
+            workspace_id,
+            &dispute,
+            target_res,
+            target_res.is_final(),
+            now_ms,
+        )?;
             workspace_id,
             &dispute.subject_ticket_id,
             dispute_id,
@@ -1339,7 +1409,7 @@ mod tests {
     use crate::mcp_sessions::{
         BODY_UUID_SESSION_IDLE_MS, SOURCE_BODY_UUID, set_ticket_create_delegate, upsert_session,
     };
-    use crate::reputation::record_reputation_outcome;
+    use crate::reputation::{get_reputation, record_reputation_outcome};
     use crate::tickets::{
         DEFAULT_WORKSPACE, TicketError, create_ticket_with_manifest_and_requirements,
         extend_ticket_claim, get_ticket, janitor_run_with_events, transition,
@@ -1849,6 +1919,22 @@ mod tests {
         .unwrap();
 
         // Open dispute #1 in wave-a.
+        let author_rep = get_reputation(
+            conn,
+            DEFAULT_WORKSPACE,
+            &ModelReputationKey {
+                provider: "google".into(),
+                family: "fam-s-author".into(),
+                version: "1".into(),
+                effort: ReasoningEffort::High,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(author_rep.tickets_completed, 5);
+        assert_eq!(author_rep.disputes_lost, 1);
+        assert!((author_rep.acceptance_rate - (5.0 / 6.0)).abs() < 1e-9);
+
         let d1 = open_dispute(
             conn,
             DEFAULT_WORKSPACE,
@@ -1950,6 +2036,231 @@ mod tests {
                     evidence_refs: vec![".knowledges/spec-v2.md".into()],
                 },
                 position_b: None,
+
+    #[test]
+    fn dispute_lost_reputation_matrix_for_final_non_claim_outcomes() {
+        let (dir, db, now) = setup();
+        let conn = db.conn();
+
+        set_workspace_policy(
+            conn,
+            DEFAULT_WORKSPACE,
+            &WorkspaceCapabilityPolicy {
+                dispute_voting_window_ms: 1_000,
+                dispute_quorum_min_voters: 2,
+                disputes_per_wave_cap: 10,
+                ..WorkspaceCapabilityPolicy::default()
+            },
+            "user",
+            Some("op"),
+            now,
+        )
+        .unwrap();
+
+        setup_session(conn, DEFAULT_WORKSPACE, "s-author", false, 4, now);
+        setup_session(conn, DEFAULT_WORKSPACE, "s-challenger", false, 4, now);
+        setup_session(conn, DEFAULT_WORKSPACE, "s-lead", true, 4, now);
+
+        let t = create_ticket_with_manifest_and_requirements(
+            conn,
+            DEFAULT_WORKSPACE,
+            "DisputeLost attribution matrix",
+            "",
+            None,
+            r#"[{"op":"update","path":"src/lib.rs"}]"#,
+            r#"[".knowledges/spec.md"]"#,
+            &TicketRequirements::default(),
+            None,
+            now,
+        )
+        .unwrap();
+        crate::tickets::try_claim_with_capability(
+            conn,
+            DEFAULT_WORKSPACE,
+            &t.id,
+            "s-author",
+            Some("s-author"),
+            None,
+            now + 1,
+            Some(60_000),
+        )
+        .unwrap()
+        .unwrap();
+
+        let author_key = ModelReputationKey {
+            provider: "google".into(),
+            family: "fam-s-author".into(),
+            version: "1".into(),
+            effort: ReasoningEffort::High,
+        };
+        let mut ts = now + 10;
+        let run_case = |opener: &str,
+                        scope: DisputeScopeKind,
+                        fp: &str,
+                        resolution: DisputeResolution,
+                        now_ref: &mut i64| {
+            let d = open_dispute(
+                conn,
+                DEFAULT_WORKSPACE,
+                &OpenDisputeInput {
+                    subject_ticket_id: t.id.clone(),
+                    opened_by_session_id: opener.into(),
+                    scope_kind: scope,
+                    wave_key: Some("wave-matrix".into()),
+                    issue_fingerprint: Some(fp.into()),
+                    position_a: DisputePosition {
+                        summary: format!("case {fp}"),
+                        rationale: "verified".into(),
+                        evidence_refs: vec![".knowledges/spec.md".into()],
+                    },
+                    position_b: None,
+                },
+                "oauth",
+                Some(opener),
+                *now_ref,
+            )
+            .unwrap();
+            let close_ts = *now_ref + 2_000;
+            resolve_dispute(
+                conn,
+                DEFAULT_WORKSPACE,
+                &d.id,
+                true,
+                Some(resolution),
+                "matrix resolution",
+                "user",
+                Some("op"),
+                close_ts,
+            )
+            .unwrap();
+            *now_ref = close_ts + 10;
+        };
+
+        // 1. External challenger + Approve (final) -> penalizes author (0 -> 1).
+        run_case(
+            "s-challenger",
+            DisputeScopeKind::ReviewDecision,
+            "ext-approve",
+            DisputeResolution::Approve,
+            &mut ts,
+        );
+        assert_eq!(
+            get_reputation(conn, DEFAULT_WORKSPACE, &author_key)
+                .unwrap()
+                .unwrap()
+                .disputes_lost,
+            1
+        );
+
+        // 2. External challenger + Reject (final) -> no penalty (stays 1).
+        run_case(
+            "s-challenger",
+            DisputeScopeKind::ReviewDecision,
+            "ext-reject",
+            DisputeResolution::Reject,
+            &mut ts,
+        );
+        assert_eq!(
+            get_reputation(conn, DEFAULT_WORKSPACE, &author_key)
+                .unwrap()
+                .unwrap()
+                .disputes_lost,
+            1
+        );
+
+        // 3. Author appeal + Reject (final) -> penalizes author (1 -> 2).
+        run_case(
+            "s-author",
+            DisputeScopeKind::SpecCompliance,
+            "author-reject",
+            DisputeResolution::Reject,
+            &mut ts,
+        );
+        assert_eq!(
+            get_reputation(conn, DEFAULT_WORKSPACE, &author_key)
+                .unwrap()
+                .unwrap()
+                .disputes_lost,
+            2
+        );
+
+        // 4. Author appeal + Approve (final) -> no penalty (stays 2).
+        run_case(
+            "s-author",
+            DisputeScopeKind::SpecCompliance,
+            "author-approve",
+            DisputeResolution::Approve,
+            &mut ts,
+        );
+        assert_eq!(
+            get_reputation(conn, DEFAULT_WORKSPACE, &author_key)
+                .unwrap()
+                .unwrap()
+                .disputes_lost,
+            2
+        );
+
+        // 5. Split (final) -> no penalty (stays 2).
+        run_case(
+            "s-challenger",
+            DisputeScopeKind::ApiConsistency,
+            "ext-split",
+            DisputeResolution::Split,
+            &mut ts,
+        );
+        assert_eq!(
+            get_reputation(conn, DEFAULT_WORKSPACE, &author_key)
+                .unwrap()
+                .unwrap()
+                .disputes_lost,
+            2
+        );
+
+        // 6. DisagreeAndCommit (non-final) -> no penalty (stays 2).
+        run_case(
+            "s-challenger",
+            DisputeScopeKind::TestResult,
+            "ext-dac",
+            DisputeResolution::DisagreeAndCommit,
+            &mut ts,
+        );
+        assert_eq!(
+            get_reputation(conn, DEFAULT_WORKSPACE, &author_key)
+                .unwrap()
+                .unwrap()
+                .disputes_lost,
+            2
+        );
+
+        // 7. ClaimDecision + external challenger + Approve (final) -> never penalizes (stays 2).
+        run_case(
+            "s-challenger",
+            DisputeScopeKind::ClaimDecision,
+            "claim-approve",
+            DisputeResolution::Approve,
+            &mut ts,
+        );
+        let final_rep = get_reputation(conn, DEFAULT_WORKSPACE, &author_key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(final_rep.tickets_completed, 4);
+        assert_eq!(final_rep.disputes_lost, 2);
+        assert!((final_rep.acceptance_rate - (4.0 / 6.0)).abs() < 1e-9);
+
+        let audit_lost: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM audit_log
+                 WHERE workspace_id = ?1 AND target_id = ?2
+                   AND action = 'reputation.updated'
+                   AND json_extract(metadata_json, '$.outcome') = 'dispute_lost'",
+                params![DEFAULT_WORKSPACE, t.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(audit_lost, 2);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
             },
             "oauth",
             Some("s-worker"),

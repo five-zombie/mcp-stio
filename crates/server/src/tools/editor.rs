@@ -291,7 +291,23 @@ impl ToolRuntime {
                     ),
                 ));
             }
+            let mut effective_claim_expires_at = ticket.claim_expires_at;
+            let mut auto_extended_s = false;
             if let Some(exp) = ticket.claim_expires_at
+                && exp <= now
+                && ticket.claim_paused_at.is_none()
+                && ticket.effort_estimate == "s"
+                && ticket.active_dispute_id.is_none()
+                && ticket.claim_extended_count < domain::MAX_CLAIM_EXTEND_COUNT
+                && let Some(new_exp) =
+                    repo::auto_extend_s_claim(conn.conn(), workspace_id, ticket_id, now)
+                        .map_err(fail)?
+            {
+                effective_claim_expires_at = Some(new_exp);
+                auto_extended_s = true;
+            }
+            if let Some(exp) = effective_claim_expires_at
+                && !auto_extended_s
                 && exp <= now
                 && ticket.claim_paused_at.is_none()
             {
@@ -333,7 +349,7 @@ impl ToolRuntime {
                     lock_symbol,
                 )?;
                 // AUD-17: auto-renew active virtual session lease so long edits don't auto-freeze.
-                if let Some(exp) = ticket.claim_expires_at {
+                if let Some(exp) = effective_claim_expires_at {
                     let target_exp = now.saturating_add(domain::DEFAULT_VIRTUAL_SESSION_TTL_MS);
                     if target_exp > exp {
                         conn.conn()

@@ -4,16 +4,16 @@
 //! All queries are strictly scoped by `workspace_id` (`D21`). Server-side `verified_on_prem`
 //! recomputation runs inside every manifest write so client payloads can never self-verify.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
 use mcp_studio_core::capability::{
     AvailableWindow, CostClass, MAX_CAPABILITY_FIELD_LEN, MAX_ENV_REQUIREMENTS_PER_TICKET,
-    ModelManifestEntry, ModelPrivacy, ReasoningEffort, SessionCapabilitySnapshot,
-    WorkspaceCapabilityPolicy, normalize_env_key, normalize_knowledge_ref_path,
-    validate_session_manifest,
+    MAX_MANIFEST_ENTRIES_PER_SESSION, ModelManifestEntry, ModelPrivacy, ReasoningEffort,
+    SessionCapabilitySnapshot, WorkspaceCapabilityPolicy, normalize_env_key,
+    normalize_knowledge_ref_path, normalize_reasoning_effort, parse_thinking_budget,
 };
 
 use crate::db::{DbError, map_sql_err};
@@ -220,6 +220,95 @@ pub fn set_workspace_policy(
     }
 }
 
+fn parse_catalog_effort(raw: &str, ctx: &str) -> Result<ReasoningEffort, CapabilityError> {
+    ReasoningEffort::parse(raw)
+        .map_err(|e| CapabilityError::Db(DbError::Sql(format!("invalid {ctx} row: {e}"))))
+}
+
+/// Normalize a provider-specific reasoning effort label or thinking budget using the SQLite
+/// `model_effort_catalog` table first (exact provider override -> wildcard `'*'` -> numeric
+/// budget range), falling back to the pure core rules when no catalog row matches.
+pub fn normalize_reasoning_effort_from_catalog(
+    conn: &Connection,
+    provider: &str,
+    raw: &str,
+) -> Result<ReasoningEffort, CapabilityError> {
+    let clean_provider = provider.trim().to_ascii_lowercase();
+    let clean_raw = raw.trim().to_ascii_lowercase();
+    if clean_raw.is_empty() {
+        return Err(CapabilityError::Validation(
+            "reasoning effort must not be empty".to_string(),
+        ));
+    }
+
+    let sql_exact = "SELECT normalized_effort
+                     FROM model_effort_catalog
+                     WHERE provider IN (?1, '*') AND raw_label = ?2
+                     ORDER BY CASE WHEN provider = ?1 THEN 0 ELSE 1 END
+                     LIMIT 1";
+    if let Some(effort_raw) = conn
+        .query_row(sql_exact, params![clean_provider, clean_raw], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()
+        .map_err(|e| CapabilityError::Db(map_sql_err(e, sql_exact)))?
+    {
+        return parse_catalog_effort(&effort_raw, "model_effort_catalog");
+    }
+
+    if let Some(budget) =
+        parse_thinking_budget(&clean_provider, raw).map_err(CapabilityError::Validation)?
+    {
+        let lookup_budget = budget.max(0);
+        let input_prefix = ["thinking_budget:", "budget_tokens:", "budget:"]
+            .into_iter()
+            .find(|p| clean_raw.starts_with(p));
+        let sql_budget = "SELECT provider, raw_label, normalized_effort
+                          FROM model_effort_catalog
+                          WHERE provider IN (?1, '*')
+                            AND (budget_min IS NOT NULL OR budget_max IS NOT NULL)
+                            AND (budget_min IS NULL OR budget_min <= ?2)
+                            AND (budget_max IS NULL OR budget_max >= ?2)
+                          ORDER BY
+                            CASE WHEN provider = ?1 THEN 0 ELSE 1 END,
+                            (COALESCE(budget_max, 9223372036854775807) - COALESCE(budget_min, 0)) ASC,
+                            raw_label ASC";
+        let mut stmt = conn
+            .prepare(sql_budget)
+            .map_err(|e| CapabilityError::Db(map_sql_err(e, sql_budget)))?;
+        let rows = stmt
+            .query_map(params![clean_provider, lookup_budget], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| CapabilityError::Db(map_sql_err(e, sql_budget)))?;
+        let mut candidates = Vec::new();
+        for item in rows {
+            candidates.push(item.map_err(|e| CapabilityError::Db(map_sql_err(e, sql_budget)))?);
+        }
+        // Prefer an exact provider + budget-prefix match when multiple budget schemes exist.
+        let picked = input_prefix
+            .and_then(|pfx| {
+                candidates
+                    .iter()
+                    .find(|(p, lbl, _)| p == &clean_provider && lbl.starts_with(pfx))
+            })
+            .or_else(|| {
+                input_prefix
+                    .and_then(|pfx| candidates.iter().find(|(_, lbl, _)| lbl.starts_with(pfx)))
+            })
+            .or_else(|| candidates.first());
+        if let Some((_, _, effort_raw)) = picked {
+            return parse_catalog_effort(effort_raw, "model_effort_catalog");
+        }
+    }
+
+    normalize_reasoning_effort(&clean_provider, raw).map_err(CapabilityError::Validation)
+}
+
 /// Atomically replace a session's model manifest and recompute `verified_on_prem` from the
 /// workspace allowlist. Optionally updates `available_window` on `session_capability_profiles`.
 #[allow(clippy::too_many_arguments)]
@@ -234,10 +323,42 @@ pub fn set_session_manifest(
     now: i64,
 ) -> Result<(Vec<ModelManifestEntry>, SessionCapabilityProfile), CapabilityError> {
     let clean_sid = validate_session_key(session_key)?;
+    if entries.len() > MAX_MANIFEST_ENTRIES_PER_SESSION {
+        return Err(CapabilityError::Validation(format!(
+            "manifest exceeds maximum of {MAX_MANIFEST_ENTRIES_PER_SESSION} model entries"
+        )));
+    }
     let policy = get_workspace_policy(conn, workspace_id)?;
     let allowlist = policy.allowlist();
-    let verified =
-        validate_session_manifest(entries, &allowlist).map_err(CapabilityError::Validation)?;
+    let mut verified = Vec::with_capacity(entries.len());
+    let mut seen_keys = BTreeSet::new();
+    for entry in entries {
+        let raw_trimmed = entry.raw_effort.trim();
+        let prov_trimmed = entry.provider.trim();
+        let resolved_effort = if !raw_trimmed.is_empty()
+            && !prov_trimmed.is_empty()
+            && raw_trimmed.chars().count() <= MAX_CAPABILITY_FIELD_LEN
+            && prov_trimmed.chars().count() <= MAX_CAPABILITY_FIELD_LEN
+        {
+            Some(normalize_reasoning_effort_from_catalog(
+                conn,
+                prov_trimmed,
+                raw_trimmed,
+            )?)
+        } else {
+            None
+        };
+        let valid = entry
+            .validate_and_verify_with_effort(&allowlist, resolved_effort)
+            .map_err(CapabilityError::Validation)?;
+        if !seen_keys.insert(valid.model_entry_key.clone()) {
+            return Err(CapabilityError::Validation(format!(
+                "duplicate model_entry_key '{}' in session manifest",
+                valid.model_entry_key
+            )));
+        }
+        verified.push(valid);
+    }
 
     conn.execute_batch("BEGIN IMMEDIATE;")
         .map_err(|e| CapabilityError::Db(map_sql_err(e, "set_session_manifest.begin")))?;
@@ -1307,6 +1428,98 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(l_ok.ticket.state, "claimed");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn model_effort_catalog_overrides_custom_labels_budgets_and_manifest_path() {
+        let (dir, db, now) = setup();
+        let conn = db.conn();
+
+        conn.execute(
+            "INSERT INTO model_effort_catalog (provider, raw_label, normalized_effort, budget_min, budget_max, notes, updated_at)
+             VALUES
+               ('acme', 'turbo-think', 'xhigh', NULL, NULL, 'Custom provider label', ?1),
+               ('acme', 'fast', 'medium', NULL, NULL, 'Provider override over wildcard fast->low', ?1),
+               ('*', 'balanced-plus', 'high', NULL, NULL, 'Custom wildcard label', ?1),
+               ('acme', 'budget_tokens:custom_mid', 'medium', 1000, 8000, 'Provider custom mid range', ?1),
+               ('acme', 'budget_tokens:custom_ultra', 'xhigh', 8001, 20000, 'Provider custom ultra range', ?1)",
+            params![now],
+        )
+        .unwrap();
+
+        // Exact provider label, provider override over wildcard, and custom wildcard label.
+        assert_eq!(
+            normalize_reasoning_effort_from_catalog(conn, "acme", "turbo-think").unwrap(),
+            ReasoningEffort::XHigh
+        );
+        assert_eq!(
+            normalize_reasoning_effort_from_catalog(conn, "acme", "fast").unwrap(),
+            ReasoningEffort::Medium
+        );
+        assert_eq!(
+            normalize_reasoning_effort_from_catalog(conn, "other", "fast").unwrap(),
+            ReasoningEffort::Low
+        );
+        assert_eq!(
+            normalize_reasoning_effort_from_catalog(conn, "other", "balanced-plus").unwrap(),
+            ReasoningEffort::High
+        );
+
+        // Provider-specific numeric budget rows override core's 4096 / 16384 thresholds.
+        assert_eq!(
+            normalize_reasoning_effort_from_catalog(conn, "acme", "budget_tokens:6000").unwrap(),
+            ReasoningEffort::Medium
+        );
+        assert_eq!(
+            normalize_reasoning_effort_from_catalog(conn, "acme", "budget_tokens:9000").unwrap(),
+            ReasoningEffort::XHigh
+        );
+        // Existing seeded provider budget row still resolves cleanly.
+        assert_eq!(
+            normalize_reasoning_effort_from_catalog(conn, "google", "thinking_budget:8192")
+                .unwrap(),
+            ReasoningEffort::High
+        );
+        assert!(matches!(
+            normalize_reasoning_effort_from_catalog(conn, "google", "hyper_unknown"),
+            Err(CapabilityError::Validation(_))
+        ));
+        assert!(matches!(
+            normalize_reasoning_effort_from_catalog(conn, "acme", "   "),
+            Err(CapabilityError::Validation(_))
+        ));
+
+        // set_session_manifest resolves raw_effort via model_effort_catalog and builds key from resolved effort.
+        let (saved, _) = set_session_manifest(
+            conn,
+            DEFAULT_WORKSPACE,
+            "sess-cat",
+            &[ModelManifestEntry {
+                model_entry_key: String::new(),
+                model_name: "acme-reasoner".into(),
+                provider: "acme".into(),
+                family: "reasoner".into(),
+                version: "2".into(),
+                effort: ReasoningEffort::Low,
+                raw_effort: "turbo-think".into(),
+                context_window: 128_000,
+                cost_class: CostClass::Medium,
+                privacy: ModelPrivacy::Cloud,
+                endpoint_hint: String::new(),
+                credential_tag: String::new(),
+                verified_on_prem: false,
+            }],
+            None,
+            "oauth",
+            Some("agent-cat"),
+            now,
+        )
+        .unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].effort, ReasoningEffort::XHigh);
+        assert_eq!(saved[0].model_entry_key, "acme/reasoner:2@xhigh");
 
         std::fs::remove_dir_all(&dir).ok();
     }

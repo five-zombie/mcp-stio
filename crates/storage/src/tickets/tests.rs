@@ -2289,3 +2289,142 @@ fn plan_c_emergency_approval_duplicate_guard_hold_extend_and_under_review() {
     .unwrap_err();
     assert!(matches!(second_ext, TicketError::ClaimExtendExhausted));
 }
+
+#[test]
+fn effort_s_claim_auto_extends_without_hold_then_releases_on_second_expiry() {
+    use mcp_studio_core::capability::{
+        EffortEstimate, TicketRequirements, WorkspaceCapabilityPolicy,
+    };
+
+    let (_dir, db, now) = setup();
+    let custom_s_window_ms = 120_000;
+    let (t_s, t_paused) = with_conn(&db, |c| {
+        crate::capability::set_workspace_policy(
+            c,
+            DEFAULT_WORKSPACE,
+            &WorkspaceCapabilityPolicy {
+                s_claim_window_ms: custom_s_window_ms,
+                ..WorkspaceCapabilityPolicy::default()
+            },
+            "user",
+            Some("op"),
+            now,
+        )
+        .unwrap();
+        let req = TicketRequirements {
+            effort_estimate: EffortEstimate::S,
+            ..TicketRequirements::default()
+        };
+        let t_s = create_ticket_with_manifest_and_requirements(
+            c,
+            DEFAULT_WORKSPACE,
+            "Effort S auto-extend",
+            "",
+            None,
+            "[]",
+            "[]",
+            &req,
+            None,
+            now,
+        )
+        .unwrap();
+        let t_paused = create_ticket_with_manifest_and_requirements(
+            c,
+            DEFAULT_WORKSPACE,
+            "Effort S paused",
+            "",
+            None,
+            "[]",
+            "[]",
+            &req,
+            None,
+            now,
+        )
+        .unwrap();
+        let c1 = try_claim_with_capability(
+            c,
+            DEFAULT_WORKSPACE,
+            &t_s.id,
+            "a-s",
+            Some("sess-s"),
+            None,
+            now,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(c1.ticket.claim_expires_at, Some(now + custom_s_window_ms));
+        assert_eq!(c1.ticket.claim_extended_count, 0);
+
+        try_claim_with_capability(
+            c,
+            DEFAULT_WORKSPACE,
+            &t_paused.id,
+            "a-p",
+            Some("sess-p"),
+            None,
+            now,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(pause_claim_timer(c, DEFAULT_WORKSPACE, &t_paused.id, now + 10).unwrap());
+        (t_s, t_paused)
+    });
+
+    // First expiry auto-extends effort=s in place without setting claim_hold_at; paused ticket is untouched.
+    let exp1 = now + custom_s_window_ms + 1;
+    let (released1, _) = with_conn(&db, |c| janitor_run(c, exp1)).unwrap();
+    assert_eq!(released1, 0);
+    with_conn(&db, |c| {
+        let after_ext = get_ticket(c, DEFAULT_WORKSPACE, &t_s.id).unwrap().unwrap();
+        assert_eq!(after_ext.state, "claimed");
+        assert_eq!(after_ext.claim_hold_at, None);
+        assert_eq!(after_ext.claim_extended_count, 1);
+        assert_eq!(after_ext.claim_expires_at, Some(exp1 + custom_s_window_ms));
+        // Budget exhausted -> direct call is a no-op.
+        assert_eq!(
+            auto_extend_s_claim(c, DEFAULT_WORKSPACE, &t_s.id, exp1 + custom_s_window_ms + 1)
+                .unwrap(),
+            None
+        );
+
+        let paused = get_ticket(c, DEFAULT_WORKSPACE, &t_paused.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(paused.claim_extended_count, 0);
+        assert!(paused.claim_paused_at.is_some());
+
+        let auto_audit: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM audit_log
+                 WHERE workspace_id = ?1 AND target_id = ?2 AND action = 'ticket.claim_auto_extended'",
+                params![DEFAULT_WORKSPACE, t_s.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(auto_audit, 1);
+    });
+
+    // Second expiry releases the ticket back to open cleanly.
+    let exp2 = exp1 + custom_s_window_ms + 1;
+    let (released2, _) = with_conn(&db, |c| janitor_run(c, exp2)).unwrap();
+    assert_eq!(released2, 1);
+    with_conn(&db, |c| {
+        let released = get_ticket(c, DEFAULT_WORKSPACE, &t_s.id).unwrap().unwrap();
+        assert_eq!(released.state, "open");
+        assert_eq!(released.owner_agent, None);
+        assert_eq!(released.claim_hold_at, None);
+        assert_eq!(released.claim_extended_count, 0);
+
+        let expired_audit: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM audit_log
+                 WHERE workspace_id = ?1 AND target_id = ?2 AND action = 'ticket.lease_expired'",
+                params![DEFAULT_WORKSPACE, t_s.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(expired_audit, 1);
+    });
+}
