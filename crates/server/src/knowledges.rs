@@ -216,7 +216,7 @@ fn collect_files(root: &Path, dir: &Path, kdir: &str, out: &mut Vec<String>) -> 
     let entries = fs::read_dir(dir).map_err(|e| format!("failed to read directory: {e}"))?;
     for entry in entries.flatten() {
         let name = entry.file_name();
-        if name == ".knl-data" {
+        if name == ".knl-data" || (dir == root && name == crate::raw_assets::RAW_ASSETS_DIR) {
             continue;
         }
         let path = entry.path();

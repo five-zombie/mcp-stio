@@ -895,6 +895,7 @@ name = "mcp-studio-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "flate2",
  "futures-core",
  "hex",
  "http-body-util",
