@@ -389,7 +389,7 @@ const SELECT_JOIN: &str =
     COALESCE(p.response_headers_json, '{}'),
     COALESCE(p.require_headers_json, '[]'),
     COALESCE(p.cors_json, '{\"mode\":\"auto\"}'),
-    w.require_plan_approval, COALESCE(NULLIF(w.knowledge_dir, ''), '.knowledges'),
+    w.require_plan_approval, NULLIF(w.knowledge_dir, ''),
     COALESCE(NULLIF(w.tool_list_mode, ''), 'grouped'),
     w.created_at, w.updated_at
   FROM workspaces w
@@ -417,7 +417,9 @@ fn row_to_workspace(r: &rusqlite::Row<'_>) -> rusqlite::Result<Workspace> {
         require_headers_json: r.get(17)?,
         cors_json: r.get(18)?,
         require_plan_approval: r.get::<_, i64>(19)? != 0,
-        knowledge_dir: r.get(20)?,
+        knowledge_dir: r
+            .get::<_, Option<String>>(20)?
+            .unwrap_or_else(|| DEFAULT_KNOWLEDGE_DIR.to_string()),
         tool_list_mode: r.get(21)?,
         created_at: r.get(22)?,
         updated_at: r.get(23)?,

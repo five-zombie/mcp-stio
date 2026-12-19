@@ -1004,7 +1004,7 @@ pub fn normalize_loopback_origin_host(raw: &str) -> Result<String, TunnelError> 
     if s.is_empty() {
         return Ok(mcp_studio_core::DEFAULT_BIND_HOST.to_string());
     }
-    if matches!(s.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]") {
+    if s == "[::1]" || mcp_studio_core::is_loopback_host(&s) {
         Ok(s)
     } else {
         Err(TunnelError::InvalidCloudflareRemoteConfig(

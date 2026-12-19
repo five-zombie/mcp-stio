@@ -97,7 +97,7 @@ fn default_scheme() -> String {
     "http".into()
 }
 fn default_origin_host() -> String {
-    "127.0.0.1".into()
+    mcp_studio_core::DEFAULT_BIND_HOST.into()
 }
 fn default_true() -> bool {
     true
