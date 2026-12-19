@@ -204,7 +204,7 @@ fn sync_proxy_cloudflare_status(
     tun.last_error = synced_err;
 }
 
-fn build_proxy_view(state: &SharedState, px: &ProxyInstance) -> Value {
+fn build_proxy_view(state: &SharedState, px: &ProxyInstance) -> Result<Value, Response> {
     let (
         runtime,
         mut tunnel,
@@ -216,11 +216,11 @@ fn build_proxy_view(state: &SharedState, px: &ProxyInstance) -> Value {
         has_dedicated_hostname,
     ) = {
         let db = mcp_studio_core::lock(&state.runtime.db);
-        let rt = repo::get_runtime(db.conn(), &px.id).ok().flatten();
-        let tun = repo::get_tunnel(db.conn(), &px.id).ok().flatten();
+        let rt = repo::get_runtime(db.conn(), &px.id).map_err(map_repo_err)?;
+        let tun = repo::get_tunnel(db.conn(), &px.id).map_err(map_repo_err)?;
         let has_tok = repo::has_tunnel_token(db.conn(), &px.id).unwrap_or(false);
         let methods = repo::list_auth_methods(db.conn(), &px.id).unwrap_or_default();
-        let oauth = repo::get_oauth_config(db.conn(), &px.id).ok().flatten();
+        let oauth = repo::get_oauth_config(db.conn(), &px.id).map_err(map_repo_err)?;
         let sec_hdrs = repo::list_secret_header_names(db.conn(), &px.id).unwrap_or_default();
         let allows_pub = repo::proxy_allows_public_tunnel(db.conn(), px).unwrap_or(false);
         let dedicated_host = repo::proxy_has_dedicated_hostname(db.conn(), &px.id).unwrap_or(false);
@@ -258,7 +258,7 @@ fn build_proxy_view(state: &SharedState, px: &ProxyInstance) -> Value {
     let cors: Value =
         serde_json::from_str(&px.cors_json).unwrap_or_else(|_| json!({ "mode": "auto" }));
 
-    json!({
+    Ok(json!({
         "id": px.id,
         "slug": px.slug,
         "title": px.title,
@@ -304,7 +304,7 @@ fn build_proxy_view(state: &SharedState, px: &ProxyInstance) -> Value {
             "local": local_endpoint,
             "public": public_url,
         },
-    })
+    }))
 }
 
 // ---------------------------------------------------------------- CRUD
@@ -322,10 +322,13 @@ pub async fn proxies_list(
         Ok(p) => p,
         Err(e) => return Ok(map_repo_err(e)),
     };
-    let items: Vec<Value> = proxies
-        .iter()
-        .map(|p| build_proxy_view(&state, p))
-        .collect();
+    let mut items: Vec<Value> = Vec::with_capacity(proxies.len());
+    for p in &proxies {
+        match build_proxy_view(&state, p) {
+            Ok(v) => items.push(v),
+            Err(resp) => return Ok(resp),
+        }
+    }
     let active_count = state.control.proxy_hub.list_active().len();
     Ok((
         StatusCode::OK,
@@ -433,11 +436,10 @@ pub async fn proxies_create(
     };
 
     match created {
-        Ok(px) => Ok((
-            StatusCode::CREATED,
-            Json(json!({ "proxy": build_proxy_view(&state, &px) })),
-        )
-            .into_response()),
+        Ok(px) => match build_proxy_view(&state, &px) {
+            Ok(view) => Ok((StatusCode::CREATED, Json(json!({ "proxy": view }))).into_response()),
+            Err(resp) => Ok(resp),
+        },
         Err(e) => Ok(map_repo_err(e)),
     }
 }
@@ -453,11 +455,10 @@ pub async fn proxies_get(
         repo::get_proxy(db.conn(), &id)
     };
     match px {
-        Ok(Some(p)) => Ok((
-            StatusCode::OK,
-            Json(json!({ "proxy": build_proxy_view(&state, &p) })),
-        )
-            .into_response()),
+        Ok(Some(p)) => match build_proxy_view(&state, &p) {
+            Ok(view) => Ok((StatusCode::OK, Json(json!({ "proxy": view }))).into_response()),
+            Err(resp) => Ok(resp),
+        },
         Ok(None) => Ok(err_resp(
             StatusCode::NOT_FOUND,
             "not_found",
@@ -574,10 +575,10 @@ pub async fn proxies_patch(
         let next_confirm = patch
             .confirm_target_handles_auth
             .unwrap_or(cur.confirm_target_handles_auth);
-        let has_public_tunnel = repo::get_tunnel(db.conn(), &id)
-            .ok()
-            .flatten()
-            .is_some_and(|t| t.provider != "none");
+        let has_public_tunnel = match repo::get_tunnel(db.conn(), &id) {
+            Ok(tun) => tun.is_some_and(|t| t.provider != "none"),
+            Err(e) => return Ok(map_repo_err(e)),
+        };
         let has_public_exposure =
             !mcp_studio_storage::workspaces::is_loopback_host(next_host) || has_public_tunnel;
         if next_mode == repo::MCP_MODE_COORDINATED && has_public_exposure {
@@ -620,11 +621,10 @@ pub async fn proxies_patch(
     };
 
     match updated {
-        Ok(px) => Ok((
-            StatusCode::OK,
-            Json(json!({ "proxy": build_proxy_view(&state, &px) })),
-        )
-            .into_response()),
+        Ok(px) => match build_proxy_view(&state, &px) {
+            Ok(view) => Ok((StatusCode::OK, Json(json!({ "proxy": view }))).into_response()),
+            Err(resp) => Ok(resp),
+        },
         Err(e) => Ok(map_repo_err(e)),
     }
 }
@@ -749,11 +749,18 @@ pub async fn proxies_start(
                     Err(resp) => return Ok(resp),
                 }
             };
+            let proxy_view = match px.as_ref() {
+                Some(p) => match build_proxy_view(&state, p) {
+                    Ok(v) => Some(v),
+                    Err(resp) => return Ok(resp),
+                },
+                None => None,
+            };
             Ok((
                 StatusCode::OK,
                 Json(json!({
                     "started": outcome,
-                    "proxy": px.as_ref().map(|p| build_proxy_view(&state, p)),
+                    "proxy": proxy_view,
                 })),
             )
                 .into_response())
@@ -843,11 +850,18 @@ pub async fn proxies_restart(
                     Err(resp) => return Ok(resp),
                 }
             };
+            let proxy_view = match px.as_ref() {
+                Some(p) => match build_proxy_view(&state, p) {
+                    Ok(v) => Some(v),
+                    Err(resp) => return Ok(resp),
+                },
+                None => None,
+            };
             Ok((
                 StatusCode::OK,
                 Json(json!({
                     "restarted": outcome,
-                    "proxy": px.as_ref().map(|p| build_proxy_view(&state, p)),
+                    "proxy": proxy_view,
                 })),
             )
                 .into_response())
@@ -891,7 +905,10 @@ pub async fn proxy_tunnel_get(
         let px = repo::get_proxy(db.conn(), &id);
         match px {
             Ok(Some(p)) => {
-                let tun = repo::get_tunnel(db.conn(), &id).ok().flatten();
+                let tun = match repo::get_tunnel(db.conn(), &id) {
+                    Ok(t) => t,
+                    Err(e) => return Ok(map_repo_err(e)),
+                };
                 let has_tok = repo::has_tunnel_token(db.conn(), &id).unwrap_or(false);
                 let allows_pub = repo::proxy_allows_public_tunnel(db.conn(), &p).unwrap_or(false);
                 Ok((p, tun, has_tok, allows_pub))
@@ -976,10 +993,10 @@ pub async fn proxy_tunnel_put(
     let norm_provider = body.provider.trim().to_ascii_lowercase();
     let prev_provider = {
         let db = mcp_studio_core::lock(&state.runtime.db);
-        repo::get_tunnel(db.conn(), &id)
-            .ok()
-            .flatten()
-            .map(|t| t.provider)
+        match repo::get_tunnel(db.conn(), &id) {
+            Ok(tun) => tun.map(|t| t.provider),
+            Err(e) => return Ok(map_repo_err(e)),
+        }
     };
     if prev_provider.as_deref() != Some(norm_provider.as_str()) && norm_provider != "cloudflare" {
         let st_bg = state.clone();
@@ -1079,14 +1096,20 @@ pub async fn proxy_tunnel_put(
             let has_host = t.hostname.as_deref().is_some_and(|h| !h.trim().is_empty());
             let cf_synced = if t.provider == "cloudflare" {
                 let db = mcp_studio_core::lock(&state.runtime.db);
-                mcp_studio_storage::tunnels::get_cf_remote_config(
+                match mcp_studio_storage::tunnels::get_cf_remote_config(
                     db.conn(),
                     mcp_studio_storage::tunnels::CF_REMOTE_OWNER_PROXY,
                     &id,
-                )
-                .ok()
-                .flatten()
-                .is_some_and(|c| c.last_sync_status == "synced")
+                ) {
+                    Ok(cfg) => cfg.is_some_and(|c| c.last_sync_status == "synced"),
+                    Err(e) => {
+                        return Ok(err_resp(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "internal_error",
+                            format!("failed to read Cloudflare remote config: {e}"),
+                        ));
+                    }
+                }
             } else {
                 true
             };
@@ -1104,7 +1127,11 @@ pub async fn proxy_tunnel_put(
             };
             let (final_tun, has_token) = {
                 let db = mcp_studio_core::lock(&state.runtime.db);
-                let latest = repo::get_tunnel(db.conn(), &id).ok().flatten().unwrap_or(t);
+                let latest = match repo::get_tunnel(db.conn(), &id) {
+                    Ok(Some(row)) => row,
+                    Ok(None) => t,
+                    Err(e) => return Ok(map_repo_err(e)),
+                };
                 let has_tok = repo::has_tunnel_token(db.conn(), &id).unwrap_or(false);
                 (latest, has_tok)
             };
@@ -1332,7 +1359,10 @@ pub async fn proxy_auth_get(
         match repo::get_proxy(db.conn(), &id) {
             Ok(Some(px)) => {
                 let methods = repo::list_auth_methods(db.conn(), &id).unwrap_or_default();
-                let oauth = repo::get_oauth_config(db.conn(), &id).ok().flatten();
+                let oauth = match repo::get_oauth_config(db.conn(), &id) {
+                    Ok(o) => o,
+                    Err(e) => return Ok(map_repo_err(e)),
+                };
                 let tokens = repo::list_tokens(db.conn(), &id).unwrap_or_default();
                 let allows_pub = repo::proxy_allows_public_tunnel(db.conn(), &px).unwrap_or(false);
                 let dedicated_host =
@@ -1431,10 +1461,10 @@ pub async fn proxy_auth_put(
                 "OAuth 2.1 requires a dedicated public hostname configured on this proxy",
             ));
         }
-        let has_public_tunnel = repo::get_tunnel(db.conn(), &id)
-            .ok()
-            .flatten()
-            .is_some_and(|t| t.provider != "none");
+        let has_public_tunnel = match repo::get_tunnel(db.conn(), &id) {
+            Ok(tun) => tun.is_some_and(|t| t.provider != "none"),
+            Err(e) => return Ok(map_repo_err(e)),
+        };
         let has_public_exposure =
             !mcp_studio_storage::workspaces::is_loopback_host(&px.host) || has_public_tunnel;
         let next_confirm = body
@@ -1456,11 +1486,15 @@ pub async fn proxy_auth_put(
         }
         let mres = repo::set_auth_methods(db.conn(), &id, &desired_methods, now);
         if mres.is_ok() {
-            if requires_oauth
-                && repo::get_oauth_config(db.conn(), &id)
-                    .ok()
-                    .flatten()
-                    .is_none()
+            let missing_oauth_cfg = if requires_oauth {
+                match repo::get_oauth_config(db.conn(), &id) {
+                    Ok(cfg) => cfg.is_none(),
+                    Err(e) => return Ok(map_repo_err(e)),
+                }
+            } else {
+                false
+            };
+            if missing_oauth_cfg
                 && let Ok(Some(tun)) = repo::get_tunnel(db.conn(), &id)
                 && let Some(h) = tun
                     .hostname
@@ -2081,13 +2115,19 @@ pub async fn proxy_client_config(
             Ok(p) => p,
             Err(resp) => return Ok(resp),
         };
-        let rt_p = repo::get_runtime(db.conn(), &px.id)
-            .ok()
-            .flatten()
-            .and_then(|r| r.actual_port);
-        let tun = repo::get_tunnel(db.conn(), &px.id).ok().flatten();
+        let rt_p = match repo::get_runtime(db.conn(), &px.id) {
+            Ok(rt) => rt.and_then(|r| r.actual_port),
+            Err(e) => return Ok(map_repo_err(e)),
+        };
+        let tun = match repo::get_tunnel(db.conn(), &px.id) {
+            Ok(t) => t,
+            Err(e) => return Ok(map_repo_err(e)),
+        };
         let methods = repo::list_auth_methods(db.conn(), &px.id).unwrap_or_default();
-        let oauth = repo::get_oauth_config(db.conn(), &px.id).ok().flatten();
+        let oauth = match repo::get_oauth_config(db.conn(), &px.id) {
+            Ok(o) => o,
+            Err(e) => return Ok(map_repo_err(e)),
+        };
         let tok_count = repo::list_tokens(db.conn(), &px.id)
             .unwrap_or_default()
             .into_iter()

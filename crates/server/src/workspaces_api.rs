@@ -274,7 +274,10 @@ fn resolve_project_dir(state: &SharedState, raw: &str) -> Result<String, ApiErro
     }
 }
 
-fn auto_slug(conn: &rusqlite::Connection, title: &str) -> String {
+fn auto_slug(
+    conn: &rusqlite::Connection,
+    title: &str,
+) -> Result<String, workspaces::WorkspaceError> {
     let mut base = String::new();
     let mut prev_dash = false;
     for ch in title.trim().chars() {
@@ -297,25 +300,23 @@ fn auto_slug(conn: &rusqlite::Connection, title: &str) -> String {
         base
     };
     if workspaces::get_by_slug(conn, &base)
-        .ok()
-        .flatten()
+        .map_err(|e| workspaces::WorkspaceError::Db(e.to_string()))?
         .is_none()
     {
-        return base;
+        return Ok(base);
     }
     for _ in 0..8 {
         let mut b = [0u8; 2];
         rand::RngCore::fill_bytes(&mut rand::rng(), &mut b);
         let candidate = format!("{base}-{}", hex::encode(b));
         if workspaces::get_by_slug(conn, &candidate)
-            .ok()
-            .flatten()
+            .map_err(|e| workspaces::WorkspaceError::Db(e.to_string()))?
             .is_none()
         {
-            return candidate;
+            return Ok(candidate);
         }
     }
-    format!("{base}-{}", now_ms() % 100_000)
+    Ok(format!("{base}-{}", now_ms() % 100_000))
 }
 
 /// `POST /api/v1/workspaces` — create a new workspace (`201 Created`).
@@ -393,7 +394,7 @@ pub async fn workspaces_create(
         let conn = mcp_studio_core::lock(&state.runtime.db);
         let slug = match explicit_slug {
             Some(s) => s,
-            None => auto_slug(conn.conn(), &body.title),
+            None => auto_slug(conn.conn(), &body.title).map_err(map_ws_err)?,
         };
         let spec = NewWorkspace {
             slug,
@@ -454,7 +455,8 @@ pub async fn workspaces_create(
                     .map_err(|e| map_ws_err(workspaces::WorkspaceError::Db(e.to_string())))?;
             }
         }
-        let rt = workspaces::get_runtime(conn.conn(), &ws.id).ok().flatten();
+        let rt = workspaces::get_runtime(conn.conn(), &ws.id)
+            .map_err(|e| map_ws_err(workspaces::WorkspaceError::Db(e.to_string())))?;
         let shared = if !canonical_dir.is_empty() {
             workspaces::find_by_project_dir(conn.conn(), &canonical_dir)
                 .map(|v| v.len())
@@ -512,7 +514,8 @@ pub async fn workspaces_get(
             .ok_or_else(|| {
                 ApiError::new(StatusCode::NOT_FOUND, "not_found", "workspace not found")
             })?;
-        let rt = workspaces::get_runtime(conn.conn(), &ws.id).ok().flatten();
+        let rt = workspaces::get_runtime(conn.conn(), &ws.id)
+            .map_err(|e| map_ws_err(workspaces::WorkspaceError::Db(e.to_string())))?;
         let active_sessions =
             mcp_studio_storage::mcp_sessions::list_active_sessions(conn.conn(), &ws.id, now)
                 .map(|v| v.len())
@@ -586,7 +589,8 @@ pub async fn workspaces_patch(
     let (ws, rt) = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
         let ws = workspaces::update(conn.conn(), &id, &patch, now).map_err(map_ws_err)?;
-        let rt = workspaces::get_runtime(conn.conn(), &ws.id).ok().flatten();
+        let rt = workspaces::get_runtime(conn.conn(), &ws.id)
+            .map_err(|e| map_ws_err(workspaces::WorkspaceError::Db(e.to_string())))?;
         let uid = auth.user_id.to_string();
         audit_conn_target(
             &state.control.logger,
@@ -700,7 +704,8 @@ pub async fn workspaces_clone(
             now,
         )
         .map_err(map_ws_err)?;
-        let rt = workspaces::get_runtime(conn.conn(), &ws.id).ok().flatten();
+        let rt = workspaces::get_runtime(conn.conn(), &ws.id)
+            .map_err(|e| map_ws_err(workspaces::WorkspaceError::Db(e.to_string())))?;
         let uid = auth.user_id.to_string();
         audit_conn_target(
             &state.control.logger,
@@ -905,14 +910,13 @@ pub async fn workspaces_import_bundle(
             Some(s) => s,
             None => {
                 if workspaces::get_by_slug(conn.conn(), &bundle.slug)
-                    .ok()
-                    .flatten()
+                    .map_err(|e| map_ws_err(workspaces::WorkspaceError::Db(e.to_string())))?
                     .is_none()
                     && workspaces::valid_slug(&bundle.slug)
                 {
                     bundle.slug.clone()
                 } else {
-                    auto_slug(conn.conn(), &title)
+                    auto_slug(conn.conn(), &title).map_err(map_ws_err)?
                 }
             }
         };
@@ -936,12 +940,10 @@ pub async fn workspaces_import_bundle(
         workspaces::apply_portable_bundle_policies(conn.conn(), &ws.id, &bundle, now)
             .map_err(map_ws_err)?;
         let reloaded = workspaces::get(conn.conn(), &ws.id)
-            .ok()
-            .flatten()
+            .map_err(|e| map_ws_err(workspaces::WorkspaceError::Db(e.to_string())))?
             .unwrap_or(ws);
         let rt = workspaces::get_runtime(conn.conn(), &reloaded.id)
-            .ok()
-            .flatten();
+            .map_err(|e| map_ws_err(workspaces::WorkspaceError::Db(e.to_string())))?;
         let uid = auth.user_id.to_string();
         audit_conn_target(
             &state.control.logger,
@@ -1553,7 +1555,8 @@ pub async fn workspaces_config_sync_apply(
             &state.runtime.trusted_dir_projects,
             now,
         )?;
-        let rt = workspaces::get_runtime(conn.conn(), &ws.id).ok().flatten();
+        let rt = workspaces::get_runtime(conn.conn(), &ws.id)
+            .map_err(|e| map_ws_err(workspaces::WorkspaceError::Db(e.to_string())))?;
         let uid = auth.user_id.to_string();
         audit_conn_target(
             &state.control.logger,
@@ -1877,7 +1880,8 @@ pub async fn workspace_status(
             .ok_or_else(|| {
                 ApiError::new(StatusCode::NOT_FOUND, "not_found", "workspace not found")
             })?;
-        let rt = workspaces::get_runtime(conn.conn(), &ws.id).ok().flatten();
+        let rt = workspaces::get_runtime(conn.conn(), &ws.id)
+            .map_err(|e| map_ws_err(workspaces::WorkspaceError::Db(e.to_string())))?;
         (ws, rt)
     };
     let live = state.control.supervisor.is_running(&ws.id);

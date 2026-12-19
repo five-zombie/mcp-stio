@@ -221,8 +221,9 @@ impl TunnelSupervisor {
                 workspace_id,
                 TUNNEL_SECRET_NAME,
             )
-            .ok()
-            .flatten()
+            .map_err(|e| {
+                TunnelActionError::new("secret_error", format!("failed to read tunnel token: {e}"))
+            })?
             .and_then(|z| String::from_utf8(z.to_vec()).ok());
             (ws, cfg, tok)
         };
@@ -460,11 +461,24 @@ impl TunnelSupervisor {
         }
         let prev_dns = {
             let db = mcp_studio_core::lock(&state.runtime.db);
-            tunnels::get_runtime(db.conn(), workspace_id)
-                .ok()
-                .flatten()
-                .map(|r| r.dns_status)
-                .unwrap_or_else(|| "pending".into())
+            match tunnels::get_runtime(db.conn(), workspace_id) {
+                Ok(rt) => rt.map(|r| r.dns_status).unwrap_or_else(|| "pending".into()),
+                Err(e) => {
+                    state
+                        .runtime
+                        .metrics
+                        .persist_errors
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    state.control.logger.warn(
+                        "failed to read previous tunnel dns_status during stop",
+                        &[
+                            field("workspace_id", workspace_id),
+                            field("error", &e.to_string()),
+                        ],
+                    );
+                    "pending".into()
+                }
+            }
         };
         self.write_runtime(
             state,
@@ -533,11 +547,14 @@ impl TunnelSupervisor {
 
         let (cur_rt_status, cur_last_err) = {
             let db = mcp_studio_core::lock(&state.runtime.db);
-            tunnels::get_runtime(db.conn(), workspace_id)
-                .ok()
-                .flatten()
-                .map(|r| (r.runtime_status, r.last_error))
-                .unwrap_or_else(|| ("stopped".into(), None))
+            match tunnels::get_runtime(db.conn(), workspace_id) {
+                Ok(rt) => rt
+                    .map(|r| (r.runtime_status, r.last_error))
+                    .unwrap_or_else(|| ("stopped".into(), None)),
+                Err(e) => {
+                    return Err(TunnelActionError::new("db_error", e.to_string()));
+                }
+            }
         };
         self.write_runtime(
             state,
@@ -574,7 +591,8 @@ impl TunnelSupervisor {
             let dom = tunnels::get_domain(db.conn(), workspace_id, domain_id)
                 .map_err(|e| TunnelActionError::new("db_error", e.to_string()))?
                 .ok_or_else(|| TunnelActionError::new("not_found", "workspace domain not found"))?;
-            let cfg = tunnels::get_config(db.conn(), workspace_id).ok().flatten();
+            let cfg = tunnels::get_config(db.conn(), workspace_id)
+                .map_err(|e| TunnelActionError::new("db_error", e.to_string()))?;
             (dom, cfg)
         };
 

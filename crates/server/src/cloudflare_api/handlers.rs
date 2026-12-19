@@ -299,7 +299,8 @@ async fn persist_remote_config_and_secrets(
             };
             tunnels::upsert_config(db.conn(), &next_tun, now).map_err(map_storage_err)?;
         } else if owner_type == CF_REMOTE_OWNER_PROXY {
-            let existing_px_tun = proxy_repo::get_tunnel(db.conn(), owner_id).ok().flatten();
+            let existing_px_tun =
+                proxy_repo::get_tunnel(db.conn(), owner_id).map_err(map_proxy_err)?;
             let tun_id_to_keep = saved_cfg.tunnel_id.as_deref().or_else(|| {
                 existing_px_tun
                     .as_ref()
@@ -715,8 +716,13 @@ async fn build_global_cf_status_payload(state: &SharedState) -> Result<Value, Ap
             CF_GLOBAL_SECRET_OWNER_ID,
             CF_API_TOKEN_SECRET_NAME,
         )
-        .ok()
-        .flatten()
+        .map_err(|e| {
+            ApiError::owned(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                format!("failed to read global Cloudflare API token: {e}"),
+            )
+        })?
         .and_then(|b| std::str::from_utf8(&b).ok().map(str::to_string))
         .filter(|s| !s.trim().is_empty());
 
@@ -726,35 +732,40 @@ async fn build_global_cf_status_payload(state: &SharedState) -> Result<Value, Ap
             let (owner_name, provider) = match c.owner_type.as_str() {
                 CF_REMOTE_OWNER_WORKSPACE => {
                     let title = workspaces::get(db.conn(), &c.owner_id)
-                        .ok()
-                        .flatten()
+                        .map_err(|e| {
+                            ApiError::owned(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "internal_error",
+                                format!("failed to read workspace: {e}"),
+                            )
+                        })?
                         .map(|w| w.title)
                         .unwrap_or_else(|| c.owner_id.clone());
                     let prov = tunnels::get_config(db.conn(), &c.owner_id)
-                        .ok()
-                        .flatten()
+                        .map_err(map_storage_err)?
                         .map(|t| t.provider)
                         .unwrap_or_else(|| "none".into());
                     (title, prov)
                 }
                 CF_REMOTE_OWNER_PROXY => {
                     let slug = proxy_repo::get_proxy(db.conn(), &c.owner_id)
-                        .ok()
-                        .flatten()
+                        .map_err(map_proxy_err)?
                         .map(|p| p.slug)
                         .unwrap_or_else(|| c.owner_id.clone());
                     let prov = proxy_repo::get_tunnel(db.conn(), &c.owner_id)
-                        .ok()
-                        .flatten()
+                        .map_err(map_proxy_err)?
                         .map(|t| t.provider)
                         .unwrap_or_else(|| "none".into());
                     (slug, prov)
                 }
                 CF_REMOTE_OWNER_TUNNEL_HOST => {
-                    match tunnel_hosts::get_tunnel_host(db.conn(), &c.owner_id)
-                        .ok()
-                        .flatten()
-                    {
+                    match tunnel_hosts::get_tunnel_host(db.conn(), &c.owner_id).map_err(|e| {
+                        ApiError::owned(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "internal_error",
+                            format!("failed to read tunnel host: {e}"),
+                        )
+                    })? {
                         Some(th) => (
                             format!("Tunnel Host: {}", th.label),
                             if th.enabled { "cloudflare" } else { "none" }.into(),
@@ -873,8 +884,13 @@ pub async fn global_cf_settings_put(
             CF_GLOBAL_SECRET_OWNER_ID,
             CF_API_TOKEN_SECRET_NAME,
         )
-        .ok()
-        .flatten()
+        .map_err(|e| {
+            ApiError::owned(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                format!("failed to read global Cloudflare API token: {e}"),
+            )
+        })?
         .and_then(|b| std::str::from_utf8(&b).ok().map(str::to_string))
         .filter(|s| !s.trim().is_empty())
     } else {

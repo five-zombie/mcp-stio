@@ -520,13 +520,29 @@ fn build_workspace_entries(state: &SharedState) -> Result<Vec<Value>, ApiError> 
         mcp_studio_storage::mcp_sessions::count_active_sessions_by_workspace(conn.conn(), now_ms());
     let mut out = Vec::with_capacity(list.len());
     for w in &list {
-        let rt = ws_repo::get_runtime(conn.conn(), &w.id).ok().flatten();
-        let tun = mcp_studio_storage::tunnels::get_config(conn.conn(), &w.id)
-            .ok()
-            .flatten();
-        let tun_rt = mcp_studio_storage::tunnels::get_runtime(conn.conn(), &w.id)
-            .ok()
-            .flatten();
+        let rt = ws_repo::get_runtime(conn.conn(), &w.id).map_err(|e| map_ws_err(state, &e))?;
+        let tun = mcp_studio_storage::tunnels::get_config(conn.conn(), &w.id).map_err(|e| {
+            state.control.logger.error(
+                "tunnel config repo error",
+                &[field("detail", &e.to_string())],
+            );
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "internal error",
+            )
+        })?;
+        let tun_rt = mcp_studio_storage::tunnels::get_runtime(conn.conn(), &w.id).map_err(|e| {
+            state.control.logger.error(
+                "tunnel runtime repo error",
+                &[field("detail", &e.to_string())],
+            );
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "internal error",
+            )
+        })?;
         let live_port = state.control.supervisor.actual_port(&w.id);
         let shared_dir = !w.project_dir.trim().is_empty()
             && dir_counts.get(w.project_dir.trim()).copied().unwrap_or(0) > 1;
@@ -1305,14 +1321,22 @@ pub(super) async fn ws_snippets(
     let (tunnel_pub_url, rt_port) = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
         let pub_url = mcp_studio_storage::tunnels::get_config(conn.conn(), &ws.id)
-            .ok()
-            .flatten()
+            .map_err(|e| {
+                state.control.logger.error(
+                    "tunnel config repo error",
+                    &[field("detail", &e.to_string())],
+                );
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "internal error",
+                )
+            })?
             .filter(|t| t.provider != "none")
             .and_then(|t| t.public_url)
             .filter(|u| !u.trim().is_empty());
         let rt_p = ws_repo::get_runtime(conn.conn(), &ws.id)
-            .ok()
-            .flatten()
+            .map_err(|e| map_ws_err(&state, &e))?
             .and_then(|r| r.actual_port);
         (pub_url, rt_p)
     };
@@ -1370,8 +1394,7 @@ pub(super) async fn ws_client_config(
     let (rt_port, active_public_urls, auth_methods, oauth_cfg, active_token_count) = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
         let rt_p = ws_repo::get_runtime(conn.conn(), &ws.id)
-            .ok()
-            .flatten()
+            .map_err(|e| map_ws_err(&state, &e))?
             .and_then(|r| r.actual_port);
         let pub_urls = mcp_studio_storage::tunnels::list_active_public_urls(conn.conn(), &ws.id)
             .unwrap_or_default();
