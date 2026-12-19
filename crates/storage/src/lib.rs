@@ -29,6 +29,7 @@ pub mod reputation;
 pub mod secrets;
 pub mod symbol_index;
 pub mod tickets;
+pub mod tunnel_hosts;
 pub mod tunnels;
 pub mod upstreams;
 pub mod webhooks;

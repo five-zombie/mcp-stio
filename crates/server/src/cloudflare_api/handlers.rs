@@ -30,10 +30,11 @@ use crate::logging::field;
 use mcp_studio_core::proxy::SsrfPolicy;
 use mcp_studio_storage::proxy_hub as proxy_repo;
 use mcp_studio_storage::secrets::{self, SecretOwnerType};
+use mcp_studio_storage::tunnel_hosts;
 use mcp_studio_storage::tunnels::{
     self, CF_API_TOKEN_SECRET_NAME, CF_GLOBAL_SECRET_OWNER_ID, CF_REMOTE_OWNER_PROXY,
-    CF_REMOTE_OWNER_WORKSPACE, CloudflareRemoteTunnelConfig, TunnelConfig,
-    normalize_loopback_origin_host, validate_cf_subdomain, validate_cf_zone_name,
+    CF_REMOTE_OWNER_TUNNEL_HOST, CF_REMOTE_OWNER_WORKSPACE, CloudflareRemoteTunnelConfig,
+    TunnelConfig, normalize_loopback_origin_host, validate_cf_subdomain, validate_cf_zone_name,
 };
 use mcp_studio_storage::workspaces;
 
@@ -722,30 +723,46 @@ async fn build_global_cf_status_payload(state: &SharedState) -> Result<Value, Ap
         let remote_cfgs = tunnels::list_cf_remote_configs(db.conn()).unwrap_or_default();
         let mut targets = Vec::with_capacity(remote_cfgs.len());
         for c in remote_cfgs {
-            let (owner_name, provider) = if c.owner_type == CF_REMOTE_OWNER_WORKSPACE {
-                let title = workspaces::get(db.conn(), &c.owner_id)
-                    .ok()
-                    .flatten()
-                    .map(|w| w.title)
-                    .unwrap_or_else(|| c.owner_id.clone());
-                let prov = tunnels::get_config(db.conn(), &c.owner_id)
-                    .ok()
-                    .flatten()
-                    .map(|t| t.provider)
-                    .unwrap_or_else(|| "none".into());
-                (title, prov)
-            } else {
-                let slug = proxy_repo::get_proxy(db.conn(), &c.owner_id)
-                    .ok()
-                    .flatten()
-                    .map(|p| p.slug)
-                    .unwrap_or_else(|| c.owner_id.clone());
-                let prov = proxy_repo::get_tunnel(db.conn(), &c.owner_id)
-                    .ok()
-                    .flatten()
-                    .map(|t| t.provider)
-                    .unwrap_or_else(|| "none".into());
-                (slug, prov)
+            let (owner_name, provider) = match c.owner_type.as_str() {
+                CF_REMOTE_OWNER_WORKSPACE => {
+                    let title = workspaces::get(db.conn(), &c.owner_id)
+                        .ok()
+                        .flatten()
+                        .map(|w| w.title)
+                        .unwrap_or_else(|| c.owner_id.clone());
+                    let prov = tunnels::get_config(db.conn(), &c.owner_id)
+                        .ok()
+                        .flatten()
+                        .map(|t| t.provider)
+                        .unwrap_or_else(|| "none".into());
+                    (title, prov)
+                }
+                CF_REMOTE_OWNER_PROXY => {
+                    let slug = proxy_repo::get_proxy(db.conn(), &c.owner_id)
+                        .ok()
+                        .flatten()
+                        .map(|p| p.slug)
+                        .unwrap_or_else(|| c.owner_id.clone());
+                    let prov = proxy_repo::get_tunnel(db.conn(), &c.owner_id)
+                        .ok()
+                        .flatten()
+                        .map(|t| t.provider)
+                        .unwrap_or_else(|| "none".into());
+                    (slug, prov)
+                }
+                CF_REMOTE_OWNER_TUNNEL_HOST => {
+                    match tunnel_hosts::get_tunnel_host(db.conn(), &c.owner_id)
+                        .ok()
+                        .flatten()
+                    {
+                        Some(th) => (
+                            format!("Tunnel Host: {}", th.label),
+                            if th.enabled { "cloudflare" } else { "none" }.into(),
+                        ),
+                        None => (format!("Tunnel Host: {}", c.owner_id), "none".into()),
+                    }
+                }
+                _ => (c.owner_id.clone(), "none".into()),
             };
             targets.push(json!({
                 "owner_type": c.owner_type,
@@ -1138,9 +1155,10 @@ pub fn prepare_proxy_cloudflare_cleanup(
 
 /// Execute best-effort Cloudflare remote cleanup after local proxy deletion.
 /// Failures are logged and surfaced in the returned JSON object without blocking deletion.
-pub async fn run_proxy_cloudflare_cleanup(
+pub(crate) async fn run_cloudflare_cleanup_report(
     state: &SharedState,
-    proxy_id: &str,
+    owner_type: &str,
+    owner_id: &str,
     spec: CleanupExecutionSpec,
 ) -> Value {
     let hostname = spec.hostname.clone();
@@ -1148,9 +1166,10 @@ pub async fn run_proxy_cloudflare_cleanup(
     match res {
         Ok(Ok(outcome)) => {
             state.control.logger.info(
-                "proxy cloudflare remote cleanup completed",
+                "cloudflare remote cleanup completed",
                 &[
-                    field("proxy_id", proxy_id),
+                    field("owner_type", owner_type),
+                    field("owner_id", owner_id),
                     field("hostname", &outcome.hostname),
                     field("ingress_action", &outcome.ingress_action),
                     field("dns_action", &outcome.dns_action),
@@ -1166,9 +1185,10 @@ pub async fn run_proxy_cloudflare_cleanup(
         }
         Ok(Err(cf_err)) => {
             state.control.logger.warn(
-                "proxy cloudflare remote cleanup failed",
+                "cloudflare remote cleanup failed",
                 &[
-                    field("proxy_id", proxy_id),
+                    field("owner_type", owner_type),
+                    field("owner_id", owner_id),
                     field("hostname", &hostname),
                     field("code", cf_err.code),
                     field("error", &cf_err.message),
@@ -1183,9 +1203,10 @@ pub async fn run_proxy_cloudflare_cleanup(
         }
         Err(join_err) => {
             state.control.logger.warn(
-                "proxy cloudflare remote cleanup worker failed",
+                "cloudflare remote cleanup worker failed",
                 &[
-                    field("proxy_id", proxy_id),
+                    field("owner_type", owner_type),
+                    field("owner_id", owner_id),
                     field("hostname", &hostname),
                     field("error", &join_err.to_string()),
                 ],
@@ -1200,9 +1221,22 @@ pub async fn run_proxy_cloudflare_cleanup(
     }
 }
 
-async fn cleanup_orphan_for_context(
+pub async fn run_proxy_cloudflare_cleanup(
     state: &SharedState,
-    ctx: &ResolvedOwnerContext,
+    proxy_id: &str,
+    spec: CleanupExecutionSpec,
+) -> Value {
+    run_cloudflare_cleanup_report(state, CF_REMOTE_OWNER_PROXY, proxy_id, spec).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn cleanup_orphan_with_creds(
+    state: &SharedState,
+    owner_type: &'static str,
+    owner_id: &str,
+    api_token: Option<String>,
+    account_id: Option<String>,
+    tunnel_id: Option<String>,
     body: CleanupOrphanRouteBody,
     actor_user_id: i64,
 ) -> Result<CloudflareCleanupOutcome, ApiError> {
@@ -1214,7 +1248,7 @@ async fn cleanup_orphan_for_context(
             "hostname is required",
         ));
     }
-    let api_token = ctx.api_token.clone().ok_or_else(|| {
+    let api_token = api_token.ok_or_else(|| {
         ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "secret_missing",
@@ -1226,10 +1260,8 @@ async fn cleanup_orphan_for_context(
         collect_known_studio_owners(db.conn())
     };
     let (api_base, policy) = resolve_cf_endpoint(state);
-    let account_id = ctx.account_id.clone();
-    let tunnel_id = ctx.tunnel_id.clone();
     let preferred_zone_id = body.zone_id.clone();
-    let self_comment = managed_dns_comment(ctx.owner_type, &ctx.owner_id);
+    let self_comment = managed_dns_comment(owner_type, owner_id);
     let hostname_bg = hostname.clone();
 
     let outcome = tokio::task::spawn_blocking(move || -> Result<CloudflareCleanupOutcome, CfWireError> {
@@ -1302,7 +1334,7 @@ async fn cleanup_orphan_for_context(
                 StatusCode::CONFLICT,
                 "route_not_orphan",
                 format!(
-                    "'{hostname_bg}' is not an orphaned MCP Studio route (it may be external or still owned by an active workspace/proxy)"
+                    "'{hostname_bg}' is not an orphaned MCP Studio route (it may be external or still owned by an active workspace, proxy, or tunnel host)"
                 ),
             ));
         };
@@ -1338,12 +1370,31 @@ async fn cleanup_orphan_for_context(
         "user",
         Some(uid_str.as_str()),
         "tunnel.cloudflare_remote.cleanup_orphan",
-        Some(ctx.owner_type),
-        Some(&ctx.owner_id),
+        Some(owner_type),
+        Some(owner_id),
         now_ms(),
     );
 
     Ok(outcome)
+}
+
+async fn cleanup_orphan_for_context(
+    state: &SharedState,
+    ctx: &ResolvedOwnerContext,
+    body: CleanupOrphanRouteBody,
+    actor_user_id: i64,
+) -> Result<CloudflareCleanupOutcome, ApiError> {
+    cleanup_orphan_with_creds(
+        state,
+        ctx.owner_type,
+        &ctx.owner_id,
+        ctx.api_token.clone(),
+        ctx.account_id.clone(),
+        ctx.tunnel_id.clone(),
+        body,
+        actor_user_id,
+    )
+    .await
 }
 
 /// `POST /api/v1/workspaces/{id}/tunnel/cloudflare/cleanup-orphan`

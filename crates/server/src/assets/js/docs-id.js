@@ -790,8 +790,8 @@ window.MCP_STUDIO_DOCS_I18N.id = {
       category: "Jaringan & Tunnel",
       title: "Sinkronisasi Cloudflare Remote Tunnel, Guard & CORS",
       lead: "Atur aturan ingress Cloudflare Tunnel dan record DNS CNAME langsung dari Dashboard dengan verifikasi token least-privilege serta pengaman anti-wipe dan anti-hijack.",
-      readTime: 7,
-      updated: "2026-12-15",
+      readTime: 8,
+      updated: "2026-12-19",
       tags: ["cloudflare", "tunnel", "dns", "cname", "cors", "anti-wipe", "keamanan"],
       sections: [
         {
@@ -845,6 +845,24 @@ window.MCP_STUDIO_DOCS_I18N.id = {
               type: "callout",
               variant: "tip",
               text: "Gunakan mode CORS `auto` pada workspace atau proxy agar klien MCP berbasis browser pada domain publik Anda otomatis menerima header `Access-Control-Allow-Origin`, `Vary: Origin`, dan `Mcp-Session-Id` tanpa membuka origin wildcard.",
+            },
+          ],
+        },
+        {
+          id: "standalone-tunnel-hosts",
+          heading: "Menu Global: Standalone Tunnel Host (`#tunnel-hosts`)",
+          blocks: [
+            {
+              type: "p",
+              text: "Gunakan menu global **Tunnel Host** di sidebar untuk mempublikasikan layanan loopback lokal tanpa terikat ke workspace maupun instance proxy. Setiap entri memakai ulang kredensial Cloudflare global, mewajibkan `origin_port` manual (`1..=65535`), mengunci `origin_host` ke loopback (`127.0.0.1`, `localhost`, `::1`, `[::1]`), dan memberi tag `comment: \"managed-by:mcp-studio:tunnel_host:<id>\"` pada record DNS `CNAME`.",
+            },
+            {
+              type: "ul",
+              items: [
+                "**Inventaris Route Terfilter:** Default menampilkan **Tunnel Host only** (`?scope=tunnel_host`). Ubah dropdown ke **All (MCP Studio managed)** (`?scope=all_managed`) untuk meninjau route Tunnel Host, Workspace, dan Proxy secara bersamaan tanpa menampilkan route eksternal.",
+                "**Pembersihan Yatim & Hapus Terverifikasi:** Menghapus Tunnel Host atau menekan **Check Orphans** hanya menghapus rule ingress setelah record DNS `CNAME` miliknya terverifikasi dan terhapus (`dns_action == \"deleted\"`).",
+                "**Pengenalan Lintas Menu:** Inventaris route Workspace dan Proxy Hub mengenali entri Tunnel Host sebagai `MCP Studio (Tunnel Host: <label>)` dan menolak bentrokan subdomain dengan `409 external_resource_protected`.",
+              ],
             },
           ],
         },

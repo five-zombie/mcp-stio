@@ -9,7 +9,7 @@ use std::path::Path;
 
 use rusqlite::Connection;
 
-pub const SCHEMA_EPOCH: &str = "v1-clean-7";
+pub const SCHEMA_EPOCH: &str = "v1-clean-8";
 
 /// Default SQLite page cache budget in KiB (`8 MiB`, negative PRAGMA value).
 pub const DEFAULT_SQLITE_CACHE_KB: i64 = 8_192;
@@ -404,6 +404,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 78,
         name: "session_probe_results",
         sql: include_str!("migrations/0078_session_probe_results.sql"),
+    },
+    Migration {
+        version: 79,
+        name: "tunnel_hosts",
+        sql: include_str!("migrations/0079_tunnel_hosts.sql"),
     },
 ];
 
@@ -1277,7 +1282,7 @@ mod tests {
         let err = migrate(&db, &db_path, &backup_dir, 20).unwrap_err();
         assert!(matches!(err, DbError::LegacySchemaEpoch(_)));
         let msg = err.to_string();
-        assert!(msg.contains("v1-clean-7"), "{msg}");
+        assert!(msg.contains(SCHEMA_EPOCH), "{msg}");
         assert!(msg.contains("--reset-dev-db"), "{msg}");
 
         std::fs::remove_dir_all(&dir).ok();
@@ -1306,7 +1311,7 @@ mod tests {
         let err = migrate(&old_db, &old_db_path, &backup_dir, 20).unwrap_err();
         assert!(matches!(err, DbError::LegacySchemaEpoch(_)));
         let msg = err.to_string();
-        assert!(msg.contains("v1-clean-7"), "{msg}");
+        assert!(msg.contains(SCHEMA_EPOCH), "{msg}");
         assert!(msg.contains("--reset-dev-db"), "{msg}");
 
         // Fresh DB applies all single-table migrations cleanly.
@@ -1456,7 +1461,7 @@ mod tests {
         let err = migrate(&old_db, &old_db_path, &backup_dir, 20).unwrap_err();
         assert!(matches!(err, DbError::LegacySchemaEpoch(_)));
         let msg = err.to_string();
-        assert!(msg.contains("v1-clean-7"), "{msg}");
+        assert!(msg.contains(SCHEMA_EPOCH), "{msg}");
         assert!(msg.contains("--reset-dev-db"), "{msg}");
 
         // Reject previous v1-clean-4 epoch with reset guidance.
@@ -1477,7 +1482,7 @@ mod tests {
         let err4 = migrate(&old4_db, &old4_path, &backup_dir, 21).unwrap_err();
         assert!(matches!(err4, DbError::LegacySchemaEpoch(_)));
         let msg4 = err4.to_string();
-        assert!(msg4.contains("v1-clean-7"), "{msg4}");
+        assert!(msg4.contains(SCHEMA_EPOCH), "{msg4}");
         assert!(msg4.contains("--reset-dev-db"), "{msg4}");
 
         // Fresh DB creates all single-table migrations cleanly.
@@ -1621,7 +1626,7 @@ mod tests {
         let err = migrate(&old_db, &old_db_path, &backup_dir, 20).unwrap_err();
         assert!(matches!(err, DbError::LegacySchemaEpoch(_)));
         let msg = err.to_string();
-        assert!(msg.contains("v1-clean-7"), "{msg}");
+        assert!(msg.contains(SCHEMA_EPOCH), "{msg}");
         assert!(msg.contains("--reset-dev-db"), "{msg}");
 
         // Fresh DB creates all single-table migrations cleanly.
@@ -1809,19 +1814,20 @@ mod tests {
         let err = migrate(&old_db, &old_db_path, &backup_dir, 20).unwrap_err();
         assert!(matches!(err, DbError::LegacySchemaEpoch(_)));
         let msg = err.to_string();
-        assert!(msg.contains("v1-clean-7"), "{msg}");
+        assert!(msg.contains(SCHEMA_EPOCH), "{msg}");
         assert!(msg.contains("--reset-dev-db"), "{msg}");
 
         let db_path = dir.join("fresh.db");
         let db = Db::open(&db_path).unwrap();
+        let expected_tables = MIGRATIONS.len() as u32;
         let rep = migrate(&db, &db_path, &backup_dir, 100).unwrap();
-        assert_eq!(rep.applied, 78);
-        assert_eq!(rep.to_version, 78);
+        assert_eq!(rep.applied, expected_tables);
+        assert_eq!(rep.to_version, expected_tables);
         assert_eq!(
             db.query_str("SELECT value FROM app_meta WHERE key = 'schema_epoch';")
                 .unwrap()
                 .as_deref(),
-            Some("v1-clean-7")
+            Some(SCHEMA_EPOCH)
         );
         let table_count = db
             .query_int(
@@ -1829,7 +1835,7 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        assert_eq!(table_count, 78);
+        assert_eq!(table_count, i64::from(expected_tables));
 
         // Seed workspace, command, ticket, probe, and probe result; enforce CHECKs & UNIQUE.
         db.exec(
@@ -1911,6 +1917,79 @@ mod tests {
                 .unwrap();
             assert_eq!(cnt, 0, "expected {tbl} to cascade delete");
         }
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn f41_t41_1_rejects_v1_clean_7_and_verifies_tunnel_hosts_schema() {
+        let dir = temp_dir("f41_t41_1_schema");
+        let old_db_path = dir.join("old_v1_clean_7.db");
+        let backup_dir = dir.join("backups");
+
+        let old_db = Db::open(&old_db_path).unwrap();
+        old_db
+            .exec(
+                "CREATE TABLE schema_migrations (
+                     version     INTEGER PRIMARY KEY,
+                     name        TEXT NOT NULL,
+                     applied_at  INTEGER NOT NULL
+                 );
+                 CREATE TABLE app_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO app_meta (key, value) VALUES ('schema_epoch', 'v1-clean-7');
+                 INSERT INTO schema_migrations (version, name, applied_at) VALUES (78, 'session_probe_results', 1);",
+            )
+            .unwrap();
+        let err = migrate(&old_db, &old_db_path, &backup_dir, 20).unwrap_err();
+        assert!(matches!(err, DbError::LegacySchemaEpoch(_)));
+        let msg = err.to_string();
+        assert!(msg.contains("v1-clean-8"), "{msg}");
+        assert!(msg.contains("--reset-dev-db"), "{msg}");
+
+        let db_path = dir.join("fresh.db");
+        let db = Db::open(&db_path).unwrap();
+        let rep = migrate(&db, &db_path, &backup_dir, 100).unwrap();
+        assert_eq!(rep.applied, 79);
+        assert_eq!(rep.to_version, 79);
+        assert_eq!(
+            db.query_str("SELECT value FROM app_meta WHERE key = 'schema_epoch';")
+                .unwrap()
+                .as_deref(),
+            Some("v1-clean-8")
+        );
+        let table_count = db
+            .query_int(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> 'schema_migrations';",
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(table_count, 79);
+
+        // Verify tunnel_hosts row + cloudflare_remote_tunnel_config accepts 'tunnel_host'
+        // and still rejects non-loopback origin_host values.
+        db.exec(
+            "INSERT INTO tunnel_hosts (id, slug, label, description, enabled, created_at, updated_at)
+             VALUES ('th-1', 'grafana', 'Grafana', 'Local metrics', 1, 10, 10);
+             INSERT INTO cloudflare_remote_tunnel_config (owner_type, owner_id, origin_host, origin_port_override, auto_sync_port, updated_at)
+             VALUES ('tunnel_host', 'th-1', '127.0.0.1', 3000, 0, 10);",
+        )
+        .unwrap();
+        assert!(
+            db.exec(
+                "INSERT INTO cloudflare_remote_tunnel_config (owner_type, owner_id, origin_host, origin_port_override, auto_sync_port, updated_at)
+                 VALUES ('tunnel_host', 'th-2', '192.168.1.50', 3000, 0, 10);"
+            )
+            .is_err(),
+            "non-loopback origin_host must be rejected by CHECK constraint"
+        );
+        assert!(
+            db.exec(
+                "INSERT INTO cloudflare_remote_tunnel_config (owner_type, owner_id, origin_host, origin_port_override, auto_sync_port, updated_at)
+                 VALUES ('invalid_owner', 'x', '127.0.0.1', 3000, 0, 10);"
+            )
+            .is_err(),
+            "unknown owner_type must be rejected by CHECK constraint"
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }

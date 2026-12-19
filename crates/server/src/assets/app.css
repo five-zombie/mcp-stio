@@ -1939,6 +1939,83 @@ input[readonly] {
   color: var(--muted, inherit);
 }
 
+/* Standalone Tunnel Host (#tunnel-hosts, F41) */
+.th-head-bar {
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.th-head-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.th-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.th-search-input {
+  min-width: 210px;
+}
+.th-msg-pad {
+  padding: 10px 18px 0;
+}
+.th-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr) auto;
+  gap: 14px;
+  align-items: center;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--border);
+}
+.th-row:last-child { border-bottom: 0; }
+.th-row:hover { background: var(--surface-2); }
+.th-row-main {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+.th-title-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.th-comment-line {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.th-comment-code {
+  font-size: 0.72rem;
+  color: var(--muted);
+  word-break: break-all;
+}
+.th-route-col {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+.th-host-code {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@media (max-width: 900px) {
+  .th-row {
+    grid-template-columns: 1fr;
+    align-items: start;
+  }
+  .th-search-input {
+    min-width: 0;
+    flex: 1 1 180px;
+  }
+}
+
 /* Documentation Blog & i18n */
 .docs-lang-bar {
   display: inline-flex;

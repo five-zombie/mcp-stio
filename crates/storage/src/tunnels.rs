@@ -821,6 +821,7 @@ pub fn list_domain_history(
 
 pub const CF_REMOTE_OWNER_WORKSPACE: &str = "workspace";
 pub const CF_REMOTE_OWNER_PROXY: &str = "proxy";
+pub const CF_REMOTE_OWNER_TUNNEL_HOST: &str = "tunnel_host";
 pub const CF_API_TOKEN_SECRET_NAME: &str = "cloudflare_api_token";
 pub const CF_GLOBAL_SECRET_OWNER_ID: &str = "__global__";
 
@@ -869,7 +870,7 @@ impl CloudflareRemoteTunnelConfig {
             origin_scheme: "http".to_string(),
             origin_host: mcp_studio_core::DEFAULT_BIND_HOST.to_string(),
             origin_port_override: None,
-            auto_sync_port: true,
+            auto_sync_port: owner_type != CF_REMOTE_OWNER_TUNNEL_HOST,
             manage_dns: true,
             dns_proxied: true,
             dns_ttl: 1,
@@ -1192,12 +1193,13 @@ pub fn upsert_cf_remote_config(
 ) -> Result<CloudflareRemoteTunnelConfig, TunnelError> {
     if !matches!(
         cfg.owner_type.as_str(),
-        CF_REMOTE_OWNER_WORKSPACE | CF_REMOTE_OWNER_PROXY
+        CF_REMOTE_OWNER_WORKSPACE | CF_REMOTE_OWNER_PROXY | CF_REMOTE_OWNER_TUNNEL_HOST
     ) {
         return Err(TunnelError::InvalidCloudflareRemoteConfig(
-            "owner_type must be workspace or proxy".into(),
+            "owner_type must be workspace, proxy, or tunnel_host".into(),
         ));
     }
+    let is_tunnel_host = cfg.owner_type == CF_REMOTE_OWNER_TUNNEL_HOST;
     let account_id = clean_opt_cf_id(cfg.account_id.as_deref(), "account_id")?;
     let tunnel_id = clean_opt_cf_id(cfg.tunnel_id.as_deref(), "tunnel_id")?;
     let zone_id = clean_opt_cf_id(cfg.zone_id.as_deref(), "zone_id")?;
@@ -1217,6 +1219,11 @@ pub fn upsert_cf_remote_config(
         ));
     }
     let origin_host = normalize_loopback_origin_host(&cfg.origin_host)?;
+    if is_tunnel_host && cfg.origin_port_override.is_none() {
+        return Err(TunnelError::InvalidCloudflareRemoteConfig(
+            "origin_port_override is required for tunnel_host (1..=65535)".into(),
+        ));
+    }
     if let Some(port) = cfg.origin_port_override
         && port == 0
     {
@@ -1224,6 +1231,11 @@ pub fn upsert_cf_remote_config(
             "origin_port_override must be between 1 and 65535".into(),
         ));
     }
+    let effective_auto_sync_port = if is_tunnel_host {
+        false
+    } else {
+        cfg.auto_sync_port
+    };
 
     if !cfg.dns_proxied {
         return Err(TunnelError::InvalidCloudflareRemoteConfig(
@@ -1319,7 +1331,7 @@ pub fn upsert_cf_remote_config(
             scheme,
             origin_host,
             cfg.origin_port_override.map(i64::from),
-            i64::from(cfg.auto_sync_port),
+            i64::from(effective_auto_sync_port),
             i64::from(cfg.manage_dns),
             1_i64,
             i64::from(effective_ttl),
@@ -1388,6 +1400,22 @@ pub fn record_cf_remote_sync_outcome(
         .map_err(map_err)?;
     }
     Ok(())
+}
+
+/// Delete the Cloudflare remote tunnel configuration for a specific owner.
+pub fn delete_cf_remote_config(
+    conn: &Connection,
+    owner_type: &str,
+    owner_id: &str,
+) -> Result<bool, TunnelError> {
+    let n = conn
+        .execute(
+            "DELETE FROM cloudflare_remote_tunnel_config
+              WHERE owner_type = ?1 AND owner_id = ?2",
+            params![owner_type, owner_id],
+        )
+        .map_err(map_err)?;
+    Ok(n > 0)
 }
 
 #[cfg(test)]

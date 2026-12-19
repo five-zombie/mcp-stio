@@ -1,7 +1,7 @@
 -- 0015_cloudflare_remote_tunnel_config: table schema.
 
 CREATE TABLE cloudflare_remote_tunnel_config (
-  owner_type              TEXT NOT NULL CHECK (owner_type IN ('workspace','proxy')),
+  owner_type              TEXT NOT NULL CHECK (owner_type IN ('workspace','proxy','tunnel_host')),
   owner_id                TEXT NOT NULL,
   account_id              TEXT,
   tunnel_id               TEXT,

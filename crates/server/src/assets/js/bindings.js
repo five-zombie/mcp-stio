@@ -37,6 +37,7 @@ function bind() {
       if (target === "workspaces") await refreshWorkspaces();
       if (target === "proxy-hub") await loadProxyHub();
       if (target === "observability") await refreshAudit();
+      if (target === "tunnel-hosts") await loadTunnelHosts();
       if (target === "docs") {
         openDocsRoute(window.location.hash.startsWith("#docs") ? window.location.hash : "#docs", true);
       }
@@ -856,6 +857,14 @@ function bind() {
       e.preventDefault();
       closeConnectClientDrawer();
     }
+    if (e.key === "Escape" && $("modal-tunnel-host") && !$("modal-tunnel-host").hidden) {
+      e.preventDefault();
+      closeTunnelHostModal();
+    }
+    if (e.key === "Escape" && $("modal-tunnel-host-delete") && !$("modal-tunnel-host-delete").hidden) {
+      e.preventDefault();
+      closeDeleteTunnelHostModal();
+    }
   });
 
   // Connect MCP Client drawer bindings (F31 / T-31.2)
@@ -1619,5 +1628,6 @@ function bind() {
   });
 
   bindWorkspaceCommands();
+  bindTunnelHosts();
 }
 

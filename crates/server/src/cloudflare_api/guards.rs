@@ -263,7 +263,7 @@ pub(super) fn classify_route_ownership(
 
 // Validates external DNS and ingress ownership across zone and tunnel endpoints before saving.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn check_hostname_external_conflict(
+pub(crate) fn check_hostname_external_conflict(
     api_base_url: &str,
     api_token: &str,
     account_id: Option<&str>,
@@ -422,7 +422,7 @@ pub(super) fn verify_single_label_subdomain_for_zone(
     })
 }
 
-pub(super) fn verify_hostname_subdomain_safety_without_dns(
+pub(crate) fn verify_hostname_subdomain_safety_without_dns(
     hostname: &str,
     cfg: &CloudflareRemoteTunnelConfig,
 ) -> Result<(), CfWireError> {
@@ -451,7 +451,7 @@ pub(super) fn verify_hostname_subdomain_safety_without_dns(
     Ok(())
 }
 
-pub(super) fn verify_loopback_service_url(
+pub(crate) fn verify_loopback_service_url(
     service_url: &str,
     cfg: &CloudflareRemoteTunnelConfig,
 ) -> Result<(), CfWireError> {

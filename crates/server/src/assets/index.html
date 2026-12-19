@@ -148,6 +148,11 @@
             <span class="nav-text">Observability</span>
             <span id="nav-live-dot" class="dot dot-idle"></span>
           </button>
+          <button type="button" class="nav-item" data-nav="tunnel-hosts" title="Tunnel Host">
+            <span class="ico" data-icon="globe"></span>
+            <span class="nav-text">Tunnel Host</span>
+            <span id="nav-tunnel-hosts-count" class="pill">0</span>
+          </button>
           <button type="button" class="nav-item" data-nav="docs" title="Documentation">
             <span class="ico" data-icon="book-open"></span>
             <span class="nav-text">Documentation</span>
@@ -2464,6 +2469,95 @@
         </article>
       </section>
 
+      <!-- ==================== PAGE: STANDALONE TUNNEL HOST ================ -->
+      <section id="page-tunnel-hosts" class="page" hidden>
+        <header class="page-head">
+          <div>
+            <h1>Tunnel Host</h1>
+            <p class="muted">Standalone Cloudflare Remote Tunnel routes with manual loopback host and port, independent of workspaces and proxies.</p>
+          </div>
+          <div class="btn-row">
+            <button id="th-btn-open-global" type="button" class="btn btn-secondary">
+              <span class="ico" data-icon="sliders"></span>
+              <span>Global Settings</span>
+            </button>
+            <button id="th-btn-new" type="button" class="btn btn-primary">
+              <span class="ico" data-icon="plus"></span>
+              <span>Add Tunnel Host</span>
+            </button>
+          </div>
+        </header>
+
+        <article class="card">
+          <div class="card-head-row">
+            <div>
+              <h2>Shared Cloudflare Credentials</h2>
+              <p class="muted xs">All standalone tunnel hosts reuse the global Cloudflare Tunnel API credentials configured in Global Settings.</p>
+            </div>
+            <span id="th-global-token-badge" class="badge badge-slate">Token not set</span>
+          </div>
+          <div class="probe-box">
+            <div class="probe-rows">
+              <div class="probe-row">
+                <span class="muted">Account ID</span>
+                <code id="th-global-account">-</code>
+              </div>
+              <div class="probe-row">
+                <span class="muted">Tunnel ID</span>
+                <code id="th-global-tunnel">-</code>
+              </div>
+              <div class="probe-row">
+                <span class="muted">DNS Record Type</span>
+                <span class="badge badge-slate">CNAME (Proxied · TTL 1 Auto)</span>
+              </div>
+              <div class="probe-row">
+                <span class="muted">Origin Policy</span>
+                <span class="badge badge-slate">Loopback only</span>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <div class="table-card">
+          <div class="table-head-bar th-head-bar">
+            <div class="th-head-left">
+              <span class="table-title">Managed Tunnel Routes</span>
+              <span id="th-summary-text" class="muted xs"></span>
+            </div>
+            <div class="th-toolbar">
+              <input id="th-search" class="th-search-input" type="search" placeholder="Search label, hostname, or origin..." autocomplete="off">
+              <select id="th-scope-filter" class="select-sm" aria-label="Filter managed routes">
+                <option value="tunnel_host" selected>Tunnel Host only</option>
+                <option value="all_managed">All (MCP Studio managed)</option>
+              </select>
+              <button id="th-btn-check-orphans" type="button" class="btn btn-secondary btn-sm">Check Orphans</button>
+              <button id="th-btn-refresh" type="button" class="btn btn-secondary btn-sm">
+                <span class="ico" data-icon="refresh"></span>
+                <span>Refresh</span>
+              </button>
+            </div>
+          </div>
+          <p id="th-status-msg" class="cf-remote-msg xs th-msg-pad" role="status" aria-live="polite" hidden></p>
+          <div id="th-list" class="ws-rows"></div>
+          <div id="th-empty" class="empty-state" hidden>
+            <span class="empty-ico" data-icon="globe"></span>
+            <h3 id="th-empty-title">No tunnel hosts yet</h3>
+            <p id="th-empty-desc" class="muted">Click Add Tunnel Host to publish a local loopback service via Cloudflare Tunnel.</p>
+          </div>
+        </div>
+
+        <article id="th-orphans-card" class="card" hidden>
+          <div class="card-head-row">
+            <div>
+              <h2>Orphaned MCP Studio Routes</h2>
+              <p class="muted xs">DNS CNAME records tagged with <code>managed-by:mcp-studio:</code> whose local owner no longer exists. External routes are never shown.</p>
+            </div>
+            <span id="th-orphans-count" class="badge badge-slate">0</span>
+          </div>
+          <ul id="th-orphans-list" class="item-list cf-routes-scroll"></ul>
+        </article>
+      </section>
+
       <!-- =================== PAGE: GLOBAL SETTINGS ===================== -->
       <section id="page-settings" class="page" hidden>
         <header class="page-head">
@@ -3187,8 +3281,188 @@
     </div>
   </div>
 
+  <!-- Modal: Add / Edit Standalone Tunnel Host -->
+  <div id="modal-tunnel-host" class="modal-backdrop" hidden>
+    <div class="modal-card modal-lg" role="dialog" aria-modal="true" aria-labelledby="th-modal-title">
+      <div class="modal-head">
+        <div>
+          <h2 id="th-modal-title">Add Tunnel Host</h2>
+          <p class="muted xs">Publishes a loopback service via Cloudflare Remote Tunnel tagged with <code>managed-by:mcp-studio:tunnel_host:&lt;id&gt;</code>.</p>
+        </div>
+        <button id="btn-close-th-modal" type="button" class="btn btn-ghost btn-icon" aria-label="Close">
+          <span class="ico" data-icon="x"></span>
+        </button>
+      </div>
+      <form id="th-form" class="form-stack" autocomplete="off">
+        <div class="form-row">
+          <label class="field">
+            <span>Label</span>
+            <input name="label" required maxlength="120" placeholder="e.g. Local Grafana UI" autocomplete="off">
+          </label>
+          <label class="field">
+            <span>Slug (optional)</span>
+            <input name="slug" maxlength="64" placeholder="Auto-derived from label" autocomplete="off" spellcheck="false">
+          </label>
+        </div>
+        <label class="field">
+          <span>Description (optional)</span>
+          <input name="description" maxlength="500" placeholder="Short note about this local service" autocomplete="off">
+        </label>
+        <label class="checkbox-row">
+          <input type="checkbox" name="enabled" checked>
+          <span>Enabled (allow syncing to Cloudflare Tunnel API)</span>
+        </label>
+
+        <div class="cf-host-row">
+          <label class="field">
+            <span>Subdomain</span>
+            <input name="subdomain" placeholder="grafana" autocomplete="off" spellcheck="false" maxlength="63">
+          </label>
+          <span class="cf-host-dot" aria-hidden="true">.</span>
+          <label class="field">
+            <span>Domain</span>
+            <select name="zone_id">
+              <option value="">Load domains first</option>
+            </select>
+          </label>
+          <button id="th-btn-load-zones" type="button" class="btn btn-secondary">Load Domains</button>
+        </div>
+        <p class="muted xs">Single label only. Root (@), wildcards, dots, and reserved labels are blocked. Conflicting routes owned by external apps or other MCP Studio services are rejected.</p>
+        <p id="th-conflict-warn" class="cf-remote-msg is-error xs" role="alert" hidden></p>
+
+        <div class="form-row-3">
+          <label class="field">
+            <span>Origin Scheme</span>
+            <select name="origin_scheme">
+              <option value="http">http</option>
+              <option value="https">https</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Origin Host (loopback only)</span>
+            <select name="origin_host">
+              <option value="127.0.0.1">127.0.0.1</option>
+              <option value="localhost">localhost</option>
+              <option value="::1">::1</option>
+              <option value="[::1]">[::1]</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Origin Port (required)</span>
+            <input name="origin_port" type="number" required min="1" max="65535" placeholder="3000">
+          </label>
+        </div>
+
+        <div class="probe-box">
+          <div class="probe-rows">
+            <div class="probe-row">
+              <span class="muted">Effective Origin</span>
+              <code id="th-effective-origin">-</code>
+            </div>
+            <div class="probe-row">
+              <span class="muted">Target Hostname</span>
+              <code id="th-effective-hostname">-</code>
+            </div>
+            <div class="probe-row">
+              <span class="muted">DNS Comment Tag</span>
+              <code id="th-dns-comment">managed-by:mcp-studio:tunnel_host:(assigned on create)</code>
+            </div>
+          </div>
+        </div>
+
+        <label class="checkbox-row">
+          <input type="checkbox" name="manage_dns" checked>
+          <span>Auto-create / update Cloudflare DNS CNAME (&lt;tunnel_id&gt;.cfargotunnel.com)</span>
+        </label>
+
+        <div class="probe-box">
+          <div class="probe-rows">
+            <div class="probe-row">
+              <span class="muted">DNS Proxy Mode</span>
+              <span class="badge badge-emerald">Proxied (Orange Cloud)</span>
+            </div>
+            <div class="probe-row">
+              <span class="muted">DNS TTL</span>
+              <code>1 (Automatic)</code>
+            </div>
+          </div>
+        </div>
+
+        <details class="advanced-fold">
+          <summary>Origin Timeouts &amp; Keep-Alive (connectTimeout, tlsTimeout, keepAliveTimeout)</summary>
+          <div class="form-stack">
+            <div class="form-row-3">
+              <label class="field">
+                <span>Connect Timeout (sec)</span>
+                <input name="connect_timeout_secs" type="number" min="1" max="300" value="30">
+              </label>
+              <label class="field">
+                <span>TLS Handshake Timeout (sec)</span>
+                <input name="tls_timeout_secs" type="number" min="1" max="300" value="10">
+              </label>
+              <label class="field">
+                <span>TCP Keep-Alive Interval (sec)</span>
+                <input name="tcp_keep_alive_secs" type="number" min="5" max="600" value="30">
+              </label>
+            </div>
+            <div class="form-row-3">
+              <label class="field">
+                <span>Keep-Alive Idle Timeout (sec)</span>
+                <input name="keep_alive_timeout_secs" type="number" min="5" max="3600" value="90">
+              </label>
+              <label class="field">
+                <span>Max Keep-Alive Connections</span>
+                <input name="keep_alive_connections" type="number" min="1" max="1000" value="100">
+              </label>
+              <label class="field">
+                <span>HTTP Host Header (optional)</span>
+                <input name="http_host_header" placeholder="Optional Host header">
+              </label>
+            </div>
+            <div class="checkbox-grid">
+              <label class="checkbox-row">
+                <input type="checkbox" name="no_tls_verify">
+                <span>Skip local TLS certificate verification (noTLSVerify)</span>
+              </label>
+              <label class="checkbox-row">
+                <input type="checkbox" name="no_happy_eyeballs">
+                <span>Disable IPv4/IPv6 Happy Eyeballs (noHappyEyeballs)</span>
+              </label>
+            </div>
+          </div>
+        </details>
+
+        <p id="th-form-msg" class="cf-remote-msg xs" role="status" aria-live="polite" hidden></p>
+        <div class="modal-foot">
+          <button id="btn-cancel-th-modal" type="button" class="btn btn-ghost">Cancel</button>
+          <button id="th-btn-save" type="submit" class="btn btn-primary">Create Tunnel Host</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Confirm Delete Tunnel Host -->
+  <div id="modal-tunnel-host-delete" class="modal-backdrop" hidden>
+    <div class="modal-card modal-sm" role="dialog" aria-modal="true" aria-labelledby="th-delete-title">
+      <div class="modal-head">
+        <div>
+          <h2 id="th-delete-title">Delete Tunnel Host</h2>
+        </div>
+        <button id="btn-close-th-delete" type="button" class="btn btn-ghost btn-icon" aria-label="Close">
+          <span class="ico" data-icon="x"></span>
+        </button>
+      </div>
+      <p id="th-delete-desc" class="muted xs"></p>
+      <div class="modal-foot">
+        <button id="btn-cancel-th-delete" type="button" class="btn btn-ghost">Cancel</button>
+        <button id="btn-confirm-th-delete" type="button" class="btn btn-danger">Delete</button>
+      </div>
+    </div>
+  </div>
+
   <script src="/assets/js/core.js"></script>
   <script src="/assets/js/proxy-hub.js"></script>
+  <script src="/assets/js/tunnel-hosts.js"></script>
   <script src="/assets/js/workspace.js"></script>
   <script src="/assets/js/commands.js"></script>
   <script src="/assets/js/tickets.js"></script>

@@ -634,7 +634,7 @@ function setHash(hash) {
 
 function navigate(page, updateHash = true) {
   currentPage = page;
-  for (const p of ["workspaces", "proxy-hub", "proxy-detail", "ws-detail", "observability", "settings", "docs"]) {
+  for (const p of ["workspaces", "proxy-hub", "proxy-detail", "ws-detail", "observability", "tunnel-hosts", "settings", "docs"]) {
     const el = $(`page-${p}`);
     if (el) el.hidden = p !== page;
   }
@@ -701,6 +701,11 @@ async function applyHashRoute() {
   if (h === "#observability") {
     navigate("observability", false);
     await refreshAudit();
+    return;
+  }
+  if (h === "#tunnel-hosts") {
+    navigate("tunnel-hosts", false);
+    await loadTunnelHosts();
     return;
   }
   if (h === "#docs" || h.startsWith("#docs/")) {
@@ -780,6 +785,7 @@ async function loadDashboard() {
   await Promise.all([
     refreshWorkspaces(),
     loadProxyHub(),
+    loadTunnelHosts(),
     refreshSessions(),
     refreshMfaStatus(),
     refreshSettings(),

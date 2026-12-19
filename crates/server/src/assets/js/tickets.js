@@ -2472,6 +2472,13 @@ function startLiveStream() {
       }
     });
   });
+  liveSource.addEventListener("tunnel_host.updated", (e) => {
+    handleSseEvent("tunnel_host.updated", e, () => {
+      if (typeof loadTunnelHosts === "function") {
+        loadTunnelHosts();
+      }
+    });
+  });
   liveSource.onerror = () => {
     if (liveSource) { liveSource.close(); liveSource = null; }
     startPollingFallback();

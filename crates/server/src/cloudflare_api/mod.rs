@@ -26,10 +26,16 @@ mod handlers;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use client::fetch_zones_and_routes_inventory;
 pub use client::{
-    CloudflareCleanupOutcome, CloudflareDiscoveredRoute, CloudflareSyncOutcome,
-    CloudflareZoneOption, execute_cloudflare_cleanup, execute_cloudflare_sync,
-    fetch_authorized_zones, merge_cloudflare_ingress, remove_cloudflare_ingress_rule,
+    CleanupExecutionSpec, CloudflareCleanupOutcome, CloudflareDiscoveredRoute,
+    CloudflareSyncOutcome, CloudflareZoneOption, SyncExecutionSpec, execute_cloudflare_cleanup,
+    execute_cloudflare_sync, fetch_authorized_zones, merge_cloudflare_ingress,
+    remove_cloudflare_ingress_rule,
+};
+pub(crate) use guards::{
+    check_hostname_external_conflict, verify_hostname_subdomain_safety_without_dns,
+    verify_loopback_service_url,
 };
 pub use guards::{ingress_contains_hostname_rule, verify_least_privilege_api_token};
 pub use handlers::{
@@ -41,6 +47,7 @@ pub use handlers::{
     workspace_cf_remote_cleanup_orphan, workspace_cf_remote_get, workspace_cf_remote_put,
     workspace_cf_remote_sync, workspace_cf_remote_zones,
 };
+pub(crate) use handlers::{cleanup_orphan_with_creds, run_cloudflare_cleanup_report};
 
 use std::time::Duration;
 
@@ -53,9 +60,11 @@ use crate::tunnel::TUNNEL_SECRET_NAME;
 use mcp_studio_core::proxy::SsrfPolicy;
 use mcp_studio_storage::proxy_hub::{self as proxy_repo, ProxyHubError, SECRET_TUNNEL_TOKEN};
 use mcp_studio_storage::secrets::{self, SecretOwnerType};
+use mcp_studio_storage::tunnel_hosts;
 use mcp_studio_storage::tunnels::{
     self, CF_API_TOKEN_SECRET_NAME, CF_GLOBAL_SECRET_OWNER_ID, CF_REMOTE_OWNER_PROXY,
-    CF_REMOTE_OWNER_WORKSPACE, CloudflareRemoteTunnelConfig, TunnelError, valid_cf_identifier,
+    CF_REMOTE_OWNER_TUNNEL_HOST, CF_REMOTE_OWNER_WORKSPACE, CloudflareRemoteTunnelConfig,
+    TunnelError, valid_cf_identifier,
 };
 use mcp_studio_storage::workspaces;
 
@@ -64,7 +73,7 @@ pub const CF_MANAGED_COMMENT_PREFIX: &str = "managed-by:mcp-studio";
 const CF_HTTP_TIMEOUT: Duration = Duration::from_secs(12);
 const CF_MAX_RESPONSE_BYTES: usize = 256 * 1024;
 
-fn resolve_cf_endpoint(_state: &SharedState) -> (String, SsrfPolicy) {
+pub(crate) fn resolve_cf_endpoint(_state: &SharedState) -> (String, SsrfPolicy) {
     #[cfg(test)]
     {
         if let Some(override_ep) = mcp_studio_core::lock(&_state.control.cf_test_endpoint).clone() {
@@ -200,17 +209,17 @@ impl CfWireError {
         }
     }
 
-    fn into_api_error(self) -> ApiError {
+    pub(crate) fn into_api_error(self) -> ApiError {
         ApiError::owned(self.status, self.code, self.message)
     }
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct KnownStudioOwner {
-    owner_type: String,
-    owner_id: String,
-    owner_name: String,
-    hostname: String,
+pub(crate) struct KnownStudioOwner {
+    pub(crate) owner_type: String,
+    pub(crate) owner_id: String,
+    pub(crate) owner_name: String,
+    pub(crate) hostname: String,
 }
 
 pub(super) struct ResolvedOwnerContext {
@@ -281,7 +290,7 @@ impl ResolvedOwnerContext {
     }
 }
 
-pub(super) fn map_storage_err(e: TunnelError) -> ApiError {
+pub(crate) fn map_storage_err(e: TunnelError) -> ApiError {
     match e {
         TunnelError::InvalidCloudflareRemoteConfig(msg) => {
             ApiError::owned(StatusCode::UNPROCESSABLE_ENTITY, "invalid_config", msg)
@@ -289,7 +298,7 @@ pub(super) fn map_storage_err(e: TunnelError) -> ApiError {
         TunnelError::DuplicateDomain => ApiError::new(
             StatusCode::CONFLICT,
             "duplicate_domain",
-            "selected subdomain and domain is already used by another workspace or proxy",
+            "selected subdomain and domain is already used by another workspace, proxy, or tunnel host",
         ),
         TunnelError::InvalidHostname => ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -322,7 +331,7 @@ pub(super) fn map_proxy_err(e: ProxyHubError) -> ApiError {
     }
 }
 
-pub(super) fn format_origin_service_url(scheme: &str, host: &str, port: u16) -> String {
+pub(crate) fn format_origin_service_url(scheme: &str, host: &str, port: u16) -> String {
     let bracketed = host_bracket(host);
     format!("{scheme}://{bracketed}:{port}")
 }
@@ -598,25 +607,30 @@ pub(super) fn resolve_proxy_context(
 
 // ---------------------------------------------------------------- Request Body & Save Helper
 
-pub(super) fn collect_known_studio_owners(conn: &rusqlite::Connection) -> Vec<KnownStudioOwner> {
+pub(crate) fn collect_known_studio_owners(conn: &rusqlite::Connection) -> Vec<KnownStudioOwner> {
     let remote_cfgs = tunnels::list_cf_remote_configs(conn).unwrap_or_default();
     let mut out = Vec::new();
     for c in remote_cfgs {
         let Some(host) = c.composed_hostname().or(c.last_synced_hostname.clone()) else {
             continue;
         };
-        let owner_name = if c.owner_type == CF_REMOTE_OWNER_WORKSPACE {
-            workspaces::get(conn, &c.owner_id)
+        let owner_name = match c.owner_type.as_str() {
+            CF_REMOTE_OWNER_WORKSPACE => workspaces::get(conn, &c.owner_id)
                 .ok()
                 .flatten()
                 .map(|w| w.title)
-                .unwrap_or_else(|| c.owner_id.clone())
-        } else {
-            proxy_repo::get_proxy(conn, &c.owner_id)
+                .unwrap_or_else(|| c.owner_id.clone()),
+            CF_REMOTE_OWNER_PROXY => proxy_repo::get_proxy(conn, &c.owner_id)
                 .ok()
                 .flatten()
                 .map(|p| p.slug)
-                .unwrap_or_else(|| c.owner_id.clone())
+                .unwrap_or_else(|| c.owner_id.clone()),
+            CF_REMOTE_OWNER_TUNNEL_HOST => tunnel_hosts::get_tunnel_host(conn, &c.owner_id)
+                .ok()
+                .flatten()
+                .map(|th| format!("Tunnel Host: {}", th.label))
+                .unwrap_or_else(|| format!("Tunnel Host: {}", c.owner_id)),
+            _ => c.owner_id.clone(),
         };
         out.push(KnownStudioOwner {
             owner_type: c.owner_type,

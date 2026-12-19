@@ -37,6 +37,7 @@ pub mod tls;
 pub mod tools;
 pub mod tunnel;
 pub mod tunnel_api;
+pub mod tunnel_hosts_api;
 pub mod virtual_editor;
 pub mod workspaces_api;
 

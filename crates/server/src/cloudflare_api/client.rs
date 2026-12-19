@@ -423,7 +423,7 @@ type HostInventoryEntry = (
 
 // Aggregates Cloudflare zones, DNS records, and tunnel ingress rules in one blocking pass.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn fetch_zones_and_routes_inventory(
+pub(crate) fn fetch_zones_and_routes_inventory(
     api_base_url: &str,
     api_token: &str,
     account_id: Option<&str>,

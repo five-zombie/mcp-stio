@@ -59,6 +59,7 @@ const APP_CSS: &str = include_str!("../assets/app.css");
 const APP_JS: &str = include_str!("../assets/app.js");
 const JS_CORE: &str = include_str!("../assets/js/core.js");
 const JS_PROXY_HUB: &str = include_str!("../assets/js/proxy-hub.js");
+const JS_TUNNEL_HOSTS: &str = include_str!("../assets/js/tunnel-hosts.js");
 const JS_WORKSPACE: &str = include_str!("../assets/js/workspace.js");
 const JS_COMMANDS: &str = include_str!("../assets/js/commands.js");
 const JS_TICKETS: &str = include_str!("../assets/js/tickets.js");
@@ -358,6 +359,7 @@ pub fn router(state: SharedState) -> Router {
         .route("/assets/app.js", get(asset_js))
         .route("/assets/js/core.js", get(asset_js_core))
         .route("/assets/js/proxy-hub.js", get(asset_js_proxy_hub))
+        .route("/assets/js/tunnel-hosts.js", get(asset_js_tunnel_hosts))
         .route("/assets/js/workspace.js", get(asset_js_workspace))
         .route("/assets/js/commands.js", get(asset_js_commands))
         .route("/assets/js/tickets.js", get(asset_js_tickets))
@@ -437,6 +439,30 @@ pub fn router(state: SharedState) -> Router {
         .route(
             "/api/v1/system/cloudflare/verify",
             post(crate::cloudflare_api::global_cf_settings_verify),
+        )
+        // F41 (FR-16) — Global Menu Standalone Tunnel Hosts
+        .route(
+            "/api/v1/tunnel-hosts",
+            get(crate::tunnel_hosts_api::tunnel_hosts_list)
+                .post(crate::tunnel_hosts_api::tunnel_hosts_create),
+        )
+        .route(
+            "/api/v1/tunnel-hosts/zones",
+            get(crate::tunnel_hosts_api::tunnel_hosts_zones),
+        )
+        .route(
+            "/api/v1/tunnel-hosts/cleanup-orphan",
+            post(crate::tunnel_hosts_api::tunnel_hosts_cleanup_orphan),
+        )
+        .route(
+            "/api/v1/tunnel-hosts/{id}",
+            get(crate::tunnel_hosts_api::tunnel_hosts_get)
+                .put(crate::tunnel_hosts_api::tunnel_hosts_put)
+                .delete(crate::tunnel_hosts_api::tunnel_hosts_delete),
+        )
+        .route(
+            "/api/v1/tunnel-hosts/{id}/sync",
+            post(crate::tunnel_hosts_api::tunnel_hosts_sync),
         )
         // Agent Support GitHub App Bot configuration & connection verification (AS-A.3)
         .route(
@@ -1301,6 +1327,10 @@ async fn asset_js_commands() -> impl IntoResponse {
 
 async fn asset_js_tickets() -> impl IntoResponse {
     js_asset(JS_TICKETS)
+}
+
+async fn asset_js_tunnel_hosts() -> impl IntoResponse {
+    js_asset(JS_TUNNEL_HOSTS)
 }
 
 async fn asset_js_docs_en() -> impl IntoResponse {
@@ -4741,6 +4771,96 @@ mod tests {
                 .control
                 .reclaim_live_workspaces_cache(PressureLevel::Contention, 20_100)
         );
+    }
+
+    #[tokio::test]
+    async fn f41_t41_3_tunnel_hosts_dashboard_assets_and_csp_cleanliness() {
+        let state = test_state(None);
+        let app = router(state);
+
+        let html_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header(header::HOST, "127.0.0.1:8787")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(html_res.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            html_res
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        for needle in [
+            r#"data-nav="tunnel-hosts""#,
+            r#"id="nav-tunnel-hosts-count""#,
+            r#"id="page-tunnel-hosts""#,
+            r#"id="th-scope-filter""#,
+            r#"value="tunnel_host""#,
+            r#"value="all_managed""#,
+            r#"id="modal-tunnel-host""#,
+            r#"id="modal-tunnel-host-delete""#,
+            r#"id="th-form""#,
+            r#"/assets/js/tunnel-hosts.js""#,
+        ] {
+            assert!(html.contains(needle), "index.html missing {needle}");
+        }
+
+        let js_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/assets/js/tunnel-hosts.js")
+                    .header(header::HOST, "127.0.0.1:8787")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(js_res.status(), StatusCode::OK);
+        assert_eq!(
+            js_res
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/javascript; charset=utf-8")
+        );
+        let js = String::from_utf8(
+            js_res
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        for banned in [
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "localStorage",
+            "sessionStorage",
+            "eval(",
+        ] {
+            assert!(
+                !js.contains(banned),
+                "tunnel-hosts.js contains banned CSP token {banned}"
+            );
+        }
+        assert!(js.contains("/api/v1/tunnel-hosts"));
+        assert!(js.contains("all_managed"));
+        assert!(js.contains("loadTunnelHosts"));
+        assert!(js.contains("bindTunnelHosts"));
     }
 
     #[tokio::test]

@@ -790,8 +790,8 @@ window.MCP_STUDIO_DOCS_I18N.en = {
       category: "Networking",
       title: "Cloudflare Remote Tunnel Sync, Guards & CORS",
       lead: "Provision Cloudflare Tunnel ingress rules and Zone DNS CNAME records directly from the Dashboard with least-privilege token verification and anti-wipe/anti-hijack guards.",
-      readTime: 7,
-      updated: "2026-12-15",
+      readTime: 8,
+      updated: "2026-12-19",
       tags: ["cloudflare", "tunnel", "dns", "cname", "cors", "anti-wipe", "security"],
       sections: [
         {
@@ -845,6 +845,24 @@ window.MCP_STUDIO_DOCS_I18N.en = {
               type: "callout",
               variant: "tip",
               text: "Set CORS mode to `auto` on your workspace or proxy so browser-based MCP clients on your configured public domain automatically receive `Access-Control-Allow-Origin`, `Vary: Origin`, and exposed `Mcp-Session-Id` headers without opening wildcard origins.",
+            },
+          ],
+        },
+        {
+          id: "standalone-tunnel-hosts",
+          heading: "Global Menu: Standalone Tunnel Host (`#tunnel-hosts`)",
+          blocks: [
+            {
+              type: "p",
+              text: "Use the global **Tunnel Host** menu in the sidebar to publish local loopback services without attaching them to a workspace or proxy instance. Every entry reuses the shared global Cloudflare credentials, requires an explicit manual `origin_port` (`1..=65535`), keeps `origin_host` locked to loopback (`127.0.0.1`, `localhost`, `::1`, `[::1]`), and tags its DNS `CNAME` record with `comment: \"managed-by:mcp-studio:tunnel_host:<id>\"`.",
+            },
+            {
+              type: "ul",
+              items: [
+                "**Filtered Route Inventory:** Defaults to **Tunnel Host only** (`?scope=tunnel_host`). Switch the dropdown to **All (MCP Studio managed)** (`?scope=all_managed`) to inspect Tunnel Host, Workspace, and Proxy routes together without showing external DNS/ingress records.",
+                "**Orphan Cleanup & Verified Delete:** Deleting a Tunnel Host or clicking **Check Orphans** removes the ingress rule only after verifying and deleting its owned DNS `CNAME` record (`dns_action == \"deleted\"`).",
+                "**Cross-Menu Ownership:** Workspace and Proxy Hub route inventories recognize Tunnel Host entries as `MCP Studio (Tunnel Host: <label>)` and reject subdomain collisions with `409 external_resource_protected`.",
+              ],
             },
           ],
         },
