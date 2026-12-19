@@ -95,6 +95,20 @@ impl std::fmt::Display for UpstreamError {
 
 impl std::error::Error for UpstreamError {}
 
+fn map_upstream_write_err(e: rusqlite::Error) -> UpstreamError {
+    // Only UNIQUE failures on `(workspace_id, name)` are DuplicateName; PK/FK/CHECK stay Db errors.
+    if let rusqlite::Error::SqliteFailure(ref err, ref msg) = e
+        && err.code == rusqlite::ErrorCode::ConstraintViolation
+        && err.extended_code == 2067
+        && msg.as_deref().is_some_and(|m| {
+            m.contains("upstream_connections.workspace_id, upstream_connections.name")
+        })
+    {
+        return UpstreamError::DuplicateName;
+    }
+    UpstreamError::Db(map_sql_err(e, ""))
+}
+
 fn validate_fields(
     name: &str,
     url: &str,
@@ -179,11 +193,7 @@ pub fn create(
         ],
     );
     if let Err(e) = res {
-        let mapped = map_sql_err(e, "");
-        if matches!(mapped, DbError::Constraint) {
-            return Err(UpstreamError::DuplicateName);
-        }
-        return Err(UpstreamError::Db(mapped));
+        return Err(map_upstream_write_err(e));
     }
     conn.execute(
         "INSERT OR IGNORE INTO upstream_runtime (connection_id, status, updated_at) VALUES (?1, 'unknown', ?2)",
@@ -274,14 +284,7 @@ pub fn update(
                 updated.id,
             ],
         )
-        .map_err(|e| {
-            let mapped = map_sql_err(e, "");
-            if matches!(mapped, DbError::Constraint) {
-                UpstreamError::DuplicateName
-            } else {
-                UpstreamError::Db(mapped)
-            }
-        })?;
+        .map_err(map_upstream_write_err)?;
     if n == 0 {
         return Err(UpstreamError::NotFound);
     }
@@ -482,6 +485,127 @@ mod tests {
             )
             .unwrap()
             .is_none()
+        );
+    }
+
+    #[test]
+    fn map_upstream_write_err_distinguishes_duplicate_name_from_other_constraints() {
+        let db = test_db();
+        let prod = SsrfPolicy::default();
+        let headers = BTreeMap::new();
+        let ok_url = format!("{}://{}/mcp", "https", "mcp.example.com");
+
+        let first = create(
+            db.conn(),
+            &NewUpstream {
+                id: "up-a",
+                workspace_id: DEFAULT_WORKSPACE,
+                name: "shared-name",
+                url: &ok_url,
+                transport: "streamable",
+                auth_mode: "none",
+                headers: &headers,
+                timeout_ms: 10_000,
+                health_path: "/health",
+                enabled: true,
+                now: 1000,
+            },
+            prod,
+        )
+        .unwrap();
+        let mut second = create(
+            db.conn(),
+            &NewUpstream {
+                id: "up-b",
+                workspace_id: DEFAULT_WORKSPACE,
+                name: "other-name",
+                url: &ok_url,
+                transport: "streamable",
+                auth_mode: "none",
+                headers: &headers,
+                timeout_ms: 10_000,
+                health_path: "/health",
+                enabled: true,
+                now: 1001,
+            },
+            prod,
+        )
+        .unwrap();
+
+        let dup_create = create(
+            db.conn(),
+            &NewUpstream {
+                id: "up-c",
+                workspace_id: DEFAULT_WORKSPACE,
+                name: "shared-name",
+                url: &ok_url,
+                transport: "streamable",
+                auth_mode: "none",
+                headers: &headers,
+                timeout_ms: 10_000,
+                health_path: "/health",
+                enabled: true,
+                now: 1002,
+            },
+            prod,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(dup_create, UpstreamError::DuplicateName),
+            "{dup_create:?}"
+        );
+
+        second.name = first.name.clone();
+        let dup_update = update(db.conn(), &second, prod).unwrap_err();
+        assert!(
+            matches!(dup_update, UpstreamError::DuplicateName),
+            "{dup_update:?}"
+        );
+
+        let pk_err = create(
+            db.conn(),
+            &NewUpstream {
+                id: "up-a",
+                workspace_id: DEFAULT_WORKSPACE,
+                name: "unique-name",
+                url: &ok_url,
+                transport: "streamable",
+                auth_mode: "none",
+                headers: &headers,
+                timeout_ms: 10_000,
+                health_path: "/health",
+                enabled: true,
+                now: 1003,
+            },
+            prod,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(pk_err, UpstreamError::Db(DbError::Constraint)),
+            "expected Db(Constraint) for PK clash, got {pk_err:?}"
+        );
+
+        let fk_err = create(
+            db.conn(),
+            &NewUpstream {
+                id: "up-fk",
+                workspace_id: "ws-missing",
+                name: "fk-name",
+                url: &ok_url,
+                transport: "streamable",
+                auth_mode: "none",
+                headers: &headers,
+                timeout_ms: 10_000,
+                health_path: "/health",
+                enabled: true,
+                now: 1004,
+            },
+            prod,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(fk_err, UpstreamError::Db(DbError::Constraint)),
+            "expected Db(Constraint) for FK violation, got {fk_err:?}"
         );
     }
 }

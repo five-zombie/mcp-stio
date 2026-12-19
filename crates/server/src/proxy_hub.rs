@@ -685,7 +685,8 @@ impl ProxyHubSupervisor {
             } else if dns_status == "active" {
                 "degraded"
             } else {
-                "pending"
+                // `proxy_tunnels.runtime_status` disallows 'pending'; DNS wait state lives in `dns_status`.
+                "starting"
             }
         } else {
             tun.runtime_status.as_str()
@@ -2754,6 +2755,65 @@ mod tests {
             .unwrap();
         assert_eq!(ok.runtime_status, "running");
         assert!(state.control.proxy_hub.stop_tunnel(&state, &px.id, now + 1));
+    }
+
+    #[test]
+    fn verify_tunnel_external_dns_pending_persists_valid_runtime_status() {
+        let state = test_state();
+        let now = 1_700_000_000_000i64;
+        // RFC 2606 `.invalid` domain guarantees unresolved DNS without network flakiness.
+        let tunnel_host = ["unresolved", "proxy", "invalid"].join(".");
+
+        let px = {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            let px = repo::create_proxy(
+                db.conn(),
+                &NewProxyInstance {
+                    slug: Some("ext-verify-pending".into()),
+                    title: "External Verify Pending".into(),
+                    description: String::new(),
+                    host: LOOPBACK.into(),
+                    preferred_port: None,
+                    target_url: local_url(9999, "/mcp"),
+                    transport: "streamable".into(),
+                    timeout_ms: 10_000,
+                    allow_localhost_target: true,
+                    auto_start: false,
+                },
+                now,
+            )
+            .unwrap();
+            repo::upsert_tunnel(db.conn(), &px.id, "external", Some(&tunnel_host), None, now)
+                .unwrap();
+            px
+        };
+
+        let verified = state
+            .control
+            .proxy_hub
+            .verify_tunnel(&state, &px.id, now + 10)
+            .unwrap();
+        assert_eq!(verified.dns_status, "pending");
+        assert!(verified.resolved_ips.is_empty());
+        assert_eq!(verified.reachable, Some(false));
+        assert_eq!(verified.health_status, "dns_pending");
+        assert_eq!(verified.health_detail, "DNS has not resolved yet");
+        assert_eq!(
+            verified.public_url.as_deref(),
+            Some(format!("https://{tunnel_host}").as_str())
+        );
+
+        let persisted = {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            repo::get_tunnel(db.conn(), &px.id).unwrap().unwrap()
+        };
+        assert_eq!(persisted.runtime_status, "starting");
+        assert_eq!(persisted.dns_status, "pending");
+        assert_eq!(
+            persisted.last_error.as_deref(),
+            Some("DNS has not resolved yet")
+        );
+        assert_eq!(persisted.updated_at, now + 10);
     }
 
     #[tokio::test]

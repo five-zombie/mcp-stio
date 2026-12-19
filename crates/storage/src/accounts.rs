@@ -97,10 +97,16 @@ fn sql(e: rusqlite::Error) -> AccountError {
 }
 
 fn sql_owned(e: rusqlite::Error) -> AccountError {
-    match crate::db::map_sql_err(e, "") {
-        crate::db::DbError::Constraint => AccountError::UserExists,
-        other => AccountError::Db(other.to_string()),
+    // Map only singleton `users.id` (PK 1555) and `users.username` (UNIQUE 2067) collisions to UserExists.
+    if let rusqlite::Error::SqliteFailure(ref err, ref msg) = e
+        && err.code == rusqlite::ErrorCode::ConstraintViolation
+        && let Some(m) = msg.as_deref()
+        && ((err.extended_code == 2067 && m.contains("users.username"))
+            || (err.extended_code == 1555 && m.contains("users.id")))
+    {
+        return AccountError::UserExists;
     }
+    AccountError::Db(crate::db::map_sql_err(e, "").to_string())
 }
 
 /// Username: 3–32 characters, alphanumeric/`_`/`-`.
@@ -2003,5 +2009,51 @@ mod tests {
             .unwrap()
         );
         assert!(list_sessions(conn, 1).unwrap().is_empty());
+    }
+
+    #[test]
+    fn sql_owned_distinguishes_user_exists_from_other_constraints() {
+        let db = temp_db("sql_owned_constraints");
+        let conn = db.conn();
+        create_user(conn, "admin", "Admin", "hash-1", 100).unwrap();
+
+        let pk_err = conn
+            .execute(
+                "INSERT INTO users (id, username, display_name, password_hash, created_at, updated_at)
+                 VALUES (1, 'other', 'Other', 'hash-2', 101, 101)",
+                [],
+            )
+            .map_err(sql_owned)
+            .unwrap_err();
+        assert_eq!(pk_err, AccountError::UserExists);
+
+        let uniq_username_err = sql_owned(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(2067),
+            Some("UNIQUE constraint failed: users.username".into()),
+        ));
+        assert_eq!(uniq_username_err, AccountError::UserExists);
+
+        let check_err = conn
+            .execute(
+                "INSERT INTO users (id, username, display_name, password_hash, created_at, updated_at)
+                 VALUES (2, 'second', 'Second', 'hash-3', 102, 102)",
+                [],
+            )
+            .map_err(sql_owned)
+            .unwrap_err();
+        assert_eq!(check_err, AccountError::Db("constraint violation".into()));
+
+        let not_null_err = conn
+            .execute(
+                "INSERT INTO users (id, username, display_name, password_hash, created_at, updated_at)
+                 VALUES (1, 'nullname', NULL, 'hash-4', 103, 103)",
+                [],
+            )
+            .map_err(sql_owned)
+            .unwrap_err();
+        assert_eq!(
+            not_null_err,
+            AccountError::Db("constraint violation".into())
+        );
     }
 }

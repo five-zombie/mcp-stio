@@ -103,11 +103,17 @@ impl std::fmt::Display for ProxyHubError {
 impl std::error::Error for ProxyHubError {}
 
 fn map_db(e: rusqlite::Error) -> ProxyHubError {
-    let mapped = map_sql_err(e, "proxy_hub");
-    match &mapped {
-        DbError::Constraint => ProxyHubError::DuplicateSlug,
-        _ => ProxyHubError::Db(mapped),
+    // Only UNIQUE failures on `proxy_instances.slug` are DuplicateSlug; CHECK/FK/other constraints stay Db errors.
+    if let rusqlite::Error::SqliteFailure(ref err, ref msg) = e
+        && err.code == rusqlite::ErrorCode::ConstraintViolation
+        && err.extended_code == 2067
+        && msg
+            .as_deref()
+            .is_some_and(|m| m.contains("proxy_instances.slug"))
+    {
+        return ProxyHubError::DuplicateSlug;
     }
+    ProxyHubError::Db(map_sql_err(e, "proxy_hub"))
 }
 
 fn new_id(prefix: &str) -> String {
@@ -2946,5 +2952,34 @@ mod tests {
 
         let rotated = rotate_token(c, &px.id, &tok_scoped.token.id, 1_520, &pepper).unwrap();
         assert_eq!(rotated.token.scopes, vec!["gh:write".to_string()]);
+    }
+
+    #[test]
+    fn map_db_distinguishes_duplicate_slug_from_check_constraint() {
+        let db = test_db();
+        let c = db.conn();
+        let spec = NewProxyInstance {
+            slug: Some("dup-check".into()),
+            title: "Dup Check".into(),
+            description: String::new(),
+            host: "127.0.0.1".into(),
+            preferred_port: None,
+            target_url: format!("http://{}:{}/mcp", std::net::Ipv4Addr::LOCALHOST, 9121),
+            transport: "streamable".into(),
+            timeout_ms: DEFAULT_TIMEOUT_MS,
+            allow_localhost_target: true,
+            auto_start: false,
+        };
+        let px = create_proxy(c, &spec, 1_000).unwrap();
+
+        let dup_err = create_proxy(c, &spec, 1_001).unwrap_err();
+        assert!(matches!(dup_err, ProxyHubError::DuplicateSlug), "{dup_err}");
+
+        let check_err =
+            update_tunnel_status(c, &px.id, "pending", "pending", None, 1_002).unwrap_err();
+        assert!(
+            matches!(check_err, ProxyHubError::Db(DbError::Constraint)),
+            "expected Db(Constraint), got {check_err:?}"
+        );
     }
 }

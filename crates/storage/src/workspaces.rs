@@ -182,10 +182,17 @@ fn map(e: rusqlite::Error) -> DbError {
 }
 
 fn map_ws_err(e: rusqlite::Error) -> WorkspaceError {
-    match crate::db::map_sql_err(e, "workspaces") {
-        DbError::Constraint => WorkspaceError::DuplicateSlug,
-        other => WorkspaceError::Db(other.to_string()),
+    // Only UNIQUE failures on `workspaces.slug` are DuplicateSlug; CHECK/FK/PK constraints stay Db errors.
+    if let rusqlite::Error::SqliteFailure(ref err, ref msg) = e
+        && err.code == rusqlite::ErrorCode::ConstraintViolation
+        && err.extended_code == 2067
+        && msg
+            .as_deref()
+            .is_some_and(|m| m.contains("workspaces.slug"))
+    {
+        return WorkspaceError::DuplicateSlug;
     }
+    WorkspaceError::Db(crate::db::map_sql_err(e, "workspaces").to_string())
 }
 
 pub const MIN_WORKSPACE_TITLE_LEN: usize = 5;
@@ -2194,6 +2201,39 @@ mod tests {
         assert_eq!(target.tool_list_mode, "grouped");
         apply_portable_bundle_policies(&c, &target.id, &bundle, 105).unwrap();
         assert_eq!(get(&c, &target.id).unwrap().unwrap().tool_list_mode, "flat");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn map_ws_err_distinguishes_duplicate_slug_from_other_constraints() {
+        let (dir, c) = conn();
+        let ws = create(&c, &sample_spec("dup-ws", "/tmp/dup-ws-1"), 100).unwrap();
+
+        let dup_err = create(&c, &sample_spec("dup-ws", "/tmp/dup-ws-2"), 101).unwrap_err();
+        assert_eq!(dup_err, WorkspaceError::DuplicateSlug);
+
+        let pk_err = c
+            .execute(
+                "INSERT INTO workspaces (
+                    id, slug, title, project_dir, mcp_name, mcp_version, auth_mode, created_at, updated_at
+                 ) VALUES (?1, 'unique-ws-slug', 'PK Clash', '/tmp/pk', 'pk', '0.1.0', 'bearer', 102, 102)",
+                params![ws.id],
+            )
+            .map_err(map_ws_err)
+            .unwrap_err();
+        assert_eq!(pk_err, WorkspaceError::Db("constraint violation".into()));
+
+        let check_err = c
+            .execute(
+                "INSERT INTO workspaces (
+                    id, slug, title, project_dir, mcp_name, mcp_version, auth_mode, created_at, updated_at
+                 ) VALUES ('ws-bad-check', 'bad-auth-ws', 'Bad Check', '/tmp/chk', 'chk', '0.1.0', 'invalid', 103, 103)",
+                [],
+            )
+            .map_err(map_ws_err)
+            .unwrap_err();
+        assert_eq!(check_err, WorkspaceError::Db("constraint violation".into()));
 
         std::fs::remove_dir_all(&dir).ok();
     }

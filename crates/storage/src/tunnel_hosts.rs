@@ -51,11 +51,17 @@ impl From<TunnelError> for TunnelHostError {
 }
 
 fn map_db(e: rusqlite::Error) -> TunnelHostError {
-    let mapped = map_sql_err(e, "tunnel_hosts");
-    match &mapped {
-        DbError::Constraint => TunnelHostError::DuplicateSlug,
-        _ => TunnelHostError::Db(mapped),
+    // Only UNIQUE failures on `tunnel_hosts.slug` are DuplicateSlug; CHECK/FK/PK constraints stay Db errors.
+    if let rusqlite::Error::SqliteFailure(ref err, ref msg) = e
+        && err.code == rusqlite::ErrorCode::ConstraintViolation
+        && err.extended_code == 2067
+        && msg
+            .as_deref()
+            .is_some_and(|m| m.contains("tunnel_hosts.slug"))
+    {
+        return TunnelHostError::DuplicateSlug;
     }
+    TunnelHostError::Db(map_sql_err(e, "tunnel_hosts"))
 }
 
 fn new_id() -> String {
@@ -710,5 +716,64 @@ mod tests {
         assert_eq!(derive_slug("---"), None);
         let long = "a".repeat(80);
         assert_eq!(derive_slug(&long).map(|s| s.len()), Some(MAX_SLUG_LEN));
+    }
+
+    #[test]
+    fn map_db_distinguishes_duplicate_slug_from_other_constraints() {
+        let (dir, db) = temp_db();
+        let c = db.conn();
+        let created = create_tunnel_host(
+            c,
+            &NewTunnelHost {
+                slug: Some("dup-host".into()),
+                label: "Dup Host".into(),
+                description: String::new(),
+                enabled: true,
+                cloudflare: sample_cf(Some(3000), "127.0.0.1"),
+            },
+            100,
+        )
+        .unwrap();
+
+        let dup_err = c
+            .execute(
+                "INSERT INTO tunnel_hosts (id, slug, label, description, enabled, created_at, updated_at)
+                 VALUES ('th-other', 'dup-host', 'Other', '', 1, 101, 101)",
+                [],
+            )
+            .map_err(map_db)
+            .unwrap_err();
+        assert!(
+            matches!(dup_err, TunnelHostError::DuplicateSlug),
+            "{dup_err}"
+        );
+
+        let pk_err = c
+            .execute(
+                "INSERT INTO tunnel_hosts (id, slug, label, description, enabled, created_at, updated_at)
+                 VALUES (?1, 'unique-slug', 'PK Clash', '', 1, 102, 102)",
+                params![created.host.id],
+            )
+            .map_err(map_db)
+            .unwrap_err();
+        assert!(
+            matches!(pk_err, TunnelHostError::Db(DbError::Constraint)),
+            "expected Db(Constraint) for PK clash, got {pk_err:?}"
+        );
+
+        let check_err = c
+            .execute(
+                "INSERT INTO tunnel_hosts (id, slug, label, description, enabled, created_at, updated_at)
+                 VALUES ('th-check', 'bad-enabled', 'Bad', '', 2, 103, 103)",
+                [],
+            )
+            .map_err(map_db)
+            .unwrap_err();
+        assert!(
+            matches!(check_err, TunnelHostError::Db(DbError::Constraint)),
+            "expected Db(Constraint) for CHECK failure, got {check_err:?}"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

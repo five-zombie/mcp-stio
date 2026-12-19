@@ -8,8 +8,6 @@
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::db::DbError;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TunnelConfig {
     pub workspace_id: String,
@@ -78,10 +76,20 @@ impl std::fmt::Display for TunnelError {
 }
 
 fn map_err(e: rusqlite::Error) -> TunnelError {
-    match crate::db::map_sql_err(e, "tunnel") {
-        DbError::Constraint => TunnelError::DuplicateDomain,
-        other => TunnelError::Db(other.to_string()),
+    // Only UNIQUE failures on hostname/public_url are DuplicateDomain; PK/FK/CHECK/primary-index errors stay Db.
+    if let rusqlite::Error::SqliteFailure(ref err, ref msg) = e
+        && err.code == rusqlite::ErrorCode::ConstraintViolation
+        && err.extended_code == 2067
+        && msg.as_deref().is_some_and(|m| {
+            m.contains("tunnel_config.hostname")
+                || m.contains("tunnel_config.public_url")
+                || m.contains("workspace_domains.hostname")
+                || m.contains("workspace_domains.public_url")
+        })
+    {
+        return TunnelError::DuplicateDomain;
     }
+    TunnelError::Db(crate::db::map_sql_err(e, "tunnel").to_string())
 }
 
 pub fn valid_provider(p: &str) -> bool {
@@ -1778,6 +1786,146 @@ mod tests {
             get_cf_remote_config(c, CF_REMOTE_OWNER_WORKSPACE, "ws-dev-0001")
                 .unwrap()
                 .is_none()
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn map_err_distinguishes_duplicate_domain_from_other_constraints() {
+        let (dir, db) = temp_db();
+        let c = db.conn();
+        let ws1 = crate::workspaces::create(
+            c,
+            &crate::workspaces::NewWorkspace {
+                slug: "tun-map-1".into(),
+                title: "Tunnel Map 1".into(),
+                description: String::new(),
+                project_dir: "/tmp/tun-map-1".into(),
+                host: "127.0.0.1".into(),
+                preferred_port: None,
+                mcp_name: "tun-map-1".into(),
+                mcp_version: "0.1.0".into(),
+                mcp_instructions: String::new(),
+                auth_mode: "bearer".into(),
+                auto_start: false,
+                symbol_source: "auto".into(),
+                ignored_paths_json: "[]".into(),
+            },
+            100,
+        )
+        .unwrap();
+        let ws2 = crate::workspaces::create(
+            c,
+            &crate::workspaces::NewWorkspace {
+                slug: "tun-map-2".into(),
+                title: "Tunnel Map 2".into(),
+                description: String::new(),
+                project_dir: "/tmp/tun-map-2".into(),
+                host: "127.0.0.1".into(),
+                preferred_port: None,
+                mcp_name: "tun-map-2".into(),
+                mcp_version: "0.1.0".into(),
+                mcp_instructions: String::new(),
+                auth_mode: "bearer".into(),
+                auto_start: false,
+                symbol_source: "auto".into(),
+                ignored_paths_json: "[]".into(),
+            },
+            101,
+        )
+        .unwrap();
+
+        upsert_config(
+            c,
+            &TunnelConfig {
+                workspace_id: ws1.id.clone(),
+                provider: "cloudflare".into(),
+                hostname: Some("one.map.invalid".into()),
+                public_url: Some("https://one.map.invalid".into()),
+                command: None,
+                auto_start: false,
+                health_path: "/health".into(),
+                trusted_proxy_cidrs_json: "[]".into(),
+                verify_public_url: false,
+                cf_access_team_domain: None,
+                cf_access_aud: None,
+                cf_access_jwks_url: None,
+                updated_at: 102,
+            },
+            102,
+        )
+        .unwrap();
+
+        let dup_url_err = upsert_config(
+            c,
+            &TunnelConfig {
+                workspace_id: ws2.id.clone(),
+                provider: "cloudflare".into(),
+                hostname: Some("two.map.invalid".into()),
+                public_url: Some("https://one.map.invalid".into()),
+                command: None,
+                auto_start: false,
+                health_path: "/health".into(),
+                trusted_proxy_cidrs_json: "[]".into(),
+                verify_public_url: false,
+                cf_access_team_domain: None,
+                cf_access_aud: None,
+                cf_access_jwks_url: None,
+                updated_at: 103,
+            },
+            103,
+        )
+        .unwrap_err();
+        assert_eq!(dup_url_err, TunnelError::DuplicateDomain);
+
+        // Foreign key violation (missing workspace) must stay Db error.
+        let fk_err = upsert_config(
+            c,
+            &TunnelConfig {
+                workspace_id: "ws-missing".into(),
+                provider: "cloudflare".into(),
+                hostname: Some("fk.map.invalid".into()),
+                public_url: Some("https://fk.map.invalid".into()),
+                command: None,
+                auto_start: false,
+                health_path: "/health".into(),
+                trusted_proxy_cidrs_json: "[]".into(),
+                verify_public_url: false,
+                cf_access_team_domain: None,
+                cf_access_aud: None,
+                cf_access_jwks_url: None,
+                updated_at: 104,
+            },
+            104,
+        )
+        .unwrap_err();
+        assert_eq!(fk_err, TunnelError::Db("constraint violation".into()));
+
+        // CHECK violation on tunnel_runtime must stay Db error.
+        let check_err = c
+            .execute(
+                "INSERT INTO tunnel_runtime (workspace_id, runtime_status, dns_status, updated_at)
+                 VALUES (?1, 'pending', 'pending', 105)",
+                params![ws1.id],
+            )
+            .map_err(map_err)
+            .unwrap_err();
+        assert_eq!(check_err, TunnelError::Db("constraint violation".into()));
+
+        // Partial UNIQUE index on primary domain (workspace_id) is not DuplicateDomain.
+        add_domain(c, &ws1.id, "p1.map.invalid", None, true, 106).unwrap();
+        let primary_idx_err = c
+            .execute(
+                "INSERT INTO workspace_domains (id, workspace_id, hostname, public_url, is_primary, dns_status, created_at, updated_at)
+                 VALUES ('dom-dup-prim', ?1, 'p2.map.invalid', 'https://p2.map.invalid', 1, 'pending', 107, 107)",
+                params![ws1.id],
+            )
+            .map_err(map_err)
+            .unwrap_err();
+        assert_eq!(
+            primary_idx_err,
+            TunnelError::Db("constraint violation".into())
         );
 
         std::fs::remove_dir_all(&dir).ok();
