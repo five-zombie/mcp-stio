@@ -250,24 +250,41 @@ fn build_other_managed_item_json(
     cf: &CloudflareRemoteTunnelConfig,
     global: &CloudflareGlobalSettings,
     has_global_token: bool,
-) -> Value {
+) -> Result<Value, ApiError> {
     let (owner_name, enabled, fallback_port) = match cf.owner_type.as_str() {
-        CF_REMOTE_OWNER_WORKSPACE => match workspaces::get(conn, &cf.owner_id).ok().flatten() {
-            Some(w) => (
-                w.title,
-                w.enabled,
-                live_ws_port.or_else(|| w.preferred_port.and_then(|p| u16::try_from(p).ok())),
-            ),
-            None => (cf.owner_id.clone(), false, live_ws_port),
-        },
-        CF_REMOTE_OWNER_PROXY => match proxy_repo::get_proxy(conn, &cf.owner_id).ok().flatten() {
-            Some(p) => (
-                p.slug,
-                p.enabled,
-                live_px_port.or_else(|| p.preferred_port.and_then(|port| u16::try_from(port).ok())),
-            ),
-            None => (cf.owner_id.clone(), false, live_px_port),
-        },
+        CF_REMOTE_OWNER_WORKSPACE => {
+            match workspaces::get(conn, &cf.owner_id).map_err(|e| {
+                ApiError::owned(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    format!("failed to load workspace '{}': {e}", cf.owner_id),
+                )
+            })? {
+                Some(w) => (
+                    w.title,
+                    w.enabled,
+                    live_ws_port.or_else(|| w.preferred_port.and_then(|p| u16::try_from(p).ok())),
+                ),
+                None => (cf.owner_id.clone(), false, live_ws_port),
+            }
+        }
+        CF_REMOTE_OWNER_PROXY => {
+            match proxy_repo::get_proxy(conn, &cf.owner_id).map_err(|e| {
+                ApiError::owned(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    format!("failed to load proxy '{}': {e}", cf.owner_id),
+                )
+            })? {
+                Some(p) => (
+                    p.slug,
+                    p.enabled,
+                    live_px_port
+                        .or_else(|| p.preferred_port.and_then(|port| u16::try_from(port).ok())),
+                ),
+                None => (cf.owner_id.clone(), false, live_px_port),
+            }
+        }
         _ => (cf.owner_id.clone(), false, None),
     };
     let hostname = cf
@@ -282,7 +299,7 @@ fn build_other_managed_item_json(
         .as_deref()
         .map(|tid| format!("{tid}.cfargotunnel.com"));
 
-    json!({
+    Ok(json!({
         "id": format!("{}:{}", cf.owner_type, cf.owner_id),
         "slug": cf.owner_id,
         "label": owner_name,
@@ -313,7 +330,7 @@ fn build_other_managed_item_json(
         "last_sync_error": cf.last_sync_error,
         "updated_at": cf.updated_at,
         "cloudflare": cf,
-    })
+    }))
 }
 
 fn build_cf_config_from_body(
@@ -537,7 +554,7 @@ pub async fn tunnel_hosts_list(
                     &cf,
                     &global,
                     has_token,
-                ));
+                )?);
             }
         }
         (items, global, has_token, th_count)
@@ -915,6 +932,11 @@ pub async fn tunnel_hosts_sync(
                     None,
                     finished_now,
                 ) {
+                    state
+                        .runtime
+                        .metrics
+                        .persist_errors
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     state.control.logger.warn(
                         "failed to persist tunnel host sync outcome",
                         &[field("tunnel_host_id", &id), field("error", &e.to_string())],
@@ -959,6 +981,11 @@ pub async fn tunnel_hosts_sync(
                 Some(&wire_err.message),
                 finished_now,
             ) {
+                state
+                    .runtime
+                    .metrics
+                    .persist_errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 state.control.logger.warn(
                     "failed to persist tunnel host sync error outcome",
                     &[field("tunnel_host_id", &id), field("error", &e.to_string())],
@@ -1899,6 +1926,47 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK, "{gcf}");
 
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn build_other_managed_item_propagates_db_errors_instead_of_masking_as_missing() {
+        let empty_conn = rusqlite::Connection::open_in_memory().unwrap();
+        let global = CloudflareGlobalSettings {
+            account_id: None,
+            tunnel_id: None,
+            updated_at: 0,
+        };
+
+        for owner_type in [CF_REMOTE_OWNER_WORKSPACE, CF_REMOTE_OWNER_PROXY] {
+            let cf = CloudflareRemoteTunnelConfig::default_for(owner_type, "missing-id");
+            let err = build_other_managed_item_json(&empty_conn, None, None, &cf, &global, false)
+                .expect_err("DB read error must not be masked as missing row");
+            let resp = err.into_response();
+            assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        }
+
+        // Valid schema with genuinely absent row still falls back to owner_id without error.
+        let dir = std::env::temp_dir().join(format!(
+            "mcp-studio-th-missing-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("test.db");
+        let db = mcp_studio_storage::db::Db::open(&db_path).unwrap();
+        mcp_studio_storage::db::migrate(&db, &db_path, &dir.join("backups"), 1).unwrap();
+        let cf_ws = CloudflareRemoteTunnelConfig::default_for(CF_REMOTE_OWNER_WORKSPACE, "ws-gone");
+        let Ok(item) =
+            build_other_managed_item_json(db.conn(), Some(9911), None, &cf_ws, &global, false)
+        else {
+            panic!("expected fallback item for absent workspace row");
+        };
+        assert_eq!(item["owner_name"], "ws-gone");
+        assert_eq!(item["enabled"], false);
+        assert_eq!(item["effective_port"], 9911);
         std::fs::remove_dir_all(&dir).ok();
     }
 }
