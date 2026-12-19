@@ -4956,6 +4956,11 @@ async fn t37_2_mcp_http_claim_rejected_emits_sse_and_structured_data() {
             assert_eq!(v["code"], "capability_rejected");
             assert_eq!(v["window_behavior"]["mode"], "hold_and_pause");
             assert!(v["rejections"].as_array().unwrap().len() >= 4);
+            let event_id = v["event_id"].as_str().unwrap();
+            assert!(
+                event_id.starts_with("a_"),
+                "unexpected event_id: {event_id}"
+            );
             saw_claim_rejected = true;
             break;
         }

@@ -105,6 +105,31 @@ pub fn dispute_tally_result_json(res: &DisputeTallyResult) -> Value {
     })
 }
 
+/// Look up the durable `audit_log.id` for a newly-emitted governance event so live SSE frames
+/// include an `id:` cursor aligned with `GET /api/v1/events` catch-up replay (`R5`).
+pub fn governance_event_id_for(
+    state: &SharedState,
+    workspace_id: &str,
+    event_name: &str,
+    target_id: Option<&str>,
+) -> Option<String> {
+    let conn = mcp_studio_core::lock(&state.runtime.db);
+    match disp_repo::latest_governance_event_id(conn.conn(), workspace_id, event_name, target_id) {
+        Ok(id) => id,
+        Err(e) => {
+            state.control.logger.warn(
+                "failed to resolve governance SSE event id",
+                &[
+                    crate::logging::field("workspace_id", workspace_id),
+                    crate::logging::field("event", event_name),
+                    crate::logging::field("error", &e.to_string()),
+                ],
+            );
+            None
+        }
+    }
+}
+
 /// Publish SSE events and webhooks when a dispute transitions to `resolved` or `escalated`.
 pub fn publish_dispute_outcome_events(state: &SharedState, res: &DisputeTallyResult, tool: &str) {
     let event_name = match res.dispute.state {
@@ -112,7 +137,13 @@ pub fn publish_dispute_outcome_events(state: &SharedState, res: &DisputeTallyRes
         DisputeState::Escalated => "dispute.escalated",
         _ => return,
     };
-    let payload = json!({
+    let event_id = governance_event_id_for(
+        state,
+        &res.dispute.workspace_id,
+        event_name,
+        Some(&res.dispute.id),
+    );
+    let mut payload_val = json!({
         "event": event_name,
         "workspace_id": res.dispute.workspace_id,
         "dispute_id": res.dispute.id,
@@ -122,8 +153,13 @@ pub fn publish_dispute_outcome_events(state: &SharedState, res: &DisputeTallyRes
         "final": res.dispute.final_flag,
         "tally": res.tally,
         "tool": tool,
-    })
-    .to_string();
+    });
+    if let Some(ref eid) = event_id
+        && let Some(obj) = payload_val.as_object_mut()
+    {
+        obj.insert("event_id".to_string(), json!(eid));
+    }
+    let payload = payload_val.to_string();
     state.control.publish_event(event_name, payload.clone());
     state.control.publish_event(
         "ticket.updated",
@@ -279,7 +315,20 @@ pub async fn disputes_list(
     let (items, catchup_json, latest_id, latest_ts) = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
         let policy = mcp_studio_storage::capability::get_workspace_policy(conn.conn(), &ws_id)
-            .unwrap_or_default();
+            .map_err(|e| {
+                state.control.logger.error(
+                    "failed to load workspace capability policy for disputes list",
+                    &[
+                        crate::logging::field("workspace_id", &ws_id),
+                        crate::logging::field("error", &e.to_string()),
+                    ],
+                );
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "db_error",
+                    "database error",
+                )
+            })?;
         let disputes = disp_repo::list_disputes(
             conn.conn(),
             &ws_id,
@@ -359,8 +408,28 @@ pub async fn dispute_get(
                     "dispute not found",
                 )
             })?;
+        let db_api_err = |ctx: &str, err: String| {
+            state.control.logger.error(
+                ctx,
+                &[
+                    crate::logging::field("workspace_id", &ws_id),
+                    crate::logging::field("dispute_id", &dispute_id),
+                    crate::logging::field("error", &err),
+                ],
+            );
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "db_error",
+                "database error",
+            )
+        };
         let policy = mcp_studio_storage::capability::get_workspace_policy(conn.conn(), &ws_id)
-            .unwrap_or_default();
+            .map_err(|e| {
+                db_api_err(
+                    "failed to load workspace capability policy for dispute detail",
+                    e.to_string(),
+                )
+            })?;
         let votes = disp_repo::list_dispute_votes(conn.conn(), &ws_id, &d.id)
             .map_err(map_dispute_err_to_api)?;
         let ballots: Vec<BallotSnapshot> = votes.iter().map(DisputeVoteRecord::as_ballot).collect();
@@ -370,25 +439,32 @@ pub async fn dispute_get(
             policy.dispute_quorum_min_voters,
             now,
         );
+        let mut stmt = conn
+            .conn()
+            .prepare(
+                "SELECT id, actor_type, actor_id, action, metadata_json, created_at
+                 FROM audit_log
+                 WHERE workspace_id = ?1 AND target_type = 'dispute' AND target_id = ?2
+                 ORDER BY created_at DESC LIMIT 30",
+            )
+            .map_err(|e| db_api_err("failed to prepare dispute audit query", e.to_string()))?;
+        let rows = stmt
+            .query_map(rusqlite::params![&ws_id, &d.id], |r| {
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "actor_type": r.get::<_, String>(1)?,
+                    "actor_id": r.get::<_, Option<String>>(2)?,
+                    "action": r.get::<_, String>(3)?,
+                    "metadata": serde_json::from_str::<Value>(&r.get::<_, String>(4)?).unwrap_or(json!({})),
+                    "created_at": r.get::<_, i64>(5)?,
+                }))
+            })
+            .map_err(|e| db_api_err("failed to query dispute audit rows", e.to_string()))?;
         let mut audit_rows = Vec::new();
-        if let Ok(mut stmt) = conn.conn().prepare(
-            "SELECT id, actor_type, actor_id, action, metadata_json, created_at
-             FROM audit_log
-             WHERE workspace_id = ?1 AND target_type = 'dispute' AND target_id = ?2
-             ORDER BY created_at DESC LIMIT 30",
-        ) && let Ok(rows) = stmt.query_map(rusqlite::params![&ws_id, &d.id], |r| {
-            Ok(json!({
-                "id": r.get::<_, String>(0)?,
-                "actor_type": r.get::<_, String>(1)?,
-                "actor_id": r.get::<_, Option<String>>(2)?,
-                "action": r.get::<_, String>(3)?,
-                "metadata": serde_json::from_str::<Value>(&r.get::<_, String>(4)?).unwrap_or(json!({})),
-                "created_at": r.get::<_, i64>(5)?,
-            }))
-        }) {
-            for row in rows.flatten() {
-                audit_rows.push(row);
-            }
+        for row in rows {
+            audit_rows.push(
+                row.map_err(|e| db_api_err("failed to read dispute audit row", e.to_string()))?,
+            );
         }
         json!({
             "dispute": dispute_record_json(&d),
@@ -642,7 +718,11 @@ mod tests {
         let proj_b = dir.join("proj-b");
         std::fs::create_dir_all(proj_a.join(".knowledges/docs")).unwrap();
         std::fs::create_dir_all(proj_a.join("src")).unwrap();
-        std::fs::write(proj_a.join(".knowledges/docs/spec.md"), "# Spec\n").unwrap();
+        let spec_body = (1..=12)
+            .map(|n| format!("Line {n}: # Spec"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(proj_a.join(".knowledges/docs/spec.md"), spec_body).unwrap();
         std::fs::create_dir_all(proj_b.join(".knowledges/docs")).unwrap();
         std::fs::create_dir_all(proj_b.join("src")).unwrap();
 
@@ -743,6 +823,7 @@ mod tests {
                 ("s-w2", false, 5),
                 ("s-w3", false, 5),
                 ("s-bare", false, 5),
+                ("s-oob", false, 5),
             ] {
                 seed_session(conn, &wa.id, sid, is_lead, rep_ok, now + 5);
             }
@@ -928,6 +1009,27 @@ mod tests {
         assert_eq!(v_bare["vote"]["verified_evidence_count"], 0);
         assert_eq!(v_bare["vote"]["computed_weight"], 0.0);
 
+        // Out-of-bounds spec line ref fails server-side line check and counts as unverified (weight 0).
+        let v_oob = rt
+            .call_in_workspace_with_session(
+                &ws_a.id,
+                "s-oob",
+                Some("s-oob"),
+                &json!({
+                    "name": "dispute.vote",
+                    "arguments": {
+                        "dispute_id": d1_id,
+                        "vote": "down",
+                        "rationale": "nonexistent line",
+                        "evidence_refs": ["spec:.knowledges/docs/spec.md:999"]
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(v_oob["vote"]["verified_evidence_count"], 0);
+        assert_eq!(v_oob["vote"]["computed_weight"], 0.0);
+
         rt.call_in_workspace_with_session(
             &ws_a.id,
             "s-lead-audit",
@@ -986,6 +1088,24 @@ mod tests {
         );
         assert!(due_resolved[0].dispute.final_flag);
         assert_eq!(due_resolved[0].tally.distinct_binding_voters, 4);
+        {
+            let db = mcp_studio_core::lock(&rt.db);
+            let rep = mcp_studio_storage::reputation::get_reputation(
+                db.conn(),
+                &ws_a.id,
+                &ModelReputationKey {
+                    provider: "google".into(),
+                    family: "fam-s-author".into(),
+                    version: "1".into(),
+                    effort: ReasoningEffort::High,
+                },
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(rep.tickets_completed, 5);
+            assert_eq!(rep.disputes_lost, 1);
+            assert!((rep.acceptance_rate - (5.0 / 6.0)).abs() < 1e-9);
+        }
 
         // Finality prevents re-disputing same issue_fingerprint.
         let redispute = rt
@@ -1088,24 +1208,6 @@ mod tests {
                     .method(Method::POST)
                     .uri(format!(
                         "/api/v1/workspaces/{}/disputes/{}/resolve",
-        {
-            let db = mcp_studio_core::lock(&rt.db);
-            let rep = mcp_studio_storage::reputation::get_reputation(
-                db.conn(),
-                &ws_a.id,
-                &ModelReputationKey {
-                    provider: "google".into(),
-                    family: "fam-s-author".into(),
-                    version: "1".into(),
-                    effort: ReasoningEffort::High,
-                },
-            )
-            .unwrap()
-            .unwrap();
-            assert_eq!(rep.tickets_completed, 5);
-            assert_eq!(rep.disputes_lost, 1);
-            assert!((rep.acceptance_rate - (5.0 / 6.0)).abs() < 1e-9);
-        }
                         ws_a.id, d2_id
                     ))
                     .header(header::HOST, CP_HOST)

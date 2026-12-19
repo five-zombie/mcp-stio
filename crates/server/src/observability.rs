@@ -116,45 +116,77 @@ pub async fn workspace_metrics(
     ) = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
         let c = conn.conn();
-        let rt = workspaces::get_runtime(c, &ws.id).ok().flatten();
+        let metrics_db_err = |ctx: &str, err: String| {
+            state.control.logger.error(
+                ctx,
+                &[
+                    crate::logging::field("workspace_id", &ws.id),
+                    crate::logging::field("error", &err),
+                ],
+            );
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "db_error",
+                "database error",
+            )
+        };
+        let rt = workspaces::get_runtime(c, &ws.id).map_err(|e| {
+            metrics_db_err(
+                "failed to read workspace runtime for metrics",
+                e.to_string(),
+            )
+        })?;
         let total_db: i64 = c
             .query_row(
                 "SELECT COUNT(*) FROM tool_calls WHERE workspace_id = ?1",
                 params![ws.id],
                 |r| r.get(0),
             )
-            .unwrap_or(0);
+            .map_err(|e| metrics_db_err("failed to count tool_calls for metrics", e.to_string()))?;
         let failed_db: i64 = c
             .query_row(
                 "SELECT COUNT(*) FROM tool_calls WHERE workspace_id = ?1 AND state IN ('failed','timed_out','expired','cancelled')",
                 params![ws.id],
                 |r| r.get(0),
             )
-            .unwrap_or(0);
+            .map_err(|e| metrics_db_err("failed to count failed tool_calls for metrics", e.to_string()))?;
         let frozen: i64 = c
             .query_row(
                 "SELECT COUNT(*) FROM tickets WHERE workspace_id = ?1 AND plan_frozen = 1",
                 params![ws.id],
                 |r| r.get(0),
             )
-            .unwrap_or(0);
+            .map_err(|e| {
+                metrics_db_err("failed to count frozen tickets for metrics", e.to_string())
+            })?;
         let unfinished: i64 = c
             .query_row(
                 "SELECT COUNT(*) FROM tickets WHERE workspace_id = ?1 AND state = 'unfinished'",
                 params![ws.id],
                 |r| r.get(0),
             )
-            .unwrap_or(0);
+            .map_err(|e| {
+                metrics_db_err(
+                    "failed to count unfinished tickets for metrics",
+                    e.to_string(),
+                )
+            })?;
         let sessions_n: i64 = c
             .query_row(
                 "SELECT COUNT(*) FROM sessions WHERE expires_at > ?1",
                 params![now],
                 |r| r.get(0),
             )
-            .unwrap_or(0);
-        let quotas = workspaces::get_quotas(c, &ws.id).unwrap_or_default();
+            .map_err(|e| {
+                metrics_db_err("failed to count active sessions for metrics", e.to_string())
+            })?;
+        let quotas = workspaces::get_quotas(c, &ws.id).map_err(|e| {
+            metrics_db_err("failed to read workspace quotas for metrics", e.to_string())
+        })?;
         let token_analytics =
-            workspaces::get_token_analytics(c, &ws.id, &today_bucket).unwrap_or_default();
+            workspaces::get_token_analytics(c, &ws.id, &today_bucket).map_err(|e| {
+                metrics_db_err("failed to read token analytics for metrics", e.to_string())
+            })?;
         (
             rt,
             total_db,
@@ -260,11 +292,34 @@ pub async fn prometheus_metrics(
 
     let ws_rows = {
         let db = mcp_studio_core::lock(&state.runtime.db);
-        let list = workspaces::list(db.conn()).unwrap_or_default();
+        let list = workspaces::list(db.conn()).map_err(|e| {
+            state.control.logger.error(
+                "failed to list workspaces for prometheus metrics",
+                &[crate::logging::field("error", &e.to_string())],
+            );
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "db_error",
+                "database error",
+            )
+        })?;
         let mut rows = Vec::with_capacity(list.len());
         for ws in list {
             let analytics = workspaces::get_token_analytics(db.conn(), &ws.id, &today_bucket)
-                .unwrap_or_default();
+                .map_err(|e| {
+                    state.control.logger.error(
+                        "failed to read token analytics for prometheus metrics",
+                        &[
+                            crate::logging::field("workspace_id", &ws.id),
+                            crate::logging::field("error", &e.to_string()),
+                        ],
+                    );
+                    ApiError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "db_error",
+                        "database error",
+                    )
+                })?;
             rows.push((ws.id, ws.slug, analytics));
         }
         rows
@@ -1201,13 +1256,43 @@ pub async fn workspace_queue(
                     "failed to read queue",
                 )
             })?;
-        rows.filter_map(Result::ok).collect()
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row.map_err(|e| {
+                state.control.logger.error(
+                    "failed to decode tool_call row for queue view",
+                    &[
+                        crate::logging::field("workspace_id", &ws.id),
+                        crate::logging::field("error", &e.to_string()),
+                    ],
+                );
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "failed to read queue",
+                )
+            })?);
+        }
+        items
     };
 
     let durable_jobs: Vec<Value> = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
         mcp_studio_storage::queue::list_recent(conn.conn(), &ws.id, 50)
-            .unwrap_or_default()
+            .map_err(|e| {
+                state.control.logger.error(
+                    "failed to list durable queue jobs",
+                    &[
+                        crate::logging::field("workspace_id", &ws.id),
+                        crate::logging::field("error", &e.to_string()),
+                    ],
+                );
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "db_error",
+                    "failed to read durable jobs",
+                )
+            })?
             .into_iter()
             .map(|j| {
                 json!({
@@ -1465,6 +1550,24 @@ pub struct EventsQuery {
 }
 
 const LIVE_SSE_TICK_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Extract a durable `audit_log.id` cursor strictly for governance live SSE push frames so
+/// reconnects via `Last-Event-ID` never anchor on non-governance events (`R5`).
+fn extract_governance_sse_id(ev_name: &str, data: &str) -> Option<String> {
+    if !matches!(
+        ev_name,
+        "claim.rejected" | "dispute.opened" | "dispute.resolved" | "dispute.escalated"
+    ) {
+        return None;
+    }
+    serde_json::from_str::<Value>(data).ok().and_then(|v| {
+        v.get("event_id")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    })
+}
 const LIVE_WORKSPACES_CACHE_TTL_MS: i64 = 2_000;
 
 fn live_workspace_summaries(
@@ -1482,11 +1585,25 @@ fn live_workspace_summaries(
     }
     let fresh = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
-        workspaces::list_status_summaries(conn.conn()).unwrap_or_default()
+        workspaces::list_status_summaries(conn.conn())
     };
     let mut cache = mcp_studio_core::lock(&state.control.live_workspaces_cache);
-    *cache = Some((now, fresh.clone()));
-    fresh
+    match fresh {
+        Ok(items) => {
+            *cache = Some((now, items.clone()));
+            items
+        }
+        Err(e) => {
+            state.control.logger.warn(
+                "failed to refresh live workspace summaries; keeping cached snapshot",
+                &[crate::logging::field("error", &e.to_string())],
+            );
+            cache
+                .as_ref()
+                .map(|(_, items)| items.clone())
+                .unwrap_or_default()
+        }
+    }
 }
 
 fn build_live_snapshot(state: &SharedState, bypass_cache: bool) -> (Value, String) {
@@ -1553,7 +1670,10 @@ impl Stream for LiveEventsStream {
         if !self.event_rx_closed {
             match self.event_rx.poll_recv(cx) {
                 Poll::Ready(Some((ev_name, data))) => {
-                    let ev = Event::default().event(ev_name).data(data);
+                    let mut ev = Event::default().event(ev_name.clone()).data(data.clone());
+                    if let Some(ev_id) = extract_governance_sse_id(&ev_name, &data) {
+                        ev = ev.id(ev_id);
+                    }
                     return Poll::Ready(Some(Ok(ev)));
                 }
                 Poll::Ready(None) => {
@@ -1620,7 +1740,17 @@ pub async fn live_events(
             cursor_id.as_deref(),
             200,
         )
-        .unwrap_or_default()
+        .map_err(|e| {
+            state.control.logger.error(
+                "failed to load governance catch-up events for SSE",
+                &[crate::logging::field("error", &e.to_string())],
+            );
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "db_error",
+                "failed to load governance catch-up events",
+            )
+        })?
         .into_iter()
         .collect()
     } else {
@@ -1655,23 +1785,42 @@ pub async fn live_events(
 /// Terminal summary for headless/SSH mode (`mcp-studio --status`).
 pub fn render_tui_snapshot(db: &mcp_studio_storage::db::Db, now: i64) -> String {
     let c = db.conn();
-    let ws_list = workspaces::list(c).unwrap_or_default();
+    let mut warnings = Vec::new();
+    let ws_list = match workspaces::list(c) {
+        Ok(items) => items,
+        Err(e) => {
+            warnings.push(format!("workspaces query failed: {e}"));
+            Vec::new()
+        }
+    };
     let rt_by_id: std::collections::HashMap<String, workspaces::WorkspaceStatusSummary> =
-        workspaces::list_status_summaries(c)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|s| (s.id.clone(), s))
-            .collect();
-    let ops = operations::list(c, None, 5).unwrap_or_default();
-    let audit = accounts::list_audit(
+        match workspaces::list_status_summaries(c) {
+            Ok(items) => items.into_iter().map(|s| (s.id.clone(), s)).collect(),
+            Err(e) => {
+                warnings.push(format!("workspace status summaries query failed: {e}"));
+                std::collections::HashMap::new()
+            }
+        };
+    let ops = match operations::list(c, None, 5) {
+        Ok(items) => items,
+        Err(e) => {
+            warnings.push(format!("operations query failed: {e}"));
+            Vec::new()
+        }
+    };
+    let audit = match accounts::list_audit(
         c,
         &AuditFilter {
             limit: 5,
             ..Default::default()
         },
-    )
-    .map(|p| p.items)
-    .unwrap_or_default();
+    ) {
+        Ok(p) => p.items,
+        Err(e) => {
+            warnings.push(format!("audit query failed: {e}"));
+            Vec::new()
+        }
+    };
 
     let mut out = String::new();
     out.push_str("=== MCP Studio Status (Headless TUI) ===\n");
@@ -1723,6 +1872,13 @@ pub fn render_tui_snapshot(db: &mcp_studio_storage::db::Db, now: i64) -> String 
                 a.actor_type,
                 a.actor_id.as_deref().unwrap_or("-")
             ));
+        }
+    }
+
+    if !warnings.is_empty() {
+        out.push_str("\nWarnings:\n");
+        for w in &warnings {
+            out.push_str(&format!("  - {w}\n"));
         }
     }
     out
@@ -2605,6 +2761,116 @@ mod tests {
         // 4. Dropping the stream closes its receiver and updates has_live_subscribers().
         drop(stream);
         assert!(!state.control.has_live_subscribers());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn live_sse_attaches_event_id_only_for_governance_events_with_cursor() {
+        let (dir, state, _cookie, _csrf) = setup_state();
+        let event_rx = state.control.subscribe_events();
+        let start = tokio::time::Instant::now() + Duration::from_secs(30);
+        let mut interval = tokio::time::interval_at(start, Duration::from_secs(30));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        let stream = LiveEventsStream {
+            state: state.clone(),
+            once: false,
+            sent_initial: true,
+            event_rx_closed: false,
+            last_fingerprint: None,
+            catchup_events: std::collections::VecDeque::new(),
+            event_rx,
+            interval: Box::pin(interval),
+        };
+        let mut body = Sse::new(stream).into_response().into_body();
+
+        state.control.publish_event(
+            "dispute.opened",
+            json!({
+                "event": "dispute.opened",
+                "event_id": "a_live_cursor_1",
+                "workspace_id": "ws-dev-0001"
+            })
+            .to_string(),
+        );
+        state.control.publish_event(
+            "workspace.log",
+            json!({
+                "event_id": "a_should_not_attach",
+                "workspace_id": "ws-dev-0001"
+            })
+            .to_string(),
+        );
+        state.control.publish_event(
+            "ticket.updated",
+            json!({
+                "event": "dispute.resolved",
+                "event_id": "a_should_not_attach_ticket",
+                "workspace_id": "ws-dev-0001"
+            })
+            .to_string(),
+        );
+        state.control.publish_event(
+            "claim.rejected",
+            json!({
+                "event": "claim.rejected",
+                "event_id": "a_live_cursor_2",
+                "workspace_id": "ws-dev-0001"
+            })
+            .to_string(),
+        );
+
+        let f1 = tokio::time::timeout(Duration::from_secs(1), body.frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let s1 = String::from_utf8(f1.into_data().unwrap().to_vec()).unwrap();
+        assert!(
+            s1.contains("event:dispute.opened") || s1.contains("event: dispute.opened"),
+            "{s1}"
+        );
+        assert!(
+            s1.contains("id:a_live_cursor_1") || s1.contains("id: a_live_cursor_1"),
+            "{s1}"
+        );
+
+        let f2 = tokio::time::timeout(Duration::from_secs(1), body.frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let s2 = String::from_utf8(f2.into_data().unwrap().to_vec()).unwrap();
+        assert!(s2.contains("workspace.log"), "{s2}");
+        assert!(
+            !s2.contains("id:"),
+            "non-governance event must not attach id: {s2}"
+        );
+
+        let f3 = tokio::time::timeout(Duration::from_secs(1), body.frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let s3 = String::from_utf8(f3.into_data().unwrap().to_vec()).unwrap();
+        assert!(s3.contains("ticket.updated"), "{s3}");
+        assert!(
+            !s3.contains("id:"),
+            "ticket.updated must not attach id: {s3}"
+        );
+
+        let f4 = tokio::time::timeout(Duration::from_secs(1), body.frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let s4 = String::from_utf8(f4.into_data().unwrap().to_vec()).unwrap();
+        assert!(s4.contains("claim.rejected"), "{s4}");
+        assert!(
+            s4.contains("id:a_live_cursor_2") || s4.contains("id: a_live_cursor_2"),
+            "{s4}"
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }

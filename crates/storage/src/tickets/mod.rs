@@ -919,7 +919,10 @@ fn transition_inner(
         Some("ticket"),
         Some(ticket_id),
         &serde_json::json!({
-            "from": from.as_str(), "to": to.as_str(), "reason": reason
+            "from": from.as_str(),
+            "to": to.as_str(),
+            "reason": reason,
+            "mcp_session_id": t.mcp_session_id,
         })
         .to_string(),
         now,
@@ -1344,9 +1347,6 @@ pub fn try_claim_with_capability(
     committed
 }
 
-/// Extend a claim lease; false when the ticket is not owned by the agent or is no longer claimed.
-pub fn renew_lease(
-    conn: &Connection,
 /// Automatically extend an expired `effort = 's'` claim by the workspace's `s_claim_window_ms`
 /// without entering `claim_hold_at`, bounded by `MAX_CLAIM_EXTEND_COUNT` (F37 / T-37.2).
 ///
@@ -1426,6 +1426,9 @@ pub fn auto_extend_s_claim(
     Ok(Some(next_exp))
 }
 
+/// Extend a claim lease; false when the ticket is not owned by the agent or is no longer claimed.
+pub fn renew_lease(
+    conn: &Connection,
     ws: &str,
     ticket_id: &str,
     agent_id: &str,
@@ -2015,9 +2018,6 @@ pub fn janitor_run_with_events(
 ) -> Result<(u32, u32, Vec<EscalatedEmergency>), TicketError> {
     let escalated = escalate_due_emergency_requests(conn, now)?;
 
-    // Stage 1 (I2-C.3): transition newly-expired active claims (not paused, not yet held,
-    // and never extended) into grace hold instead of releasing/pending immediately.
-    {
     // Stage 0.5 (F37 / T-37.2): transparently auto-extend expired `effort = 's'` claims up to
     // `MAX_CLAIM_EXTEND_COUNT` using `s_claim_window_ms` without entering grace hold.
     {
@@ -2056,6 +2056,9 @@ pub fn janitor_run_with_events(
         commit_or_rollback(conn, auto_ext_res)?;
     }
 
+    // Stage 1 (I2-C.3): transition newly-expired active claims (not paused, not yet held,
+    // and never extended) into grace hold instead of releasing/pending immediately.
+    {
         conn.execute_batch("BEGIN IMMEDIATE;")
             .map_err(|e| from_db(db_err(e)))?;
         let hold_res = (|| -> Result<(), TicketError> {
@@ -2068,10 +2071,10 @@ pub fn janitor_run_with_events(
                          LEFT JOIN workspace_capability_policy p ON p.workspace_id = t.workspace_id
                          WHERE t.claim_expires_at IS NOT NULL AND t.claim_expires_at < ?1
                            AND t.state IN ('claimed','in_progress')
+                           AND t.effort_estimate <> 's'
                            AND t.claim_paused_at IS NULL
                            AND t.claim_hold_at IS NULL
                            AND t.active_dispute_id IS NULL
-                           AND t.effort_estimate <> 's'
                            AND (
                                (t.effort_estimate IN ('m','l') AND t.claim_extended_count < COALESCE(p.m_max_claim_extends, ?2))
                                OR (t.effort_estimate NOT IN ('m','l') AND t.claim_extended_count < ?3)

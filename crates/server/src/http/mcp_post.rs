@@ -1132,33 +1132,58 @@ pub(super) async fn mcp_post_for(
                         && f.code == "capability_rejected"
                         && called_name.as_deref() == Some("ticket.claim")
                     {
-                        let rej_payload = serde_json::json!({
+                        let ticket_id_val =
+                            params.get("arguments").and_then(|a| a.get("ticket_id"));
+                        let event_id = crate::disputes_api::governance_event_id_for(
+                            &state,
+                            &principal.workspace_id,
+                            "claim.rejected",
+                            ticket_id_val.and_then(|v| v.as_str()),
+                        );
+                        let mut rej_json = serde_json::json!({
                             "event": "claim.rejected",
                             "workspace_id": principal.workspace_id,
                             "session_id": effective_session_id,
                             "agent_id": agent_id,
-                            "ticket_id": params.get("arguments").and_then(|a| a.get("ticket_id")),
+                            "ticket_id": ticket_id_val,
                             "code": f.code,
                             "rejections": f.data.as_ref().and_then(|d| d.get("rejections")),
                             "window_behavior": f.data.as_ref().and_then(|d| d.get("window_behavior")),
-                        })
-                        .to_string();
-                        state.control.publish_event("claim.rejected", rej_payload);
+                        });
+                        if let Some(ref eid) = event_id
+                            && let Some(obj) = rej_json.as_object_mut()
+                        {
+                            obj.insert("event_id".to_string(), serde_json::json!(eid));
+                        }
+                        state
+                            .control
+                            .publish_event("claim.rejected", rej_json.to_string());
                     }
                     if let Ok(ref val) = res
                         && let Some(name) = called_name.as_deref()
                     {
                         match name {
                             "dispute.open" => {
-                                let ev_payload = serde_json::json!({
+                                let event_id = crate::disputes_api::governance_event_id_for(
+                                    &state,
+                                    &principal.workspace_id,
+                                    "dispute.opened",
+                                    val.get("dispute_id").and_then(|v| v.as_str()),
+                                );
+                                let mut ev_json = serde_json::json!({
                                     "event": "dispute.opened",
                                     "workspace_id": principal.workspace_id,
                                     "dispute_id": val.get("dispute_id"),
                                     "ticket_id": val.get("ticket_id"),
                                     "state": val.get("state"),
                                     "tool": name,
-                                })
-                                .to_string();
+                                });
+                                if let Some(ref eid) = event_id
+                                    && let Some(obj) = ev_json.as_object_mut()
+                                {
+                                    obj.insert("event_id".to_string(), serde_json::json!(eid));
+                                }
+                                let ev_payload = ev_json.to_string();
                                 state
                                     .control
                                     .publish_event("dispute.opened", ev_payload.clone());
@@ -1191,7 +1216,13 @@ pub(super) async fn mcp_post_for(
                                     } else {
                                         "dispute.resolved"
                                     };
-                                    let out_payload = serde_json::json!({
+                                    let event_id = crate::disputes_api::governance_event_id_for(
+                                        &state,
+                                        &principal.workspace_id,
+                                        ev_name,
+                                        val.get("dispute_id").and_then(|v| v.as_str()),
+                                    );
+                                    let mut out_json = serde_json::json!({
                                         "event": ev_name,
                                         "workspace_id": principal.workspace_id,
                                         "dispute_id": val.get("dispute_id"),
@@ -1201,8 +1232,13 @@ pub(super) async fn mcp_post_for(
                                         "final": val.get("final"),
                                         "tally": val.get("tally"),
                                         "tool": name,
-                                    })
-                                    .to_string();
+                                    });
+                                    if let Some(ref eid) = event_id
+                                        && let Some(obj) = out_json.as_object_mut()
+                                    {
+                                        obj.insert("event_id".to_string(), serde_json::json!(eid));
+                                    }
+                                    let out_payload = out_json.to_string();
                                     state.control.publish_event(ev_name, out_payload.clone());
                                     state
                                         .control
@@ -1222,7 +1258,13 @@ pub(super) async fn mcp_post_for(
                                 } else {
                                     "dispute.resolved"
                                 };
-                                let ev_payload = serde_json::json!({
+                                let event_id = crate::disputes_api::governance_event_id_for(
+                                    &state,
+                                    &principal.workspace_id,
+                                    ev_name,
+                                    val.get("dispute_id").and_then(|v| v.as_str()),
+                                );
+                                let mut ev_json = serde_json::json!({
                                     "event": ev_name,
                                     "workspace_id": principal.workspace_id,
                                     "dispute_id": val.get("dispute_id"),
@@ -1232,8 +1274,13 @@ pub(super) async fn mcp_post_for(
                                     "final": val.get("final"),
                                     "tally": val.get("tally"),
                                     "tool": name,
-                                })
-                                .to_string();
+                                });
+                                if let Some(ref eid) = event_id
+                                    && let Some(obj) = ev_json.as_object_mut()
+                                {
+                                    obj.insert("event_id".to_string(), serde_json::json!(eid));
+                                }
+                                let ev_payload = ev_json.to_string();
                                 state.control.publish_event(ev_name, ev_payload.clone());
                                 state
                                     .control

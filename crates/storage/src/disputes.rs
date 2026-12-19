@@ -6,6 +6,8 @@
 //! exclusively server-side inside SQLite transactions.
 
 use std::collections::BTreeSet;
+use std::io::{BufRead, BufReader};
+use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -323,9 +325,61 @@ pub fn list_dispute_votes(
     Ok(out)
 }
 
+const MAX_SPEC_SCAN_BYTES: usize = 8 * 1024 * 1024;
+
+fn verify_spec_line_on_disk(
+    conn: &Connection,
+    workspace_id: &str,
+    rel_path: &str,
+    line: u64,
+) -> Result<bool, DisputeError> {
+    if line == 0 {
+        return Ok(false);
+    }
+    let Some(ws) = crate::workspaces::get(conn, workspace_id)
+        .map_err(|e| DisputeError::Db(DbError::Sql(e.to_string())))?
+    else {
+        return Ok(false);
+    };
+    let proj_dir = ws.project_dir.trim();
+    if proj_dir.is_empty() {
+        return Ok(false);
+    }
+    let Ok(resolved) =
+        mcp_studio_core::policy::resolve_safe_path(Path::new(proj_dir), rel_path, &[], false, &[])
+    else {
+        return Ok(false);
+    };
+    let Ok(file) = std::fs::File::open(&resolved) else {
+        return Ok(false);
+    };
+    let mut reader = BufReader::new(file);
+    let mut buf = String::new();
+    let mut seen: u64 = 0;
+    let mut scanned_bytes: usize = 0;
+    loop {
+        buf.clear();
+        let Ok(n) = reader.read_line(&mut buf) else {
+            return Ok(false);
+        };
+        if n == 0 {
+            return Ok(false);
+        }
+        scanned_bytes = scanned_bytes.saturating_add(n);
+        if scanned_bytes > MAX_SPEC_SCAN_BYTES {
+            return Ok(false);
+        }
+        seen = seen.saturating_add(1);
+        if seen >= line {
+            return Ok(true);
+        }
+    }
+}
+
 /// Verify evidence references strictly server-side against `workspace_id` records.
 ///
-/// - `knowledge:<path>` / `spec:<path>:<line>` -> `session_knowledge_reads` for `(workspace_id, session_key, path)`
+/// - `knowledge:<path>` -> `session_knowledge_reads` for `(workspace_id, session_key, path)`
+/// - `spec:<path>:<line>` -> `session_knowledge_reads` AND `1 <= line <= file line count` on disk
 /// - `verification:<alias_or_id>` -> `ticket_command_verifications` for `(workspace_id, subject_ticket_id)`
 /// - `provenance:<id>` -> `edit_provenance` for `(workspace_id, subject_ticket_id, id)`
 pub fn verify_evidence_refs(
@@ -342,14 +396,23 @@ pub fn verify_evidence_refs(
             continue;
         };
         let ok = match parsed {
-            ParsedEvidenceRef::KnowledgeRead { path }
-            | ParsedEvidenceRef::SpecLine { path, line: _ } => {
+            ParsedEvidenceRef::KnowledgeRead { path } => {
                 let sql = "SELECT 1 FROM session_knowledge_reads
                            WHERE workspace_id = ?1 AND session_key = ?2 AND path = ?3 LIMIT 1";
                 conn.query_row(sql, params![workspace_id, session_key, path], |_| Ok(1i64))
                     .optional()
                     .map_err(|e| from_sql(e, sql))?
                     .is_some()
+            }
+            ParsedEvidenceRef::SpecLine { path, line } => {
+                let sql = "SELECT 1 FROM session_knowledge_reads
+                           WHERE workspace_id = ?1 AND session_key = ?2 AND path = ?3 LIMIT 1";
+                let read_ok = conn
+                    .query_row(sql, params![workspace_id, session_key, path], |_| Ok(1i64))
+                    .optional()
+                    .map_err(|e| from_sql(e, sql))?
+                    .is_some();
+                read_ok && verify_spec_line_on_disk(conn, workspace_id, &path, line)?
             }
             ParsedEvidenceRef::VerificationGate { target } => {
                 let sql = "SELECT 1 FROM ticket_command_verifications
@@ -426,7 +489,7 @@ pub fn is_session_ticket_author(
                      WHERE workspace_id = ?1
                        AND target_type = 'ticket'
                        AND target_id = ?2
-                       AND action IN ('ticket.claim','ticket.transition','ticket.commit')
+                       AND action IN ('ticket.claim','ticket.transition')
                        AND CASE WHEN json_valid(metadata_json)
                                 THEN json_extract(metadata_json, '$.mcp_session_id')
                                 ELSE NULL
@@ -469,6 +532,58 @@ fn compute_session_reputation_multiplier(
         }
     }
     Ok(best.clamp(0.0, 1.0))
+}
+
+/// Records `ReputationOutcome::DisputeLost` on the subject ticket's attributed model when a
+/// final work-quality dispute resolves against the ticket author.
+///
+/// - External challenger opens (`!opener_is_author`) + finalized `Approve` => author lost.
+/// - Ticket author appeals (`opener_is_author`) + finalized `Reject` => author lost.
+/// - `Split`, `DisagreeAndCommit` (`final = false`), and `ClaimDecision` never penalize.
+fn record_dispute_lost_if_applicable(
+    conn: &Connection,
+    workspace_id: &str,
+    dispute: &DisputeRecord,
+    resolution: DisputeResolution,
+    is_final: bool,
+    now_ms: i64,
+) -> Result<(), DisputeError> {
+    if !is_final
+        || !matches!(
+            resolution,
+            DisputeResolution::Approve | DisputeResolution::Reject
+        )
+        || dispute.scope_kind == DisputeScopeKind::ClaimDecision
+    {
+        return Ok(());
+    }
+    let opener_is_author = is_session_ticket_author(
+        conn,
+        workspace_id,
+        &dispute.subject_ticket_id,
+        &dispute.opened_by_session_id,
+    )?;
+    let author_lost = (!opener_is_author && resolution == DisputeResolution::Approve)
+        || (opener_is_author && resolution == DisputeResolution::Reject);
+    if !author_lost {
+        return Ok(());
+    }
+    let Some(ticket) = get_ticket(conn, workspace_id, &dispute.subject_ticket_id)
+        .map_err(|e| DisputeError::Db(DbError::Sql(e.to_string())))?
+    else {
+        return Ok(());
+    };
+    crate::reputation::record_ticket_reputation_outcome(
+        conn,
+        workspace_id,
+        &ticket.id,
+        ticket.mcp_session_id.as_deref(),
+        ticket.selected_model_key.as_deref(),
+        ReputationOutcome::DisputeLost,
+        now_ms,
+    )
+    .map_err(|e| DisputeError::Db(DbError::Sql(e.to_string())))?;
+    Ok(())
 }
 
 fn unfreeze_ticket_for_dispute(
@@ -534,58 +649,6 @@ pub fn open_dispute(
         .normalized("position_a", true)
         .map_err(DisputeError::Validation)?;
     if pos_a.evidence_refs.is_empty() {
-/// Records `ReputationOutcome::DisputeLost` on the subject ticket's attributed model when a
-/// final work-quality dispute resolves against the ticket author.
-///
-/// - External challenger opens (`!opener_is_author`) + finalized `Approve` => author lost.
-/// - Ticket author appeals (`opener_is_author`) + finalized `Reject` => author lost.
-/// - `Split`, `DisagreeAndCommit` (`final = false`), and `ClaimDecision` never penalize.
-fn record_dispute_lost_if_applicable(
-    conn: &Connection,
-    workspace_id: &str,
-    dispute: &DisputeRecord,
-    resolution: DisputeResolution,
-    is_final: bool,
-    now_ms: i64,
-) -> Result<(), DisputeError> {
-    if !is_final
-        || !matches!(
-            resolution,
-            DisputeResolution::Approve | DisputeResolution::Reject
-        )
-        || dispute.scope_kind == DisputeScopeKind::ClaimDecision
-    {
-        return Ok(());
-    }
-    let opener_is_author = is_session_ticket_author(
-        conn,
-        workspace_id,
-        &dispute.subject_ticket_id,
-        &dispute.opened_by_session_id,
-    )?;
-    let author_lost = (!opener_is_author && resolution == DisputeResolution::Approve)
-        || (opener_is_author && resolution == DisputeResolution::Reject);
-    if !author_lost {
-        return Ok(());
-    }
-    let Some(ticket) = get_ticket(conn, workspace_id, &dispute.subject_ticket_id)
-        .map_err(|e| DisputeError::Db(DbError::Sql(e.to_string())))?
-    else {
-        return Ok(());
-    };
-    crate::reputation::record_ticket_reputation_outcome(
-        conn,
-        workspace_id,
-        &ticket.id,
-        ticket.mcp_session_id.as_deref(),
-        ticket.selected_model_key.as_deref(),
-        ReputationOutcome::DisputeLost,
-        now_ms,
-    )
-    .map_err(|e| DisputeError::Db(DbError::Sql(e.to_string())))?;
-    Ok(())
-}
-
         return Err(DisputeError::EvidenceRequired(
             "opening a dispute requires at least one verified evidence_ref in position_a".into(),
         ));
@@ -981,6 +1044,14 @@ fn evaluate_and_apply_inner(
                     dispute_id,
                     now_ms,
                 )?;
+                record_dispute_lost_if_applicable(
+                    conn,
+                    workspace_id,
+                    &dispute,
+                    resolution,
+                    true,
+                    now_ms,
+                )?;
                 audit(
                     conn,
                     "system",
@@ -1044,14 +1115,6 @@ pub fn evaluate_due_disputes(
     now_ms: i64,
 ) -> Result<Vec<DisputeTallyResult>, DisputeError> {
     let sql = "SELECT workspace_id, id FROM disputes
-                record_dispute_lost_if_applicable(
-                    conn,
-                    workspace_id,
-                    &dispute,
-                    resolution,
-                    true,
-                    now_ms,
-                )?;
                WHERE state IN ('open','voting')
                  AND voting_closes_at IS NOT NULL
                  AND voting_closes_at <= ?1
@@ -1194,6 +1257,14 @@ pub fn resolve_dispute(
             dispute_id,
             now_ms,
         )?;
+        record_dispute_lost_if_applicable(
+            conn,
+            workspace_id,
+            &dispute,
+            target_res,
+            target_res.is_final(),
+            now_ms,
+        )?;
         audit(
             conn,
             actor_type,
@@ -1257,14 +1328,6 @@ pub fn disagree_and_commit(
             .map_err(|e| from_sql(e, sql))?;
         unfreeze_ticket_for_dispute(
             conn,
-        record_dispute_lost_if_applicable(
-            conn,
-            workspace_id,
-            &dispute,
-            target_res,
-            target_res.is_final(),
-            now_ms,
-        )?;
             workspace_id,
             &dispute.subject_ticket_id,
             dispute_id,
@@ -1315,6 +1378,37 @@ fn map_audit_action_to_event(action: &str) -> &'static str {
         "dispute.resolved" | "dispute.disagree_and_commit" => "dispute.resolved",
         _ => "dispute.updated",
     }
+}
+
+/// Look up the most recent durable `audit_log.id` corresponding to a governance SSE event name
+/// so live SSE push frames emit the same `Last-Event-ID` cursor used by catch-up replay (`R5`).
+pub fn latest_governance_event_id(
+    conn: &Connection,
+    workspace_id: &str,
+    event: &str,
+    target_id: Option<&str>,
+) -> Result<Option<String>, DisputeError> {
+    let actions_sql = match event {
+        "claim.rejected" => "('ticket.claim_rejected')",
+        "dispute.opened" => "('dispute.opened')",
+        "dispute.escalated" => "('dispute.escalated')",
+        "dispute.resolved" => "('dispute.resolved','dispute.disagree_and_commit')",
+        _ => return Ok(None),
+    };
+    let clean_target = target_id.map(str::trim).filter(|s| !s.is_empty());
+    let sql = format!(
+        "SELECT id FROM audit_log
+         WHERE workspace_id = ?1
+           AND action IN {actions_sql}
+           AND (?2 IS NULL OR target_id = ?2)
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT 1"
+    );
+    conn.query_row(&sql, params![workspace_id, clean_target], |r| {
+        r.get::<_, String>(0)
+    })
+    .optional()
+    .map_err(|e| from_sql(e, &sql))
 }
 
 /// Lists durable governance events (`claim.rejected`, `dispute.*`) ordered chronologically
@@ -1500,6 +1594,17 @@ mod tests {
     fn open_freezes_only_subject_ticket_enforces_evidence_author_exclusion_and_supermajority() {
         let (dir, db, now) = setup();
         let conn = db.conn();
+        std::fs::create_dir_all(dir.join(".knowledges")).unwrap();
+        let spec_lines = (1..=14)
+            .map(|n| format!("Line {n}: keyring rotation invariant"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(dir.join(".knowledges/spec.md"), spec_lines).unwrap();
+        conn.execute(
+            "UPDATE workspaces SET project_dir = ?1 WHERE id = ?2",
+            params![dir.to_string_lossy().into_owned(), DEFAULT_WORKSPACE],
+        )
+        .unwrap();
 
         set_workspace_policy(
             conn,
@@ -1814,6 +1919,22 @@ mod tests {
         assert_eq!(closed[0].tally.excluded_author_votes, 1);
         assert_eq!(closed[0].tally.unverified_evidence_votes, 1);
 
+        let author_rep = get_reputation(
+            conn,
+            DEFAULT_WORKSPACE,
+            &ModelReputationKey {
+                provider: "google".into(),
+                family: "fam-s-author".into(),
+                version: "1".into(),
+                effort: ReasoningEffort::High,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(author_rep.tickets_completed, 5);
+        assert_eq!(author_rep.disputes_lost, 1);
+        assert!((author_rep.acceptance_rate - (5.0 / 6.0)).abs() < 1e-9);
+
         let unfrozen = get_ticket(conn, DEFAULT_WORKSPACE, &t_disp.id)
             .unwrap()
             .unwrap();
@@ -1919,22 +2040,6 @@ mod tests {
         .unwrap();
 
         // Open dispute #1 in wave-a.
-        let author_rep = get_reputation(
-            conn,
-            DEFAULT_WORKSPACE,
-            &ModelReputationKey {
-                provider: "google".into(),
-                family: "fam-s-author".into(),
-                version: "1".into(),
-                effort: ReasoningEffort::High,
-            },
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(author_rep.tickets_completed, 5);
-        assert_eq!(author_rep.disputes_lost, 1);
-        assert!((author_rep.acceptance_rate - (5.0 / 6.0)).abs() < 1e-9);
-
         let d1 = open_dispute(
             conn,
             DEFAULT_WORKSPACE,
@@ -2036,6 +2141,92 @@ mod tests {
                     evidence_refs: vec![".knowledges/spec-v2.md".into()],
                 },
                 position_b: None,
+            },
+            "oauth",
+            Some("s-worker"),
+            now + 5,
+        )
+        .unwrap();
+
+        // No quorum after voting window -> escalated_to_human (final=0, ticket stays frozen).
+        let esc = evaluate_due_disputes(conn, Some(DEFAULT_WORKSPACE), now + 6_000).unwrap();
+        assert_eq!(esc[0].dispute.state, DisputeState::Escalated);
+        assert_eq!(
+            esc[0].dispute.resolution,
+            Some(DisputeResolution::EscalatedToHuman)
+        );
+        assert_eq!(
+            get_ticket(conn, DEFAULT_WORKSPACE, &t1.id)
+                .unwrap()
+                .unwrap()
+                .active_dispute_id
+                .as_deref(),
+            Some(d2.id.as_str())
+        );
+
+        // Lead/human resolves escalated dispute with Split -> final = 1 & unfreezes ticket.
+        let split = resolve_dispute(
+            conn,
+            DEFAULT_WORKSPACE,
+            &d2.id,
+            true,
+            Some(DisputeResolution::Split),
+            "split into follow-up ticket",
+            "user",
+            Some("op"),
+            now + 6_010,
+        )
+        .unwrap();
+        assert_eq!(split.dispute.state, DisputeState::Resolved);
+        assert_eq!(split.dispute.resolution, Some(DisputeResolution::Split));
+        assert!(split.dispute.final_flag);
+        assert_eq!(
+            get_ticket(conn, DEFAULT_WORKSPACE, &t1.id)
+                .unwrap()
+                .unwrap()
+                .active_dispute_id,
+            None
+        );
+
+        // Opening #3 dispute in wave-a triggers WaveCapExceeded (2/2).
+        assert!(matches!(
+            open_dispute(
+                conn,
+                DEFAULT_WORKSPACE,
+                &OpenDisputeInput {
+                    subject_ticket_id: t1.id.clone(),
+                    opened_by_session_id: "s-worker".into(),
+                    scope_kind: DisputeScopeKind::ApiConsistency,
+                    wave_key: Some("wave-a".into()),
+                    issue_fingerprint: Some("other-issue".into()),
+                    position_a: DisputePosition {
+                        summary: "Another issue".into(),
+                        rationale: "over cap".into(),
+                        evidence_refs: vec![".knowledges/spec.md".into()],
+                    },
+                    position_b: None,
+                },
+                "oauth",
+                Some("s-worker"),
+                now + 6_020,
+            ),
+            Err(DisputeError::WaveCapExceeded {
+                used: 2,
+                cap: 2,
+                ..
+            })
+        ));
+
+        // D21 isolation: ws2 cannot see ws1 disputes or votes.
+        assert!(get_dispute(conn, &ws2, &d2.id).unwrap().is_none());
+        assert!(
+            list_disputes(conn, &ws2, None, None, None, 50)
+                .unwrap()
+                .is_empty()
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn dispute_lost_reputation_matrix_for_final_non_claim_outcomes() {
@@ -2261,88 +2452,182 @@ mod tests {
 
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    #[test]
+    fn spec_line_validation_transition_audit_author_exclusion_and_latest_event_id() {
+        let (dir, db, now) = setup();
+        let conn = db.conn();
+
+        let ws_disk = create_workspace(
+            conn,
+            &NewWorkspace {
+                slug: format!("ws-p2-spec-{}", std::process::id()),
+                title: "P2 Spec WS".into(),
+                description: String::new(),
+                project_dir: dir.to_string_lossy().into_owned(),
+                host: "127.0.0.1".into(),
+                preferred_port: None,
+                mcp_name: "ws-p2-spec".into(),
+                mcp_version: "0.1.0".into(),
+                mcp_instructions: String::new(),
+                auth_mode: "bearer".into(),
+                auto_start: false,
+                symbol_source: "treesitter".into(),
+                ignored_paths_json: "[]".into(),
             },
-            "oauth",
-            Some("s-worker"),
-            now + 5,
+            now,
+        )
+        .unwrap()
+        .id;
+
+        std::fs::create_dir_all(dir.join(".knowledges")).unwrap();
+        std::fs::write(dir.join(".knowledges/spec.md"), "l1\nl2\nl3\nl4\nl5\n").unwrap();
+        record_knowledge_read(
+            conn,
+            &ws_disk,
+            "s-reader",
+            ".knowledges/spec.md",
+            "sha-spec",
+            now,
         )
         .unwrap();
-
-        // No quorum after voting window -> escalated_to_human (final=0, ticket stays frozen).
-        let esc = evaluate_due_disputes(conn, Some(DEFAULT_WORKSPACE), now + 6_000).unwrap();
-        assert_eq!(esc[0].dispute.state, DisputeState::Escalated);
-        assert_eq!(
-            esc[0].dispute.resolution,
-            Some(DisputeResolution::EscalatedToHuman)
-        );
-        assert_eq!(
-            get_ticket(conn, DEFAULT_WORKSPACE, &t1.id)
-                .unwrap()
-                .unwrap()
-                .active_dispute_id
-                .as_deref(),
-            Some(d2.id.as_str())
-        );
-
-        // Lead/human resolves escalated dispute with Split -> final = 1 & unfreezes ticket.
-        let split = resolve_dispute(
+        // Empty project_dir on DEFAULT_WORKSPACE must fail closed for spec:<path>:<line>.
+        record_knowledge_read(
             conn,
             DEFAULT_WORKSPACE,
-            &d2.id,
-            true,
-            Some(DisputeResolution::Split),
-            "split into follow-up ticket",
-            "user",
-            Some("op"),
-            now + 6_010,
+            "s-reader",
+            ".knowledges/spec.md",
+            "sha-spec",
+            now,
         )
         .unwrap();
-        assert_eq!(split.dispute.state, DisputeState::Resolved);
-        assert_eq!(split.dispute.resolution, Some(DisputeResolution::Split));
-        assert!(split.dispute.final_flag);
+
+        let t = create_ticket_with_manifest_and_requirements(
+            conn,
+            &ws_disk,
+            "Spec line check",
+            "",
+            None,
+            "[]",
+            "[]",
+            &TicketRequirements::default(),
+            None,
+            now,
+        )
+        .unwrap();
+        let ev_ws = verify_evidence_refs(
+            conn,
+            &ws_disk,
+            &t.id,
+            "s-reader",
+            &[
+                "spec:.knowledges/spec.md:5".into(),
+                "spec:.knowledges/spec.md:6".into(),
+                "spec:.knowledges/missing.md:1".into(),
+                "knowledge:.knowledges/spec.md".into(),
+            ],
+        )
+        .unwrap();
         assert_eq!(
-            get_ticket(conn, DEFAULT_WORKSPACE, &t1.id)
-                .unwrap()
-                .unwrap()
-                .active_dispute_id,
-            None
+            ev_ws.verified_refs,
+            vec![
+                "spec:.knowledges/spec.md:5",
+                "knowledge:.knowledges/spec.md"
+            ]
+        );
+        assert_eq!(
+            ev_ws.unverified_refs,
+            vec![
+                "spec:.knowledges/spec.md:6",
+                "spec:.knowledges/missing.md:1"
+            ]
         );
 
-        // Opening #3 dispute in wave-a triggers WaveCapExceeded (2/2).
-        assert!(matches!(
-            open_dispute(
-                conn,
-                DEFAULT_WORKSPACE,
-                &OpenDisputeInput {
-                    subject_ticket_id: t1.id.clone(),
-                    opened_by_session_id: "s-worker".into(),
-                    scope_kind: DisputeScopeKind::ApiConsistency,
-                    wave_key: Some("wave-a".into()),
-                    issue_fingerprint: Some("other-issue".into()),
-                    position_a: DisputePosition {
-                        summary: "Another issue".into(),
-                        rationale: "over cap".into(),
-                        evidence_refs: vec![".knowledges/spec.md".into()],
-                    },
-                    position_b: None,
-                },
-                "oauth",
-                Some("s-worker"),
-                now + 6_020,
-            ),
-            Err(DisputeError::WaveCapExceeded {
-                used: 2,
-                cap: 2,
-                ..
-            })
-        ));
+        let ev_empty_proj = verify_evidence_refs(
+            conn,
+            DEFAULT_WORKSPACE,
+            "t-any",
+            "s-reader",
+            &["spec:.knowledges/spec.md:1".into()],
+        )
+        .unwrap();
+        assert!(ev_empty_proj.verified_refs.is_empty());
 
-        // D21 isolation: ws2 cannot see ws1 disputes or votes.
-        assert!(get_dispute(conn, &ws2, &d2.id).unwrap().is_none());
-        assert!(
-            list_disputes(conn, &ws2, None, None, None, 50)
+        // Transition audit records mcp_session_id so author exclusion survives later reassignment.
+        setup_session(conn, &ws_disk, "s-prev-owner", false, 3, now);
+        crate::tickets::try_claim_with_capability(
+            conn,
+            &ws_disk,
+            &t.id,
+            "s-prev-owner",
+            Some("s-prev-owner"),
+            None,
+            now + 1,
+            Some(60_000),
+        )
+        .unwrap()
+        .unwrap();
+        transition(
+            conn,
+            &ws_disk,
+            &t.id,
+            TicketState::InProgress,
+            Actor::Agent,
+            Some("s-prev-owner"),
+            "working",
+            now + 2,
+        )
+        .unwrap();
+        // Remove ticket.claim audit row & clear ticket session so ONLY ticket.transition proves authorship.
+        conn.execute(
+            "DELETE FROM audit_log WHERE workspace_id = ?1 AND target_id = ?2 AND action = 'ticket.claim'",
+            params![ws_disk, t.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE tickets SET mcp_session_id = NULL, created_by_session_id = NULL WHERE workspace_id = ?1 AND id = ?2",
+            params![ws_disk, t.id],
+        )
+        .unwrap();
+        assert!(is_session_ticket_author(conn, &ws_disk, &t.id, "s-prev-owner").unwrap());
+        assert!(!is_session_ticket_author(conn, &ws_disk, &t.id, "s-reader").unwrap());
+
+        // latest_governance_event_id matches durable audit_log row & isolates workspaces (D21).
+        let disp = open_dispute(
+            conn,
+            &ws_disk,
+            &OpenDisputeInput {
+                subject_ticket_id: t.id.clone(),
+                opened_by_session_id: "s-reader".into(),
+                scope_kind: DisputeScopeKind::SpecCompliance,
+                wave_key: Some("wave-p2".into()),
+                issue_fingerprint: Some("line-check".into()),
+                position_a: DisputePosition {
+                    summary: "Line 5 conflict".into(),
+                    rationale: "confirmed".into(),
+                    evidence_refs: vec!["spec:.knowledges/spec.md:5".into()],
+                },
+                position_b: None,
+            },
+            "oauth",
+            Some("s-reader"),
+            now + 10,
+        )
+        .unwrap();
+        let opened_id =
+            latest_governance_event_id(conn, &ws_disk, "dispute.opened", Some(&disp.id))
                 .unwrap()
-                .is_empty()
+                .unwrap();
+        assert!(!opened_id.is_empty());
+        assert!(
+            latest_governance_event_id(conn, DEFAULT_WORKSPACE, "dispute.opened", Some(&disp.id))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            latest_governance_event_id(conn, &ws_disk, "workspace.log", None)
+                .unwrap()
+                .is_none()
         );
 
         std::fs::remove_dir_all(&dir).ok();
