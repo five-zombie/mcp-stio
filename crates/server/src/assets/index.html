@@ -1597,6 +1597,169 @@
             </div>
             <ul id="ws-disputes-list" class="item-list"></ul>
           </article>
+
+          <article id="ws-capability-policy-card" class="card mt-3">
+            <div class="card-head-row">
+              <div>
+                <h2>Capability, Reputation &amp; Dispute Policy</h2>
+                <p class="muted xs">Operator-only workspace rules (<code>T-37.1</code> / <code>T-39.1</code>). Controls server-side <code>verified_on_prem</code> allowlists, effort claim windows, empirical reputation decay, and dispute quorum/caps. Agents cannot alter these values.</p>
+              </div>
+              <div class="btn-row">
+                <button id="btn-reset-cap-policy" type="button" class="btn btn-secondary btn-sm">Reset to Defaults</button>
+                <button id="btn-refresh-cap-policy" type="button" class="btn btn-secondary btn-sm">Refresh Policy</button>
+              </div>
+            </div>
+            <form id="ws-capability-policy-form" class="form-stack" autocomplete="off">
+              <div class="detail-group">
+                <h3>On-Prem Verification Allowlist</h3>
+                <p class="muted xs">One entry per line (or comma-separated). Only matching models receive <code>verified_on_prem = true</code>.</p>
+                <div class="form-row-3">
+                  <label class="field">
+                    <span>Allowed Providers</span>
+                    <textarea name="on_prem_providers" rows="2" placeholder="local-vllm&#10;ollama" spellcheck="false"></textarea>
+                  </label>
+                  <label class="field">
+                    <span>Endpoint Prefixes (http/https)</span>
+                    <textarea name="on_prem_endpoint_prefixes" rows="2" placeholder="https://vllm.internal" spellcheck="false"></textarea>
+                  </label>
+                  <label class="field">
+                    <span>Credential Tags</span>
+                    <textarea name="on_prem_credential_tags" rows="2" placeholder="corp-vllm" spellcheck="false"></textarea>
+                  </label>
+                </div>
+              </div>
+              <hr class="divider">
+              <div class="detail-group">
+                <h3>Effort Claim Windows</h3>
+                <div class="form-row">
+                  <label class="field">
+                    <span>XS Window (ms)</span>
+                    <input type="number" name="xs_claim_window_ms" min="1" max="86400000" step="1000" required>
+                  </label>
+                  <label class="field">
+                    <span>S Window (ms, auto-extend)</span>
+                    <input type="number" name="s_claim_window_ms" min="1" max="86400000" step="1000" required>
+                  </label>
+                  <label class="field">
+                    <span>M Segment Window (ms)</span>
+                    <input type="number" name="m_claim_window_ms" min="1" max="86400000" step="1000" required>
+                  </label>
+                  <label class="field">
+                    <span>M Max Extends</span>
+                    <input type="number" name="m_max_claim_extends" min="0" max="100" step="1" required>
+                  </label>
+                </div>
+                <label class="checkbox-row">
+                  <input type="checkbox" name="allow_self_claim_effort_l">
+                  <span>Allow worker self-claim on <code>effort = l</code> tickets (default: planner-assigned only)</span>
+                </label>
+              </div>
+              <hr class="divider">
+              <div class="detail-group">
+                <h3>Empirical Reputation &amp; Dispute Governance</h3>
+                <div class="form-row-3">
+                  <label class="field">
+                    <span>Reputation Decay (days)</span>
+                    <input type="number" name="reputation_decay_days" min="1" max="3650" step="1" required>
+                  </label>
+                  <label class="field">
+                    <span>Cold-Start Rate (0.0–1.0)</span>
+                    <input type="number" name="reputation_cold_start_rate" min="0" max="1" step="0.01" required>
+                  </label>
+                  <label class="field">
+                    <span>Min Samples Before Full Weight</span>
+                    <input type="number" name="reputation_min_samples" min="0" max="1000" step="1" required>
+                  </label>
+                  <label class="field">
+                    <span>Dispute Voting Window (ms)</span>
+                    <input type="number" name="dispute_voting_window_ms" min="1" max="2592000000" step="1000" required>
+                  </label>
+                  <label class="field">
+                    <span>Quorum Min Voters</span>
+                    <input type="number" name="dispute_quorum_min_voters" min="1" max="100" step="1" required>
+                  </label>
+                  <label class="field">
+                    <span>Disputes Per Wave Cap</span>
+                    <input type="number" name="disputes_per_wave_cap" min="1" max="100" step="1" required>
+                  </label>
+                </div>
+              </div>
+              <div class="form-actions">
+                <button type="submit" class="btn btn-primary btn-sm">Save Policy</button>
+              </div>
+            </form>
+          </article>
+
+          <article id="ws-capability-probes-card" class="card mt-3">
+            <div class="card-head-row">
+              <div>
+                <h2>Capability Probes</h2>
+                <p class="muted xs">Bounded verification probes bound to registered Workspace Commands (<code>T-40.2</code>). Agents may only invoke <code>session.run_probe</code> for probes registered here — raw shell strings are rejected.</p>
+              </div>
+              <button id="btn-refresh-cap-probes" type="button" class="btn btn-secondary btn-sm">Refresh Probes</button>
+            </div>
+            <form id="ws-capability-probe-form" class="form-stack" autocomplete="off">
+              <h3 id="ws-cap-probe-form-title">Add Capability Probe</h3>
+              <div class="form-row-3">
+                <label class="field">
+                  <span>Probe Key</span>
+                  <input name="probe_key" required maxlength="64" placeholder="e.g. rust-check" spellcheck="false">
+                </label>
+                <label class="field">
+                  <span>Workspace Command</span>
+                  <select id="cap-probe-command-select" name="command_id" required>
+                    <option value="">Select command...</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Min Reasoning</span>
+                  <select name="min_reasoning">
+                    <option value="low">low</option>
+                    <option value="medium">medium</option>
+                    <option value="high">high</option>
+                    <option value="xhigh">xhigh</option>
+                  </select>
+                </label>
+              </div>
+              <div class="form-row-3">
+                <label class="field">
+                  <span>Bypass Rate (0.0–1.0)</span>
+                  <input type="number" name="reputation_bypass_rate" min="0" max="1" step="0.01" value="0.80" required>
+                </label>
+                <label class="field">
+                  <span>Bypass Min Samples</span>
+                  <input type="number" name="reputation_bypass_min_samples" min="0" max="1000" step="1" value="5" required>
+                </label>
+                <label class="field">
+                  <span>Result TTL (ms)</span>
+                  <input type="number" name="ttl_ms" min="1" max="7776000000" step="1000" value="604800000" required>
+                </label>
+              </div>
+              <label class="field">
+                <span>Description</span>
+                <input name="description" maxlength="512" placeholder="Optional note explaining what capability this probe checks">
+              </label>
+              <div class="form-row">
+                <label class="checkbox-row">
+                  <input type="checkbox" name="enabled" checked>
+                  <span>Enabled (sessions may execute via <code>session.run_probe</code>)</span>
+                </label>
+                <div class="form-actions">
+                  <button id="ws-cap-probe-cancel-edit" type="button" class="btn btn-secondary btn-sm" hidden>Cancel Edit</button>
+                  <button id="ws-cap-probe-submit" type="submit" class="btn btn-primary btn-sm">Add Probe</button>
+                </div>
+              </div>
+            </form>
+            <hr class="divider">
+            <div class="detail-group">
+              <h3>Registered Probes</h3>
+              <ul id="ws-capability-probes-list" class="item-list"></ul>
+            </div>
+            <div class="detail-group mt-2">
+              <h3>Recent Probe Results</h3>
+              <ul id="ws-capability-probe-results-list" class="item-list"></ul>
+            </div>
+          </article>
         </div>
 
         <!-- TAB ACCESS & NETWORK: CLOUDFLARE API, TUNNEL, CORS, HEADERS & AUTHENTICATION -->

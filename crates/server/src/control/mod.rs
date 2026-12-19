@@ -1000,6 +1000,23 @@ pub fn router(state: SharedState) -> Router {
             axum::routing::patch(crate::contract_watchers_api::contract_watchers_patch)
                 .delete(crate::contract_watchers_api::contract_watchers_delete),
         )
+        // F37/F39/F40 — Workspace Capability Policy & Bounded Capability Probes
+        .route(
+            "/api/v1/workspaces/{id}/capability-policy",
+            get(crate::capability_api::capability_policy_get)
+                .put(crate::capability_api::capability_policy_put),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/capability-probes",
+            get(crate::capability_api::capability_probes_list)
+                .post(crate::capability_api::capability_probe_create),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/capability-probes/{probe_id}",
+            get(crate::capability_api::capability_probe_get)
+                .patch(crate::capability_api::capability_probe_patch)
+                .delete(crate::capability_api::capability_probe_delete),
+        )
         // F39 (T-39.3) — Multi-Lead Governance & Evidence-Weighted Disputes
         .route(
             "/api/v1/workspaces/{id}/disputes",

@@ -78,6 +78,7 @@ async function loadWorkspaceCommands() {
   wsCommands = Array.isArray(payload.commands) ? payload.commands : [];
   updateCommandsTabBadge(Number(payload.running_count) || 0);
   renderWorkspaceCommands();
+  if (typeof populateProbeCommandOptions === "function") populateProbeCommandOptions();
   if (selectedCmdLogId && !wsCommands.some((c) => c.id === selectedCmdLogId)) {
     closeCmdLogs();
   }

@@ -6,6 +6,7 @@
 
 pub mod agent_support;
 pub mod auth;
+pub mod capability_api;
 pub mod cloudflare_api;
 pub mod commands_api;
 pub mod config;

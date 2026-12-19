@@ -1356,10 +1356,91 @@ function bind() {
       toast(errMsg(res.data, "Failed to update plan approval policy"), false);
     }
   });
-  $("btn-refresh-tickets").addEventListener("click", () => Promise.all([loadPlans(), loadTickets(), loadContractWatchers(), loadDisputes(), loadWsSessions()]));
+  $("btn-refresh-tickets").addEventListener("click", () => Promise.all([loadPlans(), loadTickets(), loadContractWatchers(), loadDisputes(), loadCapabilityPolicy(), loadCapabilityProbes(), loadWsSessions()]));
   $("btn-refresh-contract-watchers")?.addEventListener("click", () => loadContractWatchers());
   $("btn-refresh-disputes")?.addEventListener("click", () => loadDisputes());
   $("dispute-filter-state")?.addEventListener("change", () => loadDisputes());
+  $("btn-refresh-cap-policy")?.addEventListener("click", () => loadCapabilityPolicy());
+  $("btn-reset-cap-policy")?.addEventListener("click", () => {
+    if (capabilityPolicyDefaults) {
+      populateCapabilityPolicyForm(capabilityPolicyDefaults);
+      toast("Defaults loaded into form — click Save Policy to apply", true);
+    } else {
+      loadCapabilityPolicy();
+    }
+  });
+  $("ws-capability-policy-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!currentWs) return;
+    const f = e.target;
+    const body = {
+      on_prem_providers: parseAllowlistText(f.on_prem_providers.value),
+      on_prem_endpoint_prefixes: parseAllowlistText(f.on_prem_endpoint_prefixes.value),
+      on_prem_credential_tags: parseAllowlistText(f.on_prem_credential_tags.value),
+      xs_claim_window_ms: Number(f.xs_claim_window_ms.value),
+      s_claim_window_ms: Number(f.s_claim_window_ms.value),
+      m_claim_window_ms: Number(f.m_claim_window_ms.value),
+      m_max_claim_extends: Number(f.m_max_claim_extends.value),
+      allow_self_claim_effort_l: Boolean(f.allow_self_claim_effort_l.checked),
+      reputation_decay_days: Number(f.reputation_decay_days.value),
+      reputation_cold_start_rate: Number(f.reputation_cold_start_rate.value),
+      reputation_min_samples: Number(f.reputation_min_samples.value),
+      dispute_voting_window_ms: Number(f.dispute_voting_window_ms.value),
+      dispute_quorum_min_voters: Number(f.dispute_quorum_min_voters.value),
+      disputes_per_wave_cap: Number(f.disputes_per_wave_cap.value),
+    };
+    const res = await api.put(
+      `/api/v1/workspaces/${currentWs.id}/capability-policy`,
+      body,
+      api.csrf
+    );
+    if (res.ok && res.data && res.data.data) {
+      if (res.data.data.defaults) capabilityPolicyDefaults = res.data.data.defaults;
+      populateCapabilityPolicyForm(res.data.data.policy);
+      toast("Capability policy saved", true);
+    } else {
+      toast(errMsg(res.data, "Failed to save capability policy"), false);
+    }
+  });
+  $("btn-refresh-cap-probes")?.addEventListener("click", () => loadCapabilityProbes());
+  $("ws-cap-probe-cancel-edit")?.addEventListener("click", () => resetProbeForm());
+  $("ws-capability-probe-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!currentWs) return;
+    const f = e.target;
+    const payload = {
+      probe_key: f.probe_key.value.trim(),
+      command_id: f.command_id.value,
+      min_reasoning: f.min_reasoning.value,
+      reputation_bypass_rate: Number(f.reputation_bypass_rate.value),
+      reputation_bypass_min_samples: Number(f.reputation_bypass_min_samples.value),
+      ttl_ms: Number(f.ttl_ms.value),
+      description: f.description.value.trim(),
+      enabled: Boolean(f.enabled.checked),
+    };
+    if (!payload.probe_key || !payload.command_id) {
+      toast("Probe key and workspace command are required", false);
+      return;
+    }
+    const res = editingProbeId
+      ? await api.patch(
+          `/api/v1/workspaces/${currentWs.id}/capability-probes/${encodeURIComponent(editingProbeId)}`,
+          payload,
+          api.csrf
+        )
+      : await api.post(
+          `/api/v1/workspaces/${currentWs.id}/capability-probes`,
+          payload,
+          api.csrf
+        );
+    if (res.ok) {
+      toast(editingProbeId ? "Capability probe updated" : "Capability probe created", true);
+      resetProbeForm();
+      await loadCapabilityProbes();
+    } else {
+      toast(errMsg(res.data, "Failed to save capability probe"), false);
+    }
+  });
   $("cw-watch-kind")?.addEventListener("change", (e) => {
     const symInput = $("cw-target-symbol");
     if (!symInput) return;

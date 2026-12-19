@@ -89,6 +89,7 @@ async function openWorkspace(id, initialTab = "listener", updateHash = true) {
   renderTicketDetailEmpty();
   renderKnowledgeEmpty();
   resetCmdForm();
+  if (typeof resetProbeForm === "function") resetProbeForm();
   closeCmdLogs();
 
   workspaceDetectedStack = null;
@@ -102,6 +103,8 @@ async function openWorkspace(id, initialTab = "listener", updateHash = true) {
     loadTickets(),
     loadContractWatchers(),
     loadDisputes(),
+    loadCapabilityPolicy(),
+    loadCapabilityProbes(),
     loadWsSessions(),
     loadTokens(),
     loadOAuth(),

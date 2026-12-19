@@ -821,6 +821,295 @@ function appendEvidenceChips(parent, label, refs) {
   parent.appendChild(row);
 }
 
+let capabilityPolicyDefaults = null;
+let wsCapabilityProbes = [];
+let editingProbeId = null;
+
+function parseAllowlistText(raw) {
+  return String(raw || "")
+    .split(/[\n,]+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+}
+
+function formatDurationBrief(ms) {
+  const n = Number(ms || 0);
+  if (n <= 0) return "-";
+  if (n % 86400000 === 0) return `${n / 86400000}d`;
+  if (n % 3600000 === 0) return `${n / 3600000}h`;
+  if (n % 60000 === 0) return `${n / 60000}m`;
+  if (n % 1000 === 0) return `${n / 1000}s`;
+  return `${n}ms`;
+}
+
+function populateCapabilityPolicyForm(policy) {
+  const f = $("ws-capability-policy-form");
+  if (!f || !policy || typeof policy !== "object") return;
+  f.on_prem_providers.value = Array.isArray(policy.on_prem_providers) ? policy.on_prem_providers.join("\n") : "";
+  f.on_prem_endpoint_prefixes.value = Array.isArray(policy.on_prem_endpoint_prefixes) ? policy.on_prem_endpoint_prefixes.join("\n") : "";
+  f.on_prem_credential_tags.value = Array.isArray(policy.on_prem_credential_tags) ? policy.on_prem_credential_tags.join("\n") : "";
+  f.xs_claim_window_ms.value = policy.xs_claim_window_ms ?? 180000;
+  f.s_claim_window_ms.value = policy.s_claim_window_ms ?? 1800000;
+  f.m_claim_window_ms.value = policy.m_claim_window_ms ?? 1800000;
+  f.m_max_claim_extends.value = policy.m_max_claim_extends ?? 4;
+  f.allow_self_claim_effort_l.checked = Boolean(policy.allow_self_claim_effort_l);
+  f.reputation_decay_days.value = policy.reputation_decay_days ?? 30;
+  f.reputation_cold_start_rate.value = policy.reputation_cold_start_rate ?? 0.5;
+  f.reputation_min_samples.value = policy.reputation_min_samples ?? 3;
+  f.dispute_voting_window_ms.value = policy.dispute_voting_window_ms ?? 86400000;
+  f.dispute_quorum_min_voters.value = policy.dispute_quorum_min_voters ?? 3;
+  f.disputes_per_wave_cap.value = policy.disputes_per_wave_cap ?? 5;
+}
+
+async function loadCapabilityPolicy() {
+  if (!currentWs) return;
+  const f = $("ws-capability-policy-form");
+  if (!f) return;
+  const res = await api.get(`/api/v1/workspaces/${currentWs.id}/capability-policy`);
+  if (!res.ok || !res.data || !res.data.data) {
+    toast(errMsg(res.data, "Failed to load capability policy"), false);
+    return;
+  }
+  const d = res.data.data;
+  if (d.defaults) capabilityPolicyDefaults = d.defaults;
+  populateCapabilityPolicyForm(d.policy || d.defaults);
+}
+
+function populateProbeCommandOptions(selectedId) {
+  const sel = $("cap-probe-command-select");
+  if (!sel) return;
+  const prev = selectedId !== undefined ? selectedId : sel.value;
+  sel.textContent = "";
+  const placeholder = document.createElement("option");
+  placeholder.value = "";
+  placeholder.textContent = "Select command...";
+  sel.appendChild(placeholder);
+  const cmds = Array.isArray(wsCommands) ? wsCommands : [];
+  for (const c of cmds) {
+    const opt = document.createElement("option");
+    opt.value = c.id;
+    const modeLabel = c.mode || "oneshot";
+    const statusLabel = c.enabled ? "" : " · disabled";
+    opt.textContent = `${c.alias} (${modeLabel}${statusLabel})`;
+    sel.appendChild(opt);
+  }
+  if (prev && cmds.some((c) => c.id === prev)) {
+    sel.value = prev;
+  }
+}
+
+function resetProbeForm() {
+  editingProbeId = null;
+  const f = $("ws-capability-probe-form");
+  if (!f) return;
+  f.reset();
+  f.min_reasoning.value = "low";
+  f.reputation_bypass_rate.value = "0.80";
+  f.reputation_bypass_min_samples.value = "5";
+  f.ttl_ms.value = "604800000";
+  f.enabled.checked = true;
+  populateProbeCommandOptions("");
+  const title = $("ws-cap-probe-form-title");
+  if (title) title.textContent = "Add Capability Probe";
+  const submitBtn = $("ws-cap-probe-submit");
+  if (submitBtn) submitBtn.textContent = "Add Probe";
+  const cancelBtn = $("ws-cap-probe-cancel-edit");
+  if (cancelBtn) cancelBtn.hidden = true;
+}
+
+function populateProbeForm(probe) {
+  const f = $("ws-capability-probe-form");
+  if (!f || !probe) return;
+  editingProbeId = probe.id;
+  f.probe_key.value = probe.probe_key || "";
+  populateProbeCommandOptions(probe.command_id || "");
+  f.min_reasoning.value = probe.min_reasoning || "low";
+  f.reputation_bypass_rate.value = String(probe.reputation_bypass_rate ?? 0.8);
+  f.reputation_bypass_min_samples.value = String(probe.reputation_bypass_min_samples ?? 5);
+  f.ttl_ms.value = String(probe.ttl_ms ?? 604800000);
+  f.description.value = probe.description || "";
+  f.enabled.checked = Boolean(probe.enabled);
+  const title = $("ws-cap-probe-form-title");
+  if (title) title.textContent = `Edit Capability Probe (${probe.probe_key})`;
+  const submitBtn = $("ws-cap-probe-submit");
+  if (submitBtn) submitBtn.textContent = "Save Probe";
+  const cancelBtn = $("ws-cap-probe-cancel-edit");
+  if (cancelBtn) cancelBtn.hidden = false;
+  f.scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+async function loadCapabilityProbes() {
+  if (!currentWs) return;
+  populateProbeCommandOptions();
+  const list = $("ws-capability-probes-list");
+  const resList = $("ws-capability-probe-results-list");
+  if (!list || !resList) return;
+  const res = await api.get(`/api/v1/workspaces/${currentWs.id}/capability-probes`);
+  if (!res.ok || !res.data || !res.data.data) {
+    toast(errMsg(res.data, "Failed to load capability probes"), false);
+    return;
+  }
+  const d = res.data.data;
+  wsCapabilityProbes = Array.isArray(d.probes) ? d.probes : [];
+  const results = Array.isArray(d.recent_results) ? d.recent_results : [];
+  renderCapabilityProbes(wsCapabilityProbes, results);
+}
+
+function renderCapabilityProbes(probes, results) {
+  const list = $("ws-capability-probes-list");
+  const resList = $("ws-capability-probe-results-list");
+  if (!list || !resList) return;
+
+  list.textContent = "";
+  if (!probes.length) {
+    const li = document.createElement("li");
+    li.className = "txt-color-muted txt-xs py-2 px-1";
+    li.textContent = "No capability probes registered for this workspace.";
+    list.appendChild(li);
+  } else {
+    for (const p of probes) {
+      const li = document.createElement("li");
+      li.className = "item-row";
+      const main = document.createElement("div");
+      main.className = "item-row-main";
+
+      const top = document.createElement("div");
+      top.className = "chip-group";
+
+      const keyCode = document.createElement("code");
+      keyCode.textContent = p.probe_key;
+      top.appendChild(keyCode);
+
+      const cmdBadge = document.createElement("span");
+      cmdBadge.className = p.command_enabled === false ? "badge badge-amber" : "badge badge-sky";
+      cmdBadge.textContent = `cmd: ${p.command_alias || p.command_id}`;
+      top.appendChild(cmdBadge);
+
+      const reasBadge = document.createElement("span");
+      reasBadge.className = "badge badge-slate";
+      reasBadge.textContent = `reasoning>=${p.min_reasoning || "low"}`;
+      top.appendChild(reasBadge);
+
+      const stBadge = document.createElement("span");
+      stBadge.className = p.enabled ? "badge badge-emerald" : "badge badge-amber";
+      stBadge.textContent = p.enabled ? "Enabled" : "Paused";
+      top.appendChild(stBadge);
+
+      const bypassPct = Math.round(Number(p.reputation_bypass_rate ?? 0.8) * 100);
+      const sub = document.createElement("span");
+      sub.className = "muted xs";
+      const parts = [
+        `TTL ${formatDurationBrief(p.ttl_ms)}`,
+        `bypass >=${bypassPct}% (${Number(p.reputation_bypass_min_samples ?? 5)} samples)`,
+      ];
+      if (p.description) parts.push(p.description);
+      sub.textContent = parts.join(" · ");
+
+      main.append(top, sub);
+
+      const actions = document.createElement("div");
+      actions.className = "btn-row";
+
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "btn btn-secondary btn-sm";
+      editBtn.textContent = "Edit";
+      editBtn.addEventListener("click", () => populateProbeForm(p));
+
+      const toggleBtn = document.createElement("button");
+      toggleBtn.type = "button";
+      toggleBtn.className = p.enabled ? "btn btn-secondary btn-sm" : "btn btn-emerald btn-sm";
+      toggleBtn.textContent = p.enabled ? "Pause" : "Enable";
+      toggleBtn.addEventListener("click", async () => {
+        if (!currentWs) return;
+        const r = await api.patch(
+          `/api/v1/workspaces/${currentWs.id}/capability-probes/${encodeURIComponent(p.id)}`,
+          { enabled: !p.enabled },
+          api.csrf
+        );
+        if (r.ok) {
+          toast(p.enabled ? "Capability probe paused" : "Capability probe enabled", true);
+          await loadCapabilityProbes();
+        } else {
+          toast(errMsg(r.data, "Failed to update capability probe"), false);
+        }
+      });
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn btn-danger-soft btn-sm";
+      delBtn.textContent = "Delete";
+      delBtn.addEventListener("click", async () => {
+        if (!currentWs) return;
+        const r = await api.del(
+          `/api/v1/workspaces/${currentWs.id}/capability-probes/${encodeURIComponent(p.id)}`,
+          api.csrf
+        );
+        if (r.ok) {
+          toast(`Deleted probe ${p.probe_key}`, true);
+          if (editingProbeId === p.id) resetProbeForm();
+          await loadCapabilityProbes();
+        } else {
+          toast(errMsg(r.data, "Failed to delete capability probe"), false);
+        }
+      });
+
+      actions.append(editBtn, toggleBtn, delBtn);
+      li.append(main, actions);
+      list.appendChild(li);
+    }
+  }
+
+  resList.textContent = "";
+  if (!results.length) {
+    const li = document.createElement("li");
+    li.className = "txt-color-muted txt-xs py-2 px-1";
+    li.textContent = "No capability probe executions recorded yet.";
+    resList.appendChild(li);
+    return;
+  }
+  for (const r of results) {
+    const li = document.createElement("li");
+    li.className = "item-row";
+    const main = document.createElement("div");
+    main.className = "item-row-main";
+
+    const top = document.createElement("div");
+    top.className = "chip-group";
+
+    const stBadge = document.createElement("span");
+    stBadge.className = r.passed ? "badge badge-emerald" : "badge badge-rose";
+    stBadge.textContent = r.passed ? "passed" : "failed";
+    top.appendChild(stBadge);
+
+    const keyCode = document.createElement("code");
+    keyCode.textContent = r.probe_key || r.probe_id;
+    top.appendChild(keyCode);
+
+    const sidBadge = document.createElement("span");
+    sidBadge.className = "badge badge-slate";
+    sidBadge.textContent = `session: ${String(r.session_key || "-").slice(0, 12)}`;
+    top.appendChild(sidBadge);
+
+    if (r.exit_code !== null && r.exit_code !== undefined) {
+      const exitBadge = document.createElement("span");
+      exitBadge.className = "badge badge-slate";
+      exitBadge.textContent = `exit: ${r.exit_code}`;
+      top.appendChild(exitBadge);
+    }
+
+    const sub = document.createElement("span");
+    sub.className = "muted xs";
+    const hashShort = r.output_sha256 ? String(r.output_sha256).slice(0, 12) : "-";
+    const expTxt = r.expires_at ? ` · expires ${new Date(r.expires_at).toLocaleString()}` : "";
+    sub.textContent = `${Number(r.elapsed_ms || 0)}ms · sha256:${hashShort}${expTxt}`;
+
+    main.append(top, sub);
+    li.appendChild(main);
+    resList.appendChild(li);
+  }
+}
+
 async function loadDisputes() {
   if (!currentWs) return;
   const list = $("ws-disputes-list");
@@ -2169,6 +2458,20 @@ function startLiveStream() {
   liveSource.addEventListener("dispute.voted", onDisputeSse);
   liveSource.addEventListener("dispute.resolved", onDisputeSse);
   liveSource.addEventListener("dispute.escalated", onDisputeSse);
+  liveSource.addEventListener("workspace.capability_policy_updated", (e) => {
+    handleSseEvent("workspace.capability_policy_updated", e, (ev) => {
+      if (currentWs && ev.workspace_id === currentWs.id) {
+        loadCapabilityPolicy();
+      }
+    });
+  });
+  liveSource.addEventListener("workspace.capability_probes_updated", (e) => {
+    handleSseEvent("workspace.capability_probes_updated", e, (ev) => {
+      if (currentWs && ev.workspace_id === currentWs.id) {
+        loadCapabilityProbes();
+      }
+    });
+  });
   liveSource.onerror = () => {
     if (liveSource) { liveSource.close(); liveSource = null; }
     startPollingFallback();
