@@ -494,7 +494,7 @@ window.MCP_STUDIO_DOCS_I18N.en = {
           blocks: [
             {
               type: "p",
-              text: "By default (`tool_list_mode: \"grouped\"`), `tools/list` exposes **12 built-in tools**—10 domain group facades (`group.*`), `batch.exec`, and `tools.schema`—plus conditional `group.upstream` when upstream MCP servers are connected. This shrinks `tools/list` by ~88% compared to listing all 97 tools individually while keeping 100% of capabilities callable.",
+              text: "By default (`tool_list_mode: \"grouped\"`), `tools/list` exposes **13 built-in tools**—11 domain group facades (`group.*`), `batch.exec`, and `tools.schema`—plus conditional `group.upstream` when upstream MCP servers are connected. This shrinks `tools/list` by ~88% compared to listing all 112 tools individually while keeping 100% of capabilities callable.",
             },
             {
               type: "table",
@@ -507,6 +507,7 @@ window.MCP_STUDIO_DOCS_I18N.en = {
                 ["group.editor", "Virtual Editor buffers & CoW branches", "`buffer.*`, `virtual.merge`"],
                 ["group.symbols", "AST symbol queries & codemods", "`symbol.*`"],
                 ["group.knowledge", "Knowledge docs & project memories", "`knowledge.*`, `memory.*`"],
+                ["group.assets", "Raw assets inspection & one-way copy", "`asset.list`, `asset.meta`, `asset.read`, `asset.extract`, `asset.video_frames`, `asset.copy`"],
                 ["group.jobs", "Background jobs & command aliases", "`job.*`, `cmd.*`"],
                 ["group.git", "Local workspace Git operations", "`git.*`"],
                 ["group.github", "GitHub Actions, PRs & Agent Support Bot", "`gh.*`, `agent_support.create_issue`"],
@@ -581,6 +582,35 @@ window.MCP_STUDIO_DOCS_I18N.en = {
                 "**Reference-Aware Symbol Tools:** `symbol.replace`, `symbol.insert`, `symbol.rename` (with cross-file impact preview), `symbol.delete` (blocked if still referenced), and `symbol.transform` (tree-sitter S-expression codemods).",
                 "**Copy-on-Write Virtual Branches:** Agents can test risky refactors inside `buffer.branch`, inspect diffs, and either `buffer.branch_promote` or `buffer.branch_drop` with zero disk residue.",
                 "**`batch.exec` Variable Piping:** Chain multiple read/search/edit calls in a single MCP round-trip using `$step.<id>.<field_path>`, `filter`, `aggregate`, and `return_only_final: true` to cut token usage dramatically.",
+              ],
+            },
+          ],
+        },
+        {
+          id: "workspace-raw-assets",
+          heading: "Workspace Raw Assets (`raw-assets/`) & One-Way `asset.copy`",
+          blocks: [
+            {
+              type: "p",
+              text: "Store non-code reference assets (images, SVGs, HTML mockups, videos, and reference documents) under `<knowledge_dir>/raw-assets/{images,svgs,html,videos,raws}/` using the **Raw Assets** tab in the workspace detail view. Storage is purely filesystem-backed (**no SQLite migration**; `SCHEMA_EPOCH` stays `v1-clean-8`), and `knowledge.list` skips `raw-assets/` so planning docs stay clean.",
+            },
+            {
+              type: "table",
+              headers: ["Category", "Allowed Extensions", "Max Size", "Dashboard Preview & AI Read Mode"],
+              rows: [
+                ["`images`", "`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`", "`5 MiB`", "`<img>` preview; native MCP `image` content block (`asset.read`)."],
+                ["`svgs`", "`.svg`", "`2 MiB`", "Non-inline `<img>` + Raw XML toggle; UTF-8 text (`asset.read`)."],
+                ["`html`", "`.html`, `.htm`", "`5 MiB`", "Source + `<iframe sandbox=\"\">` (scripts & same-origin disabled); UTF-8 text."],
+                ["`videos`", "`.mp4`, `.webm`, `.mov`", "`50 MiB`", "`<video controls>` with HTTP `Range` `206`; optional `ffprobe`/`ffmpeg` frames."],
+                ["`raws`", "`.pdf`, `.docx`, `.pptx`, `.xlsx`, `.odt`, `.odp`, `.ods` (`15 MiB`); `.rtf`, `.txt`, `.md`, `.csv` (`10 MiB`)", "`10–15 MiB`", "Safe attachment download for Office/ODF/RTF; paginated text (`asset.extract`)."],
+              ],
+            },
+            {
+              type: "ul",
+              items: [
+                "**Operator-Only Writes & Lean Quotas:** Total quota defaults to **`250 MiB`** per workspace with default conflict handling **`409 duplicate_asset`** (explicit `overwrite` or `rename` options). Executable binaries, general archives (`.zip`/`.tar.gz`), legacy Office (`.doc`/`.ppt`/`.xls`), macro-enabled Office (`.docm`/`.xlsm`/`.pptm`), and zip bombs are rejected.",
+                "**No MCP Write/Delete:** AI agents only receive `group.assets` read tools (`knowledges:read`) and one-way **`asset.copy`** (requires **both** `virtual:write` and `knowledges:read`). Native MCP `image` blocks bypass `default_max_tool_answer_chars` truncation.",
+                "**Safe Binary Copy (`asset.copy`):** Copies files streaming-only under `QuiesceGate` (`CommitPipeline::copy_file_streaming`), requires an active ticket manifest entry for `dest_path`, enforces matching file extensions (`extension_mismatch`), blocks `<knowledge_dir>/` (via `is_knowledges_path_in`), forbidden dirs, and `ignored_paths`, and logs `edit_provenance` (`op = 'published'`) + `audit_log` (`raw_asset.copy`).",
               ],
             },
           ],

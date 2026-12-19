@@ -494,7 +494,7 @@ window.MCP_STUDIO_DOCS_I18N.id = {
           blocks: [
             {
               type: "p",
-              text: "Secara default (`tool_list_mode: \"grouped\"`), `tools/list` hanya mempublikasikan **12 tool bawaan**—10 facade group per domain (`group.*`), `batch.exec`, dan `tools.schema`—serta `group.upstream` secara kondisional bila workspace memiliki upstream MCP aktif. Ukuran `tools/list` turun ~88% dibanding daftar datar 97 tool, sementara 100% kapabilitas tetap dapat dipakai penuh.",
+              text: "Secara default (`tool_list_mode: \"grouped\"`), `tools/list` hanya mempublikasikan **13 tool bawaan**—11 facade group per domain (`group.*`), `batch.exec`, dan `tools.schema`—serta `group.upstream` secara kondisional bila workspace memiliki upstream MCP aktif. Ukuran `tools/list` turun ~88% dibanding daftar datar 112 tool, sementara 100% kapabilitas tetap dapat dipakai penuh.",
             },
             {
               type: "table",
@@ -507,6 +507,7 @@ window.MCP_STUDIO_DOCS_I18N.id = {
                 ["group.editor", "Virtual Editor buffer & cabang CoW", "`buffer.*`, `virtual.merge`"],
                 ["group.symbols", "Navigasi simbol AST & codemod", "`symbol.*`"],
                 ["group.knowledge", "Dokumen knowledge & memori proyek", "`knowledge.*`, `memory.*`"],
+                ["group.assets", "Inspeksi raw assets & salin satu arah", "`asset.list`, `asset.meta`, `asset.read`, `asset.extract`, `asset.video_frames`, `asset.copy`"],
                 ["group.jobs", "Background job & alias perintah", "`job.*`, `cmd.*`"],
                 ["group.git", "Operasi Git lokal workspace", "`git.*`"],
                 ["group.github", "GitHub Actions, PR & Agent Support Bot", "`gh.*`, `agent_support.create_issue`"],
@@ -581,6 +582,35 @@ window.MCP_STUDIO_DOCS_I18N.id = {
                 "**Tool Simbol Sadar Referensi:** `symbol.replace`, `symbol.insert`, `symbol.rename` (lengkap dengan pratinjau dampak lintas berkas), `symbol.delete` (ditolak bila simbol masih direferensikan), dan `symbol.transform` (codemod berbasis query S-expression tree-sitter).",
                 "**Cabang Virtual Copy-on-Write (CoW):** Agen dapat menguji refactor berisiko di dalam `buffer.branch`, memeriksa diff, lalu memilih `buffer.branch_promote` atau `buffer.branch_drop` tanpa residu di disk.",
                 "**Variable Piping `batch.exec`:** Rangkaikan beberapa operasi baca/cari/edit dalam satu panggilan MCP menggunakan `$step.<id>.<field_path>`, `filter`, `aggregate`, dan `return_only_final: true` untuk menghemat pemakaian token secara signifikan.",
+              ],
+            },
+          ],
+        },
+        {
+          id: "workspace-raw-assets",
+          heading: "Workspace Raw Assets (`raw-assets/`) & `asset.copy` Satu Arah",
+          blocks: [
+            {
+              type: "p",
+              text: "Simpan aset referensi non-kode (gambar, SVG, mockup HTML, video, dan dokumen referensi) di `<knowledge_dir>/raw-assets/{images,svgs,html,videos,raws}/` melalui tab **Raw Assets** pada detail workspace. Penyimpanan murni berbasis filesystem (**tanpa migrasi SQLite**; `SCHEMA_EPOCH` tetap `v1-clean-8`), dan `knowledge.list` melewati `raw-assets/` agar daftar dokumen perencanaan tetap bersih.",
+            },
+            {
+              type: "table",
+              headers: ["Kategori", "Ekstensi Diizinkan", "Batas Maks", "Pratinjau Dashboard & Mode Baca AI"],
+              rows: [
+                ["`images`", "`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`", "`5 MiB`", "Pratinjau `<img>`; native MCP `image` content block (`asset.read`)."],
+                ["`svgs`", "`.svg`", "`2 MiB`", "`<img>` non-inline + toggle Raw XML; teks UTF-8 (`asset.read`)."],
+                ["`html`", "`.html`, `.htm`", "`5 MiB`", "Source + `<iframe sandbox=\"\">` (skrip & same-origin dinonaktifkan); teks UTF-8."],
+                ["`videos`", "`.mp4`, `.webm`, `.mov`", "`50 MiB`", "`<video controls>` dengan HTTP `Range` `206`; frame opsional via `ffprobe`/`ffmpeg`."],
+                ["`raws`", "`.pdf`, `.docx`, `.pptx`, `.xlsx`, `.odt`, `.odp`, `.ods` (`15 MiB`); `.rtf`, `.txt`, `.md`, `.csv` (`10 MiB`)", "`10–15 MiB`", "Unduhan `attachment` aman untuk Office/ODF/RTF; teks terpaginasi (`asset.extract`)."],
+              ],
+            },
+            {
+              type: "ul",
+              items: [
+                "**Unggah Eksklusif Operator & Kuota Hemat:** Kuota total default **`250 MiB`** per workspace dengan penanganan konflik default **`409 duplicate_asset`** (opsi eksplisit `overwrite` atau `rename`). Biner executable, arsip umum (`.zip`/`.tar.gz`), Office lama (`.doc`/`.ppt`/`.xls`), Office bermakro (`.docm`/`.xlsm`/`.pptm`), dan *zip bomb* ditolak.",
+                "**Tanpa Tulis/Hapus dari MCP:** Agen AI hanya menerima tool baca `group.assets` (`knowledges:read`) dan **`asset.copy`** satu arah (wajib memiliki **keduanya**: `virtual:write` dan `knowledges:read`). Blok MCP `image` native tidak terpotong batas `default_max_tool_answer_chars`.",
+                "**Salin Biner Aman (`asset.copy`):** Menyalin file secara streaming di bawah `QuiesceGate` (`CommitPipeline::copy_file_streaming`), mewajibkan entry manifest tiket aktif untuk `dest_path`, menegakkan kesamaan ekstensi (`extension_mismatch`), memblokir `<knowledge_dir>/` (via `is_knowledges_path_in`), direktori terlarang, dan `ignored_paths`, serta mencatat `edit_provenance` (`op = 'published'`) + `audit_log` (`raw_asset.copy`).",
               ],
             },
           ],
