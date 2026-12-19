@@ -18,6 +18,7 @@ use mcp_studio_storage::tickets::DEFAULT_WORKSPACE;
 use mcp_studio_storage::tickets::TicketError;
 
 mod agent_support;
+mod assets;
 mod batch;
 mod commands;
 mod editor;
@@ -358,6 +359,30 @@ pub const TOOLS: &[ToolDef] = &[
         description: "Record project build/test onboarding notes idempotently once per workspace (FR-10, knowledges:write + delegation).",
     },
     ToolDef {
+        name: "asset.list",
+        description: "List workspace raw assets under <knowledge_dir>/raw-assets/ with quota summary and host extractor availability (knowledges:read).",
+    },
+    ToolDef {
+        name: "asset.meta",
+        description: "Inspect metadata (MIME, size, SHA-256, and optional ffprobe video info) for a raw asset (knowledges:read).",
+    },
+    ToolDef {
+        name: "asset.read",
+        description: "Read a raw asset: native MCP image block for images/, paginated UTF-8 text for svgs/html/text raws, or guidance for docs/videos (knowledges:read).",
+    },
+    ToolDef {
+        name: "asset.extract",
+        description: "Extract structured text or metadata from PDF (pdftotext), OOXML/ODF documents, RTF, text, or video (ffprobe) with graceful fallback (knowledges:read).",
+    },
+    ToolDef {
+        name: "asset.video_frames",
+        description: "Sample up to 6 preview frames from a video asset using optional host ffmpeg and return native MCP image blocks (knowledges:read).",
+    },
+    ToolDef {
+        name: "asset.copy",
+        description: "Stream-copy one raw asset one-way into the workspace source tree under an active ticket manifest and QuiesceGate (virtual:write + knowledges:read).",
+    },
+    ToolDef {
         name: "job.start",
         description: "Run a long command/verification in the background; return a job_id quickly + a completion notice when done (A9).",
     },
@@ -529,6 +554,8 @@ pub fn tools_list_json_filtered(rt: &ToolRuntime, workspace_id: &str, scopes: &[
                         scopes,
                         crate::auth::required_scope(t.name),
                     )
+                    && (t.name != "asset.copy"
+                        || mcp_studio_storage::auth::has_scope(scopes, "knowledges:read"))
             })
             .map(tool_json)
             .collect::<Vec<_>>()
@@ -1915,6 +1942,10 @@ impl ToolRuntime {
             }
             "knowledge.list" | "knowledge.read" | "knowledge.write" | "knowledge.scaffold" => {
                 return self.handle_knowledge_tool(workspace_id, tool, session_id, args, now);
+            }
+            "asset.list" | "asset.meta" | "asset.read" | "asset.extract" | "asset.video_frames"
+            | "asset.copy" => {
+                return self.handle_asset_tool(workspace_id, tool, agent_id, session_id, args, now);
             }
             "memory.list" | "memory.read" | "memory.write" | "memory.rename" | "memory.delete"
             | "memory.onboarding" => {

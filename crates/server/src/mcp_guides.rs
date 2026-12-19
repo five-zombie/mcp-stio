@@ -32,7 +32,7 @@ pub const PROMPTS: &[PromptSpec] = &[
         body: "# MCP Studio End-to-End Agent Workflow & Coding Skill\n\n\
 Follow this exact sequence every time you connect to an MCP Studio workspace:\n\n\
 ## Tool Invocation Format (Grouped Mode & `tools.schema`)\n\
-- By default (`tool_list_mode = \"grouped\"`), `tools/list` publishes **10 domain group tools** (`group.workflow`, `group.plans`, `group.tickets`, `group.files`, `group.editor`, `group.symbols`, `group.knowledge`, `group.jobs`, `group.git`, `group.github`) plus standalone `batch.exec`, `tools.schema`, and conditional `group.upstream`.\n\
+- By default (`tool_list_mode = \"grouped\"`), `tools/list` publishes **11 domain group tools** (`group.workflow`, `group.plans`, `group.tickets`, `group.files`, `group.editor`, `group.symbols`, `group.knowledge`, `group.assets`, `group.jobs`, `group.git`, `group.github`) plus standalone `batch.exec`, `tools.schema`, and conditional `group.upstream`.\n\
 - Invoke any tool through its owning group using `action` (canonical tool name) + `arguments` + `session_id`:\n\
   `{\"name\": \"group.workflow\", \"arguments\": {\"session_id\": null, \"action\": \"workflow.status\", \"arguments\": {}}}`\n\
 - Need exact field names or enums before calling? Call `tools.schema` on demand with `{\"session_id\": \"<uuid>\", \"tool\": \"ticket.create\"}` or `{\"session_id\": \"<uuid>\", \"group\": \"editor\"}`.\n\
@@ -1910,6 +1910,135 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
                 ),
             ],
             &["preset"],
+        ),
+        "asset.list" => schema_with(
+            session_prop,
+            vec![
+                (
+                    "category",
+                    json!({
+                        "type": "string",
+                        "enum": ["images", "svgs", "html", "videos", "raws"],
+                        "description": "Optional category filter."
+                    }),
+                ),
+                (
+                    "query",
+                    s("Optional case-insensitive filename/category search substring."),
+                ),
+                (
+                    "limit",
+                    i("Optional maximum items to return (1..=500, default 200)."),
+                ),
+            ],
+            &[],
+        ),
+        "asset.meta" => schema_with(
+            session_prop,
+            vec![(
+                "path",
+                s("Relative raw asset path (e.g. '<knowledge_dir>/raw-assets/images/logo.png')."),
+            )],
+            &["path"],
+        ),
+        "asset.read" => schema_with(
+            session_prop,
+            vec![
+                (
+                    "path",
+                    s("Relative raw asset path under <knowledge_dir>/raw-assets/."),
+                ),
+                (
+                    "offset",
+                    i("Optional byte offset for UTF-8 text assets (default 0)."),
+                ),
+                (
+                    "limit",
+                    i("Optional byte limit for UTF-8 text assets (default 32768, max 131072)."),
+                ),
+            ],
+            &["path"],
+        ),
+        "asset.extract" => schema_with(
+            session_prop,
+            vec![
+                (
+                    "path",
+                    s("Relative raw asset path under <knowledge_dir>/raw-assets/."),
+                ),
+                (
+                    "page",
+                    i("Optional 1-based page/slide number for PDF/PPTX/ODP extraction."),
+                ),
+                (
+                    "sheet",
+                    s("Optional worksheet name for XLSX/ODS extraction."),
+                ),
+                ("offset", i("Optional byte offset for extracted text.")),
+                (
+                    "limit",
+                    i("Optional byte limit for extracted text (max 131072)."),
+                ),
+            ],
+            &["path"],
+        ),
+        "asset.video_frames" => schema_with(
+            session_prop,
+            vec![
+                (
+                    "path",
+                    s("Relative video asset path under <knowledge_dir>/raw-assets/videos/."),
+                ),
+                (
+                    "at_sec",
+                    json!({
+                        "type": "number",
+                        "description": "Starting timestamp in seconds (non-negative, default 0)."
+                    }),
+                ),
+                (
+                    "count",
+                    i("Number of frames to sample at 1s intervals (1..=6, default 1)."),
+                ),
+                (
+                    "max_width",
+                    i("Maximum frame width in pixels (64..=1280, default 960)."),
+                ),
+            ],
+            &["path"],
+        ),
+        "asset.copy" => schema_with(
+            session_prop,
+            vec![
+                (
+                    "ticket_id",
+                    s("Active ticket ID owned by this agent authorizing dest_path."),
+                ),
+                (
+                    "source_path",
+                    s("Source asset path under <knowledge_dir>/raw-assets/."),
+                ),
+                (
+                    "dest_path",
+                    s(
+                        "Destination relative path in project source tree (same file extension as source_path; cannot target <knowledge_dir>/).",
+                    ),
+                ),
+                (
+                    "on_conflict",
+                    json!({
+                        "type": "string",
+                        "enum": ["reject", "overwrite", "rename"],
+                        "default": "reject",
+                        "description": "Conflict policy if dest_path already exists."
+                    }),
+                ),
+                (
+                    "expected_sha256",
+                    s("Optional 64-char hex SHA-256 checksum to verify source_path before copy."),
+                ),
+            ],
+            &["ticket_id", "source_path", "dest_path"],
         ),
         "job.start" => schema_with(
             session_prop,

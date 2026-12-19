@@ -404,6 +404,9 @@ pub(super) fn check_batch_steps_auth(
         }
         let needed = auth::required_scope(step_name);
         auth::check_scope(principal, needed)?;
+        if step_name == "asset.copy" {
+            auth::check_scope(principal, "knowledges:read")?;
+        }
         if !state
             .runtime
             .is_tool_allowed(&principal.workspace_id, step_name)
@@ -674,7 +677,7 @@ pub(super) fn workspace_identity(
                 instructions = format!("{instructions}\n\n{session_hint}");
             }
             if ws.tool_list_mode != "flat" && !instructions.contains("tools.schema") {
-                let groups_hint = r#"MCP Tool Groups (grouped mode active): `tools/list` exposes 10 domain group facades (`group.workflow`, `group.plans`, `group.tickets`, `group.files`, `group.editor`, `group.symbols`, `group.knowledge`, `group.jobs`, `group.git`, `group.github`), plus `batch.exec`, `tools.schema`, and optional `group.upstream`. Invoke any tool via its group using `{"session_id": "<uuid|null>", "action": "<canonical_tool>", "arguments": {...}}` (e.g. `group.workflow` with `action="workflow.status"`, or `group.tickets` with `action="ticket.claim"`). Call `tools.schema` (`{"tool": "<canonical_tool>"}` or `{"group": "<domain>"}`) on demand for exact parameter schemas. Inside `batch.exec`, always use canonical tool names in `steps[].name` (never `group.*`)."#;
+                let groups_hint = r#"MCP Tool Groups (grouped mode active): `tools/list` exposes 11 domain group facades (`group.workflow`, `group.plans`, `group.tickets`, `group.files`, `group.editor`, `group.symbols`, `group.knowledge`, `group.assets`, `group.jobs`, `group.git`, `group.github`), plus `batch.exec`, `tools.schema`, and optional `group.upstream`. Invoke any tool via its group using `{"session_id": "<uuid|null>", "action": "<canonical_tool>", "arguments": {...}}` (e.g. `group.workflow` with `action="workflow.status"`, or `group.tickets` with `action="ticket.claim"`). Call `tools.schema` (`{"tool": "<canonical_tool>"}` or `{"group": "<domain>"}`) on demand for exact parameter schemas. Inside `batch.exec`, always use canonical tool names in `steps[].name` (never `group.*`)."#;
                 instructions = format!("{instructions}\n\n{groups_hint}");
             }
             let user_profile = mcp_studio_storage::profile::get_user_profile(db.conn())
@@ -819,19 +822,30 @@ pub(super) fn to_response_with_notices(
     let max_chars = runtime.max_tool_answer_chars();
     let (body, _is_error) = match result {
         Ok(mut v) => {
+            let mut image_blocks: Vec<serde_json::Value> = Vec::new();
             let mut extra_session_block: Option<serde_json::Value> = None;
-            if let Some(sid) = session_id {
-                if let Some(obj) = v.as_object_mut() {
+            if let Some(obj) = v.as_object_mut() {
+                if let Some(serde_json::Value::Array(imgs)) = obj.remove("__mcp_image_blocks") {
+                    for img in imgs {
+                        if img.get("type").and_then(|t| t.as_str()) == Some("image")
+                            && img.get("data").and_then(|d| d.as_str()).is_some()
+                            && img.get("mimeType").and_then(|m| m.as_str()).is_some()
+                        {
+                            image_blocks.push(img);
+                        }
+                    }
+                }
+                if let Some(sid) = session_id {
                     obj.insert(
                         "session_id".to_string(),
                         serde_json::Value::String(sid.to_string()),
                     );
-                } else {
-                    extra_session_block = Some(serde_json::json!({
-                        "type": "text",
-                        "text": serde_json::json!({ "session_id": sid }).to_string(),
-                    }));
                 }
+            } else if let Some(sid) = session_id {
+                extra_session_block = Some(serde_json::json!({
+                    "type": "text",
+                    "text": serde_json::json!({ "session_id": sid }).to_string(),
+                }));
             }
             let raw_text = v.to_string();
             let (mut bounded_text, truncated) = tools::truncate_utf8_chars(&raw_text, max_chars);
@@ -849,6 +863,7 @@ pub(super) fn to_response_with_notices(
                 }));
             }
             let mut content = vec![serde_json::json!({ "type": "text", "text": bounded_text })];
+            content.extend(image_blocks);
             if let Some(block) = extra_session_block {
                 content.push(block);
             }

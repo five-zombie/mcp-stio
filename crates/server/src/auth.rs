@@ -112,9 +112,11 @@ pub fn required_scope(tool: &str) -> &'static str {
         | "buffer.branch_drop"
         | "buffer.branch_promote"
         | "buffer.provenance"
-        | "virtual.merge" => "virtual:write",
+        | "virtual.merge"
+        | "asset.copy" => "virtual:write",
         t if t.starts_with("symbol.") => "virtual:write",
-        "knowledge.list" | "knowledge.read" | "memory.list" | "memory.read" => "knowledges:read",
+        "knowledge.list" | "knowledge.read" | "memory.list" | "memory.read" | "asset.list"
+        | "asset.meta" | "asset.read" | "asset.extract" | "asset.video_frames" => "knowledges:read",
         "knowledge.write"
         | "knowledge.scaffold"
         | "memory.write"

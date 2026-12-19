@@ -3463,7 +3463,7 @@ async fn mcp_tool_groups_g1_g4a_e2e_security_parity_and_modes() {
             }
         };
 
-    // 1. Default grouped mode with full scope returns exactly 12 built-in tools
+    // 1. Default grouped mode with full scope returns exactly 13 built-in tools
     let list_full = rpc(
         full_token.clone(),
         full_sid_hdr.clone(),
@@ -3477,7 +3477,7 @@ async fn mcp_tool_groups_g1_g4a_e2e_security_parity_and_modes() {
         .as_array()
         .unwrap()
         .clone();
-    assert_eq!(full_tools.len(), 12);
+    assert_eq!(full_tools.len(), 13);
 
     // 2. Limited scope (tools:read + tickets:read) sees only read actions in group.tickets and hides group.git/group.editor
     let list_lim = rpc(
@@ -3512,7 +3512,7 @@ async fn mcp_tool_groups_g1_g4a_e2e_security_parity_and_modes() {
     assert!(lim_ticket_actions.contains(&"ticket.list"));
     assert!(!lim_ticket_actions.contains(&"ticket.claim"));
 
-    // 3. Flat mode exposes all canonical tools; switching back restores 12
+    // 3. Flat mode exposes all canonical tools; switching back restores 13
     {
         let conn = mcp_studio_core::lock(&state.runtime.db);
         mcp_studio_storage::workspaces::update(
@@ -5031,4 +5031,495 @@ async fn t37_2_mcp_http_claim_rejected_emits_sse_and_structured_data() {
         saw_grouped_sse,
         "expected claim.rejected SSE event for grouped ticket.claim"
     );
+}
+
+#[tokio::test]
+async fn f42_asset_dual_scope_copy_and_native_image_block() {
+    use sha2::{Digest, Sha256};
+
+    fn decode_base64_rfc4648(input: &str) -> Vec<u8> {
+        let mut out = Vec::with_capacity(input.len() * 3 / 4);
+        let bytes = input.as_bytes();
+        assert_eq!(bytes.len() % 4, 0, "base64 length must be multiple of 4");
+        let val = |b: u8| -> u8 {
+            match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                other => panic!("invalid base64 char: {other}"),
+            }
+        };
+        for chunk in bytes.as_chunks::<4>().0 {
+            let a = val(chunk[0]);
+            let b = val(chunk[1]);
+            let pad_c = chunk[2] == b'=';
+            let pad_d = chunk[3] == b'=';
+            out.push((a << 2) | (b >> 4));
+            if !pad_c {
+                let c = val(chunk[2]);
+                out.push(((b & 0x0F) << 4) | (c >> 2));
+                if !pad_d {
+                    let d = val(chunk[3]);
+                    out.push(((c & 0x03) << 6) | d);
+                }
+            }
+        }
+        out
+    }
+
+    let proj_dir = std::env::temp_dir().join(format!(
+        "mcp-studio-f42-http-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let img_dir = proj_dir.join(".specs/raw-assets/images");
+    std::fs::create_dir_all(&img_dir).unwrap();
+    // Valid PNG signature + >512 bytes of binary payload so base64 exceeds default_max_tool_answer_chars=512.
+    let mut png_bytes: Vec<u8> = b"\x89PNG\r\n\x1a\n".to_vec();
+    for i in 0_u32..600 {
+        png_bytes.push(((i.wrapping_mul(37).wrapping_add(13)) & 0xFF) as u8);
+    }
+    let src_png = img_dir.join("hero.png");
+    std::fs::write(&src_png, &png_bytes).unwrap();
+    let expected_sha = hex::encode(Sha256::digest(&png_bytes));
+
+    let (state, full_token) = bearer_state(&[
+        "tools:read",
+        "virtual:write",
+        "knowledges:read",
+        "tickets:read",
+        "tickets:write",
+    ]);
+    // Set smallest allowed output budget (512 chars) to prove image blocks bypass truncation.
+    state.runtime.set_output_budgets(512, 512);
+    state.runtime.start_queue();
+
+    let ws_id = auth::default_workspace();
+    let (vw_only_token, kr_only_token, ticket_id) = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        mcp_studio_storage::workspaces::update(
+            conn.conn(),
+            ws_id,
+            &mcp_studio_storage::workspaces::WorkspacePatch {
+                project_dir: Some(proj_dir.to_string_lossy().into_owned()),
+                knowledge_dir: Some(".specs".to_string()),
+                ..Default::default()
+            },
+            now_ms(),
+        )
+        .unwrap();
+        let vw = mcp_studio_storage::auth::create_token(
+            conn.conn(),
+            ws_id,
+            &[
+                "tools:read".to_string(),
+                "virtual:write".to_string(),
+                "tickets:read".to_string(),
+                "tickets:write".to_string(),
+            ],
+            None,
+            1,
+            &state.runtime.token_pepper,
+        )
+        .unwrap()
+        .plaintext;
+        let kr = mcp_studio_storage::auth::create_token(
+            conn.conn(),
+            ws_id,
+            &["tools:read".to_string(), "knowledges:read".to_string()],
+            None,
+            1,
+            &state.runtime.token_pepper,
+        )
+        .unwrap()
+        .plaintext;
+        let t = mcp_studio_storage::tickets::create_ticket_with_manifest(
+            conn.conn(),
+            ws_id,
+            "Publish hero asset",
+            "Copy .specs/raw-assets/images/hero.png to public/hero.png",
+            None,
+            r#"[{"op":"create","path":"public/hero.png"}]"#,
+            "[]",
+            None,
+            now_ms(),
+        )
+        .unwrap();
+        (vw, kr, t.id)
+    };
+
+    let mcp_app = mcp_router(state.max_body).with_state(state.clone());
+    let rpc = |token: String, sid: Option<String>, payload: serde_json::Value| {
+        let app = mcp_app.clone();
+        async move {
+            let mut b = Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .header("host", HOST)
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"));
+            if let Some(s) = sid {
+                b = b.header(mcp::SESSION_HEADER, s);
+            }
+            app.oneshot(b.body(Body::from(payload.to_string())).unwrap())
+                .await
+                .unwrap()
+        }
+    };
+    let init_sid = |token: String| {
+        let app = mcp_app.clone();
+        async move {
+            let res = app
+                .oneshot(request(Method::POST, "/mcp", Some(&token), None))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            res.headers()
+                .get(mcp::SESSION_HEADER)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string()
+        }
+    };
+
+    let full_sid = init_sid(full_token.clone()).await;
+    let vw_sid = init_sid(vw_only_token.clone()).await;
+    let kr_sid = init_sid(kr_only_token.clone()).await;
+
+    // 1. Grouped tools/list for full scope exposes group.assets with 6 actions and no write/delete.
+    let list_full = json_body(
+        rpc(
+            full_token.clone(),
+            Some(full_sid.clone()),
+            serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+        )
+        .await,
+    )
+    .await;
+    let grp_assets = list_full["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "group.assets")
+        .expect("group.assets must appear for full scope");
+    let actions: Vec<&str> = grp_assets["inputSchema"]["properties"]["action"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(
+        actions,
+        vec![
+            "asset.list",
+            "asset.meta",
+            "asset.read",
+            "asset.extract",
+            "asset.video_frames",
+            "asset.copy",
+        ]
+    );
+    assert!(!actions.contains(&"asset.write"));
+    assert!(!actions.contains(&"asset.delete"));
+
+    // 2. virtual:write WITHOUT knowledges:read cannot see group.assets or invoke asset.copy (direct, grouped, or batch).
+    let list_vw = json_body(
+        rpc(
+            vw_only_token.clone(),
+            Some(vw_sid.clone()),
+            serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+        )
+        .await,
+    )
+    .await;
+    assert!(
+        !list_vw["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "group.assets"),
+        "virtual:write without knowledges:read must not see group.assets"
+    );
+
+    let direct_vw = rpc(
+        vw_only_token.clone(),
+        Some(vw_sid.clone()),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "asset.copy",
+                "arguments": {
+                    "session_id": serde_json::Value::Null,
+                    "ticket_id": ticket_id,
+                    "source_path": ".specs/raw-assets/images/hero.png",
+                    "dest_path": "public/hero.png"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(direct_vw.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        json_body(direct_vw).await["error"]["data"]["code"],
+        "forbidden"
+    );
+
+    let grouped_vw = rpc(
+        vw_only_token.clone(),
+        Some(vw_sid.clone()),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "group.assets",
+                "arguments": {
+                    "session_id": serde_json::Value::Null,
+                    "action": "asset.copy",
+                    "arguments": {
+                        "ticket_id": ticket_id,
+                        "source_path": ".specs/raw-assets/images/hero.png",
+                        "dest_path": "public/hero.png"
+                    }
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(grouped_vw.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        json_body(grouped_vw).await["error"]["data"]["code"],
+        "forbidden"
+    );
+
+    let batch_vw = rpc(
+        vw_only_token.clone(),
+        Some(vw_sid.clone()),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "batch.exec",
+                "arguments": {
+                    "session_id": serde_json::Value::Null,
+                    "steps": [{
+                        "name": "asset.copy",
+                        "arguments": {
+                            "ticket_id": ticket_id,
+                            "source_path": ".specs/raw-assets/images/hero.png",
+                            "dest_path": "public/hero.png"
+                        }
+                    }]
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(batch_vw.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        json_body(batch_vw).await["error"]["data"]["code"],
+        "forbidden"
+    );
+
+    // 3. knowledges:read WITHOUT virtual:write cannot call asset.copy, but CAN call asset.read and get untruncated native image block.
+    let copy_kr = rpc(
+        kr_only_token.clone(),
+        Some(kr_sid.clone()),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "asset.copy",
+                "arguments": {
+                    "session_id": serde_json::Value::Null,
+                    "ticket_id": ticket_id,
+                    "source_path": ".specs/raw-assets/images/hero.png",
+                    "dest_path": "public/hero.png"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(copy_kr.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        json_body(copy_kr).await["error"]["data"]["code"],
+        "forbidden"
+    );
+
+    let read_res = rpc(
+        kr_only_token.clone(),
+        Some(kr_sid.clone()),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "group.assets",
+                "arguments": {
+                    "session_id": serde_json::Value::Null,
+                    "action": "asset.read",
+                    "arguments": {
+                        "path": ".specs/raw-assets/images/hero.png"
+                    }
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(read_res.status(), StatusCode::OK);
+    let read_body = json_body(read_res).await;
+    let content = read_body["result"]["content"].as_array().unwrap();
+    assert!(
+        content.len() >= 2,
+        "expected text + image blocks: {read_body}"
+    );
+    assert_eq!(content[0]["type"], "text");
+    assert_eq!(content[1]["type"], "image");
+    assert_eq!(content[1]["mimeType"], "image/png");
+    let img_b64 = content[1]["data"].as_str().unwrap();
+    assert!(
+        img_b64.len() > 512,
+        "image base64 must stay untruncated past max_tool_answer_chars=512 (len={})",
+        img_b64.len()
+    );
+    assert_eq!(decode_base64_rfc4648(img_b64), png_bytes);
+
+    // 4. Full scope claims the ticket and copies hero.png one-way via group.assets.
+    let claim_body = json_body(
+        rpc(
+            full_token.clone(),
+            Some(full_sid.clone()),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {
+                    "name": "group.tickets",
+                    "arguments": {
+                        "session_id": serde_json::Value::Null,
+                        "action": "ticket.claim",
+                        "arguments": { "ticket_id": ticket_id }
+                    }
+                }
+            }),
+        )
+        .await,
+    )
+    .await;
+    let claim_json: serde_json::Value =
+        serde_json::from_str(claim_body["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let agent_sid = claim_json["session_id"].as_str().unwrap().to_string();
+
+    let copy_body = json_body(
+        rpc(
+            full_token.clone(),
+            Some(full_sid.clone()),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {
+                    "name": "group.assets",
+                    "arguments": {
+                        "session_id": agent_sid,
+                        "action": "asset.copy",
+                        "arguments": {
+                            "ticket_id": ticket_id,
+                            "source_path": ".specs/raw-assets/images/hero.png",
+                            "dest_path": "public/hero.png"
+                        }
+                    }
+                }
+            }),
+        )
+        .await,
+    )
+    .await;
+    let copy_text = copy_body["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected result text, got: {copy_body}"));
+    let copy_payload: serde_json::Value = serde_json::from_str(copy_text).unwrap();
+    assert_eq!(copy_payload["dest_path"], "public/hero.png", "{copy_body}");
+    assert_eq!(copy_payload["sha256"], expected_sha);
+    assert_eq!(copy_payload["replaced"], false);
+    assert_eq!(copy_payload["renamed"], false);
+    assert_eq!(
+        std::fs::read(proj_dir.join("public/hero.png")).unwrap(),
+        png_bytes
+    );
+    assert_eq!(std::fs::read(&src_png).unwrap(), png_bytes);
+
+    // 5. Reject copying back into custom knowledge_dir (`.specs/`).
+    let bad_copy_body = json_body(
+        rpc(
+            full_token.clone(),
+            Some(full_sid.clone()),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "group.assets",
+                    "arguments": {
+                        "session_id": agent_sid,
+                        "action": "asset.copy",
+                        "arguments": {
+                            "ticket_id": ticket_id,
+                            "source_path": ".specs/raw-assets/images/hero.png",
+                            "dest_path": ".specs/stolen.png"
+                        }
+                    }
+                }
+            }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        bad_copy_body["error"]["data"]["code"], "boundary_violation",
+        "{bad_copy_body}"
+    );
+
+    // 6. Verify edit_provenance (binary summary, no lossy UTF-8 dump) & audit_log recorded.
+    let (prov_op, prov_diff, audit_cnt): (String, String, i64) = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let (op, diff): (String, String) = conn
+            .conn()
+            .query_row(
+                "SELECT op, unified_diff FROM edit_provenance
+                 WHERE workspace_id = ?1 AND ticket_id = ?2 AND path = 'public/hero.png'
+                 ORDER BY id DESC LIMIT 1",
+                params![ws_id, ticket_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let cnt: i64 = conn
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM audit_log
+                 WHERE workspace_id = ?1 AND action = 'raw_asset.copy'",
+                params![ws_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (op, diff, cnt)
+    };
+    assert_eq!(prov_op, "published");
+    assert!(
+        prov_diff.starts_with("[binary asset copied:"),
+        "{prov_diff}"
+    );
+    assert_eq!(audit_cnt, 1);
+
+    let _ = std::fs::remove_dir_all(&proj_dir);
 }

@@ -141,6 +141,18 @@ pub const TOOL_GROUPS: &[ToolGroup] = &[
         ],
     },
     ToolGroup {
+        name: "group.assets",
+        summary: "Read-only workspace raw asset inspection, extraction, video frames, and one-way asset.copy.",
+        actions: &[
+            "asset.list",
+            "asset.meta",
+            "asset.read",
+            "asset.extract",
+            "asset.video_frames",
+            "asset.copy",
+        ],
+    },
+    ToolGroup {
         name: "group.jobs",
         summary: "Background jobs and Dashboard-registered command aliases.",
         actions: &[
@@ -200,6 +212,7 @@ pub fn find_group(name: &str) -> Option<&'static ToolGroup> {
 fn is_visible(rt: &ToolRuntime, workspace_id: &str, scopes: &[String], tool: &str) -> bool {
     rt.is_tool_allowed(workspace_id, tool)
         && mcp_studio_storage::auth::has_scope(scopes, crate::auth::required_scope(tool))
+        && (tool != "asset.copy" || mcp_studio_storage::auth::has_scope(scopes, "knowledges:read"))
 }
 
 fn group_input_schema(actions: &[String]) -> Value {
@@ -539,7 +552,7 @@ mod tests {
                 assert!(TOOLS.iter().any(|d| d.name == *a), "'{a}' is not in TOOLS");
             }
         }
-        assert_eq!(TOOL_GROUPS.len(), 10);
+        assert_eq!(TOOL_GROUPS.len(), 11);
         assert_eq!(seen.len(), TOOLS.len() - UNGROUPED_TOOLS.len());
         for t in UNGROUPED_TOOLS {
             assert!(TOOLS.iter().any(|d| d.name == *t), "'{t}' is not in TOOLS");
@@ -547,12 +560,12 @@ mod tests {
     }
 
     #[test]
-    fn grouped_list_with_full_scope_exposes_twelve_tools() {
+    fn grouped_list_with_full_scope_exposes_thirteen_tools() {
         let rt = runtime();
         let ws = mcp_studio_storage::tickets::DEFAULT_WORKSPACE;
         let list = tools_list_json_grouped(&rt, ws, &all_scopes(), &[]);
         let n = names(&list);
-        assert_eq!(n.len(), 12, "{n:?}");
+        assert_eq!(n.len(), 13, "{n:?}");
         assert!(n.contains(&"batch.exec".to_string()));
         assert!(n.contains(&"tools.schema".to_string()));
         assert!(!n.contains(&UPSTREAM_GROUP.to_string()));
@@ -593,7 +606,7 @@ mod tests {
         let upstream =
             vec![json!({ "name": "docs.search", "description": "d", "inputSchema": {} })];
         let list = tools_list_json_grouped(&rt, ws, &all_scopes(), &upstream);
-        assert_eq!(names(&list).len(), 13);
+        assert_eq!(names(&list).len(), 14);
         assert_eq!(actions_of(&list, UPSTREAM_GROUP), vec!["docs.search"]);
     }
 

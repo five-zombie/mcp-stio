@@ -674,6 +674,12 @@ pub(super) async fn mcp_post_for(
                 if let Err(d) = auth::check_scope(&principal, needed_scope) {
                     return apply_response_headers(auth_denied(d), &response_headers);
                 }
+                if !is_upstream
+                    && name == "asset.copy"
+                    && let Err(d) = auth::check_scope(&principal, "knowledges:read")
+                {
+                    return apply_response_headers(auth_denied(d), &response_headers);
+                }
                 if !state.runtime.is_tool_allowed(&principal.workspace_id, name) {
                     return apply_response_headers(
                         auth_denied(AuthDenied {

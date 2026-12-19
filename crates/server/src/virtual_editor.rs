@@ -2277,6 +2277,167 @@ impl VirtualEditorManager {
 
         Ok(committed_entries)
     }
+
+    /// Stream-copy a reference asset from `<knowledge_dir>/raw-assets/` into the workspace source
+    /// tree under `CommitPipeline::copy_file_streaming` (`F42` / `T-42.4`).
+    ///
+    /// Enforces `is_knowledges_path_in`, forbidden root segments, `ignored_paths`, identical
+    /// source/destination extension (`extension_mismatch`), `QuiesceGate`, and cross-ticket buffer
+    /// isolation without loading binary files into RAM or `BufferStore`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_asset_to_workspace(
+        &mut self,
+        workspace_id: &str,
+        project_dir: &Path,
+        knowledge_dir: &str,
+        ignored_paths: &[String],
+        ticket_id: &str,
+        source_abs: &Path,
+        source_filename: &str,
+        dest_rel: &str,
+        conflict_policy: mcp_studio_core::editor::commit::CopyConflictPolicy,
+        now_ms: i64,
+    ) -> Result<AssetCopyOutcome, String> {
+        let rel = safe_relative(dest_rel)
+            .ok_or_else(|| format!("invalid destination path: '{dest_rel}'"))?;
+        let norm_dest = rel.to_string_lossy().replace('\\', "/");
+
+        if is_knowledges_path_in(&norm_dest, knowledge_dir) {
+            let kdir = crate::knowledges::effective_knowledge_dir(knowledge_dir);
+            return Err(format!(
+                "cannot copy asset into {kdir}/ via asset.copy (knowledge & raw-assets are read-only from MCP)"
+            ));
+        }
+
+        const FORBIDDEN_DEST_SEGMENTS: &[&str] = &[
+            ".git",
+            ".github",
+            ".vscode",
+            ".idea",
+            ".venv",
+            "venv",
+            "node_modules",
+            "target",
+            "__pycache__",
+            ".knl-data",
+            ".next",
+            ".zig-cache",
+            ".dev-data",
+        ];
+        if rel.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::Normal(seg)
+                    if seg
+                        .to_str()
+                        .is_some_and(|s| FORBIDDEN_DEST_SEGMENTS.contains(&s))
+            )
+        }) {
+            return Err(format!(
+                "destination path '{norm_dest}' targets a forbidden directory"
+            ));
+        }
+
+        for pat in ignored_paths {
+            let trimmed = pat.trim().trim_start_matches("./").trim_end_matches('/');
+            if !trimmed.is_empty()
+                && (norm_dest == trimmed || norm_dest.starts_with(&format!("{trimmed}/")))
+            {
+                return Err(format!(
+                    "destination path '{norm_dest}' is excluded by workspace ignored_paths"
+                ));
+            }
+        }
+
+        let src_ext = source_filename
+            .rsplit_once('.')
+            .map(|(_, e)| e.to_ascii_lowercase())
+            .filter(|e| !e.is_empty())
+            .ok_or_else(|| "source asset must have an extension".to_string())?;
+        let dst_ext = norm_dest
+            .rsplit_once('.')
+            .map(|(_, e)| e.to_ascii_lowercase())
+            .filter(|e| !e.is_empty())
+            .ok_or_else(|| {
+                "extension_mismatch: destination path must have the same extension as source"
+                    .to_string()
+            })?;
+        if src_ext != dst_ext {
+            return Err(format!(
+                "extension_mismatch: source extension '.{src_ext}' does not match destination '.{dst_ext}'"
+            ));
+        }
+
+        let canon_project = std::fs::canonicalize(project_dir)
+            .map_err(|e| format!("project_dir is not accessible: {e}"))?;
+        let dest_abs = canon_project.join(&rel);
+        if let Some(parent) = dest_abs.parent()
+            && parent.exists()
+        {
+            let canon_parent = std::fs::canonicalize(parent)
+                .map_err(|e| format!("destination parent is not accessible: {e}"))?;
+            if !canon_parent.starts_with(&canon_project) {
+                return Err("destination path escapes project_dir boundary".to_string());
+            }
+        }
+
+        let ws = self.ensure_workspace(workspace_id, &canon_project)?;
+        if ws.pipeline.gate().is_held(&norm_dest) {
+            return Err(format!(
+                "destination '{norm_dest}' is currently held by another commit"
+            ));
+        }
+        if ws
+            .sessions
+            .keys()
+            .any(|(tid, p)| tid != ticket_id && p == &norm_dest)
+        {
+            return Err(format!(
+                "destination '{norm_dest}' is currently opened in a virtual buffer by another ticket"
+            ));
+        }
+
+        let outcome = ws.pipeline.copy_file_streaming(
+            source_abs,
+            &norm_dest,
+            ticket_id,
+            conflict_policy,
+            now_ms,
+        );
+        match outcome {
+            Ok(mcp_studio_core::editor::commit::CopyOutcome::Copied {
+                dest_path,
+                bytes,
+                sha256,
+                before_hash,
+                replaced,
+                renamed,
+                ..
+            }) => Ok(AssetCopyOutcome {
+                dest_path,
+                bytes,
+                sha256,
+                before_hash,
+                replaced,
+                renamed,
+            }),
+            Ok(mcp_studio_core::editor::commit::CopyOutcome::Deferred) => Err(format!(
+                "destination '{norm_dest}' is currently held by another commit"
+            )),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
+/// Result returned by `VirtualEditorManager::copy_asset_to_workspace` (`F42` / `T-42.4`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetCopyOutcome {
+    pub dest_path: String,
+    pub bytes: u64,
+    pub sha256: String,
+    pub before_hash: Option<String>,
+    pub replaced: bool,
+    pub renamed: bool,
 }
 
 /// Selectively revert a previously recorded `ProvenanceEntry` on disk atomically.
@@ -2918,6 +3079,215 @@ mod tests {
             std::fs::read_to_string(proj.join("src/bad.rs")).unwrap(),
             "pub fn fixed() -> i32 { 2 }\n"
         );
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn f42_copy_asset_to_workspace_enforces_boundaries_extensions_and_locks() {
+        use mcp_studio_core::editor::commit::CopyConflictPolicy;
+        use mcp_studio_core::editor::gate::Begin;
+
+        let (base, proj) = temp_workspace("f42-asset-copy");
+        let assets_img_dir = proj.join(".specs/raw-assets/images");
+        let assets_raw_dir = proj.join(".specs/raw-assets/raws");
+        std::fs::create_dir_all(&assets_img_dir).unwrap();
+        std::fs::create_dir_all(&assets_raw_dir).unwrap();
+        std::fs::create_dir_all(proj.join(".git")).unwrap();
+
+        let png_bytes: Vec<u8> = [
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0xFF, 0x00, 0xEE, 0x11,
+        ]
+        .to_vec();
+        let src_png = assets_img_dir.join("logo.png");
+        std::fs::write(&src_png, &png_bytes).unwrap();
+
+        let src_md = assets_raw_dir.join("guide.md");
+        std::fs::write(
+            &src_md, "# Guide
+",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("src/guide.md"),
+            "# Existing
+",
+        )
+        .unwrap();
+
+        let mut mgr = VirtualEditorManager::new(base.join("journals"));
+        let ignored = vec!["generated/".to_string()];
+
+        // 1. Custom knowledge_dir (`.specs/`) rejected via `is_knowledges_path_in`.
+        let err = mgr
+            .copy_asset_to_workspace(
+                "ws1",
+                &proj,
+                ".specs",
+                &ignored,
+                "t1",
+                &src_png,
+                "logo.png",
+                ".specs/logo.png",
+                CopyConflictPolicy::Reject,
+                1_000,
+            )
+            .unwrap_err();
+        assert!(err.contains(".specs/"), "expected .specs/ rejection: {err}");
+
+        // 2. Forbidden directory rejected.
+        let err = mgr
+            .copy_asset_to_workspace(
+                "ws1",
+                &proj,
+                ".specs",
+                &ignored,
+                "t1",
+                &src_png,
+                "logo.png",
+                ".git/logo.png",
+                CopyConflictPolicy::Reject,
+                1_000,
+            )
+            .unwrap_err();
+        assert!(err.contains("forbidden"), "{err}");
+
+        // 3. ignored_paths rejected.
+        let err = mgr
+            .copy_asset_to_workspace(
+                "ws1",
+                &proj,
+                ".specs",
+                &ignored,
+                "t1",
+                &src_png,
+                "logo.png",
+                "generated/logo.png",
+                CopyConflictPolicy::Reject,
+                1_000,
+            )
+            .unwrap_err();
+        assert!(err.contains("ignored_paths"), "{err}");
+
+        // 4. Extension mismatch rejected (both different ext and missing ext).
+        let err = mgr
+            .copy_asset_to_workspace(
+                "ws1",
+                &proj,
+                ".specs",
+                &ignored,
+                "t1",
+                &src_png,
+                "logo.png",
+                "public/logo.js",
+                CopyConflictPolicy::Reject,
+                1_000,
+            )
+            .unwrap_err();
+        assert!(err.contains("extension_mismatch"), "{err}");
+
+        let err = mgr
+            .copy_asset_to_workspace(
+                "ws1",
+                &proj,
+                ".specs",
+                &ignored,
+                "t1",
+                &src_png,
+                "logo.png",
+                "public/logo",
+                CopyConflictPolicy::Reject,
+                1_000,
+            )
+            .unwrap_err();
+        assert!(err.contains("extension_mismatch"), "{err}");
+
+        // 5. File opened in virtual buffer by another ticket rejected.
+        let targets = update_target("src/guide.md");
+        mgr.open_buffer(
+            "ws1",
+            &proj,
+            "t_other",
+            "agent-other",
+            "src/guide.md",
+            &targets,
+            None,
+            1_100,
+        )
+        .unwrap();
+        let err = mgr
+            .copy_asset_to_workspace(
+                "ws1",
+                &proj,
+                ".specs",
+                &ignored,
+                "t1",
+                &src_md,
+                "guide.md",
+                "src/guide.md",
+                CopyConflictPolicy::Overwrite,
+                1_200,
+            )
+            .unwrap_err();
+        assert!(err.contains("opened in a virtual buffer"), "{err}");
+
+        // 6. Destination held by QuiesceGate rejected.
+        {
+            let ws = mgr.ensure_workspace("ws1", &proj).unwrap();
+            assert!(matches!(
+                ws.pipeline
+                    .gate_mut()
+                    .begin("public/held.png", "t_other", 1_250),
+                Begin::Acquired { .. }
+            ));
+        }
+        let err = mgr
+            .copy_asset_to_workspace(
+                "ws1",
+                &proj,
+                ".specs",
+                &ignored,
+                "t1",
+                &src_png,
+                "logo.png",
+                "public/held.png",
+                CopyConflictPolicy::Reject,
+                1_300,
+            )
+            .unwrap_err();
+        assert!(err.contains("held"), "{err}");
+        {
+            let ws = mgr.ensure_workspace("ws1", &proj).unwrap();
+            let _ = ws
+                .pipeline
+                .gate_mut()
+                .finish("public/held.png", "t_other", 1_310);
+        }
+
+        // 7. Valid binary copy succeeds and leaves source untouched.
+        let copied = mgr
+            .copy_asset_to_workspace(
+                "ws1",
+                &proj,
+                ".specs",
+                &ignored,
+                "t1",
+                &src_png,
+                "logo.png",
+                "public/logo.png",
+                CopyConflictPolicy::Reject,
+                1_400,
+            )
+            .unwrap();
+        assert_eq!(copied.dest_path, "public/logo.png");
+        assert_eq!(copied.bytes, png_bytes.len() as u64);
+        assert!(!copied.replaced);
+        assert!(!copied.renamed);
+        assert_eq!(
+            std::fs::read(proj.join("public/logo.png")).unwrap(),
+            png_bytes
+        );
+        assert_eq!(std::fs::read(&src_png).unwrap(), png_bytes);
 
         std::fs::remove_dir_all(&base).ok();
     }
