@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::cloudflare_api::{
-    CfWireError, CleanupExecutionSpec, CleanupOrphanRouteBody, SyncExecutionSpec,
+    CfWireError, CleanupExecutionSpec, CleanupOrphanRouteBody, CloudflareCreds, SyncExecutionSpec,
     check_hostname_external_conflict, cleanup_orphan_with_creds, collect_known_studio_owners,
     execute_cloudflare_sync, fetch_zones_and_routes_inventory, format_origin_service_url,
     managed_dns_comment, map_storage_err, resolve_cf_endpoint, run_cloudflare_cleanup_report,
@@ -417,17 +417,19 @@ fn build_cf_config_from_body(
     Ok((cfg, clean_sub, clean_zone))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn validate_hostname_availability(
     state: &SharedState,
     current_owner_id: &str,
     sub: &str,
     zone_name: &str,
     zone_id: Option<&str>,
-    account_id: Option<String>,
-    tunnel_id: Option<String>,
-    api_token: Option<String>,
+    creds: CloudflareCreds,
 ) -> Result<(), ApiError> {
+    let CloudflareCreds {
+        api_token,
+        account_id,
+        tunnel_id,
+    } = creds;
     let target_host = format!("{sub}.{zone_name}");
     let known_owners = {
         let db = mcp_studio_core::lock(&state.runtime.db);
@@ -683,9 +685,11 @@ pub async fn tunnel_hosts_create(
             sub,
             zone,
             cf_cfg.zone_id.as_deref(),
-            resolved_acc,
-            resolved_tun,
-            raw_token.clone(),
+            CloudflareCreds {
+                api_token: raw_token.clone(),
+                account_id: resolved_acc,
+                tunnel_id: resolved_tun,
+            },
         )
         .await?;
     }
@@ -763,9 +767,11 @@ pub async fn tunnel_hosts_put(
             sub,
             zone,
             cf_cfg.zone_id.as_deref(),
-            resolved_acc,
-            resolved_tun,
-            raw_token.clone(),
+            CloudflareCreds {
+                api_token: raw_token.clone(),
+                account_id: resolved_acc,
+                tunnel_id: resolved_tun,
+            },
         )
         .await?;
     }
@@ -1107,9 +1113,11 @@ pub async fn tunnel_hosts_cleanup_orphan(
         &state,
         CF_REMOTE_OWNER_TUNNEL_HOST,
         CF_GLOBAL_SECRET_OWNER_ID,
-        raw_token,
-        global.account_id,
-        global.tunnel_id,
+        CloudflareCreds {
+            api_token: raw_token,
+            account_id: global.account_id,
+            tunnel_id: global.tunnel_id,
+        },
         body,
         auth.user_id,
     )

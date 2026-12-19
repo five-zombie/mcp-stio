@@ -343,16 +343,16 @@ impl CommandSupervisor {
         let ws_id = req.workspace_id;
         let alias = req.alias;
         tokio::task::spawn_blocking(move || {
-            run_supervised_worker(
+            run_supervised_worker(SupervisedWorkerCtx {
                 mgr,
-                ws_id,
+                workspace_id: ws_id,
                 alias,
                 seq,
                 child,
                 output_buf,
-                effective_timeout_ms,
+                timeout_ms: effective_timeout_ms,
                 stop_flag,
-            );
+            });
         });
 
         Ok(snap)
@@ -517,17 +517,19 @@ impl CommandSupervisor {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn finish_run(
         &self,
         workspace_id: &str,
         alias: &str,
         seq: u64,
-        status: CommandRunStatus,
-        exit_code: Option<i32>,
-        error: Option<String>,
+        outcome: FinishRunOutcome,
         now: i64,
     ) {
+        let FinishRunOutcome {
+            status,
+            exit_code,
+            error,
+        } = outcome;
         let maybe_snap = {
             let mut g = crate::lock(&self.inner);
             // Look up by current key or by matching seq in case alias was renamed while running.
@@ -564,17 +566,34 @@ impl CommandSupervisor {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_supervised_worker(
+struct FinishRunOutcome {
+    status: CommandRunStatus,
+    exit_code: Option<i32>,
+    error: Option<String>,
+}
+
+struct SupervisedWorkerCtx {
     mgr: Arc<CommandSupervisor>,
     workspace_id: String,
     alias: String,
     seq: u64,
-    mut child: Child,
+    child: Child,
     output_buf: Arc<Mutex<(VecDeque<u8>, bool)>>,
     timeout_ms: Option<i64>,
     stop_flag: Arc<AtomicBool>,
-) {
+}
+
+fn run_supervised_worker(ctx: SupervisedWorkerCtx) {
+    let SupervisedWorkerCtx {
+        mgr,
+        workspace_id,
+        alias,
+        seq,
+        mut child,
+        output_buf,
+        timeout_ms,
+        stop_flag,
+    } = ctx;
     let pid = child.id();
     let out_reader = child.stdout.take().map(|r| {
         let buf = Arc::clone(&output_buf);
@@ -662,9 +681,11 @@ fn run_supervised_worker(
         &workspace_id,
         &alias,
         seq,
-        final_status,
-        final_code,
-        final_err,
+        FinishRunOutcome {
+            status: final_status,
+            exit_code: final_code,
+            error: final_err,
+        },
         now_ms(),
     );
 }

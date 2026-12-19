@@ -58,16 +58,16 @@ pub fn build_state(
         sessions: Sessions::new(DEFAULT_MCP_SESSION_IDLE_MS),
         max_body: cfg.max_body_bytes,
         runtime,
-        control: crate::control::ControlState::new(
+        control: crate::control::ControlState::new(crate::control::ControlStateInit {
             instance,
-            cfg.control_plane_tls_mode,
+            tls_mode: cfg.control_plane_tls_mode,
             started_at_ms,
-            started_at_ms,
+            now: started_at_ms,
             setup_token,
-            logger.clone(),
+            logger: logger.clone(),
             trusted_proxy_cidrs,
-            cfg.cloudflared_bin.clone(),
-        ),
+            cloudflared_bin: cfg.cloudflared_bin.clone(),
+        }),
     });
     let weak_cmd = Arc::downgrade(&state);
     state

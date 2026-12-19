@@ -47,7 +47,9 @@ pub use handlers::{
     workspace_cf_remote_cleanup_orphan, workspace_cf_remote_get, workspace_cf_remote_put,
     workspace_cf_remote_sync, workspace_cf_remote_zones,
 };
-pub(crate) use handlers::{cleanup_orphan_with_creds, run_cloudflare_cleanup_report};
+pub(crate) use handlers::{
+    CloudflareCreds, cleanup_orphan_with_creds, run_cloudflare_cleanup_report,
+};
 
 use std::time::Duration;
 

@@ -1084,7 +1084,7 @@ pub fn set_quotas(
     Ok(true)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // maps 1:1 to agent_token_usage SQL columns; struct adds boilerplate
 pub fn record_token_usage(
     conn: &Connection,
     workspace_id: &str,

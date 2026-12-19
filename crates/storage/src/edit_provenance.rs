@@ -45,7 +45,7 @@ fn normalize_opt_attr(raw: Option<&str>) -> Option<&str> {
     raw.map(str::trim).filter(|s| !s.is_empty())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // public wrapper mapping 1:1 to edit_provenance SQL columns; matches record_entry_with_session
 pub fn record_entry(
     conn: &Connection,
     workspace_id: &str,

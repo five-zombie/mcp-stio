@@ -215,18 +215,30 @@ impl LoginLimiter {
     }
 }
 
+/// Initialization parameters for [`ControlState::new`].
+pub struct ControlStateInit<'a> {
+    pub instance: InstanceView,
+    pub tls_mode: crate::config::TlsMode,
+    pub started_at_ms: i64,
+    pub now: i64,
+    pub setup_token: Option<&'a str>,
+    pub logger: Arc<Logger>,
+    pub trusted_proxy_cidrs: Vec<mcp_studio_core::cors::Cidr>,
+    pub cloudflared_bin: Option<std::path::PathBuf>,
+}
+
 impl ControlState {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        instance: InstanceView,
-        tls_mode: crate::config::TlsMode,
-        started_at_ms: i64,
-        now: i64,
-        setup_token: Option<&str>,
-        logger: Arc<Logger>,
-        trusted_proxy_cidrs: Vec<mcp_studio_core::cors::Cidr>,
-        cloudflared_bin: Option<std::path::PathBuf>,
-    ) -> ControlState {
+    pub fn new(init: ControlStateInit<'_>) -> ControlState {
+        let ControlStateInit {
+            instance,
+            tls_mode,
+            started_at_ms,
+            now,
+            setup_token,
+            logger,
+            trusted_proxy_cidrs,
+            cloudflared_bin,
+        } = init;
         let setup = match setup_token {
             Some(t) => SetupState {
                 token_hash: Some(accounts::token_hash(t)),

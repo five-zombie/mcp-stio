@@ -4123,7 +4123,6 @@ impl ToolRuntime {
         Ok((owned_tickets, notices, stale, project_dir))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn finalize_ticket_check_diagnostics(
         &self,
         workspace_id: &str,

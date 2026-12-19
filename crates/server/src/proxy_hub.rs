@@ -1835,16 +1835,18 @@ async fn handle_proxy_request(
                 &state,
                 &proxy_id,
                 ts_ms,
-                method.as_str(),
-                &path,
-                query.as_deref(),
-                None,
-                &req_headers,
-                &[],
-                status,
-                &[],
-                b"",
-                started.elapsed().as_millis() as u64,
+                ProxyTraceRecord {
+                    method: method.as_str(),
+                    path: &path,
+                    query: query.as_deref(),
+                    rpc_method: None,
+                    req_headers: &req_headers,
+                    req_body: &[],
+                    status,
+                    resp_headers: &[],
+                    resp_body: b"",
+                    duration_ms: started.elapsed().as_millis() as u64,
+                },
             );
             return resp;
         }
@@ -1863,16 +1865,18 @@ async fn handle_proxy_request(
             &state,
             &proxy_id,
             ts_ms,
-            method.as_str(),
-            &path,
-            query.as_deref(),
-            None,
-            &req_headers,
-            &[],
-            403,
-            &[],
-            b"",
-            started.elapsed().as_millis() as u64,
+            ProxyTraceRecord {
+                method: method.as_str(),
+                path: &path,
+                query: query.as_deref(),
+                rpc_method: None,
+                req_headers: &req_headers,
+                req_body: &[],
+                status: 403,
+                resp_headers: &[],
+                resp_body: b"",
+                duration_ms: started.elapsed().as_millis() as u64,
+            },
         );
         return resp;
     }
@@ -1920,16 +1924,18 @@ async fn handle_proxy_request(
                     &state,
                     &proxy_id,
                     ts_ms,
-                    method.as_str(),
-                    &path,
-                    query.as_deref(),
-                    rpc_method_trace.as_deref(),
-                    &req_headers,
-                    &body_bytes,
-                    403,
-                    &[],
-                    b"insufficient_scope",
-                    started.elapsed().as_millis() as u64,
+                    ProxyTraceRecord {
+                        method: method.as_str(),
+                        path: &path,
+                        query: query.as_deref(),
+                        rpc_method: rpc_method_trace.as_deref(),
+                        req_headers: &req_headers,
+                        req_body: &body_bytes,
+                        status: 403,
+                        resp_headers: &[],
+                        resp_body: b"insufficient_scope",
+                        duration_ms: started.elapsed().as_millis() as u64,
+                    },
                 );
                 return resp;
             }
@@ -1957,16 +1963,18 @@ async fn handle_proxy_request(
                 &state,
                 &proxy_id,
                 ts_ms,
-                method.as_str(),
-                &path,
-                query.as_deref(),
-                rpc_method_trace.as_deref(),
-                &req_headers,
-                &body_bytes,
-                st.as_u16(),
-                &resp_headers,
-                &resp_bytes,
-                started.elapsed().as_millis() as u64,
+                ProxyTraceRecord {
+                    method: method.as_str(),
+                    path: &path,
+                    query: query.as_deref(),
+                    rpc_method: rpc_method_trace.as_deref(),
+                    req_headers: &req_headers,
+                    req_body: &body_bytes,
+                    status: st.as_u16(),
+                    resp_headers: &resp_headers,
+                    resp_body: &resp_bytes,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                },
             );
             let resp = Response::builder()
                 .status(st)
@@ -2065,16 +2073,18 @@ async fn handle_proxy_request(
                 &state,
                 &proxy_id,
                 ts_ms,
-                method.as_str(),
-                &path,
-                query.as_deref(),
-                rpc_method_trace.as_deref(),
-                &req_headers,
-                &body_bytes,
-                status,
-                &headers,
-                &body,
-                elapsed_ms,
+                ProxyTraceRecord {
+                    method: method.as_str(),
+                    path: &path,
+                    query: query.as_deref(),
+                    rpc_method: rpc_method_trace.as_deref(),
+                    req_headers: &req_headers,
+                    req_body: &body_bytes,
+                    status,
+                    resp_headers: &headers,
+                    resp_body: &body,
+                    duration_ms: elapsed_ms,
+                },
             );
             let st = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
             let mut builder = Response::builder().status(st);
@@ -2105,16 +2115,18 @@ async fn handle_proxy_request(
                 &state,
                 &proxy_id,
                 ts_ms,
-                method.as_str(),
-                &path,
-                query.as_deref(),
-                rpc_method_trace.as_deref(),
-                &req_headers,
-                &body_bytes,
-                status,
-                &headers,
-                b"[SSE stream]",
-                elapsed_ms,
+                ProxyTraceRecord {
+                    method: method.as_str(),
+                    path: &path,
+                    query: query.as_deref(),
+                    rpc_method: rpc_method_trace.as_deref(),
+                    req_headers: &req_headers,
+                    req_body: &body_bytes,
+                    status,
+                    resp_headers: &headers,
+                    resp_body: b"[SSE stream]",
+                    duration_ms: elapsed_ms,
+                },
             );
             let st = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
             let mut builder = Response::builder().status(st);
@@ -2137,16 +2149,18 @@ async fn handle_proxy_request(
                 &state,
                 &proxy_id,
                 ts_ms,
-                method.as_str(),
-                &path,
-                query.as_deref(),
-                rpc_method_trace.as_deref(),
-                &req_headers,
-                &body_bytes,
-                e.status.as_u16(),
-                &[],
-                e.message.as_bytes(),
-                elapsed_ms,
+                ProxyTraceRecord {
+                    method: method.as_str(),
+                    path: &path,
+                    query: query.as_deref(),
+                    rpc_method: rpc_method_trace.as_deref(),
+                    req_headers: &req_headers,
+                    req_body: &body_bytes,
+                    status: e.status.as_u16(),
+                    resp_headers: &[],
+                    resp_body: e.message.as_bytes(),
+                    duration_ms: elapsed_ms,
+                },
             );
             let resp = (
                 e.status,
@@ -2368,22 +2382,32 @@ fn preview_body(bytes: &[u8]) -> (String, bool) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn record_proxy_trace(
-    state: &SharedState,
-    proxy_id: &str,
-    ts_ms: i64,
-    method: &str,
-    path: &str,
-    query: Option<&str>,
-    rpc_method: Option<&str>,
-    req_headers: &HeaderMap,
-    req_body: &[u8],
+struct ProxyTraceRecord<'a> {
+    method: &'a str,
+    path: &'a str,
+    query: Option<&'a str>,
+    rpc_method: Option<&'a str>,
+    req_headers: &'a HeaderMap,
+    req_body: &'a [u8],
     status: u16,
-    resp_headers: &[(String, String)],
-    resp_body: &[u8],
+    resp_headers: &'a [(String, String)],
+    resp_body: &'a [u8],
     duration_ms: u64,
-) {
+}
+
+fn record_proxy_trace(state: &SharedState, proxy_id: &str, ts_ms: i64, rec: ProxyTraceRecord<'_>) {
+    let ProxyTraceRecord {
+        method,
+        path,
+        query,
+        rpc_method,
+        req_headers,
+        req_body,
+        status,
+        resp_headers,
+        resp_body,
+        duration_ms,
+    } = rec;
     let masked_req: Vec<(String, String)> = req_headers
         .iter()
         .map(|(k, v)| {

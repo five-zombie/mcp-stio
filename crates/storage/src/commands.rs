@@ -515,7 +515,7 @@ pub fn compute_workspace_tree_stamp(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // maps 1:1 to ticket_command_verifications SQL columns; struct adds boilerplate
 pub fn record_ticket_verification(
     conn: &Connection,
     workspace_id: &str,

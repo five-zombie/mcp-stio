@@ -17,6 +17,14 @@ use super::{
     ticket_owned_by, verify_ticket_holds_lock, workspace_knowledge_dir, workspace_project_dir,
 };
 
+struct SymbolTransformPreviewSpec<'a> {
+    query_src: &'a str,
+    replacement: &'a str,
+    target_capture: Option<&'a str>,
+    compiled_where: &'a [(String, CompiledBatchPred)],
+    max_matches: usize,
+}
+
 impl ToolRuntime {
     pub(super) fn handle_buffer_open(
         &self,
@@ -1427,11 +1435,13 @@ impl ToolRuntime {
             return self.preview_symbol_transform(
                 workspace_id,
                 args,
-                query_src,
-                replacement,
-                target_capture,
-                &compiled_where,
-                max_matches,
+                SymbolTransformPreviewSpec {
+                    query_src,
+                    replacement,
+                    target_capture,
+                    compiled_where: &compiled_where,
+                    max_matches,
+                },
                 now,
             );
         }
@@ -1530,18 +1540,20 @@ impl ToolRuntime {
         Ok(resp)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn preview_symbol_transform(
         &self,
         workspace_id: &str,
         args: &Value,
-        query_src: &str,
-        replacement: &str,
-        target_capture: Option<&str>,
-        compiled_where: &[(String, CompiledBatchPred)],
-        max_matches: usize,
+        spec: SymbolTransformPreviewSpec<'_>,
         now: i64,
     ) -> Result<Value, ToolFailure> {
+        let SymbolTransformPreviewSpec {
+            query_src,
+            replacement,
+            target_capture,
+            compiled_where,
+            max_matches,
+        } = spec;
         let rel_path_opt = args
             .get("path")
             .and_then(|v| v.as_str())

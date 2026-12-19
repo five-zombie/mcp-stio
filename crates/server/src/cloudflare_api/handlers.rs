@@ -1245,17 +1245,26 @@ pub async fn run_proxy_cloudflare_cleanup(
     run_cloudflare_cleanup_report(state, CF_REMOTE_OWNER_PROXY, proxy_id, spec).await
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Debug, Clone)]
+pub(crate) struct CloudflareCreds {
+    pub(crate) api_token: Option<String>,
+    pub(crate) account_id: Option<String>,
+    pub(crate) tunnel_id: Option<String>,
+}
+
 pub(crate) async fn cleanup_orphan_with_creds(
     state: &SharedState,
     owner_type: &'static str,
     owner_id: &str,
-    api_token: Option<String>,
-    account_id: Option<String>,
-    tunnel_id: Option<String>,
+    creds: CloudflareCreds,
     body: CleanupOrphanRouteBody,
     actor_user_id: i64,
 ) -> Result<CloudflareCleanupOutcome, ApiError> {
+    let CloudflareCreds {
+        api_token,
+        account_id,
+        tunnel_id,
+    } = creds;
     let hostname = body.hostname.trim().trim_matches('.').to_ascii_lowercase();
     if hostname.is_empty() {
         return Err(ApiError::new(
@@ -1404,9 +1413,11 @@ async fn cleanup_orphan_for_context(
         state,
         ctx.owner_type,
         &ctx.owner_id,
-        ctx.api_token.clone(),
-        ctx.account_id.clone(),
-        ctx.tunnel_id.clone(),
+        CloudflareCreds {
+            api_token: ctx.api_token.clone(),
+            account_id: ctx.account_id.clone(),
+            tunnel_id: ctx.tunnel_id.clone(),
+        },
         body,
         actor_user_id,
     )

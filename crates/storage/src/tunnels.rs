@@ -1359,7 +1359,7 @@ pub fn upsert_cf_remote_config(
     get_cf_remote_config(conn, &cfg.owner_type, &cfg.owner_id)?.ok_or(TunnelError::NotFound)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // maps 1:1 to cloudflare_remote_tunnel_config sync outcome columns; struct adds boilerplate
 pub fn record_cf_remote_sync_outcome(
     conn: &Connection,
     owner_type: &str,
