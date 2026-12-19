@@ -2472,6 +2472,13 @@ function startLiveStream() {
       }
     });
   });
+  liveSource.addEventListener("workspace.raw_assets_updated", (e) => {
+    handleSseEvent("workspace.raw_assets_updated", e, (ev) => {
+      if (typeof handleRawAssetsUpdatedSse === "function") {
+        handleRawAssetsUpdatedSse(ev);
+      }
+    });
+  });
   liveSource.addEventListener("tunnel_host.updated", (e) => {
     handleSseEvent("tunnel_host.updated", e, () => {
       if (typeof loadTunnelHosts === "function") {

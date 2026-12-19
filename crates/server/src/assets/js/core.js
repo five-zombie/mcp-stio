@@ -114,6 +114,21 @@ const ICONS = {
     ["path", { d: "M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z" }],
     ["path", { d: "M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z" }],
   ],
+  image: [
+    ["rect", { x: "3", y: "3", width: "18", height: "18", rx: "2", ry: "2" }],
+    ["circle", { cx: "8.5", cy: "8.5", r: "1.5" }],
+    ["polyline", { points: "21 15 16 10 5 21" }],
+  ],
+  upload: [
+    ["path", { d: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" }],
+    ["polyline", { points: "17 8 12 3 7 8" }],
+    ["line", { x1: "12", y1: "3", x2: "12", y2: "15" }],
+  ],
+  download: [
+    ["path", { d: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" }],
+    ["polyline", { points: "7 10 12 15 17 10" }],
+    ["line", { x1: "12", y1: "15", x2: "12", y2: "3" }],
+  ],
 };
 
 function makeIcon(name) {
@@ -662,7 +677,7 @@ function switchTab(tab) {
   for (const btn of document.querySelectorAll("[data-tab]")) {
     btn.classList.toggle("is-active", btn.getAttribute("data-tab") === normalized);
   }
-  for (const t of ["listener", "commands", "tickets", "knowledges", "network", "logs"]) {
+  for (const t of ["listener", "commands", "tickets", "knowledges", "raw-assets", "network", "logs"]) {
     const el = $(`tab-${t}`);
     if (el) el.hidden = t !== normalized;
   }
@@ -671,6 +686,9 @@ function switchTab(tab) {
   }
   if (normalized === "knowledges" && currentWs) {
     loadWorkspaceKnowledges();
+  }
+  if (normalized === "raw-assets" && currentWs && typeof loadWorkspaceRawAssets === "function") {
+    loadWorkspaceRawAssets();
   }
   if (normalized === "logs" && currentWs) {
     Promise.all([loadWsSessions(), loadWorkspaceRequests(), loadWorkspaceLogs()]);

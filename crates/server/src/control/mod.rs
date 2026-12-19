@@ -63,6 +63,7 @@ const JS_TUNNEL_HOSTS: &str = include_str!("../assets/js/tunnel-hosts.js");
 const JS_WORKSPACE: &str = include_str!("../assets/js/workspace.js");
 const JS_COMMANDS: &str = include_str!("../assets/js/commands.js");
 const JS_TICKETS: &str = include_str!("../assets/js/tickets.js");
+const JS_RAW_ASSETS: &str = include_str!("../assets/js/raw-assets.js");
 const JS_DOCS_EN: &str = include_str!("../assets/js/docs-en.js");
 const JS_DOCS_ID: &str = include_str!("../assets/js/docs-id.js");
 const JS_DOCS: &str = include_str!("../assets/js/docs.js");
@@ -363,6 +364,7 @@ pub fn router(state: SharedState) -> Router {
         .route("/assets/js/workspace.js", get(asset_js_workspace))
         .route("/assets/js/commands.js", get(asset_js_commands))
         .route("/assets/js/tickets.js", get(asset_js_tickets))
+        .route("/assets/js/raw-assets.js", get(asset_js_raw_assets))
         .route("/assets/js/docs-en.js", get(asset_js_docs_en))
         .route("/assets/js/docs-id.js", get(asset_js_docs_id))
         .route("/assets/js/docs.js", get(asset_js_docs))
@@ -1369,6 +1371,10 @@ async fn asset_js_commands() -> impl IntoResponse {
 
 async fn asset_js_tickets() -> impl IntoResponse {
     js_asset(JS_TICKETS)
+}
+
+async fn asset_js_raw_assets() -> impl IntoResponse {
+    js_asset(JS_RAW_ASSETS)
 }
 
 async fn asset_js_tunnel_hosts() -> impl IntoResponse {
@@ -4903,6 +4909,109 @@ mod tests {
         assert!(js.contains("all_managed"));
         assert!(js.contains("loadTunnelHosts"));
         assert!(js.contains("bindTunnelHosts"));
+    }
+
+    #[tokio::test]
+    async fn f42_dashboard_raw_assets_served_and_csp_safe() {
+        let state = test_state(None);
+        let app = router(state);
+
+        let html_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header(header::HOST, "127.0.0.1:8787")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(html_res.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            html_res
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        for needle in [
+            r#"data-tab="raw-assets""#,
+            r#"id="ws-tab-raw-assets-count""#,
+            r#"id="tab-raw-assets""#,
+            r#"id="ra-quota-bar""#,
+            r#"id="ra-git-warning""#,
+            r#"id="ra-dropzone""#,
+            r#"id="ra-upload-conflict""#,
+            r#"value="reject" selected"#,
+            r#"id="ra-html-frame" class="ra-html-frame" sandbox="""#,
+            r#"id="ra-video-player""#,
+            r#"id="modal-ra-rename""#,
+            r#"id="modal-ra-delete""#,
+            r#"/assets/js/raw-assets.js""#,
+        ] {
+            assert!(html.contains(needle), "index.html missing {needle}");
+        }
+        assert!(!html.contains("allow-scripts"));
+        assert!(!html.contains("allow-same-origin"));
+
+        let js_res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/assets/js/raw-assets.js")
+                    .header(header::HOST, "127.0.0.1:8787")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(js_res.status(), StatusCode::OK);
+        assert_eq!(
+            js_res
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/javascript; charset=utf-8")
+        );
+        let js = String::from_utf8(
+            js_res
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        for banned in [
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+            "localStorage",
+            "sessionStorage",
+            "eval(",
+            "new Function",
+            "http://",
+            "https://",
+            ".style.",
+            "catch {}",
+            "catch{}",
+        ] {
+            assert!(
+                !js.contains(banned),
+                "raw-assets.js contains banned token {banned}"
+            );
+        }
+        assert!(js.contains("XMLHttpRequest"));
+        assert!(js.contains("upload.onprogress"));
+        assert!(js.contains("loadWorkspaceRawAssets"));
+        assert!(js.contains("bindRawAssets"));
+        assert!(js.contains("handleRawAssetsUpdatedSse"));
+        assert!(js.contains("/raw-assets"));
     }
 
     #[tokio::test]

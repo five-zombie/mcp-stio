@@ -88,6 +88,7 @@ async function openWorkspace(id, initialTab = "listener", updateHash = true) {
   if (tokenScopeBuilder) tokenScopeBuilder.setValues(DEFAULT_SCOPES);
   renderTicketDetailEmpty();
   renderKnowledgeEmpty();
+  if (typeof resetRawAssetsState === "function") resetRawAssetsState();
   resetCmdForm();
   if (typeof resetProbeForm === "function") resetProbeForm();
   closeCmdLogs();

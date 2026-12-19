@@ -1628,6 +1628,7 @@ function bind() {
   });
 
   bindWorkspaceCommands();
+  bindRawAssets();
   bindTunnelHosts();
 }
 
