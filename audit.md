@@ -119,6 +119,8 @@ run them according to the area touched by the sub-phase, not all of them every t
 | **observability-and-audit-trail** | Structured logging, metric cardinality, health/liveness, **append-only audit trail**, alarms (persist_errors) | When touching metrics, logging, healthz, audit_log, or adding a new alarm |
 | **api-contracts-and-integrations** | MCP contract parity (`tools/list` schema), protocol version compatibility, JSON-RPC serialization fidelity, versioning | When touching `mcp-protocol.md`, MCP handlers, tool schemas, or upstream integrations |
 | **performance-and-resource-efficiency** | NFR evidence: queue latency (NFR-1), startup/RSS (NFR-2), throughput (NFR-3), buffer RAM budget (D18), hot-path allocation | End-of-sub-phase benchmark; mandatory before release |
+| **commit-parity-push-gate** | Enforces per-action unique git commits, calculates functional/schema reduction with mandatory concrete explanations (`scripts/gate_check.py`), requires 99% verified confidence + live checks before pushing to `main`, and diverts speculative/unconfirmed work to an `emergency/*` branch | Before committing/pushing to `main`/`master`, or when refactoring, grouping, compressing, or optimizing code/APIs/schemas where functionality could be reduced |
+| **regex-last-resort-gate** | Enforces regex as a strict last resort after evaluating simpler string methods, stdlib parsers, AST/grammar tools, and lexers; validates approved regexes against false confirmations, ReDoS backtracking, Unicode/encoding traps, and a >= 90% multi-case test gate (`scripts/regex_gate.py`) | Whenever writing, editing, reviewing, or proposing any regular expression, pattern matcher, input validator, log extractor, or code/schema scraper |
 
 Environment skills (outside the project):
 

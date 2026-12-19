@@ -20,6 +20,10 @@ master.key
 Thumbs.db
 *.swp
 
+# Python bytecode
+__pycache__/
+*.pyc
+
 # Knowledge base & agent docs (local, not tracked)
 .knowledges/
 AGENTS.md
