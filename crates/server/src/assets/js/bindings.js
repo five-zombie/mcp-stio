@@ -1356,8 +1356,10 @@ function bind() {
       toast(errMsg(res.data, "Failed to update plan approval policy"), false);
     }
   });
-  $("btn-refresh-tickets").addEventListener("click", () => Promise.all([loadPlans(), loadTickets(), loadContractWatchers(), loadWsSessions()]));
+  $("btn-refresh-tickets").addEventListener("click", () => Promise.all([loadPlans(), loadTickets(), loadContractWatchers(), loadDisputes(), loadWsSessions()]));
   $("btn-refresh-contract-watchers")?.addEventListener("click", () => loadContractWatchers());
+  $("btn-refresh-disputes")?.addEventListener("click", () => loadDisputes());
+  $("dispute-filter-state")?.addEventListener("change", () => loadDisputes());
   $("cw-watch-kind")?.addEventListener("change", (e) => {
     const symInput = $("cw-target-symbol");
     if (!symInput) return;

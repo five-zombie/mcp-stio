@@ -48,6 +48,19 @@ impl ToolRuntime {
                 let (norm, content) =
                     crate::knowledges::read_knowledge_file_in(&proj_dir, &knowledge_dir, path)
                         .map_err(|e| ToolFailure::new("knowledge_error", e))?;
+                if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+                    let digest = mcp_studio_storage::capability::sha256_hex(content.as_bytes());
+                    let conn = mcp_studio_core::lock(&self.db);
+                    mcp_studio_storage::capability::record_knowledge_read(
+                        conn.conn(),
+                        workspace_id,
+                        sid,
+                        &norm,
+                        &digest,
+                        now,
+                    )
+                    .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
+                }
                 Ok(json!({ "knowledge_dir": knowledge_dir, "path": norm, "content": content }))
             }
             "knowledge.write" => {

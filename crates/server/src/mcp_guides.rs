@@ -685,6 +685,54 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
                     s("Optional idempotency key to prevent duplicate ticket creation on retry."),
                 ),
                 (
+                    "effort_estimate",
+                    json!({ "type": "string", "enum": ["xs", "s", "m", "l"], "default": "xs", "description": "Claim-window effort estimate: xs (3m), s (30m), m (30m segments with budgeted hold/extend), l (planner-assigned only)." }),
+                ),
+                (
+                    "min_context",
+                    i("Minimum model context window (tokens) required to claim (default 0 = any)."),
+                ),
+                (
+                    "min_reasoning",
+                    json!({ "type": "string", "enum": ["low", "medium", "high", "xhigh"], "default": "low", "description": "Minimum normalized reasoning effort required to claim." }),
+                ),
+                (
+                    "provider_policy",
+                    json!({ "type": "string", "enum": ["any", "on_prem_only"], "default": "any", "description": "Data-residency routing constraint; on_prem_only requires server-verified allowlist match." }),
+                ),
+                (
+                    "expertise_refs",
+                    str_arr(
+                        "Optional <knowledge_dir>/ paths the claiming session must have read beforehand via knowledge.read or file.read.",
+                    ),
+                ),
+                (
+                    "env_requirements",
+                    str_arr(
+                        "Optional environment capability keys required to claim (e.g. ['mlock', 'credentials:vault']).",
+                    ),
+                ),
+                (
+                    "completion_proof",
+                    s("Optional description or command defining completion proof for this ticket."),
+                ),
+                (
+                    "min_track_record",
+                    json!({ "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.0, "description": "Optional minimum empirical acceptance rate (0.0..=1.0) required on the claiming model manifest entry (F38)." }),
+                ),
+                (
+                    "require_probe",
+                    b(
+                        "Optional high-stakes flag requiring a valid passing session capability probe or qualifying reputation bypass before ticket.claim (F40).",
+                    ),
+                ),
+                (
+                    "probe_id",
+                    s(
+                        "Optional capability probe ID bound to a Dashboard workspace command required when require_probe=true (F40).",
+                    ),
+                ),
+                (
                     "expires_at_ms",
                     i("Optional Unix timestamp (ms) when an unclaimed open ticket expires."),
                 ),
@@ -845,10 +893,18 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
         ),
         "ticket.claim" => schema_with(
             session_prop,
-            vec![(
-                "ticket_id",
-                s("ID of an open, unblocked ticket to claim for this session."),
-            )],
+            vec![
+                (
+                    "ticket_id",
+                    s("ID of an open, unblocked ticket to claim for this session."),
+                ),
+                (
+                    "model_override",
+                    s(
+                        "Optional model_entry_key from this session's manifest to select instead of auto-picking the cheapest eligible model.",
+                    ),
+                ),
+            ],
             &["ticket_id"],
         ),
         "ticket.release" => schema_with(
@@ -890,6 +946,136 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
             session_prop,
             vec![("ticket_id", s("Target ticket ID."))],
             &["ticket_id"],
+        ),
+        "dispute.open" => schema_with(
+            session_prop,
+            vec![
+                (
+                    "subject_ticket_id",
+                    s(
+                        "ID of the ticket being disputed (freezes only this ticket via claim_hold_at).",
+                    ),
+                ),
+                (
+                    "scope_kind",
+                    json!({
+                        "type": "string",
+                        "enum": ["test_result", "spec_compliance", "api_consistency", "verification_gate", "review_decision", "claim_decision"],
+                        "description": "Verifiable claim category eligible for dispute voting (strategic/architectural taste is excluded).",
+                    }),
+                ),
+                (
+                    "wave_key",
+                    s("Optional wave/plan grouping key used to enforce disputes_per_wave_cap."),
+                ),
+                (
+                    "issue_fingerprint",
+                    s("Optional issue identifier used for finality deduplication."),
+                ),
+                (
+                    "position_a",
+                    json!({
+                        "type": "object",
+                        "required": ["summary", "evidence_refs"],
+                        "properties": {
+                            "summary": { "type": "string" },
+                            "rationale": { "type": "string" },
+                            "evidence_refs": { "type": "array", "items": { "type": "string" }, "minItems": 1 }
+                        },
+                        "description": "Opening position with at least one server-verifiable evidence ref (knowledge:<path>, spec:<path>:<line>, verification:<alias>, provenance:<id>).",
+                    }),
+                ),
+                (
+                    "position_b",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "summary": { "type": "string" },
+                            "rationale": { "type": "string" },
+                            "evidence_refs": { "type": "array", "items": { "type": "string" } }
+                        },
+                        "description": "Optional opposing position.",
+                    }),
+                ),
+            ],
+            &["subject_ticket_id", "scope_kind", "position_a"],
+        ),
+        "dispute.vote" => schema_with(
+            session_prop,
+            vec![
+                ("dispute_id", s("ID of an open or voting dispute.")),
+                (
+                    "vote",
+                    json!({ "type": "string", "enum": ["up", "down"], "description": "'up' supports position A, 'down' supports position B." }),
+                ),
+                ("rationale", s("Required reasoning explaining the ballot.")),
+                (
+                    "evidence_refs",
+                    str_arr(
+                        "Server-verifiable evidence refs (votes without verified evidence are recorded with weight 0).",
+                    ),
+                ),
+            ],
+            &["dispute_id", "vote", "rationale"],
+        ),
+        "dispute.list" => schema_with(
+            session_prop,
+            vec![
+                (
+                    "state",
+                    json!({ "type": "string", "enum": ["open", "voting", "resolved", "escalated"], "description": "Optional dispute state filter." }),
+                ),
+                (
+                    "subject_ticket_id",
+                    s("Optional filter by disputed ticket ID."),
+                ),
+                (
+                    "since_ts",
+                    i("Optional Unix timestamp (ms) catch-up cursor lower bound (R5)."),
+                ),
+                (
+                    "last_seen_id",
+                    s("Optional last seen governance event ID catch-up cursor (R5)."),
+                ),
+                (
+                    "limit",
+                    i("Maximum disputes/events to return (default 50, max 200)."),
+                ),
+            ],
+            &[],
+        ),
+        "dispute.resolve" => schema_with(
+            session_prop,
+            vec![
+                (
+                    "dispute_id",
+                    s("ID of the dispute to evaluate or finalize (lead-delegated only)."),
+                ),
+                (
+                    "resolution",
+                    json!({ "type": "string", "enum": ["approve", "reject", "split", "escalated_to_human", "disagree_and_commit"], "description": "Optional explicit resolution (omitted triggers server-side tally evaluation after voting window closes)." }),
+                ),
+                ("reason", s("Justification recorded in audit_log.")),
+            ],
+            &["dispute_id"],
+        ),
+        "dispute.disagree_and_commit" => schema_with(
+            session_prop,
+            vec![
+                (
+                    "dispute_id",
+                    s(
+                        "ID of the dispute to unblock immediately (lead-delegated only, final=false).",
+                    ),
+                ),
+                (
+                    "rationale",
+                    s(
+                        "Required rationale recorded in audit_log; reopenable if new contradicting evidence emerges.",
+                    ),
+                ),
+            ],
+            &["dispute_id", "rationale"],
         ),
         "ticket.notices" => schema_with(session_prop, vec![], &[]),
         "ticket.check" => schema_with(
@@ -1847,6 +2033,97 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
                 s("Human-friendly session name (1..=48 safe chars, e.g. 'Planner' or 'Sinta')."),
             )],
             &["alias"],
+        ),
+        "session.set_manifest" => schema_with(
+            session_prop,
+            vec![
+                (
+                    "models",
+                    json!({
+                        "type": "array",
+                        "description": "Concrete model entries this session can route to. verified_on_prem is always recomputed server-side from workspace_capability_policy.",
+                        "items": {
+                            "type": "object",
+                            "required": ["model_name", "provider", "family"],
+                            "properties": {
+                                "model_entry_key": { "type": "string" },
+                                "model_name": { "type": "string" },
+                                "provider": { "type": "string" },
+                                "family": { "type": "string" },
+                                "version": { "type": "string" },
+                                "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh"] },
+                                "raw_effort": { "type": "string" },
+                                "context_window": { "type": "integer", "minimum": 0 },
+                                "cost_class": { "type": "string", "enum": ["free", "low", "medium", "high", "frontier"] },
+                                "privacy": { "type": "string", "enum": ["cloud", "on_prem"] },
+                                "endpoint_hint": { "type": "string" },
+                                "credential_tag": { "type": "string" }
+                            }
+                        }
+                    }),
+                ),
+                (
+                    "available_window",
+                    json!({ "type": "string", "enum": ["3min", "30min", "4h", "wave"], "description": "Optional available work window for this session." }),
+                ),
+            ],
+            &["models"],
+        ),
+        "session.set_env_report" => schema_with(
+            session_prop,
+            vec![
+                (
+                    "env_report",
+                    json!({
+                        "type": "object",
+                        "additionalProperties": { "type": "boolean" },
+                        "description": "Map of capability key -> availability boolean (e.g. {'mlock': true, 'gpu': false}).",
+                    }),
+                ),
+                (
+                    "available_window",
+                    json!({ "type": "string", "enum": ["3min", "30min", "4h", "wave"], "description": "Optional available work window for this session." }),
+                ),
+            ],
+            &["env_report"],
+        ),
+        "session.reputation" => schema_with(
+            session_prop,
+            vec![(
+                "scope",
+                json!({
+                    "type": "string",
+                    "enum": ["session", "workspace"],
+                    "description": "Inspect empirical reputation for this session's manifest models ('session', default when session_id is set) or all measured models in the workspace ('workspace').",
+                }),
+            )],
+            &[],
+        ),
+        "session.run_probe" => schema_with(
+            session_prop,
+            vec![
+                (
+                    "probe_id",
+                    s(
+                        "ID of a registered workspace capability probe (mutually optional with probe_key).",
+                    ),
+                ),
+                (
+                    "probe_key",
+                    s(
+                        "Key/slug of a registered workspace capability probe (mutually optional with probe_id).",
+                    ),
+                ),
+                (
+                    "model_entry_key",
+                    s("Optional model_entry_key from this session's manifest for attribution."),
+                ),
+                (
+                    "wait_ms",
+                    i("Optional bounded wait duration in ms for probe completion (default 30000)."),
+                ),
+            ],
+            &[],
         ),
         "git.status" | "git.branch_list" => schema_with(session_prop, vec![], &[]),
         "git.diff" => schema_with(

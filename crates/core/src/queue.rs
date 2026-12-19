@@ -51,12 +51,14 @@ pub fn is_tool_idempotent(tool_name: &str) -> bool {
     matches!(
         tool_name,
         "workflow.status"
+            | "session.reputation"
             | "profile.get"
             | "ticket.list"
             | "ticket.read"
             | "ticket.history"
             | "ticket.check"
             | "ticket.notices"
+            | "dispute.list"
             | "plan.list"
             | "plan.read"
             | "plan.validate"

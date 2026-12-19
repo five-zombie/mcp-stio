@@ -13,6 +13,7 @@ pub mod contract_watchers_api;
 pub mod control;
 pub mod dashboard_oauth;
 pub mod diagnostics_parser;
+pub mod disputes_api;
 pub mod gh_ops;
 pub mod git_ops;
 pub mod http;

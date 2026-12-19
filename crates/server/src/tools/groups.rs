@@ -32,6 +32,10 @@ pub const TOOL_GROUPS: &[ToolGroup] = &[
         actions: &[
             "workflow.status",
             "session.alias",
+            "session.set_manifest",
+            "session.set_env_report",
+            "session.reputation",
+            "session.run_probe",
             "profile.get",
             "profile.set_user",
             "profile.set_project",
@@ -78,6 +82,11 @@ pub const TOOL_GROUPS: &[ToolGroup] = &[
             "ticket.delete",
             "ticket.freeze",
             "escalate_to_architect",
+            "dispute.open",
+            "dispute.vote",
+            "dispute.list",
+            "dispute.resolve",
+            "dispute.disagree_and_commit",
         ],
     },
     ToolGroup {
@@ -547,7 +556,7 @@ mod tests {
         assert!(n.contains(&"batch.exec".to_string()));
         assert!(n.contains(&"tools.schema".to_string()));
         assert!(!n.contains(&UPSTREAM_GROUP.to_string()));
-        assert_eq!(actions_of(&list, "group.tickets").len(), 22);
+        assert_eq!(actions_of(&list, "group.tickets").len(), 27);
     }
 
     #[test]

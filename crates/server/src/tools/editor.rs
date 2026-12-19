@@ -678,7 +678,7 @@ impl ToolRuntime {
         &self,
         workspace_id: &str,
         agent_id: &str,
-        _session_id: Option<&str>,
+        session_id: Option<&str>,
         args: &Value,
         now: i64,
     ) -> Result<Value, ToolFailure> {
@@ -733,7 +733,7 @@ impl ToolRuntime {
 
             let revert_prov_id = {
                 let conn = mcp_studio_core::lock(&self.db);
-                mcp_studio_storage::edit_provenance::mark_reverted(
+                let marked = mcp_studio_storage::edit_provenance::mark_reverted(
                     conn.conn(),
                     workspace_id,
                     edit_id,
@@ -745,11 +745,13 @@ impl ToolRuntime {
                         format!("failed to mark edit provenance reverted: {e}"),
                     )
                 })?;
-                let rev_id = mcp_studio_storage::edit_provenance::record_entry(
+                let rev_id = mcp_studio_storage::edit_provenance::record_entry_with_session(
                     conn.conn(),
                     workspace_id,
                     &entry.ticket_id,
                     agent_id,
+                    session_id,
+                    entry.model_entry_key.as_deref(),
                     &entry.path,
                     "reverted",
                     &entry.after_hash,
@@ -764,6 +766,24 @@ impl ToolRuntime {
                         format!("failed to record revert edit provenance: {e}"),
                     )
                 })?;
+                if marked && entry.op != "reverted" {
+                    mcp_studio_storage::reputation::record_ticket_reputation_outcome(
+                        conn.conn(),
+                        workspace_id,
+                        &entry.ticket_id,
+                        entry.mcp_session_id.as_deref(),
+                        entry.model_entry_key.as_deref(),
+                        mcp_studio_core::reputation::ReputationOutcome::Rejected,
+                        now,
+                    )
+                    .map_err(|e| {
+                        self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                        ToolFailure::new(
+                            "db_error",
+                            format!("failed to update model reputation on revert: {e}"),
+                        )
+                    })?;
+                }
                 let abs = proj_dir.join(&entry.path);
                 if abs.exists() {
                     match std::fs::read_to_string(&abs) {
@@ -870,6 +890,8 @@ impl ToolRuntime {
                     "id": e.id,
                     "ticket_id": e.ticket_id,
                     "agent_id": e.agent_id,
+                    "mcp_session_id": e.mcp_session_id,
+                    "model_entry_key": e.model_entry_key,
                     "path": e.path,
                     "op": e.op,
                     "before_hash": e.before_hash,
@@ -1860,11 +1882,13 @@ impl ToolRuntime {
                         unified_diff,
                         ..
                     } => {
-                        match mcp_studio_storage::edit_provenance::record_entry(
+                        match mcp_studio_storage::edit_provenance::record_entry_with_session(
                             conn.conn(),
                             workspace_id,
                             tid,
                             agent_id,
+                            session_id.or(ticket.mcp_session_id.as_deref()),
+                            ticket.selected_model_key.as_deref(),
                             path,
                             "published",
                             before_hash,
@@ -1922,11 +1946,13 @@ impl ToolRuntime {
                         unified_diff,
                     } => {
                         let empty_hash = mcp_studio_core::editor::diff::sha256_bytes(&[]);
-                        match mcp_studio_storage::edit_provenance::record_entry(
+                        match mcp_studio_storage::edit_provenance::record_entry_with_session(
                             conn.conn(),
                             workspace_id,
                             tid,
                             agent_id,
+                            session_id.or(ticket.mcp_session_id.as_deref()),
+                            ticket.selected_model_key.as_deref(),
                             path,
                             "deleted",
                             before_hash,
@@ -2197,11 +2223,13 @@ impl ToolRuntime {
                                 unified_diff,
                             } => {
                                 let prov_id =
-                                    match mcp_studio_storage::edit_provenance::record_entry(
+                                    match mcp_studio_storage::edit_provenance::record_entry_with_session(
                                         conn.conn(),
                                         workspace_id,
                                         &tid,
                                         t.owner_agent.as_deref().unwrap_or(""),
+                                        t.mcp_session_id.as_deref(),
+                                        t.selected_model_key.as_deref(),
                                         &path,
                                         "published",
                                         &before_hash,
@@ -2246,11 +2274,13 @@ impl ToolRuntime {
                             } => {
                                 let empty_hash = mcp_studio_core::editor::diff::sha256_bytes(&[]);
                                 let prov_id =
-                                    match mcp_studio_storage::edit_provenance::record_entry(
+                                    match mcp_studio_storage::edit_provenance::record_entry_with_session(
                                         conn.conn(),
                                         workspace_id,
                                         &tid,
                                         t.owner_agent.as_deref().unwrap_or(""),
+                                        t.mcp_session_id.as_deref(),
+                                        t.selected_model_key.as_deref(),
                                         &path,
                                         "deleted",
                                         &before_hash,

@@ -34,6 +34,12 @@ pub type ControlReclaimHook =
     Arc<dyn Fn(mcp_studio_core::resources::PressureLevel, i64, bool) -> u64 + Send + Sync>;
 pub type ContractEventHook = Arc<dyn Fn(&str, Value) + Send + Sync>;
 pub type JanitorTickEvents = (u32, u32, Vec<EscalatedEmergency>);
+pub type JanitorFullTick = (
+    u32,
+    u32,
+    Vec<EscalatedEmergency>,
+    Vec<mcp_studio_storage::disputes::DisputeTallyResult>,
+);
 
 /// Returns true when the tool mutates ticket lifecycle (`ticket.create`, `ticket.delete`,
 /// `ticket.freeze`) or plan lifecycle (`plan.create`, `plan.update`, `plan.promote`) and therefore
@@ -49,6 +55,8 @@ pub fn requires_ticket_create_delegation(tool: &str) -> bool {
             | "ticket.reject_request"
             | "ticket.release_ownership"
             | "ticket.set_priority"
+            | "dispute.resolve"
+            | "dispute.disagree_and_commit"
             | "plan.create"
             | "plan.update"
             | "plan.promote"
@@ -196,6 +204,26 @@ pub const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "escalate_to_architect",
         description: "Escalate a contract conflict to the planner/parent ticket.",
+    },
+    ToolDef {
+        name: "dispute.open",
+        description: "Open an evidence-backed dispute on a verifiable claim (freezes only subject_ticket_id via claim_hold_at + active_dispute_id, F39).",
+    },
+    ToolDef {
+        name: "dispute.vote",
+        description: "Cast one evidence-weighted ballot on an open/voting dispute (server computes role, author exclusion, and F38 reputation weight, F39).",
+    },
+    ToolDef {
+        name: "dispute.list",
+        description: "List workspace disputes with votes, tally, and durable catch-up governance events (since_ts / last_seen_id, R5 / F39).",
+    },
+    ToolDef {
+        name: "dispute.resolve",
+        description: "Lead-gated dispute evaluation/resolution (cannot bypass active voting window prior to voting_closes_at; use disagree_and_commit for urgent unblocks, F39).",
+    },
+    ToolDef {
+        name: "dispute.disagree_and_commit",
+        description: "Lead-gated time-sensitive dispute resolution (final=false, immediately unfreezes ticket, reopenable with new contradicting evidence, F39).",
     },
     ToolDef {
         name: "file.read",
@@ -372,6 +400,22 @@ pub const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "session.alias",
         description: "Set or rename a human-friendly alias (e.g. 'Sinta') for the current active agent session (D29).",
+    },
+    ToolDef {
+        name: "session.set_manifest",
+        description: "Register concrete model entries and optional available_window for this session; verified_on_prem is always recomputed server-side from workspace_capability_policy (F37).",
+    },
+    ToolDef {
+        name: "session.set_env_report",
+        description: "Report environment capabilities (e.g. mlock, gpu, credentials tags) and optional available_window for this session (F37).",
+    },
+    ToolDef {
+        name: "session.reputation",
+        description: "Inspect empirical model reputation (acceptance rate, cold-start, stale decay, derived_tier) for this session's manifest or the entire workspace (F38).",
+    },
+    ToolDef {
+        name: "session.run_probe",
+        description: "Run a Dashboard-registered bounded capability probe command for this session before claiming high-stakes require_probe tickets (F40; tools:job).",
     },
     ToolDef {
         name: "git.status",
@@ -551,6 +595,7 @@ pub struct WorkspaceMetrics {
     pub policy_denied: u64,
     pub quota_exceeded: u64,
     pub circuit_trips: u64,
+    pub claim_capability_rejections: u64,
     pub total_latency_ms: u64,
     pub max_latency_ms: u64,
     pub patch_ops: u64,
@@ -884,7 +929,7 @@ impl ToolRuntime {
     /// 2. Runs `repo::janitor_run_with_events` to escalate due emergency requests (1 min),
     ///    release expired leases, move expired virtual sessions to `pending`, and purge expired tickets.
     /// 3. Freezes any virtual buffer whose ticket is now in `pending` state.
-    pub fn run_janitor_tick_with_events(&self, now: i64) -> Result<JanitorTickEvents, String> {
+    pub fn run_janitor_tick_full(&self, now: i64) -> Result<JanitorFullTick, String> {
         let mut active_runtime_sessions: std::collections::HashSet<(String, String)> =
             std::collections::HashSet::new();
         for (ws_id, agent_id) in self.jobs.running_workspace_agents() {
@@ -901,7 +946,7 @@ impl ToolRuntime {
             }
         }
 
-        let (stats, escalated, reopened_pairs, pending_pairs) = {
+        let (stats, escalated, due_disputes, reopened_pairs, pending_pairs) = {
             let conn = mcp_studio_core::lock(&self.db);
             mcp_studio_storage::mcp_sessions::refresh_due_active_single_sessions(
                 conn.conn(),
@@ -914,6 +959,9 @@ impl ToolRuntime {
                     .map_err(|e| e.to_string())?;
             let (released, deleted, escalated) =
                 repo::janitor_run_with_events(conn.conn(), now).map_err(|e| e.to_string())?;
+            let due_disputes =
+                mcp_studio_storage::disputes::evaluate_due_disputes(conn.conn(), None, now)
+                    .map_err(|e| e.to_string())?;
             let mut pairs: Vec<(String, String)> = Vec::new();
             if let Ok(mut stmt) = conn
                 .conn()
@@ -928,6 +976,7 @@ impl ToolRuntime {
             (
                 (released + reopened.len() as u32, deleted),
                 escalated,
+                due_disputes,
                 reopened,
                 pairs,
             )
@@ -964,7 +1013,12 @@ impl ToolRuntime {
                 self.governor.budget().record_reclaim_event();
             }
         }
-        Ok((stats.0, stats.1, escalated))
+        Ok((stats.0, stats.1, escalated, due_disputes))
+    }
+
+    pub fn run_janitor_tick_with_events(&self, now: i64) -> Result<JanitorTickEvents, String> {
+        let (released, deleted, escalated, _) = self.run_janitor_tick_full(now)?;
+        Ok((released, deleted, escalated))
     }
 
     pub fn run_janitor_tick(&self, now: i64) -> Result<(u32, u32), String> {
@@ -1377,6 +1431,14 @@ impl ToolRuntime {
                     .await
                 } else if job.tool == "cmd.kill" {
                     self.handle_cmd_kill(&job.workspace_id, &job.args).await
+                } else if job.tool == "session.run_probe" {
+                    self.handle_session_run_probe(
+                        &job.workspace_id,
+                        &job.agent_id,
+                        job.session_id.as_deref(),
+                        &job.args,
+                    )
+                    .await
                 } else if job.tool.starts_with("git.") || job.tool.starts_with("gh.") {
                     let rt = self.clone();
                     let ws_id = job.workspace_id.clone();
@@ -1816,7 +1878,7 @@ impl ToolRuntime {
             }
             "virtual.merge" => return self.handle_virtual_merge(workspace_id, agent_id, args, now),
             "file.read" => {
-                return self.handle_file_read(workspace_id, args);
+                return self.handle_file_read(workspace_id, session_id, args, now);
             }
             "file.list" => {
                 return self.handle_file_list(workspace_id, args);
@@ -1902,14 +1964,23 @@ impl ToolRuntime {
             && t.claim_paused_at.is_none()
             && t.claim_expires_at.is_none_or(|exp| exp > now)
         {
-            let renew_ttl = match t.claim_expires_at {
-                Some(exp) if exp.saturating_sub(now) <= domain::MAX_VIRTUAL_SESSION_TTL_MS => {
-                    domain::MAX_VIRTUAL_SESSION_TTL_MS
-                }
+            let cap_policy =
+                mcp_studio_storage::capability::get_workspace_policy(conn, workspace_id)
+                    .unwrap_or_default();
+            let renew_ttl = match t.effort_estimate.as_str() {
+                "xs" => cap_policy.xs_claim_window_ms,
+                "s" => cap_policy.s_claim_window_ms,
+                "m" | "l" => cap_policy.m_claim_window_ms,
                 _ => self.lease_ms,
             };
+            let should_renew = t
+                .claim_expires_at
+                .is_none_or(|exp| exp < now.saturating_add(renew_ttl));
             // Best-effort lease renewal; tool execution continues even if ticket state changed concurrently.
-            if let Err(e) = repo::renew_lease(conn, workspace_id, &tid, agent_id, now, renew_ttl) {
+            if should_renew
+                && let Err(e) =
+                    repo::renew_lease(conn, workspace_id, &tid, agent_id, now, renew_ttl)
+            {
                 eprintln!(
                     "{}",
                     json!({ "level": "warn", "msg": "failed to renew ticket lease", "workspace_id": workspace_id, "ticket_id": tid, "error": e.to_string() })
@@ -2117,13 +2188,115 @@ impl ToolRuntime {
                     }
                 }
 
+                // F37 capability requirement metadata (backwards-compatible defaults).
+                let effort_estimate = match arg("effort_estimate") {
+                    None => mcp_studio_core::capability::EffortEstimate::Xs,
+                    Some(raw) => mcp_studio_core::capability::EffortEstimate::parse(&raw)
+                        .map_err(|e| ToolFailure::new("invalid_params", e))?,
+                };
+                let min_context = match args.get("min_context") {
+                    None | Some(Value::Null) => 0,
+                    Some(v) => v.as_u64().ok_or_else(|| {
+                        ToolFailure::new(
+                            "invalid_params",
+                            "min_context must be a non-negative integer",
+                        )
+                    })?,
+                };
+                let min_reasoning = match arg("min_reasoning") {
+                    None => mcp_studio_core::capability::ReasoningEffort::Low,
+                    Some(raw) => mcp_studio_core::capability::ReasoningEffort::parse(&raw)
+                        .map_err(|e| ToolFailure::new("invalid_params", e))?,
+                };
+                let provider_policy = match arg("provider_policy") {
+                    None => mcp_studio_core::capability::ProviderPolicy::Any,
+                    Some(raw) => mcp_studio_core::capability::ProviderPolicy::parse(&raw)
+                        .map_err(|e| ToolFailure::new("invalid_params", e))?,
+                };
+                let raw_expertise_refs: Vec<String> = args
+                    .get("expertise_refs")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let normalized_expertise_refs = if raw_expertise_refs.is_empty() {
+                    Vec::new()
+                } else {
+                    normalize_ticket_knowledge_refs(
+                        proj_dir.as_deref(),
+                        &ws_kdir,
+                        &raw_expertise_refs,
+                    )?
+                };
+                let env_requirements: Vec<String> = args
+                    .get("env_requirements")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let completion_proof = arg("completion_proof").unwrap_or_default();
+                let min_track_record = match args.get("min_track_record") {
+                    None | Some(Value::Null) => 0.0,
+                    Some(v) => v.as_f64().ok_or_else(|| {
+                        ToolFailure::new(
+                            "invalid_params",
+                            "min_track_record must be a number in 0.0..=1.0",
+                        )
+                    })?,
+                };
+                let require_probe = args
+                    .get("require_probe")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let probe_id = arg("probe_id")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                if let Some(ref pid) = probe_id {
+                    let probe = mcp_studio_storage::probes::get_probe(conn, workspace_id, pid)
+                        .map_err(|e| ToolFailure::new("db_error", e.to_string()))?
+                        .ok_or_else(|| {
+                            ToolFailure::new(
+                                "invalid_params",
+                                format!("probe_id '{pid}' not found in this workspace"),
+                            )
+                        })?;
+                    if !probe.enabled {
+                        return Err(ToolFailure::new(
+                            "invalid_params",
+                            format!("probe_id '{pid}' is disabled"),
+                        ));
+                    }
+                }
+                let requirements = mcp_studio_core::capability::TicketRequirements {
+                    effort_estimate,
+                    min_context,
+                    min_reasoning,
+                    provider_policy,
+                    expertise_refs: normalized_expertise_refs,
+                    env_requirements,
+                    completion_proof,
+                    min_track_record,
+                    require_probe,
+                    probe_id,
+                }
+                .normalized()
+                .map_err(|e| ToolFailure::new("invalid_params", e))?;
+
                 let knl_json =
                     serde_json::to_string(&normalized_refs).unwrap_or_else(|_| "[]".to_string());
                 let scope_paths = domain::scope_paths_from_manifest(&targets);
                 let files_json =
                     serde_json::to_string(&targets).unwrap_or_else(|_| "[]".to_string());
 
-                let t = repo::create_ticket_with_manifest(
+                let t = repo::create_ticket_with_manifest_and_requirements(
                     conn,
                     workspace_id,
                     &title,
@@ -2131,6 +2304,7 @@ impl ToolRuntime {
                     ticket_type,
                     &files_json,
                     &knl_json,
+                    &requirements,
                     expires,
                     now,
                 )
@@ -2149,11 +2323,24 @@ impl ToolRuntime {
                     "scope": scope_paths,
                     "knowledge_refs": normalized_refs,
                     "depends_on": deps,
+                    "effort_estimate": t.effort_estimate,
+                    "min_context": t.min_context,
+                    "min_reasoning": t.min_reasoning,
+                    "provider_policy": t.provider_policy,
+                    "expertise_refs": requirements.expertise_refs,
+                    "env_requirements": requirements.env_requirements,
+                    "completion_proof": t.completion_proof,
+                    "min_track_record": t.min_track_record,
+                    "require_probe": t.require_probe,
+                    "probe_id": t.probe_id,
                 }))
             }
             "ticket.claim" => {
                 let tid = arg("ticket_id")
                     .ok_or_else(|| ToolFailure::new("invalid_params", "ticket_id is required"))?;
+                let model_override = arg("model_override")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
 
                 // Planning-first gate (D22 / T-9.2): when another agent already holds an active
                 // ticket in this workspace (parallel multi-agent claim), require `.knowledges`
@@ -2178,20 +2365,28 @@ impl ToolRuntime {
                     }
                 }
 
-                match repo::try_claim_with_session(
+                match repo::try_claim_with_capability(
                     conn,
                     workspace_id,
                     &tid,
                     agent_id,
                     session_id,
+                    model_override.as_deref(),
                     now,
-                    self.lease_ms,
+                    None,
                 )
                 .map_err(|e| match e {
                     TicketError::Duplicate(msg) => ToolFailure::new("lock_conflict", msg),
+                    other @ TicketError::CapabilityRejected { .. } => {
+                        self.record_ws_metric(workspace_id, |m| {
+                            m.claim_capability_rejections += 1;
+                        });
+                        fail(other)
+                    }
                     other => fail(other),
                 })? {
-                    Some(t) => {
+                    Some(outcome) => {
+                        let t = outcome.ticket;
                         let aliases =
                             mcp_studio_storage::mcp_sessions::alias_map(conn, workspace_id);
                         let alias = t
@@ -2207,6 +2402,12 @@ impl ToolRuntime {
                             "owner": t.owner_agent,
                             "mcp_session_id": t.mcp_session_id,
                             "session_alias": alias,
+                            "claim_expires_at": t.claim_expires_at,
+                            "effort_estimate": t.effort_estimate,
+                            "provider_policy": t.provider_policy,
+                            "selected_model_key": outcome.selected_model_key,
+                            "window_behavior": outcome.window_behavior,
+                            "derived_tier": outcome.derived_tier.as_str(),
                             "files": files,
                         }))
                     }
@@ -2740,6 +2941,20 @@ impl ToolRuntime {
                                 "claim_hold_at": t.claim_hold_at,
                                 "claim_extended_count": t.claim_extended_count,
                                 "priority_session_id": t.priority_session_id,
+                                "effort_estimate": t.effort_estimate,
+                                "min_context": t.min_context,
+                                "min_reasoning": t.min_reasoning,
+                                "provider_policy": t.provider_policy,
+                                "expertise_refs": serde_json::from_str::<Value>(&t.expertise_refs_json).unwrap_or(json!([])),
+                                "env_requirements": serde_json::from_str::<Value>(&t.env_requirements_json).unwrap_or(json!([])),
+                                "completion_proof": t.completion_proof,
+                                "min_track_record": t.min_track_record,
+                                "selected_model_key": t.selected_model_key,
+                                "require_probe": t.require_probe,
+                                "probe_id": t.probe_id,
+                                "claimed_at": t.claimed_at,
+                                "completed_at": t.completed_at,
+                                "actual_duration_ms": t.actual_duration_ms,
                                 "files": repo::parse_ticket_files(&t.files_json),
                                 "plan_version": t.plan_version,
                                 "frozen": t.plan_frozen,
@@ -2985,6 +3200,20 @@ impl ToolRuntime {
                     "emergency_at": plan.emergency_at,
                     "plan_version": plan.plan_version,
                     "description": plan.description,
+                    "effort_estimate": plan.effort_estimate,
+                    "min_context": plan.min_context,
+                    "min_reasoning": plan.min_reasoning,
+                    "provider_policy": plan.provider_policy,
+                    "expertise_refs": serde_json::from_str::<Value>(&plan.expertise_refs_json).unwrap_or(json!([])),
+                    "env_requirements": serde_json::from_str::<Value>(&plan.env_requirements_json).unwrap_or(json!([])),
+                    "completion_proof": plan.completion_proof,
+                    "min_track_record": plan.min_track_record,
+                    "selected_model_key": plan.selected_model_key,
+                    "require_probe": plan.require_probe,
+                    "probe_id": plan.probe_id,
+                    "claimed_at": plan.claimed_at,
+                    "completed_at": plan.completed_at,
+                    "actual_duration_ms": plan.actual_duration_ms,
                     "files": repo::parse_ticket_files(&plan.files_json),
                     "knowledge_refs": serde_json::from_str::<Value>(&plan.knowledge_refs_json).unwrap_or(json!([])),
                     "contracts": contracts.iter().map(|c| json!({
@@ -3039,6 +3268,634 @@ impl ToolRuntime {
                     "idle_ttl_ms": rec.idle_ttl_ms,
                     "expires_at": rec.expires_at,
                 }))
+            }
+            "session.set_manifest" => {
+                let sid = session_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ToolFailure::new(
+                            "session_required",
+                            "an active MCP session or body session-id is required to set a model manifest",
+                        )
+                    })?;
+                let models_arr =
+                    args.get("models")
+                        .and_then(|v| v.as_array())
+                        .ok_or_else(|| {
+                            ToolFailure::new(
+                                "invalid_params",
+                                "models must be an array of model entries",
+                            )
+                        })?;
+                let mut entries = Vec::with_capacity(models_arr.len());
+                for (idx, item) in models_arr.iter().enumerate() {
+                    let obj = item.as_object().ok_or_else(|| {
+                        ToolFailure::new(
+                            "invalid_params",
+                            format!("models[{idx}] must be an object"),
+                        )
+                    })?;
+                    let req_str = |k: &str| -> Result<String, ToolFailure> {
+                        obj.get(k)
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                ToolFailure::new(
+                                    "invalid_params",
+                                    format!("models[{idx}].{k} is required"),
+                                )
+                            })
+                    };
+                    let opt_str = |k: &str| {
+                        obj.get(k)
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim().to_string())
+                            .unwrap_or_default()
+                    };
+                    let model_name = req_str("model_name")?;
+                    let provider = req_str("provider")?;
+                    let family = req_str("family")?;
+                    let raw_effort = opt_str("raw_effort");
+                    let effort = match obj.get("effort").and_then(|v| v.as_str()) {
+                        Some(raw) if !raw.trim().is_empty() => {
+                            mcp_studio_core::capability::ReasoningEffort::parse(raw)
+                                .map_err(|e| ToolFailure::new("invalid_params", e))?
+                        }
+                        _ if !raw_effort.is_empty() => {
+                            mcp_studio_core::capability::normalize_reasoning_effort(
+                                &provider,
+                                &raw_effort,
+                            )
+                            .map_err(|e| ToolFailure::new("invalid_params", e))?
+                        }
+                        _ => mcp_studio_core::capability::ReasoningEffort::Medium,
+                    };
+                    let context_window = match obj.get("context_window") {
+                        None | Some(Value::Null) => 0,
+                        Some(v) => v.as_u64().ok_or_else(|| {
+                            ToolFailure::new(
+                                "invalid_params",
+                                format!(
+                                    "models[{idx}].context_window must be a non-negative integer"
+                                ),
+                            )
+                        })?,
+                    };
+                    let cost_class = match obj.get("cost_class").and_then(|v| v.as_str()) {
+                        None => mcp_studio_core::capability::CostClass::Medium,
+                        Some(raw) => mcp_studio_core::capability::CostClass::parse(raw)
+                            .map_err(|e| ToolFailure::new("invalid_params", e))?,
+                    };
+                    let privacy = match obj.get("privacy").and_then(|v| v.as_str()) {
+                        None => mcp_studio_core::capability::ModelPrivacy::Cloud,
+                        Some(raw) => mcp_studio_core::capability::ModelPrivacy::parse(raw)
+                            .map_err(|e| ToolFailure::new("invalid_params", e))?,
+                    };
+                    entries.push(mcp_studio_core::capability::ModelManifestEntry {
+                        model_entry_key: opt_str("model_entry_key"),
+                        model_name,
+                        provider,
+                        family,
+                        version: opt_str("version"),
+                        effort,
+                        raw_effort,
+                        context_window,
+                        cost_class,
+                        privacy,
+                        endpoint_hint: opt_str("endpoint_hint"),
+                        credential_tag: opt_str("credential_tag"),
+                        // Never trust client-supplied verified_on_prem; storage recomputes from allowlist.
+                        verified_on_prem: false,
+                    });
+                }
+                let available_window = match arg("available_window") {
+                    None => None,
+                    Some(raw) => Some(
+                        mcp_studio_core::capability::AvailableWindow::parse(&raw)
+                            .map_err(|e| ToolFailure::new("invalid_params", e))?,
+                    ),
+                };
+                let (saved, profile) = mcp_studio_storage::capability::set_session_manifest(
+                    conn,
+                    workspace_id,
+                    sid,
+                    &entries,
+                    available_window,
+                    "oauth",
+                    Some(agent_id),
+                    now,
+                )
+                .map_err(|e| match e {
+                    mcp_studio_storage::capability::CapabilityError::Validation(msg) => {
+                        ToolFailure::new("invalid_params", msg)
+                    }
+                    mcp_studio_storage::capability::CapabilityError::Db(db) => {
+                        ToolFailure::new("db_error", db.to_string())
+                    }
+                })?;
+                let cap_policy =
+                    mcp_studio_storage::capability::get_workspace_policy(conn, workspace_id)
+                        .unwrap_or_default();
+                let reputations = mcp_studio_storage::reputation::list_session_reputations(
+                    conn,
+                    workspace_id,
+                    &saved,
+                )
+                .unwrap_or_default();
+                let derived_tier = mcp_studio_core::reputation::derive_session_tier(
+                    &saved,
+                    &reputations,
+                    &cap_policy.reputation_policy(),
+                    now,
+                );
+                Ok(json!({
+                    "session_id": sid,
+                    "available_window": profile.available_window.as_str(),
+                    "derived_tier": derived_tier.as_str(),
+                    "models": saved,
+                }))
+            }
+            "session.set_env_report" => {
+                let sid = session_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ToolFailure::new(
+                            "session_required",
+                            "an active MCP session or body session-id is required to set an env report",
+                        )
+                    })?;
+                let env_obj = args
+                    .get("env_report")
+                    .and_then(|v| v.as_object())
+                    .ok_or_else(|| {
+                        ToolFailure::new(
+                            "invalid_params",
+                            "env_report must be an object of booleans",
+                        )
+                    })?;
+                let mut env_report = std::collections::BTreeMap::new();
+                for (k, v) in env_obj {
+                    let b = v.as_bool().ok_or_else(|| {
+                        ToolFailure::new(
+                            "invalid_params",
+                            format!("env_report.{k} must be a boolean"),
+                        )
+                    })?;
+                    env_report.insert(k.clone(), b);
+                }
+                let available_window = match arg("available_window") {
+                    None => None,
+                    Some(raw) => Some(
+                        mcp_studio_core::capability::AvailableWindow::parse(&raw)
+                            .map_err(|e| ToolFailure::new("invalid_params", e))?,
+                    ),
+                };
+                let profile = mcp_studio_storage::capability::set_session_env_report(
+                    conn,
+                    workspace_id,
+                    sid,
+                    &env_report,
+                    available_window,
+                    "oauth",
+                    Some(agent_id),
+                    now,
+                )
+                .map_err(|e| match e {
+                    mcp_studio_storage::capability::CapabilityError::Validation(msg) => {
+                        ToolFailure::new("invalid_params", msg)
+                    }
+                    mcp_studio_storage::capability::CapabilityError::Db(db) => {
+                        ToolFailure::new("db_error", db.to_string())
+                    }
+                })?;
+                Ok(json!({
+                    "session_id": sid,
+                    "available_window": profile.available_window.as_str(),
+                    "env_report": profile.env_report,
+                    "updated_at": profile.updated_at,
+                }))
+            }
+            "session.reputation" => {
+                let cap_policy =
+                    mcp_studio_storage::capability::get_workspace_policy(conn, workspace_id)
+                        .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
+                let rep_policy = cap_policy.reputation_policy();
+                let clean_sid = session_id.map(str::trim).filter(|s| !s.is_empty());
+                let scope = match arg("scope")
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(raw) if raw == "session" || raw == "workspace" => raw,
+                    Some(other) => {
+                        return Err(ToolFailure::new(
+                            "invalid_params",
+                            format!("invalid scope '{other}': expected 'session' or 'workspace'"),
+                        ));
+                    }
+                    None => {
+                        if clean_sid.is_some() {
+                            "session".to_string()
+                        } else {
+                            "workspace".to_string()
+                        }
+                    }
+                };
+
+                if scope == "session" {
+                    let sid = clean_sid.ok_or_else(|| {
+                        ToolFailure::new(
+                            "session_required",
+                            "an active MCP session or body session-id is required for scope='session'",
+                        )
+                    })?;
+                    let manifest = mcp_studio_storage::capability::get_session_manifest(
+                        conn,
+                        workspace_id,
+                        sid,
+                    )
+                    .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
+                    let reps = mcp_studio_storage::reputation::list_session_reputations(
+                        conn,
+                        workspace_id,
+                        &manifest,
+                    )
+                    .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
+                    let derived_tier = mcp_studio_core::reputation::derive_session_tier(
+                        &manifest,
+                        &reps,
+                        &rep_policy,
+                        now,
+                    );
+                    let mut entries = Vec::with_capacity(manifest.len());
+                    for m in &manifest {
+                        let rec = mcp_studio_core::reputation::lookup_reputation(&reps, m);
+                        let eff = mcp_studio_core::reputation::compute_effective_reputation(
+                            rec,
+                            &rep_policy,
+                            now,
+                        );
+                        entries.push(json!({
+                            "model_entry_key": m.model_entry_key,
+                            "model_name": m.model_name,
+                            "provider": m.provider,
+                            "family": m.family,
+                            "version": m.version,
+                            "effort": m.effort.as_str(),
+                            "tickets_completed": rec.map_or(0, |r| r.tickets_completed),
+                            "tickets_rejected": rec.map_or(0, |r| r.tickets_rejected),
+                            "disputes_lost": rec.map_or(0, |r| r.disputes_lost),
+                            "acceptance_rate": eff.raw_rate,
+                            "effective_rate": eff.effective_rate,
+                            "total_observations": eff.total_observations,
+                            "is_cold_start": eff.is_cold_start,
+                            "is_stale": eff.is_stale,
+                            "decay_factor": eff.decay_factor,
+                            "derived_tier": eff.derived_tier.as_str(),
+                            "measured_at": rec.map_or(0, |r| r.measured_at),
+                        }));
+                    }
+                    Ok(json!({
+                        "workspace_id": workspace_id,
+                        "session_id": sid,
+                        "scope": scope,
+                        "derived_tier": derived_tier.as_str(),
+                        "policy": {
+                            "decay_days": rep_policy.decay_days,
+                            "cold_start_rate": rep_policy.cold_start_rate,
+                            "min_samples": rep_policy.min_samples,
+                        },
+                        "entries": entries,
+                    }))
+                } else {
+                    let reps = mcp_studio_storage::reputation::list_workspace_reputations(
+                        conn,
+                        workspace_id,
+                    )
+                    .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
+                    let mut entries = Vec::with_capacity(reps.len());
+                    for rec in &reps {
+                        let eff = mcp_studio_core::reputation::compute_effective_reputation(
+                            Some(rec),
+                            &rep_policy,
+                            now,
+                        );
+                        let key =
+                            mcp_studio_core::capability::ModelManifestEntry::canonical_entry_key(
+                                &rec.key.provider,
+                                &rec.key.family,
+                                &rec.key.version,
+                                &rec.key.family,
+                                rec.key.effort,
+                            );
+                        entries.push(json!({
+                            "model_entry_key": key,
+                            "provider": rec.key.provider,
+                            "family": rec.key.family,
+                            "version": rec.key.version,
+                            "effort": rec.key.effort.as_str(),
+                            "tickets_completed": rec.tickets_completed,
+                            "tickets_rejected": rec.tickets_rejected,
+                            "disputes_lost": rec.disputes_lost,
+                            "acceptance_rate": eff.raw_rate,
+                            "effective_rate": eff.effective_rate,
+                            "total_observations": eff.total_observations,
+                            "is_cold_start": eff.is_cold_start,
+                            "is_stale": eff.is_stale,
+                            "decay_factor": eff.decay_factor,
+                            "derived_tier": eff.derived_tier.as_str(),
+                            "measured_at": rec.measured_at,
+                        }));
+                    }
+                    Ok(json!({
+                        "workspace_id": workspace_id,
+                        "session_id": clean_sid,
+                        "scope": scope,
+                        "derived_tier": Value::Null,
+                        "policy": {
+                            "decay_days": rep_policy.decay_days,
+                            "cold_start_rate": rep_policy.cold_start_rate,
+                            "min_samples": rep_policy.min_samples,
+                        },
+                        "entries": entries,
+                    }))
+                }
+            }
+            "dispute.open" => {
+                let sid = session_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ToolFailure::new(
+                            "session_required",
+                            "an active MCP session or body session-id is required to open a dispute",
+                        )
+                    })?;
+                let subject_ticket_id = arg("subject_ticket_id").ok_or_else(|| {
+                    ToolFailure::new("invalid_params", "subject_ticket_id is required")
+                })?;
+                let raw_scope = arg("scope_kind")
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "scope_kind is required"))?;
+                let scope_kind = mcp_studio_core::disputes::DisputeScopeKind::parse(&raw_scope)
+                    .map_err(|e| ToolFailure::new("invalid_params", e))?;
+                let pos_a_val = args
+                    .get("position_a")
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "position_a is required"))?;
+                let position_a: mcp_studio_core::disputes::DisputePosition =
+                    serde_json::from_value(pos_a_val.clone()).map_err(|e| {
+                        ToolFailure::new("invalid_params", format!("invalid position_a: {e}"))
+                    })?;
+                let position_b: Option<mcp_studio_core::disputes::DisputePosition> =
+                    match args.get("position_b") {
+                        None | Some(Value::Null) => None,
+                        Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| {
+                            ToolFailure::new("invalid_params", format!("invalid position_b: {e}"))
+                        })?),
+                    };
+                let d = mcp_studio_storage::disputes::open_dispute(
+                    conn,
+                    workspace_id,
+                    &mcp_studio_storage::disputes::OpenDisputeInput {
+                        subject_ticket_id,
+                        opened_by_session_id: sid.to_string(),
+                        scope_kind,
+                        wave_key: arg("wave_key"),
+                        issue_fingerprint: arg("issue_fingerprint"),
+                        position_a,
+                        position_b,
+                    },
+                    "oauth",
+                    Some(agent_id),
+                    now,
+                )
+                .map_err(fail_dispute)?;
+                Ok(json!({
+                    "dispute_id": d.id,
+                    "ticket_id": d.subject_ticket_id,
+                    "state": d.state.as_str(),
+                    "frozen_only_ticket": true,
+                    "dispute": crate::disputes_api::dispute_record_json(&d),
+                }))
+            }
+            "dispute.vote" => {
+                let sid = session_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ToolFailure::new(
+                            "session_required",
+                            "an active MCP session or body session-id is required to vote on a dispute",
+                        )
+                    })?;
+                let dispute_id = arg("dispute_id")
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "dispute_id is required"))?;
+                let raw_vote = arg("vote")
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "vote is required"))?;
+                let vote = mcp_studio_core::disputes::VoteChoice::parse(&raw_vote)
+                    .map_err(|e| ToolFailure::new("invalid_params", e))?;
+                let rationale = arg("rationale")
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "rationale is required"))?;
+                let evidence_refs: Vec<String> = args
+                    .get("evidence_refs")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let (vote_rec, tally_res) = mcp_studio_storage::disputes::cast_vote(
+                    conn,
+                    workspace_id,
+                    &mcp_studio_storage::disputes::CastVoteInput {
+                        dispute_id,
+                        session_key: sid.to_string(),
+                        vote,
+                        rationale,
+                        evidence_refs,
+                    },
+                    "oauth",
+                    Some(agent_id),
+                    now,
+                )
+                .map_err(fail_dispute)?;
+                Ok(json!({
+                    "dispute_id": tally_res.dispute.id,
+                    "ticket_id": tally_res.dispute.subject_ticket_id,
+                    "state": tally_res.dispute.state.as_str(),
+                    "resolution": tally_res.dispute.resolution.map(mcp_studio_core::disputes::DisputeResolution::as_str),
+                    "final": tally_res.dispute.final_flag,
+                    "vote": crate::disputes_api::dispute_vote_json(&vote_rec),
+                    "dispute": crate::disputes_api::dispute_record_json(&tally_res.dispute),
+                    "votes": tally_res.votes.iter().map(crate::disputes_api::dispute_vote_json).collect::<Vec<_>>(),
+                    "tally": tally_res.tally,
+                }))
+            }
+            "dispute.list" => {
+                let state_filter = match arg("state")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+                {
+                    Some(raw) => Some(
+                        mcp_studio_core::disputes::DisputeState::parse(&raw)
+                            .map_err(|e| ToolFailure::new("invalid_params", e))?,
+                    ),
+                    None => None,
+                };
+                let ticket_filter = arg("subject_ticket_id")
+                    .or_else(|| arg("ticket_id"))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let since_ts = args.get("since_ts").and_then(|v| v.as_i64());
+                let last_seen_id = arg("last_seen_id")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let limit = args
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize)
+                    .unwrap_or(50)
+                    .clamp(1, 200);
+                let policy =
+                    mcp_studio_storage::capability::get_workspace_policy(conn, workspace_id)
+                        .unwrap_or_default();
+                let disputes = mcp_studio_storage::disputes::list_disputes(
+                    conn,
+                    workspace_id,
+                    state_filter,
+                    ticket_filter.as_deref(),
+                    since_ts,
+                    limit,
+                )
+                .map_err(fail_dispute)?;
+                let mut items = Vec::with_capacity(disputes.len());
+                for d in &disputes {
+                    let votes =
+                        mcp_studio_storage::disputes::list_dispute_votes(conn, workspace_id, &d.id)
+                            .map_err(fail_dispute)?;
+                    let ballots: Vec<mcp_studio_core::disputes::BallotSnapshot> = votes
+                        .iter()
+                        .map(mcp_studio_storage::disputes::DisputeVoteRecord::as_ballot)
+                        .collect();
+                    let tally = mcp_studio_core::disputes::evaluate_tally(
+                        &ballots,
+                        d.voting_closes_at,
+                        policy.dispute_quorum_min_voters,
+                        now,
+                    );
+                    items.push(json!({
+                        "dispute": crate::disputes_api::dispute_record_json(d),
+                        "votes": votes.iter().map(crate::disputes_api::dispute_vote_json).collect::<Vec<_>>(),
+                        "tally": tally,
+                    }));
+                }
+                let catchup = mcp_studio_storage::disputes::list_governance_events(
+                    conn,
+                    Some(workspace_id),
+                    since_ts,
+                    last_seen_id.as_deref(),
+                    limit,
+                )
+                .map_err(fail_dispute)?;
+                let latest_event_id = catchup.last().map(|e| e.id.clone());
+                let latest_event_ts = catchup.last().map(|e| e.created_at);
+                Ok(json!({
+                    "workspace_id": workspace_id,
+                    "disputes": items,
+                    "catchup_events": catchup.iter().map(crate::disputes_api::governance_event_json).collect::<Vec<_>>(),
+                    "cursor": {
+                        "latest_event_id": latest_event_id,
+                        "latest_event_ts": latest_event_ts,
+                    },
+                }))
+            }
+            "dispute.resolve" => {
+                let dispute_id = arg("dispute_id")
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "dispute_id is required"))?;
+                let requested = match arg("resolution")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(raw) => Some(
+                        mcp_studio_core::disputes::DisputeResolution::parse(&raw)
+                            .map_err(|e| ToolFailure::new("invalid_params", e))?,
+                    ),
+                    None => None,
+                };
+                let reason = arg("reason")
+                    .or_else(|| arg("rationale"))
+                    .unwrap_or_default();
+                let res = mcp_studio_storage::disputes::resolve_dispute(
+                    conn,
+                    workspace_id,
+                    &dispute_id,
+                    true,
+                    requested,
+                    &reason,
+                    "oauth",
+                    Some(agent_id),
+                    now,
+                )
+                .map_err(fail_dispute)?;
+                let mut v = crate::disputes_api::dispute_tally_result_json(&res);
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("dispute_id".to_string(), json!(res.dispute.id));
+                    obj.insert(
+                        "ticket_id".to_string(),
+                        json!(res.dispute.subject_ticket_id),
+                    );
+                    obj.insert("state".to_string(), json!(res.dispute.state.as_str()));
+                    obj.insert(
+                        "resolution".to_string(),
+                        json!(
+                            res.dispute
+                                .resolution
+                                .map(mcp_studio_core::disputes::DisputeResolution::as_str)
+                        ),
+                    );
+                    obj.insert("final".to_string(), json!(res.dispute.final_flag));
+                }
+                Ok(v)
+            }
+            "dispute.disagree_and_commit" => {
+                let dispute_id = arg("dispute_id")
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "dispute_id is required"))?;
+                let rationale = arg("rationale")
+                    .or_else(|| arg("reason"))
+                    .ok_or_else(|| ToolFailure::new("invalid_params", "rationale is required"))?;
+                let res = mcp_studio_storage::disputes::disagree_and_commit(
+                    conn,
+                    workspace_id,
+                    &dispute_id,
+                    true,
+                    &rationale,
+                    "oauth",
+                    Some(agent_id),
+                    now,
+                )
+                .map_err(fail_dispute)?;
+                let mut v = crate::disputes_api::dispute_tally_result_json(&res);
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("dispute_id".to_string(), json!(res.dispute.id));
+                    obj.insert(
+                        "ticket_id".to_string(),
+                        json!(res.dispute.subject_ticket_id),
+                    );
+                    obj.insert("state".to_string(), json!(res.dispute.state.as_str()));
+                    obj.insert(
+                        "resolution".to_string(),
+                        json!(
+                            res.dispute
+                                .resolution
+                                .map(mcp_studio_core::disputes::DisputeResolution::as_str)
+                        ),
+                    );
+                    obj.insert("final".to_string(), json!(res.dispute.final_flag));
+                }
+                Ok(v)
             }
             "ticket.freeze" => {
                 let tid = arg("ticket_id")
@@ -4486,6 +5343,56 @@ fn notice_json(n: &repo::Notice) -> Value {
     })
 }
 
+fn fail_dispute(e: mcp_studio_storage::disputes::DisputeError) -> ToolFailure {
+    use mcp_studio_storage::disputes::DisputeError;
+    match e {
+        DisputeError::Validation(msg) => ToolFailure::new("invalid_params", msg),
+        DisputeError::NotFound => ToolFailure::new("not_found", "dispute not found"),
+        DisputeError::TicketNotFound => {
+            ToolFailure::new("ticket_not_found", "subject ticket not found")
+        }
+        DisputeError::EvidenceRequired(msg) => ToolFailure::new("evidence_required", msg),
+        DisputeError::WaveCapExceeded {
+            wave_key,
+            used,
+            cap,
+        } => ToolFailure::new(
+            "disputes_wave_cap_exceeded",
+            format!("disputes_per_wave_cap exceeded for wave '{wave_key}' ({used}/{cap})"),
+        ),
+        DisputeError::FinalizedIssue {
+            existing_dispute_id,
+            issue_fingerprint,
+        } => ToolFailure::new(
+            "dispute_finalized",
+            format!(
+                "issue '{issue_fingerprint}' is already finalized by dispute '{existing_dispute_id}'"
+            ),
+        ),
+        DisputeError::AlreadyActiveOnTicket {
+            existing_dispute_id,
+        } => ToolFailure::new(
+            "dispute_already_active",
+            format!("ticket already has active dispute '{existing_dispute_id}'"),
+        ),
+        DisputeError::NotVotable(msg) => ToolFailure::new("dispute_not_votable", msg),
+        DisputeError::DuplicateVote => ToolFailure::new(
+            "duplicate_vote",
+            "session has already voted on this dispute",
+        ),
+        DisputeError::VotingWindowNotClosed { voting_closes_at } => ToolFailure::new(
+            "voting_window_not_closed",
+            format!("voting window has not closed yet (closes at {voting_closes_at})"),
+        ),
+        DisputeError::NotLead(msg) => ToolFailure::new("ticket_create_not_delegated", msg),
+        DisputeError::InvalidTransition(msg) => ToolFailure::new("invalid_state", msg),
+        DisputeError::ReopenRequiresNewEvidence(msg) => {
+            ToolFailure::new("reopen_requires_new_evidence", msg)
+        }
+        DisputeError::Db(db) => ToolFailure::new("db_error", db.to_string()),
+    }
+}
+
 fn fail(e: TicketError) -> ToolFailure {
     match e {
         TicketError::Frozen(msg) => ToolFailure::new("ERR_CONTRACT_FROZEN", msg),
@@ -4529,6 +5436,14 @@ fn fail(e: TicketError) -> ToolFailure {
             "duplicate_not_applied",
             format!("cannot close request as duplicate_resolved: {reason}"),
         ),
+        TicketError::CapabilityRejected {
+            message,
+            rejections,
+            window_behavior,
+        } => ToolFailure::new("capability_rejected", message).with_data(json!({
+            "rejections": rejections,
+            "window_behavior": window_behavior,
+        })),
         other => ToolFailure::new("ticket_error", other.to_string()),
     }
 }
@@ -10866,6 +11781,473 @@ pub fn api_pong() -> i32 { 3 }
                 "checker={checker} must report import_cycle diagnostic: {cyc_check}"
             );
         }
+
+        std::fs::remove_dir_all(&proj).ok();
+    }
+
+    #[tokio::test]
+    async fn t37_2_manifest_env_knowledge_read_and_capability_claiming() {
+        let rt = runtime();
+        rt.start_queue();
+
+        let proj = std::env::temp_dir().join(format!(
+            "mcp_studio_t37_2_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(proj.join(".knowledges")).unwrap();
+        std::fs::create_dir_all(proj.join("src")).unwrap();
+        std::fs::write(proj.join(".knowledges/plan.md"), "# Plan\n").unwrap();
+        std::fs::write(proj.join(".knowledges/threat.md"), "# Threat Model\n").unwrap();
+        std::fs::write(proj.join("src/xs.rs"), "pub fn xs() -> bool { true }\n").unwrap();
+        std::fs::write(proj.join("src/sec.rs"), "pub fn sec() -> bool { true }\n").unwrap();
+        std::fs::write(proj.join("src/wave.rs"), "pub fn wave() -> bool { true }\n").unwrap();
+        seed_test_project_profile(&proj);
+
+        let ws_id = {
+            let db = mcp_studio_core::lock(&rt.db);
+            let ws = mcp_studio_storage::workspaces::create(
+                db.conn(),
+                &mcp_studio_storage::workspaces::NewWorkspace {
+                    slug: format!("ws-t37-2-{}", std::process::id()),
+                    title: "T37.2 WS".into(),
+                    description: String::new(),
+                    project_dir: proj.to_string_lossy().into_owned(),
+                    host: "127.0.0.1".into(),
+                    preferred_port: None,
+                    mcp_name: "mcp-t37-2".into(),
+                    mcp_version: "0.1.0".into(),
+                    mcp_instructions: String::new(),
+                    auth_mode: "none".into(),
+                    auto_start: false,
+                    symbol_source: "treesitter".into(),
+                    ignored_paths_json: "[]".into(),
+                },
+                100,
+            )
+            .unwrap();
+            mcp_studio_storage::profile::set_workspace_profiling_skipped(
+                db.conn(),
+                &ws.id,
+                true,
+                100,
+            )
+            .unwrap();
+            mcp_studio_storage::profile::set_user_profile_skipped(db.conn(), true, 100).unwrap();
+            mcp_studio_storage::capability::set_workspace_policy(
+                db.conn(),
+                &ws.id,
+                &mcp_studio_core::capability::WorkspaceCapabilityPolicy {
+                    on_prem_providers: vec!["local-vllm".into()],
+                    on_prem_endpoint_prefixes: vec!["https://vllm.local".into()],
+                    on_prem_credential_tags: vec!["corp-vllm".into()],
+                    ..mcp_studio_core::capability::WorkspaceCapabilityPolicy::default()
+                },
+                "user",
+                Some("operator"),
+                100,
+            )
+            .unwrap();
+            ws.id
+        };
+
+        let planner_sid = delegate_test_ticket_session(&rt, &ws_id);
+        let worker_sid = mcp_studio_storage::mcp_sessions::new_uuid();
+        let worker2_sid = mcp_studio_storage::mcp_sessions::new_uuid();
+        {
+            let db = mcp_studio_core::lock(&rt.db);
+            let now = now_ms();
+            for (sid, agent) in [(&worker_sid, "worker-1"), (&worker2_sid, "worker-2")] {
+                mcp_studio_storage::mcp_sessions::upsert_session(
+                    db.conn(),
+                    &ws_id,
+                    sid,
+                    mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID,
+                    Some(agent),
+                    "2025-06-18",
+                    mcp_studio_storage::mcp_sessions::BODY_UUID_SESSION_IDLE_MS,
+                    now,
+                )
+                .unwrap();
+            }
+        }
+
+        // 1. Planner creates XS (default), S (strict on_prem + expertise + env), and L (planner-only) tickets.
+        let t_xs = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "agent-1",
+                Some(&planner_sid),
+                &json!({
+                    "name": "ticket.create",
+                    "arguments": {
+                        "title": "Quick docs fix",
+                        "knowledge_refs": [".knowledges/plan.md"],
+                        "files": [{ "op": "update", "path": "src/xs.rs" }]
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        let t_xs_id = t_xs["ticket_id"].as_str().unwrap().to_string();
+        assert_eq!(t_xs["effort_estimate"], "xs");
+
+        let t_s = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "agent-1",
+                Some(&planner_sid),
+                &json!({
+                    "name": "ticket.create",
+                    "arguments": {
+                        "title": "Security hardening",
+                        "knowledge_refs": [".knowledges/plan.md"],
+                        "files": [{ "op": "update", "path": "src/sec.rs" }],
+                        "effort_estimate": "s",
+                        "min_context": 100000,
+                        "min_reasoning": "high",
+                        "provider_policy": "on_prem_only",
+                        "expertise_refs": [".knowledges/threat.md"],
+                        "env_requirements": ["mlock"],
+                        "completion_proof": "cargo test --workspace"
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        let t_s_id = t_s["ticket_id"].as_str().unwrap().to_string();
+        assert_eq!(t_s["effort_estimate"], "s");
+        assert_eq!(t_s["provider_policy"], "on_prem_only");
+        assert_eq!(t_s["expertise_refs"], json!([".knowledges/threat.md"]));
+        assert_eq!(t_s["env_requirements"], json!(["mlock"]));
+
+        let t_l = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "agent-1",
+                Some(&planner_sid),
+                &json!({
+                    "name": "ticket.create",
+                    "arguments": {
+                        "title": "Wave refactor",
+                        "knowledge_refs": [".knowledges/plan.md"],
+                        "files": [{ "op": "update", "path": "src/wave.rs" }],
+                        "effort_estimate": "l"
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        let t_l_id = t_l["ticket_id"].as_str().unwrap().to_string();
+
+        // ticket.list and ticket.read expose F37 metadata.
+        let list = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "worker-1",
+                Some(&worker_sid),
+                &json!({ "name": "ticket.list", "arguments": {} }),
+            )
+            .await
+            .unwrap();
+        let listed_s = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == t_s_id)
+            .unwrap();
+        assert_eq!(listed_s["min_context"], 100000);
+        assert_eq!(listed_s["min_reasoning"], "high");
+
+        let read_s = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "worker-1",
+                Some(&worker_sid),
+                &json!({ "name": "ticket.read", "arguments": { "ticket_id": t_s_id } }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read_s["completion_proof"], "cargo test --workspace");
+
+        // 2. Worker registers manifest with spoofed on_prem + cheap cloud + mid verified on_prem + frontier verified on_prem.
+        let manifest_resp = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "worker-1",
+                Some(&worker_sid),
+                &json!({
+                    "name": "session.set_manifest",
+                    "arguments": {
+                        "available_window": "30min",
+                        "models": [
+                            {
+                                "model_entry_key": "spoofed-local",
+                                "model_name": "fake-local",
+                                "provider": "other-cloud",
+                                "family": "fake",
+                                "effort": "xhigh",
+                                "context_window": 200000,
+                                "cost_class": "free",
+                                "privacy": "on_prem",
+                                "endpoint_hint": "https://vllm.local.spoofed/v1",
+                                "verified_on_prem": true
+                            },
+                            {
+                                "model_entry_key": "cheap-cloud",
+                                "model_name": "mini",
+                                "provider": "cloud-a",
+                                "family": "mini",
+                                "effort": "low",
+                                "context_window": 64000,
+                                "cost_class": "low",
+                                "privacy": "cloud"
+                            },
+                            {
+                                "model_entry_key": "verified-mid",
+                                "model_name": "hermes-70b",
+                                "provider": "local-vllm",
+                                "family": "hermes",
+                                "raw_effort": "thinking_budget:8192",
+                                "context_window": 128000,
+                                "cost_class": "low",
+                                "privacy": "on_prem"
+                            },
+                            {
+                                "model_entry_key": "verified-frontier",
+                                "model_name": "hermes-405b",
+                                "provider": "local-vllm",
+                                "family": "hermes",
+                                "effort": "xhigh",
+                                "context_window": 256000,
+                                "cost_class": "frontier",
+                                "privacy": "on_prem"
+                            }
+                        ]
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        let saved_models = manifest_resp["models"].as_array().unwrap();
+        assert_eq!(
+            saved_models
+                .iter()
+                .find(|m| m["model_entry_key"] == "spoofed-local")
+                .unwrap()["verified_on_prem"],
+            false
+        );
+        assert_eq!(
+            saved_models
+                .iter()
+                .find(|m| m["model_entry_key"] == "verified-mid")
+                .unwrap()["verified_on_prem"],
+            true
+        );
+        assert_eq!(
+            saved_models
+                .iter()
+                .find(|m| m["model_entry_key"] == "verified-mid")
+                .unwrap()["effort"],
+            "high"
+        );
+
+        // 3. Claim on t_s before reading expertise_ref and reporting env -> capability_rejected.
+        let rej = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "worker-1",
+                Some(&worker_sid),
+                &json!({ "name": "ticket.claim", "arguments": { "ticket_id": t_s_id } }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(rej.code, "capability_rejected");
+        let rej_list = rej.data.as_ref().unwrap()["rejections"].as_array().unwrap();
+        assert!(
+            rej_list
+                .iter()
+                .any(|r| r["code"] == "missing_expertise_read"),
+            "expected missing_expertise_read in {rej_list:?}"
+        );
+        assert!(
+            rej_list
+                .iter()
+                .any(|r| r["code"] == "missing_env_requirement"),
+            "expected missing_env_requirement in {rej_list:?}"
+        );
+
+        // 4. Worker reports env + reads expertise via knowledge.read -> auto-picks cheapest verified on_prem model.
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "worker-1",
+            Some(&worker_sid),
+            &json!({
+                "name": "session.set_env_report",
+                "arguments": { "env_report": { "mlock": true } }
+            }),
+        )
+        .await
+        .unwrap();
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "worker-1",
+            Some(&worker_sid),
+            &json!({ "name": "knowledge.read", "arguments": { "path": "threat.md" } }),
+        )
+        .await
+        .unwrap();
+
+        let before_s = now_ms();
+        let claim_s = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "worker-1",
+                Some(&worker_sid),
+                &json!({ "name": "ticket.claim", "arguments": { "ticket_id": t_s_id } }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(claim_s["state"], "claimed");
+        assert_eq!(claim_s["selected_model_key"], "verified-mid");
+        let s_exp = claim_s["claim_expires_at"].as_i64().unwrap();
+        assert!(
+            s_exp >= before_s + mcp_studio_core::capability::DEFAULT_S_CLAIM_WINDOW_MS - 1_000,
+            "expected ~30m lease for effort=s, got delta {}",
+            s_exp - before_s
+        );
+
+        // 5. Release and test model_override (valid override succeeds, spoofed override rejects).
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "worker-1",
+            Some(&worker_sid),
+            &json!({ "name": "ticket.release", "arguments": { "ticket_id": t_s_id, "reason": "test override" } }),
+        )
+        .await
+        .unwrap();
+        let bad_ov = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "worker-1",
+                Some(&worker_sid),
+                &json!({
+                    "name": "ticket.claim",
+                    "arguments": { "ticket_id": t_s_id, "model_override": "spoofed-local" }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(bad_ov.code, "capability_rejected");
+
+        let ok_ov = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "worker-1",
+                Some(&worker_sid),
+                &json!({
+                    "name": "ticket.claim",
+                    "arguments": { "ticket_id": t_s_id, "model_override": "verified-frontier" }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_ov["selected_model_key"], "verified-frontier");
+
+        // 6. file.read on .knowledges/plan.md records session_knowledge_reads for worker2,
+        //    and claiming XS grants 3-minute lease.
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "worker-2",
+            Some(&worker2_sid),
+            &json!({ "name": "file.read", "arguments": { "path": "./.knowledges/plan.md", "mode": "full" } }),
+        )
+        .await
+        .unwrap();
+        {
+            let db = mcp_studio_core::lock(&rt.db);
+            let reads = mcp_studio_storage::capability::list_knowledge_read_paths(
+                db.conn(),
+                &ws_id,
+                &worker2_sid,
+            )
+            .unwrap();
+            assert!(reads.contains(".knowledges/plan.md"), "reads={reads:?}");
+        }
+
+        let before_xs = now_ms();
+        let claim_xs = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "worker-2",
+                Some(&worker2_sid),
+                &json!({ "name": "ticket.claim", "arguments": { "ticket_id": t_xs_id } }),
+            )
+            .await
+            .unwrap();
+        let xs_exp = claim_xs["claim_expires_at"].as_i64().unwrap();
+        assert!(
+            xs_exp >= before_xs + mcp_studio_core::capability::DEFAULT_XS_CLAIM_WINDOW_MS - 1_000
+                && xs_exp
+                    <= before_xs + mcp_studio_core::capability::DEFAULT_XS_CLAIM_WINDOW_MS + 10_000,
+            "expected ~3m lease for effort=xs, got delta {}",
+            xs_exp - before_xs
+        );
+
+        // 7. effort=l rejects self-claim until planner steers priority_session_id with wave window.
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "worker-1",
+            Some(&worker_sid),
+            &json!({
+                "name": "session.set_env_report",
+                "arguments": { "env_report": { "mlock": true }, "available_window": "wave" }
+            }),
+        )
+        .await
+        .unwrap();
+        let l_rej = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "worker-1",
+                Some(&worker_sid),
+                &json!({ "name": "ticket.claim", "arguments": { "ticket_id": t_l_id } }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(l_rej.code, "capability_rejected");
+        assert!(
+            l_rej.data.as_ref().unwrap()["rejections"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["code"] == "effort_planner_assigned_only")
+        );
+
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "agent-1",
+            Some(&planner_sid),
+            &json!({
+                "name": "ticket.set_priority",
+                "arguments": { "ticket_id": t_l_id, "priority_session_id": worker_sid }
+            }),
+        )
+        .await
+        .unwrap();
+        let l_ok = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "worker-1",
+                Some(&worker_sid),
+                &json!({ "name": "ticket.claim", "arguments": { "ticket_id": t_l_id } }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(l_ok["state"], "claimed");
 
         std::fs::remove_dir_all(&proj).ok();
     }

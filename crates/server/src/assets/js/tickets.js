@@ -427,6 +427,26 @@ function fileOpBadgeClass(op) {
   return "badge badge-sky";
 }
 
+function effortBadgeClass(effort) {
+  if (effort === "l") return "badge badge-rose";
+  if (effort === "m") return "badge badge-amber";
+  if (effort === "s") return "badge badge-sky";
+  return "badge badge-slate";
+}
+
+function derivedTierBadgeClass(tier) {
+  if (tier === "frontier") return "badge badge-indigo";
+  if (tier === "standard") return "badge badge-sky";
+  return "badge badge-slate";
+}
+
+function formatContextTokens(n) {
+  const num = Number(n || 0);
+  if (num >= 1000000) return `${Math.round(num / 100000) / 10}M`;
+  if (num >= 1000) return `${Math.round(num / 1000)}k`;
+  return String(num);
+}
+
 function noteCategoryLabel(cat) {
   if (cat === "scope_wrong") return "Wrong Scope";
   if (cat === "rule_wrong") return "Rule Violation";
@@ -441,6 +461,10 @@ function renderTicketDetailEmpty() {
   if (body) body.hidden = true;
   const diffFiles = $("td-diff-files");
   if (diffFiles) diffFiles.textContent = "";
+  for (const id of ["td-effort", "td-policy", "td-capability"]) {
+    const el = $(id);
+    if (el) el.hidden = true;
+  }
 }
 
 async function loadWsSessions() {
@@ -526,13 +550,89 @@ function renderWsSessions(sessions) {
     }
     top.appendChild(breakerBadge);
 
+    const winBadge = document.createElement("span");
+    winBadge.className = "badge badge-slate";
+    winBadge.textContent = `window: ${s.available_window || "30min"}`;
+    top.appendChild(winBadge);
+
+    const repInfo = s.reputation && typeof s.reputation === "object" ? s.reputation : null;
+    const totalObs = repInfo ? Number(repInfo.total_observations || 0) : 0;
+    const tierVal = s.derived_tier || (repInfo && repInfo.derived_tier) || "any";
+    const tierBadge = document.createElement("span");
+    tierBadge.className = derivedTierBadgeClass(tierVal);
+    tierBadge.textContent = totalObs > 0 ? `tier: ${tierVal} (${totalObs} obs)` : `tier: ${tierVal} (unproven)`;
+    tierBadge.title = repInfo
+      ? `Empirical derived tier (decay ${repInfo.decay_days || 30}d, cold-start ${Math.round(Number(repInfo.cold_start_rate ?? 0.5) * 100)}%, min ${repInfo.min_samples || 3} samples)`
+      : "Empirical derived tier from reviewed tickets";
+    top.appendChild(tierBadge);
+
     const sub = document.createElement("span");
     sub.className = "muted xs";
     const agent = s.agent_id || "-";
     const ticketsTxt = `${s.active_tickets || 0} active ticket${s.active_tickets === 1 ? "" : "s"}`;
     sub.textContent = `agent: ${agent} · ${ticketsTxt} · expires ${new Date(s.expires_at).toLocaleTimeString()}`;
 
-    main.append(top, sub);
+    const manifestRow = document.createElement("div");
+    manifestRow.className = "chip-group";
+    const models = Array.isArray(s.model_manifest) ? s.model_manifest : [];
+    if (!models.length) {
+      const noMan = document.createElement("span");
+      noMan.className = "muted xs";
+      noMan.textContent = "Manifest: none declared (legacy defaults)";
+      manifestRow.appendChild(noMan);
+    } else {
+      const repByKey = new Map();
+      const repModels = repInfo && Array.isArray(repInfo.models) ? repInfo.models : [];
+      for (const rm of repModels) {
+        if (rm && rm.model_entry_key) repByKey.set(String(rm.model_entry_key), rm);
+      }
+      for (const m of models) {
+        const chip = document.createElement("span");
+        if (m.privacy === "on_prem") {
+          chip.className = m.verified_on_prem ? "badge badge-emerald" : "badge badge-amber";
+        } else {
+          chip.className = "badge badge-slate";
+        }
+        const privLabel = m.privacy === "on_prem"
+          ? (m.verified_on_prem ? "on_prem verified" : "on_prem unverified")
+          : "cloud";
+        const ctxLabel = m.context_window ? ` · ${formatContextTokens(m.context_window)}` : "";
+        const costLabel = m.cost_class ? ` · ${m.cost_class}` : "";
+        const rep = m.model_entry_key ? repByKey.get(String(m.model_entry_key)) : null;
+        let repText = "";
+        if (rep) {
+          const pct = Math.round(Number(rep.effective_rate ?? 0.5) * 100);
+          const obs = Number(rep.total_observations || 0);
+          if (obs === 0) {
+            repText = ` · rep: ${pct}% cold-start`;
+          } else if (rep.is_stale) {
+            repText = ` · rep: ${pct}% stale (${obs} obs)`;
+          } else {
+            const okCnt = Number(rep.tickets_completed || 0);
+            const rejCnt = Number(rep.tickets_rejected || 0);
+            const dispCnt = Number(rep.disputes_lost || 0);
+            repText = ` · rep: ${pct}% (${okCnt} ok/${rejCnt} rej/${dispCnt} disp, tier:${rep.derived_tier || "any"})`;
+          }
+        }
+        chip.textContent = `${m.model_name || m.model_entry_key} (${m.provider || "?"}) @ ${m.effort || "?"}${ctxLabel}${costLabel} · ${privLabel}${repText}`;
+        if (m.model_entry_key) chip.title = String(m.model_entry_key);
+        manifestRow.appendChild(chip);
+      }
+    }
+
+    const envEntries = s.env_report && typeof s.env_report === "object"
+      ? Object.entries(s.env_report)
+      : [];
+    if (envEntries.length > 0) {
+      for (const [k, ok] of envEntries) {
+        const envChip = document.createElement("span");
+        envChip.className = ok ? "badge badge-emerald" : "badge badge-rose";
+        envChip.textContent = `env:${k}=${ok ? "ok" : "no"}`;
+        manifestRow.appendChild(envChip);
+      }
+    }
+
+    main.append(top, sub, manifestRow);
 
     const actions = document.createElement("div");
     actions.className = "btn-row";
@@ -686,6 +786,280 @@ function populateContractWatcherProviders() {
   }
   if (prev && others.some((w) => w.id === prev)) {
     sel.value = prev;
+  }
+}
+
+
+function disputeStateBadgeClass(state) {
+  if (state === "resolved") return "badge badge-emerald";
+  if (state === "escalated") return "badge badge-rose";
+  if (state === "voting") return "badge badge-sky";
+  return "badge badge-amber";
+}
+
+function appendEvidenceChips(parent, label, refs) {
+  const row = document.createElement("div");
+  row.className = "chip-group";
+  const lbl = document.createElement("span");
+  lbl.className = "muted xs";
+  lbl.textContent = label;
+  row.appendChild(lbl);
+  const arr = Array.isArray(refs) ? refs : [];
+  if (!arr.length) {
+    const empty = document.createElement("span");
+    empty.className = "muted xs";
+    empty.textContent = "(none)";
+    row.appendChild(empty);
+  } else {
+    for (const ref of arr) {
+      const code = document.createElement("code");
+      code.className = "meta-chip";
+      code.textContent = String(ref);
+      row.appendChild(code);
+    }
+  }
+  parent.appendChild(row);
+}
+
+async function loadDisputes() {
+  if (!currentWs) return;
+  const list = $("ws-disputes-list");
+  if (!list) return;
+  const filterEl = $("dispute-filter-state");
+  const st = filterEl && filterEl.value && filterEl.value !== "all"
+    ? `?state=${encodeURIComponent(filterEl.value)}`
+    : "";
+  const res = await api.get(`/api/v1/workspaces/${currentWs.id}/disputes${st}`);
+  const data = (res.ok && res.data && res.data.data) || {};
+  const disputes = Array.isArray(data.disputes) ? data.disputes : [];
+  renderDisputes(disputes);
+}
+
+function renderDisputes(disputes) {
+  const list = $("ws-disputes-list");
+  if (!list) return;
+  list.textContent = "";
+  if (!disputes.length) {
+    const li = document.createElement("li");
+    li.className = "txt-color-muted txt-xs py-2 px-1";
+    li.textContent = "No disputes recorded in this workspace.";
+    list.appendChild(li);
+    return;
+  }
+
+  for (const item of disputes) {
+    const d = (item && item.dispute) || {};
+    const votes = Array.isArray(item && item.votes) ? item.votes : [];
+    const tally = (item && item.tally) || {};
+
+    const li = document.createElement("li");
+    li.className = "item-row";
+    const main = document.createElement("div");
+    main.className = "item-row-main form-stack";
+
+    const top = document.createElement("div");
+    top.className = "chip-group";
+
+    const stBadge = document.createElement("span");
+    stBadge.className = disputeStateBadgeClass(d.state);
+    stBadge.textContent = d.state || "open";
+    top.appendChild(stBadge);
+
+    const scopeBadge = document.createElement("span");
+    scopeBadge.className = "badge badge-indigo";
+    scopeBadge.textContent = d.scope_kind || "review_decision";
+    top.appendChild(scopeBadge);
+
+    if (d.resolution) {
+      const resBadge = document.createElement("span");
+      resBadge.className = d.resolution === "disagree_and_commit" ? "badge badge-amber" : "badge badge-slate";
+      resBadge.textContent = `resolution: ${d.resolution}`;
+      top.appendChild(resBadge);
+    }
+
+    const finBadge = document.createElement("span");
+    finBadge.className = d.final ? "badge badge-emerald" : "badge badge-slate";
+    finBadge.textContent = d.final ? "final" : "reopenable";
+    top.appendChild(finBadge);
+
+    const idCode = document.createElement("code");
+    idCode.textContent = d.id || "-";
+    top.appendChild(idCode);
+
+    const tBadge = document.createElement("span");
+    tBadge.className = "badge badge-sky";
+    tBadge.textContent = `ticket: ${d.subject_ticket_id || "-"}`;
+    top.appendChild(tBadge);
+
+    if (d.wave_key) {
+      const wBadge = document.createElement("span");
+      wBadge.className = "badge badge-slate";
+      wBadge.textContent = `wave: ${d.wave_key}`;
+      top.appendChild(wBadge);
+    }
+
+    const meta = document.createElement("span");
+    meta.className = "muted xs";
+    const upW = Number(tally.up_weight || 0).toFixed(2);
+    const downW = Number(tally.down_weight || 0).toFixed(2);
+    const voters = `${Number(tally.distinct_binding_voters || 0)}/${Number(tally.quorum_required || 3)} quorum`;
+    const excl = Number(tally.excluded_author_votes || 0);
+    const unv = Number(tally.unverified_evidence_votes || 0);
+    const closesTxt = d.voting_closes_at
+      ? ` · closes ${new Date(d.voting_closes_at).toLocaleString()}`
+      : "";
+    meta.textContent = `tally up=${upW} / down=${downW} · ${voters} · author-excl=${excl} · no-evidence=${unv}${closesTxt}`;
+
+    const posA = d.position_a || {};
+    const posABox = document.createElement("div");
+    posABox.className = "detail-group";
+    const posATitle = document.createElement("span");
+    posATitle.className = "xs";
+    posATitle.textContent = `Position A (up): ${posA.summary || "-"}${posA.rationale ? ` — ${posA.rationale}` : ""}`;
+    posABox.appendChild(posATitle);
+    appendEvidenceChips(posABox, "Evidence A:", posA.evidence_refs);
+
+    const posB = d.position_b || {};
+    const posBBox = document.createElement("div");
+    posBBox.className = "detail-group";
+    if (posB.summary || (Array.isArray(posB.evidence_refs) && posB.evidence_refs.length > 0)) {
+      const posBTitle = document.createElement("span");
+      posBTitle.className = "xs";
+      posBTitle.textContent = `Position B (down): ${posB.summary || "-"}${posB.rationale ? ` — ${posB.rationale}` : ""}`;
+      posBBox.appendChild(posBTitle);
+      appendEvidenceChips(posBBox, "Evidence B:", posB.evidence_refs);
+    }
+
+    main.append(top, meta, posABox);
+    if (posBBox.childNodes.length > 0) main.appendChild(posBBox);
+
+    if (votes.length > 0) {
+      const voteBox = document.createElement("div");
+      voteBox.className = "chip-group";
+      const vLbl = document.createElement("span");
+      vLbl.className = "muted xs";
+      vLbl.textContent = `Ballots (${votes.length}):`;
+      voteBox.appendChild(vLbl);
+      for (const v of votes) {
+        const vb = document.createElement("span");
+        if (v.author_excluded) {
+          vb.className = "badge badge-amber";
+        } else if (Number(v.computed_weight || 0) <= 0) {
+          vb.className = "badge badge-slate";
+        } else if (v.vote === "up") {
+          vb.className = "badge badge-emerald";
+        } else {
+          vb.className = "badge badge-rose";
+        }
+        const wt = Number(v.computed_weight || 0).toFixed(2);
+        const tag = v.author_excluded
+          ? "author-excluded"
+          : (Number(v.verified_evidence_count || 0) === 0 ? "no-ev" : `ev:${v.verified_evidence_count}`);
+        vb.textContent = `${v.voter_role}:${v.vote} w=${wt} (${tag})`;
+        const sid = v.session_key ? String(v.session_key).slice(0, 12) : "-";
+        vb.title = `${sid}${v.rationale ? ` — ${v.rationale}` : ""}`;
+        voteBox.appendChild(vb);
+      }
+      main.appendChild(voteBox);
+    }
+
+    li.appendChild(main);
+
+    if (d.state !== "resolved") {
+      const actions = document.createElement("div");
+      actions.className = "form-stack";
+
+      const reasonInput = document.createElement("input");
+      reasonInput.type = "text";
+      reasonInput.maxLength = 500;
+      reasonInput.placeholder = "Resolution / escalation rationale...";
+      actions.appendChild(reasonInput);
+
+      const btnRow = document.createElement("div");
+      btnRow.className = "btn-row";
+
+      const runResolve = async (resolution, fallbackReason, successMsg) => {
+        if (!currentWs || !d.id) return;
+        const rationale = reasonInput.value.trim() || fallbackReason;
+        const res = await api.post(
+          `/api/v1/workspaces/${currentWs.id}/disputes/${encodeURIComponent(d.id)}/resolve`,
+          { resolution, reason: rationale, rationale },
+          api.csrf
+        );
+        if (res.ok) {
+          toast(successMsg, true);
+          await Promise.all([loadDisputes(), loadTickets()]);
+        } else {
+          toast(errMsg(res.data, "Failed to resolve dispute"), false);
+        }
+      };
+
+      const dacBtn = document.createElement("button");
+      dacBtn.type = "button";
+      dacBtn.className = "btn btn-secondary btn-sm";
+      dacBtn.textContent = "Disagree & Commit";
+      dacBtn.addEventListener("click", () =>
+        runResolve(
+          "disagree_and_commit",
+          "time-sensitive unblock via dashboard",
+          `Unblocked dispute ${d.id} via disagree_and_commit`
+        )
+      );
+      btnRow.appendChild(dacBtn);
+
+      if (d.state !== "escalated") {
+        const escBtn = document.createElement("button");
+        escBtn.type = "button";
+        escBtn.className = "btn btn-danger-soft btn-sm";
+        escBtn.textContent = "Escalate";
+        escBtn.addEventListener("click", async () => {
+          if (!currentWs || !d.id) return;
+          const reason = reasonInput.value.trim() || "escalated for principal review";
+          const res = await api.post(
+            `/api/v1/workspaces/${currentWs.id}/disputes/${encodeURIComponent(d.id)}/escalate`,
+            { reason },
+            api.csrf
+          );
+          if (res.ok) {
+            toast(`Escalated dispute ${d.id}`, true);
+            await Promise.all([loadDisputes(), loadTickets()]);
+          } else {
+            toast(errMsg(res.data, "Failed to escalate dispute"), false);
+          }
+        });
+        btnRow.appendChild(escBtn);
+      }
+
+      if (d.state === "escalated" || tally.window_closed) {
+        const appBtn = document.createElement("button");
+        appBtn.type = "button";
+        appBtn.className = "btn btn-emerald btn-sm";
+        appBtn.textContent = "Approve";
+        appBtn.addEventListener("click", () =>
+          runResolve("approve", "approved by operator", `Approved dispute ${d.id}`)
+        );
+        const rejBtn = document.createElement("button");
+        rejBtn.type = "button";
+        rejBtn.className = "btn btn-danger-soft btn-sm";
+        rejBtn.textContent = "Reject";
+        rejBtn.addEventListener("click", () =>
+          runResolve("reject", "rejected by operator", `Rejected dispute ${d.id}`)
+        );
+        const splitBtn = document.createElement("button");
+        splitBtn.type = "button";
+        splitBtn.className = "btn btn-secondary btn-sm";
+        splitBtn.textContent = "Split";
+        splitBtn.addEventListener("click", () =>
+          runResolve("split", "split into follow-up ticket", `Split dispute ${d.id}`)
+        );
+        btnRow.append(appBtn, rejBtn, splitBtn);
+      }
+
+      actions.appendChild(btnRow);
+      li.appendChild(actions);
+    }
+
+    list.appendChild(li);
   }
 }
 
@@ -1092,6 +1466,23 @@ function renderTicketList() {
       msBadge.textContent = t.milestone;
       badges.appendChild(msBadge);
     }
+    const eff = t.effort_estimate || "xs";
+    const effBadge = document.createElement("span");
+    effBadge.className = effortBadgeClass(eff);
+    effBadge.textContent = eff === "l" ? "effort: l · planner" : `effort: ${eff}`;
+    badges.appendChild(effBadge);
+    if (t.provider_policy === "on_prem_only") {
+      const polBadge = document.createElement("span");
+      polBadge.className = "badge badge-indigo";
+      polBadge.textContent = "on_prem_only";
+      badges.appendChild(polBadge);
+    }
+    if (t.min_reasoning && t.min_reasoning !== "low") {
+      const reasBadge = document.createElement("span");
+      reasBadge.className = "badge badge-slate";
+      reasBadge.textContent = `reasoning>=${t.min_reasoning}`;
+      badges.appendChild(reasBadge);
+    }
     const stBadge = document.createElement("span");
     stBadge.className = ticketStateBadgeClass(t.state);
     stBadge.textContent = t.state;
@@ -1315,6 +1706,45 @@ function renderTicketDetail(detail) {
   const stEl = $("td-state");
   stEl.className = ticketStateBadgeClass(t.state);
   stEl.textContent = t.state;
+  const effEl = $("td-effort");
+  if (effEl) {
+    const eff = t.effort_estimate || "xs";
+    effEl.hidden = false;
+    effEl.className = effortBadgeClass(eff);
+    effEl.textContent = eff === "l" ? "effort: l · planner" : `effort: ${eff}`;
+  }
+  const polEl = $("td-policy");
+  if (polEl) {
+    if (t.provider_policy === "on_prem_only") {
+      polEl.hidden = false;
+      polEl.textContent = "on_prem_only";
+    } else {
+      polEl.hidden = true;
+    }
+  }
+  const capEl = $("td-capability");
+  if (capEl) {
+    const parts = [];
+    if (t.min_reasoning && t.min_reasoning !== "low") parts.push(`reasoning>=${t.min_reasoning}`);
+    if (Number(t.min_context || 0) > 0) parts.push(`ctx>=${formatContextTokens(t.min_context)}`);
+    if (Array.isArray(t.expertise_refs) && t.expertise_refs.length > 0) {
+      parts.push(`${t.expertise_refs.length} ref${t.expertise_refs.length === 1 ? "" : "s"}`);
+    }
+    if (Array.isArray(t.env_requirements) && t.env_requirements.length > 0) {
+      parts.push(`env:${t.env_requirements.join(",")}`);
+    }
+    if (parts.length > 0) {
+      capEl.hidden = false;
+      capEl.textContent = parts.join(" · ");
+      capEl.title = t.completion_proof ? `Completion proof: ${t.completion_proof}` : "";
+    } else if (t.completion_proof) {
+      capEl.hidden = false;
+      capEl.textContent = "proof required";
+      capEl.title = `Completion proof: ${t.completion_proof}`;
+    } else {
+      capEl.hidden = true;
+    }
+  }
   const pendEl = $("td-pending-reason");
   if (t.state === "pending" && t.pending_reason) {
     pendEl.hidden = false;
@@ -1727,6 +2157,18 @@ function startLiveStream() {
       }
     });
   });
+  const onDisputeSse = (e) => {
+    handleSseEvent(e.type || "dispute", e, (ev) => {
+      if (currentWs && ev.workspace_id === currentWs.id) {
+        loadDisputes();
+        loadTickets();
+      }
+    });
+  };
+  liveSource.addEventListener("dispute.opened", onDisputeSse);
+  liveSource.addEventListener("dispute.voted", onDisputeSse);
+  liveSource.addEventListener("dispute.resolved", onDisputeSse);
+  liveSource.addEventListener("dispute.escalated", onDisputeSse);
   liveSource.onerror = () => {
     if (liveSource) { liveSource.close(); liveSource = null; }
     startPollingFallback();

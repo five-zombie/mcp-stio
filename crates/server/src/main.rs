@@ -436,8 +436,8 @@ async fn run(cfg: config::Config, env: EnvLookup) {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_millis() as i64)
                     .unwrap_or(0);
-                match st_janitor.runtime.run_janitor_tick_with_events(now) {
-                    Ok((_, _, escalated)) => {
+                match st_janitor.runtime.run_janitor_tick_full(now) {
+                    Ok((_, _, escalated, due_disputes)) => {
                         for (ws_id, tid, creator_sid) in escalated {
                             let ev_payload = serde_json::json!({
                                 "workspace_id": ws_id,
@@ -458,6 +458,13 @@ async fn run(cfg: config::Config, env: EnvLookup) {
                                 Some(ws_id.as_str()),
                                 "ticket.emergency",
                                 ev_payload,
+                            );
+                        }
+                        for disp_res in &due_disputes {
+                            mcp_studio_server::disputes_api::publish_dispute_outcome_events(
+                                &st_janitor,
+                                disp_res,
+                                "janitor",
                             );
                         }
                     }

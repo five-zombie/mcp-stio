@@ -6,9 +6,151 @@ use std::path::PathBuf;
 use rusqlite::params;
 use serde_json::{Value, json};
 
+use mcp_studio_core::capability::{
+    ClaimRejectionReason, ClaimWindowBehavior, match_session_to_ticket_with_probe,
+};
 use mcp_studio_core::queue::ToolFailure;
+use mcp_studio_core::reputation::derive_session_tier;
 use mcp_studio_core::tickets as domain;
 use mcp_studio_storage::tickets as repo;
+
+fn format_window_eta(behavior: ClaimWindowBehavior) -> String {
+    match behavior {
+        ClaimWindowBehavior::Fixed { window_ms }
+        | ClaimWindowBehavior::AutoExtend { window_ms } => {
+            let mins = (window_ms / 60_000).max(1);
+            format!("{mins} min")
+        }
+        ClaimWindowBehavior::HoldAndPause {
+            window_ms,
+            max_extends,
+        } => {
+            let mins = (window_ms / 60_000).max(1);
+            format!("{mins} min segments (up to {max_extends} extends)")
+        }
+        ClaimWindowBehavior::PlannerAssignedOnly => "planner-assigned".to_string(),
+    }
+}
+
+fn format_rejection_reasons(reasons: &[ClaimRejectionReason]) -> Vec<String> {
+    let mut out = Vec::new();
+    for r in reasons {
+        match r {
+            ClaimRejectionReason::EffortPlannerAssignedOnly { effort } => {
+                out.push(format!(
+                    "effort '{}' requires planner assignment (priority_session_id)",
+                    effort.as_str()
+                ));
+            }
+            ClaimRejectionReason::InsufficientWindow {
+                required,
+                actual,
+                effort,
+            } => {
+                out.push(format!(
+                    "effort '{}' requires window '{}' (session has '{}')",
+                    effort.as_str(),
+                    required.as_str(),
+                    actual.as_str()
+                ));
+            }
+            ClaimRejectionReason::MissingExpertiseRead { paths } => {
+                out.push(format!(
+                    "read required expertise_refs first: {}",
+                    paths.join(", ")
+                ));
+            }
+            ClaimRejectionReason::MissingEnvRequirement { keys } => {
+                out.push(format!(
+                    "missing required env capabilities: {}",
+                    keys.join(", ")
+                ));
+            }
+            ClaimRejectionReason::ManifestRequired {
+                min_context,
+                min_reasoning,
+                provider_policy,
+            } => {
+                out.push(format!(
+                    "declare session model manifest (min_context>={min_context}, min_reasoning>={}, provider_policy={})",
+                    min_reasoning.as_str(),
+                    provider_policy.as_str()
+                ));
+            }
+            ClaimRejectionReason::OverrideModelNotFound { model_entry_key } => {
+                out.push(format!(
+                    "override model '{model_entry_key}' not in manifest"
+                ));
+            }
+            ClaimRejectionReason::InsufficientContext {
+                model_entry_key,
+                required,
+                actual,
+            } => {
+                out.push(format!(
+                    "model '{model_entry_key}' context {actual} < required {required}"
+                ));
+            }
+            ClaimRejectionReason::InsufficientReasoning {
+                model_entry_key,
+                required,
+                actual,
+            } => {
+                out.push(format!(
+                    "model '{model_entry_key}' reasoning '{}' < required '{}'",
+                    actual.as_str(),
+                    required.as_str()
+                ));
+            }
+            ClaimRejectionReason::OnPremRequired {
+                model_entry_key, ..
+            } => {
+                out.push(format!(
+                    "model '{model_entry_key}' is not verified on_prem by workspace allowlist"
+                ));
+            }
+            ClaimRejectionReason::InsufficientTrackRecord {
+                model_entry_key,
+                required,
+                actual,
+                total_observations,
+                is_cold_start,
+                is_stale,
+            } => {
+                let note = if *is_stale {
+                    "stale/decayed"
+                } else if *is_cold_start {
+                    "cold-start"
+                } else {
+                    "measured"
+                };
+                out.push(format!(
+                    "model '{model_entry_key}' track record {actual:.2} < required {required:.2} ({total_observations} obs, {note})"
+                ));
+            }
+            ClaimRejectionReason::ProbeRequired { reason, .. } => {
+                out.push(reason.clone());
+            }
+            ClaimRejectionReason::NoMatchingModel {
+                evaluated,
+                model_reasons,
+            } => {
+                let sub = format_rejection_reasons(model_reasons);
+                if sub.is_empty() {
+                    out.push(format!(
+                        "none of {evaluated} manifest model(s) satisfy ticket requirements"
+                    ));
+                } else {
+                    out.push(format!(
+                        "no matching model among {evaluated}: {}",
+                        sub.join("; ")
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
 
 use super::ToolRuntime;
 
@@ -49,6 +191,12 @@ impl ToolRuntime {
             deferral,
             profiling_skipped,
             user_profile_skipped,
+            cap_policy,
+            session_snapshot,
+            session_reputations,
+            knowledge_reads,
+            probe_statuses,
+            calibration_samples,
         ) = {
             let conn = mcp_studio_core::lock(&self.db);
             let ws = mcp_studio_storage::workspaces::get(conn.conn(), workspace_id)
@@ -99,6 +247,72 @@ impl ToolRuntime {
             .unwrap_or(false);
             let user_profile_skipped =
                 mcp_studio_storage::profile::is_user_profile_skipped(conn.conn()).unwrap_or(false);
+            let cap_policy =
+                mcp_studio_storage::capability::get_workspace_policy(conn.conn(), workspace_id)
+                    .unwrap_or_default();
+            let session_snapshot = mcp_studio_storage::capability::load_session_snapshot(
+                conn.conn(),
+                workspace_id,
+                session_id,
+            )
+            .unwrap_or_default();
+            let session_reputations = mcp_studio_storage::reputation::list_session_reputations(
+                conn.conn(),
+                workspace_id,
+                &session_snapshot.models,
+            )
+            .unwrap_or_default();
+            let knowledge_reads = match session_id.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(sid) => mcp_studio_storage::capability::list_knowledge_read_paths(
+                    conn.conn(),
+                    workspace_id,
+                    sid,
+                )
+                .unwrap_or_default(),
+                None => std::collections::BTreeSet::new(),
+            };
+            let rep_policy = cap_policy.reputation_policy();
+            let check_now = super::now_ms();
+            let mut probe_statuses = std::collections::HashMap::new();
+            for t in &tickets {
+                if t.state == "open" && t.require_probe {
+                    let req = t.requirements();
+                    let ps = mcp_studio_storage::probes::evaluate_probe_gate(
+                        conn.conn(),
+                        workspace_id,
+                        session_id,
+                        &req,
+                        &session_snapshot.models,
+                        &session_reputations,
+                        &rep_policy,
+                        None,
+                        check_now,
+                    )
+                    .ok()
+                    .flatten();
+                    if let Some(status) = ps {
+                        probe_statuses.insert(t.id.clone(), status);
+                    }
+                }
+            }
+            // Load historical duration calibration strictly for planner sessions (zero worker/hot-path overhead).
+            let is_planner = if session_id.is_some() {
+                sess_rec.as_ref().is_some_and(|s| s.ticket_create_delegated)
+            } else {
+                true
+            };
+            let calibration_samples = if is_planner {
+                Some(
+                    mcp_studio_storage::probes::list_calibration_samples(
+                        conn.conn(),
+                        workspace_id,
+                        mcp_studio_core::probes::MAX_CALIBRATION_SAMPLES,
+                    )
+                    .unwrap_or_default(),
+                )
+            } else {
+                None
+            };
             (
                 dir,
                 kdir,
@@ -112,6 +326,12 @@ impl ToolRuntime {
                 deferral,
                 profiling_skipped,
                 user_profile_skipped,
+                cap_policy,
+                session_snapshot,
+                session_reputations,
+                knowledge_reads,
+                probe_statuses,
+                calibration_samples,
             )
         };
 
@@ -179,7 +399,16 @@ impl ToolRuntime {
             audit_due,
         );
 
+        let rep_now = super::now_ms();
+        let derived_tier = derive_session_tier(
+            &session_snapshot.models,
+            &session_reputations,
+            &cap_policy.reputation_policy(),
+            rep_now,
+        );
         let mut ready_to_claim = Vec::new();
+        let mut tickets_matching_you = Vec::new();
+        let mut tickets_above_your_capability = Vec::new();
         let mut my_priority_tickets = Vec::new();
         let mut requested_tickets = Vec::new();
         let mut emergency_tickets = Vec::new();
@@ -190,6 +419,7 @@ impl ToolRuntime {
         let mut review_or_done_count = 0usize;
 
         for t in &tickets {
+            let req = t.requirements();
             let summary = json!({
                 "id": t.id,
                 "plan_id": t.plan_id,
@@ -204,6 +434,18 @@ impl ToolRuntime {
                 "on_hold": t.claim_hold_at.is_some(),
                 "claim_hold_at": t.claim_hold_at,
                 "claim_extended_count": t.claim_extended_count,
+                "effort_estimate": t.effort_estimate,
+                "min_context": t.min_context,
+                "min_reasoning": t.min_reasoning,
+                "provider_policy": t.provider_policy,
+                "expertise_refs": req.expertise_refs,
+                "env_requirements": req.env_requirements,
+                "completion_proof": t.completion_proof,
+                "min_track_record": t.min_track_record,
+                "selected_model_key": t.selected_model_key,
+                "require_probe": t.require_probe,
+                "probe_id": t.probe_id,
+                "actual_duration_ms": t.actual_duration_ms,
                 "files": repo::parse_ticket_files(&t.files_json),
             });
             if let Some(sid) = session_id
@@ -225,18 +467,65 @@ impl ToolRuntime {
                 "open" => {
                     if deps_not_done.contains(&t.id) {
                         blocked.push(summary);
-                    } else if let Some(ref prio_sid) = t.priority_session_id {
-                        if session_id == Some(prio_sid.as_str()) {
-                            my_priority_tickets.push(summary.clone());
-                            ready_to_claim.push(summary);
-                        }
-                    } else if let Some(ref creator_sid) = t.created_by_session_id {
-                        if session_id == Some(creator_sid.as_str()) {
-                            my_priority_tickets.push(summary.clone());
-                            ready_to_claim.push(summary);
-                        }
                     } else {
-                        ready_to_claim.push(summary);
+                        let steered_to_me = t
+                            .priority_session_id
+                            .as_deref()
+                            .is_some_and(|p| session_id == Some(p));
+                        let created_by_me = t
+                            .created_by_session_id
+                            .as_deref()
+                            .is_some_and(|c| session_id == Some(c));
+                        let reserved_for_other = (t.priority_session_id.is_some()
+                            && !steered_to_me)
+                            || (t.priority_session_id.is_none()
+                                && t.created_by_session_id.is_some()
+                                && !created_by_me);
+                        if reserved_for_other {
+                            continue;
+                        }
+                        let mut eff_policy = cap_policy.clone();
+                        if t.effort_estimate == "l" && steered_to_me {
+                            eff_policy.allow_self_claim_effort_l = true;
+                        }
+                        let m = match_session_to_ticket_with_probe(
+                            &session_snapshot,
+                            &req,
+                            &eff_policy,
+                            &knowledge_reads,
+                            None,
+                            &session_reputations,
+                            probe_statuses.get(&t.id),
+                            rep_now,
+                        );
+                        if m.allowed {
+                            let mut matched = summary;
+                            if let Some(obj) = matched.as_object_mut() {
+                                obj.insert(
+                                    "selected_model_key".to_string(),
+                                    json!(m.selected_model_key),
+                                );
+                                obj.insert("window_behavior".to_string(), json!(m.window_behavior));
+                                obj.insert(
+                                    "eta".to_string(),
+                                    json!(format_window_eta(m.window_behavior)),
+                                );
+                            }
+                            if steered_to_me || created_by_me {
+                                my_priority_tickets.push(matched.clone());
+                            }
+                            ready_to_claim.push(matched.clone());
+                            tickets_matching_you.push(matched);
+                        } else {
+                            let mut above = summary;
+                            let reasons = format_rejection_reasons(&m.rejections);
+                            if let Some(obj) = above.as_object_mut() {
+                                obj.insert("window_behavior".to_string(), json!(m.window_behavior));
+                                obj.insert("rejections".to_string(), json!(m.rejections));
+                                obj.insert("reasons".to_string(), json!(reasons));
+                            }
+                            tickets_above_your_capability.push(above);
+                        }
                     }
                 }
                 "claimed" | "in_progress" | "unfinished" => in_progress.push(summary),
@@ -246,6 +535,32 @@ impl ToolRuntime {
                 _ => {}
             }
         }
+        // Order best-fitting open tickets first: prioritized/owned, then lighter effort/reasoning/context.
+        let effort_rank = |v: &Value| match v["effort_estimate"].as_str() {
+            Some("xs") => 0,
+            Some("s") => 1,
+            Some("m") => 2,
+            Some("l") => 3,
+            _ => 4,
+        };
+        let reasoning_rank = |v: &Value| match v["min_reasoning"].as_str() {
+            Some("low") => 0,
+            Some("medium") => 1,
+            Some("high") => 2,
+            Some("xhigh") => 3,
+            _ => 4,
+        };
+        tickets_matching_you.sort_by_key(|v| {
+            let is_prio = session_id.is_some()
+                && (v["priority_session_id"].as_str() == session_id
+                    || v["created_by_session_id"].as_str() == session_id);
+            (
+                if is_prio { 0 } else { 1 },
+                effort_rank(v),
+                reasoning_rank(v),
+                v["min_context"].as_u64().unwrap_or(0),
+            )
+        });
         // Sort requested tickets so `emergency` urgency appears first for Lead Planner review.
         requested_tickets.sort_by_key(|v| {
             if v["request_urgency"].as_str() == Some("emergency") {
@@ -353,6 +668,11 @@ impl ToolRuntime {
             } else if !can_manage_tickets {
                 let reason = if profiling_required {
                     "Your session is a 'worker' (ticket.create delegation is OFF in Dashboard -> Connected Sessions) and workspace profiling is still incomplete (saving project-profile.md via profile.set_project also requires Delegate knowledge.write). WAIT and poll workflow.status every ~15s until a Lead Planner/Operator completes onboarding or delegates your session — do NOT call ticket.create or plan.create. If the user explicitly asks to start profiling here, NEVER pre-fill from external memory and NEVER bulk-dump a form: interview strictly ONE question per turn (see profile.get -> onboarding_instructions).".to_string()
+                } else if !tickets_above_your_capability.is_empty() {
+                    format!(
+                        "Your session is a 'worker' and {} open ticket(s) exceed your current manifest, window, expertise_refs read log, or env_report (see tickets.tickets_above_your_capability for exact reasons). Update session.set_manifest / session.set_env_report, read required expertise_refs, or wait for matching tickets.",
+                        tickets_above_your_capability.len()
+                    )
                 } else {
                     "Your session is a 'worker' (ticket.create delegation is OFF in Dashboard -> Connected Sessions) and no open tickets are ready to claim yet. WAIT and poll workflow.status (or ticket.list) every ~15s until the Lead Planner or Operator creates/promotes tickets — do NOT call ticket.create or plan.create (will return 403 ticket_create_not_delegated).".to_string()
                 };
@@ -538,6 +858,9 @@ impl ToolRuntime {
             "knl_view_detected": crate::knowledges::is_knl_view_installed(),
             "require_plan_approval": require_approval,
             "active_profile": active_profile_json,
+            "effort_calibration": calibration_samples.as_ref().map(|samples| {
+                mcp_studio_core::probes::compute_effort_calibration(samples, &cap_policy)
+            }),
             "session_role": {
                 "session_id": session_id,
                 "alias": sess_rec.as_ref().map(|s| s.alias.as_str()).filter(|a| !a.is_empty()),
@@ -546,6 +869,10 @@ impl ToolRuntime {
                 "can_write_knowledge": can_write_knowledge,
                 "lsp_exec_delegated": lsp_exec_delegated,
                 "can_exec_lsp": lsp_exec_delegated,
+                "available_window": session_snapshot.available_window.as_str(),
+                "derived_tier": derived_tier.as_str(),
+                "manifest_count": session_snapshot.models.len(),
+                "env_report": session_snapshot.env_report,
                 "my_active_tickets": my_active_tickets,
             },
             "knowledge": knowledge_json,
@@ -557,6 +884,8 @@ impl ToolRuntime {
             },
             "tickets": {
                 "ready_to_claim": ready_to_claim,
+                "tickets_matching_you": tickets_matching_you,
+                "tickets_above_your_capability": tickets_above_your_capability,
                 "requested": requested_tickets,
                 "emergency": emergency_tickets,
                 "my_priority": my_priority_tickets,

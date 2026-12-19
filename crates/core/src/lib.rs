@@ -4,15 +4,19 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod capability;
 pub mod commands;
 pub mod cors;
+pub mod disputes;
 pub mod editor;
 pub mod jobs;
 pub mod plans;
 pub mod policy;
+pub mod probes;
 pub mod profile;
 pub mod proxy;
 pub mod queue;
+pub mod reputation;
 pub mod resources;
 pub mod sessions;
 pub mod tickets;

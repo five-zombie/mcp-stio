@@ -78,7 +78,7 @@ pub fn required_scope(tool: &str) -> &'static str {
     match tool {
         "workflow.status" | "plan.list" | "plan.read" | "plan.validate" | "ticket.list"
         | "ticket.read" | "ticket.check" | "ticket.notices" | "ticket.history"
-        | "ticket.request" => "tickets:read",
+        | "ticket.request" | "dispute.list" | "dispute.open" | "dispute.vote" => "tickets:read",
         "job.status"
         | "job.log"
         | "job.wait"
@@ -86,6 +86,9 @@ pub fn required_scope(tool: &str) -> &'static str {
         | "cmd.list"
         | "cmd.status"
         | "session.alias"
+        | "session.set_manifest"
+        | "session.set_env_report"
+        | "session.reputation"
         | "file.read"
         | "file.list"
         | "code.grep"
@@ -99,7 +102,7 @@ pub fn required_scope(tool: &str) -> &'static str {
         | "profile.skip"
         | "profile.mark_audit_done"
         | "profile.defer_audit" => "tools:read",
-        "job.start" | "job.cancel" | "cmd.exec" | "cmd.kill" => "tools:job",
+        "job.start" | "job.cancel" | "cmd.exec" | "cmd.kill" | "session.run_probe" => "tools:job",
         "buffer.open"
         | "buffer.patch"
         | "buffer.preview"

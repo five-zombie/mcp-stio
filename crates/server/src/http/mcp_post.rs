@@ -1128,10 +1128,123 @@ pub(super) async fn mcp_post_for(
                             trip_payload,
                         );
                     }
+                    if let Err(ref f) = res
+                        && f.code == "capability_rejected"
+                        && called_name.as_deref() == Some("ticket.claim")
+                    {
+                        let rej_payload = serde_json::json!({
+                            "event": "claim.rejected",
+                            "workspace_id": principal.workspace_id,
+                            "session_id": effective_session_id,
+                            "agent_id": agent_id,
+                            "ticket_id": params.get("arguments").and_then(|a| a.get("ticket_id")),
+                            "code": f.code,
+                            "rejections": f.data.as_ref().and_then(|d| d.get("rejections")),
+                            "window_behavior": f.data.as_ref().and_then(|d| d.get("window_behavior")),
+                        })
+                        .to_string();
+                        state.control.publish_event("claim.rejected", rej_payload);
+                    }
                     if let Ok(ref val) = res
                         && let Some(name) = called_name.as_deref()
                     {
                         match name {
+                            "dispute.open" => {
+                                let ev_payload = serde_json::json!({
+                                    "event": "dispute.opened",
+                                    "workspace_id": principal.workspace_id,
+                                    "dispute_id": val.get("dispute_id"),
+                                    "ticket_id": val.get("ticket_id"),
+                                    "state": val.get("state"),
+                                    "tool": name,
+                                })
+                                .to_string();
+                                state
+                                    .control
+                                    .publish_event("dispute.opened", ev_payload.clone());
+                                state
+                                    .control
+                                    .publish_event("ticket.updated", ev_payload.clone());
+                                crate::observability::dispatch_webhooks_for_event(
+                                    &state,
+                                    Some(&principal.workspace_id),
+                                    "dispute.opened",
+                                    ev_payload,
+                                );
+                            }
+                            "dispute.vote" => {
+                                let st = val.get("state").and_then(|v| v.as_str()).unwrap_or("");
+                                let voted_payload = serde_json::json!({
+                                    "event": "dispute.voted",
+                                    "workspace_id": principal.workspace_id,
+                                    "dispute_id": val.get("dispute_id"),
+                                    "ticket_id": val.get("ticket_id"),
+                                    "state": st,
+                                    "tally": val.get("tally"),
+                                    "tool": name,
+                                })
+                                .to_string();
+                                state.control.publish_event("dispute.voted", voted_payload);
+                                if st == "resolved" || st == "escalated" {
+                                    let ev_name = if st == "escalated" {
+                                        "dispute.escalated"
+                                    } else {
+                                        "dispute.resolved"
+                                    };
+                                    let out_payload = serde_json::json!({
+                                        "event": ev_name,
+                                        "workspace_id": principal.workspace_id,
+                                        "dispute_id": val.get("dispute_id"),
+                                        "ticket_id": val.get("ticket_id"),
+                                        "state": st,
+                                        "resolution": val.get("resolution"),
+                                        "final": val.get("final"),
+                                        "tally": val.get("tally"),
+                                        "tool": name,
+                                    })
+                                    .to_string();
+                                    state.control.publish_event(ev_name, out_payload.clone());
+                                    state
+                                        .control
+                                        .publish_event("ticket.updated", out_payload.clone());
+                                    crate::observability::dispatch_webhooks_for_event(
+                                        &state,
+                                        Some(&principal.workspace_id),
+                                        ev_name,
+                                        out_payload,
+                                    );
+                                }
+                            }
+                            "dispute.resolve" | "dispute.disagree_and_commit" => {
+                                let st = val.get("state").and_then(|v| v.as_str()).unwrap_or("");
+                                let ev_name = if st == "escalated" {
+                                    "dispute.escalated"
+                                } else {
+                                    "dispute.resolved"
+                                };
+                                let ev_payload = serde_json::json!({
+                                    "event": ev_name,
+                                    "workspace_id": principal.workspace_id,
+                                    "dispute_id": val.get("dispute_id"),
+                                    "ticket_id": val.get("ticket_id"),
+                                    "state": st,
+                                    "resolution": val.get("resolution"),
+                                    "final": val.get("final"),
+                                    "tally": val.get("tally"),
+                                    "tool": name,
+                                })
+                                .to_string();
+                                state.control.publish_event(ev_name, ev_payload.clone());
+                                state
+                                    .control
+                                    .publish_event("ticket.updated", ev_payload.clone());
+                                crate::observability::dispatch_webhooks_for_event(
+                                    &state,
+                                    Some(&principal.workspace_id),
+                                    ev_name,
+                                    ev_payload,
+                                );
+                            }
                             "ticket.request" => {
                                 let ev_payload = serde_json::json!({
                                     "workspace_id": principal.workspace_id,

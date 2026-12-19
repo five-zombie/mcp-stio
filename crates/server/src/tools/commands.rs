@@ -114,6 +114,171 @@ impl ToolRuntime {
         }
     }
 
+    /// Execute a Dashboard-registered bounded capability probe (`session.run_probe`, F40 / RFC #4).
+    /// Agents may only reference registered `probe_id` / `probe_key` entries; raw commands are never accepted.
+    pub(super) async fn handle_session_run_probe(
+        &self,
+        workspace_id: &str,
+        agent_id: &str,
+        session_id: Option<&str>,
+        args: &Value,
+    ) -> Result<Value, ToolFailure> {
+        let sid = session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ToolFailure::new(
+                    "session_required",
+                    "an active MCP session or body session-id is required to run a capability probe",
+                )
+            })?;
+        let probe_id_arg = args
+            .get("probe_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let probe_key_arg = args
+            .get("probe_key")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if probe_id_arg.is_none() && probe_key_arg.is_none() {
+            return Err(ToolFailure::new(
+                "invalid_params",
+                "probe_id or probe_key is required",
+            ));
+        }
+        let model_entry_key = args
+            .get("model_entry_key")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+
+        let (ws_dir, probe, cmd) = {
+            let conn = mcp_studio_core::lock(&self.db);
+            let ws = ws_repo::get(conn.conn(), workspace_id)
+                .map_err(|e| ToolFailure::new("db_error", e.to_string()))?
+                .ok_or_else(|| ToolFailure::new("not_found", "workspace not found"))?;
+            let probe = if let Some(pid) = probe_id_arg {
+                mcp_studio_storage::probes::get_probe(conn.conn(), workspace_id, pid)
+            } else {
+                let pkey = probe_key_arg.unwrap_or("");
+                mcp_studio_storage::probes::get_probe_by_key(conn.conn(), workspace_id, pkey)
+            }
+            .map_err(|e| ToolFailure::new("db_error", e.to_string()))?
+            .ok_or_else(|| {
+                ToolFailure::new(
+                    "not_found",
+                    "capability probe is not registered in this workspace",
+                )
+            })?;
+            let cmd = cmd_repo::get_by_id(conn.conn(), workspace_id, &probe.command_id)
+                .map_err(|e| ToolFailure::new("db_error", e.to_string()))?
+                .ok_or_else(|| {
+                    ToolFailure::new(
+                        "not_found",
+                        "command bound to capability probe no longer exists",
+                    )
+                })?;
+            (ws.project_dir, probe, cmd)
+        };
+
+        if !probe.enabled {
+            return Err(ToolFailure::new(
+                "policy_denied",
+                format!("capability probe '{}' is disabled", probe.probe_key),
+            ));
+        }
+        if !cmd.enabled {
+            return Err(ToolFailure::new(
+                "policy_denied",
+                format!("command alias '{}' bound to probe is disabled", cmd.alias),
+            ));
+        }
+
+        let cwd = crate::commands_api::resolve_command_cwd(
+            &ws_dir,
+            &cmd.cwd_rel,
+            &self.trusted_dir_projects,
+        )
+        .map_err(|msg| ToolFailure::new("invalid_config", msg))?;
+
+        let timeout_ms = cmd
+            .timeout_ms
+            .unwrap_or(mcp_studio_core::probes::DEFAULT_PROBE_TIMEOUT_MS as i64)
+            .clamp(1_000, mcp_studio_storage::commands::MAX_COMMAND_TIMEOUT_MS);
+        let wait_ms = args
+            .get("wait_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(mcp_studio_core::probes::DEFAULT_PROBE_TIMEOUT_MS)
+            .clamp(
+                mcp_studio_core::commands::MIN_CMD_WAIT_MS,
+                timeout_ms as u64,
+            );
+
+        self.commands
+            .start(StartWorkspaceCommandReq {
+                workspace_id: workspace_id.to_string(),
+                alias: cmd.alias.clone(),
+                command: cmd.command.clone(),
+                cwd,
+                is_service: false,
+                timeout_ms: Some(timeout_ms),
+                trigger: format!("probe:{sid}"),
+                restart_if_running: true,
+            })
+            .await
+            .map_err(map_cmd_exec_err)?;
+
+        let snap = self.commands.wait(workspace_id, &cmd.alias, wait_ms).await;
+        let passed = snap.status == CommandRunStatus::Succeeded && snap.exit_code == Some(0);
+        let ran_at = snap.finished_at_ms.unwrap_or_else(super::now_ms);
+        let raw_output = if let Some(ref err) = snap.error
+            && snap.output_tail.is_empty()
+        {
+            err.clone()
+        } else {
+            snap.output_tail.clone()
+        };
+
+        let result = {
+            let conn = mcp_studio_core::lock(&self.db);
+            mcp_studio_storage::probes::record_probe_result(
+                conn.conn(),
+                workspace_id,
+                &probe,
+                sid,
+                model_entry_key.as_deref(),
+                snap.exit_code,
+                passed,
+                snap.elapsed_ms as i64,
+                &raw_output,
+                ran_at,
+                Some(agent_id),
+            )
+            .map_err(|e| ToolFailure::new("db_error", e.to_string()))?
+        };
+
+        Ok(json!({
+            "result_id": result.id,
+            "probe_id": probe.id,
+            "probe_key": probe.probe_key,
+            "alias": cmd.alias,
+            "session_id": sid,
+            "model_entry_key": result.model_entry_key,
+            "status": snap.status.as_str(),
+            "exit_code": result.exit_code,
+            "passed": result.passed,
+            "elapsed_ms": result.elapsed_ms,
+            "output_sha256": result.output_sha256,
+            "output_tail": result.output_tail,
+            "ran_at": result.ran_at,
+            "expires_at": result.expires_at,
+            "error": snap.error,
+        }))
+    }
+
     pub(super) fn handle_cmd_list(&self, workspace_id: &str) -> Result<Value, ToolFailure> {
         let cmds = {
             let conn = mcp_studio_core::lock(&self.db);

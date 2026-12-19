@@ -9,6 +9,12 @@
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::db::DbError;
+use mcp_studio_core::capability::{
+    ClaimRejectionReason, ClaimWindowBehavior, DEFAULT_M_MAX_CLAIM_EXTENDS, DerivedModelTier,
+    EffortEstimate, ProviderPolicy, ReasoningEffort, TicketRequirements,
+    match_session_to_ticket_with_probe,
+};
+use mcp_studio_core::reputation::ReputationOutcome;
 use mcp_studio_core::tickets::{
     Actor, CLAIM_HOLD_GRACE_MS, CurrentContract, EMERGENCY_REVIEW_WINDOW_MS, FileTarget,
     MAX_ACTIVE_EMERGENCY_PER_SESSION, MAX_CLAIM_EXTEND_COUNT, MAX_CLAIM_EXTEND_MS,
@@ -73,8 +79,50 @@ pub struct Ticket {
     pub contract_mutations: i64,
     pub plan_frozen: bool,
     pub plan_frozen_reason: String,
+    pub effort_estimate: String,
+    pub min_context: u64,
+    pub min_reasoning: String,
+    pub provider_policy: String,
+    pub expertise_refs_json: String,
+    pub env_requirements_json: String,
+    pub completion_proof: String,
+    pub min_track_record: f64,
+    pub selected_model_key: Option<String>,
+    pub require_probe: bool,
+    pub probe_id: Option<String>,
+    pub active_dispute_id: Option<String>,
+    pub claimed_at: Option<i64>,
+    pub completed_at: Option<i64>,
+    pub actual_duration_ms: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+impl Ticket {
+    /// Converts stored SQLite requirement columns into the canonical domain struct.
+    pub fn requirements(&self) -> TicketRequirements {
+        TicketRequirements {
+            effort_estimate: EffortEstimate::parse(&self.effort_estimate).unwrap_or_default(),
+            min_context: self.min_context,
+            min_reasoning: ReasoningEffort::parse(&self.min_reasoning).unwrap_or_default(),
+            provider_policy: ProviderPolicy::parse(&self.provider_policy).unwrap_or_default(),
+            expertise_refs: serde_json::from_str(&self.expertise_refs_json).unwrap_or_default(),
+            env_requirements: serde_json::from_str(&self.env_requirements_json).unwrap_or_default(),
+            completion_proof: self.completion_proof.clone(),
+            min_track_record: self.min_track_record,
+            require_probe: self.require_probe,
+            probe_id: self.probe_id.clone(),
+        }
+    }
+}
+
+/// Successful claim outcome including selected model entry and effective window behavior (F37).
+#[derive(Debug, Clone)]
+pub struct ClaimOutcome {
+    pub ticket: Ticket,
+    pub selected_model_key: Option<String>,
+    pub window_behavior: ClaimWindowBehavior,
+    pub derived_tier: DerivedModelTier,
 }
 
 #[derive(Debug, Clone)]
@@ -163,6 +211,11 @@ pub enum TicketError {
     DuplicateNotApplied {
         reason: String,
     },
+    CapabilityRejected {
+        message: String,
+        rejections: Vec<ClaimRejectionReason>,
+        window_behavior: ClaimWindowBehavior,
+    },
 }
 
 impl std::fmt::Display for TicketError {
@@ -213,6 +266,7 @@ impl std::fmt::Display for TicketError {
             TicketError::DuplicateNotApplied { reason } => {
                 write!(f, "cannot close request as duplicate_resolved: {reason}")
             }
+            TicketError::CapabilityRejected { message, .. } => write!(f, "{message}"),
         }
     }
 }
@@ -317,6 +371,35 @@ pub fn create_ticket_with_manifest(
 }
 
 #[allow(clippy::too_many_arguments)] // maps 1:1 to SQL columns / audit fields; struct adds boilerplate
+pub fn create_ticket_with_manifest_and_requirements(
+    conn: &Connection,
+    ws: &str,
+    title: &str,
+    description: &str,
+    ticket_type: Option<TicketCategory>,
+    files_json: &str,
+    knowledge_refs_json: &str,
+    requirements: &TicketRequirements,
+    expires_at: Option<i64>,
+    now: i64,
+) -> Result<Ticket, TicketError> {
+    create_ticket_for_plan_with_requirements(
+        conn,
+        ws,
+        None,
+        "",
+        title,
+        description,
+        ticket_type,
+        files_json,
+        knowledge_refs_json,
+        requirements,
+        expires_at,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)] // maps 1:1 to SQL columns / audit fields; struct adds boilerplate
 pub fn create_ticket_for_plan(
     conn: &Connection,
     ws: &str,
@@ -330,12 +413,49 @@ pub fn create_ticket_for_plan(
     expires_at: Option<i64>,
     now: i64,
 ) -> Result<Ticket, TicketError> {
+    create_ticket_for_plan_with_requirements(
+        conn,
+        ws,
+        plan_id,
+        milestone,
+        title,
+        description,
+        ticket_type,
+        files_json,
+        knowledge_refs_json,
+        &TicketRequirements::default(),
+        expires_at,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)] // maps 1:1 to SQL columns / audit fields; struct adds boilerplate
+pub fn create_ticket_for_plan_with_requirements(
+    conn: &Connection,
+    ws: &str,
+    plan_id: Option<&str>,
+    milestone: &str,
+    title: &str,
+    description: &str,
+    ticket_type: Option<TicketCategory>,
+    files_json: &str,
+    knowledge_refs_json: &str,
+    requirements: &TicketRequirements,
+    expires_at: Option<i64>,
+    now: i64,
+) -> Result<Ticket, TicketError> {
+    let req = requirements.normalized().map_err(TicketError::Duplicate)?;
+    let exp_refs_json = serde_json::to_string(&req.expertise_refs).unwrap_or_else(|_| "[]".into());
+    let env_reqs_json =
+        serde_json::to_string(&req.env_requirements).unwrap_or_else(|_| "[]".into());
     let id = new_id("t");
     let type_str = ticket_type.map(|t| t.as_str());
     conn.execute(
         "INSERT INTO tickets (id, workspace_id, plan_id, milestone, title, description, ticket_type, state, pending_reason,
-             files_json, knowledge_refs_json, expires_at, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'open', '', ?8, ?9, ?10, ?11, ?11)",
+             files_json, knowledge_refs_json, effort_estimate, min_context, min_reasoning, provider_policy,
+             expertise_refs_json, env_requirements_json, completion_proof, min_track_record, require_probe, probe_id,
+             expires_at, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'open', '', ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?21)",
         params![
             id,
             ws,
@@ -346,6 +466,16 @@ pub fn create_ticket_for_plan(
             type_str,
             files_json,
             knowledge_refs_json,
+            req.effort_estimate.as_str(),
+            req.min_context as i64,
+            req.min_reasoning.as_str(),
+            req.provider_policy.as_str(),
+            exp_refs_json,
+            env_reqs_json,
+            req.completion_proof,
+            req.min_track_record,
+            i64::from(req.require_probe),
+            req.probe_id,
             expires_at,
             now
         ],
@@ -360,13 +490,18 @@ pub fn create_ticket_for_plan(
         Some("ticket"),
         Some(&id),
         &format!(
-            r#"{{"title":{},"ticket_type":{},"files":{},"knowledge_refs":{}}}"#,
+            r#"{{"title":{},"ticket_type":{},"files":{},"knowledge_refs":{},"effort_estimate":{},"min_context":{},"min_reasoning":{},"provider_policy":{},"min_track_record":{}}}"#,
             serde_json_string(title),
             type_str
                 .map(serde_json_string)
                 .unwrap_or_else(|| "null".into()),
             files_json,
-            knowledge_refs_json
+            knowledge_refs_json,
+            serde_json_string(req.effort_estimate.as_str()),
+            req.min_context,
+            serde_json_string(req.min_reasoning.as_str()),
+            serde_json_string(req.provider_policy.as_str()),
+            req.min_track_record,
         ),
         now,
     )?;
@@ -398,7 +533,12 @@ pub fn get_ticket(conn: &Connection, ws: &str, id: &str) -> Result<Option<Ticket
                 mcp_session_id, created_by_session_id, request_urgency, request_reason, request_evidence,
                 blocked_ticket_id, emergency_at, escalation_paused_remaining_ms, files_json, knowledge_refs_json,
                 claim_expires_at, claim_hold_at, claim_extended_count, claim_paused_at, priority_session_id, expires_at,
-                plan_version, contract_mutations, plan_frozen, plan_frozen_reason, created_at, updated_at
+                plan_version, contract_mutations, plan_frozen, plan_frozen_reason,
+                effort_estimate, min_context, min_reasoning, provider_policy,
+                expertise_refs_json, env_requirements_json, completion_proof,
+                min_track_record, selected_model_key, require_probe, probe_id, active_dispute_id,
+                claimed_at, completed_at, actual_duration_ms,
+                created_at, updated_at
          FROM tickets WHERE workspace_id = ?1 AND id = ?2",
         params![ws, id],
         row_to_ticket,
@@ -439,8 +579,23 @@ fn row_to_ticket(row: &rusqlite::Row) -> rusqlite::Result<Ticket> {
         contract_mutations: row.get(27)?,
         plan_frozen: row.get::<_, i64>(28)? != 0,
         plan_frozen_reason: row.get(29)?,
-        created_at: row.get(30)?,
-        updated_at: row.get(31)?,
+        effort_estimate: row.get(30)?,
+        min_context: row.get::<_, i64>(31)?.max(0) as u64,
+        min_reasoning: row.get(32)?,
+        provider_policy: row.get(33)?,
+        expertise_refs_json: row.get(34)?,
+        env_requirements_json: row.get(35)?,
+        completion_proof: row.get(36)?,
+        min_track_record: row.get::<_, f64>(37)?.clamp(0.0, 1.0),
+        selected_model_key: row.get(38)?,
+        require_probe: row.get::<_, i64>(39)? != 0,
+        probe_id: row.get(40)?,
+        active_dispute_id: row.get(41)?,
+        claimed_at: row.get(42)?,
+        completed_at: row.get(43)?,
+        actual_duration_ms: row.get(44)?,
+        created_at: row.get(45)?,
+        updated_at: row.get(46)?,
     })
 }
 
@@ -455,7 +610,12 @@ pub fn list_tickets(
                     mcp_session_id, created_by_session_id, request_urgency, request_reason, request_evidence,
                     blocked_ticket_id, emergency_at, escalation_paused_remaining_ms, files_json, knowledge_refs_json,
                     claim_expires_at, claim_hold_at, claim_extended_count, claim_paused_at, priority_session_id, expires_at,
-                    plan_version, contract_mutations, plan_frozen, plan_frozen_reason, created_at, updated_at
+                    plan_version, contract_mutations, plan_frozen, plan_frozen_reason,
+                    effort_estimate, min_context, min_reasoning, provider_policy,
+                    expertise_refs_json, env_requirements_json, completion_proof,
+                    min_track_record, selected_model_key, require_probe, probe_id, active_dispute_id,
+                    claimed_at, completed_at, actual_duration_ms,
+                    created_at, updated_at
              FROM tickets WHERE workspace_id = ?1 AND (?2 IS NULL OR state = ?2)
              ORDER BY created_at DESC LIMIT 500",
         )
@@ -617,6 +777,14 @@ fn transition_inner(
     now: i64,
 ) -> Result<Ticket, TicketError> {
     let t = get_ticket(conn, ws, ticket_id)?.ok_or(TicketError::NotFound)?;
+    if let Some(ref did) = t.active_dispute_id
+        && actor != Actor::System
+        && to != TicketState::Cancelled
+    {
+        return Err(TicketError::Frozen(format!(
+            "ticket '{ticket_id}' is frozen by active dispute '{did}'"
+        )));
+    }
     let from = TicketState::parse(&t.state).ok_or(TicketError::NotFound)?;
     if !can_transition(from, to, actor) {
         return Err(TicketError::InvalidTransition {
@@ -667,6 +835,32 @@ fn transition_inner(
     } else {
         t.escalation_paused_remaining_ms
     };
+    // Preserve `selected_model_key` on Review/Done so post-commit provenance reverts stay attributed (F38).
+    let next_selected_model_key = if matches!(
+        to,
+        TicketState::Open | TicketState::Pending | TicketState::Cancelled
+    ) {
+        None
+    } else {
+        t.selected_model_key.clone()
+    };
+    // Record completion duration for effort auto-calibration (F40).
+    let (next_claimed_at, next_completed_at, next_actual_duration_ms) =
+        if to == TicketState::Done && from != TicketState::Done {
+            (
+                t.claimed_at,
+                Some(now),
+                t.claimed_at
+                    .map(|started| now.saturating_sub(started).max(0)),
+            )
+        } else if matches!(
+            to,
+            TicketState::Open | TicketState::Pending | TicketState::Cancelled
+        ) {
+            (None, None, None)
+        } else {
+            (t.claimed_at, t.completed_at, t.actual_duration_ms)
+        };
     conn.execute(
         "UPDATE tickets
             SET state = ?1,
@@ -679,8 +873,12 @@ fn transition_inner(
                 claim_paused_at = ?8,
                 emergency_at = ?9,
                 escalation_paused_remaining_ms = ?10,
-                updated_at = ?11
-          WHERE workspace_id = ?12 AND id = ?13",
+                selected_model_key = ?11,
+                claimed_at = ?12,
+                completed_at = ?13,
+                actual_duration_ms = ?14,
+                updated_at = ?15
+          WHERE workspace_id = ?16 AND id = ?17",
         params![
             to.as_str(),
             pending_reason,
@@ -692,6 +890,10 @@ fn transition_inner(
             next_claim_paused,
             next_emergency_at,
             next_escalation_paused,
+            next_selected_model_key,
+            next_claimed_at,
+            next_completed_at,
+            next_actual_duration_ms,
             now,
             ws,
             ticket_id
@@ -722,6 +924,30 @@ fn transition_inner(
         .to_string(),
         now,
     )?;
+    // F38: persist empirical reputation outcome atomically with review decisions.
+    if to == TicketState::Done && from != TicketState::Done {
+        crate::reputation::record_ticket_reputation_outcome(
+            conn,
+            ws,
+            ticket_id,
+            t.mcp_session_id.as_deref(),
+            t.selected_model_key.as_deref(),
+            ReputationOutcome::Completed,
+            now,
+        )
+        .map_err(|e| TicketError::Db(DbError::Sql(e.to_string())))?;
+    } else if from == TicketState::Review && to == TicketState::InProgress {
+        crate::reputation::record_ticket_reputation_outcome(
+            conn,
+            ws,
+            ticket_id,
+            t.mcp_session_id.as_deref(),
+            t.selected_model_key.as_deref(),
+            ReputationOutcome::Rejected,
+            now,
+        )
+        .map_err(|e| TicketError::Db(DbError::Sql(e.to_string())))?;
+    }
     if matches!(to, TicketState::Done | TicketState::Cancelled) {
         // D40: restore any paused `blocked_ticket_id` owned by the creator after bugfix completes or cancels.
         if let Some(ref blocked_id) = t.blocked_ticket_id {
@@ -840,6 +1066,7 @@ pub fn try_claim(
 }
 
 /// Atomic claim binding both `owner_agent` and `mcp_session_id` (D29 / T-9.9 / D40).
+/// Uses `lease_ms` directly as the claim lease while enforcing F37 capability matching.
 #[allow(clippy::too_many_arguments)] // maps 1:1 to claim parameters + session binding
 pub fn try_claim_with_session(
     conn: &Connection,
@@ -850,14 +1077,50 @@ pub fn try_claim_with_session(
     now: i64,
     lease_ms: i64,
 ) -> Result<Option<Ticket>, TicketError> {
+    try_claim_with_capability(
+        conn,
+        ws,
+        ticket_id,
+        agent_id,
+        mcp_session_id,
+        None,
+        now,
+        Some(lease_ms),
+    )
+    .map(|opt| opt.map(|o| o.ticket))
+}
+
+/// Atomic claim with F37 capability matching, optional `model_override`, and effort-to-window policy.
+///
+/// When `explicit_lease_ms` is `None`, the claim lease duration is derived from
+/// `workspace_capability_policy` and `ticket.effort_estimate` (`xs`=3m, `s`=30m, `m`/`l`=30m).
+/// On capability rejection, the transaction rolls back first and a `ticket.claim_rejected` audit
+/// entry is persisted outside the rolled-back transaction before returning `CapabilityRejected`.
+#[allow(clippy::too_many_arguments)] // maps 1:1 to claim parameters + capability policy inputs
+pub fn try_claim_with_capability(
+    conn: &Connection,
+    ws: &str,
+    ticket_id: &str,
+    agent_id: &str,
+    mcp_session_id: Option<&str>,
+    model_override: Option<&str>,
+    now: i64,
+    explicit_lease_ms: Option<i64>,
+) -> Result<Option<ClaimOutcome>, TicketError> {
     conn.execute_batch("BEGIN IMMEDIATE;")
         .map_err(|e| from_db(db_err(e)))?;
-    let result = (|| {
+    let mut rejected_audit_meta: Option<String> = None;
+    let result = (|| -> Result<Option<ClaimOutcome>, TicketError> {
         let t = get_ticket(conn, ws, ticket_id)?.ok_or(TicketError::NotFound)?;
         if t.state == "requested" || t.state == "under_review" {
             return Err(TicketError::RequestReviewPending {
                 emergency_at: t.emergency_at,
             });
+        }
+        if let Some(ref did) = t.active_dispute_id {
+            return Err(TicketError::Frozen(format!(
+                "ticket '{ticket_id}' is frozen by active dispute '{did}'"
+            )));
         }
         if !matches!(t.state.as_str(), "open" | "emergency" | "unfinished") {
             return Ok(None); // double claim: loses, not a false success
@@ -878,6 +1141,72 @@ pub fn try_claim_with_session(
             return Err(TicketError::CreatorOwnershipLocked(format!(
                 "ticket '{ticket_id}' is prioritized for session '{prio_sid}'"
             )));
+        }
+
+        // F37 capability matching against workspace policy, session manifest, profile, and read log.
+        let mut policy = crate::capability::get_workspace_policy(conn, ws)
+            .map_err(|e| TicketError::Db(DbError::Sql(e.to_string())))?;
+        let base_m_window_ms = policy.m_claim_window_ms;
+        // Planner-steered `effort = l` tickets bypass EffortPlannerAssignedOnly for the target session.
+        let planner_assigned_l = t.effort_estimate == "l"
+            && mcp_session_id.is_some()
+            && t.priority_session_id.as_deref() == mcp_session_id;
+        if planner_assigned_l {
+            policy.allow_self_claim_effort_l = true;
+        }
+        let session_snapshot = crate::capability::load_session_snapshot(conn, ws, mcp_session_id)
+            .map_err(|e| TicketError::Db(DbError::Sql(e.to_string())))?;
+        let knowledge_reads = match mcp_session_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(sid) => crate::capability::list_knowledge_read_paths(conn, ws, sid)
+                .map_err(|e| TicketError::Db(DbError::Sql(e.to_string())))?,
+            None => std::collections::BTreeSet::new(),
+        };
+        let reputations =
+            crate::reputation::list_session_reputations(conn, ws, &session_snapshot.models)
+                .map_err(|e| TicketError::Db(DbError::Sql(e.to_string())))?;
+        let req = t.requirements();
+        let probe_status = crate::probes::evaluate_probe_gate(
+            conn,
+            ws,
+            mcp_session_id,
+            &req,
+            &session_snapshot.models,
+            &reputations,
+            &policy.reputation_policy(),
+            model_override,
+            now,
+        )
+        .map_err(|e| TicketError::Db(DbError::Sql(e.to_string())))?;
+        let match_res = match_session_to_ticket_with_probe(
+            &session_snapshot,
+            &req,
+            &policy,
+            &knowledge_reads,
+            model_override,
+            &reputations,
+            probe_status.as_ref(),
+            now,
+        );
+        if !match_res.allowed {
+            let message = format!(
+                "ticket '{ticket_id}' claim rejected: session does not satisfy {} requirement(s)",
+                match_res.rejections.len()
+            );
+            rejected_audit_meta = Some(
+                serde_json::json!({
+                    "mcp_session_id": mcp_session_id,
+                    "effort_estimate": t.effort_estimate,
+                    "model_override": model_override,
+                    "window_behavior": match_res.window_behavior,
+                    "rejections": match_res.rejections,
+                })
+                .to_string(),
+            );
+            return Err(TicketError::CapabilityRejected {
+                message,
+                rejections: match_res.rejections,
+                window_behavior: match_res.window_behavior,
+            });
         }
 
         // dependency not finished → claim is blocked
@@ -944,13 +1273,29 @@ pub fn try_claim_with_session(
         // the entire claim transaction (fail-fast).
         acquire_manifest_locks(conn, ws, ticket_id, &t.files_json)?;
 
-        let lease_expiry = now.saturating_add(lease_ms.max(0));
+        let effective_lease_ms = explicit_lease_ms.unwrap_or(match match_res.window_behavior {
+            ClaimWindowBehavior::Fixed { window_ms }
+            | ClaimWindowBehavior::AutoExtend { window_ms }
+            | ClaimWindowBehavior::HoldAndPause { window_ms, .. } => window_ms,
+            ClaimWindowBehavior::PlannerAssignedOnly => base_m_window_ms,
+        });
+        let lease_expiry = now.saturating_add(effective_lease_ms.max(0));
         conn.execute(
             "UPDATE tickets SET state = 'claimed', owner_agent = ?1, mcp_session_id = ?2,
-                 claim_expires_at = ?3, claim_hold_at = NULL, claim_extended_count = 0,
-                 claim_paused_at = NULL, priority_session_id = NULL, updated_at = ?4
-             WHERE workspace_id = ?5 AND id = ?6 AND state IN ('open','emergency','unfinished')",
-            params![agent_id, mcp_session_id, lease_expiry, now, ws, ticket_id],
+                 selected_model_key = ?3,
+                 claim_expires_at = ?4, claim_hold_at = NULL, claim_extended_count = 0,
+                 claim_paused_at = NULL, claimed_at = ?5, completed_at = NULL,
+                 actual_duration_ms = NULL, priority_session_id = NULL, updated_at = ?5
+             WHERE workspace_id = ?6 AND id = ?7 AND state IN ('open','emergency','unfinished')",
+            params![
+                agent_id,
+                mcp_session_id,
+                match_res.selected_model_key,
+                lease_expiry,
+                now,
+                ws,
+                ticket_id
+            ],
         )
         .map_err(|e| from_db(db_err(e)))?;
         audit(
@@ -961,12 +1306,42 @@ pub fn try_claim_with_session(
             Some(ws),
             Some("ticket"),
             Some(ticket_id),
-            &serde_json::json!({ "mcp_session_id": mcp_session_id }).to_string(),
+            &serde_json::json!({
+                "mcp_session_id": mcp_session_id,
+                "effort_estimate": t.effort_estimate,
+                "selected_model_key": match_res.selected_model_key,
+                "model_override": model_override,
+                "derived_tier": match_res.derived_tier.as_str(),
+                "window_ms": effective_lease_ms,
+            })
+            .to_string(),
             now,
         )?;
-        get_ticket(conn, ws, ticket_id)
+        Ok(get_ticket(conn, ws, ticket_id)?.map(|ticket| ClaimOutcome {
+            ticket,
+            selected_model_key: match_res.selected_model_key,
+            window_behavior: match_res.window_behavior,
+            derived_tier: match_res.derived_tier,
+        }))
     })();
-    commit_or_rollback(conn, result)
+    let committed = commit_or_rollback(conn, result);
+    if let (Err(TicketError::CapabilityRejected { .. }), Some(meta)) =
+        (&committed, rejected_audit_meta)
+    {
+        // Persist audit evidence outside the rolled-back claim transaction so rejections stay observable.
+        audit(
+            conn,
+            "oauth",
+            Some(agent_id),
+            "ticket.claim_rejected",
+            Some(ws),
+            Some("ticket"),
+            Some(ticket_id),
+            &meta,
+            now,
+        )?;
+    }
+    committed
 }
 
 /// Extend a claim lease; false when the ticket is not owned by the agent or is no longer claimed.
@@ -1055,15 +1430,33 @@ pub fn extend_ticket_claim(
     extend_ms: i64,
     now: i64,
 ) -> Result<Ticket, TicketError> {
-    if extend_ms <= 0 || extend_ms > MAX_CLAIM_EXTEND_MS {
-        return Err(TicketError::Duplicate(format!(
-            "extend_ms must be in 1..={MAX_CLAIM_EXTEND_MS} ms (max 10 minutes)"
-        )));
-    }
     conn.execute_batch("BEGIN IMMEDIATE;")
         .map_err(|e| from_db(db_err(e)))?;
     let result = (|| {
         let t = get_ticket(conn, ws, ticket_id)?.ok_or(TicketError::NotFound)?;
+        let policy = crate::capability::get_workspace_policy(conn, ws)
+            .map_err(|e| TicketError::Db(DbError::Sql(e.to_string())))?;
+        let is_multi_session = matches!(t.effort_estimate.as_str(), "m" | "l");
+        let max_extend_count = if is_multi_session {
+            policy.m_max_claim_extends.max(0)
+        } else {
+            MAX_CLAIM_EXTEND_COUNT
+        };
+        let max_extend_ms = if is_multi_session {
+            MAX_CLAIM_EXTEND_MS.max(policy.m_claim_window_ms)
+        } else {
+            MAX_CLAIM_EXTEND_MS
+        };
+        if extend_ms <= 0 || extend_ms > max_extend_ms {
+            return Err(TicketError::Duplicate(format!(
+                "extend_ms must be in 1..={max_extend_ms} ms"
+            )));
+        }
+        if let Some(ref did) = t.active_dispute_id {
+            return Err(TicketError::Frozen(format!(
+                "ticket '{ticket_id}' is frozen by active dispute '{did}'"
+            )));
+        }
         if !matches!(t.state.as_str(), "claimed" | "in_progress" | "unfinished") {
             return Err(TicketError::InvalidTransition {
                 from: t.state,
@@ -1079,7 +1472,7 @@ pub fn extend_ticket_claim(
                 "ticket '{ticket_id}' is not owned by this session/agent"
             )));
         }
-        if !is_lead_override && t.claim_extended_count >= MAX_CLAIM_EXTEND_COUNT {
+        if !is_lead_override && t.claim_extended_count >= max_extend_count {
             return Err(TicketError::ClaimExtendExhausted);
         }
         let base = if t.claim_hold_at.is_some() {
@@ -1553,16 +1946,25 @@ pub fn janitor_run_with_events(
             {
                 let mut stmt = conn
                     .prepare(
-                        "SELECT workspace_id, id FROM tickets
-                         WHERE claim_expires_at IS NOT NULL AND claim_expires_at < ?1
-                           AND state IN ('claimed','in_progress')
-                           AND claim_paused_at IS NULL
-                           AND claim_hold_at IS NULL
-                           AND claim_extended_count = 0",
+                        "SELECT t.workspace_id, t.id
+                         FROM tickets t
+                         LEFT JOIN workspace_capability_policy p ON p.workspace_id = t.workspace_id
+                         WHERE t.claim_expires_at IS NOT NULL AND t.claim_expires_at < ?1
+                           AND t.state IN ('claimed','in_progress')
+                           AND t.claim_paused_at IS NULL
+                           AND t.claim_hold_at IS NULL
+                           AND t.active_dispute_id IS NULL
+                           AND (
+                               (t.effort_estimate IN ('m','l') AND t.claim_extended_count < COALESCE(p.m_max_claim_extends, ?2))
+                               OR (t.effort_estimate NOT IN ('m','l') AND t.claim_extended_count < ?3)
+                           )",
                     )
                     .map_err(|e| from_db(db_err(e)))?;
                 let rows = stmt
-                    .query_map(params![now], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .query_map(
+                        params![now, DEFAULT_M_MAX_CLAIM_EXTENDS, MAX_CLAIM_EXTEND_COUNT],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
                     .map_err(|e| from_db(db_err(e)))?;
                 for r in rows {
                     to_hold.push(r.map_err(|e| from_db(db_err(e)))?);
@@ -1605,14 +2007,23 @@ pub fn janitor_run_with_events(
                 "SELECT DISTINCT t.workspace_id, t.id
                  FROM tickets t
                  JOIN ticket_locks l ON l.workspace_id = t.workspace_id AND l.ticket_id = t.id
+                 LEFT JOIN workspace_capability_policy p ON p.workspace_id = t.workspace_id
                  WHERE t.claim_expires_at IS NOT NULL AND t.claim_expires_at < ?1
                    AND t.state IN ('claimed','in_progress')
                    AND t.claim_paused_at IS NULL
-                   AND (t.claim_hold_at IS NOT NULL OR t.claim_extended_count >= 1)",
+                   AND t.active_dispute_id IS NULL
+                   AND (
+                       t.claim_hold_at IS NOT NULL
+                       OR (t.effort_estimate IN ('m','l') AND t.claim_extended_count >= COALESCE(p.m_max_claim_extends, ?2))
+                       OR (t.effort_estimate NOT IN ('m','l') AND t.claim_extended_count >= ?3)
+                   )",
             )
             .map_err(|e| from_db(db_err(e)))?;
         let rows = stmt
-            .query_map(params![now], |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_map(
+                params![now, DEFAULT_M_MAX_CLAIM_EXTENDS, MAX_CLAIM_EXTEND_COUNT],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .map_err(|e| from_db(db_err(e)))?;
         for r in rows {
             virtual_expired.push(r.map_err(|e| from_db(db_err(e)))?);
@@ -1631,15 +2042,25 @@ pub fn janitor_run_with_events(
         {
             let mut stmt = conn
                 .prepare(
-                    "SELECT workspace_id, id FROM tickets
-                     WHERE claim_expires_at IS NOT NULL AND claim_expires_at < ?1
-                       AND state IN ('claimed','in_progress')
-                       AND claim_paused_at IS NULL
-                       AND (claim_hold_at IS NOT NULL OR claim_extended_count >= 1)",
+                    "SELECT t.workspace_id, t.id
+                     FROM tickets t
+                     LEFT JOIN workspace_capability_policy p ON p.workspace_id = t.workspace_id
+                     WHERE t.claim_expires_at IS NOT NULL AND t.claim_expires_at < ?1
+                       AND t.state IN ('claimed','in_progress')
+                       AND t.claim_paused_at IS NULL
+                       AND t.active_dispute_id IS NULL
+                       AND (
+                           t.claim_hold_at IS NOT NULL
+                           OR (t.effort_estimate IN ('m','l') AND t.claim_extended_count >= COALESCE(p.m_max_claim_extends, ?2))
+                           OR (t.effort_estimate NOT IN ('m','l') AND t.claim_extended_count >= ?3)
+                       )",
                 )
                 .map_err(|e| from_db(db_err(e)))?;
             let rows = stmt
-                .query_map(params![now], |r| Ok((r.get(0)?, r.get(1)?)))
+                .query_map(
+                    params![now, DEFAULT_M_MAX_CLAIM_EXTENDS, MAX_CLAIM_EXTEND_COUNT],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
                 .map_err(|e| from_db(db_err(e)))?;
             for r in rows {
                 expired_leases.push(r.map_err(|e| from_db(db_err(e)))?);
@@ -1666,8 +2087,16 @@ pub fn janitor_run_with_events(
                  WHERE claim_expires_at IS NOT NULL AND claim_expires_at < ?1
                    AND state IN ('claimed','in_progress')
                    AND claim_paused_at IS NULL
-                   AND (claim_hold_at IS NOT NULL OR claim_extended_count >= 1)",
-                params![now],
+                   AND active_dispute_id IS NULL
+                   AND (
+                       claim_hold_at IS NOT NULL
+                       OR (effort_estimate IN ('m','l') AND claim_extended_count >= COALESCE(
+                           (SELECT p.m_max_claim_extends FROM workspace_capability_policy p WHERE p.workspace_id = tickets.workspace_id),
+                           ?2
+                       ))
+                       OR (effort_estimate NOT IN ('m','l') AND claim_extended_count >= ?3)
+                   )",
+                params![now, DEFAULT_M_MAX_CLAIM_EXTENDS, MAX_CLAIM_EXTEND_COUNT],
             )
             .map_err(|e| from_db(db_err(e)))?;
 

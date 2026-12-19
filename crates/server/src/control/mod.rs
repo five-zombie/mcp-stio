@@ -1000,6 +1000,23 @@ pub fn router(state: SharedState) -> Router {
             axum::routing::patch(crate::contract_watchers_api::contract_watchers_patch)
                 .delete(crate::contract_watchers_api::contract_watchers_delete),
         )
+        // F39 (T-39.3) — Multi-Lead Governance & Evidence-Weighted Disputes
+        .route(
+            "/api/v1/workspaces/{id}/disputes",
+            get(crate::disputes_api::disputes_list),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/disputes/{dispute_id}",
+            get(crate::disputes_api::dispute_get),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/disputes/{dispute_id}/resolve",
+            post(crate::disputes_api::dispute_resolve),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/disputes/{dispute_id}/escalate",
+            post(crate::disputes_api::dispute_escalate),
+        )
         .fallback(not_found)
         .layer(axum::extract::DefaultBodyLimit::max(max_body))
         .layer(axum::middleware::from_fn_with_state(state.clone(), guard))

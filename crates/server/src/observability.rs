@@ -191,6 +191,7 @@ pub async fn workspace_metrics(
                 "policy_denied": m.policy_denied,
                 "quota_exceeded": m.quota_exceeded,
                 "circuit_trips": m.circuit_trips,
+                "claim_capability_rejections": m.claim_capability_rejections,
                 "persist_errors": state.runtime.metrics.persist_errors.load(std::sync::atomic::Ordering::Relaxed),
             },
             "conflicts": {
@@ -403,6 +404,8 @@ pub async fn prometheus_metrics(
     out.push_str("# TYPE mcp_studio_workspace_quota_exceeded_total counter\n");
     out.push_str("# HELP mcp_studio_workspace_circuit_trips_total Agent runaway loop circuit breaker trips per workspace.\n");
     out.push_str("# TYPE mcp_studio_workspace_circuit_trips_total counter\n");
+    out.push_str("# HELP mcp_studio_claim_capability_rejections_total Ticket claim rejections caused by capability, manifest, expertise, environment, or track-record rules per workspace.\n");
+    out.push_str("# TYPE mcp_studio_claim_capability_rejections_total counter\n");
     out.push_str(
         "# HELP mcp_studio_workspace_tokens_total Estimated input+output tokens per workspace.\n",
     );
@@ -434,6 +437,10 @@ pub async fn prometheus_metrics(
         out.push_str(&format!(
             "mcp_studio_workspace_circuit_trips_total{{workspace=\"{lbl}\"}} {}\n",
             m.circuit_trips
+        ));
+        out.push_str(&format!(
+            "mcp_studio_claim_capability_rejections_total{{workspace=\"{lbl}\"}} {}\n",
+            m.claim_capability_rejections
         ));
         out.push_str(&format!(
             "mcp_studio_workspace_tokens_total{{workspace=\"{lbl}\"}} {}\n",
@@ -500,6 +507,9 @@ fn default_webhook_events() -> Vec<String> {
         "quota.exceeded".into(),
         "session.circuit_tripped".into(),
         "contract.upstream_changed".into(),
+        "dispute.opened".into(),
+        "dispute.resolved".into(),
+        "dispute.escalated".into(),
     ]
 }
 
@@ -1446,6 +1456,12 @@ pub struct EventsQuery {
     /// then close the stream (useful for testing & polling fallback).
     #[serde(default)]
     pub once: bool,
+    /// Optional workspace filter for durable catch-up replay (`R5`).
+    pub workspace_id: Option<String>,
+    /// Optional Unix timestamp (ms) lower bound for catch-up replay (`R5`).
+    pub since_ts: Option<i64>,
+    /// Optional last seen governance event ID cursor for catch-up replay (`R5`).
+    pub last_seen_id: Option<String>,
 }
 
 const LIVE_SSE_TICK_INTERVAL: Duration = Duration::from_secs(2);
@@ -1507,6 +1523,7 @@ struct LiveEventsStream {
     sent_initial: bool,
     event_rx_closed: bool,
     last_fingerprint: Option<String>,
+    catchup_events: std::collections::VecDeque<mcp_studio_storage::disputes::GovernanceEvent>,
     event_rx: tokio::sync::mpsc::Receiver<(String, String)>,
     interval: Pin<Box<tokio::time::Interval>>,
 }
@@ -1523,6 +1540,11 @@ impl Stream for LiveEventsStream {
             let (snap, fingerprint) = build_live_snapshot(&self.state, true);
             self.last_fingerprint = Some(fingerprint);
             let ev = Event::default().event("status").data(snap.to_string());
+            return Poll::Ready(Some(Ok(ev)));
+        }
+        if let Some(cev) = self.catchup_events.pop_front() {
+            let payload = crate::disputes_api::governance_event_json(&cev).to_string();
+            let ev = Event::default().id(cev.id).event(cev.event).data(payload);
             return Poll::Ready(Some(Ok(ev)));
         }
         if self.once {
@@ -1570,6 +1592,41 @@ pub async fn live_events(
     let now = now_ms();
     session_from(&state, &headers, now)?;
 
+    let cursor_id = q
+        .last_seen_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            headers
+                .get("last-event-id")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        });
+    let ws_filter = q
+        .workspace_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let catchup_events = if q.since_ts.is_some() || cursor_id.is_some() {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        mcp_studio_storage::disputes::list_governance_events(
+            conn.conn(),
+            ws_filter,
+            q.since_ts,
+            cursor_id.as_deref(),
+            200,
+        )
+        .unwrap_or_default()
+        .into_iter()
+        .collect()
+    } else {
+        std::collections::VecDeque::new()
+    };
+
     let event_rx = state.control.subscribe_events();
     let start = tokio::time::Instant::now() + LIVE_SSE_TICK_INTERVAL;
     let mut interval = tokio::time::interval_at(start, LIVE_SSE_TICK_INTERVAL);
@@ -1581,6 +1638,7 @@ pub async fn live_events(
         sent_initial: false,
         event_rx_closed: false,
         last_fingerprint: None,
+        catchup_events,
         event_rx,
         interval: Box::pin(interval),
     };
@@ -2510,6 +2568,7 @@ mod tests {
             sent_initial: false,
             event_rx_closed: false,
             last_fingerprint: None,
+            catchup_events: std::collections::VecDeque::new(),
             event_rx,
             interval: Box::pin(interval),
         };

@@ -1380,6 +1380,9 @@
                       <span id="td-type" class="badge badge-slate" hidden></span>
                       <span id="td-milestone" class="badge badge-sky" hidden></span>
                       <span id="td-state" class="badge badge-slate">open</span>
+                      <span id="td-effort" class="badge badge-slate" hidden></span>
+                      <span id="td-policy" class="badge badge-indigo" hidden></span>
+                      <span id="td-capability" class="badge badge-slate" hidden></span>
                       <span id="td-pending-reason" class="badge badge-amber" hidden></span>
                       <span id="td-owner">Unassigned</span>
                       <span id="td-session-alias" class="badge badge-emerald" hidden></span>
@@ -1573,6 +1576,26 @@
               <h3>Recent Upstream Contract Changes</h3>
               <ul id="ws-contract-events-list" class="item-list"></ul>
             </div>
+          </article>
+
+          <article id="ws-disputes-card" class="card mt-3">
+            <div class="card-head-row">
+              <div>
+                <h2>Multi-Lead Governance &amp; Disputes</h2>
+                <p class="muted xs">Evidence-weighted dispute resolution (RFC #3 / F39). Opening a dispute freezes only the affected ticket via <code>claim_hold_at</code>. Vote weights (lead 2x, worker 1x, F38 reputation multiplier, author excluded, bare opinion weight 0) are computed strictly server-side.</p>
+              </div>
+              <div class="btn-row">
+                <select id="dispute-filter-state" aria-label="Filter disputes by state">
+                  <option value="all">All states</option>
+                  <option value="voting">Voting</option>
+                  <option value="open">Open</option>
+                  <option value="escalated">Escalated</option>
+                  <option value="resolved">Resolved</option>
+                </select>
+                <button id="btn-refresh-disputes" type="button" class="btn btn-secondary btn-sm">Refresh Disputes</button>
+              </div>
+            </div>
+            <ul id="ws-disputes-list" class="item-list"></ul>
           </article>
         </div>
 
@@ -2105,7 +2128,7 @@
           <article class="card">
             <div class="card-head-row">
               <div>
-                <h2>Connected Sessions &amp; Capability Delegation</h2>
+                <h2>Connected Sessions, Model Manifest &amp; Reputation</h2>
                 <p class="muted xs">Active MCP sessions connected to this workspace (claimed via tool parameter <code>session_id: string | null</code>, idle TTL 1h). Scopes <code>knowledges:write</code> and <code>tickets:write</code> in Access &amp; Network only grant baseline capability — each session <strong>must also be explicitly delegated</strong> here before it can run <code>knowledge.write</code> or manage ticket lifecycle (<code>ticket.create</code>, <code>ticket.delete</code>, <code>ticket.freeze</code>, <code>plan.create</code>, <code>plan.update</code>, <code>plan.promote</code>).</p>
               </div>
               <button id="btn-refresh-ws-sessions" type="button" class="btn btn-ghost btn-sm">

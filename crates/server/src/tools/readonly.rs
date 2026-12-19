@@ -151,7 +151,9 @@ impl ToolRuntime {
     pub(super) fn handle_file_read(
         &self,
         workspace_id: &str,
+        session_id: Option<&str>,
         args: &Value,
+        now: i64,
     ) -> Result<Value, ToolFailure> {
         const DEFAULT_MAX_BYTES: usize = 65_536;
         const HARD_MAX_BYTES: usize = 262_144;
@@ -215,6 +217,28 @@ impl ToolRuntime {
                 format!("file '{rel_path}' is not valid UTF-8"),
             )
         })?;
+        if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let ws_kdir = {
+                let conn = mcp_studio_core::lock(&self.db);
+                super::workspace_knowledge_dir(conn.conn(), workspace_id)
+            };
+            if crate::virtual_editor::is_knowledges_path_in(rel_path, &ws_kdir) {
+                let clean_rel = rel_path.trim().trim_start_matches("./");
+                let norm = mcp_studio_core::capability::normalize_knowledge_ref_path(clean_rel)
+                    .map_err(|e| ToolFailure::new("invalid_params", e))?;
+                let digest = mcp_studio_storage::capability::sha256_hex(text.as_bytes());
+                let conn = mcp_studio_core::lock(&self.db);
+                mcp_studio_storage::capability::record_knowledge_read(
+                    conn.conn(),
+                    workspace_id,
+                    sid,
+                    &norm,
+                    &digest,
+                    now,
+                )
+                .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
+            }
+        }
         let total_bytes = text.len();
         let total_lines = text.lines().count();
 

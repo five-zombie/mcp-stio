@@ -4819,3 +4819,211 @@ async fn g35_cross_workspace_contract_watchers_and_d21_isolation() {
 
     std::fs::remove_dir_all(&base_dir).ok();
 }
+
+#[tokio::test]
+async fn t37_2_mcp_http_claim_rejected_emits_sse_and_structured_data() {
+    use mcp_studio_core::capability::{
+        EffortEstimate, ProviderPolicy, ReasoningEffort, TicketRequirements,
+    };
+
+    let (state, token) = bearer_state(&["tools:read", "tickets:read", "tickets:write"]);
+    state.runtime.start_queue();
+
+    let ws_id = auth::default_workspace();
+    let ticket_id = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        mcp_studio_storage::tickets::create_ticket_with_manifest_and_requirements(
+            db.conn(),
+            ws_id,
+            "Restricted on-prem security ticket",
+            "Requires verified on-prem high-reasoning model with 128k context and 4h window.",
+            None,
+            "[]",
+            "[]",
+            &TicketRequirements {
+                effort_estimate: EffortEstimate::M,
+                min_context: 128_000,
+                min_reasoning: ReasoningEffort::High,
+                provider_policy: ProviderPolicy::OnPremOnly,
+                expertise_refs: vec![".knowledges/threat-model.md".into()],
+                env_requirements: vec!["mlock".into()],
+                completion_proof: "cargo test --workspace".into(),
+                min_track_record: 0.0,
+                require_probe: false,
+                probe_id: None,
+            },
+            None,
+            now_ms(),
+        )
+        .unwrap()
+        .id
+    };
+
+    let mcp_app = mcp_router(state.max_body).with_state(state.clone());
+    let mut sse_rx = state.control.subscribe_events();
+
+    // 1. Initialize MCP session
+    let init_res = mcp_app
+        .clone()
+        .oneshot(request(Method::POST, "/mcp", Some(&token), None))
+        .await
+        .unwrap();
+    assert_eq!(init_res.status(), StatusCode::OK);
+    let hdr_sid = init_res
+        .headers()
+        .get(mcp::SESSION_HEADER)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    // 2. Attempt flat ticket.claim without meeting capability requirements
+    let claim_payload = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "ticket.claim",
+            "arguments": {
+                "session_id": serde_json::Value::Null,
+                "ticket_id": ticket_id
+            }
+        }
+    });
+    let res = mcp_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .header("host", HOST)
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .header(mcp::SESSION_HEADER, &hdr_sid)
+                .body(Body::from(claim_payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = json_body(res).await;
+    assert_eq!(body["error"]["code"], -32000, "{body}");
+    assert_eq!(
+        body["error"]["data"]["code"], "capability_rejected",
+        "{body}"
+    );
+    let body_sid = body["error"]["data"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let rejections = body["error"]["data"]["rejections"].as_array().unwrap();
+    assert!(
+        rejections
+            .iter()
+            .any(|r| r["code"] == "insufficient_window"),
+        "{body}"
+    );
+    assert!(
+        rejections
+            .iter()
+            .any(|r| r["code"] == "missing_expertise_read"),
+        "{body}"
+    );
+    assert!(
+        rejections
+            .iter()
+            .any(|r| r["code"] == "missing_env_requirement"),
+        "{body}"
+    );
+    assert!(
+        rejections.iter().any(|r| r["code"] == "manifest_required"),
+        "{body}"
+    );
+    assert_eq!(
+        body["error"]["data"]["window_behavior"]["mode"],
+        "hold_and_pause"
+    );
+
+    // 3. Verify SSE event `claim.rejected` emitted with structured details
+    let mut saw_claim_rejected = false;
+    while let Ok((ev_name, payload)) = sse_rx.try_recv() {
+        if ev_name == "claim.rejected" {
+            let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
+            assert_eq!(v["event"], "claim.rejected");
+            assert_eq!(v["workspace_id"], ws_id);
+            assert_eq!(v["session_id"], body_sid);
+            assert_eq!(v["ticket_id"], ticket_id);
+            assert_eq!(v["code"], "capability_rejected");
+            assert_eq!(v["window_behavior"]["mode"], "hold_and_pause");
+            assert!(v["rejections"].as_array().unwrap().len() >= 4);
+            saw_claim_rejected = true;
+            break;
+        }
+    }
+    assert!(saw_claim_rejected, "expected claim.rejected SSE event");
+
+    // 4. Verify rejection audit persisted even though claim tx rolled back
+    let audit_cnt: i64 = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        db.conn()
+            .query_row(
+                "SELECT COUNT(*) FROM audit_log
+                 WHERE workspace_id = ?1 AND target_id = ?2 AND action = 'ticket.claim_rejected'",
+                rusqlite::params![ws_id, ticket_id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(audit_cnt, 1);
+
+    // 5. Verify grouped invocation (`group.tickets` -> `action: "ticket.claim"`) also emits `claim.rejected`
+    let grouped_payload = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "group.tickets",
+            "arguments": {
+                "action": "ticket.claim",
+                "arguments": {
+                    "session_id": body_sid,
+                    "ticket_id": ticket_id
+                }
+            }
+        }
+    });
+    let g_res = mcp_app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .header("host", HOST)
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .header(mcp::SESSION_HEADER, &hdr_sid)
+                .body(Body::from(grouped_payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(g_res.status(), StatusCode::OK);
+    let g_body = json_body(g_res).await;
+    assert_eq!(
+        g_body["error"]["data"]["code"], "capability_rejected",
+        "{g_body}"
+    );
+
+    let mut saw_grouped_sse = false;
+    while let Ok((ev_name, payload)) = sse_rx.try_recv() {
+        if ev_name == "claim.rejected" {
+            let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
+            assert_eq!(v["ticket_id"], ticket_id);
+            saw_grouped_sse = true;
+            break;
+        }
+    }
+    assert!(
+        saw_grouped_sse,
+        "expected claim.rejected SSE event for grouped ticket.claim"
+    );
+}
