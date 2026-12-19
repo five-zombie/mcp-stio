@@ -7,7 +7,7 @@
 
 use std::path::Path;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 pub const SCHEMA_EPOCH: &str = "v1-clean-8";
 
@@ -1021,7 +1021,8 @@ pub fn verify_backup_bundle(
             [],
             |r| r.get(0),
         )
-        .ok();
+        .optional()
+        .map_err(|e| BackupError::CorruptSnapshot(e.to_string()))?;
     if db_epoch.as_deref() != Some(SCHEMA_EPOCH) {
         return Err(BackupError::SchemaEpochMismatch {
             expected: SCHEMA_EPOCH.to_string(),
@@ -2164,6 +2165,61 @@ mod tests {
             db.query_int("PRAGMA cache_size;").unwrap().unwrap(),
             -DEFAULT_SQLITE_CACHE_KB
         );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn verify_backup_bundle_distinguishes_missing_epoch_row_from_corrupt_app_meta_table() {
+        let dir = temp_dir("verify-epoch-err");
+
+        let write_bundle = |name: &str, sql_patch: &str| {
+            let bdir = dir.join(name);
+            std::fs::create_dir_all(&bdir).unwrap();
+            let snap = bdir.join(BACKUP_SNAPSHOT_FILE);
+            let db = Db::open(&snap).unwrap();
+            migrate(&db, &snap, &dir.join("backups"), 1).unwrap();
+            db.conn().execute_batch(sql_patch).unwrap();
+            drop(db);
+            let (snapshot_bytes, snapshot_sha256) = sha256_file_hex(&snap).unwrap();
+            let manifest = BackupManifest {
+                format_version: BACKUP_FORMAT_VERSION,
+                schema_epoch: SCHEMA_EPOCH.to_string(),
+                schema_version: MIGRATIONS.len() as u32,
+                key_version: 1,
+                created_at: 100,
+                snapshot_file: BACKUP_SNAPSHOT_FILE.to_string(),
+                snapshot_bytes,
+                snapshot_sha256,
+                config: serde_json::json!({}),
+            };
+            std::fs::write(
+                bdir.join(BACKUP_MANIFEST_FILE),
+                serde_json::to_string(&manifest).unwrap(),
+            )
+            .unwrap();
+            bdir
+        };
+
+        // Missing row in intact app_meta reports SchemaEpochMismatch with "<missing>".
+        let missing_row = write_bundle(
+            "missing-row",
+            "DELETE FROM app_meta WHERE key = 'schema_epoch';",
+        );
+        assert_eq!(
+            verify_backup_bundle(&missing_row, None, None),
+            Err(BackupError::SchemaEpochMismatch {
+                expected: SCHEMA_EPOCH.to_string(),
+                actual: "<missing>".to_string(),
+            })
+        );
+
+        // Missing app_meta table reports CorruptSnapshot, not SchemaEpochMismatch.
+        let missing_table = write_bundle("missing-table", "DROP TABLE app_meta;");
+        assert!(matches!(
+            verify_backup_bundle(&missing_table, None, None),
+            Err(BackupError::CorruptSnapshot(_))
+        ));
 
         std::fs::remove_dir_all(&dir).ok();
     }
