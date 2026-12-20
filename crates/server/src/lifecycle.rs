@@ -78,7 +78,21 @@ impl WorkspaceSupervisor {
     pub async fn start_auto_workspaces(&self, state: &SharedState, now: i64) {
         let list = {
             let db = mcp_studio_core::lock(&state.runtime.db);
-            workspaces::list(db.conn()).unwrap_or_default()
+            match workspaces::list(db.conn()) {
+                Ok(list) => list,
+                Err(e) => {
+                    state
+                        .runtime
+                        .metrics
+                        .persist_errors
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    state.control.logger.error(
+                        "failed to list workspaces for auto-start",
+                        &[field("error", &e.to_string())],
+                    );
+                    return;
+                }
+            }
         };
         for ws in list {
             if !ws.auto_start {
@@ -476,5 +490,57 @@ impl WorkspaceSupervisor {
                 updated_at: now,
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    use super::*;
+    use crate::config::{Config, Level};
+    use crate::logging::Logger;
+    use crate::tools::ToolRuntime;
+
+    #[tokio::test]
+    async fn t_debt_3_start_auto_workspaces_counts_persist_error_on_db_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "mcp-studio-lifecycle-tdebt3-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("t.db");
+        let db = mcp_studio_storage::db::Db::open(&db_path).unwrap();
+        mcp_studio_storage::db::migrate(&db, &db_path, &dir.join("b"), 1).unwrap();
+        db.conn().execute("DROP TABLE workspaces", []).unwrap();
+
+        let rt = ToolRuntime::new(db, 60_000);
+        let state = http::build_state(
+            &Config::default(),
+            &dir.to_string_lossy(),
+            rt,
+            Some("tok-lc"),
+            Arc::new(Logger::new(Level::Error)),
+        );
+        let sup = WorkspaceSupervisor::default();
+        assert_eq!(
+            state.runtime.metrics.persist_errors.load(Ordering::Relaxed),
+            0
+        );
+
+        sup.start_auto_workspaces(&state, 1_000).await;
+
+        assert_eq!(
+            state.runtime.metrics.persist_errors.load(Ordering::Relaxed),
+            1
+        );
+        assert!(sup.list_active().is_empty());
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

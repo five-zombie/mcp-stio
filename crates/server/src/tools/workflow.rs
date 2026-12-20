@@ -210,19 +210,25 @@ impl ToolRuntime {
             let kdir = crate::knowledges::effective_knowledge_dir(&ws.knowledge_dir);
             let plans =
                 mcp_studio_storage::plans::list_plans(conn.conn(), workspace_id, None, None)
-                    .unwrap_or_default();
-            let tickets = repo::list_tickets(conn.conn(), workspace_id, None).unwrap_or_default();
+                    .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
+            let tickets = repo::list_tickets(conn.conn(), workspace_id, None)
+                .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
             let mut blocked_by_dep = std::collections::HashSet::new();
-            if let Ok(mut stmt) = conn.conn().prepare(
-                "SELECT d.ticket_id
-                 FROM ticket_dependencies d
-                 JOIN tickets t2 ON t2.workspace_id = d.workspace_id AND t2.id = d.depends_on_id
-                 WHERE d.workspace_id = ?1 AND t2.state != 'done'",
-            ) && let Ok(rows) = stmt.query_map(params![workspace_id], |r| r.get::<_, String>(0))
-            {
-                for tid in rows.flatten() {
-                    blocked_by_dep.insert(tid);
-                }
+            let mut stmt = conn
+                .conn()
+                .prepare(
+                    "SELECT d.ticket_id
+                     FROM ticket_dependencies d
+                     JOIN tickets t2 ON t2.workspace_id = d.workspace_id AND t2.id = d.depends_on_id
+                     WHERE d.workspace_id = ?1 AND t2.state != 'done'",
+                )
+                .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
+            let rows = stmt
+                .query_map(params![workspace_id], |r| r.get::<_, String>(0))
+                .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
+            for row in rows {
+                let tid = row.map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
+                blocked_by_dep.insert(tid);
             }
             let sess_rec = session_id.and_then(|sid| {
                 mcp_studio_storage::mcp_sessions::get_session(conn.conn(), workspace_id, sid)

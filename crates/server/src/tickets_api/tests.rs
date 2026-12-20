@@ -3834,3 +3834,171 @@ async fn t_debt_2_ticket_diff_and_approve_request_fail_closed_on_corrupt_ignored
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[tokio::test]
+async fn t_debt_3_tickets_list_and_detail_propagate_subquery_db_errors() {
+    let dir = std::env::temp_dir().join(format!(
+        "mcp-studio-tickets-tdebt3-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("t.db");
+    let db = mcp_studio_storage::db::Db::open(&db_path).unwrap();
+    mcp_studio_storage::db::migrate(&db, &db_path, &dir.join("b"), 1).unwrap();
+    let (ws_id, ticket_id, cookie) = {
+        let ws = mcp_studio_storage::workspaces::create(
+            db.conn(),
+            &mcp_studio_storage::workspaces::NewWorkspace {
+                slug: "tdebt3-tickets".into(),
+                title: "TDEBT3 Tickets".into(),
+                description: String::new(),
+                project_dir: dir.to_string_lossy().into_owned(),
+                host: "127.0.0.1".into(),
+                preferred_port: None,
+                mcp_name: "mcp-tdebt3-t".into(),
+                mcp_version: "0.1.0".into(),
+                mcp_instructions: String::new(),
+                auth_mode: "bearer".into(),
+                auto_start: false,
+                symbol_source: "auto".into(),
+                ignored_paths_json: "[]".into(),
+            },
+            10,
+        )
+        .unwrap();
+        let ticket = repo::create_ticket_with_manifest(
+            db.conn(),
+            &ws.id,
+            "Subquery check",
+            "Verify DB error propagation",
+            Some(mcp_studio_core::tickets::TicketCategory::Feature),
+            r#"[{"op":"update","path":"src/a.rs"}]"#,
+            r#"[".knowledges/docs/plan.md"]"#,
+            None,
+            20,
+        )
+        .unwrap();
+        let h = mcp_studio_storage::accounts::hash_password("pw-strong-tdebt3-2026").unwrap();
+        mcp_studio_storage::accounts::create_user(db.conn(), "admin", "Admin", &h, 21).unwrap();
+        let t = mcp_studio_storage::accounts::new_token();
+        let c = mcp_studio_storage::accounts::new_token();
+        let th = mcp_studio_storage::accounts::token_hash(&t);
+        let ch = mcp_studio_storage::accounts::token_hash(&c);
+        mcp_studio_storage::accounts::insert_session(
+            db.conn(),
+            &mcp_studio_storage::accounts::NewSession {
+                token_hash: &th,
+                csrf_hash: &ch,
+                user_id: 1,
+                now: now_ms(),
+                expires_at: now_ms() + 3_600_000,
+                ip: Some("127.0.0.1"),
+                user_agent: None,
+            },
+        )
+        .unwrap();
+        (ws.id, ticket.id, format!("{SESSION_COOKIE}={t}"))
+    };
+
+    let rt = ToolRuntime::new(db, 60_000);
+    let state = build_state(
+        &Config::default(),
+        &dir.to_string_lossy(),
+        rt,
+        Some("tok-tdebt3"),
+        Arc::new(Logger::new(Level::Error)),
+    );
+    let app = control::router(state.clone());
+
+    // 1. Missing `ticket_refs` -> ticket_get returns 500 db_error.
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        conn.conn().execute("DROP TABLE ticket_refs", []).unwrap();
+    }
+    let detail_refs_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/v1/workspaces/{ws_id}/tickets/{ticket_id}"))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(detail_refs_res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        read_json(detail_refs_res).await["error"]["code"],
+        "db_error"
+    );
+
+    // 2. Missing `ticket_notes` -> tickets_list and ticket_get return 500 db_error.
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        conn.conn().execute("DROP TABLE ticket_notes", []).unwrap();
+    }
+    for uri in [
+        format!("/api/v1/workspaces/{ws_id}/tickets"),
+        format!("/api/v1/workspaces/{ws_id}/tickets/{ticket_id}"),
+    ] {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(&uri)
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR, "uri={uri}");
+        assert_eq!(
+            read_json(res).await["error"]["code"],
+            "db_error",
+            "uri={uri}"
+        );
+    }
+
+    // 3. Missing `ticket_contracts` -> tickets_list and ticket_get return 500 db_error.
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        conn.conn()
+            .execute("DROP TABLE ticket_contracts", [])
+            .unwrap();
+    }
+    for uri in [
+        format!("/api/v1/workspaces/{ws_id}/tickets"),
+        format!("/api/v1/workspaces/{ws_id}/tickets/{ticket_id}"),
+    ] {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(&uri)
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR, "uri={uri}");
+        assert_eq!(
+            read_json(res).await["error"]["code"],
+            "db_error",
+            "uri={uri}"
+        );
+    }
+
+    std::fs::remove_dir_all(&dir).ok();
+}

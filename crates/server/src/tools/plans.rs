@@ -539,9 +539,10 @@ impl ToolRuntime {
                 let p = plan_repo::get_plan(conn, workspace_id, plan_id)
                     .map_err(|e| ToolFailure::new("db_error", e.to_string()))?
                     .ok_or_else(|| ToolFailure::new("not_found", "plan not found"))?;
-                let prog = plan_repo::plan_progress(conn, workspace_id, &p.id).unwrap_or_default();
-                let promoted_tickets =
-                    plan_repo::list_plan_tickets(conn, workspace_id, &p.id).unwrap_or_default();
+                let prog = plan_repo::plan_progress(conn, workspace_id, &p.id)
+                    .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
+                let promoted_tickets = plan_repo::list_plan_tickets(conn, workspace_id, &p.id)
+                    .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
                 Ok(json!({
                     "plan_id": p.id,
                     "title": p.title,

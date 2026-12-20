@@ -225,7 +225,13 @@ pub async fn contract_watchers_list(
                 "workspace not found",
             ));
         };
-        let all_ws = ws_repo::list(conn.conn()).unwrap_or_default();
+        let all_ws = ws_repo::list(conn.conn()).map_err(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "db_error",
+                "database error",
+            )
+        })?;
         let subs = cw_repo::list_for_consumer(conn.conn(), &id).map_err(map_cw_err)?;
         let events =
             cw_repo::list_recent_events_for_consumer(conn.conn(), &id, 50).map_err(map_cw_err)?;
@@ -924,6 +930,100 @@ mod tests {
             state.runtime.metrics.persist_errors.load(Ordering::Relaxed),
             2
         );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn t_debt_3_contract_watchers_list_propagates_workspace_list_db_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "mcp-studio-cw-tdebt3-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("t.db");
+        let db = mcp_studio_storage::db::Db::open(&db_path).unwrap();
+        mcp_studio_storage::db::migrate(&db, &db_path, &dir.join("b"), 1).unwrap();
+        let (consumer_id, cookie) = {
+            let conn = db.conn();
+            let mk_ws = |slug: &str| ws_repo::NewWorkspace {
+                slug: slug.into(),
+                title: slug.into(),
+                description: String::new(),
+                project_dir: dir.to_string_lossy().into_owned(),
+                host: "127.0.0.1".into(),
+                preferred_port: None,
+                mcp_name: format!("mcp-{slug}"),
+                mcp_version: "0.1.0".into(),
+                mcp_instructions: String::new(),
+                auth_mode: "bearer".into(),
+                auto_start: false,
+                symbol_source: "auto".into(),
+                ignored_paths_json: "[]".into(),
+            };
+            let consumer = ws_repo::create(conn, &mk_ws("cw-cons-td3"), 10).unwrap();
+            let other = ws_repo::create(conn, &mk_ws("cw-other-td3"), 11).unwrap();
+            // Corrupt a different workspace row so ws_repo::get(consumer) succeeds
+            // while ws_repo::list() fails decoding `created_at` as i64.
+            conn.execute(
+                "UPDATE workspaces SET created_at = 'not-an-int' WHERE id = ?1",
+                rusqlite::params![other.id],
+            )
+            .unwrap();
+            let h = mcp_studio_storage::accounts::hash_password("pw-strong-cw3-2026").unwrap();
+            mcp_studio_storage::accounts::create_user(conn, "admin", "Admin", &h, 12).unwrap();
+            let t = mcp_studio_storage::accounts::new_token();
+            let c = mcp_studio_storage::accounts::new_token();
+            let th = mcp_studio_storage::accounts::token_hash(&t);
+            let ch = mcp_studio_storage::accounts::token_hash(&c);
+            mcp_studio_storage::accounts::insert_session(
+                conn,
+                &mcp_studio_storage::accounts::NewSession {
+                    token_hash: &th,
+                    csrf_hash: &ch,
+                    user_id: 1,
+                    now: now_ms(),
+                    expires_at: now_ms() + 3_600_000,
+                    ip: Some("127.0.0.1"),
+                    user_agent: None,
+                },
+            )
+            .unwrap();
+            (consumer.id, format!("{SESSION_COOKIE}={t}"))
+        };
+
+        let rt = ToolRuntime::new(db, 60_000);
+        let state = build_state(
+            &Config::default(),
+            &dir.to_string_lossy(),
+            rt,
+            Some("tok-cw3"),
+            Arc::new(Logger::new(Level::Error)),
+        );
+        let app = control::router(state);
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!(
+                        "/api/v1/workspaces/{consumer_id}/contract-watchers"
+                    ))
+                    .header(header::HOST, "127.0.0.1:8787")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["code"], "db_error");
 
         std::fs::remove_dir_all(&dir).ok();
     }

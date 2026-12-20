@@ -417,8 +417,20 @@ pub async fn tickets_list(
         let aliases = mcp_studio_storage::mcp_sessions::alias_map(conn.conn(), &ws.id);
         let mut out = Vec::with_capacity(list.len());
         for t in &list {
-            let contracts = repo::list_contracts(conn.conn(), &ws.id, &t.id).unwrap_or_default();
-            let notes = repo::list_ticket_notes(conn.conn(), &ws.id, &t.id).unwrap_or_default();
+            let contracts = repo::list_contracts(conn.conn(), &ws.id, &t.id).map_err(|_| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "db_error",
+                    "database error",
+                )
+            })?;
+            let notes = repo::list_ticket_notes(conn.conn(), &ws.id, &t.id).map_err(|_| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "db_error",
+                    "database error",
+                )
+            })?;
             let pending = notes.iter().filter(|n| n.acked_at.is_none()).count();
             let alias = t
                 .mcp_session_id
@@ -479,9 +491,27 @@ pub async fn ticket_get(
                     "ticket not found",
                 )
             })?;
-        let contracts = repo::list_contracts(conn.conn(), &ws.id, &t.id).unwrap_or_default();
-        let refs = repo::refs_of(conn.conn(), &ws.id, &t.id).unwrap_or_default();
-        let notes = repo::list_ticket_notes(conn.conn(), &ws.id, &t.id).unwrap_or_default();
+        let contracts = repo::list_contracts(conn.conn(), &ws.id, &t.id).map_err(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "db_error",
+                "database error",
+            )
+        })?;
+        let refs = repo::refs_of(conn.conn(), &ws.id, &t.id).map_err(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "db_error",
+                "database error",
+            )
+        })?;
+        let notes = repo::list_ticket_notes(conn.conn(), &ws.id, &t.id).map_err(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "db_error",
+                "database error",
+            )
+        })?;
         let pending = notes.iter().filter(|n| n.acked_at.is_none()).count();
         let aliases = mcp_studio_storage::mcp_sessions::alias_map(conn.conn(), &ws.id);
         let session_alias = t

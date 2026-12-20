@@ -7155,3 +7155,85 @@ async fn t_debt_2_ticket_and_plan_tools_fail_closed_on_corrupt_ignored_paths() {
 
     std::fs::remove_dir_all(&proj).ok();
 }
+
+#[tokio::test]
+async fn t_debt_3_plan_read_and_workflow_status_propagate_db_errors() {
+    let rt = runtime();
+    let ws_id = DEFAULT_WORKSPACE;
+    let plan_id = {
+        let db = mcp_studio_core::lock(&rt.db);
+        mcp_studio_storage::plans::create_plan(
+            db.conn(),
+            ws_id,
+            &mcp_studio_storage::plans::NewPlan {
+                title: "Plan T-DEBT-3",
+                goal: "Verify DB error propagation",
+                kind: mcp_studio_core::plans::PlanKind::Sprint,
+                knowledge_refs_json: r#"[".knowledges/docs/plan.md"]"#,
+                milestones_json: "[]",
+                draft_tickets_json: "[]",
+                created_by_agent: Some("lead"),
+            },
+            100,
+        )
+        .unwrap()
+        .id
+    };
+
+    // 1. Missing `ticket_dependencies` must fail workflow.status loudly.
+    {
+        let db = mcp_studio_core::lock(&rt.db);
+        db.conn()
+            .execute("DROP TABLE ticket_dependencies", [])
+            .unwrap();
+    }
+    let dep_err = rt
+        .call_in_workspace(
+            ws_id,
+            "agent-1",
+            &json!({ "name": "workflow.status", "arguments": {} }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(dep_err.code, "db_error");
+
+    // 2. Missing `tickets` must fail both plan.read and workflow.status loudly.
+    {
+        let db = mcp_studio_core::lock(&rt.db);
+        db.conn().execute("DROP TABLE tickets", []).unwrap();
+    }
+    let plan_err = rt
+        .call_in_workspace(
+            ws_id,
+            "agent-1",
+            &json!({ "name": "plan.read", "arguments": { "plan_id": plan_id } }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(plan_err.code, "db_error");
+
+    let tickets_err = rt
+        .call_in_workspace(
+            ws_id,
+            "agent-1",
+            &json!({ "name": "workflow.status", "arguments": {} }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(tickets_err.code, "db_error");
+
+    // 3. Missing `plans` must fail workflow.status loudly.
+    {
+        let db = mcp_studio_core::lock(&rt.db);
+        db.conn().execute("DROP TABLE plans", []).unwrap();
+    }
+    let plans_err = rt
+        .call_in_workspace(
+            ws_id,
+            "agent-1",
+            &json!({ "name": "workflow.status", "arguments": {} }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(plans_err.code, "db_error");
+}
