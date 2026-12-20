@@ -2159,7 +2159,7 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
             session_prop,
             vec![(
                 "alias",
-                s("Human-friendly session name (1..=48 safe chars, e.g. 'Planner' or 'Sinta')."),
+                s("Human-friendly session name (1..=48 safe chars, e.g. 'Planner' or 'Reviewer')."),
             )],
             &["alias"],
         ),

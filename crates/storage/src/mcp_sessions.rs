@@ -2,7 +2,7 @@
 //! - `Mcp-Session-Id` header sessions: idle TTL 20 minutes (`HEADER_SESSION_IDLE_MS`)
 //! - Body `session-id` UUID sessions: idle TTL 1 hour (`BODY_UUID_SESSION_IDLE_MS`),
 //!   winning over `Mcp-Session-Id` when both are present.
-//! - Human-friendly session `alias` (e.g. "Sinta") set via MCP `session.alias` or Dashboard rename.
+//! - Human-friendly session `alias` (e.g. "Planner") set via MCP `session.alias` or Dashboard rename.
 //! - Idle expiration automatically removes expired sessions and reopens any active tickets
 //!   still bound to them (releasing `ticket_locks` and recording `audit_log`).
 
@@ -25,7 +25,7 @@ pub const SINGLE_SESSION_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 /// Refresh cadence for OAuth `Single session` grants while active (5 hours, D45 / T-28.2).
 pub const SINGLE_SESSION_REFRESH_INTERVAL_MS: i64 = 5 * 60 * 60 * 1000;
 
-/// Maximum length for a human-friendly session alias (e.g. "Sinta").
+/// Maximum length for a human-friendly session alias (e.g. "Planner").
 pub const MAX_SESSION_ALIAS_LEN: usize = 48;
 
 pub const SOURCE_MCP_HEADER: &str = "mcp_header";
@@ -1451,7 +1451,7 @@ mod tests {
         assert!(is_valid_uuid("550e8400-e29b-41d4-a716-446655440000"));
         assert!(!is_valid_uuid("not-a-uuid"));
         assert!(!is_valid_uuid("550e8400e29b41d4a716446655440000"));
-        assert_eq!(normalize_alias("  Sinta  ").unwrap(), "Sinta");
+        assert_eq!(normalize_alias("  Planner  ").unwrap(), "Planner");
         assert_eq!(normalize_alias("").unwrap(), "");
         assert!(normalize_alias("<script>").is_err());
         assert!(normalize_alias(&"a".repeat(49)).is_err());
@@ -1480,14 +1480,14 @@ mod tests {
             c,
             DEFAULT_WORKSPACE,
             &s.session_key,
-            "Sinta",
+            "Planner",
             "oauth",
             Some("agent-1"),
             now + 100,
         )
         .unwrap()
         .unwrap();
-        assert_eq!(aliased.alias, "Sinta");
+        assert_eq!(aliased.alias, "Planner");
 
         let t = create_ticket_with_refs(
             c,

@@ -175,16 +175,16 @@ async fn f9_control_plane_tickets_list_detail_notes_sse_and_delete_sync() {
                 .header(header::CONTENT_TYPE, "application/json")
                 .header(header::COOKIE, format!("{SESSION_COOKIE}={cookie}"))
                 .header("x-csrf-token", &csrf)
-                .body(Body::from(json!({ "alias": "Sinta" }).to_string()))
+                .body(Body::from(json!({ "alias": "Planner" }).to_string()))
                 .unwrap(),
         )
         .await
         .unwrap();
     assert_eq!(rename_res.status(), StatusCode::OK);
     let rename_body = read_json(rename_res).await;
-    assert_eq!(rename_body["data"]["session"]["alias"], "Sinta");
+    assert_eq!(rename_body["data"]["session"]["alias"], "Planner");
 
-    // 1. GET /tickets lists the created ticket with session_alias = "Sinta"
+    // 1. GET /tickets lists the created ticket with session_alias = "Planner"
     let list_res = app
         .clone()
         .oneshot(
@@ -208,7 +208,7 @@ async fn f9_control_plane_tickets_list_detail_notes_sse_and_delete_sync() {
         "renderTicketDetail"
     );
     assert_eq!(list_body["data"]["tickets"][0]["mcp_session_id"], sess_uuid);
-    assert_eq!(list_body["data"]["tickets"][0]["session_alias"], "Sinta");
+    assert_eq!(list_body["data"]["tickets"][0]["session_alias"], "Planner");
 
     // 2. POST /tickets/{id}/notes rejects empty note (422) and accepts valid note (201 + SSE)
     let empty_note = app
@@ -716,7 +716,7 @@ async fn f22_control_plane_request_review_ownership_and_sse() {
         db.conn(),
         &ws.id,
         creator_sid,
-        "Sinta",
+        "Reporter",
         "oauth",
         Some("worker-1"),
         21,
@@ -826,7 +826,7 @@ async fn f22_control_plane_request_review_ownership_and_sse() {
         .unwrap();
     assert_eq!(detail_res.status(), StatusCode::OK);
     let detail = read_json(detail_res).await;
-    assert_eq!(detail["data"]["ticket"]["created_by_alias"], "Sinta");
+    assert_eq!(detail["data"]["ticket"]["created_by_alias"], "Reporter");
     assert_eq!(detail["data"]["ticket"]["request_urgency"], "emergency");
     assert_eq!(detail["data"]["ticket"]["request_reason"], "null ptr check");
     assert_eq!(

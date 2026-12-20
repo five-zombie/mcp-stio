@@ -652,14 +652,14 @@ async fn t9_9_body_session_id_precedence_multi_session_alias_and_idle_reopen() {
         );
     }
 
-    // session.alias = "Sinta" persists on `uuid` across fresh handshakes
+    // session.alias = "Planner" persists on `uuid` across fresh handshakes
     let (_, _, jal) = post_mcp(
         &app,
         &tok,
         Some(&h1),
         serde_json::json!({
             "jsonrpc":"2.0","id":5,"method":"tools/call",
-            "params":{"name":"session.alias","arguments":{"session_id":uuid,"alias":"Sinta"}}
+            "params":{"name":"session.alias","arguments":{"session_id":uuid,"alias":"Planner"}}
         }),
     )
     .await;
@@ -667,7 +667,7 @@ async fn t9_9_body_session_id_precedence_multi_session_alias_and_idle_reopen() {
         jal["result"]["content"][0]["text"].as_str().unwrap(),
     )
     .unwrap();
-    assert_eq!(al["alias"], "Sinta");
+    assert_eq!(al["alias"], "Planner");
 
     // Same agent on different session `claimed_uuid` cannot release ticket owned by `uuid`
     let (_, _, jrel) = post_mcp(

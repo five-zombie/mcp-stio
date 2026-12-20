@@ -426,7 +426,7 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "session.alias",
-        description: "Set or rename a human-friendly alias (e.g. 'Sinta') for the current active agent session (D29).",
+        description: "Set or rename a human-friendly alias (e.g. 'Planner') for the current active agent session (D29).",
     },
     ToolDef {
         name: "session.set_manifest",

@@ -718,7 +718,7 @@ function renderWsSessions(sessions) {
     input.type = "text";
     input.value = s.alias || "";
     input.maxLength = 48;
-    input.placeholder = "Session alias (e.g. Sinta)";
+    input.placeholder = "Session alias (e.g. Planner)";
     const saveBtn = document.createElement("button");
     saveBtn.type = "submit";
     saveBtn.className = "btn btn-secondary btn-sm";
