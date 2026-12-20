@@ -980,6 +980,213 @@ async fn live_sse_attaches_event_id_only_for_governance_events_with_cursor() {
         "{s4}"
     );
 
+    state.control.publish_event(
+        "ticket.emergency",
+        json!({
+            "workspace_id": "ws-dev-0001",
+            "ticket_id": "t-emg-live",
+            "event_id": "a_live_cursor_emg",
+        })
+        .to_string(),
+    );
+    let f5 = tokio::time::timeout(Duration::from_secs(1), body.frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let s5 = String::from_utf8(f5.into_data().unwrap().to_vec()).unwrap();
+    assert!(
+        s5.contains("event:ticket.emergency") || s5.contains("event: ticket.emergency"),
+        "{s5}"
+    );
+    assert!(
+        s5.contains("id:a_live_cursor_emg") || s5.contains("id: a_live_cursor_emg"),
+        "{s5}"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn t_sh_6_ticket_emergency_sse_catchup_with_last_seen_id_and_header() {
+    let (dir, state, cookie, _csrf) = setup_state();
+    let app = control::router(state.clone());
+    let ws_a = "ws-dev-0001".to_string();
+    let now = now_ms();
+
+    let (ws_b, t1, t2, t_other) = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let ws_b = mcp_studio_storage::workspaces::create(
+            conn.conn(),
+            &mcp_studio_storage::workspaces::NewWorkspace {
+                slug: "tsh6-emg-ws-b".into(),
+                title: "TSH6 Emergency WS B".into(),
+                description: String::new(),
+                project_dir: dir.to_string_lossy().into_owned(),
+                host: "127.0.0.1".into(),
+                preferred_port: None,
+                mcp_name: "tsh6-b".into(),
+                mcp_version: "0.1.0".into(),
+                mcp_instructions: String::new(),
+                auth_mode: "bearer".into(),
+                auto_start: false,
+                symbol_source: "auto".into(),
+                ignored_paths_json: "[]".into(),
+            },
+            now,
+        )
+        .unwrap()
+        .id;
+
+        let mk_due = |ws: &str, title: &str| -> String {
+            let t = mcp_studio_storage::tickets::create_ticket(
+                conn.conn(),
+                ws,
+                title,
+                "",
+                "[]",
+                None,
+                now,
+            )
+            .unwrap();
+            conn.conn()
+                .execute(
+                    "UPDATE tickets
+                        SET state = 'requested',
+                            request_urgency = 'emergency',
+                            created_by_session_id = 's-creator',
+                            emergency_at = ?1
+                      WHERE workspace_id = ?2 AND id = ?3",
+                    rusqlite::params![now + 1, ws, t.id],
+                )
+                .unwrap();
+            t.id
+        };
+
+        let t1 = mk_due(&ws_a, "Emergency Alpha");
+        let escalated_1 =
+            mcp_studio_storage::tickets::escalate_due_emergency_requests(conn.conn(), now + 10)
+                .unwrap();
+        assert_eq!(escalated_1.len(), 1);
+
+        let t2 = mk_due(&ws_a, "Emergency Beta");
+        let t_other = mk_due(&ws_b, "Emergency Other WS");
+        let escalated_2 =
+            mcp_studio_storage::tickets::escalate_due_emergency_requests(conn.conn(), now + 20)
+                .unwrap();
+        assert_eq!(escalated_2.len(), 2);
+
+        (ws_b, t1, t2, t_other)
+    };
+
+    let id1 =
+        crate::disputes_api::governance_event_id_for(&state, &ws_a, "ticket.emergency", Some(&t1))
+            .expect("event_id for t1");
+    let id2 =
+        crate::disputes_api::governance_event_id_for(&state, &ws_a, "ticket.emergency", Some(&t2))
+            .expect("event_id for t2");
+    let id_other = crate::disputes_api::governance_event_id_for(
+        &state,
+        &ws_b,
+        "ticket.emergency",
+        Some(&t_other),
+    )
+    .expect("event_id for t_other");
+
+    // 1. since_ts=0 replays both ws_a emergency events with matching SSE `id:` cursors.
+    let res_all = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "/api/v1/events?once=true&workspace_id={ws_a}&since_ts=0"
+                ))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_all.status(), StatusCode::OK);
+    let body_all = String::from_utf8(
+        res_all
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body_all.contains("event: ticket.emergency"), "{body_all}");
+    assert!(body_all.contains(&format!("id: {id1}")), "{body_all}");
+    assert!(body_all.contains(&format!("id: {id2}")), "{body_all}");
+    assert!(!body_all.contains(&format!("id: {id_other}")), "{body_all}");
+
+    // 2. Catch-up via `last_seen_id` query parameter skips id1 and replays only id2.
+    let res_q = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "/api/v1/events?once=true&workspace_id={ws_a}&last_seen_id={id1}"
+                ))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_q.status(), StatusCode::OK);
+    let body_q = String::from_utf8(
+        res_q
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body_q.contains("event: ticket.emergency"), "{body_q}");
+    assert!(!body_q.contains(&format!("id: {id1}")), "{body_q}");
+    assert!(body_q.contains(&format!("id: {id2}")), "{body_q}");
+    assert!(!body_q.contains(&format!("id: {id_other}")), "{body_q}");
+
+    // 3. Catch-up via `Last-Event-ID` header skips id1 and replays only id2.
+    let res_hdr = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/v1/events?once=true&workspace_id={ws_a}"))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .header("last-event-id", &id1)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_hdr.status(), StatusCode::OK);
+    let body_hdr = String::from_utf8(
+        res_hdr
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body_hdr.contains("event: ticket.emergency"), "{body_hdr}");
+    assert!(!body_hdr.contains(&format!("id: {id1}")), "{body_hdr}");
+    assert!(body_hdr.contains(&format!("id: {id2}")), "{body_hdr}");
+    assert!(!body_hdr.contains(&format!("id: {id_other}")), "{body_hdr}");
+
     std::fs::remove_dir_all(&dir).ok();
 }
 

@@ -1373,6 +1373,7 @@ pub struct GovernanceEvent {
 fn map_audit_action_to_event(action: &str) -> &'static str {
     match action {
         "ticket.claim_rejected" => "claim.rejected",
+        "ticket.emergency_escalated" => "ticket.emergency",
         "dispute.opened" => "dispute.opened",
         "dispute.escalated" => "dispute.escalated",
         "dispute.resolved" | "dispute.disagree_and_commit" => "dispute.resolved",
@@ -1390,6 +1391,7 @@ pub fn latest_governance_event_id(
 ) -> Result<Option<String>, DisputeError> {
     let actions_sql = match event {
         "claim.rejected" => "('ticket.claim_rejected')",
+        "ticket.emergency" => "('ticket.emergency_escalated')",
         "dispute.opened" => "('dispute.opened')",
         "dispute.escalated" => "('dispute.escalated')",
         "dispute.resolved" => "('dispute.resolved','dispute.disagree_and_commit')",
@@ -1411,7 +1413,7 @@ pub fn latest_governance_event_id(
     .map_err(|e| from_sql(e, &sql))
 }
 
-/// Lists durable governance events (`claim.rejected`, `dispute.*`) ordered chronologically
+/// Lists durable governance events (`claim.rejected`, `ticket.emergency`, `dispute.*`) ordered chronologically
 /// for catch-up replay using `since_ts` and/or `last_seen_id` (`R5`).
 ///
 /// When `last_seen_id` resolves to a row in `audit_log`, events strictly after that row's
@@ -1438,7 +1440,7 @@ pub fn list_governance_events(
     };
 
     let mut out = Vec::new();
-    let base_actions = "('ticket.claim_rejected','dispute.opened','dispute.resolved','dispute.escalated','dispute.disagree_and_commit')";
+    let base_actions = "('ticket.claim_rejected','ticket.emergency_escalated','dispute.opened','dispute.resolved','dispute.escalated','dispute.disagree_and_commit')";
     let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<GovernanceEvent> {
         let action: String = r.get(2)?;
         Ok(GovernanceEvent {
@@ -2629,6 +2631,101 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn t_sh_6_ticket_emergency_escalated_cursor_and_catchup() {
+        let (dir, db, now) = setup();
+        let conn = db.conn();
+        let ws_other = create_workspace(
+            conn,
+            &NewWorkspace {
+                slug: "ws-emg-other".into(),
+                title: "Other Emergency WS".into(),
+                description: String::new(),
+                project_dir: dir.to_string_lossy().into_owned(),
+                host: "127.0.0.1".into(),
+                preferred_port: None,
+                mcp_name: "emg-other".into(),
+                mcp_version: "0.1.0".into(),
+                mcp_instructions: String::new(),
+                auth_mode: "bearer".into(),
+                auto_start: false,
+                symbol_source: "auto".into(),
+                ignored_paths_json: "[]".into(),
+            },
+            now,
+        )
+        .unwrap()
+        .id;
+
+        let mk_due_emergency = |ws: &str, title: &str, due_at: i64| -> String {
+            let t = crate::tickets::create_ticket(conn, ws, title, "", "[]", None, now).unwrap();
+            conn.execute(
+                "UPDATE tickets
+                    SET state = 'requested',
+                        request_urgency = 'emergency',
+                        created_by_session_id = 's-creator',
+                        emergency_at = ?1
+                  WHERE workspace_id = ?2 AND id = ?3",
+                params![due_at, ws, t.id],
+            )
+            .unwrap();
+            t.id
+        };
+
+        let t1 = mk_due_emergency(DEFAULT_WORKSPACE, "Emergency 1", now + 10);
+        let t2 = mk_due_emergency(DEFAULT_WORKSPACE, "Emergency 2", now + 10);
+        let t_other = mk_due_emergency(&ws_other, "Other Emergency", now + 10);
+
+        // Escalate t1 and t2 at the exact same millisecond to exercise `(created_at, id)` tie-breaking.
+        let escalated = crate::tickets::escalate_due_emergency_requests(conn, now + 20).unwrap();
+        assert_eq!(escalated.len(), 3);
+
+        let id1 =
+            latest_governance_event_id(conn, DEFAULT_WORKSPACE, "ticket.emergency", Some(&t1))
+                .unwrap()
+                .expect("expected audit cursor for t1");
+        let id2 =
+            latest_governance_event_id(conn, DEFAULT_WORKSPACE, "ticket.emergency", Some(&t2))
+                .unwrap()
+                .expect("expected audit cursor for t2");
+        assert_ne!(id1, id2);
+        assert!(
+            latest_governance_event_id(conn, &ws_other, "ticket.emergency", Some(&t1))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            latest_governance_event_id(conn, &ws_other, "ticket.emergency", Some(&t_other))
+                .unwrap()
+                .is_some()
+        );
+
+        let all_default =
+            list_governance_events(conn, Some(DEFAULT_WORKSPACE), Some(0), None, 20).unwrap();
+        assert_eq!(all_default.len(), 2);
+        assert!(all_default.iter().all(|e| e.event == "ticket.emergency"));
+        assert!(
+            all_default
+                .iter()
+                .all(|e| e.action == "ticket.emergency_escalated")
+        );
+
+        let first = &all_default[0];
+        let second = &all_default[1];
+        let after_first =
+            list_governance_events(conn, Some(DEFAULT_WORKSPACE), None, Some(&first.id), 20)
+                .unwrap();
+        assert_eq!(after_first.len(), 1);
+        assert_eq!(after_first[0].id, second.id);
+        assert_eq!(after_first[0].event, "ticket.emergency");
+
+        let other_only = list_governance_events(conn, Some(&ws_other), Some(0), None, 20).unwrap();
+        assert_eq!(other_only.len(), 1);
+        assert_eq!(other_only[0].target_id, t_other);
 
         std::fs::remove_dir_all(&dir).ok();
     }

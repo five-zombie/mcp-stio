@@ -439,20 +439,32 @@ async fn run(cfg: config::Config, env: EnvLookup) {
                 match st_janitor.runtime.run_janitor_tick_full(now) {
                     Ok((_, _, escalated, due_disputes)) => {
                         for (ws_id, tid, creator_sid) in escalated {
-                            let ev_payload = serde_json::json!({
+                            let event_id = mcp_studio_server::disputes_api::governance_event_id_for(
+                                &st_janitor,
+                                &ws_id,
+                                "ticket.emergency",
+                                Some(&tid),
+                            );
+                            let mut ev_val = serde_json::json!({
                                 "workspace_id": ws_id,
                                 "ticket_id": tid,
                                 "created_by_session_id": creator_sid,
                                 "reason": "lead_review_timeout_180s",
                                 "escalated_at": now,
-                            })
-                            .to_string();
+                            });
+                            let updated_payload = ev_val.to_string();
+                            if let Some(ref eid) = event_id
+                                && let Some(obj) = ev_val.as_object_mut()
+                            {
+                                obj.insert("event_id".to_string(), serde_json::json!(eid));
+                            }
+                            let ev_payload = ev_val.to_string();
                             st_janitor
                                 .control
                                 .publish_event("ticket.emergency", ev_payload.clone());
                             st_janitor
                                 .control
-                                .publish_event("ticket.updated", ev_payload.clone());
+                                .publish_event("ticket.updated", updated_payload);
                             observability::dispatch_webhooks_for_event(
                                 &st_janitor,
                                 Some(ws_id.as_str()),

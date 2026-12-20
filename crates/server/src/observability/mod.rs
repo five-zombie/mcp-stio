@@ -1559,7 +1559,11 @@ const LIVE_SSE_TICK_INTERVAL: Duration = Duration::from_secs(2);
 fn extract_governance_sse_id(ev_name: &str, data: &str) -> Option<String> {
     if !matches!(
         ev_name,
-        "claim.rejected" | "dispute.opened" | "dispute.resolved" | "dispute.escalated"
+        "claim.rejected"
+            | "ticket.emergency"
+            | "dispute.opened"
+            | "dispute.resolved"
+            | "dispute.escalated"
     ) {
         return None;
     }
