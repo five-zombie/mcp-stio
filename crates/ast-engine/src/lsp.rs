@@ -8,13 +8,13 @@
 //! - Converts LSP 0-based `(line, character)` ranges into exact UTF-8 byte offsets
 //!   under the exact same `SymbolSource` contract as `TreeSitterSource`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -28,8 +28,77 @@ const DEFAULT_LSP_TIMEOUT_MS: u64 = 2_500;
 pub const DEFAULT_LSP_IDLE_TTL_SECS: u64 = 120;
 pub const MAX_POOLED_LSP_SESSIONS: usize = 4;
 const MAX_LSP_FRAME_BYTES: usize = 2 * 1024 * 1024;
+const MAX_LSP_STDERR_BYTES: usize = 4 * 1024;
+const LSP_STDERR_EOF_WAIT_MS: u64 = 50;
 const LSP_EXIT_GRACE_MS: u64 = 150;
 const LSP_EXIT_POLL_MS: u64 = 5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LspTextDocumentSync {
+    None,
+    Full,
+    Incremental,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LspServerCapabilities {
+    text_document_sync: LspTextDocumentSync,
+    open_close: bool,
+    document_symbol_provider: bool,
+    definition_provider: bool,
+    references_provider: bool,
+    hover_provider: bool,
+    rename_provider: bool,
+}
+
+impl Default for LspServerCapabilities {
+    fn default() -> Self {
+        Self {
+            text_document_sync: LspTextDocumentSync::Full,
+            open_close: true,
+            document_symbol_provider: false,
+            definition_provider: false,
+            references_provider: false,
+            hover_provider: false,
+            rename_provider: false,
+        }
+    }
+}
+
+#[derive(Default)]
+struct StderrTailState {
+    buf: VecDeque<u8>,
+    done: bool,
+}
+
+fn append_stderr_tail(buf: &mut VecDeque<u8>, chunk: &[u8], cap: usize) {
+    if cap == 0 || chunk.is_empty() {
+        return;
+    }
+    if chunk.len() >= cap {
+        buf.clear();
+        buf.extend(&chunk[chunk.len() - cap..]);
+        return;
+    }
+    let overflow = (buf.len() + chunk.len()).saturating_sub(cap);
+    for _ in 0..overflow {
+        buf.pop_front();
+    }
+    buf.extend(chunk);
+}
+
+fn decode_stderr_tail(buf: &VecDeque<u8>) -> String {
+    let mut bytes: Vec<u8> = buf.iter().copied().collect();
+    // Skip leading UTF-8 continuation bytes left after front truncation.
+    let start = bytes
+        .iter()
+        .position(|b| (b & 0b1100_0000) != 0b1000_0000)
+        .unwrap_or(bytes.len());
+    if start > 0 {
+        bytes.drain(..start);
+    }
+    String::from_utf8_lossy(&bytes).trim().to_string()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct LspPoolKey {
@@ -267,7 +336,7 @@ impl LspSidecarSource {
         } else {
             let mut session = LspStdioSession::spawn(&bin, &args, &self.project_dir, self.timeout)?;
             let root_uri = self.root_uri();
-            let _init_res = session.request(
+            let init_res = session.request(
                 1,
                 "initialize",
                 json!({
@@ -285,6 +354,7 @@ impl LspSidecarSource {
                     }
                 }),
             )?;
+            session.capabilities = parse_server_capabilities(&init_res);
             session.notify("initialized", json!({}))?;
             PooledLspEntry {
                 session,
@@ -297,22 +367,29 @@ impl LspSidecarSource {
         entry.session.timeout = self.timeout;
         entry.session.collected_diagnostics.clear();
         let doc_uri = self.document_uri();
+        entry.session.target_doc_uri = Some(doc_uri.clone());
         let next_ver = entry.doc_versions.get(&doc_uri).copied().unwrap_or(0) + 1;
-        entry.doc_versions.insert(doc_uri.clone(), next_ver);
 
         let sync_res = if next_ver == 1 {
-            entry.session.notify(
-                "textDocument/didOpen",
-                json!({
-                    "textDocument": {
-                        "uri": doc_uri,
-                        "languageId": lsp_language_id(self.lang),
-                        "version": next_ver,
-                        "text": source,
-                    }
-                }),
-            )
-        } else {
+            if entry.session.capabilities.open_close {
+                entry.doc_versions.insert(doc_uri.clone(), next_ver);
+                entry.session.notify(
+                    "textDocument/didOpen",
+                    json!({
+                        "textDocument": {
+                            "uri": doc_uri,
+                            "languageId": lsp_language_id(self.lang),
+                            "version": next_ver,
+                            "text": source,
+                        }
+                    }),
+                )
+            } else {
+                Ok(())
+            }
+        } else if entry.session.capabilities.text_document_sync != LspTextDocumentSync::None {
+            // Whole-document contentChanges (without `range`) are valid for both Full and Incremental sync.
+            entry.doc_versions.insert(doc_uri.clone(), next_ver);
             entry.session.notify(
                 "textDocument/didChange",
                 json!({
@@ -323,8 +400,14 @@ impl LspSidecarSource {
                     "contentChanges": [{ "text": source }],
                 }),
             )
+        } else {
+            Ok(())
         };
         if let Err(e) = sync_res {
+            if next_ver == 1 {
+                entry.doc_versions.remove(&doc_uri);
+            }
+            entry.session.target_doc_uri = None;
             shutdown_lsp_session(&mut entry);
             return Err(e);
         }
@@ -334,6 +417,7 @@ impl LspSidecarSource {
         match op(&mut entry.session, req_id, &doc_uri) {
             Ok(out) => {
                 let diags = std::mem::take(&mut entry.session.collected_diagnostics);
+                entry.session.target_doc_uri = None;
                 entry.last_used = Instant::now();
                 let overflow = {
                     let mut pool = lsp_session_pool()
@@ -353,6 +437,7 @@ impl LspSidecarSource {
                 Ok((out, diags))
             }
             Err(e) => {
+                entry.session.target_doc_uri = None;
                 shutdown_lsp_session(&mut entry);
                 Err(e)
             }
@@ -629,6 +714,19 @@ fn wait_for_graceful_exit(child: &mut Child, grace: Duration) {
 }
 
 fn shutdown_lsp_session(entry: &mut PooledLspEntry) {
+    if entry.session.capabilities.open_close {
+        let mut uris: Vec<String> = entry.doc_versions.keys().cloned().collect();
+        uris.sort();
+        for uri in uris {
+            if let Err(e) = entry.session.notify(
+                "textDocument/didClose",
+                json!({ "textDocument": { "uri": uri } }),
+            ) {
+                eprintln!("mcp-studio-ast-engine: LSP didClose notify warning: {e}");
+            }
+        }
+    }
+    entry.doc_versions.clear();
     if let Err(e) = entry
         .session
         .request_best_effort(entry.next_req_id, "shutdown", Value::Null)
@@ -662,7 +760,10 @@ impl Drop for ChildGuard {
 struct LspStdioSession {
     guard: ChildGuard,
     rx: Receiver<Result<Value, String>>,
+    stderr_tail: Arc<(Mutex<StderrTailState>, Condvar)>,
+    capabilities: LspServerCapabilities,
     timeout: Duration,
+    target_doc_uri: Option<String>,
     collected_diagnostics: Vec<LspDiagnostic>,
 }
 
@@ -673,7 +774,7 @@ impl LspStdioSession {
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| AstError::ExternalUnavailable(format!("failed to spawn LSP: {e}")))?;
 
@@ -683,6 +784,42 @@ impl LspStdioSession {
                 "LSP stdout pipe unavailable".to_string(),
             ));
         };
+        let Some(stderr) = child.stderr.take() else {
+            terminate_lsp_child(&mut child);
+            return Err(AstError::ExternalUnavailable(
+                "LSP stderr pipe unavailable".to_string(),
+            ));
+        };
+
+        let stderr_tail = Arc::new((
+            Mutex::new(StderrTailState {
+                buf: VecDeque::with_capacity(MAX_LSP_STDERR_BYTES),
+                done: false,
+            }),
+            Condvar::new(),
+        ));
+        let tail_writer = Arc::clone(&stderr_tail);
+        thread::spawn(move || {
+            let mut reader = stderr;
+            let mut buf = [0u8; 1024];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let (lock, _) = &*tail_writer;
+                        let mut state =
+                            lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        append_stderr_tail(&mut state.buf, &buf[..n], MAX_LSP_STDERR_BYTES);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            let (lock, cvar) = &*tail_writer;
+            let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.done = true;
+            cvar.notify_all();
+        });
 
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
@@ -708,30 +845,57 @@ impl LspStdioSession {
         Ok(Self {
             guard: ChildGuard { child },
             rx,
+            stderr_tail,
+            capabilities: LspServerCapabilities::default(),
             timeout,
+            target_doc_uri: None,
             collected_diagnostics: Vec::new(),
         })
+    }
+
+    fn stderr_tail_text(&self, wait_for_eof: bool) -> String {
+        let (lock, cvar) = &*self.stderr_tail;
+        let guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = if wait_for_eof && !guard.done {
+            let (waited, _) = cvar
+                .wait_timeout_while(guard, Duration::from_millis(LSP_STDERR_EOF_WAIT_MS), |s| {
+                    !s.done
+                })
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            waited
+        } else {
+            guard
+        };
+        decode_stderr_tail(&state.buf)
+    }
+
+    fn format_error_with_stderr(&self, msg: String, wait_for_eof: bool) -> String {
+        let tail = self.stderr_tail_text(wait_for_eof);
+        if tail.is_empty() {
+            msg
+        } else {
+            format!("{msg} (stderr tail: {tail})")
+        }
     }
 
     fn send_json(&mut self, payload: &Value) -> Result<(), AstError> {
         let body = serde_json::to_vec(payload)
             .map_err(|e| AstError::ExternalUnavailable(format!("LSP serialize error: {e}")))?;
-        let header = format!(
-            "Content-Length: {}
-
-",
-            body.len()
-        );
+        let header = format!("Content-Length: {}\r\n\r\n", body.len());
         let Some(stdin) = self.guard.child.stdin.as_mut() else {
             return Err(AstError::ExternalUnavailable(
-                "LSP stdin pipe closed".to_string(),
+                self.format_error_with_stderr("LSP stdin pipe closed".to_string(), true),
             ));
         };
         stdin
             .write_all(header.as_bytes())
             .and_then(|_| stdin.write_all(&body))
             .and_then(|_| stdin.flush())
-            .map_err(|e| AstError::ExternalUnavailable(format!("LSP write failed: {e}")))
+            .map_err(|e| {
+                AstError::ExternalUnavailable(
+                    self.format_error_with_stderr(format!("LSP write failed: {e}"), true),
+                )
+            })
     }
 
     fn notify(&mut self, method: &str, params: Value) -> Result<(), AstError> {
@@ -740,6 +904,56 @@ impl LspStdioSession {
             "method": method,
             "params": params,
         }))
+    }
+
+    fn handle_server_request(&mut self, msg: &Value) -> Result<bool, AstError> {
+        let Some(method) = msg.get("method").and_then(|m| m.as_str()) else {
+            return Ok(false);
+        };
+        let Some(req_id) = msg.get("id").filter(|v| !v.is_null()) else {
+            return Ok(false);
+        };
+        let reply = match method {
+            "workspace/configuration" => {
+                let count = msg
+                    .get("params")
+                    .and_then(|p| p.get("items"))
+                    .and_then(|i| i.as_array())
+                    .map(|a| a.len().max(1))
+                    .unwrap_or(1);
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": vec![Value::Null; count],
+                })
+            }
+            "window/workDoneProgress/create" | "client/registerCapability" => json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": Value::Null,
+            }),
+            other => json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32601,
+                    "message": format!("method not supported by client: {other}"),
+                }
+            }),
+        };
+        self.send_json(&reply)?;
+        Ok(true)
+    }
+
+    fn capture_published_diagnostics(&mut self, params: &Value) {
+        let Some(target) = self.target_doc_uri.as_deref() else {
+            return;
+        };
+        let uri = params.get("uri").and_then(|u| u.as_str()).unwrap_or("");
+        if uri == target {
+            self.collected_diagnostics
+                .extend(parse_published_diagnostics(params));
+        }
     }
 
     fn request(&mut self, id: i64, method: &str, params: Value) -> Result<Value, AstError> {
@@ -754,23 +968,46 @@ impl LspStdioSession {
         loop {
             let now = Instant::now();
             if now >= deadline {
-                return Err(AstError::ExternalUnavailable(format!(
-                    "LSP request '{method}' timed out after {}ms",
-                    self.timeout.as_millis()
-                )));
+                return Err(AstError::ExternalUnavailable(
+                    self.format_error_with_stderr(
+                        format!(
+                            "LSP request '{method}' timed out after {}ms",
+                            self.timeout.as_millis()
+                        ),
+                        false,
+                    ),
+                ));
             }
             let remaining = deadline - now;
-            let frame = self.rx.recv_timeout(remaining).map_err(|_| {
-                AstError::ExternalUnavailable(format!("LSP request '{method}' timed out or closed"))
+            let frame = self.rx.recv_timeout(remaining).map_err(|err| {
+                let (reason, wait_eof) = match err {
+                    mpsc::RecvTimeoutError::Timeout => (
+                        format!(
+                            "LSP request '{method}' timed out after {}ms",
+                            self.timeout.as_millis()
+                        ),
+                        false,
+                    ),
+                    mpsc::RecvTimeoutError::Disconnected => {
+                        (format!("LSP request '{method}' closed unexpectedly"), true)
+                    }
+                };
+                AstError::ExternalUnavailable(self.format_error_with_stderr(reason, wait_eof))
             })?;
-            let msg = frame.map_err(AstError::ExternalUnavailable)?;
+            let msg = frame.map_err(|e| {
+                AstError::ExternalUnavailable(self.format_error_with_stderr(e, true))
+            })?;
 
-            // Capture server-pushed diagnostics notifications while waiting for response.
+            // Reply to server-initiated requests before matching our own `id` so colliding ids never misroute.
+            if self.handle_server_request(&msg)? {
+                continue;
+            }
+
+            // Capture server-pushed diagnostics notifications strictly for the active document URI.
             if msg.get("method").and_then(|m| m.as_str()) == Some("textDocument/publishDiagnostics")
             {
                 if let Some(params) = msg.get("params") {
-                    self.collected_diagnostics
-                        .extend(parse_published_diagnostics(params));
+                    self.capture_published_diagnostics(params);
                 }
                 continue;
             }
@@ -781,9 +1018,12 @@ impl LspStdioSession {
                         .get("message")
                         .and_then(|m| m.as_str())
                         .unwrap_or("LSP error");
-                    return Err(AstError::ExternalUnavailable(format!(
-                        "LSP '{method}' failed: {message}"
-                    )));
+                    return Err(AstError::ExternalUnavailable(
+                        self.format_error_with_stderr(
+                            format!("LSP '{method}' failed: {message}"),
+                            false,
+                        ),
+                    ));
                 }
                 return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
             }
@@ -816,13 +1056,21 @@ impl LspStdioSession {
             let Ok(msg) = frame else {
                 break;
             };
+            match self.handle_server_request(&msg) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(e) => {
+                    eprintln!("mcp-studio-ast-engine: failed replying to LSP server request: {e}");
+                    break;
+                }
+            }
             if msg.get("method").and_then(|m| m.as_str()) == Some("textDocument/publishDiagnostics")
                 && let Some(params) = msg.get("params")
             {
                 let uri = params.get("uri").and_then(|u| u.as_str()).unwrap_or("");
-                self.collected_diagnostics
-                    .extend(parse_published_diagnostics(params));
                 if uri == target_uri {
+                    self.collected_diagnostics
+                        .extend(parse_published_diagnostics(params));
                     break;
                 }
             }
@@ -871,6 +1119,53 @@ fn read_lsp_frame<R: BufRead>(reader: &mut R) -> Result<Option<Value>, String> {
 }
 
 // ------------------------------------------------------------ response parsing
+
+fn capability_enabled(caps: &Value, key: &str) -> bool {
+    match caps.get(key) {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Object(_)) => true,
+        _ => false,
+    }
+}
+
+fn parse_text_document_sync(val: Option<&Value>) -> (LspTextDocumentSync, bool) {
+    match val {
+        Some(Value::Number(n)) => match n.as_u64() {
+            Some(0) => (LspTextDocumentSync::None, false),
+            Some(1) => (LspTextDocumentSync::Full, true),
+            Some(2) => (LspTextDocumentSync::Incremental, true),
+            _ => (LspTextDocumentSync::Full, true),
+        },
+        Some(Value::Object(obj)) => {
+            let sync = match obj.get("change").and_then(|v| v.as_u64()) {
+                Some(0) => LspTextDocumentSync::None,
+                Some(1) => LspTextDocumentSync::Full,
+                Some(2) => LspTextDocumentSync::Incremental,
+                _ => LspTextDocumentSync::Full,
+            };
+            let open_close = obj
+                .get("openClose")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(sync != LspTextDocumentSync::None);
+            (sync, open_close)
+        }
+        _ => (LspTextDocumentSync::Full, true),
+    }
+}
+
+fn parse_server_capabilities(init_result: &Value) -> LspServerCapabilities {
+    let caps = init_result.get("capabilities").unwrap_or(&Value::Null);
+    let (text_document_sync, open_close) = parse_text_document_sync(caps.get("textDocumentSync"));
+    LspServerCapabilities {
+        text_document_sync,
+        open_close,
+        document_symbol_provider: capability_enabled(caps, "documentSymbolProvider"),
+        definition_provider: capability_enabled(caps, "definitionProvider"),
+        references_provider: capability_enabled(caps, "referencesProvider"),
+        hover_provider: capability_enabled(caps, "hoverProvider"),
+        rename_provider: capability_enabled(caps, "renameProvider"),
+    }
+}
 
 fn line_col_to_byte_offset(source: &str, target_line: usize, target_col_utf16: usize) -> usize {
     let mut cur_line = 0usize;
@@ -1405,6 +1700,514 @@ const x = run();
             total
         );
         assert_eq!(all_events.lines().filter(|l| *l == "exit").count(), total);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t_sh_7_diagnostics_isolated_per_uri_and_did_close_on_evict() {
+        let _guard = pool_test_lock();
+        reap_lsp_sessions(Duration::ZERO, 0);
+
+        let dir = std::env::temp_dir().join(format!(
+            "mcp_studio_lsp_tsh7_iso_{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join("src")).unwrap();
+        let file_a = dir.join("src/a.rs");
+        let file_b = dir.join("src/b.rs");
+        fs::write(&file_a, "fn a() {}\n").unwrap();
+        fs::write(&file_b, "fn b() {}\n").unwrap();
+        let uri_a = path_to_file_uri(&file_a);
+        let uri_b = path_to_file_uri(&file_b);
+
+        let mock_script = dir.join("mock_iso.py");
+        let log_path = dir.join("events.log");
+        let log_lit = serde_json::to_string(&log_path.to_string_lossy().into_owned()).unwrap();
+        let uri_a_lit = serde_json::to_string(&uri_a).unwrap();
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import sys, json
+
+LOG_PATH = {log_lit}
+FOREIGN_URI = {uri_a_lit}
+
+def log_event(line):
+    with open(LOG_PATH, "a", encoding="utf-8") as lf:
+        lf.write(line + "\n")
+
+def read_msg():
+    headers = {{}}
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            return None
+        line = line.strip()
+        if not line:
+            break
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    length = int(headers.get("content-length", "0"))
+    if length <= 0:
+        return None
+    return json.loads(sys.stdin.read(length))
+
+def send_msg(obj):
+    raw = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {{len(raw)}}\r\n\r\n".encode("ascii") + raw)
+    sys.stdout.buffer.flush()
+
+def publish_diag(uri, msg, sev=1):
+    send_msg({{
+        "jsonrpc": "2.0",
+        "method": "textDocument/publishDiagnostics",
+        "params": {{
+            "uri": uri,
+            "diagnostics": [{{
+                "range": {{"start": {{"line": 0, "character": 0}}, "end": {{"line": 0, "character": 1}}}},
+                "severity": sev,
+                "message": msg,
+            }}]
+        }}
+    }})
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        send_msg({{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "capabilities": {{
+                    "textDocumentSync": {{"openClose": True, "change": 2}},
+                    "documentSymbolProvider": True,
+                    "definitionProvider": True,
+                    "referencesProvider": True,
+                    "hoverProvider": False,
+                    "renameProvider": {{"prepareProvider": True}}
+                }}
+            }}
+        }})
+    elif method == "textDocument/didOpen":
+        uri = msg["params"]["textDocument"]["uri"]
+        log_event(f"didOpen:{{uri}}")
+        if uri != FOREIGN_URI:
+            publish_diag(FOREIGN_URI, "foreign leak", sev=1)
+        publish_diag(uri, f"diag:{{uri}}", sev=2)
+    elif method == "textDocument/didChange":
+        uri = msg["params"]["textDocument"]["uri"]
+        log_event(f"didChange:{{uri}}")
+        publish_diag(FOREIGN_URI, "foreign leak on change", sev=1)
+        publish_diag(uri, f"diag-change:{{uri}}", sev=2)
+    elif method == "textDocument/documentSymbol":
+        send_msg({{"jsonrpc": "2.0", "id": req_id, "result": []}})
+    elif method == "textDocument/didClose":
+        uri = msg["params"]["textDocument"]["uri"]
+        log_event(f"didClose:{{uri}}")
+    elif method == "shutdown":
+        log_event("shutdown")
+        send_msg({{"jsonrpc": "2.0", "id": req_id, "result": None}})
+    elif method == "exit":
+        log_event("exit")
+        break
+"#
+        );
+        fs::write(&mock_script, script).unwrap();
+
+        let lsp_a = LspSidecarSource::new(&dir)
+            .with_file_path("src/a.rs")
+            .with_binary("python3")
+            .with_args([mock_script.to_string_lossy().to_string()]);
+        let lsp_b = LspSidecarSource::new(&dir)
+            .with_file_path("src/b.rs")
+            .with_binary("python3")
+            .with_args([mock_script.to_string_lossy().to_string()]);
+
+        let (_, diags_a) = lsp_a
+            .document_symbols_with_diagnostics("fn a() {}\n")
+            .unwrap();
+        assert_eq!(diags_a.len(), 1);
+        assert_eq!(diags_a[0].message, format!("diag:{uri_a}"));
+
+        // Querying b.rs must ignore foreign diagnostics published for a.rs.
+        let (_, diags_b) = lsp_b
+            .document_symbols_with_diagnostics("fn b() {}\n")
+            .unwrap();
+        assert_eq!(diags_b.len(), 1);
+        assert_eq!(diags_b[0].message, format!("diag:{uri_b}"));
+
+        // Overlay drain on b.rs after didChange must also ignore foreign a.rs leak.
+        let overlay_b = lsp_b
+            .check_overlay_diagnostics("fn b() { let _ = 1; }\n", Duration::from_millis(500))
+            .unwrap();
+        assert_eq!(overlay_b.len(), 1);
+        assert_eq!(overlay_b[0].message, format!("diag-change:{uri_b}"));
+
+        assert_eq!(reap_lsp_sessions(Duration::ZERO, 0), 1);
+        let events: Vec<String> = fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        assert!(events.contains(&format!("didOpen:{uri_a}")), "{events:?}");
+        assert!(events.contains(&format!("didOpen:{uri_b}")), "{events:?}");
+        assert!(events.contains(&format!("didChange:{uri_b}")), "{events:?}");
+        assert!(events.contains(&format!("didClose:{uri_a}")), "{events:?}");
+        assert!(events.contains(&format!("didClose:{uri_b}")), "{events:?}");
+        let close_pos = events
+            .iter()
+            .position(|e| e.starts_with("didClose:"))
+            .unwrap();
+        let shut_pos = events.iter().position(|e| e == "shutdown").unwrap();
+        assert!(
+            close_pos < shut_pos,
+            "didClose must precede shutdown: {events:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t_sh_7_server_initiated_requests_and_capabilities_parsing() {
+        // Unit checks on capability parsing across integer, object, and omitted forms.
+        let caps_default = parse_server_capabilities(&json!({ "capabilities": {} }));
+        assert_eq!(caps_default.text_document_sync, LspTextDocumentSync::Full);
+        assert!(caps_default.open_close);
+        assert!(!caps_default.definition_provider);
+
+        let caps_none = parse_server_capabilities(&json!({
+            "capabilities": { "textDocumentSync": 0 }
+        }));
+        assert_eq!(caps_none.text_document_sync, LspTextDocumentSync::None);
+        assert!(!caps_none.open_close);
+
+        let caps_obj = parse_server_capabilities(&json!({
+            "capabilities": {
+                "textDocumentSync": { "openClose": true, "change": 2 },
+                "documentSymbolProvider": { "label": "rust" },
+                "definitionProvider": true,
+                "referencesProvider": { "workDoneProgress": true },
+                "hoverProvider": false,
+                "renameProvider": { "prepareProvider": true }
+            }
+        }));
+        assert_eq!(
+            caps_obj.text_document_sync,
+            LspTextDocumentSync::Incremental
+        );
+        assert!(caps_obj.open_close);
+        assert!(caps_obj.document_symbol_provider);
+        assert!(caps_obj.definition_provider);
+        assert!(caps_obj.references_provider);
+        assert!(!caps_obj.hover_provider);
+        assert!(caps_obj.rename_provider);
+
+        let caps_no_oc = parse_server_capabilities(&json!({
+            "capabilities": {
+                "textDocumentSync": { "openClose": false, "change": 0 }
+            }
+        }));
+        assert_eq!(caps_no_oc.text_document_sync, LspTextDocumentSync::None);
+        assert!(!caps_no_oc.open_close);
+
+        let _guard = pool_test_lock();
+        reap_lsp_sessions(Duration::ZERO, 0);
+
+        let dir = std::env::temp_dir().join(format!(
+            "mcp_studio_lsp_tsh7_srvreq_{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join("src")).unwrap();
+        let mock_script = dir.join("mock_srvreq.py");
+        let log_path = dir.join("events.log");
+        let log_lit = serde_json::to_string(&log_path.to_string_lossy().into_owned()).unwrap();
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import sys, json
+
+LOG_PATH = {log_lit}
+
+def log_event(obj):
+    with open(LOG_PATH, "a", encoding="utf-8") as lf:
+        lf.write(json.dumps(obj) + "\n")
+
+def read_msg():
+    headers = {{}}
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            return None
+        line = line.strip()
+        if not line:
+            break
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    length = int(headers.get("content-length", "0"))
+    if length <= 0:
+        return None
+    return json.loads(sys.stdin.read(length))
+
+def send_msg(obj):
+    raw = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {{len(raw)}}\r\n\r\n".encode("ascii") + raw)
+    sys.stdout.buffer.flush()
+
+doc_uri = ""
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        # Intentionally collide server request id=1 with client's initialize id=1.
+        send_msg({{"jsonrpc": "2.0", "id": 1, "method": "workspace/configuration", "params": {{"items": [{{"section": "rust-analyzer"}}]}}}})
+        r1 = read_msg()
+        log_event({{"kind": "cfg1", "msg": r1}})
+        send_msg({{"jsonrpc": "2.0", "id": 2, "method": "workspace/configuration", "params": {{"items": [{{"section": "a"}}, {{"section": "b"}}]}}}})
+        r2 = read_msg()
+        log_event({{"kind": "cfg2", "msg": r2}})
+        send_msg({{"jsonrpc": "2.0", "id": 3, "method": "window/workDoneProgress/create", "params": {{"token": "t"}}}})
+        r3 = read_msg()
+        log_event({{"kind": "progress", "msg": r3}})
+        send_msg({{"jsonrpc": "2.0", "id": 4, "method": "client/registerCapability", "params": {{"registrations": []}}}})
+        r4 = read_msg()
+        log_event({{"kind": "reg", "msg": r4}})
+        send_msg({{"jsonrpc": "2.0", "id": 5, "method": "window/showMessageRequest", "params": {{"type": 3, "message": "hi"}}}})
+        r5 = read_msg()
+        log_event({{"kind": "unsupported", "msg": r5}})
+        send_msg({{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "capabilities": {{
+                    "textDocumentSync": {{"openClose": True, "change": 1}},
+                    "documentSymbolProvider": True
+                }}
+            }}
+        }})
+    elif method == "textDocument/didOpen":
+        doc_uri = msg["params"]["textDocument"]["uri"]
+    elif method == "textDocument/didChange":
+        # Exercise server-initiated request handling inside drain_diagnostics_until.
+        send_msg({{"jsonrpc": "2.0", "id": 99, "method": "workspace/configuration", "params": {{"items": []}}}})
+        r99 = read_msg()
+        log_event({{"kind": "drain_cfg", "msg": r99}})
+        send_msg({{
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {{
+                "uri": doc_uri,
+                "diagnostics": [{{
+                    "range": {{"start": {{"line": 0, "character": 0}}, "end": {{"line": 0, "character": 1}}}},
+                    "severity": 3,
+                    "message": "after-cfg"
+                }}]
+            }}
+        }})
+    elif method == "textDocument/documentSymbol":
+        send_msg({{"jsonrpc": "2.0", "id": req_id, "result": []}})
+    elif method == "shutdown":
+        send_msg({{"jsonrpc": "2.0", "id": req_id, "result": None}})
+    elif method == "exit":
+        break
+"#
+        );
+        fs::write(&mock_script, script).unwrap();
+
+        let lsp = LspSidecarSource::new(&dir)
+            .with_file_path("src/lib.rs")
+            .with_binary("python3")
+            .with_args([mock_script.to_string_lossy().to_string()]);
+        assert!(lsp.list_symbols("fn a() {}").unwrap().is_empty());
+        let diags = lsp
+            .check_overlay_diagnostics("fn a() {}\n", Duration::from_millis(500))
+            .unwrap();
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].message, "after-cfg");
+        reap_lsp_sessions(Duration::ZERO, 0);
+
+        let entries: Vec<Value> = fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let find = |k: &str| entries.iter().find(|e| e["kind"] == k).unwrap()["msg"].clone();
+        assert_eq!(find("cfg1")["id"], 1);
+        assert_eq!(find("cfg1")["result"], json!([null]));
+        assert_eq!(find("cfg2")["id"], 2);
+        assert_eq!(find("cfg2")["result"], json!([null, null]));
+        assert_eq!(find("progress")["id"], 3);
+        assert_eq!(find("progress")["result"], Value::Null);
+        assert_eq!(find("reg")["id"], 4);
+        assert_eq!(find("reg")["result"], Value::Null);
+        assert_eq!(find("unsupported")["id"], 5);
+        assert_eq!(find("unsupported")["error"]["code"], -32601);
+        assert_eq!(find("drain_cfg")["id"], 99);
+        assert_eq!(find("drain_cfg")["result"], json!([null]));
+
+        // Verify `textDocumentSync: 0` skips didOpen/didChange/didClose notifications.
+        let no_sync_script = dir.join("mock_nosync.py");
+        let no_sync_log = dir.join("nosync.log");
+        let ns_log_lit =
+            serde_json::to_string(&no_sync_log.to_string_lossy().into_owned()).unwrap();
+        fs::write(
+            &no_sync_script,
+            format!(
+                r#"#!/usr/bin/env python3
+import sys, json
+LOG_PATH = {ns_log_lit}
+def log_event(m):
+    with open(LOG_PATH, "a", encoding="utf-8") as lf:
+        lf.write(m + "\n")
+def read_msg():
+    headers = {{}}
+    while True:
+        line = sys.stdin.readline()
+        if not line: return None
+        line = line.strip()
+        if not line: break
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    length = int(headers.get("content-length", "0"))
+    return json.loads(sys.stdin.read(length)) if length > 0 else None
+def send_msg(obj):
+    raw = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {{len(raw)}}\r\n\r\n".encode("ascii") + raw)
+    sys.stdout.buffer.flush()
+while True:
+    msg = read_msg()
+    if msg is None: break
+    method, req_id = msg.get("method"), msg.get("id")
+    log_event(str(method))
+    if method == "initialize":
+        send_msg({{"jsonrpc": "2.0", "id": req_id, "result": {{"capabilities": {{"textDocumentSync": 0, "documentSymbolProvider": True}}}}}})
+    elif method == "textDocument/documentSymbol":
+        send_msg({{"jsonrpc": "2.0", "id": req_id, "result": []}})
+    elif method == "shutdown":
+        send_msg({{"jsonrpc": "2.0", "id": req_id, "result": None}})
+    elif method == "exit":
+        break
+"#
+            ),
+        )
+        .unwrap();
+        let lsp_ns = LspSidecarSource::new(&dir)
+            .with_file_path("src/ns.rs")
+            .with_binary("python3")
+            .with_args([no_sync_script.to_string_lossy().to_string()]);
+        assert!(lsp_ns.list_symbols("fn x() {}").unwrap().is_empty());
+        assert!(
+            lsp_ns
+                .list_symbols("fn x() { let a = 1; }")
+                .unwrap()
+                .is_empty()
+        );
+        reap_lsp_sessions(Duration::ZERO, 0);
+        let ns_events = fs::read_to_string(&no_sync_log).unwrap();
+        assert!(!ns_events.contains("textDocument/didOpen"), "{ns_events}");
+        assert!(!ns_events.contains("textDocument/didChange"), "{ns_events}");
+        assert!(!ns_events.contains("textDocument/didClose"), "{ns_events}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t_sh_7_stderr_ring_tail_bounded_and_surfaced_on_crash_and_timeout() {
+        // Unit check on ring buffer cap and UTF-8 leading continuation trim.
+        let mut buf = VecDeque::new();
+        append_stderr_tail(&mut buf, b"EARLY", MAX_LSP_STDERR_BYTES);
+        append_stderr_tail(&mut buf, "🚀".as_bytes(), MAX_LSP_STDERR_BYTES);
+        append_stderr_tail(
+            &mut buf,
+            &vec![b'x'; MAX_LSP_STDERR_BYTES + 10],
+            MAX_LSP_STDERR_BYTES,
+        );
+        assert_eq!(buf.len(), MAX_LSP_STDERR_BYTES);
+        assert!(!decode_stderr_tail(&buf).contains("EARLY"));
+
+        let mut split_buf = VecDeque::new();
+        append_stderr_tail(&mut split_buf, "a🚀tail".as_bytes(), 7);
+        assert_eq!(decode_stderr_tail(&split_buf), "tail");
+
+        let _guard = pool_test_lock();
+        reap_lsp_sessions(Duration::ZERO, 0);
+
+        let dir = std::env::temp_dir().join(format!(
+            "mcp_studio_lsp_tsh7_stderr_{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let crash_script = dir.join("mock_crash.py");
+        fs::write(
+            &crash_script,
+            r#"#!/usr/bin/env python3
+import sys
+sys.stderr.write("EARLY_MARKER " + ("A" * 8192) + " CRASH_TAIL_MARKER\n")
+sys.stderr.flush()
+sys.exit(1)
+"#,
+        )
+        .unwrap();
+        let crash_lsp = LspSidecarSource::new(&dir)
+            .with_file_path("src/lib.rs")
+            .with_binary("python3")
+            .with_args([crash_script.to_string_lossy().to_string()])
+            .with_timeout(Duration::from_secs(2));
+        let crash_err = crash_lsp.list_symbols("fn a() {}").unwrap_err();
+        let crash_msg = crash_err.to_string();
+        assert!(crash_msg.contains("CRASH_TAIL_MARKER"), "{crash_msg}");
+        assert!(!crash_msg.contains("EARLY_MARKER"), "{crash_msg}");
+        assert!(
+            crash_msg.len() <= MAX_LSP_STDERR_BYTES + 256,
+            "len={}",
+            crash_msg.len()
+        );
+
+        let timeout_script = dir.join("mock_timeout.py");
+        fs::write(
+            &timeout_script,
+            r#"#!/usr/bin/env python3
+import sys, time
+sys.stderr.write("TIMEOUT_STDERR_MARKER\n")
+sys.stderr.flush()
+time.sleep(5)
+"#,
+        )
+        .unwrap();
+        let timeout_lsp = LspSidecarSource::new(&dir)
+            .with_file_path("src/lib.rs")
+            .with_binary("python3")
+            .with_args([timeout_script.to_string_lossy().to_string()])
+            .with_timeout(Duration::from_millis(200));
+        let timeout_err = timeout_lsp.list_symbols("fn a() {}").unwrap_err();
+        let timeout_msg = timeout_err.to_string();
+        assert!(timeout_msg.contains("timed out"), "{timeout_msg}");
+        assert!(
+            timeout_msg.contains("TIMEOUT_STDERR_MARKER"),
+            "{timeout_msg}"
+        );
+
+        reap_lsp_sessions(Duration::ZERO, 0);
         let _ = fs::remove_dir_all(&dir);
     }
 }
