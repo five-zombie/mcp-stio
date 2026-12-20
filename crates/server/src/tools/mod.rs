@@ -1225,6 +1225,25 @@ impl ToolRuntime {
         }
     }
 
+    /// Load a workspace row strictly, counting `persist_errors` and returning `db_error`
+    /// on SQLite failure, or `not_found` when the workspace row does not exist (`T-SH.1`).
+    pub(super) fn load_workspace_required(
+        &self,
+        conn: &rusqlite::Connection,
+        workspace_id: &str,
+        context: &str,
+    ) -> Result<mcp_studio_storage::workspaces::Workspace, ToolFailure> {
+        mcp_studio_storage::workspaces::get(conn, workspace_id)
+            .map_err(|e| {
+                self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                ToolFailure::new(
+                    "db_error",
+                    format!("failed to load workspace {context}: {e}"),
+                )
+            })?
+            .ok_or_else(|| ToolFailure::new("not_found", "workspace not found"))
+    }
+
     /// Parse workspace `ignored_paths_json`, counting `persist_errors` and failing closed
     /// with `db_error` when the stored JSON is corrupt.
     pub(crate) fn parse_workspace_ignored_paths(
@@ -4097,12 +4116,10 @@ impl ToolRuntime {
                     .unwrap_or_default();
                 let timeout_ms = args.get("timeout_ms").and_then(|v| v.as_i64());
                 let label = arg("label");
-                let cwd = mcp_studio_storage::workspaces::get(conn, workspace_id)
-                    .ok()
-                    .flatten()
-                    .map(|w| w.project_dir)
-                    .filter(|p| !p.trim().is_empty())
-                    .map(PathBuf::from);
+                let raw_dir = self
+                    .load_workspace_required(conn, workspace_id, "for job cwd")?
+                    .project_dir;
+                let cwd = (!raw_dir.trim().is_empty()).then(|| PathBuf::from(raw_dir));
                 if let Some(ref dir) = cwd
                     && !self.trusted_dir_projects.is_empty()
                 {

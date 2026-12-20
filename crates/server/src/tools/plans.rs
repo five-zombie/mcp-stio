@@ -43,26 +43,12 @@ impl ToolRuntime {
             };
 
         let mut issues: Vec<PlanValidationIssue> = Vec::new();
-        let ws_info = mcp_studio_storage::workspaces::get(conn, workspace_id)
-            .ok()
-            .flatten();
-        let proj_dir = ws_info
-            .as_ref()
-            .map(|w| w.project_dir.clone())
-            .filter(|p| !p.trim().is_empty())
-            .map(PathBuf::from);
-        let ignored_paths: Vec<String> = match ws_info.as_ref() {
-            Some(w) => self.parse_workspace_ignored_paths(&w.ignored_paths_json)?,
-            None => Vec::new(),
-        };
-        let symbol_source_mode = ws_info
-            .as_ref()
-            .map(|w| w.symbol_source.clone())
-            .unwrap_or_else(|| "auto".to_string());
-        let plan_kdir = ws_info
-            .as_ref()
-            .map(|w| crate::knowledges::effective_knowledge_dir(&w.knowledge_dir))
-            .unwrap_or_else(|| crate::knowledges::KNOWLEDGES_DIR.to_string());
+        let ws_info = self.load_workspace_required(conn, workspace_id, "for plan validation")?;
+        let proj_dir =
+            (!ws_info.project_dir.trim().is_empty()).then(|| PathBuf::from(&ws_info.project_dir));
+        let ignored_paths = self.parse_workspace_ignored_paths(&ws_info.ignored_paths_json)?;
+        let symbol_source_mode = ws_info.symbol_source;
+        let plan_kdir = crate::knowledges::effective_knowledge_dir(&ws_info.knowledge_dir);
         let plan_kdir_prefix = format!("{plan_kdir}/");
 
         // 1. Validate plan-level `knowledge_refs` (>= 1 valid `<knowledge_dir>/` doc).
@@ -595,6 +581,9 @@ impl ToolRuntime {
                     .ok_or_else(|| ToolFailure::new("not_found", "plan not found"))?;
                 let (ordered, _krefs, issues) =
                     self.validate_plan_readiness(conn, workspace_id, session_id, &p, now)?;
+                let require_approval = self
+                    .load_workspace_required(conn, workspace_id, "for plan approval policy")?
+                    .require_plan_approval;
                 let valid = issues.is_empty();
                 let mut status = p.status.clone();
                 if valid && p.status == "draft" {
@@ -602,10 +591,6 @@ impl ToolRuntime {
                         .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
                     status = updated.status;
                 }
-                let require_approval = mcp_studio_storage::workspaces::get(conn, workspace_id)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|w| w.require_plan_approval);
                 Ok(json!({
                     "plan_id": p.id,
                     "valid": valid,
@@ -638,10 +623,9 @@ impl ToolRuntime {
                         .unwrap_or_else(|_| "plan failed readiness gate validation".into()),
                     ));
                 }
-                let require_approval = mcp_studio_storage::workspaces::get(conn, workspace_id)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|w| w.require_plan_approval);
+                let require_approval = self
+                    .load_workspace_required(conn, workspace_id, "for plan approval policy")?
+                    .require_plan_approval;
                 let (promoted_plan, tickets) = plan_repo::promote_plan_atomic(
                     conn,
                     workspace_id,

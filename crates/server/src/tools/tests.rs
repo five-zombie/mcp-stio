@@ -7777,3 +7777,194 @@ async fn c1_lsp_delegation_helpers_and_dispatch_fail_closed_on_db_errors() {
     assert_eq!(missing_err.code, "not_found");
     assert_eq!(rt3.metrics.persist_errors.load(Ordering::Relaxed), 0);
 }
+
+#[tokio::test]
+async fn t_sh_1_plan_approval_and_job_cwd_fail_closed_on_db_errors() {
+    let rt = runtime();
+    let ws_id = DEFAULT_WORKSPACE.to_string();
+    let now = now_ms();
+    let proj = std::env::temp_dir().join(format!(
+        "mcp-studio-t-sh-1-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(proj.join(".knowledges/docs")).unwrap();
+    std::fs::write(
+        proj.join(".knowledges/docs/plan.md"),
+        "# Plan
+",
+    )
+    .unwrap();
+
+    let (draft_plan, ready_plan) = {
+        let db = mcp_studio_core::lock(&rt.db);
+        mcp_studio_storage::workspaces::update(
+            db.conn(),
+            &ws_id,
+            &mcp_studio_storage::workspaces::WorkspacePatch {
+                project_dir: Some(proj.to_string_lossy().into_owned()),
+                require_plan_approval: Some(true),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+        let make_plan = |title: &str| {
+            mcp_studio_storage::plans::create_plan(
+                db.conn(),
+                &ws_id,
+                &mcp_studio_storage::plans::NewPlan {
+                    title,
+                    goal: "Verify fail-closed workspace loading",
+                    kind: mcp_studio_core::plans::PlanKind::Sprint,
+                    knowledge_refs_json: r#"[".knowledges/docs/plan.md"]"#,
+                    milestones_json: "[]",
+                    draft_tickets_json: r#"[{"ref_key":"T1","title":"Create file","files":[{"op":"create","path":"src/new_sh1.rs"}]}]"#,
+                    created_by_agent: Some("lead"),
+                },
+                now,
+            )
+            .unwrap()
+        };
+        let draft_plan = make_plan("SH1 Draft");
+        let ready_plan = make_plan("SH1 Ready");
+        let ready_plan =
+            mcp_studio_storage::plans::mark_plan_ready(db.conn(), &ws_id, &ready_plan.id, now)
+                .unwrap();
+
+        // Missing workspace row (`Ok(None)`) yields `not_found` without bumping `persist_errors`.
+        assert_eq!(
+            rt.load_workspace_required(db.conn(), "ws-does-not-exist", "for test")
+                .unwrap_err()
+                .code,
+            "not_found"
+        );
+        assert_eq!(rt.metrics.persist_errors.load(Ordering::Relaxed), 0);
+        (draft_plan, ready_plan)
+    };
+
+    // Sanity check: while DB is healthy, `plan.promote` enforces `require_plan_approval`.
+    let unapproved_err = rt
+        .handle_plan_tool(
+            &ws_id,
+            "plan.promote",
+            "lead",
+            None,
+            &json!({ "plan_id": ready_plan.id }),
+            now,
+        )
+        .unwrap_err();
+    assert_eq!(unapproved_err.code, "plan_approval_required");
+
+    // Break `workspaces::get` by dropping `workspace_http_policy`.
+    {
+        let db = mcp_studio_core::lock(&rt.db);
+        db.conn()
+            .execute("DROP TABLE workspace_http_policy", [])
+            .unwrap();
+        assert_eq!(
+            rt.load_workspace_required(db.conn(), &ws_id, "for test")
+                .unwrap_err()
+                .code,
+            "db_error"
+        );
+        assert_eq!(rt.metrics.persist_errors.load(Ordering::Relaxed), 1);
+
+        assert_eq!(
+            rt.validate_plan_readiness(db.conn(), &ws_id, None, &draft_plan, now)
+                .unwrap_err()
+                .code,
+            "db_error"
+        );
+        assert_eq!(rt.metrics.persist_errors.load(Ordering::Relaxed), 2);
+    }
+
+    // `plan.validate` fails closed and leaves the draft plan unmutated.
+    let val_err = rt
+        .handle_plan_tool(
+            &ws_id,
+            "plan.validate",
+            "lead",
+            None,
+            &json!({ "plan_id": draft_plan.id }),
+            now,
+        )
+        .unwrap_err();
+    assert_eq!(val_err.code, "db_error");
+    assert_eq!(rt.metrics.persist_errors.load(Ordering::Relaxed), 3);
+
+    // `plan.promote` fails closed and never creates tickets or bypasses approval.
+    let prom_err = rt
+        .handle_plan_tool(
+            &ws_id,
+            "plan.promote",
+            "lead",
+            None,
+            &json!({ "plan_id": ready_plan.id }),
+            now,
+        )
+        .unwrap_err();
+    assert_eq!(prom_err.code, "db_error");
+    assert_eq!(rt.metrics.persist_errors.load(Ordering::Relaxed), 4);
+    {
+        let db = mcp_studio_core::lock(&rt.db);
+        let d_after = mcp_studio_storage::plans::get_plan(db.conn(), &ws_id, &draft_plan.id)
+            .unwrap()
+            .unwrap();
+        let r_after = mcp_studio_storage::plans::get_plan(db.conn(), &ws_id, &ready_plan.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(d_after.status, "draft");
+        assert_eq!(r_after.status, "ready");
+        assert!(
+            repo::list_tickets(db.conn(), &ws_id, None)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    // `job.start` distinguishes absent workspace (`not_found`) from DB error (`db_error`).
+    let rt_job = runtime();
+    for ws in ["ws-does-not-exist", DEFAULT_WORKSPACE] {
+        rt_job.set_job_command_policy(
+            ws,
+            mcp_studio_core::policy::JobCommandPolicy::with_allowlist(["echo"]),
+        );
+    }
+    let job_missing_err = rt_job
+        .dispatch_args(
+            "ws-does-not-exist",
+            "job.start",
+            "agent-sh1",
+            None,
+            &json!({ "program": "echo", "args": ["blocked"] }),
+            "call-sh1-job-missing",
+        )
+        .unwrap_err();
+    assert_eq!(job_missing_err.code, "not_found");
+    assert_eq!(rt_job.metrics.persist_errors.load(Ordering::Relaxed), 0);
+
+    {
+        let db = mcp_studio_core::lock(&rt_job.db);
+        db.conn()
+            .execute("DROP TABLE workspace_http_policy", [])
+            .unwrap();
+    }
+    let job_db_err = rt_job
+        .dispatch_args(
+            DEFAULT_WORKSPACE,
+            "job.start",
+            "agent-sh1",
+            None,
+            &json!({ "program": "echo", "args": ["blocked"] }),
+            "call-sh1-job-db",
+        )
+        .unwrap_err();
+    assert_eq!(job_db_err.code, "db_error");
+    assert_eq!(rt_job.metrics.persist_errors.load(Ordering::Relaxed), 1);
+
+    let _ = std::fs::remove_dir_all(&proj);
+}
