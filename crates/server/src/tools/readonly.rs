@@ -872,7 +872,7 @@ impl ToolRuntime {
         }
 
         let mode = mcp_studio_ast_engine::SymbolSourceMode::parse(&mode_str).unwrap_or_default();
-        let lsp_allowed = self.can_exec_lsp(workspace_id, session_id, now);
+        let lsp_allowed = self.effective_lsp_allowed(workspace_id, session_id, mode, now);
         let resolver = mcp_studio_ast_engine::CompositeSymbolSource::new(mode, &proj_dir)
             .with_lsp_allowed(lsp_allowed)
             .with_file_path(rel_path);

@@ -820,7 +820,8 @@ impl ToolRuntime {
     /// without ever nesting `self.db` and `self.virtual_editor` locks:
     /// 1. L1 non-critical caches (`jwks_cache`, `HttpTraceStore`, `ReadCache`, `Logger` rings, `live_workspaces_cache`)
     /// 2. L2 cold non-pinned virtual buffers + orphan `committed_log` pruning (`VirtualEditorManager::reclaim`)
-    /// 3. SQLite `Db::shrink_memory` (preserving >= 2 MiB floor, gated by 15s heavy-reclaim cooldown)
+    /// 3. Idle or excess warm LSP sidecar sessions (`reap_lsp_sessions`, keeping delegated `lsp` mode intact)
+    /// 4. SQLite `Db::shrink_memory` (preserving >= 2 MiB floor, gated by 15s heavy-reclaim cooldown)
     pub fn reclaim_for_pressure(&self, requested_bytes: u64, now: i64) -> u64 {
         use mcp_studio_core::resources::PressureLevel;
 
@@ -856,6 +857,18 @@ impl ToolRuntime {
             ve.reclaim(ve_level, ve_target, now, allow_heavy)
         };
         freed_bytes = freed_bytes.saturating_add(ve_stats.freed_bytes);
+
+        // Stage 2b: Reap idle or excess warm LSP sidecar sessions per pressure tier (D48 / K-LSP-05).
+        // Runs outside `self.db` and `self.virtual_editor` locks; graceful shutdown runs outside
+        // the LSP pool mutex. Delegated explicit `lsp` requests simply respawn on demand.
+        const ESTIMATED_LSP_SESSION_RSS_BYTES: u64 = 16 * 1024 * 1024;
+        let (lsp_ttl_secs, lsp_max_sessions) = ve_level.lsp_pool_limits();
+        let lsp_reaped = mcp_studio_ast_engine::reap_lsp_sessions(
+            std::time::Duration::from_secs(lsp_ttl_secs),
+            lsp_max_sessions,
+        ) as u64;
+        freed_bytes =
+            freed_bytes.saturating_add(lsp_reaped.saturating_mul(ESTIMATED_LSP_SESSION_RSS_BYTES));
 
         // Stage 3: SQLite page cache shrink (cooldown-gated, preserves >= 2 MiB working floor).
         if allow_heavy && (ve_level >= PressureLevel::Contention || requested_bytes > 0) {
@@ -958,6 +971,7 @@ impl ToolRuntime {
     /// 2. Runs `repo::janitor_run_with_events` to escalate due emergency requests (1 min),
     ///    release expired leases, move expired virtual sessions to `pending`, and purge expired tickets.
     /// 3. Freezes any virtual buffer whose ticket is now in `pending` state.
+    /// 4. Reaps idle/excess warm LSP sidecar sessions per `ResourceGovernor` pressure tier (`D48` / `K-LSP-05`).
     pub fn run_janitor_tick_full(&self, now: i64) -> Result<JanitorFullTick, String> {
         let mut active_runtime_sessions: std::collections::HashSet<(String, String)> =
             std::collections::HashSet::new();
@@ -1010,6 +1024,7 @@ impl ToolRuntime {
                 pairs,
             )
         };
+        let janitor_pressure_level;
         {
             let mut ve = mcp_studio_core::lock(&self.virtual_editor);
             for (ws_id, tid) in reopened_pairs {
@@ -1026,6 +1041,7 @@ impl ToolRuntime {
             }
             // Cooperative idle + budget reclaim driven by ResourceGovernor on every janitor tick (D48 / T-29.3).
             let gov_snap = self.governor.snapshot();
+            janitor_pressure_level = gov_snap.pressure_level;
             let allow_shrink = gov_snap.pressure_level
                 >= mcp_studio_core::resources::PressureLevel::Contention
                 && self.governor.try_acquire_heavy_reclaim_slot(now);
@@ -1041,6 +1057,15 @@ impl ToolRuntime {
             {
                 self.governor.budget().record_reclaim_event();
             }
+        }
+        // Outside `self.db` and `self.virtual_editor` locks: reap idle/excess warm LSP sidecars.
+        let (lsp_ttl_secs, lsp_max_sessions) = janitor_pressure_level.lsp_pool_limits();
+        let lsp_reaped = mcp_studio_ast_engine::reap_lsp_sessions(
+            std::time::Duration::from_secs(lsp_ttl_secs),
+            lsp_max_sessions,
+        );
+        if lsp_reaped > 0 {
+            self.governor.budget().record_reclaim_event();
         }
         Ok((stats.0, stats.1, escalated, due_disputes))
     }
@@ -2155,7 +2180,14 @@ impl ToolRuntime {
                     let manifest_paths = domain::scope_paths_from_manifest(&targets);
                     let mode = mcp_studio_ast_engine::SymbolSourceMode::parse(&symbol_source_mode)
                         .unwrap_or_default();
-                    let lsp_allowed = can_exec_lsp_conn(conn, workspace_id, session_id, now);
+                    let lsp_allowed = effective_lsp_allowed_conn(
+                        conn,
+                        workspace_id,
+                        session_id,
+                        mode,
+                        self.governor.level(),
+                        now,
+                    );
                     use mcp_studio_ast_engine::SymbolSource;
 
                     for target in &targets {
@@ -2595,13 +2627,24 @@ impl ToolRuntime {
                 let normalized_refs =
                     normalize_ticket_knowledge_refs(proj_dir.as_deref(), &req_kdir, &raw_refs)?;
 
+                let req_sym_mode =
+                    mcp_studio_ast_engine::SymbolSourceMode::parse(&symbol_source_mode)
+                        .unwrap_or_default();
+                let req_lsp_allowed = effective_lsp_allowed_conn(
+                    conn,
+                    workspace_id,
+                    session_id,
+                    req_sym_mode,
+                    self.governor.level(),
+                    now,
+                );
                 validate_bugfix_manifest_targets(
                     proj_dir.as_deref(),
                     &req_kdir,
                     &targets,
                     &ignored_paths,
                     &symbol_source_mode,
-                    can_exec_lsp_conn(conn, workspace_id, session_id, now),
+                    req_lsp_allowed,
                     &self.trusted_dir_projects,
                     "ticket.request",
                 )?;
@@ -2710,13 +2753,24 @@ impl ToolRuntime {
                             .as_ref()
                             .map(|w| w.symbol_source.clone())
                             .unwrap_or_else(|| "auto".to_string());
+                        let approve_sym_mode =
+                            mcp_studio_ast_engine::SymbolSourceMode::parse(&symbol_source_mode)
+                                .unwrap_or_default();
+                        let approve_lsp_allowed = effective_lsp_allowed_conn(
+                            conn,
+                            workspace_id,
+                            session_id,
+                            approve_sym_mode,
+                            self.governor.level(),
+                            now,
+                        );
                         validate_bugfix_manifest_targets(
                             proj_dir.as_deref(),
                             &approve_kdir,
                             &targets,
                             &ignored_paths,
                             &symbol_source_mode,
-                            can_exec_lsp_conn(conn, workspace_id, session_id, now),
+                            approve_lsp_allowed,
                             &self.trusted_dir_projects,
                             "ticket.approve_request",
                         )?;
@@ -4684,6 +4738,24 @@ pub(crate) fn can_exec_lsp_conn(
     }
 }
 
+/// Gate optional `symbol_source = "auto"` LSP sidecars under memory pressure (`D48`) while
+/// preserving explicit `symbol_source = "lsp"` for sessions with `lsp_exec` delegation (`D44`, `K-LSP-05`).
+pub(crate) fn effective_lsp_allowed_conn(
+    conn: &rusqlite::Connection,
+    workspace_id: &str,
+    session_id: Option<&str>,
+    mode: mcp_studio_ast_engine::SymbolSourceMode,
+    pressure: mcp_studio_core::resources::PressureLevel,
+    now: i64,
+) -> bool {
+    if matches!(mode, mcp_studio_ast_engine::SymbolSourceMode::Auto)
+        && !pressure.allow_auto_lsp_sidecar()
+    {
+        return false;
+    }
+    can_exec_lsp_conn(conn, workspace_id, session_id, now)
+}
+
 impl ToolRuntime {
     pub fn can_exec_lsp(&self, workspace_id: &str, session_id: Option<&str>, now: i64) -> bool {
         match session_id {
@@ -4693,6 +4765,24 @@ impl ToolRuntime {
             }
             _ => false,
         }
+    }
+
+    /// Pressure-aware LSP sidecar gate: restricts only `SymbolSourceMode::Auto` via
+    /// [`PressureLevel::allow_auto_lsp_sidecar`] and leaves explicit `SymbolSourceMode::Lsp`
+    /// active for delegated sessions (`K-LSP-05`).
+    pub(crate) fn effective_lsp_allowed(
+        &self,
+        workspace_id: &str,
+        session_id: Option<&str>,
+        mode: mcp_studio_ast_engine::SymbolSourceMode,
+        now: i64,
+    ) -> bool {
+        if matches!(mode, mcp_studio_ast_engine::SymbolSourceMode::Auto)
+            && !self.governor.level().allow_auto_lsp_sidecar()
+        {
+            return false;
+        }
+        self.can_exec_lsp(workspace_id, session_id, now)
     }
 
     pub fn require_lsp_exec_delegation(

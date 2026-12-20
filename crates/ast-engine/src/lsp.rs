@@ -25,9 +25,11 @@ use crate::symbol::{AstError, AstLanguage, Position, Range, Reference, Symbol, S
 use crate::treesitter::{TreeSitterSource, definition_name_range_in};
 
 const DEFAULT_LSP_TIMEOUT_MS: u64 = 2_500;
-const DEFAULT_LSP_IDLE_TTL_SECS: u64 = 120;
-const MAX_POOLED_LSP_SESSIONS: usize = 4;
+pub const DEFAULT_LSP_IDLE_TTL_SECS: u64 = 120;
+pub const MAX_POOLED_LSP_SESSIONS: usize = 4;
 const MAX_LSP_FRAME_BYTES: usize = 2 * 1024 * 1024;
+const LSP_EXIT_GRACE_MS: u64 = 150;
+const LSP_EXIT_POLL_MS: u64 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct LspPoolKey {
@@ -47,6 +49,65 @@ struct PooledLspEntry {
 fn lsp_session_pool() -> &'static Mutex<HashMap<LspPoolKey, PooledLspEntry>> {
     static POOL: OnceLock<Mutex<HashMap<LspPoolKey, PooledLspEntry>>> = OnceLock::new();
     POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn drain_evicted_entries(
+    pool: &mut HashMap<LspPoolKey, PooledLspEntry>,
+    idle_ttl: Duration,
+    max_sessions: usize,
+) -> Vec<PooledLspEntry> {
+    let mut evicted = Vec::new();
+    let expired_keys: Vec<LspPoolKey> = pool
+        .iter()
+        .filter(|(_, entry)| entry.last_used.elapsed() >= idle_ttl)
+        .map(|(k, _)| k.clone())
+        .collect();
+    for key in expired_keys {
+        if let Some(entry) = pool.remove(&key) {
+            evicted.push(entry);
+        }
+    }
+    while pool.len() > max_sessions {
+        let Some(oldest_key) = pool
+            .iter()
+            .min_by_key(|(_, e)| e.last_used)
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        if let Some(entry) = pool.remove(&oldest_key) {
+            evicted.push(entry);
+        }
+    }
+    evicted
+}
+
+fn shutdown_evicted_sessions(evicted: Vec<PooledLspEntry>) {
+    for mut entry in evicted {
+        shutdown_lsp_session(&mut entry);
+    }
+}
+
+/// Number of warm LSP sidecar sessions currently held in the pool.
+pub fn lsp_session_count() -> usize {
+    let pool = lsp_session_pool()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    pool.len()
+}
+
+/// Reap idle sessions (`elapsed >= idle_ttl`) and oldest excess entries (`len > max_sessions`).
+/// Releases the pool lock before sending `shutdown`/`exit` and reaping child processes.
+pub fn reap_lsp_sessions(idle_ttl: Duration, max_sessions: usize) -> usize {
+    let evicted = {
+        let mut pool = lsp_session_pool()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        drain_evicted_entries(&mut pool, idle_ttl, max_sessions)
+    };
+    let count = evicted.len();
+    shutdown_evicted_sessions(evicted);
+    count
 }
 
 /// A single diagnostic reported by an LSP server (`textDocument/publishDiagnostics`).
@@ -184,24 +245,26 @@ impl LspSidecarSource {
             args: args.clone(),
         };
         let idle_ttl = Duration::from_secs(DEFAULT_LSP_IDLE_TTL_SECS);
-        let mut pool = lsp_session_pool()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (existing, evicted) = {
+            let mut pool = lsp_session_pool()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut evicted = drain_evicted_entries(&mut pool, idle_ttl, MAX_POOLED_LSP_SESSIONS);
+            let existing = pool.remove(&key);
+            if existing.is_none() {
+                evicted.extend(drain_evicted_entries(
+                    &mut pool,
+                    idle_ttl,
+                    MAX_POOLED_LSP_SESSIONS.saturating_sub(1),
+                ));
+            }
+            (existing, evicted)
+        };
+        shutdown_evicted_sessions(evicted);
 
-        // Reap any sessions that exceeded the idle TTL before reusing or spawning.
-        pool.retain(|_, entry| entry.last_used.elapsed() < idle_ttl);
-
-        let mut entry = if let Some(existing) = pool.remove(&key) {
+        let mut entry = if let Some(existing) = existing {
             existing
         } else {
-            if pool.len() >= MAX_POOLED_LSP_SESSIONS
-                && let Some(oldest_key) = pool
-                    .iter()
-                    .min_by_key(|(_, e)| e.last_used)
-                    .map(|(k, _)| k.clone())
-            {
-                pool.remove(&oldest_key);
-            }
             let mut session = LspStdioSession::spawn(&bin, &args, &self.project_dir, self.timeout)?;
             let root_uri = self.root_uri();
             let _init_res = session.request(
@@ -272,7 +335,21 @@ impl LspSidecarSource {
             Ok(out) => {
                 let diags = std::mem::take(&mut entry.session.collected_diagnostics);
                 entry.last_used = Instant::now();
-                pool.insert(key, entry);
+                let overflow = {
+                    let mut pool = lsp_session_pool()
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let mut overflow = drain_evicted_entries(
+                        &mut pool,
+                        idle_ttl,
+                        MAX_POOLED_LSP_SESSIONS.saturating_sub(1),
+                    );
+                    if let Some(prev) = pool.insert(key, entry) {
+                        overflow.push(prev);
+                    }
+                    overflow
+                };
+                shutdown_evicted_sessions(overflow);
                 Ok((out, diags))
             }
             Err(e) => {
@@ -510,6 +587,12 @@ struct ChildGuard {
 }
 
 fn terminate_lsp_child(child: &mut std::process::Child) {
+    match child.try_wait() {
+        Ok(Some(_)) => return,
+        Ok(None) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => return,
+        Err(e) => eprintln!("mcp-studio-ast-engine: failed to poll LSP child: {e}"),
+    }
     if let Err(e) = child.kill()
         && e.kind() != std::io::ErrorKind::InvalidInput
     {
@@ -522,6 +605,29 @@ fn terminate_lsp_child(child: &mut std::process::Child) {
     }
 }
 
+fn wait_for_graceful_exit(child: &mut Child, grace: Duration) {
+    let deadline = Instant::now() + grace;
+    let poll = Duration::from_millis(LSP_EXIT_POLL_MS);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return;
+                }
+                thread::sleep(poll.min(deadline - now));
+            }
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::InvalidInput {
+                    eprintln!("mcp-studio-ast-engine: failed waiting for LSP exit: {e}");
+                }
+                return;
+            }
+        }
+    }
+}
+
 fn shutdown_lsp_session(entry: &mut PooledLspEntry) {
     if let Err(e) = entry
         .session
@@ -530,8 +636,20 @@ fn shutdown_lsp_session(entry: &mut PooledLspEntry) {
         // Server already closed or unresponsive; still attempt exit notification.
         eprintln!("mcp-studio-ast-engine: LSP shutdown request warning: {e}");
     }
-    if let Err(e) = entry.session.notify("exit", Value::Null) {
-        eprintln!("mcp-studio-ast-engine: LSP exit notify warning: {e}");
+    let exit_sent = match entry.session.notify("exit", Value::Null) {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("mcp-studio-ast-engine: LSP exit notify warning: {e}");
+            false
+        }
+    };
+    // Close stdin so the child sees EOF right after `exit` before any forced SIGKILL on drop.
+    drop(entry.session.guard.child.stdin.take());
+    if exit_sent {
+        wait_for_graceful_exit(
+            &mut entry.session.guard.child,
+            Duration::from_millis(LSP_EXIT_GRACE_MS),
+        );
     }
 }
 
@@ -967,8 +1085,74 @@ pub fn b() {}
         assert_eq!(&src[25..33], "pub fn b");
     }
 
+    fn pool_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn write_mock_lsp_script(script_path: &Path, log_path: &Path) {
+        let log_literal = serde_json::to_string(&log_path.to_string_lossy().into_owned()).unwrap();
+        let body = format!(
+            r#"#!/usr/bin/env python3
+import sys, json
+
+LOG_PATH = {log_literal}
+
+def log_event(name):
+    with open(LOG_PATH, "a", encoding="utf-8") as lf:
+        lf.write(name + "\n")
+
+def read_msg():
+    headers = {{}}
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            return None
+        line = line.strip()
+        if not line:
+            break
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    length = int(headers.get("content-length", "0"))
+    if length <= 0:
+        return None
+    body = sys.stdin.read(length)
+    return json.loads(body)
+
+def send_msg(obj):
+    raw = json.dumps(obj).encode("utf-8")
+    sys.stdout.write(f"Content-Length: {{len(raw)}}\r\n\r\n")
+    sys.stdout.flush()
+    sys.stdout.buffer.write(raw)
+    sys.stdout.buffer.flush()
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        send_msg({{"jsonrpc": "2.0", "id": req_id, "result": {{"capabilities": {{"documentSymbolProvider": True}}}}}})
+    elif method == "textDocument/documentSymbol":
+        send_msg({{"jsonrpc": "2.0", "id": req_id, "result": []}})
+    elif method == "shutdown":
+        log_event("shutdown")
+        send_msg({{"jsonrpc": "2.0", "id": req_id, "result": None}})
+    elif method == "exit":
+        log_event("exit")
+        break
+"#
+        );
+        fs::write(script_path, body).unwrap();
+    }
+
     #[test]
     fn lsp_sidecar_communicates_over_stdio_jsonrpc_framing() {
+        let _guard = pool_test_lock();
         let dir = std::env::temp_dir().join(format!("mcp_studio_lsp_mock_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -1090,6 +1274,137 @@ const x = run();
         assert_eq!(refs.len(), 1);
         assert_eq!(refs[0].range.start.row, 4);
 
+        reap_lsp_sessions(Duration::ZERO, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drain_evicted_entries_enforces_idle_ttl_and_lru_cap() {
+        let _guard = pool_test_lock();
+        reap_lsp_sessions(Duration::ZERO, 0);
+
+        let dir = std::env::temp_dir().join(format!(
+            "mcp_studio_lsp_drain_{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let mock_script = dir.join("mock_lsp.py");
+        let log_path = dir.join("events.log");
+        write_mock_lsp_script(&mock_script, &log_path);
+
+        let script_arg = mock_script.to_string_lossy().into_owned();
+        let spawn_entry = |name: &str, age: Duration| {
+            let proj = dir.join(name);
+            fs::create_dir_all(&proj).unwrap();
+            let key = LspPoolKey {
+                project_dir: proj.clone(),
+                lang: AstLanguage::Rust,
+                bin: PathBuf::from("python3"),
+                args: vec![script_arg.clone()],
+            };
+            let session = LspStdioSession::spawn(
+                Path::new("python3"),
+                std::slice::from_ref(&script_arg),
+                &proj,
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            (
+                key,
+                PooledLspEntry {
+                    session,
+                    last_used: Instant::now() - age,
+                    doc_versions: HashMap::new(),
+                    next_req_id: 2,
+                },
+            )
+        };
+
+        let mut pool = HashMap::new();
+        let (k_expired, e_expired) = spawn_entry("expired", Duration::from_secs(120));
+        let (k_old, e_old) = spawn_entry("old", Duration::from_secs(20));
+        let (k_mid, e_mid) = spawn_entry("mid", Duration::from_secs(10));
+        let (k_new, e_new) = spawn_entry("new", Duration::from_secs(1));
+        pool.insert(k_expired, e_expired);
+        pool.insert(k_old.clone(), e_old);
+        pool.insert(k_mid.clone(), e_mid);
+        pool.insert(k_new.clone(), e_new);
+
+        // Idle TTL (60s) evicts `expired`; LRU cap (2) then evicts `old`, keeping `mid` and `new`.
+        let evicted = drain_evicted_entries(&mut pool, Duration::from_secs(60), 2);
+        assert_eq!(evicted.len(), 2);
+        assert_eq!(pool.len(), 2);
+        assert!(!pool.contains_key(&k_old));
+        assert!(pool.contains_key(&k_mid));
+        assert!(pool.contains_key(&k_new));
+
+        shutdown_evicted_sessions(evicted);
+        let remaining: Vec<PooledLspEntry> = pool.into_values().collect();
+        shutdown_evicted_sessions(remaining);
+
+        let events = fs::read_to_string(&log_path).unwrap_or_default();
+        assert_eq!(events.lines().filter(|l| *l == "shutdown").count(), 4);
+        assert_eq!(events.lines().filter(|l| *l == "exit").count(), 4);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reap_lsp_sessions_and_warm_session_cap_shutdown_gracefully() {
+        let _guard = pool_test_lock();
+        reap_lsp_sessions(Duration::ZERO, 0);
+        assert_eq!(lsp_session_count(), 0);
+
+        let dir = std::env::temp_dir().join(format!(
+            "mcp_studio_lsp_reap_{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let mock_script = dir.join("mock_lsp.py");
+        let log_path = dir.join("events.log");
+        write_mock_lsp_script(&mock_script, &log_path);
+
+        let total = MAX_POOLED_LSP_SESSIONS + 1;
+        for i in 0..total {
+            let proj = dir.join(format!("p{i}"));
+            fs::create_dir_all(&proj).unwrap();
+            let lsp = LspSidecarSource::new(&proj)
+                .with_file_path("src/lib.rs")
+                .with_binary("python3")
+                .with_args([mock_script.to_string_lossy().to_string()]);
+            assert!(lsp.list_symbols("fn a() {}").unwrap().is_empty());
+        }
+
+        // Pool cap enforced; the 1 overflow session received graceful shutdown/exit.
+        assert_eq!(lsp_session_count(), MAX_POOLED_LSP_SESSIONS);
+        let mid_events = fs::read_to_string(&log_path).unwrap_or_default();
+        assert_eq!(mid_events.lines().filter(|l| *l == "shutdown").count(), 1);
+        assert_eq!(mid_events.lines().filter(|l| *l == "exit").count(), 1);
+
+        // Trim down to 1 session.
+        assert_eq!(
+            reap_lsp_sessions(Duration::from_secs(DEFAULT_LSP_IDLE_TTL_SECS), 1),
+            MAX_POOLED_LSP_SESSIONS - 1
+        );
+        assert_eq!(lsp_session_count(), 1);
+
+        // Reap the final session with zero TTL/cap.
+        assert_eq!(reap_lsp_sessions(Duration::ZERO, 0), 1);
+        assert_eq!(lsp_session_count(), 0);
+
+        let all_events = fs::read_to_string(&log_path).unwrap_or_default();
+        assert_eq!(
+            all_events.lines().filter(|l| *l == "shutdown").count(),
+            total
+        );
+        assert_eq!(all_events.lines().filter(|l| *l == "exit").count(), total);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -110,6 +110,25 @@ impl PressureLevel {
             Self::Critical => MIN_SQLITE_CACHE_KB,
         }
     }
+
+    /// Idle TTL (seconds) and maximum pooled LSP sidecar sessions per pressure tier (`D48`).
+    pub fn lsp_pool_limits(self) -> (u64, usize) {
+        match self {
+            Self::Normal => (
+                mcp_studio_ast_engine::DEFAULT_LSP_IDLE_TTL_SECS,
+                mcp_studio_ast_engine::MAX_POOLED_LSP_SESSIONS,
+            ),
+            Self::Tight => (45, 2),
+            Self::Contention => (15, 1),
+            Self::Critical => (0, 0),
+        }
+    }
+
+    /// Whether optional `symbol_source = "auto"` LSP sidecars may run under this pressure.
+    /// Explicit `symbol_source = "lsp"` remains permitted for delegated sessions (`D44`).
+    pub fn allow_auto_lsp_sidecar(self) -> bool {
+        matches!(self, Self::Normal | Self::Tight)
+    }
 }
 
 /// Configuration for [`ResourceGovernor`].
@@ -1545,5 +1564,24 @@ mod tests {
             .expect("should wake up and claim as soon as in-flight guard drops");
         assert_eq!(g2.bytes(), 16 * MIB);
         drop(g2);
+    }
+
+    #[test]
+    fn lsp_pool_limits_and_auto_sidecar_policy_follow_pressure_tiers() {
+        assert_eq!(
+            PressureLevel::Normal.lsp_pool_limits(),
+            (
+                mcp_studio_ast_engine::DEFAULT_LSP_IDLE_TTL_SECS,
+                mcp_studio_ast_engine::MAX_POOLED_LSP_SESSIONS,
+            )
+        );
+        assert_eq!(PressureLevel::Tight.lsp_pool_limits(), (45, 2));
+        assert_eq!(PressureLevel::Contention.lsp_pool_limits(), (15, 1));
+        assert_eq!(PressureLevel::Critical.lsp_pool_limits(), (0, 0));
+
+        assert!(PressureLevel::Normal.allow_auto_lsp_sidecar());
+        assert!(PressureLevel::Tight.allow_auto_lsp_sidecar());
+        assert!(!PressureLevel::Contention.allow_auto_lsp_sidecar());
+        assert!(!PressureLevel::Critical.allow_auto_lsp_sidecar());
     }
 }

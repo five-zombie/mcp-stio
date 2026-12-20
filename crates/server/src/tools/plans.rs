@@ -104,7 +104,14 @@ impl ToolRuntime {
         let enforce_trusted = !self.trusted_dir_projects.is_empty();
         let mode =
             mcp_studio_ast_engine::SymbolSourceMode::parse(&symbol_source_mode).unwrap_or_default();
-        let lsp_allowed = super::can_exec_lsp_conn(conn, workspace_id, session_id, now);
+        let lsp_allowed = super::effective_lsp_allowed_conn(
+            conn,
+            workspace_id,
+            session_id,
+            mode,
+            self.governor.level(),
+            now,
+        );
         use mcp_studio_ast_engine::SymbolSource;
 
         for idx in topo_order {

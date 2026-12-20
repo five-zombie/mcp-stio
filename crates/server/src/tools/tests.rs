@@ -7252,3 +7252,344 @@ async fn t_debt_4_record_tool_usage_analytics_counts_persist_error_on_quota_db_f
     rt.record_tool_usage_analytics(ws_id, "agent-1", "sess-1", 100, 200, 0, 50, 1_000);
     assert_eq!(rt.metrics.persist_errors.load(Ordering::Relaxed), 1);
 }
+
+#[tokio::test]
+async fn d48_lsp_pressure_policy_preserves_delegated_lsp_mode_and_gates_auto() {
+    use mcp_studio_ast_engine::SymbolSourceMode;
+    use mcp_studio_core::resources::{HostMetricsSnapshot, PressureLevel};
+
+    let rt = runtime();
+    let proj = std::env::temp_dir().join(format!(
+        "mcp-studio-d48-lsp-policy-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(proj.join("scripts")).unwrap();
+    std::fs::write(
+        proj.join("scripts/player.gd"),
+        "class_name Player
+func move_unit(delta: float) -> void:
+	pass
+",
+    )
+    .unwrap();
+
+    let delegated_sid = "11111111-2222-4333-8444-555555555555";
+    let plain_sid = "22222222-2222-4333-8444-555555555555";
+    let now = now_ms();
+    let ws_id = {
+        let db = mcp_studio_core::lock(&rt.db);
+        let ws = mcp_studio_storage::workspaces::create(
+            db.conn(),
+            &mcp_studio_storage::workspaces::NewWorkspace {
+                slug: "d48-lsp-policy".into(),
+                title: "D48 LSP Policy".into(),
+                description: String::new(),
+                project_dir: proj.to_string_lossy().into_owned(),
+                host: mcp_studio_core::DEFAULT_BIND_HOST.into(),
+                preferred_port: None,
+                mcp_name: "d48-lsp-policy".into(),
+                mcp_version: "0.1.0".into(),
+                mcp_instructions: String::new(),
+                auth_mode: "none".into(),
+                auto_start: false,
+                symbol_source: "auto".into(),
+                ignored_paths_json: "[]".into(),
+            },
+            now,
+        )
+        .unwrap();
+        for sid in [delegated_sid, plain_sid] {
+            mcp_studio_storage::mcp_sessions::upsert_session(
+                db.conn(),
+                &ws.id,
+                sid,
+                mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID,
+                Some("agent-d48"),
+                "2025-06-18",
+                mcp_studio_storage::mcp_sessions::BODY_UUID_SESSION_IDLE_MS,
+                now,
+            )
+            .unwrap();
+        }
+        mcp_studio_storage::mcp_sessions::set_lsp_exec_delegate(
+            db.conn(),
+            &ws.id,
+            delegated_sid,
+            true,
+            "user",
+            Some("operator"),
+            now,
+        )
+        .unwrap();
+
+        // Matrix check across all four PressureLevel tiers × Auto/Lsp × delegated/plain.
+        for (level, auto_expected) in [
+            (PressureLevel::Normal, true),
+            (PressureLevel::Tight, true),
+            (PressureLevel::Contention, false),
+            (PressureLevel::Critical, false),
+        ] {
+            assert_eq!(
+                effective_lsp_allowed_conn(
+                    db.conn(),
+                    &ws.id,
+                    Some(delegated_sid),
+                    SymbolSourceMode::Auto,
+                    level,
+                    now,
+                ),
+                auto_expected,
+                "delegated Auto at {level:?}"
+            );
+            assert!(
+                effective_lsp_allowed_conn(
+                    db.conn(),
+                    &ws.id,
+                    Some(delegated_sid),
+                    SymbolSourceMode::Lsp,
+                    level,
+                    now,
+                ),
+                "delegated explicit Lsp must stay allowed at {level:?}"
+            );
+            assert!(
+                !effective_lsp_allowed_conn(
+                    db.conn(),
+                    &ws.id,
+                    Some(plain_sid),
+                    SymbolSourceMode::Auto,
+                    level,
+                    now,
+                ),
+                "non-delegated Auto must stay denied at {level:?}"
+            );
+            assert!(
+                !effective_lsp_allowed_conn(
+                    db.conn(),
+                    &ws.id,
+                    Some(plain_sid),
+                    SymbolSourceMode::Lsp,
+                    level,
+                    now,
+                ),
+                "non-delegated Lsp must stay denied at {level:?}"
+            );
+        }
+        ws.id
+    };
+
+    // Escalate governor to Critical.
+    const MIB: u64 = 1024 * 1024;
+    rt.governor.update_host_metrics(
+        HostMetricsSnapshot {
+            mem_total_bytes: 1_000 * MIB,
+            mem_available_bytes: 10 * MIB,
+            self_rss_bytes: 15 * MIB,
+            cgroup_limit_bytes: None,
+            psi_mem_some10: Some(35.0),
+            psi_mem_full10: Some(20.0),
+            psi_cpu_some10: Some(60.0),
+            cpu_cores: 8,
+        },
+        now,
+    );
+    assert_eq!(rt.governor.level(), PressureLevel::Critical);
+    assert!(!rt.effective_lsp_allowed(&ws_id, Some(delegated_sid), SymbolSourceMode::Auto, now));
+    assert!(rt.effective_lsp_allowed(&ws_id, Some(delegated_sid), SymbolSourceMode::Lsp, now));
+
+    // Under Critical with mode = "auto", delegated session succeeds via fallback (never lsp+treesitter).
+    let auto_res = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "agent-d48",
+            Some(delegated_sid),
+            &json!({ "name": "symbol.list", "arguments": { "path": "scripts/player.gd" } }),
+        )
+        .await
+        .unwrap();
+    assert_ne!(auto_res["backend"], "lsp+treesitter");
+
+    // Switch workspace to explicit mode = "lsp".
+    {
+        let db = mcp_studio_core::lock(&rt.db);
+        mcp_studio_storage::workspaces::update(
+            db.conn(),
+            &ws_id,
+            &mcp_studio_storage::workspaces::WorkspacePatch {
+                symbol_source: Some("lsp".into()),
+                ..Default::default()
+            },
+            now + 1,
+        )
+        .unwrap();
+    }
+
+    // Delegated session remains allowed under Critical (reaches LSP adapter -> ast_error because no
+    // GDScript LSP binary is installed, never lsp_not_delegated or memory_pressure).
+    let del_err = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "agent-d48",
+            Some(delegated_sid),
+            &json!({ "name": "symbol.list", "arguments": { "path": "scripts/player.gd" } }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        del_err.code, "ast_error",
+        "unexpected error: {}",
+        del_err.message
+    );
+
+    // Non-delegated session is still rejected with lsp_not_delegated.
+    let denied_err = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "agent-d48",
+            Some(plain_sid),
+            &json!({ "name": "symbol.list", "arguments": { "path": "scripts/player.gd" } }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(denied_err.code, "lsp_not_delegated");
+
+    std::fs::remove_dir_all(&proj).ok();
+}
+
+#[tokio::test]
+async fn d48_reclaim_for_pressure_and_janitor_reap_warm_lsp_sessions() {
+    use mcp_studio_ast_engine::{
+        LspSidecarSource, SymbolSource, lsp_session_count, reap_lsp_sessions,
+    };
+    use mcp_studio_core::resources::{HostMetricsSnapshot, PressureLevel};
+
+    const MIB: u64 = 1024 * 1024;
+    let dir = std::env::temp_dir().join(format!(
+        "mcp-studio-d48-reap-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let proj_a = dir.join("a");
+    let proj_b = dir.join("b");
+    std::fs::create_dir_all(&proj_a).unwrap();
+    std::fs::create_dir_all(&proj_b).unwrap();
+    let mock_script = dir.join("mock_lsp.py");
+    let log_path = dir.join("events.log");
+    let log_literal = serde_json::to_string(&log_path.to_string_lossy().into_owned()).unwrap();
+    std::fs::write(
+        &mock_script,
+        format!(
+            r#"#!/usr/bin/env python3
+import sys, json
+
+LOG_PATH = {log_literal}
+
+def log_event(name):
+    with open(LOG_PATH, "a", encoding="utf-8") as lf:
+        lf.write(name + "\n")
+
+def read_msg():
+    headers = {{}}
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            return None
+        line = line.strip()
+        if not line:
+            break
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    length = int(headers.get("content-length", "0"))
+    if length <= 0:
+        return None
+    return json.loads(sys.stdin.read(length))
+
+def send_msg(obj):
+    raw = json.dumps(obj).encode("utf-8")
+    sys.stdout.write(f"Content-Length: {{len(raw)}}\r\n\r\n")
+    sys.stdout.flush()
+    sys.stdout.buffer.write(raw)
+    sys.stdout.buffer.flush()
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        send_msg({{"jsonrpc": "2.0", "id": req_id, "result": {{"capabilities": {{"documentSymbolProvider": True}}}}}})
+    elif method == "textDocument/documentSymbol":
+        send_msg({{"jsonrpc": "2.0", "id": req_id, "result": []}})
+    elif method == "shutdown":
+        log_event("shutdown")
+        send_msg({{"jsonrpc": "2.0", "id": req_id, "result": None}})
+    elif method == "exit":
+        log_event("exit")
+        break
+"#
+        ),
+    )
+    .unwrap();
+
+    reap_lsp_sessions(std::time::Duration::ZERO, 0);
+    let script_arg = mock_script.to_string_lossy().into_owned();
+    let warm = |proj: &std::path::Path| {
+        let lsp = LspSidecarSource::new(proj)
+            .with_file_path("src/lib.rs")
+            .with_binary("python3")
+            .with_args([script_arg.clone()]);
+        assert!(lsp.list_symbols("fn x() {}").unwrap().is_empty());
+    };
+
+    // 1. reclaim_for_pressure at Critical reaps all warm LSP sessions and reports freed bytes.
+    let rt = runtime();
+    rt.governor.update_host_metrics(
+        HostMetricsSnapshot {
+            mem_total_bytes: 1_000 * MIB,
+            mem_available_bytes: 10 * MIB,
+            self_rss_bytes: 15 * MIB,
+            cgroup_limit_bytes: None,
+            psi_mem_some10: Some(35.0),
+            psi_mem_full10: Some(20.0),
+            psi_cpu_some10: Some(60.0),
+            cpu_cores: 8,
+        },
+        1_000,
+    );
+    assert_eq!(rt.governor.level(), PressureLevel::Critical);
+
+    warm(&proj_a);
+    warm(&proj_b);
+    assert_eq!(lsp_session_count(), 2);
+
+    let freed = rt.reclaim_for_pressure(0, 2_000);
+    assert!(
+        freed >= 32 * MIB,
+        "expected >= 32 MiB reclaimed, got {freed}"
+    );
+    assert_eq!(lsp_session_count(), 0);
+
+    // 2. run_janitor_tick_full at Critical also reaps warm sessions and records a reclaim event.
+    warm(&proj_a);
+    assert_eq!(lsp_session_count(), 1);
+    let events_before = rt.governor.snapshot().reclaim_events_total;
+    rt.run_janitor_tick_full(20_000).unwrap();
+    assert_eq!(lsp_session_count(), 0);
+    assert!(rt.governor.snapshot().reclaim_events_total > events_before);
+
+    let log_events = std::fs::read_to_string(&log_path).unwrap_or_default();
+    assert_eq!(log_events.lines().filter(|l| *l == "shutdown").count(), 3);
+    assert_eq!(log_events.lines().filter(|l| *l == "exit").count(), 3);
+
+    reap_lsp_sessions(std::time::Duration::ZERO, 0);
+    std::fs::remove_dir_all(&dir).ok();
+}

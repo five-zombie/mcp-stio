@@ -17,7 +17,10 @@ pub use knlview::{
     CompositeSymbolSource, GraphEdge, GraphTraceSummary, KnlViewSource, SymbolSourceMode,
     detect_knl_view_in_path,
 };
-pub use lsp::{LspDiagnostic, LspSidecarSource, detect_lsp_in_path};
+pub use lsp::{
+    DEFAULT_LSP_IDLE_TTL_SECS, LspDiagnostic, LspSidecarSource, MAX_POOLED_LSP_SESSIONS,
+    detect_lsp_in_path, lsp_session_count, reap_lsp_sessions,
+};
 pub use source::SymbolSource;
 pub use symbol::{
     AstError, AstLanguage, ContractHash, Position, Range, Reference, Symbol, SymbolKind,
