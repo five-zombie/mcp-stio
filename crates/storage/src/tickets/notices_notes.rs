@@ -291,12 +291,20 @@ pub fn insert_tool_call(conn: &Connection, call: &ToolCall) -> Result<(), Ticket
         ],
     )
     .map_err(|e| match e {
-        rusqlite::Error::SqliteFailure(ef, _) => match ef.code {
-            rusqlite::ErrorCode::ConstraintViolation => {
+        rusqlite::Error::SqliteFailure(ef, _)
+            if ef.code == rusqlite::ErrorCode::ConstraintViolation
+                && matches!(
+                    ef.extended_code,
+                    rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+                        | rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY
+                ) =>
+        {
+            if ef.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY {
+                TicketError::Duplicate("tool_call id already exists".into())
+            } else {
                 TicketError::Duplicate("idempotency_key already used".into())
             }
-            _ => from_db(db_err(e)),
-        },
+        }
         _ => from_db(db_err(e)),
     })?;
     Ok(())

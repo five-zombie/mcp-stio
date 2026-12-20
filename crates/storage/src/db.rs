@@ -593,10 +593,7 @@ pub fn migrate(
         .unwrap_or(0) as u32;
 
     if report.from_version > 0 {
-        let epoch = db
-            .query_str("SELECT value FROM app_meta WHERE key = 'schema_epoch';")
-            .ok()
-            .flatten();
+        let epoch = db.query_str("SELECT value FROM app_meta WHERE key = 'schema_epoch';")?;
         if epoch.as_deref() != Some(SCHEMA_EPOCH) {
             return Err(DbError::LegacySchemaEpoch(format!(
                 "database uses legacy pre-squash schema (version {}, epoch {:?}; expected '{SCHEMA_EPOCH}'): run `mcp-studio --reset-dev-db` or remove the old SQLite file to initialize a clean v1 schema",
@@ -1078,12 +1075,32 @@ pub fn restore_backup_bundle(
         verify_backup_bundle(bundle_dir, expected_key_version, master_key)?;
 
     let pre_restore_backup = if let Some(bdir) = safety_backup_dir {
-        let has_data = target_db
-            .query_int("SELECT COALESCE(MAX(version), 0) FROM schema_migrations;")
-            .ok()
-            .flatten()
-            .unwrap_or(0)
-            > 0;
+        let has_migrations_table = target_db
+            .query_int(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations';",
+            )
+            .map_err(|e| BackupError::Sqlite(e.to_string()))?
+            .is_some();
+        let has_data = if has_migrations_table {
+            target_db
+                .query_int("SELECT COALESCE(MAX(version), 0) FROM schema_migrations;")
+                .map_err(|e| BackupError::Sqlite(e.to_string()))?
+                .unwrap_or(0)
+                > 0
+        } else {
+            let has_other_tables = target_db
+                .query_int(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' LIMIT 1;",
+                )
+                .map_err(|e| BackupError::Sqlite(e.to_string()))?
+                .is_some();
+            if has_other_tables {
+                return Err(BackupError::Sqlite(
+                    "target database contains tables but is missing schema_migrations".into(),
+                ));
+            }
+            false
+        };
         if has_data {
             std::fs::create_dir_all(bdir).map_err(|e| BackupError::Io(e.to_string()))?;
             let safety_path = bdir.join(format!("pre-restore-{now_ms}.db"));
@@ -2220,6 +2237,98 @@ mod tests {
             verify_backup_bundle(&missing_table, None, None),
             Err(BackupError::CorruptSnapshot(_))
         ));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn t_sh_5_migrate_and_restore_propagate_app_meta_and_schema_migrations_errors() {
+        let dir = temp_dir("t-sh-5-db");
+        let backup_dir = dir.join("backups");
+
+        // 1. migrate: missing schema_epoch row in intact app_meta -> LegacySchemaEpoch.
+        let missing_row_path = dir.join("missing_row.db");
+        let missing_row_db = Db::open(&missing_row_path).unwrap();
+        migrate(&missing_row_db, &missing_row_path, &backup_dir, 1).unwrap();
+        missing_row_db
+            .exec("DELETE FROM app_meta WHERE key = 'schema_epoch';")
+            .unwrap();
+        assert!(matches!(
+            migrate(&missing_row_db, &missing_row_path, &backup_dir, 2),
+            Err(DbError::LegacySchemaEpoch(_))
+        ));
+
+        // 2. migrate: missing/corrupt app_meta table -> original DbError::Sql, not LegacySchemaEpoch.
+        let missing_meta_path = dir.join("missing_meta.db");
+        let missing_meta_db = Db::open(&missing_meta_path).unwrap();
+        migrate(&missing_meta_db, &missing_meta_path, &backup_dir, 1).unwrap();
+        missing_meta_db.exec("DROP TABLE app_meta;").unwrap();
+        let meta_err = migrate(&missing_meta_db, &missing_meta_path, &backup_dir, 2).unwrap_err();
+        assert!(
+            matches!(&meta_err, DbError::Sql(m) if m.contains("app_meta")),
+            "expected DbError::Sql mentioning app_meta, got {meta_err:?}"
+        );
+
+        // 3. restore_backup_bundle: failing schema_migrations check never silently skips safety backup.
+        let src_path = dir.join("src.db");
+        let src_db = Db::open(&src_path).unwrap();
+        migrate(&src_db, &src_path, &backup_dir, 1).unwrap();
+        let bundle_dir = dir.join("bundle");
+        create_backup_bundle(&src_db, &bundle_dir, serde_json::json!({}), 10).unwrap();
+
+        let safety_dir = dir.join("safety");
+        let dst_populated_path = dir.join("dst_populated.db");
+        let mut dst_populated = Db::open(&dst_populated_path).unwrap();
+        migrate(&dst_populated, &dst_populated_path, &backup_dir, 1).unwrap();
+        let ok_rep = restore_backup_bundle(
+            &mut dst_populated,
+            &bundle_dir,
+            Some(1),
+            None,
+            Some(&safety_dir),
+            20,
+        )
+        .unwrap();
+        assert!(ok_rep.pre_restore_backup.is_some());
+
+        // 3a. Populated DB with schema_migrations dropped -> BackupError::Sqlite.
+        let dropped_mig_path = dir.join("dropped_mig.db");
+        let mut dropped_mig = Db::open(&dropped_mig_path).unwrap();
+        migrate(&dropped_mig, &dropped_mig_path, &backup_dir, 1).unwrap();
+        dropped_mig.exec("DROP TABLE schema_migrations;").unwrap();
+        let dropped_err = restore_backup_bundle(
+            &mut dropped_mig,
+            &bundle_dir,
+            Some(1),
+            None,
+            Some(&safety_dir),
+            21,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&dropped_err, BackupError::Sqlite(m) if m.contains("schema_migrations")),
+            "expected BackupError::Sqlite mentioning schema_migrations, got {dropped_err:?}"
+        );
+
+        // 3b. Corrupted schema_migrations table missing `version` column -> BackupError::Sqlite.
+        let corrupt_mig_path = dir.join("corrupt_mig.db");
+        let mut corrupt_mig = Db::open(&corrupt_mig_path).unwrap();
+        corrupt_mig
+            .exec("CREATE TABLE schema_migrations (broken TEXT);")
+            .unwrap();
+        let corrupt_err = restore_backup_bundle(
+            &mut corrupt_mig,
+            &bundle_dir,
+            Some(1),
+            None,
+            Some(&safety_dir),
+            22,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&corrupt_err, BackupError::Sqlite(m) if m.contains("version")),
+            "expected BackupError::Sqlite mentioning version, got {corrupt_err:?}"
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }

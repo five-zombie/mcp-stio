@@ -692,6 +692,51 @@ fn idempotency_key_unique() {
     })
     .unwrap();
     assert_eq!(done.state, "succeeded");
+
+    // Same idempotency_key with a new id maps UNIQUE violation to Duplicate.
+    let dup_key = ToolCall {
+        id: new_id("c"),
+        ..call.clone()
+    };
+    let dup_key_err = with_conn(&db, |c| insert_tool_call(c, &dup_key)).unwrap_err();
+    assert!(matches!(
+        dup_key_err,
+        TicketError::Duplicate(ref m) if m.contains("idempotency_key")
+    ));
+
+    // Same primary key id with a different idempotency_key maps PRIMARYKEY to Duplicate.
+    let dup_id = ToolCall {
+        idempotency_key: Some("key-2".into()),
+        ..call.clone()
+    };
+    let dup_id_err = with_conn(&db, |c| insert_tool_call(c, &dup_id)).unwrap_err();
+    assert!(matches!(
+        dup_id_err,
+        TicketError::Duplicate(ref m) if m.contains("tool_call id")
+    ));
+
+    // Missing workspace FK must map to Db(Constraint), never Duplicate.
+    let bad_ws = ToolCall {
+        id: new_id("c"),
+        workspace_id: "ws-does-not-exist".into(),
+        idempotency_key: Some("key-fk-ws".into()),
+        ..call.clone()
+    };
+    let bad_ws_err = with_conn(&db, |c| insert_tool_call(c, &bad_ws)).unwrap_err();
+    assert!(matches!(bad_ws_err, TicketError::Db(DbError::Constraint)));
+
+    // Missing ticket FK must map to Db(Constraint), never Duplicate.
+    let bad_ticket = ToolCall {
+        id: new_id("c"),
+        ticket_id: Some("t-does-not-exist".into()),
+        idempotency_key: Some("key-fk-ticket".into()),
+        ..call
+    };
+    let bad_ticket_err = with_conn(&db, |c| insert_tool_call(c, &bad_ticket)).unwrap_err();
+    assert!(matches!(
+        bad_ticket_err,
+        TicketError::Db(DbError::Constraint)
+    ));
 }
 
 #[test]
