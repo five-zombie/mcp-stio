@@ -480,7 +480,7 @@ impl LspSidecarSource {
             "textDocument/documentSymbol",
             json!({ "textDocument": { "uri": doc_uri } }),
         )?;
-        Ok((parse_document_symbols(&val, source), diags))
+        Ok((parse_document_symbols_for(&val, source, self.lang), diags))
     }
 }
 
@@ -491,7 +491,62 @@ impl SymbolSource for LspSidecarSource {
     }
 
     fn find_definition(&self, source: &str, name: &str) -> Result<Option<Symbol>, AstError> {
-        let syms = self.list_symbols(source)?;
+        let doc_uri = self.document_uri();
+        let pos = definition_name_range_in(source, name, self.lang)
+            .ok()
+            .flatten()
+            .map(|r| r.start);
+
+        // First query `textDocument/definition` when we have a position and the server advertises it.
+        if let Some(pos) = pos {
+            let (def_val, _) = self.with_warm_session(source, |session, req_id, uri| {
+                if !session.capabilities.definition_provider {
+                    return Ok(Value::Null);
+                }
+                session.request(
+                    req_id,
+                    "textDocument/definition",
+                    json!({
+                        "textDocument": { "uri": uri },
+                        "position": { "line": pos.row, "character": pos.column }
+                    }),
+                )
+            })?;
+            if let Some(def_range) = parse_definition_range(&def_val, source, &doc_uri) {
+                let syms = self.list_symbols(source)?;
+                if let Some(matched) = syms.iter().find(|s| {
+                    s.range.start_byte <= def_range.start_byte
+                        && def_range.start_byte <= s.range.end_byte
+                        && s.name == name
+                }) {
+                    return Ok(Some(matched.clone()));
+                }
+                if let Some(matched) = syms.into_iter().find(|s| {
+                    s.range.start_byte <= def_range.start_byte
+                        && def_range.start_byte <= s.range.end_byte
+                }) {
+                    return Ok(Some(matched));
+                }
+                let snippet = source
+                    .get(def_range.start_byte..def_range.end_byte)
+                    .unwrap_or("");
+                return Ok(Some(Symbol {
+                    name: name.to_string(),
+                    kind: SymbolKind::Function,
+                    is_public: infer_symbol_visibility(name, snippet, self.lang),
+                    range: def_range,
+                }));
+            }
+        }
+
+        // Fallback to `documentSymbol` matching when definition returns null/empty/foreign URI
+        // or the server does not advertise `definitionProvider`.
+        let (doc_val, _) = self.query_method(
+            source,
+            "textDocument/documentSymbol",
+            json!({ "textDocument": { "uri": doc_uri } }),
+        )?;
+        let syms = parse_document_symbols_for(&doc_val, source, self.lang);
         Ok(syms.into_iter().find(|s| s.name == name))
     }
 
@@ -1218,6 +1273,10 @@ fn parse_lsp_range(val: &Value, source: &str) -> Option<Range> {
     })
 }
 
+/// Map LSP `SymbolKind` numbers to `mcp-studio`'s 5-kind contract aligned with
+/// `ticket_contracts.kind` (`function`, `struct`, `enum`, `trait`, `module`).
+/// Kinds outside that contract (`Constant` 14, `Variable` 13, `Field` 8, `Property` 7,
+/// `TypeParameter` 26) are intentionally unmapped.
 fn map_lsp_symbol_kind(kind_num: u64) -> Option<SymbolKind> {
     match kind_num {
         12 | 6 | 9 => Some(SymbolKind::Function), // Function, Method, Constructor
@@ -1234,9 +1293,60 @@ fn infer_public_from_name(name: &str) -> bool {
     !leaf.starts_with('_') && !leaf.starts_with('#')
 }
 
+fn infer_symbol_visibility(full_name: &str, snippet: &str, lang: AstLanguage) -> bool {
+    let leaf = full_name.rsplit("::").next().unwrap_or(full_name);
+    let trimmed = snippet.trim_start();
+    match lang {
+        // In Go, visibility is determined solely by whether the identifier starts with an uppercase rune.
+        AstLanguage::Go => leaf.chars().next().is_some_and(char::is_uppercase),
+        AstLanguage::Rust => {
+            if trimmed.starts_with("pub ") || trimmed.starts_with("pub(") {
+                true
+            } else if trimmed.is_empty() {
+                infer_public_from_name(full_name)
+            } else {
+                false
+            }
+        }
+        AstLanguage::TypeScript | AstLanguage::Tsx | AstLanguage::JavaScript => {
+            if trimmed.starts_with("export ") {
+                true
+            } else if trimmed.starts_with("private ") || trimmed.starts_with("protected ") {
+                false
+            } else {
+                infer_public_from_name(full_name)
+            }
+        }
+        AstLanguage::Python | AstLanguage::GdScript => infer_public_from_name(full_name),
+    }
+}
+
+fn parse_definition_range(result: &Value, source: &str, expected_uri: &str) -> Option<Range> {
+    let first = match result {
+        Value::Object(_) => result,
+        Value::Array(arr) => arr.first()?,
+        _ => return None,
+    };
+    let uri = first
+        .get("uri")
+        .or_else(|| first.get("targetUri"))
+        .and_then(|v| v.as_str())
+        .unwrap_or(expected_uri);
+    if uri != expected_uri {
+        return None;
+    }
+    let range_val = first
+        .get("targetSelectionRange")
+        .or_else(|| first.get("selectionRange"))
+        .or_else(|| first.get("targetRange"))
+        .or_else(|| first.get("range"))?;
+    parse_lsp_range(range_val, source)
+}
+
 fn collect_doc_symbols(
     items: &[Value],
     source: &str,
+    lang: AstLanguage,
     qualifier: Option<&str>,
     out: &mut Vec<Symbol>,
 ) {
@@ -1253,19 +1363,13 @@ fn collect_doc_symbols(
         if let Some(kind) = map_lsp_symbol_kind(kind_num) {
             let range_val = item
                 .get("range")
-                .or_else(|| item.get("location").and_then(|l| l.get("range")));
+                .or_else(|| item.get("location").and_then(|l| l.get("range")))
+                .or_else(|| item.get("selectionRange"));
             if let Some(rv) = range_val
                 && let Some(range) = parse_lsp_range(rv, source)
             {
                 let snippet = source.get(range.start_byte..range.end_byte).unwrap_or("");
-                let is_public = if snippet.trim_start().starts_with("pub ")
-                    || snippet.trim_start().starts_with("pub(")
-                    || snippet.trim_start().starts_with("export ")
-                {
-                    true
-                } else {
-                    infer_public_from_name(&full_name)
-                };
+                let is_public = infer_symbol_visibility(&full_name, snippet, lang);
                 out.push(Symbol {
                     name: full_name.clone(),
                     kind,
@@ -1276,17 +1380,17 @@ fn collect_doc_symbols(
         }
 
         if let Some(children) = item.get("children").and_then(|c| c.as_array()) {
-            collect_doc_symbols(children, source, Some(&full_name), out);
+            collect_doc_symbols(children, source, lang, Some(&full_name), out);
         }
     }
 }
 
-fn parse_document_symbols(result: &Value, source: &str) -> Vec<Symbol> {
+fn parse_document_symbols_for(result: &Value, source: &str, lang: AstLanguage) -> Vec<Symbol> {
     let Some(arr) = result.as_array() else {
         return Vec::new();
     };
     let mut out = Vec::new();
-    collect_doc_symbols(arr, source, None, &mut out);
+    collect_doc_symbols(arr, source, lang, None, &mut out);
     out
 }
 
@@ -2206,6 +2310,241 @@ time.sleep(5)
             timeout_msg.contains("TIMEOUT_STDERR_MARKER"),
             "{timeout_msg}"
         );
+
+        reap_lsp_sessions(Duration::ZERO, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t_sh_8_definition_selection_range_visibility_and_symbol_kind() {
+        // 1. Visibility rules across Go, Rust, TypeScript, and Python.
+        assert!(infer_symbol_visibility(
+            "Exported",
+            "func Exported() {}",
+            AstLanguage::Go
+        ));
+        assert!(!infer_symbol_visibility(
+            "unexported",
+            "func unexported() {}",
+            AstLanguage::Go
+        ));
+        assert!(infer_symbol_visibility(
+            "Svc::Run",
+            "func (s *Svc) Run() {}",
+            AstLanguage::Go
+        ));
+        assert!(!infer_symbol_visibility(
+            "Svc::run",
+            "func (s *Svc) run() {}",
+            AstLanguage::Go
+        ));
+
+        assert!(infer_symbol_visibility(
+            "run",
+            "pub fn run() {}",
+            AstLanguage::Rust
+        ));
+        assert!(infer_symbol_visibility(
+            "inner",
+            "pub(crate) fn inner() {}",
+            AstLanguage::Rust
+        ));
+        assert!(!infer_symbol_visibility(
+            "helper",
+            "fn helper() {}",
+            AstLanguage::Rust
+        ));
+
+        assert!(infer_symbol_visibility(
+            "Service",
+            "export class Service {}",
+            AstLanguage::TypeScript
+        ));
+        assert!(!infer_symbol_visibility(
+            "secret",
+            "private secret() {}",
+            AstLanguage::TypeScript
+        ));
+        assert!(!infer_symbol_visibility(
+            "guard",
+            "protected guard() {}",
+            AstLanguage::TypeScript
+        ));
+        assert!(infer_symbol_visibility(
+            "open",
+            "open() {}",
+            AstLanguage::TypeScript
+        ));
+
+        assert!(infer_symbol_visibility(
+            "public_fn",
+            "def public_fn(): pass",
+            AstLanguage::Python
+        ));
+        assert!(!infer_symbol_visibility(
+            "_priv",
+            "def _priv(): pass",
+            AstLanguage::Python
+        ));
+
+        // 2. SymbolKind mapping stays aligned with the 5-kind ticket_contracts contract.
+        assert_eq!(map_lsp_symbol_kind(12), Some(SymbolKind::Function));
+        assert_eq!(map_lsp_symbol_kind(6), Some(SymbolKind::Function));
+        assert_eq!(map_lsp_symbol_kind(9), Some(SymbolKind::Function));
+        assert_eq!(map_lsp_symbol_kind(5), Some(SymbolKind::Struct));
+        assert_eq!(map_lsp_symbol_kind(23), Some(SymbolKind::Struct));
+        assert_eq!(map_lsp_symbol_kind(10), Some(SymbolKind::Enum));
+        assert_eq!(map_lsp_symbol_kind(11), Some(SymbolKind::Trait));
+        assert_eq!(map_lsp_symbol_kind(2), Some(SymbolKind::Module));
+        for unmapped in [7, 8, 13, 14, 26] {
+            assert_eq!(map_lsp_symbol_kind(unmapped), None);
+        }
+
+        // 3. `parse_definition_range` prefers `targetSelectionRange` / `selectionRange` and ignores foreign URIs.
+        let src = "pub fn target() {
+    let x = 1;
+}
+";
+        let loc_link = json!([{
+            "targetUri": "file:///repo/src/lib.rs",
+            "targetRange": { "start": { "line": 0, "character": 0 }, "end": { "line": 2, "character": 1 } },
+            "targetSelectionRange": { "start": { "line": 0, "character": 7 }, "end": { "line": 0, "character": 13 } }
+        }]);
+        let r = parse_definition_range(&loc_link, src, "file:///repo/src/lib.rs").unwrap();
+        assert_eq!(r.start.row, 0);
+        assert_eq!(r.start.column, 7);
+        assert_eq!(&src[r.start_byte..r.end_byte], "target");
+        assert!(parse_definition_range(&loc_link, src, "file:///repo/src/other.rs").is_none());
+
+        // 4. End-to-end `find_definition` uses `textDocument/definition` and falls back to `documentSymbol`.
+        let _guard = pool_test_lock();
+        reap_lsp_sessions(Duration::ZERO, 0);
+
+        let dir = std::env::temp_dir().join(format!(
+            "mcp_studio_lsp_tsh8_def_{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join("src")).unwrap();
+        let mock_script = dir.join("mock_def.py");
+        let log_path = dir.join("events.log");
+        let log_lit = serde_json::to_string(&log_path.to_string_lossy().into_owned()).unwrap();
+        fs::write(
+            &mock_script,
+            format!(
+                r#"#!/usr/bin/env python3
+import sys, json
+
+LOG_PATH = {log_lit}
+
+def log_event(m):
+    with open(LOG_PATH, "a", encoding="utf-8") as lf:
+        lf.write(m + "\n")
+
+def read_msg():
+    headers = {{}}
+    while True:
+        line = sys.stdin.readline()
+        if not line: return None
+        line = line.strip()
+        if not line: break
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    length = int(headers.get("content-length", "0"))
+    return json.loads(sys.stdin.read(length)) if length > 0 else None
+
+def send_msg(obj):
+    raw = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {{len(raw)}}\r\n\r\n".encode("ascii") + raw)
+    sys.stdout.buffer.flush()
+
+doc_uri = ""
+while True:
+    msg = read_msg()
+    if msg is None: break
+    method, req_id = msg.get("method"), msg.get("id")
+    if method == "initialize":
+        send_msg({{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "capabilities": {{
+                    "textDocumentSync": 1,
+                    "documentSymbolProvider": True,
+                    "definitionProvider": True
+                }}
+            }}
+        }})
+    elif method == "textDocument/didOpen":
+        doc_uri = msg["params"]["textDocument"]["uri"]
+    elif method == "textDocument/definition":
+        log_event("definition")
+        line = msg["params"]["position"]["line"]
+        if line == 0:
+            send_msg({{
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": [{{
+                    "targetUri": doc_uri,
+                    "targetRange": {{"start": {{"line": 0, "character": 0}}, "end": {{"line": 0, "character": 18}}}},
+                    "targetSelectionRange": {{"start": {{"line": 0, "character": 5}}, "end": {{"line": 0, "character": 13}}}}
+                }}]
+            }})
+        else:
+            send_msg({{"jsonrpc": "2.0", "id": req_id, "result": None}})
+    elif method == "textDocument/documentSymbol":
+        log_event("documentSymbol")
+        send_msg({{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": [
+                {{
+                    "name": "Exported",
+                    "kind": 12,
+                    "range": {{"start": {{"line": 0, "character": 0}}, "end": {{"line": 0, "character": 18}}}},
+                    "selectionRange": {{"start": {{"line": 0, "character": 5}}, "end": {{"line": 0, "character": 13}}}}
+                }},
+                {{
+                    "name": "local",
+                    "kind": 12,
+                    "range": {{"start": {{"line": 1, "character": 0}}, "end": {{"line": 1, "character": 15}}}},
+                    "selectionRange": {{"start": {{"line": 1, "character": 5}}, "end": {{"line": 1, "character": 10}}}}
+                }}
+            ]
+        }})
+    elif method == "shutdown":
+        send_msg({{"jsonrpc": "2.0", "id": req_id, "result": None}})
+    elif method == "exit":
+        break
+"#
+            ),
+        )
+        .unwrap();
+
+        let go_src = r"func Exported() {}
+func local() {}
+";
+        let lsp = LspSidecarSource::new(&dir)
+            .with_file_path("src/main.go")
+            .with_binary("python3")
+            .with_args([mock_script.to_string_lossy().to_string()]);
+
+        let sym_exp = lsp.find_definition(go_src, "Exported").unwrap().unwrap();
+        assert_eq!(sym_exp.name, "Exported");
+        assert!(sym_exp.is_public);
+        assert_eq!(sym_exp.kind, SymbolKind::Function);
+
+        let sym_loc = lsp.find_definition(go_src, "local").unwrap().unwrap();
+        assert_eq!(sym_loc.name, "local");
+        assert!(!sym_loc.is_public);
+
+        let events = fs::read_to_string(&log_path).unwrap();
+        assert!(events.contains("definition"), "{events}");
+        assert!(events.contains("documentSymbol"), "{events}");
 
         reap_lsp_sessions(Duration::ZERO, 0);
         let _ = fs::remove_dir_all(&dir);
