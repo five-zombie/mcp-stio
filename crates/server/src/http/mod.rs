@@ -505,7 +505,26 @@ async fn protected_resource_for(
     State(state): State<SharedState>,
     workspace_id: String,
 ) -> Response {
-    let base = resource_base(&state, &workspace_id);
+    let base = match resource_base(&state, &workspace_id) {
+        Ok(b) => b,
+        Err(detail) => {
+            log_mcp_route(
+                &state,
+                &workspace_id,
+                "GET",
+                "/.well-known/oauth-protected-resource",
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("resource_base_error: {detail}"),
+            );
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": { "code": "db_error", "message": "database error" }
+                })),
+            )
+                .into_response();
+        }
+    };
     match auth::protected_resource_metadata(&state.runtime, &workspace_id, &base) {
         Some(v) => (StatusCode::OK, Json(v)).into_response(),
         None => (

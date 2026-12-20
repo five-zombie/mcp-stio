@@ -64,12 +64,22 @@ pub async fn register_client(
     workspace_id: String,
     body: Bytes,
 ) -> Response {
-    if !workspace_oauth_enabled(&state, &workspace_id) {
-        return oauth_error(
-            StatusCode::FORBIDDEN,
-            "access_denied",
-            "OAuth is not enabled on this workspace",
-        );
+    match workspace_oauth_enabled(&state, &workspace_id) {
+        Ok(true) => {}
+        Ok(false) => {
+            return oauth_error(
+                StatusCode::FORBIDDEN,
+                "access_denied",
+                "OAuth is not enabled on this workspace",
+            );
+        }
+        Err(_) => {
+            return oauth_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "database error",
+            );
+        }
     }
 
     let req: DcrRequest = match serde_json::from_slice(&body) {

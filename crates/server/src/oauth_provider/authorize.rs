@@ -89,12 +89,22 @@ pub async fn authorize_get(
     workspace_id: String,
     Query(q): Query<AuthorizeQuery>,
 ) -> Response {
-    if !workspace_oauth_enabled(&state, &workspace_id) {
-        return html_error(
-            StatusCode::FORBIDDEN,
-            "OAuth Disabled",
-            "OAuth authentication is not enabled on this workspace.",
-        );
+    match workspace_oauth_enabled(&state, &workspace_id) {
+        Ok(true) => {}
+        Ok(false) => {
+            return html_error(
+                StatusCode::FORBIDDEN,
+                "OAuth Disabled",
+                "OAuth authentication is not enabled on this workspace.",
+            );
+        }
+        Err(_) => {
+            return html_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Server Error",
+                "Unable to load OAuth configuration.",
+            );
+        }
     }
 
     let response_type = q.response_type.as_deref().unwrap_or("").trim();
@@ -169,7 +179,16 @@ pub async fn authorize_get(
             "A requested scope is not registered for this client.",
         );
     }
-    let expected_resource = format!("{}/mcp", resource_base(&state, &workspace_id));
+    let expected_resource = match resource_base(&state, &workspace_id) {
+        Ok(base) => format!("{base}/mcp"),
+        Err(_) => {
+            return html_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Server Error",
+                "Unable to load OAuth configuration.",
+            );
+        }
+    };
     let resource = match q.resource.as_deref() {
         Some(raw) => match validate_target_resource(raw, &expected_resource) {
             Ok(canon) => canon,
@@ -438,8 +457,16 @@ pub async fn decide_consent(
         return Ok(Json(json!({"data": {"redirect_uri": url}})));
     }
 
-    if !workspace_oauth_enabled(&state, &p.workspace_id) {
-        return Err(expired_consent());
+    match workspace_oauth_enabled(&state, &p.workspace_id) {
+        Ok(true) => {}
+        Ok(false) => return Err(expired_consent()),
+        Err(_) => {
+            return Err(ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "database error",
+            ));
+        }
     }
     let (_, client_scopes) =
         validate_authorize_client(&state, &p.workspace_id, &p.client_id, &p.redirect_uri)
@@ -459,7 +486,16 @@ pub async fn decide_consent(
         return Ok(Json(json!({"data": {"redirect_uri": url}})));
     }
     let current_scopes = supported_scopes(&state, &p.workspace_id);
-    let expected_resource = format!("{}/mcp", resource_base(&state, &p.workspace_id));
+    let expected_resource = match resource_base(&state, &p.workspace_id) {
+        Ok(base) => format!("{base}/mcp"),
+        Err(_) => {
+            return Err(ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "database error",
+            ));
+        }
+    };
     if p.scopes.iter().any(|s| {
         !current_scopes.contains(s) || (!client_scopes.is_empty() && !client_scopes.contains(s))
     }) || validate_target_resource(&p.resource, &expected_resource).is_err()

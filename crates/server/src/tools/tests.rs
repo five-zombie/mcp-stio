@@ -7237,3 +7237,18 @@ async fn t_debt_3_plan_read_and_workflow_status_propagate_db_errors() {
         .unwrap_err();
     assert_eq!(plans_err.code, "db_error");
 }
+
+#[tokio::test]
+async fn t_debt_4_record_tool_usage_analytics_counts_persist_error_on_quota_db_failure() {
+    let rt = runtime();
+    let ws_id = DEFAULT_WORKSPACE;
+    {
+        let db = mcp_studio_core::lock(&rt.db);
+        db.conn()
+            .execute("DROP TABLE workspace_quotas", [])
+            .unwrap();
+    }
+    assert_eq!(rt.metrics.persist_errors.load(Ordering::Relaxed), 0);
+    rt.record_tool_usage_analytics(ws_id, "agent-1", "sess-1", 100, 200, 0, 50, 1_000);
+    assert_eq!(rt.metrics.persist_errors.load(Ordering::Relaxed), 1);
+}

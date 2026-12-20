@@ -5,6 +5,7 @@
 //! - `tools/list` aggregation with the `<upstream>.<tool>` namespace
 //! - Routing, circuit breaker, safe retry (read-only / idempotency_key),
 //!   failover between upstreams, read-only cache, secret redaction, and metrics.
+use crate::logging::field;
 
 use std::collections::HashMap;
 use std::net::ToSocketAddrs;
@@ -160,7 +161,24 @@ impl ProxyManager {
     pub fn workspace_metrics_json(&self, state: &SharedState, workspace_id: &str) -> Value {
         let conns = {
             let db = mcp_studio_core::lock(&state.runtime.db);
-            upstreams::list_by_workspace(db.conn(), workspace_id).unwrap_or_default()
+            match upstreams::list_by_workspace(db.conn(), workspace_id) {
+                Ok(list) => list,
+                Err(e) => {
+                    state
+                        .runtime
+                        .metrics
+                        .persist_errors
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    state.control.logger.warn(
+                        "failed to list proxy upstreams for metrics",
+                        &[
+                            field("workspace_id", workspace_id),
+                            field("error", &e.to_string()),
+                        ],
+                    );
+                    Vec::new()
+                }
+            }
         };
         let items: Vec<Value> = conns
             .iter()
@@ -195,7 +213,24 @@ impl ProxyManager {
     ) -> Vec<Value> {
         let conns = {
             let db = mcp_studio_core::lock(&state.runtime.db);
-            upstreams::list_by_workspace(db.conn(), workspace_id).unwrap_or_default()
+            match upstreams::list_by_workspace(db.conn(), workspace_id) {
+                Ok(list) => list,
+                Err(e) => {
+                    state
+                        .runtime
+                        .metrics
+                        .persist_errors
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    state.control.logger.warn(
+                        "failed to list proxy upstreams for aggregated tools",
+                        &[
+                            field("workspace_id", workspace_id),
+                            field("error", &e.to_string()),
+                        ],
+                    );
+                    Vec::new()
+                }
+            }
         };
         let slots = mcp_studio_core::lock(&self.slots);
         let mut out = Vec::new();
@@ -451,7 +486,24 @@ impl ProxyManager {
         {
             let all = {
                 let db = mcp_studio_core::lock(&state.runtime.db);
-                upstreams::list_by_workspace(db.conn(), workspace_id).unwrap_or_default()
+                match upstreams::list_by_workspace(db.conn(), workspace_id) {
+                    Ok(list) => list,
+                    Err(e) => {
+                        state
+                            .runtime
+                            .metrics
+                            .persist_errors
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        state.control.logger.warn(
+                            "failed to list proxy upstreams for failover candidates",
+                            &[
+                                field("workspace_id", workspace_id),
+                                field("error", &e.to_string()),
+                            ],
+                        );
+                        Vec::new()
+                    }
+                }
             };
             let slots = mcp_studio_core::lock(&self.slots);
             for other in all {
@@ -948,5 +1000,140 @@ mod tests {
             "upstream_unreachable",
             "request timeout"
         )));
+    }
+
+    #[test]
+    fn t_debt_4_upstream_list_db_errors_count_persist_errors() {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+
+        let dir = std::env::temp_dir().join(format!(
+            "mcp-studio-proxy-tdebt4-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("t.db");
+        let db = mcp_studio_storage::db::Db::open(&db_path).unwrap();
+        mcp_studio_storage::db::migrate(&db, &db_path, &dir.join("b"), 1).unwrap();
+        let ws_id = {
+            let conn = db.conn();
+            let ws = mcp_studio_storage::workspaces::create(
+                conn,
+                &mcp_studio_storage::workspaces::NewWorkspace {
+                    slug: "proxy-tdebt4".into(),
+                    title: "Proxy TDEBT4".into(),
+                    description: String::new(),
+                    project_dir: dir.to_string_lossy().into_owned(),
+                    host: "127.0.0.1".into(),
+                    preferred_port: None,
+                    mcp_name: "mcp-proxy-tdebt4".into(),
+                    mcp_version: "0.1.0".into(),
+                    mcp_instructions: String::new(),
+                    auth_mode: "bearer".into(),
+                    auto_start: false,
+                    symbol_source: "auto".into(),
+                    ignored_paths_json: "[]".into(),
+                },
+                10,
+            )
+            .unwrap();
+            let headers = BTreeMap::new();
+            let dev_policy = SsrfPolicy {
+                allow_private_dev: true,
+            };
+            let mock_url = format!("{}://127.0.0.1:{}/mcp", "http", 1);
+            let other_url = format!("{}://127.0.0.1:{}/mcp", "http", 2);
+            upstreams::create(
+                conn,
+                &upstreams::NewUpstream {
+                    id: "up-mock",
+                    workspace_id: &ws.id,
+                    name: "mock",
+                    url: &mock_url,
+                    transport: "streamable",
+                    auth_mode: "none",
+                    headers: &headers,
+                    timeout_ms: 10_000,
+                    health_path: "/health",
+                    enabled: true,
+                    now: 11,
+                },
+                dev_policy,
+            )
+            .unwrap();
+            upstreams::create(
+                conn,
+                &upstreams::NewUpstream {
+                    id: "up-other",
+                    workspace_id: &ws.id,
+                    name: "other",
+                    url: &other_url,
+                    transport: "streamable",
+                    auth_mode: "none",
+                    headers: &headers,
+                    timeout_ms: 10_000,
+                    health_path: "/health",
+                    enabled: true,
+                    now: 12,
+                },
+                dev_policy,
+            )
+            .unwrap();
+            // Corrupt the secondary row so `get_by_name("mock")` succeeds while
+            // `list_by_workspace()` fails decoding `created_at` as i64.
+            conn.execute(
+                "UPDATE upstream_connections SET created_at = 'not-an-int' WHERE id = 'up-other'",
+                [],
+            )
+            .unwrap();
+            ws.id
+        };
+
+        let rt = crate::tools::ToolRuntime::new(db, 60_000);
+        let state = crate::http::build_state(
+            &crate::config::Config::default(),
+            &dir.to_string_lossy(),
+            rt,
+            Some("tok-px"),
+            Arc::new(crate::logging::Logger::new(crate::config::Level::Error)),
+        );
+        let pm = ProxyManager::default();
+
+        assert_eq!(
+            state.runtime.metrics.persist_errors.load(Ordering::Relaxed),
+            0
+        );
+
+        let metrics = pm.workspace_metrics_json(&state, &ws_id);
+        assert_eq!(metrics["upstreams"].as_array().map(Vec::len), Some(0));
+        assert_eq!(
+            state.runtime.metrics.persist_errors.load(Ordering::Relaxed),
+            1
+        );
+
+        let tools = pm.aggregated_tools_json(&state, &ws_id, &[]);
+        assert!(tools.is_empty());
+        assert_eq!(
+            state.runtime.metrics.persist_errors.load(Ordering::Relaxed),
+            2
+        );
+
+        // `allow_private_dev` stays false on `pm`, so primary call fails deterministically
+        // with SSRF validation (zero network I/O) after failover `list_by_workspace` fails.
+        let call_err = pm
+            .call_upstream_tool(&state, &ws_id, "mock.ping", &json!({}), None, 1_000)
+            .unwrap_err();
+        assert_eq!(call_err.code, "unsafe_upstream");
+        assert_eq!(
+            state.runtime.metrics.persist_errors.load(Ordering::Relaxed),
+            3
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

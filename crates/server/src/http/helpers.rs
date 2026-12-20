@@ -232,39 +232,73 @@ pub(super) fn extract_body_session_id(body: &[u8]) -> BodySessionId {
 
 /// OAuth issuer selection is a trust decision. Use the configured tunnel or
 /// listener address, never a request's Host or forwarding headers.
-pub(crate) fn resource_base(state: &AppState, workspace_id: &str) -> String {
+pub(crate) fn resource_base(state: &AppState, workspace_id: &str) -> Result<String, String> {
     let port = state.control.supervisor.actual_port(workspace_id);
     {
         let db = mcp_studio_core::lock(&state.runtime.db);
-        if let Ok(Some(t)) = mcp_studio_storage::tunnels::get_config(db.conn(), workspace_id)
-            && t.provider != "none"
-        {
-            if let Some(pub_url) = t.public_url.as_deref()
-                && !pub_url.trim().is_empty()
-            {
-                return pub_url.trim().trim_end_matches('/').to_string();
+        match mcp_studio_storage::tunnels::get_config(db.conn(), workspace_id) {
+            Ok(Some(t)) if t.provider != "none" => {
+                if let Some(pub_url) = t.public_url.as_deref()
+                    && !pub_url.trim().is_empty()
+                {
+                    return Ok(pub_url.trim().trim_end_matches('/').to_string());
+                }
+                if let Some(hostname) = t.hostname.as_deref()
+                    && !hostname.trim().is_empty()
+                {
+                    return Ok(format!("https://{}", hostname.trim().trim_end_matches('/')));
+                }
             }
-            if let Some(hostname) = t.hostname.as_deref()
-                && !hostname.trim().is_empty()
-            {
-                return format!("https://{}", hostname.trim().trim_end_matches('/'));
+            Ok(_) => {}
+            Err(e) => {
+                state
+                    .runtime
+                    .metrics
+                    .persist_errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                state.control.logger.warn(
+                    "failed to load tunnel config for oauth resource_base",
+                    &[
+                        crate::logging::field("workspace_id", workspace_id),
+                        crate::logging::field("error", &e.to_string()),
+                    ],
+                );
+                return Err(format!("failed to load tunnel config: {e}"));
             }
         }
-        if let Ok(Some(ws)) = mcp_studio_storage::workspaces::get(db.conn(), workspace_id) {
-            let effective_port = port.or_else(|| {
-                ws.preferred_port
-                    .and_then(|p| u16::try_from(p).ok())
-                    .filter(|&p| p != 0)
-            });
-            if let Some(p) = effective_port
-                && let Ok(addr) = crate::config::bind_address(&ws.host, p)
-            {
-                return format!("http://{addr}");
+        match mcp_studio_storage::workspaces::get(db.conn(), workspace_id) {
+            Ok(Some(ws)) => {
+                let effective_port = port.or_else(|| {
+                    ws.preferred_port
+                        .and_then(|p| u16::try_from(p).ok())
+                        .filter(|&p| p != 0)
+                });
+                if let Some(p) = effective_port
+                    && let Ok(addr) = crate::config::bind_address(&ws.host, p)
+                {
+                    return Ok(format!("http://{addr}"));
+                }
+                return Ok(format!("http://{}", crate::control::host_bracket(&ws.host)));
             }
-            return format!("http://{}", crate::control::host_bracket(&ws.host));
+            Ok(None) => {}
+            Err(e) => {
+                state
+                    .runtime
+                    .metrics
+                    .persist_errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                state.control.logger.warn(
+                    "failed to load workspace for oauth resource_base",
+                    &[
+                        crate::logging::field("workspace_id", workspace_id),
+                        crate::logging::field("error", &e.to_string()),
+                    ],
+                );
+                return Err(format!("failed to load workspace: {e}"));
+            }
         }
     }
-    format!("http://{}", std::net::Ipv4Addr::LOCALHOST)
+    Ok(format!("http://{}", std::net::Ipv4Addr::LOCALHOST))
 }
 
 /// 429 Too Many Requests response with `Retry-After` + JSON-RPC error envelope (F18: T-18.2).

@@ -81,7 +81,7 @@ fn register_dcr_and_code(
     let verifier = "test-pkce-verifier-0123456789abcdefghijklmnopqrstuvwxyz";
     let challenge = pkce_s256(verifier);
     let code = accounts::new_token();
-    let expected_res = format!("{}/mcp", resource_base(state, ws));
+    let expected_res = format!("{}/mcp", resource_base(state, ws).unwrap());
     let cb_uri = format!("{}://127.0.0.1:4321/cb", "http");
     let conn = mcp_studio_core::lock(&state.runtime.db);
     let client = repo::create_dynamic_client(
@@ -197,13 +197,13 @@ fn rfc6749_parse_client_credentials_basic_urlencoded_and_dual_auth() {
 #[tokio::test]
 async fn token_endpoint_enforces_resource_and_auth_methods() {
     let (state, ws, user_id) = oauth_test_state();
-    let base_mcp = format!("{}/mcp", resource_base(&state, &ws));
+    let base_mcp = format!("{}/mcp", resource_base(&state, &ws).unwrap());
 
     for bad_res in [
         String::new(),
         format!("{base_mcp}#frag"),
         format!("{base_mcp}?x=1"),
-        format!("{}/other", resource_base(&state, &ws)),
+        format!("{}/other", resource_base(&state, &ws).unwrap()),
     ] {
         let body = format!(
             "grant_type=authorization_code&code=x&code_verifier=y&resource={}",
@@ -1045,7 +1045,7 @@ async fn f28_consent_single_session_remember_and_pkce_workspace() {
     *mcp_studio_core::lock(&state.control.dashboard_origin) =
         Some(format!("{}://127.0.0.1:8787", "http"));
     let cb_uri = format!("{}://127.0.0.1:4321/cb", "http");
-    let expected_res = format!("{}/mcp", resource_base(&state, &ws));
+    let expected_res = format!("{}/mcp", resource_base(&state, &ws).unwrap());
     let cid = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
         repo::create_dynamic_client(

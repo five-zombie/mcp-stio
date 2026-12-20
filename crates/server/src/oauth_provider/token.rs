@@ -209,12 +209,22 @@ pub async fn token_endpoint(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if !workspace_oauth_enabled(&state, &workspace_id) {
-        return oauth_error(
-            StatusCode::FORBIDDEN,
-            "access_denied",
-            "OAuth is not enabled on this workspace",
-        );
+    match workspace_oauth_enabled(&state, &workspace_id) {
+        Ok(true) => {}
+        Ok(false) => {
+            return oauth_error(
+                StatusCode::FORBIDDEN,
+                "access_denied",
+                "OAuth is not enabled on this workspace",
+            );
+        }
+        Err(_) => {
+            return oauth_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "database error",
+            );
+        }
     }
 
     let form: TokenRequestForm = if headers
@@ -256,7 +266,16 @@ pub async fn token_endpoint(
         }
     };
     let now = now_ms();
-    let issuer = resource_base(&state, &workspace_id);
+    let issuer = match resource_base(&state, &workspace_id) {
+        Ok(b) => b,
+        Err(_) => {
+            return oauth_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "database error",
+            );
+        }
+    };
     let audience = format!("{issuer}/mcp");
     if let Some(raw_res) = form.resource.as_deref()
         && let Err(msg) = validate_target_resource(raw_res, &audience)

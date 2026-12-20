@@ -2920,7 +2920,7 @@ async fn f28_http_oauth_single_session_24h_ttl_5h_refresh_and_rollover() {
     let (state, _bearer) = bearer_state(&["tools:read", "tickets:read"]);
     state.runtime.start_queue();
     let ws_id = auth::default_workspace().to_string();
-    let base = resource_base(&state, &ws_id);
+    let base = resource_base(&state, &ws_id).unwrap();
     let expected_res = format!("{base}/mcp");
     let cb_uri = format!("{}://127.0.0.1:4321/cb", "http");
     let now = now_ms();
@@ -5574,4 +5574,112 @@ async fn aud_a2_02_workspace_headers_fail_closed_on_corrupt_json_and_db_error() 
     let (err_res, _) = workspace_headers(&state.runtime, ws_id).unwrap_err();
     assert_eq!(err_res.status, 500);
     assert_eq!(err_res.body["error"]["code"], -32603);
+}
+
+#[tokio::test]
+async fn t_debt_4_resource_base_fails_closed_on_db_errors() {
+    use std::sync::atomic::Ordering;
+
+    // 1. Missing `tunnel_config`: `resource_base`, MCP POST, protected-resource metadata,
+    //    and OAuth authorization server metadata must all fail closed with 500.
+    let (state, token) = bearer_state(&["tools:read"]);
+    let ws_id = auth::default_workspace().to_string();
+    {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        mcp_studio_storage::auth::set_workspace_auth_methods(
+            db.conn(),
+            &ws_id,
+            &[mcp_studio_storage::auth::AuthMethodConfig {
+                method: "oauth".into(),
+                applies_to: "all".into(),
+                enabled: true,
+                updated_at: now_ms(),
+            }],
+            now_ms(),
+        )
+        .unwrap();
+        db.conn().execute("DROP TABLE tunnel_config", []).unwrap();
+    }
+    let app = mcp_router(state.max_body).with_state(state.clone());
+
+    assert!(resource_base(&state, &ws_id).is_err());
+    assert_eq!(
+        state.runtime.metrics.persist_errors.load(Ordering::Relaxed),
+        1
+    );
+
+    let post_res = app
+        .clone()
+        .oneshot(request(Method::POST, "/mcp", Some(&token), None))
+        .await
+        .unwrap();
+    assert_eq!(post_res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let post_j = json_body(post_res).await;
+    assert_eq!(post_j["error"]["code"], -32603);
+    assert_eq!(
+        state.runtime.metrics.persist_errors.load(Ordering::Relaxed),
+        2
+    );
+
+    let prm_res = app
+        .oneshot(request(
+            Method::GET,
+            "/.well-known/oauth-protected-resource",
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(prm_res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        state.runtime.metrics.persist_errors.load(Ordering::Relaxed),
+        3
+    );
+
+    let as_meta_res =
+        crate::oauth_provider::authorization_server_metadata(State(state.clone()), ws_id.clone())
+            .await;
+    assert_eq!(as_meta_res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let as_meta_j = json_body(as_meta_res).await;
+    assert_eq!(as_meta_j["error"]["code"], "server_error");
+    assert_eq!(
+        state.runtime.metrics.persist_errors.load(Ordering::Relaxed),
+        4
+    );
+
+    // 2. Missing `workspaces`: `resource_base` and MCP POST must fail closed instead of
+    //    silently falling back to a loopback origin.
+    let (state2, token2) = bearer_state(&["tools:read"]);
+    let ws2 = auth::default_workspace().to_string();
+    {
+        let db = mcp_studio_core::lock(&state2.runtime.db);
+        db.conn().execute("DROP TABLE workspaces", []).unwrap();
+    }
+    let app2 = mcp_router(state2.max_body).with_state(state2.clone());
+
+    assert!(resource_base(&state2, &ws2).is_err());
+    assert_eq!(
+        state2
+            .runtime
+            .metrics
+            .persist_errors
+            .load(Ordering::Relaxed),
+        1
+    );
+
+    let post_res2 = app2
+        .oneshot(request(Method::POST, "/mcp", Some(&token2), None))
+        .await
+        .unwrap();
+    assert_eq!(post_res2.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let post_j2 = json_body(post_res2).await;
+    assert_eq!(post_j2["error"]["code"], -32603);
+    assert_eq!(
+        state2
+            .runtime
+            .metrics
+            .persist_errors
+            .load(Ordering::Relaxed),
+        2
+    );
 }

@@ -63,7 +63,28 @@ pub(super) async fn mcp_post_for(
     }
 
     let now = now_ms();
-    let base = resource_base(&state, &workspace_id);
+    let base = match resource_base(&state, &workspace_id) {
+        Ok(b) => b,
+        Err(detail) => {
+            log_mcp_route(
+                &state,
+                &workspace_id,
+                "POST",
+                "/mcp",
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("resource_base_error: {detail}"),
+            );
+            return apply_response_headers(
+                to_response(mcp::HandleResult::error(
+                    500,
+                    None,
+                    -32603,
+                    "internal server error",
+                )),
+                &cors_decision.headers,
+            );
+        }
+    };
     // Optional Cloudflare Access JWT edge validation (F17: T-17.3) — additional layer, never replaces workspace auth.
     if let Err(d) =
         auth::verify_cf_access_header_with_state(&state, &workspace_id, &headers, now).await

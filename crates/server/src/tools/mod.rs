@@ -1170,8 +1170,16 @@ impl ToolRuntime {
         let bucket = mcp_studio_core::policy::utc_bucket_day(now_ms);
 
         let db = mcp_studio_core::lock(&self.db);
-        let cfg =
-            mcp_studio_storage::workspaces::get_quotas(db.conn(), workspace_id).unwrap_or_default();
+        let cfg = match mcp_studio_storage::workspaces::get_quotas(db.conn(), workspace_id) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                eprintln!(
+                    "warn: failed to load workspace quotas for analytics (workspace_id={workspace_id}): {e}"
+                );
+                Default::default()
+            }
+        };
         let cost_micros =
             mcp_studio_core::policy::estimate_cost_micros(input_tokens, output_tokens, &cfg);
         if mcp_studio_storage::workspaces::record_token_usage(

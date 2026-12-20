@@ -113,22 +113,52 @@ pub(super) fn default_scopes() -> Vec<String> {
     ]
 }
 
-pub(super) fn workspace_oauth_enabled(state: &AppState, workspace_id: &str) -> bool {
+pub(super) fn workspace_oauth_enabled(
+    state: &AppState,
+    workspace_id: &str,
+) -> Result<bool, String> {
     let enabled = repo::workspace_has_oauth_enabled(
         mcp_studio_core::lock(&state.runtime.db).conn(),
         workspace_id,
         None,
     )
-    .unwrap_or(false);
-    enabled
-        && matches!(
-            resolved_config(
-                &state.runtime,
-                workspace_id,
-                &resource_base(state, workspace_id)
-            ),
-            Ok((_, true))
-        )
+    .map_err(|e| {
+        state
+            .runtime
+            .metrics
+            .persist_errors
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        state.control.logger.warn(
+            "failed to load workspace oauth methods",
+            &[
+                crate::logging::field("workspace_id", workspace_id),
+                crate::logging::field("error", &e.to_string()),
+            ],
+        );
+        format!("failed to load workspace oauth methods: {e}")
+    })?;
+    if !enabled {
+        return Ok(false);
+    }
+    let base = resource_base(state, workspace_id)?;
+    match resolved_config(&state.runtime, workspace_id, &base) {
+        Ok((_, active)) => Ok(active),
+        Err(e) => {
+            state
+                .runtime
+                .metrics
+                .persist_errors
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            state.control.logger.warn(
+                "failed to resolve workspace oauth config",
+                &[
+                    crate::logging::field("workspace_id", workspace_id),
+                    crate::logging::field("error", &e.to_string()),
+                ],
+            );
+            Err(format!("failed to resolve workspace oauth config: {e}"))
+        }
+    }
 }
 
 // ---------------------------------------------------------------- Metadata endpoints
@@ -139,14 +169,33 @@ pub async fn authorization_server_metadata(
     State(state): State<SharedState>,
     workspace_id: String,
 ) -> Response {
-    if !workspace_oauth_enabled(&state, &workspace_id) {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": { "code": "not_found", "message": "workspace OAuth is not active" } })),
-        )
-            .into_response();
+    match workspace_oauth_enabled(&state, &workspace_id) {
+        Ok(true) => {}
+        Ok(false) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": { "code": "not_found", "message": "workspace OAuth is not active" } })),
+            )
+                .into_response();
+        }
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": { "code": "server_error", "message": "database error" } })),
+            )
+                .into_response();
+        }
     }
-    let issuer = resource_base(&state, &workspace_id);
+    let issuer = match resource_base(&state, &workspace_id) {
+        Ok(b) => b,
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": { "code": "server_error", "message": "database error" } })),
+            )
+                .into_response();
+        }
+    };
     if is_loopback_origin(&issuer) {
         state.control.logger.warn(
             "OAuth metadata advertised with loopback issuer; external clients require an active tunnel",
@@ -181,8 +230,18 @@ pub async fn authorization_server_metadata(
 
 /// `GET /.well-known/jwks.json`
 pub async fn jwks_endpoint(State(state): State<SharedState>, workspace_id: String) -> Response {
-    if !workspace_oauth_enabled(&state, &workspace_id) {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" }))).into_response();
+    match workspace_oauth_enabled(&state, &workspace_id) {
+        Ok(true) => {}
+        Ok(false) => {
+            return (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" }))).into_response();
+        }
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "server_error", "error_description": "database error" })),
+            )
+                .into_response();
+        }
     }
     let now = now_ms();
     match workspace_jwks(&state.runtime, &workspace_id, now) {
