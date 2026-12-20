@@ -379,13 +379,11 @@ pub fn effective_mcp_name(mcp_name: &str, title: &str, slug: &str) -> String {
     }
 }
 
+/// Delegates to [`mcp_studio_core::is_loopback_addr_or_localhost`] so workspace/proxy
+/// bind exposure checks accept trimmed `localhost` and the full `127.0.0.0/8` / `::1` range
+/// (distinct from the strict 3-literal [`mcp_studio_core::is_loopback_host`] helper).
 pub fn is_loopback_host(host: &str) -> bool {
-    let h = host.trim();
-    if h.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    h.parse::<std::net::IpAddr>()
-        .is_ok_and(|ip| ip.is_loopback())
+    mcp_studio_core::is_loopback_addr_or_localhost(host)
 }
 
 const SELECT_JOIN: &str =
@@ -2363,5 +2361,23 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn t_debt_5_is_loopback_host_accepts_rfc1122_range_and_localhost_case() {
+        for ok in [
+            "127.0.0.1",
+            "127.0.0.2",
+            " 127.0.0.2 ",
+            "localhost",
+            "LOCALHOST",
+            "::1",
+            " ::1 ",
+        ] {
+            assert!(is_loopback_host(ok), "expected loopback: {ok:?}");
+        }
+        for bad in ["[::1]", "0.0.0.0", "192.168.1.1", "example.com", ""] {
+            assert!(!is_loopback_host(bad), "expected non-loopback: {bad:?}");
+        }
     }
 }

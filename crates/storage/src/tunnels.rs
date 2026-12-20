@@ -2170,4 +2170,25 @@ mod tests {
 
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    #[test]
+    fn t_debt_5_normalize_loopback_origin_host_stays_strict_three_aliases() {
+        assert_eq!(normalize_loopback_origin_host("").unwrap(), "127.0.0.1");
+        assert_eq!(
+            normalize_loopback_origin_host("127.0.0.1").unwrap(),
+            "127.0.0.1"
+        );
+        assert_eq!(
+            normalize_loopback_origin_host("LOCALHOST").unwrap(),
+            "localhost"
+        );
+        assert_eq!(normalize_loopback_origin_host("::1").unwrap(), "::1");
+        assert_eq!(normalize_loopback_origin_host("[::1]").unwrap(), "[::1]");
+        for bad in ["127.0.0.2", "0.0.0.0", "192.168.1.50", "example.com"] {
+            assert!(
+                normalize_loopback_origin_host(bad).is_err(),
+                "expected reject for {bad}"
+            );
+        }
+    }
 }

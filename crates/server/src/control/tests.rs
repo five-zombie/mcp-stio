@@ -2328,11 +2328,18 @@ async fn wildcard_bind_allows_loopback_and_ip_literals_but_rejects_foreign_domai
     );
     let app = router(state);
 
+    assert_eq!(
+        acceptable_hosts("LOCALHOST"),
+        mcp_studio_core::LOOPBACK_HOSTS.to_vec()
+    );
+    assert_eq!(acceptable_hosts("127.0.0.2"), vec!["127.0.0.2"]);
+
     // Container healthcheck / port-mapped loopback / Kubernetes pod IP probe all pass
     for host in [
         "127.0.0.1:8787",
         "127.0.0.1:18787",
         "localhost:8787",
+        "LOCALHOST:18787",
         "[::1]:8787",
         "10.244.1.23:8787",
     ] {

@@ -51,7 +51,6 @@ const SETUP_WINDOW_MS: i64 = 60 * 1000;
 const SETUP_MAX: usize = 3;
 const MAX_USER_AGENT: usize = 512;
 const LOOPBACK_IP: &str = mcp_studio_core::DEFAULT_BIND_HOST;
-const LOOPBACK_HOSTS: [&str; 3] = [mcp_studio_core::DEFAULT_BIND_HOST, "localhost", "::1"];
 
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
      connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
@@ -1214,7 +1213,7 @@ fn host_matches(host: &str, inst: &InstanceView) -> bool {
     if is_wildcard_bind(bind_host)
         && let Some((req_host, req_port)) = split_authority(host)
     {
-        if LOOPBACK_HOSTS.contains(&req_host) {
+        if mcp_studio_core::is_loopback_host(req_host) {
             return true;
         }
         if req_host.parse::<std::net::IpAddr>().is_ok() && req_port.unwrap_or(port) == port {
@@ -1256,7 +1255,7 @@ fn origin_matches(origin: &str, inst: &InstanceView, is_https: bool) -> bool {
         && orig_scheme == scheme
         && let Some((orig_host, orig_port)) = split_authority(orig_auth)
     {
-        if LOOPBACK_HOSTS.contains(&orig_host) {
+        if mcp_studio_core::is_loopback_host(orig_host) {
             return true;
         }
         if orig_host.parse::<std::net::IpAddr>().is_ok() && orig_port.unwrap_or(port) == port {
@@ -1277,8 +1276,8 @@ pub(crate) fn host_bracket(host: &str) -> String {
 /// When the host is configured as loopback, all loopback aliases are accepted (e.g.
 /// `localhost` vs `127.0.0.1`); a non-loopback host must match exactly.
 fn acceptable_hosts(h: &str) -> Vec<&str> {
-    if LOOPBACK_HOSTS.contains(&h) {
-        LOOPBACK_HOSTS.to_vec()
+    if mcp_studio_core::is_loopback_host(h) {
+        mcp_studio_core::LOOPBACK_HOSTS.to_vec()
     } else {
         vec![h]
     }

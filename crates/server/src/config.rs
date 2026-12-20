@@ -1210,7 +1210,7 @@ pub fn normalize_public_origin(raw: &str) -> Result<String, &'static str> {
 /// "localhost" is mapped to 127.0.0.1 (loopback); everything else must be an IP literal —
 /// DNS is not used (SSRF/rebinding denial, threat model T1).
 pub fn valid_host(host: &str) -> bool {
-    if host == "localhost" {
+    if host.eq_ignore_ascii_case(mcp_studio_core::LOCALHOST_HOST) {
         return true;
     }
     host.parse::<IpAddr>().is_ok()
@@ -1218,7 +1218,7 @@ pub fn valid_host(host: &str) -> bool {
 
 /// Bind address: "localhost" → 127.0.0.1.
 pub fn bind_address(host: &str, port: u16) -> Result<std::net::SocketAddr, String> {
-    let ip: IpAddr = if host.eq_ignore_ascii_case("localhost") {
+    let ip: IpAddr = if host.eq_ignore_ascii_case(mcp_studio_core::LOCALHOST_HOST) {
         IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
     } else {
         host.parse().map_err(|e: std::net::AddrParseError| {
@@ -1487,7 +1487,9 @@ mod tests {
     #[test]
     fn host_validation() {
         assert!(valid_host("127.0.0.1"));
+        assert!(valid_host("127.0.0.2"));
         assert!(valid_host("localhost"));
+        assert!(valid_host("LOCALHOST"));
         assert!(valid_host("::1"));
         assert!(!valid_host("example.com"));
         assert!(!valid_host(""));
@@ -1518,9 +1520,11 @@ mod tests {
 
     #[test]
     fn localhost_bind_is_mapped() {
-        let a = bind_address("localhost", 8787).unwrap();
-        assert_eq!(a.port(), 8787);
-        assert!(a.ip().is_loopback());
+        for host in ["localhost", "LOCALHOST"] {
+            let a = bind_address(host, 8787).unwrap();
+            assert_eq!(a.port(), 8787);
+            assert!(a.ip().is_loopback());
+        }
     }
 
     #[test]

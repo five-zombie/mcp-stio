@@ -226,7 +226,7 @@ pub fn validate_upstream_url(raw: &str, policy: SsrfPolicy) -> Result<ParsedUrl,
     }
 
     if !policy.allow_private_dev
-        && (host == "localhost"
+        && (crate::is_loopback_addr_or_localhost(host)
             || host.ends_with(".localhost")
             || host.ends_with(".local")
             || host == "ip6-localhost")
@@ -743,5 +743,20 @@ mod tests {
         // Critical: evicts 100% remaining (3 removed, 0 left).
         assert_eq!(cache.reclaim(PressureLevel::Critical, 12_000, true), 3);
         assert_eq!(cache.stats().entries, 0);
+    }
+
+    #[test]
+    fn t_debt_5_validate_upstream_url_blocks_loopback_variants() {
+        let strict = SsrfPolicy {
+            allow_private_dev: false,
+        };
+        let scheme = "http";
+        for host in ["localhost", "LOCALHOST", "127.0.0.1", "127.0.0.2", "[::1]"] {
+            let url = format!("{scheme}://{host}:8080/mcp");
+            assert!(
+                validate_upstream_url(&url, strict).is_err(),
+                "expected SSRF block for {url}"
+            );
+        }
     }
 }

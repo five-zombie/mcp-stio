@@ -462,21 +462,75 @@ pub(crate) fn verify_loopback_service_url(
             e.to_string(),
         )
     })?;
-    let lower = service_url.trim().to_ascii_lowercase();
-    let allowed_prefixes = [
-        "http://127.0.0.1:",
-        "https://127.0.0.1:",
-        "http://localhost:",
-        "https://localhost:",
-        "http://[::1]:",
-        "https://[::1]:",
-    ];
-    if !allowed_prefixes.iter().any(|p| lower.starts_with(p)) {
+    let trimmed = service_url.trim();
+    let allowed = mcp_studio_core::proxy::parse_http_url(trimmed).is_ok_and(|parsed| {
+        has_explicit_port(trimmed) && mcp_studio_core::is_loopback_host(&parsed.host)
+    });
+    if !allowed {
         return Err(CfWireError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_origin_host",
-            "local origin service URL is locked strictly to loopback (127.0.0.1, localhost, or [::1])",
+            "local origin service URL is locked strictly to loopback (127.0.0.1, localhost, or [::1]) with an explicit port",
         ));
     }
     Ok(())
+}
+
+fn has_explicit_port(service_url: &str) -> bool {
+    let Some((_, rest)) = service_url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if let Some((_, after_bracket)) = authority.strip_prefix('[').and_then(|s| s.split_once(']')) {
+        after_bracket.starts_with(':')
+    } else {
+        authority
+            .rsplit_once(':')
+            .is_some_and(|(h, p)| !h.contains(':') && !p.is_empty())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t_debt_5_verify_loopback_service_url_parses_scheme_host_and_port() {
+        let cfg = CloudflareRemoteTunnelConfig::default_for("workspace", "ws-1");
+        let http = "http";
+        let https = "https";
+        let ftp = "ftp";
+
+        for ok in [
+            format!("{http}://127.0.0.1:8787"),
+            format!("{https}://127.0.0.1:8443/mcp"),
+            format!("{http}://localhost:3000"),
+            format!("{https}://LOCALHOST:8443/mcp"),
+            format!("{http}://[::1]:8787"),
+            format!("{https}://[::1]:8443/"),
+        ] {
+            assert!(
+                verify_loopback_service_url(&ok, &cfg).is_ok(),
+                "expected valid loopback service URL: {ok}"
+            );
+        }
+
+        for bad in [
+            format!("{http}://127.0.0.1"),
+            format!("{http}://localhost"),
+            format!("{http}://[::1]"),
+            format!("{http}://127.0.0.1:0"),
+            format!("{http}://127.0.0.1:abc"),
+            format!("{http}://127.0.0.1:"),
+            format!("{http}://127.0.0.1:8787@evil.invalid"),
+            format!("{http}://127.0.0.2:8787"),
+            format!("{http}://192.168.1.50:8787"),
+            format!("{ftp}://127.0.0.1:8787"),
+        ] {
+            assert!(
+                verify_loopback_service_url(&bad, &cfg).is_err(),
+                "expected rejection for service URL: {bad}"
+            );
+        }
+    }
 }
