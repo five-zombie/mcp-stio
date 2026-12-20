@@ -183,16 +183,33 @@ pub async fn register_client(
     let now = now_ms();
     let created = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
-        let existing = repo::list_dynamic_clients(conn.conn(), &workspace_id).unwrap_or_default();
+        let existing = match repo::list_dynamic_clients(conn.conn(), &workspace_id) {
+            Ok(list) => list,
+            Err(err) => {
+                return oauth_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    &format!("failed to check dynamic OAuth client quota: {err}"),
+                );
+            }
+        };
         if existing.len() >= MAX_DCR_PER_WORKSPACE {
-            let pruned = repo::prune_dynamic_clients(
+            let pruned = match repo::prune_dynamic_clients(
                 conn.conn(),
                 &workspace_id,
                 now,
                 DCR_IDLE_PRUNE_MS,
                 DCR_PRUNE_BATCH,
-            )
-            .unwrap_or(0);
+            ) {
+                Ok(count) => count,
+                Err(err) => {
+                    return oauth_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "server_error",
+                        &format!("failed to prune dynamic OAuth clients: {err}"),
+                    );
+                }
+            };
             if pruned == 0 || existing.len().saturating_sub(pruned) >= MAX_DCR_PER_WORKSPACE {
                 return oauth_error(
                     StatusCode::TOO_MANY_REQUESTS,

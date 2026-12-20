@@ -132,8 +132,13 @@ pub async fn tunnel_get(
         cf_access_jwks_url: None,
         updated_at: 0,
     });
-    let cidrs: Vec<String> =
-        serde_json::from_str(&cfg.trusted_proxy_cidrs_json).unwrap_or_default();
+    let cidrs: Vec<String> = serde_json::from_str(&cfg.trusted_proxy_cidrs_json).map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "invalid trusted_proxy_cidrs configuration",
+        )
+    })?;
     let instructions = dns_instructions(&cfg);
     let reconnects = state.control.tunnels.reconnect_count(&ws.id);
 
@@ -1743,6 +1748,41 @@ LW+sxsD83UbTkMOaquwR5Ec=
         assert_eq!(hist.status(), StatusCode::OK);
         let hist_j = read_json(hist).await;
         assert!(hist_j["data"].as_array().unwrap().len() >= 5);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn aud_a2_02_tunnel_get_fails_closed_on_corrupt_trusted_proxy_cidrs() {
+        let (dir, state, cookie, _csrf) = setup_state();
+        let ws_id = mcp_studio_storage::tickets::DEFAULT_WORKSPACE;
+        {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            db.conn()
+                .execute(
+                    "INSERT INTO tunnel_config (workspace_id, provider, trusted_proxy_cidrs_json, updated_at)
+                     VALUES (?1, 'external', '{not-json', 1)
+                     ON CONFLICT(workspace_id) DO UPDATE SET trusted_proxy_cidrs_json = '{not-json'",
+                    rusqlite::params![ws_id],
+                )
+                .unwrap();
+        }
+        let app = control::router(state);
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/v1/workspaces/{ws_id}/tunnel"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = read_json(res).await;
+        assert_eq!(body["error"]["code"], "internal_error");
 
         std::fs::remove_dir_all(&dir).ok();
     }

@@ -5523,3 +5523,55 @@ async fn f42_asset_dual_scope_copy_and_native_image_block() {
 
     let _ = std::fs::remove_dir_all(&proj_dir);
 }
+
+#[tokio::test]
+async fn aud_a2_02_workspace_headers_fail_closed_on_corrupt_json_and_db_error() {
+    let (state, token) = bearer_state(&["tools:read"]);
+    let ws_id = auth::default_workspace();
+    {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        mcp_studio_storage::workspaces::set_headers(
+            db.conn(),
+            ws_id,
+            Some(r#"{"X-Studio-Ws":"dev"}"#),
+            Some("not-valid-json"),
+            10,
+        )
+        .unwrap();
+    }
+    let app = mcp_router(state.max_body).with_state(state.clone());
+
+    let res = app
+        .clone()
+        .oneshot(request(Method::POST, "/mcp", Some(&token), None))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        mcp_studio_storage::workspaces::set_headers(
+            db.conn(),
+            ws_id,
+            Some("not-valid-json"),
+            Some(r#"["X-Client-Key"]"#),
+            11,
+        )
+        .unwrap();
+    }
+    let res = app
+        .oneshot(request(Method::POST, "/mcp", Some(&token), None))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        db.conn()
+            .execute("DROP TABLE workspace_http_policy", [])
+            .unwrap();
+    }
+    let (err_res, _) = workspace_headers(&state.runtime, ws_id).unwrap_err();
+    assert_eq!(err_res.status, 500);
+    assert_eq!(err_res.body["error"]["code"], -32603);
+}

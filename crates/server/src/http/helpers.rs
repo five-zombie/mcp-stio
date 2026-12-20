@@ -756,22 +756,51 @@ pub(super) fn workspace_identity(
     }
 }
 
+pub(super) type WorkspaceHeaderPolicy = (Vec<String>, Vec<(String, String)>);
+
 pub(super) fn workspace_headers(
     runtime: &ToolRuntime,
     workspace_id: &str,
-) -> (Vec<String>, Vec<(String, String)>) {
+) -> Result<WorkspaceHeaderPolicy, (mcp::HandleResult, String)> {
     let db = mcp_studio_core::lock(&runtime.db);
-    let Ok(Some(ws)) = mcp_studio_storage::workspaces::get(db.conn(), workspace_id) else {
-        return (Vec::new(), Vec::new());
+    let ws = match mcp_studio_storage::workspaces::get(db.conn(), workspace_id) {
+        Ok(Some(ws)) => ws,
+        Ok(None) => {
+            return Err((
+                mcp::HandleResult::error(404, None, -32001, "workspace not found"),
+                "workspace not found".to_string(),
+            ));
+        }
+        Err(err) => {
+            return Err((
+                mcp::HandleResult::error(
+                    500,
+                    None,
+                    -32603,
+                    "failed to load workspace header policy",
+                ),
+                format!("database error loading workspace header policy: {err}"),
+            ));
+        }
     };
-    let req: Vec<String> = serde_json::from_str(&ws.require_headers_json).unwrap_or_default();
+    let req: Vec<String> = serde_json::from_str(&ws.require_headers_json).map_err(|err| {
+        (
+            mcp::HandleResult::error(500, None, -32603, "invalid workspace header policy"),
+            format!("invalid require_headers_json: {err}"),
+        )
+    })?;
     let resp: Vec<(String, String)> = serde_json::from_str::<
         std::collections::HashMap<String, String>,
     >(&ws.response_headers_json)
-    .unwrap_or_default()
+    .map_err(|err| {
+        (
+            mcp::HandleResult::error(500, None, -32603, "invalid workspace header policy"),
+            format!("invalid response_headers_json: {err}"),
+        )
+    })?
     .into_iter()
     .collect();
-    (req, resp)
+    Ok((req, resp))
 }
 
 pub(super) fn check_required_headers<'a>(

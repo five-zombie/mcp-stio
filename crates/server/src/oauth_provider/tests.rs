@@ -1521,3 +1521,90 @@ fn f28_consent_ui_has_single_session_and_remember_without_scope_checkboxes() {
     assert!(core_js.contains("consent-remember"));
     assert!(core_js.contains("single_session"));
 }
+
+#[tokio::test]
+async fn aud_a2_02_dcr_fails_closed_when_quota_or_prune_query_fails() {
+    let (state, ws, _uid, px) = oauth_state_with_config(crate::config::Config::default());
+    let now = now_ms();
+    let old_ts = now - DCR_IDLE_PRUNE_MS - 10_000;
+    let cb = format!("{}://127.0.0.1:4321/cb", "http");
+    let payload =
+        Bytes::from(json!({ "client_name": "QuotaFail", "redirect_uris": [cb] }).to_string());
+
+    // Fill both workspace and proxy to MAX_DCR_PER_WORKSPACE, then block DELETE via SQLite triggers
+    // so prune_dynamic_clients fails loudly with 500 server_error.
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        for i in 0..MAX_DCR_PER_WORKSPACE {
+            repo::create_dynamic_client(
+                conn.conn(),
+                &repo::NewDynamicOAuthClient {
+                    workspace_id: &ws,
+                    client_name: &format!("WS-{i}"),
+                    redirect_uris: std::slice::from_ref(&cb),
+                    grant_types: &["authorization_code".into()],
+                    response_types: &["code".into()],
+                    token_endpoint_auth_method: "none",
+                    client_secret_hash: None,
+                    scopes: &["tools:read".into()],
+                    now: old_ts + i as i64,
+                },
+            )
+            .unwrap();
+            proxy_repo::create_dynamic_client(
+                conn.conn(),
+                &repo::NewDynamicOAuthClient {
+                    workspace_id: &px,
+                    client_name: &format!("PX-{i}"),
+                    redirect_uris: std::slice::from_ref(&cb),
+                    grant_types: &["authorization_code".into()],
+                    response_types: &["code".into()],
+                    token_endpoint_auth_method: "none",
+                    client_secret_hash: None,
+                    scopes: &[],
+                    now: old_ts + i as i64,
+                },
+            )
+            .unwrap();
+        }
+        conn.conn()
+            .execute_batch(
+                "CREATE TRIGGER fail_ws_dcr_del BEFORE DELETE ON oauth_dynamic_clients
+                 BEGIN SELECT RAISE(ABORT, 'forced delete failure'); END;
+                 CREATE TRIGGER fail_px_dcr_del BEFORE DELETE ON proxy_oauth_dynamic_clients
+                 BEGIN SELECT RAISE(ABORT, 'forced delete failure'); END;",
+            )
+            .unwrap();
+    }
+
+    let ws_prune_err = register_client(State(state.clone()), ws.clone(), payload.clone()).await;
+    let (ws_st, _, ws_j) = resp_json(ws_prune_err).await;
+    assert_eq!(ws_st, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(ws_j["error"], "server_error");
+
+    let px_prune_err =
+        proxy_register_client(State(state.clone()), px.clone(), payload.clone()).await;
+    let (px_st, _, px_j) = resp_json(px_prune_err).await;
+    assert_eq!(px_st, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(px_j["error"], "server_error");
+
+    // Drop tables so list_dynamic_clients fails loudly with 500 server_error.
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        conn.conn()
+            .execute_batch(
+                "DROP TABLE oauth_dynamic_clients; DROP TABLE proxy_oauth_dynamic_clients;",
+            )
+            .unwrap();
+    }
+
+    let ws_list_err = register_client(State(state.clone()), ws, payload.clone()).await;
+    let (ws_st, _, ws_j) = resp_json(ws_list_err).await;
+    assert_eq!(ws_st, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(ws_j["error"], "server_error");
+
+    let px_list_err = proxy_register_client(State(state), px, payload).await;
+    let (px_st, _, px_j) = resp_json(px_list_err).await;
+    assert_eq!(px_st, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(px_j["error"], "server_error");
+}

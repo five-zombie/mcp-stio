@@ -102,7 +102,22 @@ pub(super) async fn mcp_post_for(
         };
     // Required inbound headers & response headers + per-workspace CORS (F3b/F5).
     let (require_headers, mut response_headers) =
-        workspace_headers(&state.runtime, &principal.workspace_id);
+        match workspace_headers(&state.runtime, &principal.workspace_id) {
+            Ok(pair) => pair,
+            Err((err_res, detail)) => {
+                let st = StatusCode::from_u16(err_res.status)
+                    .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                log_mcp_route(
+                    &state,
+                    &workspace_id,
+                    "POST",
+                    "/mcp",
+                    st,
+                    &format!("workspace_headers_error: {detail}"),
+                );
+                return apply_response_headers(to_response(err_res), &cors_decision.headers);
+            }
+        };
     response_headers.extend(cors_decision.headers);
     if let Some(missing) = check_required_headers(&headers, &require_headers) {
         return apply_response_headers(
