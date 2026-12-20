@@ -501,9 +501,16 @@ fn workspace_json(w: &ws_repo::Workspace) -> Value {
 }
 
 fn build_workspace_entries(state: &SharedState) -> Result<Vec<Value>, ApiError> {
-    let list = {
+    let (list, statuses, session_counts) = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
-        ws_repo::list(conn.conn()).map_err(|e| map_ws_err(state, &e))?
+        let list = ws_repo::list(conn.conn()).map_err(|e| map_ws_err(state, &e))?;
+        let statuses =
+            ws_repo::list_entry_statuses(conn.conn()).map_err(|e| map_ws_err(state, &e))?;
+        let session_counts = mcp_studio_storage::mcp_sessions::count_active_sessions_by_workspace(
+            conn.conn(),
+            now_ms(),
+        );
+        (list, statuses, session_counts)
     };
 
     // Count usage of the same `project_dir` for the write-conflict warning (multi-port-gui.md).
@@ -515,34 +522,9 @@ fn build_workspace_entries(state: &SharedState) -> Result<Vec<Value>, ApiError> 
         }
     }
 
-    let conn = mcp_studio_core::lock(&state.runtime.db);
-    let session_counts =
-        mcp_studio_storage::mcp_sessions::count_active_sessions_by_workspace(conn.conn(), now_ms());
     let mut out = Vec::with_capacity(list.len());
     for w in &list {
-        let rt = ws_repo::get_runtime(conn.conn(), &w.id).map_err(|e| map_ws_err(state, &e))?;
-        let tun = mcp_studio_storage::tunnels::get_config(conn.conn(), &w.id).map_err(|e| {
-            state.control.logger.error(
-                "tunnel config repo error",
-                &[field("detail", &e.to_string())],
-            );
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal_error",
-                "internal error",
-            )
-        })?;
-        let tun_rt = mcp_studio_storage::tunnels::get_runtime(conn.conn(), &w.id).map_err(|e| {
-            state.control.logger.error(
-                "tunnel runtime repo error",
-                &[field("detail", &e.to_string())],
-            );
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal_error",
-                "internal error",
-            )
-        })?;
+        let st = statuses.get(&w.id);
         let live_port = state.control.supervisor.actual_port(&w.id);
         let shared_dir = !w.project_dir.trim().is_empty()
             && dir_counts.get(w.project_dir.trim()).copied().unwrap_or(0) > 1;
@@ -554,18 +536,18 @@ fn build_workspace_entries(state: &SharedState) -> Result<Vec<Value>, ApiError> 
                     "status": if live_port.is_some() {
                         "running"
                     } else {
-                        rt.as_ref().map(|r| r.status.as_str()).unwrap_or("stopped")
+                        st.map(|s| s.runtime_status.as_str()).unwrap_or("stopped")
                     },
-                    "actual_port": live_port.map(i64::from).or_else(|| rt.as_ref().and_then(|r| r.actual_port)),
-                    "last_error": rt.as_ref().and_then(|r| r.last_error.clone()),
+                    "actual_port": live_port.map(i64::from).or_else(|| st.and_then(|s| s.actual_port)),
+                    "last_error": st.and_then(|s| s.last_error.clone()),
                 }),
             );
             obj.insert(
                 "tunnel".into(),
                 json!({
-                    "provider": tun.as_ref().map(|t| t.provider.as_str()).unwrap_or("none"),
-                    "public_url": tun.as_ref().and_then(|t| t.public_url.clone()),
-                    "status": tun_rt.as_ref().map(|r| r.runtime_status.as_str()).unwrap_or("stopped"),
+                    "provider": st.map(|s| s.tunnel_provider.as_str()).unwrap_or("none"),
+                    "public_url": st.and_then(|s| s.tunnel_public_url.clone()),
+                    "status": st.map(|s| s.tunnel_runtime_status.as_str()).unwrap_or("stopped"),
                 }),
             );
             obj.insert("shared_project_dir_warning".into(), Value::Bool(shared_dir));

@@ -502,10 +502,11 @@ impl ToolRuntime {
                     .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
                 let list = plan_repo::list_plans(conn, workspace_id, status, kind)
                     .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
+                let progress_map = plan_repo::plan_progress_by_workspace(conn, workspace_id)
+                    .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
                 let mut out = Vec::with_capacity(list.len());
                 for p in &list {
-                    let prog =
-                        plan_repo::plan_progress(conn, workspace_id, &p.id).unwrap_or_default();
+                    let prog = progress_map.get(&p.id).cloned().unwrap_or_default();
                     let drafts = plan_repo::parse_draft_tickets(&p.draft_tickets_json);
                     out.push(json!({
                         "plan_id": p.id,

@@ -2360,10 +2360,19 @@ pub async fn plans_list(
                         "database error",
                     )
                 })?;
+        let progress_map =
+            mcp_studio_storage::plans::plan_progress_by_workspace(conn.conn(), &ws.id).map_err(
+                |_| {
+                    ApiError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "db_error",
+                        "database error",
+                    )
+                },
+            )?;
         let mut out = Vec::with_capacity(list.len());
         for p in &list {
-            let prog = mcp_studio_storage::plans::plan_progress(conn.conn(), &ws.id, &p.id)
-                .unwrap_or_default();
+            let prog = progress_map.get(&p.id).cloned().unwrap_or_default();
             out.push(plan_summary_json(p, &prog));
         }
         out

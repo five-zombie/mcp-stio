@@ -354,24 +354,65 @@ pub fn plan_progress(
     ws: &str,
     plan_id: &str,
 ) -> Result<PlanProgress, PlanError> {
+    let p = conn
+        .query_row(
+            "SELECT COUNT(*),
+                    COALESCE(SUM(CASE WHEN state = 'done' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN state IN ('claimed','in_progress','review','unfinished') THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN state = 'open' THEN 1 ELSE 0 END), 0)
+               FROM tickets
+              WHERE workspace_id = ?1 AND plan_id = ?2",
+            params![ws, plan_id],
+            |r| {
+                Ok(PlanProgress {
+                    total_tickets: r.get::<_, i64>(0)?.max(0) as u32,
+                    done_tickets: r.get::<_, i64>(1)?.max(0) as u32,
+                    active_tickets: r.get::<_, i64>(2)?.max(0) as u32,
+                    open_tickets: r.get::<_, i64>(3)?.max(0) as u32,
+                })
+            },
+        )
+        .map_err(db_err)?;
+    Ok(p)
+}
+
+/// Single-query aggregated progress map keyed by `plan_id` for a workspace
+/// (avoids N+1 `plan_progress` calls in `plan.list`).
+pub fn plan_progress_by_workspace(
+    conn: &Connection,
+    ws: &str,
+) -> Result<std::collections::HashMap<String, PlanProgress>, PlanError> {
     let mut stmt = conn
-        .prepare("SELECT state FROM tickets WHERE workspace_id = ?1 AND plan_id = ?2")
+        .prepare(
+            "SELECT plan_id,
+                    COUNT(*),
+                    COALESCE(SUM(CASE WHEN state = 'done' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN state IN ('claimed','in_progress','review','unfinished') THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN state = 'open' THEN 1 ELSE 0 END), 0)
+               FROM tickets
+              WHERE workspace_id = ?1 AND plan_id IS NOT NULL
+              GROUP BY plan_id",
+        )
         .map_err(db_err)?;
     let rows = stmt
-        .query_map(params![ws, plan_id], |r| r.get::<_, String>(0))
+        .query_map(params![ws], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                PlanProgress {
+                    total_tickets: r.get::<_, i64>(1)?.max(0) as u32,
+                    done_tickets: r.get::<_, i64>(2)?.max(0) as u32,
+                    active_tickets: r.get::<_, i64>(3)?.max(0) as u32,
+                    open_tickets: r.get::<_, i64>(4)?.max(0) as u32,
+                },
+            ))
+        })
         .map_err(db_err)?;
-    let mut p = PlanProgress::default();
+    let mut out = std::collections::HashMap::new();
     for row in rows {
-        let st = row.map_err(db_err)?;
-        p.total_tickets += 1;
-        match st.as_str() {
-            "done" => p.done_tickets += 1,
-            "open" => p.open_tickets += 1,
-            "claimed" | "in_progress" | "review" | "unfinished" => p.active_tickets += 1,
-            _ => {}
-        }
+        let (plan_id, prog) = row.map_err(db_err)?;
+        out.insert(plan_id, prog);
     }
-    Ok(p)
+    Ok(out)
 }
 
 pub fn list_plan_tickets(
@@ -379,11 +420,7 @@ pub fn list_plan_tickets(
     ws: &str,
     plan_id: &str,
 ) -> Result<Vec<Ticket>, TicketError> {
-    let all = crate::tickets::list_tickets(conn, ws, None)?;
-    Ok(all
-        .into_iter()
-        .filter(|t| t.plan_id.as_deref() == Some(plan_id))
-        .collect())
+    crate::tickets::list_tickets_by_plan(conn, ws, plan_id)
 }
 
 /// Atomically promote a validated Plan into N real tickets + `ticket_dependencies`
@@ -706,6 +743,123 @@ mod tests {
         let prog = plan_progress(c, DEFAULT_WORKSPACE, &plan.id).unwrap();
         assert_eq!(prog.total_tickets, 2);
         assert_eq!(prog.done_tickets, 2);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn aud_perf_01_plan_progress_aggregates_and_list_plan_tickets_filters_sql() {
+        let (dir, db) = test_db();
+        let c = db.conn();
+        let now = 20_000;
+
+        let p1 = create_plan(
+            c,
+            DEFAULT_WORKSPACE,
+            &NewPlan {
+                title: "Plan A",
+                goal: "Cover all buckets",
+                kind: PlanKind::Sprint,
+                knowledge_refs_json: "[]",
+                milestones_json: "[]",
+                draft_tickets_json: "[]",
+                created_by_agent: Some("agent-1"),
+            },
+            now,
+        )
+        .unwrap();
+        let p2 = create_plan(
+            c,
+            DEFAULT_WORKSPACE,
+            &NewPlan {
+                title: "Plan Empty",
+                goal: "Zero tickets",
+                kind: PlanKind::Sprint,
+                knowledge_refs_json: "[]",
+                milestones_json: "[]",
+                draft_tickets_json: "[]",
+                created_by_agent: Some("agent-1"),
+            },
+            now + 1,
+        )
+        .unwrap();
+        let p3 = create_plan(
+            c,
+            DEFAULT_WORKSPACE,
+            &NewPlan {
+                title: "Plan Other",
+                goal: "Separate tickets",
+                kind: PlanKind::Sprint,
+                knowledge_refs_json: "[]",
+                milestones_json: "[]",
+                draft_tickets_json: "[]",
+                created_by_agent: Some("agent-1"),
+            },
+            now + 2,
+        )
+        .unwrap();
+
+        let states = [
+            "done",
+            "open",
+            "claimed",
+            "in_progress",
+            "review",
+            "unfinished",
+            "blocked",
+            "cancelled",
+            "pending",
+        ];
+        for (i, st) in states.iter().enumerate() {
+            c.execute(
+                "INSERT INTO tickets (id, workspace_id, plan_id, title, state, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+                params![
+                    format!("t-a-{i}"),
+                    DEFAULT_WORKSPACE,
+                    p1.id,
+                    format!("Ticket {st}"),
+                    st,
+                    now + i as i64
+                ],
+            )
+            .unwrap();
+        }
+        c.execute(
+            "INSERT INTO tickets (id, workspace_id, plan_id, title, state, created_at, updated_at)
+             VALUES ('t-other', ?1, ?2, 'Other plan ticket', 'open', ?3, ?3)",
+            params![DEFAULT_WORKSPACE, p3.id, now + 100],
+        )
+        .unwrap();
+
+        let prog1 = plan_progress(c, DEFAULT_WORKSPACE, &p1.id).unwrap();
+        assert_eq!(prog1.total_tickets, 9);
+        assert_eq!(prog1.done_tickets, 1);
+        assert_eq!(prog1.open_tickets, 1);
+        assert_eq!(prog1.active_tickets, 4);
+
+        let prog2 = plan_progress(c, DEFAULT_WORKSPACE, &p2.id).unwrap();
+        assert_eq!(prog2.total_tickets, 0);
+        assert_eq!(prog2.done_tickets, 0);
+        assert_eq!(prog2.open_tickets, 0);
+        assert_eq!(prog2.active_tickets, 0);
+
+        let map = plan_progress_by_workspace(c, DEFAULT_WORKSPACE).unwrap();
+        assert_eq!(map.get(&p1.id).unwrap().total_tickets, 9);
+        assert_eq!(map.get(&p1.id).unwrap().active_tickets, 4);
+        assert_eq!(map.get(&p3.id).unwrap().total_tickets, 1);
+        assert!(!map.contains_key(&p2.id));
+
+        let p1_tickets = list_plan_tickets(c, DEFAULT_WORKSPACE, &p1.id).unwrap();
+        assert_eq!(p1_tickets.len(), 9);
+        assert!(
+            p1_tickets
+                .iter()
+                .all(|t| t.plan_id.as_deref() == Some(&p1.id))
+        );
+
+        let p2_tickets = list_plan_tickets(c, DEFAULT_WORKSPACE, &p2.id).unwrap();
+        assert!(p2_tickets.is_empty());
 
         std::fs::remove_dir_all(&dir).ok();
     }

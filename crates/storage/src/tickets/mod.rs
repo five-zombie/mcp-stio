@@ -527,9 +527,7 @@ fn serde_json_string(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
 }
 
-pub fn get_ticket(conn: &Connection, ws: &str, id: &str) -> Result<Option<Ticket>, TicketError> {
-    conn.query_row(
-        "SELECT id, workspace_id, plan_id, milestone, title, description, ticket_type, state, pending_reason, owner_agent,
+const TICKET_SELECT_COLS: &str = "id, workspace_id, plan_id, milestone, title, description, ticket_type, state, pending_reason, owner_agent,
                 mcp_session_id, created_by_session_id, request_urgency, request_reason, request_evidence,
                 blocked_ticket_id, emergency_at, escalation_paused_remaining_ms, files_json, knowledge_refs_json,
                 claim_expires_at, claim_hold_at, claim_extended_count, claim_paused_at, priority_session_id, expires_at,
@@ -538,13 +536,14 @@ pub fn get_ticket(conn: &Connection, ws: &str, id: &str) -> Result<Option<Ticket
                 expertise_refs_json, env_requirements_json, completion_proof,
                 min_track_record, selected_model_key, require_probe, probe_id, active_dispute_id,
                 claimed_at, completed_at, actual_duration_ms,
-                created_at, updated_at
-         FROM tickets WHERE workspace_id = ?1 AND id = ?2",
-        params![ws, id],
-        row_to_ticket,
-    )
-    .optional()
-    .map_err(|e| from_db(db_err(e)))
+                created_at, updated_at";
+
+pub fn get_ticket(conn: &Connection, ws: &str, id: &str) -> Result<Option<Ticket>, TicketError> {
+    let sql =
+        format!("SELECT {TICKET_SELECT_COLS} FROM tickets WHERE workspace_id = ?1 AND id = ?2");
+    conn.query_row(&sql, params![ws, id], row_to_ticket)
+        .optional()
+        .map_err(|e| from_db(db_err(e)))
 }
 
 fn row_to_ticket(row: &rusqlite::Row) -> rusqlite::Result<Ticket> {
@@ -604,24 +603,33 @@ pub fn list_tickets(
     ws: &str,
     state: Option<&str>,
 ) -> Result<Vec<Ticket>, TicketError> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, workspace_id, plan_id, milestone, title, description, ticket_type, state, pending_reason, owner_agent,
-                    mcp_session_id, created_by_session_id, request_urgency, request_reason, request_evidence,
-                    blocked_ticket_id, emergency_at, escalation_paused_remaining_ms, files_json, knowledge_refs_json,
-                    claim_expires_at, claim_hold_at, claim_extended_count, claim_paused_at, priority_session_id, expires_at,
-                    plan_version, contract_mutations, plan_frozen, plan_frozen_reason,
-                    effort_estimate, min_context, min_reasoning, provider_policy,
-                    expertise_refs_json, env_requirements_json, completion_proof,
-                    min_track_record, selected_model_key, require_probe, probe_id, active_dispute_id,
-                    claimed_at, completed_at, actual_duration_ms,
-                    created_at, updated_at
-             FROM tickets WHERE workspace_id = ?1 AND (?2 IS NULL OR state = ?2)
-             ORDER BY created_at DESC LIMIT 500",
-        )
-        .map_err(|e| from_db(db_err(e)))?;
+    let sql = format!(
+        "SELECT {TICKET_SELECT_COLS}
+         FROM tickets WHERE workspace_id = ?1 AND (?2 IS NULL OR state = ?2)
+         ORDER BY created_at DESC LIMIT 500"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(|e| from_db(db_err(e)))?;
     let rows = stmt
         .query_map(params![ws, state], row_to_ticket)
+        .map_err(|e| from_db(db_err(e)))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| from_db(db_err(e)))
+}
+
+/// Filter tickets for a single plan directly in SQL using `idx_tickets_workspace_plan`.
+pub(crate) fn list_tickets_by_plan(
+    conn: &Connection,
+    ws: &str,
+    plan_id: &str,
+) -> Result<Vec<Ticket>, TicketError> {
+    let sql = format!(
+        "SELECT {TICKET_SELECT_COLS}
+         FROM tickets WHERE workspace_id = ?1 AND plan_id = ?2
+         ORDER BY created_at DESC"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(|e| from_db(db_err(e)))?;
+    let rows = stmt
+        .query_map(params![ws, plan_id], row_to_ticket)
         .map_err(|e| from_db(db_err(e)))?;
     rows.collect::<Result<Vec<_>, _>>()
         .map_err(|e| from_db(db_err(e)))

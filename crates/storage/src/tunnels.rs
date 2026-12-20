@@ -900,17 +900,7 @@ impl CloudflareRemoteTunnelConfig {
     }
 
     pub fn composed_hostname(&self) -> Option<String> {
-        let sub = self.subdomain.as_deref()?.trim();
-        let zone = self.zone_name.as_deref()?.trim();
-        if sub.is_empty() || zone.is_empty() {
-            None
-        } else {
-            Some(format!(
-                "{}.{}",
-                sub.to_ascii_lowercase(),
-                zone.to_ascii_lowercase()
-            ))
-        }
+        format_composed_hostname(self.subdomain.as_deref(), self.zone_name.as_deref())
     }
 }
 
@@ -1132,6 +1122,134 @@ pub fn get_cf_remote_config(
     )
     .optional()
     .map_err(map_err)
+}
+
+fn format_composed_hostname(subdomain: Option<&str>, zone_name: Option<&str>) -> Option<String> {
+    let sub = subdomain?.trim();
+    let zone = zone_name?.trim();
+    if sub.is_empty() || zone.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "{}.{}",
+            sub.to_ascii_lowercase(),
+            zone.to_ascii_lowercase()
+        ))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudflareRemoteSyncTarget {
+    pub owner_type: String,
+    pub owner_id: String,
+    pub owner_name: String,
+    pub provider: String,
+    pub hostname: Option<String>,
+    pub last_sync_status: String,
+    pub last_synced_service: Option<String>,
+    pub last_synced_hostname: Option<String>,
+    pub last_sync_error: Option<String>,
+    pub last_synced_at: Option<i64>,
+}
+
+/// Single-query listing of Cloudflare remote tunnel sync targets joined with owner metadata
+/// (avoids N+1 lookups across workspaces, proxies, and tunnel hosts).
+pub fn list_cf_remote_sync_targets(
+    conn: &Connection,
+) -> Result<Vec<CloudflareRemoteSyncTarget>, TunnelError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT c.owner_type,
+                    c.owner_id,
+                    c.subdomain,
+                    c.zone_name,
+                    c.last_sync_status,
+                    c.last_synced_service,
+                    c.last_synced_hostname,
+                    c.last_sync_error,
+                    c.last_synced_at,
+                    w.title,
+                    tc.provider,
+                    p.slug,
+                    pt.provider,
+                    th.label,
+                    th.enabled
+               FROM cloudflare_remote_tunnel_config c
+               LEFT JOIN workspaces w
+                 ON c.owner_type = 'workspace' AND w.id = c.owner_id
+               LEFT JOIN tunnel_config tc
+                 ON c.owner_type = 'workspace' AND tc.workspace_id = c.owner_id
+               LEFT JOIN proxy_instances p
+                 ON c.owner_type = 'proxy' AND p.id = c.owner_id
+               LEFT JOIN proxy_tunnels pt
+                 ON c.owner_type = 'proxy' AND pt.proxy_id = c.owner_id
+               LEFT JOIN tunnel_hosts th
+                 ON c.owner_type = 'tunnel_host' AND th.id = c.owner_id
+              ORDER BY c.owner_type ASC, c.updated_at DESC",
+        )
+        .map_err(map_err)?;
+    let rows = stmt
+        .query_map([], |r| {
+            let owner_type: String = r.get(0)?;
+            let owner_id: String = r.get(1)?;
+            let subdomain: Option<String> = r.get(2)?;
+            let zone_name: Option<String> = r.get(3)?;
+            let last_sync_status: String = r.get(4)?;
+            let last_synced_service: Option<String> = r.get(5)?;
+            let last_synced_hostname: Option<String> = r.get(6)?;
+            let last_sync_error: Option<String> = r.get(7)?;
+            let last_synced_at: Option<i64> = r.get(8)?;
+            let ws_title: Option<String> = r.get(9)?;
+            let ws_provider: Option<String> = r.get(10)?;
+            let proxy_slug: Option<String> = r.get(11)?;
+            let proxy_provider: Option<String> = r.get(12)?;
+            let th_label: Option<String> = r.get(13)?;
+            let th_enabled: Option<i64> = r.get(14)?;
+
+            let (owner_name, provider) = match owner_type.as_str() {
+                CF_REMOTE_OWNER_WORKSPACE => (
+                    ws_title.unwrap_or_else(|| owner_id.clone()),
+                    ws_provider.unwrap_or_else(|| "none".into()),
+                ),
+                CF_REMOTE_OWNER_PROXY => (
+                    proxy_slug.unwrap_or_else(|| owner_id.clone()),
+                    proxy_provider.unwrap_or_else(|| "none".into()),
+                ),
+                CF_REMOTE_OWNER_TUNNEL_HOST => match th_label {
+                    Some(label) => (
+                        format!("Tunnel Host: {label}"),
+                        if th_enabled == Some(1) {
+                            "cloudflare".into()
+                        } else {
+                            "none".into()
+                        },
+                    ),
+                    None => (format!("Tunnel Host: {owner_id}"), "none".into()),
+                },
+                _ => (owner_id.clone(), "none".into()),
+            };
+            let hostname = format_composed_hostname(subdomain.as_deref(), zone_name.as_deref())
+                .or_else(|| last_synced_hostname.clone());
+
+            Ok(CloudflareRemoteSyncTarget {
+                owner_type,
+                owner_id,
+                owner_name,
+                provider,
+                hostname,
+                last_sync_status,
+                last_synced_service,
+                last_synced_hostname,
+                last_sync_error,
+                last_synced_at,
+            })
+        })
+        .map_err(map_err)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(map_err)?);
+    }
+    Ok(out)
 }
 
 pub fn list_cf_remote_configs(
@@ -1927,6 +2045,128 @@ mod tests {
             primary_idx_err,
             TunnelError::Db("constraint violation".into())
         );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn aud_perf_01_list_cf_remote_sync_targets_joins_all_owners() {
+        let (dir, db) = temp_db();
+        let c = db.conn();
+        let ws = crate::workspaces::create(
+            c,
+            &crate::workspaces::NewWorkspace {
+                slug: "ws-join".into(),
+                title: "Joined WS".into(),
+                description: String::new(),
+                project_dir: "/tmp/ws-join".into(),
+                host: "127.0.0.1".into(),
+                preferred_port: Some(19201),
+                mcp_name: "ws-join".into(),
+                mcp_version: "1.0.0".into(),
+                mcp_instructions: String::new(),
+                auth_mode: "bearer".into(),
+                auto_start: false,
+                symbol_source: "auto".into(),
+                ignored_paths_json: "[]".into(),
+            },
+            100,
+        )
+        .unwrap();
+        upsert_config(
+            c,
+            &TunnelConfig {
+                workspace_id: ws.id.clone(),
+                provider: "cloudflare".into(),
+                hostname: Some("ws.example.com".into()),
+                public_url: Some("https://ws.example.com".into()),
+                command: None,
+                auto_start: false,
+                health_path: "/health".into(),
+                trusted_proxy_cidrs_json: "[]".into(),
+                verify_public_url: false,
+                cf_access_team_domain: None,
+                cf_access_aud: None,
+                cf_access_jwks_url: None,
+                updated_at: 101,
+            },
+            101,
+        )
+        .unwrap();
+        let mut ws_cf =
+            CloudflareRemoteTunnelConfig::default_for(CF_REMOTE_OWNER_WORKSPACE, &ws.id);
+        ws_cf.subdomain = Some("API".into());
+        ws_cf.zone_name = Some("Example.COM".into());
+        ws_cf.last_sync_status = "synced".into();
+        upsert_cf_remote_config(c, &ws_cf, 102).unwrap();
+
+        c.execute(
+            "INSERT INTO proxy_instances (id, slug, title, created_at, updated_at)
+             VALUES ('px-1', 'serena-px', 'Serena', 100, 100)",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO proxy_tunnels (proxy_id, provider, updated_at)
+             VALUES ('px-1', 'cloudflare', 101)",
+            [],
+        )
+        .unwrap();
+        let px_cf = CloudflareRemoteTunnelConfig::default_for(CF_REMOTE_OWNER_PROXY, "px-1");
+        upsert_cf_remote_config(c, &px_cf, 103).unwrap();
+        c.execute(
+            "UPDATE cloudflare_remote_tunnel_config
+                SET last_synced_hostname = 'px.example.com', last_sync_status = 'synced'
+              WHERE owner_type = 'proxy' AND owner_id = 'px-1'",
+            [],
+        )
+        .unwrap();
+
+        c.execute(
+            "INSERT INTO tunnel_hosts (id, slug, label, enabled, created_at, updated_at)
+             VALUES ('th-on', 'th-on', 'Docs App', 1, 100, 100),
+                    ('th-off', 'th-off', 'Old App', 0, 100, 100)",
+            [],
+        )
+        .unwrap();
+        let mut th_on_cf =
+            CloudflareRemoteTunnelConfig::default_for(CF_REMOTE_OWNER_TUNNEL_HOST, "th-on");
+        th_on_cf.origin_port_override = Some(19202);
+        upsert_cf_remote_config(c, &th_on_cf, 104).unwrap();
+        let mut th_off_cf =
+            CloudflareRemoteTunnelConfig::default_for(CF_REMOTE_OWNER_TUNNEL_HOST, "th-off");
+        th_off_cf.origin_port_override = Some(19203);
+        upsert_cf_remote_config(c, &th_off_cf, 105).unwrap();
+        let mut th_missing_cf =
+            CloudflareRemoteTunnelConfig::default_for(CF_REMOTE_OWNER_TUNNEL_HOST, "th-missing");
+        th_missing_cf.origin_port_override = Some(19204);
+        upsert_cf_remote_config(c, &th_missing_cf, 106).unwrap();
+
+        let targets = list_cf_remote_sync_targets(c).unwrap();
+        assert_eq!(targets.len(), 5);
+
+        let tws = targets.iter().find(|t| t.owner_id == ws.id).unwrap();
+        assert_eq!(tws.owner_name, "Joined WS");
+        assert_eq!(tws.provider, "cloudflare");
+        assert_eq!(tws.hostname.as_deref(), Some("api.example.com"));
+        assert_eq!(tws.last_sync_status, "never");
+
+        let tpx = targets.iter().find(|t| t.owner_id == "px-1").unwrap();
+        assert_eq!(tpx.owner_name, "serena-px");
+        assert_eq!(tpx.provider, "cloudflare");
+        assert_eq!(tpx.hostname.as_deref(), Some("px.example.com"));
+
+        let ton = targets.iter().find(|t| t.owner_id == "th-on").unwrap();
+        assert_eq!(ton.owner_name, "Tunnel Host: Docs App");
+        assert_eq!(ton.provider, "cloudflare");
+
+        let toff = targets.iter().find(|t| t.owner_id == "th-off").unwrap();
+        assert_eq!(toff.owner_name, "Tunnel Host: Old App");
+        assert_eq!(toff.provider, "none");
+
+        let tmiss = targets.iter().find(|t| t.owner_id == "th-missing").unwrap();
+        assert_eq!(tmiss.owner_name, "Tunnel Host: th-missing");
+        assert_eq!(tmiss.provider, "none");
 
         std::fs::remove_dir_all(&dir).ok();
     }

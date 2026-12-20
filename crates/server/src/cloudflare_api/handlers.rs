@@ -30,13 +30,11 @@ use crate::logging::field;
 use mcp_studio_core::proxy::SsrfPolicy;
 use mcp_studio_storage::proxy_hub as proxy_repo;
 use mcp_studio_storage::secrets::{self, SecretOwnerType};
-use mcp_studio_storage::tunnel_hosts;
 use mcp_studio_storage::tunnels::{
     self, CF_API_TOKEN_SECRET_NAME, CF_GLOBAL_SECRET_OWNER_ID, CF_REMOTE_OWNER_PROXY,
-    CF_REMOTE_OWNER_TUNNEL_HOST, CF_REMOTE_OWNER_WORKSPACE, CloudflareRemoteTunnelConfig,
-    TunnelConfig, normalize_loopback_origin_host, validate_cf_subdomain, validate_cf_zone_name,
+    CF_REMOTE_OWNER_WORKSPACE, CloudflareRemoteTunnelConfig, TunnelConfig,
+    normalize_loopback_origin_host, validate_cf_subdomain, validate_cf_zone_name,
 };
-use mcp_studio_storage::workspaces;
 
 #[derive(Debug, Deserialize)]
 pub struct CloudflareRemotePutBody {
@@ -736,68 +734,25 @@ async fn build_global_cf_status_payload(state: &SharedState) -> Result<Value, Ap
         .and_then(|b| std::str::from_utf8(&b).ok().map(str::to_string))
         .filter(|s| !s.trim().is_empty());
 
-        let remote_cfgs = tunnels::list_cf_remote_configs(db.conn()).unwrap_or_default();
-        let mut targets = Vec::with_capacity(remote_cfgs.len());
-        for c in remote_cfgs {
-            let (owner_name, provider) = match c.owner_type.as_str() {
-                CF_REMOTE_OWNER_WORKSPACE => {
-                    let title = workspaces::get(db.conn(), &c.owner_id)
-                        .map_err(|e| {
-                            ApiError::owned(
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                "internal_error",
-                                format!("failed to read workspace: {e}"),
-                            )
-                        })?
-                        .map(|w| w.title)
-                        .unwrap_or_else(|| c.owner_id.clone());
-                    let prov = tunnels::get_config(db.conn(), &c.owner_id)
-                        .map_err(map_storage_err)?
-                        .map(|t| t.provider)
-                        .unwrap_or_else(|| "none".into());
-                    (title, prov)
-                }
-                CF_REMOTE_OWNER_PROXY => {
-                    let slug = proxy_repo::get_proxy(db.conn(), &c.owner_id)
-                        .map_err(map_proxy_err)?
-                        .map(|p| p.slug)
-                        .unwrap_or_else(|| c.owner_id.clone());
-                    let prov = proxy_repo::get_tunnel(db.conn(), &c.owner_id)
-                        .map_err(map_proxy_err)?
-                        .map(|t| t.provider)
-                        .unwrap_or_else(|| "none".into());
-                    (slug, prov)
-                }
-                CF_REMOTE_OWNER_TUNNEL_HOST => {
-                    match tunnel_hosts::get_tunnel_host(db.conn(), &c.owner_id).map_err(|e| {
-                        ApiError::owned(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "internal_error",
-                            format!("failed to read tunnel host: {e}"),
-                        )
-                    })? {
-                        Some(th) => (
-                            format!("Tunnel Host: {}", th.label),
-                            if th.enabled { "cloudflare" } else { "none" }.into(),
-                        ),
-                        None => (format!("Tunnel Host: {}", c.owner_id), "none".into()),
-                    }
-                }
-                _ => (c.owner_id.clone(), "none".into()),
-            };
-            targets.push(json!({
-                "owner_type": c.owner_type,
-                "owner_id": c.owner_id,
-                "owner_name": owner_name,
-                "provider": provider,
-                "hostname": c.composed_hostname().or(c.last_synced_hostname.clone()),
-                "last_sync_status": c.last_sync_status,
-                "last_synced_service": c.last_synced_service,
-                "last_synced_hostname": c.last_synced_hostname,
-                "last_sync_error": c.last_sync_error,
-                "last_synced_at": c.last_synced_at,
-            }));
-        }
+        let remote_targets =
+            tunnels::list_cf_remote_sync_targets(db.conn()).map_err(map_storage_err)?;
+        let targets: Vec<Value> = remote_targets
+            .into_iter()
+            .map(|t| {
+                json!({
+                    "owner_type": t.owner_type,
+                    "owner_id": t.owner_id,
+                    "owner_name": t.owner_name,
+                    "provider": t.provider,
+                    "hostname": t.hostname,
+                    "last_sync_status": t.last_sync_status,
+                    "last_synced_service": t.last_synced_service,
+                    "last_synced_hostname": t.last_synced_hostname,
+                    "last_sync_error": t.last_sync_error,
+                    "last_synced_at": t.last_synced_at,
+                })
+            })
+            .collect();
         (global, raw_token, targets)
     };
 

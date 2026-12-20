@@ -622,6 +622,59 @@ pub fn list_status_summaries(conn: &Connection) -> Result<Vec<WorkspaceStatusSum
     Ok(out)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceEntryStatus {
+    pub runtime_status: String,
+    pub actual_port: Option<i64>,
+    pub last_error: Option<String>,
+    pub tunnel_provider: String,
+    pub tunnel_public_url: Option<String>,
+    pub tunnel_runtime_status: String,
+}
+
+/// Single-query runtime and tunnel metadata map keyed by `workspace_id`
+/// (avoids 3N lookups in `build_workspace_entries`).
+pub fn list_entry_statuses(
+    conn: &Connection,
+) -> Result<std::collections::HashMap<String, WorkspaceEntryStatus>, DbError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT w.id,
+                    COALESCE(r.status, 'stopped'),
+                    r.actual_port,
+                    r.last_error,
+                    COALESCE(tc.provider, 'none'),
+                    tc.public_url,
+                    COALESCE(tr.runtime_status, 'stopped')
+               FROM workspaces w
+               LEFT JOIN workspace_runtime r ON r.workspace_id = w.id
+               LEFT JOIN tunnel_config tc ON tc.workspace_id = w.id
+               LEFT JOIN tunnel_runtime tr ON tr.workspace_id = w.id",
+        )
+        .map_err(map)?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                WorkspaceEntryStatus {
+                    runtime_status: r.get(1)?,
+                    actual_port: r.get(2)?,
+                    last_error: r.get(3)?,
+                    tunnel_provider: r.get(4)?,
+                    tunnel_public_url: r.get(5)?,
+                    tunnel_runtime_status: r.get(6)?,
+                },
+            ))
+        })
+        .map_err(map)?;
+    let mut out = std::collections::HashMap::new();
+    for row in rows {
+        let (id, st) = row.map_err(map)?;
+        out.insert(id, st);
+    }
+    Ok(out)
+}
+
 /// Find all workspaces using the same `project_dir` (write-conflict warning).
 pub fn find_by_project_dir(
     conn: &Connection,
@@ -2071,6 +2124,60 @@ mod tests {
         assert_eq!(s2.slug, "beta");
         assert_eq!(s2.status, "stopped");
         assert_eq!(s2.actual_port, None);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn aud_perf_01_list_entry_statuses_joins_runtime_and_tunnel() {
+        let (dir, c) = conn();
+        let w1 = create(&c, &sample_spec("alpha", "/tmp/alpha"), 100).unwrap();
+        let w2 = create(&c, &sample_spec("beta", "/tmp/beta"), 200).unwrap();
+        upsert_runtime(
+            &c,
+            &WorkspaceRuntime {
+                workspace_id: w1.id.clone(),
+                status: "running".into(),
+                actual_port: Some(19101),
+                pid: Some(42),
+                started_at: Some(150),
+                last_error: Some("transient".into()),
+                updated_at: 150,
+            },
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO tunnel_config (workspace_id, provider, hostname, public_url, updated_at)
+             VALUES (?1, 'cloudflare', 'alpha.example.com', 'https://alpha.example.com', 160)",
+            params![w1.id],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO tunnel_runtime (workspace_id, runtime_status, dns_status, updated_at)
+             VALUES (?1, 'running', 'active', 161)",
+            params![w1.id],
+        )
+        .unwrap();
+
+        let map = list_entry_statuses(&c).unwrap();
+        let e1 = map.get(&w1.id).unwrap();
+        assert_eq!(e1.runtime_status, "running");
+        assert_eq!(e1.actual_port, Some(19101));
+        assert_eq!(e1.last_error.as_deref(), Some("transient"));
+        assert_eq!(e1.tunnel_provider, "cloudflare");
+        assert_eq!(
+            e1.tunnel_public_url.as_deref(),
+            Some("https://alpha.example.com")
+        );
+        assert_eq!(e1.tunnel_runtime_status, "running");
+
+        let e2 = map.get(&w2.id).unwrap();
+        assert_eq!(e2.runtime_status, "stopped");
+        assert_eq!(e2.actual_port, None);
+        assert_eq!(e2.last_error, None);
+        assert_eq!(e2.tunnel_provider, "none");
+        assert_eq!(e2.tunnel_public_url, None);
+        assert_eq!(e2.tunnel_runtime_status, "stopped");
 
         std::fs::remove_dir_all(&dir).ok();
     }
