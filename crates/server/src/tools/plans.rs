@@ -51,10 +51,10 @@ impl ToolRuntime {
             .map(|w| w.project_dir.clone())
             .filter(|p| !p.trim().is_empty())
             .map(PathBuf::from);
-        let ignored_paths: Vec<String> = ws_info
-            .as_ref()
-            .and_then(|w| serde_json::from_str(&w.ignored_paths_json).ok())
-            .unwrap_or_default();
+        let ignored_paths: Vec<String> = match ws_info.as_ref() {
+            Some(w) => self.parse_workspace_ignored_paths(&w.ignored_paths_json)?,
+            None => Vec::new(),
+        };
         let symbol_source_mode = ws_info
             .as_ref()
             .map(|w| w.symbol_source.clone())

@@ -622,7 +622,12 @@ pub async fn ticket_diff(
                 )
             })?;
         let targets = repo::parse_ticket_files(&t.files_json);
-        let ignored: Vec<String> = serde_json::from_str(&ws.ignored_paths_json).unwrap_or_default();
+        let ignored = state
+            .runtime
+            .parse_workspace_ignored_paths(&ws.ignored_paths_json)
+            .map_err(|f| {
+                ApiError::owned(StatusCode::INTERNAL_SERVER_ERROR, "db_error", f.message)
+            })?;
         (t, targets, ignored)
     };
 
@@ -1061,8 +1066,12 @@ pub async fn ticket_approve_request(
                         "invalid files manifest",
                     )
                 })?;
-        let ignored_paths: Vec<String> =
-            serde_json::from_str(&ws.ignored_paths_json).unwrap_or_default();
+        let ignored_paths = state
+            .runtime
+            .parse_workspace_ignored_paths(&ws.ignored_paths_json)
+            .map_err(|f| {
+                ApiError::owned(StatusCode::INTERNAL_SERVER_ERROR, "db_error", f.message)
+            })?;
         crate::tools::validate_bugfix_manifest_targets(
             proj_path,
             &ws.knowledge_dir,

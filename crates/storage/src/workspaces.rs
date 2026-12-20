@@ -1592,8 +1592,9 @@ pub fn export_portable_bundle(
     let ws = get(conn, workspace_id)
         .map_err(|e| WorkspaceError::Db(e.to_string()))?
         .ok_or(WorkspaceError::NotFound)?;
-    let ignored_paths: Vec<String> =
-        serde_json::from_str(&ws.ignored_paths_json).unwrap_or_default();
+    let ignored_paths =
+        mcp_studio_core::policy::parse_ignored_paths_json(&ws.ignored_paths_json)
+            .map_err(|e| WorkspaceError::Db(format!("corrupt ignored_paths_json: {e}")))?;
     let cors: serde_json::Value =
         serde_json::from_str(&ws.cors_json).unwrap_or_else(|_| default_portable_cors());
     let response_headers: serde_json::Value =
@@ -2341,6 +2342,25 @@ mod tests {
             .map_err(map_ws_err)
             .unwrap_err();
         assert_eq!(check_err, WorkspaceError::Db("constraint violation".into()));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn t_debt_2_export_portable_bundle_rejects_corrupt_ignored_paths_json() {
+        let (dir, c) = conn();
+        let ws = create(&c, &sample_spec("corrupt-exp", "/tmp/corrupt-exp"), 100).unwrap();
+        c.execute(
+            "UPDATE workspace_http_policy SET ignored_paths_json = '{not-valid-json' WHERE workspace_id = ?1",
+            params![ws.id],
+        )
+        .unwrap();
+
+        let err = export_portable_bundle(&c, &ws.id).unwrap_err();
+        assert!(
+            matches!(err, WorkspaceError::Db(ref msg) if msg.contains("ignored_paths_json")),
+            "unexpected error: {err:?}"
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }

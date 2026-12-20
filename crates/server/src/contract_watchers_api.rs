@@ -310,8 +310,12 @@ pub async fn contract_watchers_create(
                 "provider workspace not found",
             ));
         };
-        let ignored: Vec<String> =
-            serde_json::from_str(&provider.ignored_paths_json).unwrap_or_default();
+        let ignored = state
+            .runtime
+            .parse_workspace_ignored_paths(&provider.ignored_paths_json)
+            .map_err(|f| {
+                ApiError::owned(StatusCode::INTERNAL_SERVER_ERROR, "db_error", f.message)
+            })?;
         (provider.slug, provider.title, provider.project_dir, ignored)
     };
 
@@ -513,8 +517,21 @@ pub fn evaluate_provider_commit(
         else {
             return Vec::new();
         };
-        let ignored: Vec<String> =
-            serde_json::from_str(&provider.ignored_paths_json).unwrap_or_default();
+        let ignored = match runtime.parse_workspace_ignored_paths(&provider.ignored_paths_json) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!(
+                    "{}",
+                    json!({
+                        "level": "warn",
+                        "msg": "skipping contract watcher evaluation: corrupt provider ignored_paths_json",
+                        "provider_workspace_id": provider_workspace_id,
+                        "error": e.message,
+                    })
+                );
+                return Vec::new();
+            }
+        };
         let mut matched: Vec<(ContractSubscription, bool)> = Vec::new();
         for (path, is_deleted) in committed_paths {
             if let Ok(subs) =
@@ -762,4 +779,152 @@ pub fn evaluate_provider_commit(
         out.push(payload);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    use axum::body::Body;
+    use axum::http::{Method, Request, header};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::config::{Config, Level};
+    use crate::control::{self, SESSION_COOKIE};
+    use crate::http::build_state;
+    use crate::logging::Logger;
+    use crate::tools::ToolRuntime;
+
+    #[tokio::test]
+    async fn t_debt_2_contract_watchers_create_and_evaluate_guard_corrupt_ignored_paths() {
+        let dir = std::env::temp_dir().join(format!(
+            "mcp-studio-cw-tdebt2-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let prov_dir = dir.join("provider");
+        let cons_dir = dir.join("consumer");
+        std::fs::create_dir_all(prov_dir.join("src")).unwrap();
+        std::fs::create_dir_all(&cons_dir).unwrap();
+        std::fs::write(prov_dir.join("src/api.rs"), "pub fn ping() -> i32 { 1 }\n").unwrap();
+
+        let db_path = dir.join("t.db");
+        let db = mcp_studio_storage::db::Db::open(&db_path).unwrap();
+        mcp_studio_storage::db::migrate(&db, &db_path, &dir.join("b"), 1).unwrap();
+        let (provider_id, consumer_id, cookie, csrf) = {
+            let conn = db.conn();
+            let mk_ws = |slug: &str, pdir: &Path| ws_repo::NewWorkspace {
+                slug: slug.into(),
+                title: slug.into(),
+                description: String::new(),
+                project_dir: pdir.to_string_lossy().into_owned(),
+                host: "127.0.0.1".into(),
+                preferred_port: None,
+                mcp_name: format!("mcp-{slug}"),
+                mcp_version: "0.1.0".into(),
+                mcp_instructions: String::new(),
+                auth_mode: "bearer".into(),
+                auto_start: false,
+                symbol_source: "auto".into(),
+                ignored_paths_json: "[]".into(),
+            };
+            let provider = ws_repo::create(conn, &mk_ws("cw-prov-td2", &prov_dir), 10).unwrap();
+            let consumer = ws_repo::create(conn, &mk_ws("cw-cons-td2", &cons_dir), 11).unwrap();
+            conn.execute(
+                "UPDATE workspace_http_policy SET ignored_paths_json = '{not-valid-json' WHERE workspace_id = ?1",
+                rusqlite::params![provider.id],
+            )
+            .unwrap();
+            let h = mcp_studio_storage::accounts::hash_password("pw-strong-cw-2026").unwrap();
+            mcp_studio_storage::accounts::create_user(conn, "admin", "Admin", &h, 12).unwrap();
+            let t = mcp_studio_storage::accounts::new_token();
+            let c = mcp_studio_storage::accounts::new_token();
+            let th = mcp_studio_storage::accounts::token_hash(&t);
+            let ch = mcp_studio_storage::accounts::token_hash(&c);
+            mcp_studio_storage::accounts::insert_session(
+                conn,
+                &mcp_studio_storage::accounts::NewSession {
+                    token_hash: &th,
+                    csrf_hash: &ch,
+                    user_id: 1,
+                    now: now_ms(),
+                    expires_at: now_ms() + 3_600_000,
+                    ip: Some("127.0.0.1"),
+                    user_agent: None,
+                },
+            )
+            .unwrap();
+            (provider.id, consumer.id, format!("{SESSION_COOKIE}={t}"), c)
+        };
+
+        let rt = ToolRuntime::new(db, 60_000);
+        let state = build_state(
+            &Config::default(),
+            &dir.to_string_lossy(),
+            rt,
+            Some("tok-cw"),
+            Arc::new(Logger::new(Level::Error)),
+        );
+        let app = control::router(state.clone());
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!(
+                        "/api/v1/workspaces/{consumer_id}/contract-watchers"
+                    ))
+                    .header(header::HOST, "127.0.0.1:8787")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::from(
+                        json!({
+                            "provider_workspace_id": provider_id,
+                            "watch_kind": "symbol",
+                            "target_path": "src/api.rs",
+                            "target_symbol": "ping",
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["code"], "db_error");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .is_some_and(|s| s.contains("ignored_paths_json")),
+            "{body}"
+        );
+        assert_eq!(
+            state.runtime.metrics.persist_errors.load(Ordering::Relaxed),
+            1
+        );
+
+        let emitted = evaluate_provider_commit(
+            &state.runtime,
+            &provider_id,
+            &prov_dir,
+            &[("src/api.rs".to_string(), false)],
+            200,
+        );
+        assert!(emitted.is_empty());
+        assert_eq!(
+            state.runtime.metrics.persist_errors.load(Ordering::Relaxed),
+            2
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

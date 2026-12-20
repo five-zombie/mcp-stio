@@ -131,8 +131,29 @@ fn runtime_json(rt: Option<&WorkspaceRuntime>) -> Value {
     }
 }
 
-fn workspace_detail_json(ws: &Workspace, rt: Option<&WorkspaceRuntime>) -> Value {
-    let ignored: Vec<String> = serde_json::from_str(&ws.ignored_paths_json).unwrap_or_default();
+fn workspace_detail_json(
+    state: &SharedState,
+    ws: &Workspace,
+    rt: Option<&WorkspaceRuntime>,
+) -> Value {
+    // Render workspace details even when `ignored_paths_json` is corrupt so the operator
+    // can still open Settings and repair it; surface the corruption explicitly and count it.
+    let (ignored, ignored_paths_corrupt, ignored_paths_warning) = match state
+        .runtime
+        .parse_workspace_ignored_paths(&ws.ignored_paths_json)
+    {
+        Ok(v) => (v, false, Value::Null),
+        Err(e) => {
+            state.control.logger.warn(
+                "corrupt workspace ignored_paths_json",
+                &[
+                    crate::logging::field("workspace_id", &ws.id),
+                    crate::logging::field("error", &e.message),
+                ],
+            );
+            (Vec::new(), true, Value::String(e.message))
+        }
+    };
     let status = rt.map(|r| r.status.as_str()).unwrap_or("stopped");
     let actual_port = rt.and_then(|r| r.actual_port);
     json!({
@@ -164,6 +185,8 @@ fn workspace_detail_json(ws: &Workspace, rt: Option<&WorkspaceRuntime>) -> Value
             "flat": crate::tools::TOOLS.len(),
         },
         "ignored_paths": ignored,
+        "ignored_paths_corrupt": ignored_paths_corrupt,
+        "ignored_paths_warning": ignored_paths_warning,
         "runtime": runtime_json(rt),
         "created_at": ws.created_at,
         "updated_at": ws.updated_at,
@@ -489,7 +512,7 @@ pub async fn workspaces_create(
     Ok((
         StatusCode::CREATED,
         Json(json!({
-            "data": workspace_detail_json(&ws, rt.as_ref()),
+            "data": workspace_detail_json(&state, &ws, rt.as_ref()),
             "meta": { "warnings": warnings },
         })),
     )
@@ -525,7 +548,7 @@ pub async fn workspaces_get(
                 .unwrap_or(0);
         (ws, rt, active_sessions)
     };
-    let mut detail = workspace_detail_json(&ws, rt.as_ref());
+    let mut detail = workspace_detail_json(&state, &ws, rt.as_ref());
     if let Some(obj) = detail.as_object_mut() {
         obj.insert("connected_sessions".into(), json!(active_sessions));
     }
@@ -608,7 +631,7 @@ pub async fn workspaces_patch(
         (ws, rt)
     };
 
-    Ok(Json(json!({ "data": workspace_detail_json(&ws, rt.as_ref()) })).into_response())
+    Ok(Json(json!({ "data": workspace_detail_json(&state, &ws, rt.as_ref()) })).into_response())
 }
 
 #[derive(Deserialize)]
@@ -725,7 +748,7 @@ pub async fn workspaces_clone(
 
     Ok((
         StatusCode::CREATED,
-        Json(json!({ "data": workspace_detail_json(&ws, rt.as_ref()) })),
+        Json(json!({ "data": workspace_detail_json(&state, &ws, rt.as_ref()) })),
     )
         .into_response())
 }
@@ -963,7 +986,7 @@ pub async fn workspaces_import_bundle(
 
     Ok((
         StatusCode::CREATED,
-        Json(json!({ "data": workspace_detail_json(&ws, rt.as_ref()) })),
+        Json(json!({ "data": workspace_detail_json(&state, &ws, rt.as_ref()) })),
     )
         .into_response())
 }
@@ -991,7 +1014,10 @@ pub async fn workspaces_export(
             })?
     };
     let exp = workspaces::export_config(&ws);
-    let ignored: Vec<String> = serde_json::from_str(&exp.ignored_paths_json).unwrap_or_default();
+    let ignored = state
+        .runtime
+        .parse_workspace_ignored_paths(&exp.ignored_paths_json)
+        .map_err(|f| ApiError::owned(StatusCode::INTERNAL_SERVER_ERROR, "db_error", f.message))?;
     let resp_headers: Value =
         serde_json::from_str(&exp.response_headers_json).unwrap_or_else(|_| json!({}));
     let req_headers: Vec<String> =
@@ -1578,7 +1604,7 @@ pub async fn workspaces_config_sync_apply(
         "data": {
             "file_path": target.to_string_lossy(),
             "applied_changes": changes,
-            "workspace": workspace_detail_json(&ws, rt.as_ref()),
+            "workspace": workspace_detail_json(&state, &ws, rt.as_ref()),
         }
     }))
     .into_response())

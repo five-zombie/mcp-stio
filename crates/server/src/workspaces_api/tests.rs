@@ -2265,3 +2265,105 @@ async fn g4a_workspace_tool_list_mode_api_and_config_sync() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[tokio::test]
+async fn t_debt_2_workspace_detail_surfaces_corrupt_ignored_paths_and_export_fails() {
+    let (dir, state, cookie, _csrf) = setup_state();
+    let proj = dir.join("proj");
+    let ws_id = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        let ws = workspaces::create(
+            db.conn(),
+            &NewWorkspace {
+                slug: "t-debt-2-ws".into(),
+                title: "T-DEBT-2 WS".into(),
+                description: String::new(),
+                project_dir: proj.to_string_lossy().into_owned(),
+                host: "127.0.0.1".into(),
+                preferred_port: None,
+                mcp_name: "mcp-tdebt2".into(),
+                mcp_version: "0.1.0".into(),
+                mcp_instructions: String::new(),
+                auth_mode: "bearer".into(),
+                auto_start: false,
+                symbol_source: "auto".into(),
+                ignored_paths_json: "[]".into(),
+            },
+            100,
+        )
+        .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE workspace_http_policy SET ignored_paths_json = '{not-valid-json' WHERE workspace_id = ?1",
+                rusqlite::params![ws.id],
+            )
+            .unwrap();
+        ws.id
+    };
+
+    let app = control::router(state.clone());
+
+    let detail_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/v1/workspaces/{ws_id}"))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(detail_res.status(), StatusCode::OK);
+    let detail_j = read_json(detail_res).await;
+    assert_eq!(detail_j["data"]["ignored_paths"], json!([]));
+    assert_eq!(detail_j["data"]["ignored_paths_corrupt"], true);
+    assert!(
+        detail_j["data"]["ignored_paths_warning"]
+            .as_str()
+            .is_some_and(|s| s.contains("ignored_paths_json")),
+        "{detail_j}"
+    );
+    assert_eq!(
+        state
+            .runtime
+            .metrics
+            .persist_errors
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+
+    let export_res = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/v1/workspaces/{ws_id}/export"))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(export_res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let export_j = read_json(export_res).await;
+    assert_eq!(export_j["error"]["code"], "db_error");
+    assert!(
+        export_j["error"]["message"]
+            .as_str()
+            .is_some_and(|s| s.contains("ignored_paths_json")),
+        "{export_j}"
+    );
+    assert_eq!(
+        state
+            .runtime
+            .metrics
+            .persist_errors
+            .load(std::sync::atomic::Ordering::Relaxed),
+        2
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}

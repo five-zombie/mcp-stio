@@ -3628,3 +3628,209 @@ async fn g40_capability_probes_and_effort_calibration() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[tokio::test]
+async fn t_debt_2_ticket_diff_and_approve_request_fail_closed_on_corrupt_ignored_paths() {
+    let dir = std::env::temp_dir().join(format!(
+        "mcp-studio-tickets-tdebt2-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let proj = dir.join("proj");
+    std::fs::create_dir_all(proj.join(".knowledges/docs")).unwrap();
+    std::fs::create_dir_all(proj.join("src")).unwrap();
+    std::fs::write(proj.join(".knowledges/docs/plan.md"), "# Plan\n").unwrap();
+    std::fs::write(proj.join("src/a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+
+    let db_path = dir.join("t.db");
+    let db = mcp_studio_storage::db::Db::open(&db_path).unwrap();
+    mcp_studio_storage::db::migrate(&db, &db_path, &dir.join("b"), 1).unwrap();
+    let (ws_id, ticket_id, req_id) = {
+        let ws = mcp_studio_storage::workspaces::create(
+            db.conn(),
+            &mcp_studio_storage::workspaces::NewWorkspace {
+                slug: "tdebt2-tickets".into(),
+                title: "TDEBT2 Tickets".into(),
+                description: String::new(),
+                project_dir: proj.to_string_lossy().into_owned(),
+                host: "127.0.0.1".into(),
+                preferred_port: None,
+                mcp_name: "mcp-tdebt2-t".into(),
+                mcp_version: "0.1.0".into(),
+                mcp_instructions: String::new(),
+                auth_mode: "bearer".into(),
+                auto_start: false,
+                symbol_source: "auto".into(),
+                ignored_paths_json: "[]".into(),
+            },
+            10,
+        )
+        .unwrap();
+        let ticket = repo::create_ticket_with_manifest(
+            db.conn(),
+            &ws.id,
+            "Diff target",
+            "Inspect diff",
+            Some(mcp_studio_core::tickets::TicketCategory::Feature),
+            r#"[{"op":"update","path":"src/a.rs"}]"#,
+            r#"[".knowledges/docs/plan.md"]"#,
+            None,
+            20,
+        )
+        .unwrap();
+        let creator_sid = "bbbb2222-1111-4111-8111-111111111111";
+        mcp_studio_storage::mcp_sessions::upsert_session(
+            db.conn(),
+            &ws.id,
+            creator_sid,
+            mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID,
+            Some("worker-1"),
+            "2025-06-18",
+            mcp_studio_storage::mcp_sessions::BODY_UUID_SESSION_IDLE_MS,
+            21,
+        )
+        .unwrap();
+        let req = repo::create_ticket_request(
+            db.conn(),
+            &ws.id,
+            &repo::TicketRequestInput {
+                title: "Bugfix request",
+                description: "",
+                reason: "edge case",
+                evidence: "repro",
+                urgency: mcp_studio_core::tickets::RequestUrgency::Normal,
+                creator_session_id: creator_sid,
+                blocked_ticket_id: None,
+                files_json: r#"[{"op":"update","path":"src/a.rs"}]"#,
+                knowledge_refs_json: r#"[".knowledges/docs/plan.md"]"#,
+            },
+            22,
+        )
+        .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE workspace_http_policy SET ignored_paths_json = '{not-valid-json' WHERE workspace_id = ?1",
+                rusqlite::params![ws.id],
+            )
+            .unwrap();
+        (ws.id, ticket.id, req.id)
+    };
+
+    let rt = ToolRuntime::new(db, 60_000);
+    let state = build_state(
+        &Config::default(),
+        &dir.to_string_lossy(),
+        rt,
+        Some("tok-tdebt2"),
+        Arc::new(Logger::new(Level::Error)),
+    );
+    let app = control::router(state.clone());
+
+    let mut setup_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/setup")
+        .header(header::HOST, CP_HOST)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-setup-token", "tok-tdebt2")
+        .body(Body::from(
+            json!({
+                "username": "operator",
+                "display_name": "Operator",
+                "password": "password-tdebt2-strong-2026"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    setup_req
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 45001))));
+    let setup_res = app.clone().oneshot(setup_req).await.unwrap();
+    assert_eq!(setup_res.status(), StatusCode::CREATED);
+    let cookie = setup_res
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .strip_prefix(&format!("{SESSION_COOKIE}="))
+        .unwrap()
+        .to_string();
+    let csrf = read_json(setup_res).await["data"]["csrf_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let diff_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "/api/v1/workspaces/{ws_id}/tickets/{ticket_id}/diff"
+                ))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, format!("{SESSION_COOKIE}={cookie}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(diff_res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let diff_j = read_json(diff_res).await;
+    assert_eq!(diff_j["error"]["code"], "db_error");
+    assert!(
+        diff_j["error"]["message"]
+            .as_str()
+            .is_some_and(|s| s.contains("ignored_paths_json")),
+        "{diff_j}"
+    );
+
+    let approve_res = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!(
+                    "/api/v1/workspaces/{ws_id}/tickets/{req_id}/approve-request"
+                ))
+                .header(header::HOST, CP_HOST)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::COOKIE, format!("{SESSION_COOKIE}={cookie}"))
+                .header("x-csrf-token", &csrf)
+                .body(Body::from(
+                    json!({
+                        "open_to_others": false,
+                        "files": [{ "op": "update", "path": "src/a.rs" }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(approve_res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let approve_j = read_json(approve_res).await;
+    assert_eq!(approve_j["error"]["code"], "db_error");
+    assert!(
+        approve_j["error"]["message"]
+            .as_str()
+            .is_some_and(|s| s.contains("ignored_paths_json")),
+        "{approve_j}"
+    );
+
+    assert_eq!(
+        state
+            .runtime
+            .metrics
+            .persist_errors
+            .load(std::sync::atomic::Ordering::Relaxed),
+        2
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}

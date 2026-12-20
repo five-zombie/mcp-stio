@@ -6975,3 +6975,183 @@ async fn t_debt_1_corrupt_ignored_paths_json_fails_closed_across_tools() {
 
     std::fs::remove_dir_all(&proj).ok();
 }
+
+#[tokio::test]
+async fn t_debt_2_ticket_and_plan_tools_fail_closed_on_corrupt_ignored_paths() {
+    let rt = runtime();
+    let proj = std::env::temp_dir().join(format!(
+        "mcp-studio-t-debt-2-tools-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(proj.join(".knowledges/docs")).unwrap();
+    std::fs::create_dir_all(proj.join("src")).unwrap();
+    std::fs::write(proj.join(".knowledges/docs/plan.md"), "# Plan\n").unwrap();
+    std::fs::write(proj.join("src/lib.rs"), "pub fn sample() -> i32 { 1 }\n").unwrap();
+
+    let (ws_id, req_id, plan_id) = {
+        let db = mcp_studio_core::lock(&rt.db);
+        let ws = mcp_studio_storage::workspaces::create(
+            db.conn(),
+            &mcp_studio_storage::workspaces::NewWorkspace {
+                slug: "t-debt-2-tools-ws".into(),
+                title: "T-DEBT-2 Tools WS".into(),
+                description: String::new(),
+                project_dir: proj.to_string_lossy().into_owned(),
+                host: "127.0.0.1".into(),
+                preferred_port: None,
+                mcp_name: "t-debt-2-tools".into(),
+                mcp_version: "0.1.0".into(),
+                mcp_instructions: String::new(),
+                auth_mode: "none".into(),
+                auto_start: false,
+                symbol_source: "treesitter".into(),
+                ignored_paths_json: "[]".into(),
+            },
+            100,
+        )
+        .unwrap();
+        mcp_studio_storage::profile::set_workspace_profiling_skipped(db.conn(), &ws.id, true, 100)
+            .unwrap();
+        mcp_studio_storage::profile::set_user_profile_skipped(db.conn(), true, 100).unwrap();
+
+        let worker_sid = "cccc2222-1111-4111-8111-111111111111";
+        mcp_studio_storage::mcp_sessions::upsert_session(
+            db.conn(),
+            &ws.id,
+            worker_sid,
+            mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID,
+            Some("worker-tdebt2"),
+            "2025-06-18",
+            3_600_000,
+            101,
+        )
+        .unwrap();
+        let req = repo::create_ticket_request(
+            db.conn(),
+            &ws.id,
+            &repo::TicketRequestInput {
+                title: "Existing bugfix request",
+                description: "",
+                reason: "edge case",
+                evidence: "repro",
+                urgency: domain::RequestUrgency::Normal,
+                creator_session_id: worker_sid,
+                blocked_ticket_id: None,
+                files_json: r#"[{"op":"update","path":"src/lib.rs"}]"#,
+                knowledge_refs_json: r#"[".knowledges/docs/plan.md"]"#,
+            },
+            102,
+        )
+        .unwrap();
+        let plan = mcp_studio_storage::plans::create_plan(
+            db.conn(),
+            &ws.id,
+            &mcp_studio_storage::plans::NewPlan {
+                title: "Sprint T-DEBT-2",
+                goal: "Validate corrupt ignored_paths handling",
+                kind: mcp_studio_core::plans::PlanKind::Sprint,
+                knowledge_refs_json: r#"[".knowledges/docs/plan.md"]"#,
+                milestones_json: r#"[{"id":"M1","title":"Gate","exit_criteria":["tests pass"]}]"#,
+                draft_tickets_json: r#"[{"ref_key":"T1","milestone":"M1","title":"Check sample","ticket_type":"feature","files":[{"op":"update","path":"src/lib.rs"}]}]"#,
+                created_by_agent: Some("lead"),
+            },
+            103,
+        )
+        .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE workspace_http_policy SET ignored_paths_json = '{not-valid-json' WHERE workspace_id = ?1",
+                params![ws.id],
+            )
+            .unwrap();
+        (ws.id, req.id, plan.id)
+    };
+
+    let lead_sid = delegate_test_ticket_session(&rt, &ws_id);
+    let worker_sid = "cccc2222-1111-4111-8111-111111111111";
+
+    let mut results = Vec::new();
+    results.push((
+        "ticket.create",
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "lead",
+            Some(&lead_sid),
+            &json!({
+                "name": "ticket.create",
+                "arguments": {
+                    "title": "Blocked create",
+                    "files": [{ "op": "update", "path": "src/lib.rs" }],
+                    "knowledge_refs": [".knowledges/docs/plan.md"]
+                }
+            }),
+        )
+        .await,
+    ));
+    results.push((
+        "ticket.request",
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(worker_sid),
+            &json!({
+                "name": "ticket.request",
+                "arguments": {
+                    "title": "Blocked request",
+                    "reason": "sample returns wrong value",
+                    "files": [{ "op": "update", "path": "src/lib.rs" }],
+                    "knowledge_refs": [".knowledges/docs/plan.md"]
+                }
+            }),
+        )
+        .await,
+    ));
+    results.push((
+        "ticket.approve_request",
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "lead",
+            Some(&lead_sid),
+            &json!({
+                "name": "ticket.approve_request",
+                "arguments": {
+                    "ticket_id": req_id,
+                    "open_to_others": true,
+                    "files": [{ "op": "update", "path": "src/lib.rs" }]
+                }
+            }),
+        )
+        .await,
+    ));
+    results.push((
+        "plan.validate",
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "lead",
+            Some(&lead_sid),
+            &json!({
+                "name": "plan.validate",
+                "arguments": { "plan_id": plan_id }
+            }),
+        )
+        .await,
+    ));
+
+    let expected = results.len() as u64;
+    for (label, res) in results {
+        let err = res.expect_err(label);
+        assert_eq!(err.code, "db_error", "{label}: {}", err.message);
+        assert!(
+            err.message.contains("ignored_paths_json"),
+            "{label}: {}",
+            err.message
+        );
+    }
+    assert_eq!(rt.metrics.persist_errors.load(Ordering::Relaxed), expected);
+
+    std::fs::remove_dir_all(&proj).ok();
+}

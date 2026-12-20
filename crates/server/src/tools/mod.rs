@@ -1194,7 +1194,7 @@ impl ToolRuntime {
 
     /// Parse workspace `ignored_paths_json`, counting `persist_errors` and failing closed
     /// with `db_error` when the stored JSON is corrupt.
-    pub(super) fn parse_workspace_ignored_paths(
+    pub(crate) fn parse_workspace_ignored_paths(
         &self,
         raw: &str,
     ) -> Result<Vec<String>, ToolFailure> {
@@ -2129,10 +2129,10 @@ impl ToolRuntime {
                     .map(|w| w.project_dir.clone())
                     .filter(|p| !p.trim().is_empty())
                     .map(PathBuf::from);
-                let ignored_paths: Vec<String> = ws_info
-                    .as_ref()
-                    .and_then(|w| serde_json::from_str(&w.ignored_paths_json).ok())
-                    .unwrap_or_default();
+                let ignored_paths: Vec<String> = match ws_info.as_ref() {
+                    Some(w) => self.parse_workspace_ignored_paths(&w.ignored_paths_json)?,
+                    None => Vec::new(),
+                };
                 let symbol_source_mode = ws_info
                     .as_ref()
                     .map(|w| w.symbol_source.clone())
@@ -2575,10 +2575,10 @@ impl ToolRuntime {
                     .map(|w| w.project_dir.clone())
                     .filter(|p| !p.trim().is_empty())
                     .map(PathBuf::from);
-                let ignored_paths: Vec<String> = ws_info
-                    .as_ref()
-                    .and_then(|w| serde_json::from_str(&w.ignored_paths_json).ok())
-                    .unwrap_or_default();
+                let ignored_paths: Vec<String> = match ws_info.as_ref() {
+                    Some(w) => self.parse_workspace_ignored_paths(&w.ignored_paths_json)?,
+                    None => Vec::new(),
+                };
                 let symbol_source_mode = ws_info
                     .as_ref()
                     .map(|w| w.symbol_source.clone())
@@ -2694,10 +2694,10 @@ impl ToolRuntime {
                         let (_, targets) =
                             domain::parse_and_normalize_manifest(Some("bugfix"), Some(fv), None)
                                 .map_err(|e| ToolFailure::new("invalid_params", e.to_string()))?;
-                        let ignored_paths: Vec<String> = ws_info
-                            .as_ref()
-                            .and_then(|w| serde_json::from_str(&w.ignored_paths_json).ok())
-                            .unwrap_or_default();
+                        let ignored_paths: Vec<String> = match ws_info.as_ref() {
+                            Some(w) => self.parse_workspace_ignored_paths(&w.ignored_paths_json)?,
+                            None => Vec::new(),
+                        };
                         let symbol_source_mode = ws_info
                             .as_ref()
                             .map(|w| w.symbol_source.clone())
