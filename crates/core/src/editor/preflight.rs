@@ -199,7 +199,11 @@ mod tests {
     #[test]
     fn i2_b1_valid_go_passes_and_false_positive_recovers_via_gofmt_fallback() {
         let valid_go = "package main\n\nfunc Add(a, b int) int {\n\treturn a + b\n}\n";
-        assert!(syntax_preflight_in(valid_go.as_bytes(), AstLanguage::Go).is_ok());
+        let direct_res = syntax_preflight_in(valid_go.as_bytes(), AstLanguage::Go);
+        assert!(
+            direct_res.is_ok(),
+            "valid Go code must pass direct syntax preflight: {direct_res:?}"
+        );
 
         // Simulate a tree-sitter-go ERROR false positive on valid Go source:
         // authoritative `gofmt -e` accepts it so preflight passes.
@@ -208,15 +212,15 @@ mod tests {
             start_byte: 14,
             end_byte: 30,
         });
+        let fallback_res = verify_go_syntax_with_fallback(
+            valid_go,
+            simulated_ts_err,
+            "gofmt",
+            Duration::from_millis(GOFMT_TIMEOUT_MS),
+        );
         assert!(
-            verify_go_syntax_with_fallback(
-                valid_go,
-                simulated_ts_err,
-                "gofmt",
-                Duration::from_millis(GOFMT_TIMEOUT_MS),
-            )
-            .is_ok(),
-            "valid Go code must pass when gofmt -e overrides a tree-sitter-go false positive"
+            fallback_res.is_ok(),
+            "valid Go code must pass when gofmt -e overrides a tree-sitter-go false positive: {fallback_res:?}"
         );
     }
 
@@ -231,6 +235,10 @@ mod tests {
         assert!(
             err.contains("gofmt -e"),
             "error must include gofmt -e confirmation: {err}"
+        );
+        assert!(
+            !err.contains("fallback unavailable") && !err.contains("timed out"),
+            "broken Go must be rejected by gofmt -e itself, not fallback failure: {err}"
         );
     }
 
