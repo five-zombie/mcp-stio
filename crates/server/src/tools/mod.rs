@@ -4091,6 +4091,8 @@ impl ToolRuntime {
         }
     }
 
+    // Internal helper shared by `handle_ticket_check_async` and `handle_ticket_check_sync`;
+    // a one-off struct would only wrap four immediately destructured values.
     #[allow(clippy::type_complexity)]
     fn load_ticket_check_context(
         &self,
