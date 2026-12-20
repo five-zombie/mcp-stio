@@ -754,7 +754,11 @@ function extractIssuerPath(issuerUrl, host) {
   try {
     const u = new URL(raw);
     return normalizeIssuerPath(u.pathname);
-  } catch {
+  } catch (err) {
+    console.warn("[workspace] failed to parse issuer URL", {
+      value: raw,
+      error: err instanceof Error ? err.message : String(err),
+    });
     return "";
   }
 }
