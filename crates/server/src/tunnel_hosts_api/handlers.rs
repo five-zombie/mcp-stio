@@ -116,7 +116,7 @@ pub async fn tunnel_hosts_zones(
     let (global, raw_token, known_owners) = {
         let db = mcp_studio_core::lock(&state.runtime.db);
         let (global, raw_token) = load_global_cf_creds(db.conn(), &state.runtime.master_key.key)?;
-        let owners = collect_known_studio_owners(db.conn());
+        let owners = collect_known_studio_owners(db.conn())?;
         (global, raw_token, owners)
     };
     let api_token = raw_token.ok_or_else(|| {

@@ -218,12 +218,13 @@ fn build_proxy_view(state: &SharedState, px: &ProxyInstance) -> Result<Value, Re
         let db = mcp_studio_core::lock(&state.runtime.db);
         let rt = repo::get_runtime(db.conn(), &px.id).map_err(map_repo_err)?;
         let tun = repo::get_tunnel(db.conn(), &px.id).map_err(map_repo_err)?;
-        let has_tok = repo::has_tunnel_token(db.conn(), &px.id).unwrap_or(false);
-        let methods = repo::list_auth_methods(db.conn(), &px.id).unwrap_or_default();
+        let has_tok = repo::has_tunnel_token(db.conn(), &px.id).map_err(map_repo_err)?;
+        let methods = repo::list_auth_methods(db.conn(), &px.id).map_err(map_repo_err)?;
         let oauth = repo::get_oauth_config(db.conn(), &px.id).map_err(map_repo_err)?;
-        let sec_hdrs = repo::list_secret_header_names(db.conn(), &px.id).unwrap_or_default();
-        let allows_pub = repo::proxy_allows_public_tunnel(db.conn(), px).unwrap_or(false);
-        let dedicated_host = repo::proxy_has_dedicated_hostname(db.conn(), &px.id).unwrap_or(false);
+        let sec_hdrs = repo::list_secret_header_names(db.conn(), &px.id).map_err(map_repo_err)?;
+        let allows_pub = repo::proxy_allows_public_tunnel(db.conn(), px).map_err(map_repo_err)?;
+        let dedicated_host =
+            repo::proxy_has_dedicated_hostname(db.conn(), &px.id).map_err(map_repo_err)?;
         (
             rt,
             tun,
@@ -582,7 +583,10 @@ pub async fn proxies_patch(
         let has_public_exposure =
             !mcp_studio_storage::workspaces::is_loopback_host(next_host) || has_public_tunnel;
         if next_mode == repo::MCP_MODE_COORDINATED && has_public_exposure {
-            let methods = repo::list_auth_methods(db.conn(), &id).unwrap_or_default();
+            let methods = match repo::list_auth_methods(db.conn(), &id) {
+                Ok(m) => m,
+                Err(e) => return Ok(map_repo_err(e)),
+            };
             if !repo::proxy_methods_allow_public_exposure(next_mode, next_confirm, &methods) {
                 return Ok(err_resp(
                     StatusCode::UNPROCESSABLE_ENTITY,
@@ -1358,15 +1362,26 @@ pub async fn proxy_auth_get(
         let db = mcp_studio_core::lock(&state.runtime.db);
         match repo::get_proxy(db.conn(), &id) {
             Ok(Some(px)) => {
-                let methods = repo::list_auth_methods(db.conn(), &id).unwrap_or_default();
+                let methods = match repo::list_auth_methods(db.conn(), &id) {
+                    Ok(m) => m,
+                    Err(e) => return Ok(map_repo_err(e)),
+                };
                 let oauth = match repo::get_oauth_config(db.conn(), &id) {
                     Ok(o) => o,
                     Err(e) => return Ok(map_repo_err(e)),
                 };
-                let tokens = repo::list_tokens(db.conn(), &id).unwrap_or_default();
-                let allows_pub = repo::proxy_allows_public_tunnel(db.conn(), &px).unwrap_or(false);
-                let dedicated_host =
-                    repo::proxy_has_dedicated_hostname(db.conn(), &id).unwrap_or(false);
+                let tokens = match repo::list_tokens(db.conn(), &id) {
+                    Ok(t) => t,
+                    Err(e) => return Ok(map_repo_err(e)),
+                };
+                let allows_pub = match repo::proxy_allows_public_tunnel(db.conn(), &px) {
+                    Ok(a) => a,
+                    Err(e) => return Ok(map_repo_err(e)),
+                };
+                let dedicated_host = match repo::proxy_has_dedicated_hostname(db.conn(), &id) {
+                    Ok(d) => d,
+                    Err(e) => return Ok(map_repo_err(e)),
+                };
                 Ok((px, methods, oauth, tokens, allows_pub, dedicated_host))
             }
             Ok(None) => Err(ProxyHubError::NotFound),
@@ -1571,14 +1586,26 @@ pub async fn proxy_auth_put(
                     .as_ref()
                     .map(|p| p.confirm_target_handles_auth)
                     .unwrap_or(false);
-                let a = px
-                    .as_ref()
-                    .and_then(|p| repo::proxy_allows_public_tunnel(db.conn(), p).ok())
-                    .unwrap_or(false);
-                let d = repo::proxy_has_dedicated_hostname(db.conn(), &id).unwrap_or(false);
-                let auto_tok = if bearer_enabled
-                    && !repo::has_active_token(db.conn(), &id, now).unwrap_or(true)
-                {
+                let a = match px.as_ref() {
+                    Some(p) => match repo::proxy_allows_public_tunnel(db.conn(), p) {
+                        Ok(v) => v,
+                        Err(e) => return Ok(map_repo_err(e)),
+                    },
+                    None => false,
+                };
+                let d = match repo::proxy_has_dedicated_hostname(db.conn(), &id) {
+                    Ok(v) => v,
+                    Err(e) => return Ok(map_repo_err(e)),
+                };
+                let has_active = if bearer_enabled {
+                    match repo::has_active_token(db.conn(), &id, now) {
+                        Ok(v) => v,
+                        Err(e) => return Ok(map_repo_err(e)),
+                    }
+                } else {
+                    true
+                };
+                let auto_tok = if bearer_enabled && !has_active {
                     match repo::create_token(db.conn(), &id, None, now, &state.runtime.token_pepper)
                     {
                         Ok(created) => {
@@ -2123,16 +2150,21 @@ pub async fn proxy_client_config(
             Ok(t) => t,
             Err(e) => return Ok(map_repo_err(e)),
         };
-        let methods = repo::list_auth_methods(db.conn(), &px.id).unwrap_or_default();
+        let methods = match repo::list_auth_methods(db.conn(), &px.id) {
+            Ok(m) => m,
+            Err(e) => return Ok(map_repo_err(e)),
+        };
         let oauth = match repo::get_oauth_config(db.conn(), &px.id) {
             Ok(o) => o,
             Err(e) => return Ok(map_repo_err(e)),
         };
-        let tok_count = repo::list_tokens(db.conn(), &px.id)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|t| t.revoked_at.is_none())
-            .count();
+        let tok_count = match repo::list_tokens(db.conn(), &px.id) {
+            Ok(t) => t,
+            Err(e) => return Ok(map_repo_err(e)),
+        }
+        .into_iter()
+        .filter(|t| t.revoked_at.is_none())
+        .count();
         (px, rt_p, tun, methods, oauth, tok_count)
     };
 
@@ -2282,6 +2314,12 @@ mod tests {
     const LOOPBACK: &str = "127.0.0.1";
 
     fn setup_control_router() -> (axum::Router, String, String) {
+        let (app, _state, cookie, csrf) = setup_control_router_with_state();
+        (app, cookie, csrf)
+    }
+
+    fn setup_control_router_with_state() -> (axum::Router, crate::http::SharedState, String, String)
+    {
         let mut nonce = [0u8; 8];
         rand::RngCore::fill_bytes(&mut rand::rng(), &mut nonce);
         let db_path = std::env::temp_dir().join(format!(
@@ -2317,8 +2355,8 @@ mod tests {
                 .ok()
                 .unwrap();
         let cookie = format!("{}={raw_sess}", crate::control::SESSION_COOKIE);
-        let app = crate::control::router(state);
-        (app, cookie, csrf)
+        let app = crate::control::router(state.clone());
+        (app, state, cookie, csrf)
     }
 
     async fn send(
@@ -2743,5 +2781,96 @@ mod tests {
         .await;
         assert_eq!(st_tok, axum::http::StatusCode::CREATED, "body: {tok_resp}");
         assert_eq!(tok_resp["token"]["scopes"], json!(["gh:write"]));
+    }
+
+    #[tokio::test]
+    async fn aud_a2_02_proxy_hub_endpoints_propagate_db_errors() {
+        let (app, state, cookie, csrf) = setup_control_router_with_state();
+        let (st, created) = send(
+            &app,
+            Method::POST,
+            "/api/v1/proxies",
+            &cookie,
+            Some(&csrf),
+            Some(json!({ "title": "Err Prop Proxy" })),
+        )
+        .await;
+        assert_eq!(st, axum::http::StatusCode::CREATED, "body: {created}");
+        let pid = created["proxy"]["id"].as_str().unwrap().to_string();
+
+        // 1. Drop proxy_api_tokens -> auth GET, client-config, and bearer auth PUT return 500 db_error.
+        {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            db.conn()
+                .execute("DROP TABLE proxy_api_tokens", [])
+                .unwrap();
+        }
+        let (st_auth, body_auth) = send(
+            &app,
+            Method::GET,
+            &format!("/api/v1/proxies/{pid}/auth"),
+            &cookie,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st_auth, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body_auth["error"]["code"], "db_error");
+
+        let (st_cfg, body_cfg) = send(
+            &app,
+            Method::GET,
+            &format!("/api/v1/proxies/{pid}/client-config"),
+            &cookie,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st_cfg, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body_cfg["error"]["code"], "db_error");
+
+        let (st_put, body_put) = send(
+            &app,
+            Method::PUT,
+            &format!("/api/v1/proxies/{pid}/auth"),
+            &cookie,
+            Some(&csrf),
+            Some(json!({ "mode": "bearer", "applies_to": "all" })),
+        )
+        .await;
+        assert_eq!(st_put, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body_put["error"]["code"], "db_error");
+
+        // 2. Drop proxy_auth_methods -> proxy view GET, auth GET, client-config, and coordinated PATCH return 500 db_error.
+        {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            db.conn()
+                .execute("DROP TABLE proxy_auth_methods", [])
+                .unwrap();
+        }
+        for uri in [
+            format!("/api/v1/proxies/{pid}"),
+            format!("/api/v1/proxies/{pid}/auth"),
+            format!("/api/v1/proxies/{pid}/client-config"),
+        ] {
+            let (st_err, body_err) = send(&app, Method::GET, &uri, &cookie, None, None).await;
+            assert_eq!(
+                st_err,
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "uri: {uri}"
+            );
+            assert_eq!(body_err["error"]["code"], "db_error", "uri: {uri}");
+        }
+        let (st_patch, body_patch) = send(
+            &app,
+            Method::PATCH,
+            &format!("/api/v1/proxies/{pid}"),
+            &cookie,
+            Some(&csrf),
+            Some(json!({ "mcp_mode": "coordinated", "host": "0.0.0.0" })),
+        )
+        .await;
+        assert_eq!(st_patch, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body_patch["error"]["code"], "db_error");
     }
 }

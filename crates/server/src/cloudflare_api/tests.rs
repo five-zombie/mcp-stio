@@ -1661,3 +1661,109 @@ fn aud_a2_01_resolve_proxy_context_propagates_tunnel_db_error() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn aud_a2_02_cloudflare_context_and_known_owners_propagate_db_errors() {
+    let dir = std::env::temp_dir().join(format!(
+        "mcp-studio-aud-a2-02-cf-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("t.db");
+    let db = mcp_studio_storage::db::Db::open(&db_path).unwrap();
+    mcp_studio_storage::db::migrate(&db, &db_path, &dir.join("b"), 1).unwrap();
+    let rt = ToolRuntime::new(db, 60_000);
+    let cfg = Config::default();
+    let logger = Arc::new(Logger::new(crate::config::Level::Error));
+    let state = http::build_state(&cfg, &dir.to_string_lossy(), rt, Some("tok-1"), logger);
+
+    let (ws_id, px_id) = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        let ws = workspaces::create(
+            db.conn(),
+            &workspaces::NewWorkspace {
+                slug: "aud-a2-02-ws".into(),
+                title: "AUD-A2-02 WS".into(),
+                description: String::new(),
+                project_dir: dir.to_string_lossy().into_owned(),
+                host: "127.0.0.1".into(),
+                preferred_port: None,
+                mcp_name: "aud-a2-02".into(),
+                mcp_version: "0.1.0".into(),
+                mcp_instructions: String::new(),
+                auth_mode: "bearer".into(),
+                auto_start: false,
+                symbol_source: "auto".into(),
+                ignored_paths_json: "[]".into(),
+            },
+            1,
+        )
+        .unwrap();
+        let px = mcp_studio_storage::proxy_hub::create_proxy(
+            db.conn(),
+            &mcp_studio_storage::proxy_hub::NewProxyInstance {
+                slug: Some("aud-a2-02-px".into()),
+                title: "AUD-A2-02 Proxy".into(),
+                description: String::new(),
+                host: "127.0.0.1".into(),
+                preferred_port: None,
+                target_url: "https://example.com/mcp".into(),
+                transport: "streamable".into(),
+                timeout_ms: 5_000,
+                allow_localhost_target: false,
+                auto_start: false,
+            },
+            1,
+        )
+        .unwrap();
+        let mut remote =
+            CloudflareRemoteTunnelConfig::default_for(CF_REMOTE_OWNER_WORKSPACE, &ws.id);
+        remote.zone_name = Some("agentdev.web.id".into());
+        remote.subdomain = Some("app".into());
+        tunnels::upsert_cf_remote_config(db.conn(), &remote, 1).unwrap();
+        let mut orphan =
+            CloudflareRemoteTunnelConfig::default_for(CF_REMOTE_OWNER_TUNNEL_HOST, "missing-th");
+        orphan.zone_name = Some("agentdev.web.id".into());
+        orphan.subdomain = Some("orphan".into());
+        orphan.origin_port_override = Some(8080);
+        tunnels::upsert_cf_remote_config(db.conn(), &orphan, 1).unwrap();
+
+        // Missing owner row still falls back cleanly when DB query succeeds.
+        let owners = collect_known_studio_owners(db.conn()).ok().unwrap();
+        assert_eq!(owners.len(), 2);
+        assert!(
+            owners
+                .iter()
+                .any(|o| o.owner_id == "missing-th" && o.owner_name == "Tunnel Host: missing-th")
+        );
+
+        db.conn()
+            .execute("DROP TABLE cloudflare_global_settings", [])
+            .unwrap();
+        (ws.id, px.id)
+    };
+
+    let ws_err = resolve_workspace_context(&state, &ws_id).err().unwrap();
+    assert_eq!(ws_err.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(ws_err.code(), "internal_error");
+
+    let px_err = resolve_proxy_context(&state, &px_id).err().unwrap();
+    assert_eq!(px_err.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(px_err.code(), "internal_error");
+
+    {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        db.conn()
+            .execute("DROP TABLE cloudflare_remote_tunnel_config", [])
+            .unwrap();
+        let owners_err = collect_known_studio_owners(db.conn()).err().unwrap();
+        assert_eq!(owners_err.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(owners_err.code(), "internal_error");
+    }
+
+    std::fs::remove_dir_all(&dir).ok();
+}

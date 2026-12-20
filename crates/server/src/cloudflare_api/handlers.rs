@@ -194,7 +194,7 @@ async fn persist_remote_config_and_secrets(
         let effective_tok = new_token.clone().or_else(|| existing_ctx.api_token.clone());
         let known_owners = {
             let db = mcp_studio_core::lock(&state.runtime.db);
-            collect_known_studio_owners(db.conn())
+            collect_known_studio_owners(db.conn())?
         };
         if let Some(tok_for_check) = effective_tok {
             let (api_base, policy) = resolve_cf_endpoint(state);
@@ -566,7 +566,7 @@ async fn list_zones_for_context(
     let owner_id = ctx.owner_id.clone();
     let known_owners = {
         let db = mcp_studio_core::lock(&state.runtime.db);
-        collect_known_studio_owners(db.conn())
+        collect_known_studio_owners(db.conn())?
     };
     let (api_base, policy) = resolve_cf_endpoint(state);
     tokio::task::spawn_blocking(move || {
@@ -1247,7 +1247,7 @@ pub(crate) async fn cleanup_orphan_with_creds(
     })?;
     let known_owners = {
         let db = mcp_studio_core::lock(&state.runtime.db);
-        collect_known_studio_owners(db.conn())
+        collect_known_studio_owners(db.conn())?
     };
     let (api_base, policy) = resolve_cf_endpoint(state);
     let preferred_zone_id = body.zone_id.clone();

@@ -390,7 +390,7 @@ pub(super) fn resolve_workspace_context(
             .and_then(extract_ids_from_tunnel_token)
     });
 
-    let global_cf = tunnels::get_cf_global_settings(db.conn()).unwrap_or_default();
+    let global_cf = tunnels::get_cf_global_settings(db.conn()).map_err(map_storage_err)?;
 
     let (account_id, account_id_source) = if let Some(ref a) = global_cf.account_id {
         (Some(a.clone()), "global")
@@ -529,7 +529,7 @@ pub(super) fn resolve_proxy_context(
             .and_then(extract_ids_from_tunnel_token)
     });
 
-    let global_cf = tunnels::get_cf_global_settings(db.conn()).unwrap_or_default();
+    let global_cf = tunnels::get_cf_global_settings(db.conn()).map_err(map_storage_err)?;
 
     let (account_id, account_id_source) = if let Some(ref a) = global_cf.account_id {
         (Some(a.clone()), "global")
@@ -609,8 +609,10 @@ pub(super) fn resolve_proxy_context(
 
 // ---------------------------------------------------------------- Request Body & Save Helper
 
-pub(crate) fn collect_known_studio_owners(conn: &rusqlite::Connection) -> Vec<KnownStudioOwner> {
-    let remote_cfgs = tunnels::list_cf_remote_configs(conn).unwrap_or_default();
+pub(crate) fn collect_known_studio_owners(
+    conn: &rusqlite::Connection,
+) -> Result<Vec<KnownStudioOwner>, ApiError> {
+    let remote_cfgs = tunnels::list_cf_remote_configs(conn).map_err(map_storage_err)?;
     let mut out = Vec::new();
     for c in remote_cfgs {
         let Some(host) = c.composed_hostname().or(c.last_synced_hostname.clone()) else {
@@ -618,18 +620,27 @@ pub(crate) fn collect_known_studio_owners(conn: &rusqlite::Connection) -> Vec<Kn
         };
         let owner_name = match c.owner_type.as_str() {
             CF_REMOTE_OWNER_WORKSPACE => workspaces::get(conn, &c.owner_id)
-                .ok()
-                .flatten()
+                .map_err(|_| {
+                    ApiError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal_error",
+                        "database error",
+                    )
+                })?
                 .map(|w| w.title)
                 .unwrap_or_else(|| c.owner_id.clone()),
             CF_REMOTE_OWNER_PROXY => proxy_repo::get_proxy(conn, &c.owner_id)
-                .ok()
-                .flatten()
+                .map_err(map_proxy_err)?
                 .map(|p| p.slug)
                 .unwrap_or_else(|| c.owner_id.clone()),
             CF_REMOTE_OWNER_TUNNEL_HOST => tunnel_hosts::get_tunnel_host(conn, &c.owner_id)
-                .ok()
-                .flatten()
+                .map_err(|e| {
+                    ApiError::owned(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal_error",
+                        e.to_string(),
+                    )
+                })?
                 .map(|th| format!("Tunnel Host: {}", th.label))
                 .unwrap_or_else(|| format!("Tunnel Host: {}", c.owner_id)),
             _ => c.owner_id.clone(),
@@ -641,5 +652,5 @@ pub(crate) fn collect_known_studio_owners(conn: &rusqlite::Connection) -> Vec<Kn
             hostname: host,
         });
     }
-    out
+    Ok(out)
 }

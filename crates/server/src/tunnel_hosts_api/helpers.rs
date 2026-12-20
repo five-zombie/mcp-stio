@@ -331,7 +331,7 @@ pub(super) async fn validate_hostname_availability(
     let target_host = format!("{sub}.{zone_name}");
     let known_owners = {
         let db = mcp_studio_core::lock(&state.runtime.db);
-        collect_known_studio_owners(db.conn())
+        collect_known_studio_owners(db.conn())?
     };
 
     // Always reject collisions against other local MCP Studio owners, even without a token.
