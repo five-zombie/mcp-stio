@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
 use mcp_studio_core::policy::ToolPolicy;
@@ -5094,7 +5094,8 @@ fn ensure_ticket_lock(
             params![workspace_id, path, symbol],
             |r| r.get(0),
         )
-        .ok();
+        .optional()
+        .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
     if existing.as_deref() == Some(ticket_id) {
         return Ok(());
     }

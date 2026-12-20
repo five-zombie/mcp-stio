@@ -659,7 +659,7 @@ pub fn write_project_profile_in(
 ) -> Result<(String, Option<String>, Vec<String>), String> {
     let kdir = effective_knowledge_dir(knowledge_dir);
     profile.validate()?;
-    let previous = read_project_profile_in(project_dir, &kdir).ok().flatten();
+    let previous = read_project_profile_in(project_dir, &kdir)?;
     let recalibration_hint = previous.as_ref().and_then(|old| {
         mcp_studio_core::profile::phase_recalibration_hint(old.phase, profile.phase)
     });
@@ -1219,6 +1219,25 @@ mod tests {
         assert_eq!(body, "# Notes\n");
         let list = list_knowledge_files(&proj).unwrap();
         assert!(list.contains(&".knowledges/notes.md".to_string()));
+
+        fs::remove_dir_all(&proj).ok();
+    }
+
+    #[test]
+    fn aud_a2_01_write_project_profile_propagates_corrupt_existing_profile() {
+        let proj = temp_proj("aud-a2-01-profile");
+        // Missing profile still succeeds as first-time creation.
+        let profile = mcp_studio_core::profile::ProjectProfile::default();
+        assert!(write_project_profile(&proj, &profile, 1_764_920_000_000).is_ok());
+
+        // Corrupt existing profile must fail loudly instead of dropping recalibration_hint.
+        fs::write(
+            proj.join(".knowledges/project-profile.md"),
+            "not valid frontmatter",
+        )
+        .unwrap();
+        let err = write_project_profile(&proj, &profile, 1_764_920_000_001).unwrap_err();
+        assert!(err.contains("frontmatter"), "unexpected error: {err}");
 
         fs::remove_dir_all(&proj).ok();
     }

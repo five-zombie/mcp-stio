@@ -6850,3 +6850,14 @@ async fn p1_catalog_normalization_and_effort_s_editor_auto_extend() {
 
     std::fs::remove_dir_all(&proj).ok();
 }
+
+#[tokio::test]
+async fn aud_a2_01_ensure_ticket_lock_propagates_db_error() {
+    let rt = runtime();
+    let db = mcp_studio_core::lock(&rt.db);
+    db.conn().execute("DROP TABLE ticket_locks", []).unwrap();
+
+    let err =
+        ensure_ticket_lock(db.conn(), DEFAULT_WORKSPACE, "t_01", "src/lib.rs", "").unwrap_err();
+    assert_eq!(err.code, "db_error");
+}

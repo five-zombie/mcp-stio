@@ -488,7 +488,7 @@ pub(super) fn resolve_proxy_context(
             )
         })?;
 
-    let tun = proxy_repo::get_tunnel(db.conn(), &px.id).ok().flatten();
+    let tun = proxy_repo::get_tunnel(db.conn(), &px.id).map_err(map_proxy_err)?;
     let provider = tun
         .as_ref()
         .map(|t| t.provider.clone())

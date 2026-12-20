@@ -1612,3 +1612,52 @@ async fn f36_run_sync_and_record_preserves_wire_error_when_outcome_persist_fails
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn aud_a2_01_resolve_proxy_context_propagates_tunnel_db_error() {
+    let dir = std::env::temp_dir().join(format!(
+        "mcp-studio-aud-a2-01-px-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("t.db");
+    let db = mcp_studio_storage::db::Db::open(&db_path).unwrap();
+    mcp_studio_storage::db::migrate(&db, &db_path, &dir.join("b"), 1).unwrap();
+    let rt = ToolRuntime::new(db, 60_000);
+    let cfg = Config::default();
+    let logger = Arc::new(Logger::new(crate::config::Level::Error));
+    let state = http::build_state(&cfg, &dir.to_string_lossy(), rt, Some("tok-1"), logger);
+
+    let px_id = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        let px = mcp_studio_storage::proxy_hub::create_proxy(
+            db.conn(),
+            &mcp_studio_storage::proxy_hub::NewProxyInstance {
+                slug: Some("aud-a2-01-px".into()),
+                title: "AUD-A2-01 Proxy".into(),
+                description: String::new(),
+                host: "127.0.0.1".into(),
+                preferred_port: None,
+                target_url: "https://example.com/mcp".into(),
+                transport: "streamable".into(),
+                timeout_ms: 5_000,
+                allow_localhost_target: false,
+                auto_start: false,
+            },
+            1,
+        )
+        .unwrap();
+        db.conn().execute("DROP TABLE proxy_tunnels", []).unwrap();
+        px.id
+    };
+
+    let err = resolve_proxy_context(&state, &px_id).err().unwrap();
+    assert_eq!(err.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(err.code(), "internal_error");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
