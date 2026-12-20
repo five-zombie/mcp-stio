@@ -12,7 +12,7 @@ use serde_json::json;
 
 use super::helpers::{
     Es256SigningMaterial, is_loopback_origin, load_or_create_signing_material,
-    load_or_create_signing_material_for, now_ms,
+    load_or_create_signing_material_for, now_ms, record_oauth_db_error,
 };
 use crate::http::{AppState, SharedState, resource_base};
 use crate::tools::ToolRuntime;
@@ -89,19 +89,28 @@ pub fn resolved_config(
     Ok((cfg, builtin))
 }
 
-pub(super) fn supported_scopes(state: &AppState, workspace_id: &str) -> Vec<String> {
+pub(super) fn supported_scopes(
+    state: &AppState,
+    workspace_id: &str,
+) -> Result<Vec<String>, String> {
     let cfg = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
-        repo::get_oauth_config(conn.conn(), workspace_id)
-            .ok()
-            .flatten()
+        repo::get_oauth_config(conn.conn(), workspace_id).map_err(|e| {
+            record_oauth_db_error(
+                state,
+                "failed to load workspace oauth config for scopes",
+                "workspace_id",
+                workspace_id,
+                e,
+            )
+        })?
     };
     if let Some(c) = cfg
         && !c.scopes.is_empty()
     {
-        return c.scopes;
+        return Ok(c.scopes);
     }
-    default_scopes()
+    Ok(default_scopes())
 }
 
 pub(super) fn default_scopes() -> Vec<String> {
@@ -205,7 +214,16 @@ pub async fn authorization_server_metadata(
             ],
         );
     }
-    let scopes = supported_scopes(&state, &workspace_id);
+    let scopes = match supported_scopes(&state, &workspace_id) {
+        Ok(s) => s,
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": { "code": "server_error", "message": "database error" } })),
+            )
+                .into_response();
+        }
+    };
 
     (
         StatusCode::OK,

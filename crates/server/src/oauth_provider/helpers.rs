@@ -342,6 +342,35 @@ pub(super) fn base64url_or_std_decode(input: &str) -> Result<Vec<u8>, ()> {
 
 // ---------------------------------------------------------------- HTML / Form / Error helpers
 
+/// Distinguish client validation errors (400) from database failures (500) during OAuth authorize (`T-SH.2`).
+pub(super) enum ClientLookupError {
+    Invalid(&'static str),
+    Db,
+}
+
+/// Increment `persist_errors`, log a structured warning, and format an error message for OAuth DB failures (`T-SH.2`).
+pub(super) fn record_oauth_db_error(
+    state: &AppState,
+    msg: &str,
+    owner_key: &'static str,
+    owner_id: &str,
+    err: impl std::fmt::Display,
+) -> String {
+    state
+        .runtime
+        .metrics
+        .persist_errors
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    state.control.logger.warn(
+        msg,
+        &[
+            crate::logging::field(owner_key, owner_id),
+            crate::logging::field("error", &err.to_string()),
+        ],
+    );
+    format!("{msg}: {err}")
+}
+
 pub(super) fn oauth_error(status: StatusCode, code: &str, description: &str) -> Response {
     (
         status,

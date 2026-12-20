@@ -157,7 +157,10 @@ pub async fn register_client(
         );
     }
 
-    let allowed = supported_scopes(&state, &workspace_id);
+    let allowed = match supported_scopes(&state, &workspace_id) {
+        Ok(s) => s,
+        Err(e) => return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", &e),
+    };
     let requested_scopes: Vec<String> = match req.scope.as_deref() {
         Some(raw) if !raw.trim().is_empty() => raw
             .split_whitespace()

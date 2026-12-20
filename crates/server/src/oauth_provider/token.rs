@@ -14,8 +14,8 @@ use serde_json::json;
 use super::helpers::{
     DEFAULT_ACCESS_TOKEN_TTL_SECS, DEFAULT_REFRESH_TOKEN_TTL_MS, base64url_or_std_decode,
     canonicalize_http_uri, load_or_create_signing_material, now_ms, oauth_error,
-    oauth_invalid_client, parse_form_urlencoded, percent_decode, valid_pkce_param,
-    validate_auth_code_redirect_and_pkce, validate_target_resource,
+    oauth_invalid_client, parse_form_urlencoded, percent_decode, record_oauth_db_error,
+    valid_pkce_param, validate_auth_code_redirect_and_pkce, validate_target_resource,
 };
 use super::metadata::workspace_oauth_enabled;
 use crate::http::{AppState, SharedState, resource_base};
@@ -145,9 +145,23 @@ fn authenticate_token_client(
     }
 
     let conn = mcp_studio_core::lock(&state.runtime.db);
-    let dcr = repo::get_dynamic_client(conn.conn(), workspace_id, expected_client_id)
-        .ok()
-        .flatten();
+    let dcr = match repo::get_dynamic_client(conn.conn(), workspace_id, expected_client_id) {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = record_oauth_db_error(
+                state,
+                "failed to load OAuth dynamic client",
+                "workspace_id",
+                workspace_id,
+                e,
+            );
+            return Err(oauth_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                &msg,
+            ));
+        }
+    };
 
     if let Some(client) = dcr {
         match client.token_endpoint_auth_method.as_str() {
@@ -177,16 +191,31 @@ fn authenticate_token_client(
             }
         }
 
-        if !repo::verify_dynamic_client_secret(
+        match repo::verify_dynamic_client_secret(
             conn.conn(),
             workspace_id,
             expected_client_id,
             creds.client_secret.as_deref(),
             &state.runtime.token_pepper,
-        )
-        .unwrap_or(false)
-        {
-            return Err(oauth_invalid_client("client authentication failed"));
+        ) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(oauth_invalid_client("client authentication failed"));
+            }
+            Err(e) => {
+                let msg = record_oauth_db_error(
+                    state,
+                    "failed to verify OAuth dynamic client secret",
+                    "workspace_id",
+                    workspace_id,
+                    e,
+                );
+                return Err(oauth_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    &msg,
+                ));
+            }
         }
         repo::touch_dynamic_client(conn.conn(), workspace_id, expected_client_id, now).map_err(
             |err| {
@@ -560,14 +589,19 @@ fn grant_targets_workspace(saved: Option<&str>, issuer: &str, resource: &str) ->
     })
 }
 
-fn workspace_access_ttl_secs(rt: &ToolRuntime, workspace_id: &str) -> i64 {
+fn workspace_access_ttl_secs(rt: &ToolRuntime, workspace_id: &str) -> Result<i64, String> {
     let conn = mcp_studio_core::lock(&rt.db);
-    repo::get_oauth_config(conn.conn(), workspace_id)
-        .ok()
-        .flatten()
+    let ttl = repo::get_oauth_config(conn.conn(), workspace_id)
+        .map_err(|e| {
+            rt.metrics
+                .persist_errors
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            format!("failed to load workspace OAuth config for token TTL: {e}")
+        })?
         .and_then(|c| c.access_token_ttl_secs)
         .filter(|&s| s >= 60)
-        .unwrap_or(DEFAULT_ACCESS_TOKEN_TTL_SECS)
+        .unwrap_or(DEFAULT_ACCESS_TOKEN_TTL_SECS);
+    Ok(ttl)
 }
 
 #[allow(clippy::too_many_arguments)] // maps directly to RFC 6749 token issuance claims & DB columns
@@ -588,7 +622,19 @@ fn issue_token_pair(
         Err(e) => return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", &e),
     };
 
-    let access_ttl_secs = workspace_access_ttl_secs(&state.runtime, workspace_id);
+    let access_ttl_secs = match workspace_access_ttl_secs(&state.runtime, workspace_id) {
+        Ok(ttl) => ttl,
+        Err(e) => {
+            state.control.logger.warn(
+                "failed to load workspace OAuth config for token TTL",
+                &[
+                    crate::logging::field("workspace_id", workspace_id),
+                    crate::logging::field("error", &e),
+                ],
+            );
+            return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", &e);
+        }
+    };
     let refresh_ttl_ms = (access_ttl_secs.saturating_mul(1000)).max(DEFAULT_REFRESH_TOKEN_TTL_MS);
     let now_secs = now / 1000;
     let exp_secs = now_secs.saturating_add(access_ttl_secs);

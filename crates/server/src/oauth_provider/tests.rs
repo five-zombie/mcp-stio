@@ -1608,3 +1608,49 @@ async fn aud_a2_02_dcr_fails_closed_when_quota_or_prune_query_fails() {
     assert_eq!(px_st, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(px_j["error"], "server_error");
 }
+
+#[tokio::test]
+async fn t_sh_2_oauth_provider_lookups_fail_closed_on_db_errors() {
+    use std::sync::atomic::Ordering;
+
+    // 1. Workspace OAuth: missing `workspace_oauth_config` & `oauth_dynamic_clients`
+    //    must fail closed with 500 server_error and increment `persist_errors`.
+    let (state, ws, user_id) = oauth_test_state();
+    let (_client_id, _code, _verifier) = register_dcr_and_code(&state, &ws, user_id, "none", None);
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        conn.conn()
+            .execute_batch("DROP TABLE workspace_oauth_config; DROP TABLE oauth_dynamic_clients;")
+            .unwrap();
+    }
+    assert!(metadata::supported_scopes(&state, &ws).is_err());
+    assert!(state.runtime.metrics.persist_errors.load(Ordering::Relaxed) >= 1);
+
+    // 2. Proxy OAuth: missing `proxy_oauth_config` & `proxy_oauth_dynamic_clients`
+    //    must fail closed on `proxy_supported_oauth_scopes` and `proxy_protected_resource_metadata`.
+    let (state_px, _ws_px, _uid_px, px_id) =
+        oauth_state_with_config(crate::config::Config::default());
+    let base = crate::proxy_hub::proxy_resource_base(&state_px, &px_id);
+    assert!(
+        crate::proxy_hub::proxy_protected_resource_metadata(&state_px, &px_id, &base, None)
+            .unwrap()
+            .is_some()
+    );
+    {
+        let conn = mcp_studio_core::lock(&state_px.runtime.db);
+        conn.conn()
+            .execute(
+                "UPDATE proxy_instances SET mcp_mode = 'coordinated' WHERE id = ?1",
+                rusqlite::params![&px_id],
+            )
+            .unwrap();
+        conn.conn()
+            .execute_batch("DROP TABLE proxy_oauth_config; DROP TABLE proxy_oauth_dynamic_clients;")
+            .unwrap();
+    }
+    assert!(proxy::proxy_supported_oauth_scopes(&state_px.runtime, &px_id).is_err());
+    assert!(
+        crate::proxy_hub::proxy_protected_resource_metadata(&state_px, &px_id, &base, None)
+            .is_err()
+    );
+}

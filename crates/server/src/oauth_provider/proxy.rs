@@ -100,11 +100,23 @@ pub(super) fn validate_proxy_authorize_client(
     proxy_id: &str,
     client_id: &str,
     redirect_uri: &str,
-) -> Result<String, &'static str> {
+) -> Result<String, ClientLookupError> {
     let conn = mcp_studio_core::lock(&state.runtime.db);
-    if let Ok(Some(dcr)) = proxy_repo::get_dynamic_client(conn.conn(), proxy_id, client_id) {
+    let dcr = proxy_repo::get_dynamic_client(conn.conn(), proxy_id, client_id).map_err(|e| {
+        let _msg = record_oauth_db_error(
+            state,
+            "failed to load proxy OAuth dynamic client",
+            "proxy_id",
+            proxy_id,
+            e,
+        );
+        ClientLookupError::Db
+    })?;
+    if let Some(dcr) = dcr {
         if !dcr.redirect_uris.iter().any(|u| u == redirect_uri) {
-            return Err("redirect_uri is not registered for this client_id");
+            return Err(ClientLookupError::Invalid(
+                "redirect_uri is not registered for this client_id",
+            ));
         }
         let label = if dcr.client_name.trim().is_empty() {
             dcr.client_id
@@ -113,15 +125,29 @@ pub(super) fn validate_proxy_authorize_client(
         };
         return Ok(label);
     }
-    if let Ok(Some(cfg)) = proxy_repo::get_oauth_config(conn.conn(), proxy_id)
+    let cfg = proxy_repo::get_oauth_config(conn.conn(), proxy_id).map_err(|e| {
+        let _msg = record_oauth_db_error(
+            state,
+            "failed to load proxy OAuth config for client validation",
+            "proxy_id",
+            proxy_id,
+            e,
+        );
+        ClientLookupError::Db
+    })?;
+    if let Some(cfg) = cfg
         && cfg.client_id.as_deref() == Some(client_id)
     {
         if !valid_redirect_uri(redirect_uri) {
-            return Err("redirect_uri must use https:// or http:// loopback");
+            return Err(ClientLookupError::Invalid(
+                "redirect_uri must use https:// or http:// loopback",
+            ));
         }
         return Ok(client_id.to_string());
     }
-    Err("unknown client_id for this proxy")
+    Err(ClientLookupError::Invalid(
+        "unknown client_id for this proxy",
+    ))
 }
 
 fn authenticate_proxy_token_client(
@@ -137,9 +163,23 @@ fn authenticate_proxy_token_client(
         return Err(oauth_invalid_client("client_id does not match grant"));
     }
     let conn = mcp_studio_core::lock(&state.runtime.db);
-    let dcr = proxy_repo::get_dynamic_client(conn.conn(), proxy_id, expected_client_id)
-        .ok()
-        .flatten();
+    let dcr = match proxy_repo::get_dynamic_client(conn.conn(), proxy_id, expected_client_id) {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = record_oauth_db_error(
+                state,
+                "failed to load proxy OAuth dynamic client",
+                "proxy_id",
+                proxy_id,
+                e,
+            );
+            return Err(oauth_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                &msg,
+            ));
+        }
+    };
     if let Some(client) = dcr {
         match client.token_endpoint_auth_method.as_str() {
             "client_secret_basic" => {
@@ -165,16 +205,31 @@ fn authenticate_proxy_token_client(
             }
             _ => return Err(oauth_invalid_client("unsupported client auth method")),
         }
-        if !proxy_repo::verify_dynamic_client_secret(
+        match proxy_repo::verify_dynamic_client_secret(
             conn.conn(),
             proxy_id,
             expected_client_id,
             creds.client_secret.as_deref(),
             &state.runtime.token_pepper,
-        )
-        .unwrap_or(false)
-        {
-            return Err(oauth_invalid_client("client authentication failed"));
+        ) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(oauth_invalid_client("client authentication failed"));
+            }
+            Err(e) => {
+                let msg = record_oauth_db_error(
+                    state,
+                    "failed to verify proxy OAuth dynamic client secret",
+                    "proxy_id",
+                    proxy_id,
+                    e,
+                );
+                return Err(oauth_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    &msg,
+                ));
+            }
         }
         proxy_repo::touch_dynamic_client(conn.conn(), proxy_id, expected_client_id, now).map_err(
             |err| {
@@ -189,27 +244,38 @@ fn authenticate_proxy_token_client(
     Ok(())
 }
 
-pub(crate) fn proxy_supported_oauth_scopes(rt: &ToolRuntime, proxy_id: &str) -> Vec<String> {
+pub(crate) fn proxy_supported_oauth_scopes(
+    rt: &ToolRuntime,
+    proxy_id: &str,
+) -> Result<Vec<String>, String> {
     let conn = mcp_studio_core::lock(&rt.db);
     let is_coordinated = proxy_repo::get_proxy(conn.conn(), proxy_id)
-        .ok()
-        .flatten()
+        .map_err(|e| {
+            rt.metrics
+                .persist_errors
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            format!("failed to load proxy instance for OAuth scopes: {e}")
+        })?
         .is_some_and(|p| p.mcp_mode == proxy_repo::MCP_MODE_COORDINATED);
     if !is_coordinated {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let configured = proxy_repo::get_oauth_config(conn.conn(), proxy_id)
-        .ok()
-        .flatten()
+        .map_err(|e| {
+            rt.metrics
+                .persist_errors
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            format!("failed to load proxy OAuth config for scopes: {e}")
+        })?
         .map(|c| c.scopes)
         .unwrap_or_default();
     if !configured.is_empty() {
-        configured
+        Ok(configured)
     } else {
-        proxy_repo::PROXY_AGENT_SUPPORT_SCOPES
+        Ok(proxy_repo::PROXY_AGENT_SUPPORT_SCOPES
             .iter()
             .map(|s| (*s).to_string())
-            .collect()
+            .collect())
     }
 }
 
@@ -225,7 +291,23 @@ pub async fn proxy_authorization_server_metadata(
             .into_response();
     }
     let issuer = crate::proxy_hub::proxy_resource_base(&state, &proxy_id);
-    let scopes_supported = proxy_supported_oauth_scopes(&state.runtime, &proxy_id);
+    let scopes_supported = match proxy_supported_oauth_scopes(&state.runtime, &proxy_id) {
+        Ok(s) => s,
+        Err(e) => {
+            state.control.logger.warn(
+                "failed to load proxy OAuth supported scopes",
+                &[
+                    crate::logging::field("proxy_id", &proxy_id),
+                    crate::logging::field("error", &e),
+                ],
+            );
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": { "code": "server_error", "message": "database error" } })),
+            )
+                .into_response();
+        }
+    };
     if is_loopback_origin(&issuer) {
         state.control.logger.warn(
             "Proxy OAuth metadata advertised with loopback issuer; external clients require an active tunnel",
@@ -522,15 +604,37 @@ pub async fn proxy_authorize_get(
     let client_label =
         match validate_proxy_authorize_client(&state, &proxy_id, client_id, redirect_uri) {
             Ok(v) => v,
-            Err(msg) => return html_error(StatusCode::BAD_REQUEST, "Unauthorized Client", msg),
+            Err(ClientLookupError::Invalid(msg)) => {
+                return html_error(StatusCode::BAD_REQUEST, "Unauthorized Client", msg);
+            }
+            Err(ClientLookupError::Db) => {
+                return html_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Server Error",
+                    "Unable to validate OAuth client.",
+                );
+            }
         };
     let proxy_title = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
-        proxy_repo::get_proxy(conn.conn(), &proxy_id)
-            .ok()
-            .flatten()
-            .map(|p| format!("Proxy: {}", p.title))
-            .unwrap_or_else(|| proxy_id.clone())
+        match proxy_repo::get_proxy(conn.conn(), &proxy_id) {
+            Ok(Some(p)) => format!("Proxy: {}", p.title),
+            Ok(None) => proxy_id.clone(),
+            Err(e) => {
+                record_oauth_db_error(
+                    &state,
+                    "failed to load proxy title for OAuth consent",
+                    "proxy_id",
+                    &proxy_id,
+                    e,
+                );
+                return html_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Server Error",
+                    "Unable to load proxy metadata.",
+                );
+            }
+        }
     };
     let base = crate::proxy_hub::proxy_resource_base(&state, &proxy_id);
     let resource = match q.resource.as_deref() {
@@ -544,16 +648,30 @@ pub async fn proxy_authorize_get(
     let now = now_ms();
     let remembered = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
-        repo::find_remembered_consent(
+        match repo::find_remembered_consent(
             conn.conn(),
             "proxy",
             &proxy_id,
             client_id,
             redirect_uri,
             &resource,
-        )
-        .ok()
-        .flatten()
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                record_oauth_db_error(
+                    &state,
+                    "failed to load remembered proxy OAuth consent",
+                    "proxy_id",
+                    &proxy_id,
+                    e,
+                );
+                return html_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Server Error",
+                    "Unable to load OAuth consent state.",
+                );
+            }
+        }
     };
     if let Some(rem) = remembered {
         let code = accounts::new_token();
@@ -965,14 +1083,19 @@ pub async fn proxy_token_endpoint(
     }
 }
 
-fn proxy_access_ttl_secs(rt: &ToolRuntime, proxy_id: &str) -> i64 {
+fn proxy_access_ttl_secs(rt: &ToolRuntime, proxy_id: &str) -> Result<i64, String> {
     let conn = mcp_studio_core::lock(&rt.db);
-    proxy_repo::get_oauth_config(conn.conn(), proxy_id)
-        .ok()
-        .flatten()
+    let ttl = proxy_repo::get_oauth_config(conn.conn(), proxy_id)
+        .map_err(|e| {
+            rt.metrics
+                .persist_errors
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            format!("failed to load proxy OAuth config for token TTL: {e}")
+        })?
         .and_then(|c| c.access_token_ttl_secs)
         .filter(|&s| s >= 60)
-        .unwrap_or(DEFAULT_ACCESS_TOKEN_TTL_SECS)
+        .unwrap_or(DEFAULT_ACCESS_TOKEN_TTL_SECS);
+    Ok(ttl)
 }
 
 #[allow(clippy::too_many_arguments)] // maps directly to RFC 6749 proxy token issuance claims & DB columns
@@ -996,7 +1119,19 @@ fn issue_proxy_token_pair(
         Ok(m) => m,
         Err(e) => return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", &e),
     };
-    let access_ttl_secs = proxy_access_ttl_secs(&state.runtime, proxy_id);
+    let access_ttl_secs = match proxy_access_ttl_secs(&state.runtime, proxy_id) {
+        Ok(ttl) => ttl,
+        Err(e) => {
+            state.control.logger.warn(
+                "failed to load proxy OAuth config for token TTL",
+                &[
+                    crate::logging::field("proxy_id", proxy_id),
+                    crate::logging::field("error", &e),
+                ],
+            );
+            return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", &e);
+        }
+    };
     let refresh_ttl_ms = (access_ttl_secs.saturating_mul(1000)).max(DEFAULT_REFRESH_TOKEN_TTL_MS);
     let now_secs = now / 1000;
     let exp_secs = now_secs.saturating_add(access_ttl_secs);
@@ -1006,7 +1141,19 @@ fn issue_proxy_token_pair(
     } else {
         json!([issuer, audience])
     };
-    let issued_scopes = proxy_supported_oauth_scopes(&state.runtime, proxy_id);
+    let issued_scopes = match proxy_supported_oauth_scopes(&state.runtime, proxy_id) {
+        Ok(s) => s,
+        Err(e) => {
+            state.control.logger.warn(
+                "failed to load proxy OAuth supported scopes for token issuance",
+                &[
+                    crate::logging::field("proxy_id", proxy_id),
+                    crate::logging::field("error", &e),
+                ],
+            );
+            return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", &e);
+        }
+    };
     let mut claims = json!({
         "iss": issuer,
         "sub": format!("user:{user_id}:{client_id}"),

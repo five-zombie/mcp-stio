@@ -870,13 +870,12 @@ pub fn proxy_protected_resource_metadata(
     proxy_id: &str,
     resource_base: &str,
     path_suffix: Option<&str>,
-) -> Option<Value> {
+) -> Result<Option<Value>, String> {
     if !crate::oauth_provider::proxy_oauth_enabled(state, proxy_id) {
-        return None;
+        return Ok(None);
     }
     let (cfg, _) =
-        crate::oauth_provider::proxy_resolved_config(&state.runtime, proxy_id, resource_base)
-            .ok()?;
+        crate::oauth_provider::proxy_resolved_config(&state.runtime, proxy_id, resource_base)?;
     let base_clean = resource_base.trim_end_matches('/');
     let resource = match path_suffix.filter(|s| !s.is_empty() && *s != "/") {
         Some(suf) => format!("{base_clean}/{suf}", suf = suf.trim_start_matches('/')),
@@ -887,13 +886,13 @@ pub fn proxy_protected_resource_metadata(
             .unwrap_or_else(|| base_clean.to_string()),
     };
     let scopes_supported =
-        crate::oauth_provider::proxy_supported_oauth_scopes(&state.runtime, proxy_id);
-    Some(json!({
+        crate::oauth_provider::proxy_supported_oauth_scopes(&state.runtime, proxy_id)?;
+    Ok(Some(json!({
         "resource": resource,
         "authorization_servers": [cfg.issuer],
         "scopes_supported": scopes_supported,
         "bearer_methods_supported": ["header"],
-    }))
+    })))
 }
 
 // ---------------------------------------------------------------- CORS & Edge Auth (T-25.3)
@@ -1745,12 +1744,26 @@ async fn handle_proxy_request(
             let suffix = path.strip_prefix("/.well-known/oauth-protected-resource");
             let base = proxy_resource_base(&state, &proxy_id);
             let resp = match proxy_protected_resource_metadata(&state, &proxy_id, &base, suffix) {
-                Some(v) => (StatusCode::OK, Json(v)).into_response(),
-                None => (
+                Ok(Some(v)) => (StatusCode::OK, Json(v)).into_response(),
+                Ok(None) => (
                     StatusCode::NOT_FOUND,
                     Json(json!({ "error": { "code": "not_found", "message": "proxy OAuth is not configured" } })),
                 )
                     .into_response(),
+                Err(e) => {
+                    state.control.logger.warn(
+                        "failed to load proxy protected resource metadata",
+                        &[
+                            crate::logging::field("proxy_id", &proxy_id),
+                            crate::logging::field("error", &e),
+                        ],
+                    );
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "error": { "code": "server_error", "message": "database error" } })),
+                    )
+                        .into_response()
+                }
             };
             return apply_cors_headers(resp, &cors_decision.headers);
         }

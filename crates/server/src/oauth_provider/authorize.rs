@@ -9,9 +9,9 @@ use serde_json::{Value, json};
 
 use super::dcr::valid_redirect_uri;
 use super::helpers::{
-    AUTH_CODE_TTL_MS, callback_url, consent_redirect_response, html_error,
-    missing_dashboard_origin_response, now_ms, resolve_dashboard_origin, valid_pkce_param,
-    validate_target_resource,
+    AUTH_CODE_TTL_MS, ClientLookupError, callback_url, consent_redirect_response, html_error,
+    missing_dashboard_origin_response, now_ms, record_oauth_db_error, resolve_dashboard_origin,
+    valid_pkce_param, validate_target_resource,
 };
 use super::metadata::{supported_scopes, workspace_oauth_enabled};
 use super::proxy::{
@@ -42,11 +42,23 @@ fn validate_authorize_client(
     workspace_id: &str,
     client_id: &str,
     redirect_uri: &str,
-) -> Result<(String, Vec<String>), &'static str> {
+) -> Result<(String, Vec<String>), ClientLookupError> {
     let conn = mcp_studio_core::lock(&state.runtime.db);
-    if let Ok(Some(dcr)) = repo::get_dynamic_client(conn.conn(), workspace_id, client_id) {
+    let dcr = repo::get_dynamic_client(conn.conn(), workspace_id, client_id).map_err(|e| {
+        let _msg = record_oauth_db_error(
+            state,
+            "failed to load OAuth dynamic client",
+            "workspace_id",
+            workspace_id,
+            e,
+        );
+        ClientLookupError::Db
+    })?;
+    if let Some(dcr) = dcr {
         if !dcr.redirect_uris.iter().any(|u| u == redirect_uri) {
-            return Err("redirect_uri is not registered for this client_id");
+            return Err(ClientLookupError::Invalid(
+                "redirect_uri is not registered for this client_id",
+            ));
         }
         let label = if dcr.client_name.trim().is_empty() {
             dcr.client_id
@@ -56,16 +68,30 @@ fn validate_authorize_client(
         return Ok((label, dcr.scopes));
     }
 
-    if let Ok(Some(cfg)) = repo::get_oauth_config(conn.conn(), workspace_id)
+    let cfg = repo::get_oauth_config(conn.conn(), workspace_id).map_err(|e| {
+        let _msg = record_oauth_db_error(
+            state,
+            "failed to load workspace OAuth config for client validation",
+            "workspace_id",
+            workspace_id,
+            e,
+        );
+        ClientLookupError::Db
+    })?;
+    if let Some(cfg) = cfg
         && cfg.client_id.as_deref() == Some(client_id)
     {
         if !valid_redirect_uri(redirect_uri) {
-            return Err("redirect_uri must use https:// or http:// loopback");
+            return Err(ClientLookupError::Invalid(
+                "redirect_uri must use https:// or http:// loopback",
+            ));
         }
         return Ok((client_id.to_string(), cfg.scopes));
     }
 
-    Err("unknown client_id for this workspace")
+    Err(ClientLookupError::Invalid(
+        "unknown client_id for this workspace",
+    ))
 }
 
 pub struct PendingConsent {
@@ -151,20 +177,51 @@ pub async fn authorize_get(
     let (client_label, client_scopes) =
         match validate_authorize_client(&state, &workspace_id, client_id, redirect_uri) {
             Ok(v) => v,
-            Err(msg) => return html_error(StatusCode::BAD_REQUEST, "Unauthorized Client", msg),
+            Err(ClientLookupError::Invalid(msg)) => {
+                return html_error(StatusCode::BAD_REQUEST, "Unauthorized Client", msg);
+            }
+            Err(ClientLookupError::Db) => {
+                return html_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Server Error",
+                    "Unable to validate OAuth client.",
+                );
+            }
         };
 
     let ws_title = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
-        mcp_studio_storage::workspaces::get(conn.conn(), &workspace_id)
-            .ok()
-            .flatten()
-            .map(|w| w.title)
-            .unwrap_or_else(|| workspace_id.clone())
+        match mcp_studio_storage::workspaces::get(conn.conn(), &workspace_id) {
+            Ok(Some(w)) => w.title,
+            Ok(None) => workspace_id.clone(),
+            Err(e) => {
+                record_oauth_db_error(
+                    &state,
+                    "failed to load workspace title for OAuth consent",
+                    "workspace_id",
+                    &workspace_id,
+                    e,
+                );
+                return html_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Server Error",
+                    "Unable to load workspace metadata.",
+                );
+            }
+        }
     };
 
     let allowed = if client_scopes.is_empty() {
-        supported_scopes(&state, &workspace_id)
+        match supported_scopes(&state, &workspace_id) {
+            Ok(s) => s,
+            Err(_) => {
+                return html_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Server Error",
+                    "Unable to load OAuth configuration.",
+                );
+            }
+        }
     } else {
         client_scopes
     };
@@ -199,16 +256,30 @@ pub async fn authorize_get(
     let now = now_ms();
     let remembered = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
-        repo::find_remembered_consent(
+        match repo::find_remembered_consent(
             conn.conn(),
             "workspace",
             &workspace_id,
             client_id,
             redirect_uri,
             &resource,
-        )
-        .ok()
-        .flatten()
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                record_oauth_db_error(
+                    &state,
+                    "failed to load remembered workspace OAuth consent",
+                    "workspace_id",
+                    &workspace_id,
+                    e,
+                );
+                return html_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Server Error",
+                    "Unable to load OAuth consent state.",
+                );
+            }
+        }
     };
     if let Some(rem) = remembered
         && scopes.iter().all(|s| rem.scopes.contains(s))
@@ -368,7 +439,14 @@ pub async fn decide_consent(
             return Err(expired_consent());
         }
         validate_proxy_authorize_client(&state, &p.workspace_id, &p.client_id, &p.redirect_uri)
-            .map_err(|_| expired_consent())?;
+            .map_err(|e| match e {
+                ClientLookupError::Invalid(_) => expired_consent(),
+                ClientLookupError::Db => ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    "database error",
+                ),
+            })?;
         if matches!(decision.action, ConsentAction::Deny) {
             let url = callback_url(
                 &p.redirect_uri,
@@ -469,8 +547,16 @@ pub async fn decide_consent(
         }
     }
     let (_, client_scopes) =
-        validate_authorize_client(&state, &p.workspace_id, &p.client_id, &p.redirect_uri)
-            .map_err(|_| expired_consent())?;
+        validate_authorize_client(&state, &p.workspace_id, &p.client_id, &p.redirect_uri).map_err(
+            |e| match e {
+                ClientLookupError::Invalid(_) => expired_consent(),
+                ClientLookupError::Db => ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    "database error",
+                ),
+            },
+        )?;
     if matches!(decision.action, ConsentAction::Deny) {
         state.control.logger.info(
             "oauth consent denied",
@@ -485,7 +571,13 @@ pub async fn decide_consent(
         );
         return Ok(Json(json!({"data": {"redirect_uri": url}})));
     }
-    let current_scopes = supported_scopes(&state, &p.workspace_id);
+    let current_scopes = supported_scopes(&state, &p.workspace_id).map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "database error",
+        )
+    })?;
     let expected_resource = match resource_base(&state, &p.workspace_id) {
         Ok(base) => format!("{base}/mcp"),
         Err(_) => {
