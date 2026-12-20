@@ -1105,14 +1105,20 @@ impl ToolRuntime {
         &self,
         workspace_id: &str,
         ctx: &mcp_studio_core::policy::PolicyContext<'_>,
-    ) -> mcp_studio_core::policy::PolicyDecision {
+    ) -> Result<mcp_studio_core::policy::PolicyDecision, ToolFailure> {
         let raw = {
             let db = mcp_studio_core::lock(&self.db);
-            mcp_studio_storage::workspaces::get_policy_dsl(db.conn(), workspace_id).unwrap_or_else(
-                |_| mcp_studio_storage::workspaces::DEFAULT_POLICY_DSL_JSON.to_string(),
-            )
+            mcp_studio_storage::workspaces::get_policy_dsl(db.conn(), workspace_id).map_err(
+                |e| {
+                    self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                    ToolFailure::new(
+                        "db_error",
+                        format!("failed to load workspace policy DSL: {e}"),
+                    )
+                },
+            )?
         };
-        match mcp_studio_core::policy::parse_policy_dsl(&raw) {
+        Ok(match mcp_studio_core::policy::parse_policy_dsl(&raw) {
             Ok(ruleset) => ruleset.evaluate(ctx),
             Err(e) => mcp_studio_core::policy::PolicyDecision {
                 allowed: false,
@@ -1120,7 +1126,7 @@ impl ToolRuntime {
                 matched_rule_id: None,
                 reason: format!("stored workspace policy DSL is invalid (fail-closed): {e}"),
             },
-        }
+        })
     }
 
     /// Enforce per-workspace resource and rate-budget quotas before queue admission (F18: T-18.2).
@@ -1128,21 +1134,40 @@ impl ToolRuntime {
         &self,
         workspace_id: &str,
         now_ms: i64,
-    ) -> Result<(), mcp_studio_core::policy::QuotaViolation> {
+    ) -> Result<(), QuotaCheckError> {
         let bucket = mcp_studio_core::policy::utc_bucket_day(now_ms);
         let (cfg, daily_tokens, index_symbols) = {
             let db = mcp_studio_core::lock(&self.db);
-            let cfg = mcp_studio_storage::workspaces::get_quotas(db.conn(), workspace_id)
-                .unwrap_or_default();
+            let cfg = mcp_studio_storage::workspaces::get_quotas(db.conn(), workspace_id).map_err(
+                |e| {
+                    self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                    QuotaCheckError::Db(ToolFailure::new(
+                        "db_error",
+                        format!("failed to load workspace quotas: {e}"),
+                    ))
+                },
+            )?;
             let daily = if cfg.max_daily_tokens > 0 {
                 mcp_studio_storage::workspaces::daily_tokens_used(db.conn(), workspace_id, &bucket)
-                    .unwrap_or(0)
+                    .map_err(|e| {
+                        self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                        QuotaCheckError::Db(ToolFailure::new(
+                            "db_error",
+                            format!("failed to query workspace daily token usage: {e}"),
+                        ))
+                    })?
             } else {
                 0
             };
             let syms = if cfg.max_index_symbols > 0 {
                 mcp_studio_storage::workspaces::workspace_symbol_count(db.conn(), workspace_id)
-                    .unwrap_or(0)
+                    .map_err(|e| {
+                        self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                        QuotaCheckError::Db(ToolFailure::new(
+                            "db_error",
+                            format!("failed to query workspace symbol count: {e}"),
+                        ))
+                    })?
             } else {
                 0
             };
@@ -1169,7 +1194,7 @@ impl ToolRuntime {
                 .or_default()
                 .quota_exceeded += 1;
         }
-        res
+        res.map_err(QuotaCheckError::Exceeded)
     }
 
     /// Record completed tool execution duration and estimated token/cost analytics (F18: T-18.2, T-18.3).
@@ -2952,18 +2977,10 @@ impl ToolRuntime {
                     .get("extend_ms")
                     .and_then(|v| v.as_i64())
                     .unwrap_or(domain::MAX_CLAIM_EXTEND_MS);
-                let is_lead = match session_id {
-                    Some(sid) if !sid.trim().is_empty() => {
-                        mcp_studio_storage::mcp_sessions::has_ticket_create_delegate(
-                            conn,
-                            workspace_id,
-                            sid,
-                            now,
-                        )
-                        .unwrap_or(false)
-                    }
-                    _ => false,
-                };
+                let is_lead = can_ticket_create_conn(conn, workspace_id, session_id, now)
+                    .inspect_err(|_| {
+                        self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                    })?;
                 let t = repo::extend_ticket_claim(
                     conn,
                     workspace_id,
@@ -4749,6 +4766,63 @@ pub fn requires_lsp_exec_delegation(tool: &str, symbol_source_mode: Option<&str>
         )
 }
 
+/// Outcome error for [`ToolRuntime::check_workspace_quota`], distinguishing quota exhaustion from DB failure (`T-SH.4`).
+#[derive(Debug)]
+pub enum QuotaCheckError {
+    Exceeded(mcp_studio_core::policy::QuotaViolation),
+    Db(ToolFailure),
+}
+
+pub(crate) fn can_knowledge_write_conn(
+    conn: &rusqlite::Connection,
+    workspace_id: &str,
+    session_id: Option<&str>,
+    now: i64,
+) -> Result<bool, ToolFailure> {
+    match session_id {
+        Some(sid) if !sid.trim().is_empty() => {
+            mcp_studio_storage::mcp_sessions::has_knowledge_write_delegate(
+                conn,
+                workspace_id,
+                sid.trim(),
+                now,
+            )
+            .map_err(|e| {
+                ToolFailure::new(
+                    "db_error",
+                    format!("failed to check knowledge.write delegation: {e}"),
+                )
+            })
+        }
+        _ => Ok(false),
+    }
+}
+
+pub(crate) fn can_ticket_create_conn(
+    conn: &rusqlite::Connection,
+    workspace_id: &str,
+    session_id: Option<&str>,
+    now: i64,
+) -> Result<bool, ToolFailure> {
+    match session_id {
+        Some(sid) if !sid.trim().is_empty() => {
+            mcp_studio_storage::mcp_sessions::has_ticket_create_delegate(
+                conn,
+                workspace_id,
+                sid.trim(),
+                now,
+            )
+            .map_err(|e| {
+                ToolFailure::new(
+                    "db_error",
+                    format!("failed to check ticket.create delegation: {e}"),
+                )
+            })
+        }
+        _ => Ok(false),
+    }
+}
+
 pub(crate) fn can_exec_lsp_conn(
     conn: &rusqlite::Connection,
     workspace_id: &str,
@@ -4843,6 +4917,32 @@ impl ToolRuntime {
         Ok(())
     }
 
+    pub(super) fn require_knowledge_write_delegation(
+        &self,
+        workspace_id: &str,
+        session_id: Option<&str>,
+        now: i64,
+    ) -> Result<(), ToolFailure> {
+        let delegated = match session_id {
+            Some(sid) if !sid.trim().is_empty() => {
+                let conn = mcp_studio_core::lock(&self.db);
+                can_knowledge_write_conn(conn.conn(), workspace_id, Some(sid), now).inspect_err(
+                    |_| {
+                        self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                    },
+                )?
+            }
+            _ => false,
+        };
+        if !delegated {
+            return Err(ToolFailure::new(
+                "knowledge_write_not_delegated",
+                "session does not have knowledge.write delegation; grant it from the workspace Connected Sessions panel in the dashboard",
+            ));
+        }
+        Ok(())
+    }
+
     fn require_ticket_create_delegation(
         &self,
         workspace_id: &str,
@@ -4850,17 +4950,15 @@ impl ToolRuntime {
         now: i64,
     ) -> Result<(), ToolFailure> {
         let delegated = match session_id {
-            Some(sid) => {
+            Some(sid) if !sid.trim().is_empty() => {
                 let conn = mcp_studio_core::lock(&self.db);
-                mcp_studio_storage::mcp_sessions::has_ticket_create_delegate(
-                    conn.conn(),
-                    workspace_id,
-                    sid,
-                    now,
-                )
-                .unwrap_or(false)
+                can_ticket_create_conn(conn.conn(), workspace_id, Some(sid), now).inspect_err(
+                    |_| {
+                        self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                    },
+                )?
             }
-            None => false,
+            _ => false,
         };
         if !delegated {
             return Err(ToolFailure::new(
@@ -4906,15 +5004,11 @@ impl ToolRuntime {
 
         let is_lead = {
             let conn = mcp_studio_core::lock(&self.db);
-            session_id.is_some_and(|sid| {
-                mcp_studio_storage::mcp_sessions::has_ticket_create_delegate(
-                    conn.conn(),
-                    workspace_id,
-                    sid,
-                    now,
-                )
-                .unwrap_or(false)
-            })
+            can_ticket_create_conn(conn.conn(), workspace_id, session_id, now).inspect_err(
+                |_| {
+                    self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                },
+            )?
         };
 
         // Compute combined virtual-buffer + SQLite tree stamp before locking `self.db` (`T-32.2`).
@@ -5408,15 +5502,21 @@ pub fn pending_notices_for_workspace_with_session(
     let mut out: Vec<Value> = {
         let conn = mcp_studio_core::lock(&rt.db);
         let now = now_ms();
-        let is_lead = match session_id {
-            Some(sid) => mcp_studio_storage::mcp_sessions::has_ticket_create_delegate(
-                conn.conn(),
-                workspace_id,
-                sid,
-                now,
-            )
-            .unwrap_or(false),
-            None => false,
+        let is_lead = match can_ticket_create_conn(conn.conn(), workspace_id, session_id, now) {
+            Ok(v) => v,
+            Err(e) => {
+                rt.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                eprintln!(
+                    "{}",
+                    json!({
+                        "level": "warn",
+                        "msg": "failed to check ticket.create delegation for pending notices",
+                        "workspace_id": workspace_id,
+                        "error": e.message,
+                    })
+                );
+                false
+            }
         };
         let owned: Vec<String> = repo::list_tickets(conn.conn(), workspace_id, None)
             .unwrap_or_default()

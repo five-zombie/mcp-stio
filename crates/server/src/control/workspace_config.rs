@@ -298,7 +298,22 @@ pub(super) async fn ws_policy_get(
         let conn = mcp_studio_core::lock(&state.runtime.db);
         ws_repo::get_policy_dsl(conn.conn(), &id).map_err(|e| map_ws_err(&state, &e))?
     };
-    let policy = mcp_studio_core::policy::parse_policy_dsl(&raw).unwrap_or_default();
+    let policy = mcp_studio_core::policy::parse_policy_dsl(&raw).map_err(|e| {
+        state
+            .runtime
+            .metrics
+            .persist_errors
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        state.control.logger.error(
+            "stored workspace policy DSL is invalid",
+            &[field("workspace_id", &id), field("error", &e.to_string())],
+        );
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "invalid_stored_policy",
+            policy_dsl_err_msg(&e),
+        )
+    })?;
     Ok(Json(json!({ "data": { "policy": policy } })).into_response())
 }
 

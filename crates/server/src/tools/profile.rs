@@ -291,13 +291,12 @@ impl ToolRuntime {
                 let delegated = match session_id {
                     Some(sid) => {
                         let conn = mcp_studio_core::lock(&self.db);
-                        mcp_studio_storage::mcp_sessions::has_knowledge_write_delegate(
-                            conn.conn(),
-                            workspace_id,
-                            sid,
-                            now,
-                        )
-                        .unwrap_or(false)
+                        super::can_knowledge_write_conn(conn.conn(), workspace_id, Some(sid), now)
+                            .inspect_err(|_| {
+                            self.metrics
+                                .persist_errors
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        })?
                     }
                     None => true,
                 };

@@ -365,7 +365,25 @@ pub(super) fn resolve_workspace_context(
         .filter(|h| !h.is_empty());
 
     let allows_public_auth =
-        mcp_studio_storage::auth::workspace_allows_public_auth(db.conn(), &ws.id).unwrap_or(false);
+        mcp_studio_storage::auth::workspace_allows_public_auth(db.conn(), &ws.id).map_err(|e| {
+            state
+                .runtime
+                .metrics
+                .persist_errors
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            state.control.logger.warn(
+                "failed to check workspace public auth allowance",
+                &[
+                    crate::logging::field("workspace_id", &ws.id),
+                    crate::logging::field("error", &e.to_string()),
+                ],
+            );
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "database error",
+            )
+        })?;
 
     let cfg = tunnels::get_cf_remote_config(db.conn(), CF_REMOTE_OWNER_WORKSPACE, &ws.id)
         .map_err(map_storage_err)?
@@ -504,7 +522,25 @@ pub(super) fn resolve_proxy_context(
         .filter(|t| valid_cf_identifier(t));
 
     let allows_public_auth =
-        proxy_repo::proxy_allows_public_tunnel(db.conn(), &px).unwrap_or(false);
+        proxy_repo::proxy_allows_public_tunnel(db.conn(), &px).map_err(|e| {
+            state
+                .runtime
+                .metrics
+                .persist_errors
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            state.control.logger.warn(
+                "failed to check proxy public tunnel allowance",
+                &[
+                    crate::logging::field("proxy_id", &px.id),
+                    crate::logging::field("error", &e.to_string()),
+                ],
+            );
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "database error",
+            )
+        })?;
 
     let cfg = tunnels::get_cf_remote_config(db.conn(), CF_REMOTE_OWNER_PROXY, &px.id)
         .map_err(map_storage_err)?

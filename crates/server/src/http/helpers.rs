@@ -548,6 +548,94 @@ pub(super) fn check_lsp_exec_gate(
     Ok(())
 }
 
+pub(super) fn check_knowledge_write_gate(
+    state: &AppState,
+    workspace_id: &str,
+    tool_name: &str,
+    session_id: &str,
+    now: i64,
+) -> Result<(), AuthDenied> {
+    let delegated = if session_id.trim().is_empty() {
+        false
+    } else {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        match crate::tools::can_knowledge_write_conn(
+            conn.conn(),
+            workspace_id,
+            Some(session_id),
+            now,
+        ) {
+            Ok(v) => v,
+            Err(tf) => {
+                state
+                    .runtime
+                    .metrics
+                    .persist_errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                state.control.logger.warn(
+                    "failed to check knowledge.write delegation",
+                    &[
+                        crate::logging::field("workspace_id", workspace_id),
+                        crate::logging::field("tool", tool_name),
+                        crate::logging::field("error", &tf.message),
+                    ],
+                );
+                return Err(AuthDenied::new(500, "db_error", tf.message));
+            }
+        }
+    };
+    if !delegated {
+        return Err(AuthDenied::new(
+            403,
+            "knowledge_write_not_delegated",
+            "session does not have knowledge.write delegation; grant it from the workspace Connected Sessions panel in the dashboard",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn check_ticket_create_gate(
+    state: &AppState,
+    workspace_id: &str,
+    tool_name: &str,
+    session_id: &str,
+    now: i64,
+) -> Result<(), AuthDenied> {
+    let delegated = if session_id.trim().is_empty() {
+        false
+    } else {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        match crate::tools::can_ticket_create_conn(conn.conn(), workspace_id, Some(session_id), now)
+        {
+            Ok(v) => v,
+            Err(tf) => {
+                state
+                    .runtime
+                    .metrics
+                    .persist_errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                state.control.logger.warn(
+                    "failed to check ticket.create delegation",
+                    &[
+                        crate::logging::field("workspace_id", workspace_id),
+                        crate::logging::field("tool", tool_name),
+                        crate::logging::field("error", &tf.message),
+                    ],
+                );
+                return Err(AuthDenied::new(500, "db_error", tf.message));
+            }
+        }
+    };
+    if !delegated {
+        return Err(AuthDenied::new(
+            403,
+            "ticket_create_not_delegated",
+            "session does not have ticket.create delegation (required for ticket.create/delete/freeze and plan.create/update/promote); grant it from the workspace Connected Sessions panel in the dashboard",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn check_batch_steps_auth(
     state: &AppState,
     principal: &auth::Principal,
@@ -599,9 +687,23 @@ pub(super) fn check_batch_steps_auth(
                 branch: effective_branch.as_deref(),
                 now_ms: now,
             };
-            let decision = state
+            let decision = match state
                 .runtime
-                .evaluate_policy_dsl(&principal.workspace_id, &pctx);
+                .evaluate_policy_dsl(&principal.workspace_id, &pctx)
+            {
+                Ok(d) => d,
+                Err(tf) => {
+                    state.control.logger.warn(
+                        "failed to evaluate workspace policy DSL for batch step",
+                        &[
+                            crate::logging::field("workspace_id", &principal.workspace_id),
+                            crate::logging::field("tool", step_name),
+                            crate::logging::field("error", &tf.message),
+                        ],
+                    );
+                    return Err(AuthDenied::new(500, "db_error", tf.message));
+                }
+            };
             if !decision.allowed {
                 return Err(AuthDenied {
                     status: 403,
@@ -619,48 +721,22 @@ pub(super) fn check_batch_steps_auth(
                 | "memory.delete"
                 | "memory.onboarding"
         ) {
-            let delegated = if effective_session_id.is_empty() {
-                false
-            } else {
-                let conn = mcp_studio_core::lock(&state.runtime.db);
-                mcp_studio_storage::mcp_sessions::has_knowledge_write_delegate(
-                    conn.conn(),
-                    &principal.workspace_id,
-                    effective_session_id,
-                    now,
-                )
-                .unwrap_or(false)
-            };
-            if !delegated {
-                return Err(AuthDenied {
-                    status: 403,
-                    code: "knowledge_write_not_delegated",
-                    message: "session does not have knowledge.write delegation; grant it from the workspace Connected Sessions panel in the dashboard".into(),
-                    challenge: None,
-                });
-            }
+            check_knowledge_write_gate(
+                state,
+                &principal.workspace_id,
+                step_name,
+                effective_session_id,
+                now,
+            )?;
         }
         if crate::tools::requires_ticket_create_delegation(step_name) {
-            let delegated = if effective_session_id.is_empty() {
-                false
-            } else {
-                let conn = mcp_studio_core::lock(&state.runtime.db);
-                mcp_studio_storage::mcp_sessions::has_ticket_create_delegate(
-                    conn.conn(),
-                    &principal.workspace_id,
-                    effective_session_id,
-                    now,
-                )
-                .unwrap_or(false)
-            };
-            if !delegated {
-                return Err(AuthDenied {
-                    status: 403,
-                    code: "ticket_create_not_delegated",
-                    message: "session does not have ticket.create delegation (required for ticket.create/delete/freeze and plan.create/update/promote); grant it from the workspace Connected Sessions panel in the dashboard".into(),
-                    challenge: None,
-                });
-            }
+            check_ticket_create_gate(
+                state,
+                &principal.workspace_id,
+                step_name,
+                effective_session_id,
+                now,
+            )?;
         }
         check_lsp_exec_gate(
             state,

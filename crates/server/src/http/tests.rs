@@ -6337,3 +6337,190 @@ async fn t_sh_3_http_session_cors_and_health_fail_closed_on_db_errors() {
         7
     );
 }
+
+#[tokio::test]
+async fn t_sh_4_http_policy_quota_and_delegation_gates_fail_closed_on_db_errors() {
+    use std::sync::atomic::Ordering;
+
+    // 1. Direct `POST /mcp` (`tools/call`) fails closed with 500 / db_error specifically at
+    //    `evaluate_policy_dsl` when `policy_dsl_json` is unavailable while CORS/header lookups still succeed.
+    let (state, token) = bearer_state(&[
+        "tools:read",
+        "tickets:read",
+        "tickets:write",
+        "knowledges:write",
+    ]);
+    let ws_id = auth::default_workspace().to_string();
+    let sid = "00000000-0000-4000-8000-000000000044";
+    seed_test_session(&state, sid);
+    let app = mcp_router(state.max_body).with_state(state.clone());
+
+    let call_status = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "workflow.status",
+            "arguments": { "session_id": sid }
+        }
+    });
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        conn.conn()
+            .execute(
+                "ALTER TABLE workspace_http_policy DROP COLUMN policy_dsl_json",
+                [],
+            )
+            .unwrap();
+    }
+    let pol_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .header("host", HOST)
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::from(call_status.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pol_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let pol_j = json_body(pol_resp).await;
+    assert_eq!(pol_j["error"]["code"], -32603);
+    assert_eq!(pol_j["error"]["data"]["code"], "db_error");
+    assert!(
+        pol_j["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("failed to load workspace policy DSL"),
+        "expected evaluate_policy_dsl failure, got: {pol_j}"
+    );
+    assert_eq!(
+        state.runtime.metrics.persist_errors.load(Ordering::Relaxed),
+        1
+    );
+
+    let batch_pol_principal = auth::Principal {
+        workspace_id: ws_id.clone(),
+        subject: "test-sh4-pol".into(),
+        scopes: vec!["tools:read".into(), "tickets:read".into()],
+        kind: auth::PrincipalKind::Bearer,
+        single_session: false,
+        client_id: None,
+    };
+    let batch_pol_args = serde_json::json!({
+        "steps": [{ "name": "workflow.status", "arguments": {} }]
+    });
+    let batch_pol_err = check_batch_steps_auth(
+        &state,
+        &batch_pol_principal,
+        "agent-sh4",
+        sid,
+        now_ms(),
+        Some(&batch_pol_args),
+    )
+    .unwrap_err();
+    assert_eq!(batch_pol_err.status, 500);
+    assert_eq!(batch_pol_err.code, "db_error");
+    assert!(
+        batch_pol_err
+            .message
+            .contains("failed to load workspace policy DSL")
+    );
+    assert_eq!(
+        state.runtime.metrics.persist_errors.load(Ordering::Relaxed),
+        2
+    );
+
+    // 2. Direct `POST /mcp` (`tools/call`) fails closed with 500 / db_error when
+    //    `workspace_quotas` is missing (`check_workspace_quota`).
+    let (q_state, q_token) = bearer_state(&["tools:read", "tickets:read"]);
+    seed_test_session(&q_state, sid);
+    {
+        let conn = mcp_studio_core::lock(&q_state.runtime.db);
+        conn.conn()
+            .execute("DROP TABLE workspace_quotas", [])
+            .unwrap();
+    }
+    let q_app = mcp_router(q_state.max_body).with_state(q_state.clone());
+    let q_resp = q_app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .header("host", HOST)
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {q_token}"))
+                .body(Body::from(call_status.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(q_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let q_j = json_body(q_resp).await;
+    assert_eq!(q_j["error"]["code"], -32603);
+    assert_eq!(q_j["error"]["data"]["code"], "db_error");
+    assert_eq!(
+        q_state
+            .runtime
+            .metrics
+            .persist_errors
+            .load(Ordering::Relaxed),
+        1
+    );
+
+    // 3. `check_knowledge_write_gate`, `check_ticket_create_gate`, and `check_batch_steps_auth`
+    //    fail closed with 500 / db_error when `mcp_session_delegations` is missing.
+    let (d_state, _) = bearer_state(&["tools:read", "knowledges:write", "tickets:write"]);
+    seed_test_session(&d_state, sid);
+    {
+        let conn = mcp_studio_core::lock(&d_state.runtime.db);
+        conn.conn()
+            .execute("DROP TABLE mcp_session_delegations", [])
+            .unwrap();
+    }
+    let kw_err =
+        check_knowledge_write_gate(&d_state, &ws_id, "knowledge.write", sid, now_ms()).unwrap_err();
+    assert_eq!(kw_err.status, 500);
+    assert_eq!(kw_err.code, "db_error");
+    let tc_err =
+        check_ticket_create_gate(&d_state, &ws_id, "ticket.create", sid, now_ms()).unwrap_err();
+    assert_eq!(tc_err.status, 500);
+    assert_eq!(tc_err.code, "db_error");
+    let principal = auth::Principal {
+        workspace_id: ws_id.clone(),
+        subject: "test-sh4".into(),
+        scopes: vec![
+            "tools:read".into(),
+            "knowledges:write".into(),
+            "tickets:write".into(),
+        ],
+        kind: auth::PrincipalKind::Bearer,
+        single_session: false,
+        client_id: None,
+    };
+    let batch_kw = serde_json::json!({
+        "steps": [{ "name": "knowledge.write", "arguments": { "path": "x.md", "content": "hi" } }]
+    });
+    let batch_kw_err = check_batch_steps_auth(
+        &d_state,
+        &principal,
+        "agent-sh4",
+        sid,
+        now_ms(),
+        Some(&batch_kw),
+    )
+    .unwrap_err();
+    assert_eq!(batch_kw_err.status, 500);
+    assert_eq!(batch_kw_err.code, "db_error");
+    assert_eq!(
+        d_state
+            .runtime
+            .metrics
+            .persist_errors
+            .load(Ordering::Relaxed),
+        3
+    );
+}

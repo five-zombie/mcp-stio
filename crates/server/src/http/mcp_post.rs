@@ -856,9 +856,26 @@ pub(super) async fn mcp_post_for(
                         branch: effective_branch.as_deref(),
                         now_ms: now,
                     };
-                    let decision = state
+                    let decision = match state
                         .runtime
-                        .evaluate_policy_dsl(&principal.workspace_id, &pctx);
+                        .evaluate_policy_dsl(&principal.workspace_id, &pctx)
+                    {
+                        Ok(d) => d,
+                        Err(tf) => {
+                            log_mcp_route(
+                                &state,
+                                &workspace_id,
+                                "POST",
+                                "/mcp",
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                &format!("policy_dsl_error: {}", tf.message),
+                            );
+                            return apply_response_headers(
+                                auth_denied(AuthDenied::new(500, "db_error", tf.message)),
+                                &response_headers,
+                            );
+                        }
+                    };
                     if !decision.allowed {
                         return apply_response_headers(
                             auth_denied(AuthDenied {
@@ -872,10 +889,27 @@ pub(super) async fn mcp_post_for(
                     }
                 }
                 // Phase 18 (T-18.2): enforce per-workspace resource & rate-budget quotas before queue admission.
-                if let Err(v) = state
+                if let Err(err) = state
                     .runtime
                     .check_workspace_quota(&principal.workspace_id, now)
                 {
+                    let v = match err {
+                        tools::QuotaCheckError::Exceeded(v) => v,
+                        tools::QuotaCheckError::Db(tf) => {
+                            log_mcp_route(
+                                &state,
+                                &workspace_id,
+                                "POST",
+                                "/mcp",
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                &format!("quota_check_error: {}", tf.message),
+                            );
+                            return apply_response_headers(
+                                auth_denied(AuthDenied::new(500, "db_error", tf.message)),
+                                &response_headers,
+                            );
+                        }
+                    };
                     let quota_payload = serde_json::json!({
                         "event": "quota.exceeded",
                         "workspace_id": principal.workspace_id,
@@ -904,56 +938,26 @@ pub(super) async fn mcp_post_for(
                         | "memory.rename"
                         | "memory.delete"
                         | "memory.onboarding"
+                ) && let Err(d) = check_knowledge_write_gate(
+                    &state,
+                    &principal.workspace_id,
+                    name,
+                    pre_auth_session_id,
+                    now,
                 ) {
-                    let delegated = if pre_auth_session_id.is_empty() {
-                        false
-                    } else {
-                        let conn = mcp_studio_core::lock(&state.runtime.db);
-                        mcp_studio_storage::mcp_sessions::has_knowledge_write_delegate(
-                            conn.conn(),
-                            &principal.workspace_id,
-                            pre_auth_session_id,
-                            now,
-                        )
-                        .unwrap_or(false)
-                    };
-                    if !delegated {
-                        return apply_response_headers(
-                            auth_denied(AuthDenied {
-                                status: 403,
-                                code: "knowledge_write_not_delegated",
-                                message: "session does not have knowledge.write delegation; grant it from the workspace Connected Sessions panel in the dashboard".into(),
-                                challenge: None,
-                            }),
-                            &response_headers,
-                        );
-                    }
+                    return apply_response_headers(auth_denied(d), &response_headers);
                 }
                 // Per-session delegation gate for ticket creation/deletion/freeze & plan promotion.
-                if crate::tools::requires_ticket_create_delegation(name) {
-                    let delegated = if pre_auth_session_id.is_empty() {
-                        false
-                    } else {
-                        let conn = mcp_studio_core::lock(&state.runtime.db);
-                        mcp_studio_storage::mcp_sessions::has_ticket_create_delegate(
-                            conn.conn(),
-                            &principal.workspace_id,
-                            pre_auth_session_id,
-                            now,
-                        )
-                        .unwrap_or(false)
-                    };
-                    if !delegated {
-                        return apply_response_headers(
-                            auth_denied(AuthDenied {
-                                status: 403,
-                                code: "ticket_create_not_delegated",
-                                message: "session does not have ticket.create delegation (required for ticket.create/delete/freeze and plan.create/update/promote); grant it from the workspace Connected Sessions panel in the dashboard".into(),
-                                challenge: None,
-                            }),
-                            &response_headers,
-                        );
-                    }
+                if crate::tools::requires_ticket_create_delegation(name)
+                    && let Err(d) = check_ticket_create_gate(
+                        &state,
+                        &principal.workspace_id,
+                        name,
+                        pre_auth_session_id,
+                        now,
+                    )
+                {
+                    return apply_response_headers(auth_denied(d), &response_headers);
                 }
                 // Per-session delegation gate for LSP execution when workspace uses strict `lsp` mode.
                 if let Err(d) = check_lsp_exec_gate(

@@ -3518,3 +3518,41 @@ async fn f31_workspace_client_config_metadata_never_leaks_tokens_and_resolves_ro
     );
     assert_eq!(cfg_j["data"]["auth"]["active_token_count"], 1);
 }
+
+#[tokio::test]
+async fn t_sh_4_ws_policy_get_fails_closed_on_corrupt_stored_policy() {
+    let state = test_state(Some("tok-tsh4-pol"));
+    let app = router(state.clone());
+    let (cookie, _csrf) = setup_operator(&app, "tok-tsh4-pol").await;
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        mcp_studio_storage::workspaces::set_policy_dsl(
+            conn.conn(),
+            ws_id(),
+            "{not-valid-policy-json",
+            now_ms(),
+        )
+        .unwrap();
+    }
+    let res = app
+        .oneshot(req(
+            Method::GET,
+            &format!("/api/v1/workspaces/{}/policy", ws_id()),
+            Some(&cookie),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let (_, j) = cookie_and_json(res).await;
+    assert_eq!(j["error"]["code"], "invalid_stored_policy");
+    assert_eq!(
+        state
+            .runtime
+            .metrics
+            .persist_errors
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+}

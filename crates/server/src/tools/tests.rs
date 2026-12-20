@@ -7968,3 +7968,201 @@ async fn t_sh_1_plan_approval_and_job_cwd_fail_closed_on_db_errors() {
 
     let _ = std::fs::remove_dir_all(&proj);
 }
+
+#[tokio::test]
+async fn t_sh_4_policy_quota_and_delegations_fail_closed_on_db_errors() {
+    let now = 1_796_342_400_000i64;
+    let rt = runtime();
+    let ws_id = DEFAULT_WORKSPACE.to_string();
+    let proj = std::env::temp_dir().join(format!(
+        "mcp-studio-t-sh-4-proj-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&proj).unwrap();
+    let sid = "tsh4-session-1";
+    {
+        let db = mcp_studio_core::lock(&rt.db);
+        mcp_studio_storage::workspaces::update(
+            db.conn(),
+            &ws_id,
+            &mcp_studio_storage::workspaces::WorkspacePatch {
+                project_dir: Some(proj.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+        mcp_studio_storage::workspaces::set_quotas(
+            db.conn(),
+            &ws_id,
+            &mcp_studio_core::policy::WorkspaceQuotaConfig {
+                max_daily_tokens: 1000,
+                max_index_symbols: 1000,
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+        mcp_studio_storage::mcp_sessions::upsert_session(
+            db.conn(),
+            &ws_id,
+            sid,
+            mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID,
+            Some("agent-sh4"),
+            "2025-06-18",
+            3_600_000,
+            now,
+        )
+        .unwrap();
+    }
+
+    let pctx = mcp_studio_core::policy::PolicyContext {
+        agent_id: Some("agent-sh4"),
+        session_source: Some(mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID),
+        tool: "ticket.list",
+        path: None,
+        branch: None,
+        now_ms: now,
+    };
+
+    // Healthy baselines.
+    assert!(rt.evaluate_policy_dsl(&ws_id, &pctx).unwrap().allowed);
+    assert!(rt.check_workspace_quota(&ws_id, now).is_ok());
+
+    // 1. Policy DSL DB error fails closed (`db_error` + `persist_errors++`).
+    {
+        let db = mcp_studio_core::lock(&rt.db);
+        db.conn()
+            .execute("DROP TABLE workspace_http_policy", [])
+            .unwrap();
+    }
+    let pol_err = rt.evaluate_policy_dsl(&ws_id, &pctx).unwrap_err();
+    assert_eq!(pol_err.code, "db_error");
+    assert_eq!(rt.metrics.persist_errors.load(Ordering::Relaxed), 1);
+
+    // 2. Quota DB errors fail closed across `daily_tokens_used`, `workspace_symbol_count`, and `get_quotas`.
+    {
+        let db = mcp_studio_core::lock(&rt.db);
+        db.conn()
+            .execute("DROP TABLE agent_token_usage", [])
+            .unwrap();
+    }
+    assert!(matches!(
+        rt.check_workspace_quota(&ws_id, now).unwrap_err(),
+        QuotaCheckError::Db(ref tf) if tf.code == "db_error"
+    ));
+    assert_eq!(rt.metrics.persist_errors.load(Ordering::Relaxed), 2);
+    {
+        let db = mcp_studio_core::lock(&rt.db);
+        db.conn()
+            .execute("DROP TABLE workspace_symbols", [])
+            .unwrap();
+        db.conn()
+            .execute("UPDATE workspace_quotas SET max_daily_tokens = 0", [])
+            .unwrap();
+    }
+    assert!(matches!(
+        rt.check_workspace_quota(&ws_id, now).unwrap_err(),
+        QuotaCheckError::Db(ref tf) if tf.code == "db_error"
+    ));
+    assert_eq!(rt.metrics.persist_errors.load(Ordering::Relaxed), 3);
+    {
+        let db = mcp_studio_core::lock(&rt.db);
+        db.conn()
+            .execute("DROP TABLE workspace_quotas", [])
+            .unwrap();
+    }
+    assert!(matches!(
+        rt.check_workspace_quota(&ws_id, now).unwrap_err(),
+        QuotaCheckError::Db(ref tf) if tf.code == "db_error"
+    ));
+    assert_eq!(rt.metrics.persist_errors.load(Ordering::Relaxed), 4);
+
+    // 3. `knowledge.write` and `ticket.create` delegation gates fail closed on DB error.
+    let rt_del = runtime();
+    let ws2 = DEFAULT_WORKSPACE.to_string();
+    {
+        let db = mcp_studio_core::lock(&rt_del.db);
+        mcp_studio_storage::workspaces::update(
+            db.conn(),
+            &ws2,
+            &mcp_studio_storage::workspaces::WorkspacePatch {
+                project_dir: Some(proj.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+        mcp_studio_storage::mcp_sessions::upsert_session(
+            db.conn(),
+            &ws2,
+            sid,
+            mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID,
+            Some("agent-sh4"),
+            "2025-06-18",
+            3_600_000,
+            now,
+        )
+        .unwrap();
+        db.conn()
+            .execute("DROP TABLE mcp_session_delegations", [])
+            .unwrap();
+    }
+    let kw_err = rt_del
+        .require_knowledge_write_delegation(&ws2, Some(sid), now)
+        .unwrap_err();
+    assert_eq!(kw_err.code, "db_error");
+    let tc_err = rt_del
+        .require_ticket_create_delegation(&ws2, Some(sid), now)
+        .unwrap_err();
+    assert_eq!(tc_err.code, "db_error");
+    let mem_err = rt_del
+        .handle_memory_tool(
+            &ws2,
+            "memory.write",
+            Some(sid),
+            &json!({ "name": "x", "content": "y" }),
+            now,
+        )
+        .unwrap_err();
+    assert_eq!(mem_err.code, "db_error");
+    let prof_err = rt_del
+        .handle_profile_tool(
+            &ws2,
+            "profile.set_project",
+            Some(sid),
+            &json!({ "user_confirmed": true }),
+            now,
+        )
+        .unwrap_err();
+    assert_eq!(prof_err.code, "db_error");
+    let upd_err = rt_del
+        .handle_ticket_update(
+            &ws2,
+            "agent-sh4",
+            Some(sid),
+            &json!({ "ticket_id": "t-1", "state": "open" }),
+            now,
+        )
+        .unwrap_err();
+    assert_eq!(upd_err.code, "db_error");
+    let ext_err = rt_del
+        .dispatch_args(
+            &ws2,
+            "ticket.extend_claim",
+            "agent-sh4",
+            Some(sid),
+            &json!({ "ticket_id": "t-1" }),
+            "call-sh4-ext",
+        )
+        .unwrap_err();
+    assert_eq!(ext_err.code, "db_error");
+    let _ = pending_notices_for_workspace_with_session(&rt_del, &ws2, "agent-sh4", Some(sid));
+    assert_eq!(rt_del.metrics.persist_errors.load(Ordering::Relaxed), 7);
+
+    let _ = std::fs::remove_dir_all(&proj);
+}

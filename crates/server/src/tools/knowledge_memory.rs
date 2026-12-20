@@ -64,25 +64,7 @@ impl ToolRuntime {
                 Ok(json!({ "knowledge_dir": knowledge_dir, "path": norm, "content": content }))
             }
             "knowledge.write" => {
-                let delegated = match session_id {
-                    Some(sid) => {
-                        let conn = mcp_studio_core::lock(&self.db);
-                        mcp_studio_storage::mcp_sessions::has_knowledge_write_delegate(
-                            conn.conn(),
-                            workspace_id,
-                            sid,
-                            now,
-                        )
-                        .unwrap_or(false)
-                    }
-                    None => false,
-                };
-                if !delegated {
-                    return Err(ToolFailure::new(
-                        "knowledge_write_not_delegated",
-                        "session does not have knowledge.write delegation; grant it from the workspace Connected Sessions panel in the dashboard",
-                    ));
-                }
+                self.require_knowledge_write_delegation(workspace_id, session_id, now)?;
                 let path = args
                     .get("path")
                     .and_then(|v| v.as_str())
@@ -105,25 +87,7 @@ impl ToolRuntime {
                 .map_err(|e| ToolFailure::new("knowledge_error", e))
             }
             "knowledge.scaffold" => {
-                let delegated = match session_id {
-                    Some(sid) => {
-                        let conn = mcp_studio_core::lock(&self.db);
-                        mcp_studio_storage::mcp_sessions::has_knowledge_write_delegate(
-                            conn.conn(),
-                            workspace_id,
-                            sid,
-                            now,
-                        )
-                        .unwrap_or(false)
-                    }
-                    None => false,
-                };
-                if !delegated {
-                    return Err(ToolFailure::new(
-                        "knowledge_write_not_delegated",
-                        "session does not have knowledge.write delegation; grant it from the workspace Connected Sessions panel in the dashboard",
-                    ));
-                }
+                self.require_knowledge_write_delegation(workspace_id, session_id, now)?;
                 let preset = args
                     .get("preset")
                     .and_then(|v| v.as_str())
@@ -181,26 +145,7 @@ impl ToolRuntime {
             })
         };
         let require_delegation = || -> Result<(), ToolFailure> {
-            let delegated = match session_id {
-                Some(sid) => {
-                    let conn = mcp_studio_core::lock(&self.db);
-                    mcp_studio_storage::mcp_sessions::has_knowledge_write_delegate(
-                        conn.conn(),
-                        workspace_id,
-                        sid,
-                        now,
-                    )
-                    .unwrap_or(false)
-                }
-                None => false,
-            };
-            if !delegated {
-                return Err(ToolFailure::new(
-                    "knowledge_write_not_delegated",
-                    "session does not have knowledge.write delegation; grant it from the workspace Connected Sessions panel in the dashboard",
-                ));
-            }
-            Ok(())
+            self.require_knowledge_write_delegation(workspace_id, session_id, now)
         };
 
         match tool {

@@ -1767,3 +1767,91 @@ fn aud_a2_02_cloudflare_context_and_known_owners_propagate_db_errors() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn t_sh_4_public_auth_flags_fail_closed_on_db_errors() {
+    use std::sync::atomic::Ordering;
+
+    let dir = std::env::temp_dir().join(format!(
+        "mcp-studio-t-sh-4-cf-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("t.db");
+    let db = mcp_studio_storage::db::Db::open(&db_path).unwrap();
+    mcp_studio_storage::db::migrate(&db, &db_path, &dir.join("b"), 1).unwrap();
+    let rt = ToolRuntime::new(db, 60_000);
+    let cfg = Config::default();
+    let logger = Arc::new(Logger::new(crate::config::Level::Error));
+    let state = http::build_state(&cfg, &dir.to_string_lossy(), rt, Some("tok-1"), logger);
+
+    let (ws_id, px_id) = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        let ws = workspaces::create(
+            db.conn(),
+            &workspaces::NewWorkspace {
+                slug: "tsh4-cf-ws".into(),
+                title: "TSH4 CF WS".into(),
+                description: String::new(),
+                project_dir: dir.to_string_lossy().into_owned(),
+                host: "127.0.0.1".into(),
+                preferred_port: None,
+                mcp_name: "tsh4-cf".into(),
+                mcp_version: "0.1.0".into(),
+                mcp_instructions: String::new(),
+                auth_mode: "bearer".into(),
+                auto_start: false,
+                symbol_source: "auto".into(),
+                ignored_paths_json: "[]".into(),
+            },
+            1,
+        )
+        .unwrap();
+        let px = mcp_studio_storage::proxy_hub::create_proxy(
+            db.conn(),
+            &mcp_studio_storage::proxy_hub::NewProxyInstance {
+                slug: Some("tsh4-cf-px".into()),
+                title: "TSH4 CF Proxy".into(),
+                description: String::new(),
+                host: "127.0.0.1".into(),
+                preferred_port: None,
+                target_url: "https://example.com/mcp".into(),
+                transport: "streamable".into(),
+                timeout_ms: 5_000,
+                allow_localhost_target: false,
+                auto_start: false,
+            },
+            1,
+        )
+        .unwrap();
+        db.conn()
+            .execute("DROP TABLE workspace_auth_methods", [])
+            .unwrap();
+        db.conn()
+            .execute("DROP TABLE proxy_auth_methods", [])
+            .unwrap();
+        (ws.id, px.id)
+    };
+
+    let ws_err = resolve_workspace_context(&state, &ws_id).err().unwrap();
+    assert_eq!(ws_err.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(ws_err.code(), "internal_error");
+    assert_eq!(
+        state.runtime.metrics.persist_errors.load(Ordering::Relaxed),
+        1
+    );
+
+    let px_err = resolve_proxy_context(&state, &px_id).err().unwrap();
+    assert_eq!(px_err.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(px_err.code(), "internal_error");
+    assert_eq!(
+        state.runtime.metrics.persist_errors.load(Ordering::Relaxed),
+        2
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
