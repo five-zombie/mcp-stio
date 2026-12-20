@@ -341,10 +341,15 @@ pub(super) fn auth_denied(d: AuthDenied) -> Response {
         challenge,
     } = d;
     let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let rpc_code = if status == StatusCode::INTERNAL_SERVER_ERROR {
+        -32603
+    } else {
+        -32001
+    };
     let body = serde_json::json!({
         "jsonrpc": "2.0",
         "id": serde_json::Value::Null,
-        "error": { "code": -32001, "message": message, "data": { "code": code } }
+        "error": { "code": rpc_code, "message": message, "data": { "code": code } }
     });
     let mut builder = Response::builder()
         .status(status)
@@ -413,6 +418,86 @@ pub(super) fn to_response(res: mcp::HandleResult) -> Response {
             )
                 .into_response()
         })
+}
+
+/// Enforce per-session `lsp_exec` delegation when the workspace uses strict `lsp` mode,
+/// failing closed with HTTP 500 / `db_error` if workspace or delegation lookups fail (`C1`).
+pub(super) fn check_lsp_exec_gate(
+    state: &AppState,
+    workspace_id: &str,
+    tool_name: &str,
+    session_id: &str,
+    now: i64,
+) -> Result<(), AuthDenied> {
+    let ws_sym_mode = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        match mcp_studio_storage::workspaces::get(conn.conn(), workspace_id) {
+            Ok(ws) => ws.map(|w| w.symbol_source),
+            Err(e) => {
+                state
+                    .runtime
+                    .metrics
+                    .persist_errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                state.control.logger.warn(
+                    "failed to load workspace symbol_source for lsp_exec gate",
+                    &[
+                        crate::logging::field("workspace_id", workspace_id),
+                        crate::logging::field("tool", tool_name),
+                        crate::logging::field("error", &e.to_string()),
+                    ],
+                );
+                return Err(AuthDenied::new(
+                    500,
+                    "db_error",
+                    format!("failed to load workspace symbol_source: {e}"),
+                ));
+            }
+        }
+    };
+    if crate::tools::requires_lsp_exec_delegation(tool_name, ws_sym_mode.as_deref()) {
+        let delegated = if session_id.trim().is_empty() {
+            false
+        } else {
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            match mcp_studio_storage::mcp_sessions::has_lsp_exec_delegate(
+                conn.conn(),
+                workspace_id,
+                session_id.trim(),
+                now,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    state
+                        .runtime
+                        .metrics
+                        .persist_errors
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    state.control.logger.warn(
+                        "failed to check lsp_exec delegation",
+                        &[
+                            crate::logging::field("workspace_id", workspace_id),
+                            crate::logging::field("tool", tool_name),
+                            crate::logging::field("error", &e.to_string()),
+                        ],
+                    );
+                    return Err(AuthDenied::new(
+                        500,
+                        "db_error",
+                        format!("failed to check lsp_exec delegation: {e}"),
+                    ));
+                }
+            }
+        };
+        if !delegated {
+            return Err(AuthDenied::new(
+                403,
+                "lsp_not_delegated",
+                "session does not have lsp_exec delegation (required for LSP execution); grant it from the workspace Connected Sessions panel in the dashboard",
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn check_batch_steps_auth(
@@ -529,35 +614,13 @@ pub(super) fn check_batch_steps_auth(
                 });
             }
         }
-        let ws_sym_mode = {
-            let conn = mcp_studio_core::lock(&state.runtime.db);
-            mcp_studio_storage::workspaces::get(conn.conn(), &principal.workspace_id)
-                .ok()
-                .flatten()
-                .map(|w| w.symbol_source)
-        };
-        if crate::tools::requires_lsp_exec_delegation(step_name, ws_sym_mode.as_deref()) {
-            let delegated = if effective_session_id.is_empty() {
-                false
-            } else {
-                let conn = mcp_studio_core::lock(&state.runtime.db);
-                mcp_studio_storage::mcp_sessions::has_lsp_exec_delegate(
-                    conn.conn(),
-                    &principal.workspace_id,
-                    effective_session_id,
-                    now,
-                )
-                .unwrap_or(false)
-            };
-            if !delegated {
-                return Err(AuthDenied {
-                    status: 403,
-                    code: "lsp_not_delegated",
-                    message: "session does not have lsp_exec delegation (required for LSP execution); grant it from the workspace Connected Sessions panel in the dashboard".into(),
-                    challenge: None,
-                });
-            }
-        }
+        check_lsp_exec_gate(
+            state,
+            &principal.workspace_id,
+            step_name,
+            effective_session_id,
+            now,
+        )?;
         if step_name == "job.start"
             && let Some(prog) = step
                 .get("arguments")

@@ -7341,7 +7341,8 @@ func move_unit(delta: float) -> void:
                     SymbolSourceMode::Auto,
                     level,
                     now,
-                ),
+                )
+                .unwrap(),
                 auto_expected,
                 "delegated Auto at {level:?}"
             );
@@ -7353,7 +7354,8 @@ func move_unit(delta: float) -> void:
                     SymbolSourceMode::Lsp,
                     level,
                     now,
-                ),
+                )
+                .unwrap(),
                 "delegated explicit Lsp must stay allowed at {level:?}"
             );
             assert!(
@@ -7364,7 +7366,8 @@ func move_unit(delta: float) -> void:
                     SymbolSourceMode::Auto,
                     level,
                     now,
-                ),
+                )
+                .unwrap(),
                 "non-delegated Auto must stay denied at {level:?}"
             );
             assert!(
@@ -7375,7 +7378,8 @@ func move_unit(delta: float) -> void:
                     SymbolSourceMode::Lsp,
                     level,
                     now,
-                ),
+                )
+                .unwrap(),
                 "non-delegated Lsp must stay denied at {level:?}"
             );
         }
@@ -7398,8 +7402,14 @@ func move_unit(delta: float) -> void:
         now,
     );
     assert_eq!(rt.governor.level(), PressureLevel::Critical);
-    assert!(!rt.effective_lsp_allowed(&ws_id, Some(delegated_sid), SymbolSourceMode::Auto, now));
-    assert!(rt.effective_lsp_allowed(&ws_id, Some(delegated_sid), SymbolSourceMode::Lsp, now));
+    assert!(
+        !rt.effective_lsp_allowed(&ws_id, Some(delegated_sid), SymbolSourceMode::Auto, now)
+            .unwrap()
+    );
+    assert!(
+        rt.effective_lsp_allowed(&ws_id, Some(delegated_sid), SymbolSourceMode::Lsp, now)
+            .unwrap()
+    );
 
     // Under Critical with mode = "auto", delegated session succeeds via fallback (never lsp+treesitter).
     let auto_res = rt
@@ -7592,4 +7602,178 @@ while True:
 
     reap_lsp_sessions(std::time::Duration::ZERO, 0);
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn c1_lsp_delegation_helpers_and_dispatch_fail_closed_on_db_errors() {
+    use mcp_studio_ast_engine::SymbolSourceMode;
+    use mcp_studio_core::resources::{HostMetricsSnapshot, PressureLevel};
+
+    // Case A: missing `mcp_session_delegations` fails closed across helper chain and dispatch_args.
+    let rt = runtime();
+    let ws_id = DEFAULT_WORKSPACE.to_string();
+    let sid = "c1c1c1c1-2222-4333-8444-555555555555";
+    let now = now_ms();
+    {
+        let db = mcp_studio_core::lock(&rt.db);
+        mcp_studio_storage::workspaces::update(
+            db.conn(),
+            &ws_id,
+            &mcp_studio_storage::workspaces::WorkspacePatch {
+                symbol_source: Some("lsp".into()),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+        mcp_studio_storage::mcp_sessions::upsert_session(
+            db.conn(),
+            &ws_id,
+            sid,
+            mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID,
+            Some("agent-c1"),
+            "2025-06-18",
+            mcp_studio_storage::mcp_sessions::BODY_UUID_SESSION_IDLE_MS,
+            now,
+        )
+        .unwrap();
+        db.conn()
+            .execute("DROP TABLE mcp_session_delegations", [])
+            .unwrap();
+
+        assert_eq!(
+            can_exec_lsp_conn(db.conn(), &ws_id, Some(sid), now)
+                .unwrap_err()
+                .code,
+            "db_error"
+        );
+        assert_eq!(
+            effective_lsp_allowed_conn(
+                db.conn(),
+                &ws_id,
+                Some(sid),
+                SymbolSourceMode::Auto,
+                PressureLevel::Normal,
+                now,
+            )
+            .unwrap_err()
+            .code,
+            "db_error"
+        );
+        assert_eq!(
+            effective_lsp_allowed_conn(
+                db.conn(),
+                &ws_id,
+                Some(sid),
+                SymbolSourceMode::Lsp,
+                PressureLevel::Critical,
+                now,
+            )
+            .unwrap_err()
+            .code,
+            "db_error"
+        );
+        assert!(
+            !effective_lsp_allowed_conn(
+                db.conn(),
+                &ws_id,
+                Some(sid),
+                SymbolSourceMode::Auto,
+                PressureLevel::Critical,
+                now,
+            )
+            .unwrap()
+        );
+    }
+
+    assert_eq!(
+        rt.can_exec_lsp(&ws_id, Some(sid), now).unwrap_err().code,
+        "db_error"
+    );
+    assert_eq!(rt.metrics.persist_errors.load(Ordering::Relaxed), 1);
+
+    assert_eq!(
+        rt.effective_lsp_allowed(&ws_id, Some(sid), SymbolSourceMode::Lsp, now)
+            .unwrap_err()
+            .code,
+        "db_error"
+    );
+    assert_eq!(rt.metrics.persist_errors.load(Ordering::Relaxed), 2);
+
+    assert_eq!(
+        rt.require_lsp_exec_delegation(&ws_id, Some(sid), now)
+            .unwrap_err()
+            .code,
+        "db_error"
+    );
+    assert_eq!(rt.metrics.persist_errors.load(Ordering::Relaxed), 3);
+
+    const MIB: u64 = 1024 * 1024;
+    rt.governor.update_host_metrics(
+        HostMetricsSnapshot {
+            mem_total_bytes: 1_000 * MIB,
+            mem_available_bytes: 10 * MIB,
+            self_rss_bytes: 15 * MIB,
+            cgroup_limit_bytes: None,
+            psi_mem_some10: Some(35.0),
+            psi_mem_full10: Some(20.0),
+            psi_cpu_some10: Some(60.0),
+            cpu_cores: 8,
+        },
+        now,
+    );
+    assert_eq!(rt.governor.level(), PressureLevel::Critical);
+    assert!(
+        !rt.effective_lsp_allowed(&ws_id, Some(sid), SymbolSourceMode::Auto, now)
+            .unwrap()
+    );
+    assert_eq!(rt.metrics.persist_errors.load(Ordering::Relaxed), 3);
+
+    let dispatch_err = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "agent-c1",
+            Some(sid),
+            &json!({ "name": "symbol.list", "arguments": { "path": "scripts/player.gd" } }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(dispatch_err.code, "db_error");
+    assert_eq!(rt.metrics.persist_errors.load(Ordering::Relaxed), 4);
+
+    // Case B: missing `workspace_http_policy` breaks `workspaces::get` in dispatch_args gate.
+    let rt2 = runtime();
+    {
+        let db = mcp_studio_core::lock(&rt2.db);
+        db.conn()
+            .execute("DROP TABLE workspace_http_policy", [])
+            .unwrap();
+    }
+    let ws_err = rt2
+        .call_in_workspace_with_session(
+            DEFAULT_WORKSPACE,
+            "agent-c1",
+            None,
+            &json!({ "name": "symbol.list", "arguments": { "path": "scripts/player.gd" } }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(ws_err.code, "db_error");
+    assert_eq!(rt2.metrics.persist_errors.load(Ordering::Relaxed), 1);
+
+    // Case C: Ok(None) (workspace row absent) flows to `not_found` inside `dispatch_args`,
+    // never `db_error` (call directly because `insert_tool_call` maps FK violations to `Duplicate`).
+    let rt3 = runtime();
+    let missing_err = rt3
+        .dispatch_args(
+            "ws-does-not-exist",
+            "symbol.list",
+            "agent-c1",
+            None,
+            &json!({ "path": "scripts/player.gd" }),
+            "call-c1-missing",
+        )
+        .unwrap_err();
+    assert_eq!(missing_err.code, "not_found");
+    assert_eq!(rt3.metrics.persist_errors.load(Ordering::Relaxed), 0);
 }

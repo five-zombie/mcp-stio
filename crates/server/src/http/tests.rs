@@ -5683,3 +5683,160 @@ async fn t_debt_4_resource_base_fails_closed_on_db_errors() {
         2
     );
 }
+
+#[tokio::test]
+async fn c1_lsp_exec_gates_fail_closed_on_db_errors() {
+    use std::sync::atomic::Ordering;
+
+    // 1. Missing `mcp_session_delegations`: invoke `check_lsp_exec_gate` and `check_batch_steps_auth`
+    //    directly because `POST /mcp` with a body UUID hits `is_active_persisted_session` first
+    //    (`get_session` subqueries `mcp_session_delegations` and masks DB errors via `.ok().flatten()`).
+    let (state, _token) = bearer_state(&["tools:read", "tickets:read"]);
+    let ws_id = auth::default_workspace().to_string();
+    let agent_sid = "c1c1c1c1-9999-4333-8444-555555555555";
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        mcp_studio_storage::workspaces::update(
+            conn.conn(),
+            &ws_id,
+            &mcp_studio_storage::workspaces::WorkspacePatch {
+                symbol_source: Some("lsp".into()),
+                ..Default::default()
+            },
+            now_ms(),
+        )
+        .unwrap();
+    }
+    seed_test_session(&state, agent_sid);
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        conn.conn()
+            .execute("DROP TABLE mcp_session_delegations", [])
+            .unwrap();
+    }
+
+    let del_direct_err =
+        check_lsp_exec_gate(&state, &ws_id, "symbol.list", agent_sid, now_ms()).unwrap_err();
+    assert_eq!(del_direct_err.status, 500);
+    assert_eq!(del_direct_err.code, "db_error");
+    assert_eq!(
+        state.runtime.metrics.persist_errors.load(Ordering::Relaxed),
+        1
+    );
+    let del_direct_resp = auth_denied(del_direct_err);
+    assert_eq!(del_direct_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let del_direct_j = json_body(del_direct_resp).await;
+    assert_eq!(del_direct_j["error"]["code"], -32603);
+    assert_eq!(del_direct_j["error"]["data"]["code"], "db_error");
+
+    let del_principal = auth::Principal {
+        workspace_id: ws_id.clone(),
+        subject: "test-c1".into(),
+        scopes: vec!["tools:read".into()],
+        kind: auth::PrincipalKind::Bearer,
+        single_session: false,
+        client_id: None,
+    };
+    let del_batch_args = serde_json::json!({
+        "steps": [
+            { "name": "symbol.list", "arguments": { "path": "scripts/player.gd" } }
+        ]
+    });
+    let del_batch_err = check_batch_steps_auth(
+        &state,
+        &del_principal,
+        "agent-c1",
+        agent_sid,
+        now_ms(),
+        Some(&del_batch_args),
+    )
+    .unwrap_err();
+    assert_eq!(del_batch_err.status, 500);
+    assert_eq!(del_batch_err.code, "db_error");
+    assert_eq!(
+        state.runtime.metrics.persist_errors.load(Ordering::Relaxed),
+        2
+    );
+    let del_batch_resp = auth_denied(del_batch_err);
+    assert_eq!(del_batch_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let del_batch_j = json_body(del_batch_resp).await;
+    assert_eq!(del_batch_j["error"]["code"], -32603);
+    assert_eq!(del_batch_j["error"]["data"]["code"], "db_error");
+
+    // Absent workspace (`Ok(None)`) is distinct from DB error and leaves `persist_errors` unchanged.
+    assert!(
+        check_lsp_exec_gate(
+            &state,
+            "ws-does-not-exist",
+            "symbol.list",
+            agent_sid,
+            now_ms()
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        state.runtime.metrics.persist_errors.load(Ordering::Relaxed),
+        2
+    );
+
+    // 2. Missing `workspace_http_policy`: `check_lsp_exec_gate` and `check_batch_steps_auth`
+    //    both fail closed with status 500 / `db_error` (mapped by `auth_denied` to `-32603`).
+    let (state2, _) = bearer_state(&["tools:read", "tickets:read"]);
+    let ws2 = auth::default_workspace().to_string();
+    {
+        let conn = mcp_studio_core::lock(&state2.runtime.db);
+        conn.conn()
+            .execute("DROP TABLE workspace_http_policy", [])
+            .unwrap();
+    }
+    let direct_err =
+        check_lsp_exec_gate(&state2, &ws2, "symbol.list", agent_sid, now_ms()).unwrap_err();
+    assert_eq!(direct_err.status, 500);
+    assert_eq!(direct_err.code, "db_error");
+    assert_eq!(
+        state2
+            .runtime
+            .metrics
+            .persist_errors
+            .load(Ordering::Relaxed),
+        1
+    );
+    let direct_resp = auth_denied(direct_err);
+    assert_eq!(direct_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let direct_j = json_body(direct_resp).await;
+    assert_eq!(direct_j["error"]["code"], -32603);
+    assert_eq!(direct_j["error"]["data"]["code"], "db_error");
+
+    let principal = auth::Principal {
+        workspace_id: ws2,
+        subject: "test-c1".into(),
+        scopes: vec!["tools:read".into()],
+        kind: auth::PrincipalKind::Bearer,
+        single_session: false,
+        client_id: None,
+    };
+    let batch_args = serde_json::json!({
+        "steps": [
+            { "name": "symbol.list", "arguments": { "path": "scripts/player.gd" } }
+        ]
+    });
+    let batch_err = check_batch_steps_auth(
+        &state2,
+        &principal,
+        "agent-c1",
+        agent_sid,
+        now_ms(),
+        Some(&batch_args),
+    )
+    .unwrap_err();
+    assert_eq!(batch_err.status, 500);
+    assert_eq!(batch_err.code, "db_error");
+    assert_eq!(
+        state2
+            .runtime
+            .metrics
+            .persist_errors
+            .load(Ordering::Relaxed),
+        2
+    );
+}

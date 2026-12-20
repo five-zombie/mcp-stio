@@ -111,7 +111,12 @@ impl ToolRuntime {
             mode,
             self.governor.level(),
             now,
-        );
+        )
+        .inspect_err(|_| {
+            self.metrics
+                .persist_errors
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        })?;
         use mcp_studio_ast_engine::SymbolSource;
 
         for idx in topo_order {

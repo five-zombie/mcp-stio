@@ -1894,8 +1894,13 @@ impl ToolRuntime {
         let ws_sym_mode = {
             let conn = mcp_studio_core::lock(&self.db);
             mcp_studio_storage::workspaces::get(conn.conn(), workspace_id)
-                .ok()
-                .flatten()
+                .map_err(|e| {
+                    self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                    ToolFailure::new(
+                        "db_error",
+                        format!("failed to load workspace symbol_source: {e}"),
+                    )
+                })?
                 .map(|w| w.symbol_source)
         };
         if requires_lsp_exec_delegation(tool, ws_sym_mode.as_deref()) {
@@ -2187,7 +2192,10 @@ impl ToolRuntime {
                         mode,
                         self.governor.level(),
                         now,
-                    );
+                    )
+                    .inspect_err(|_| {
+                        self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                    })?;
                     use mcp_studio_ast_engine::SymbolSource;
 
                     for target in &targets {
@@ -2637,7 +2645,10 @@ impl ToolRuntime {
                     req_sym_mode,
                     self.governor.level(),
                     now,
-                );
+                )
+                .inspect_err(|_| {
+                    self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                })?;
                 validate_bugfix_manifest_targets(
                     proj_dir.as_deref(),
                     &req_kdir,
@@ -2763,7 +2774,10 @@ impl ToolRuntime {
                             approve_sym_mode,
                             self.governor.level(),
                             now,
-                        );
+                        )
+                        .inspect_err(|_| {
+                            self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                        })?;
                         validate_bugfix_manifest_targets(
                             proj_dir.as_deref(),
                             &approve_kdir,
@@ -4723,7 +4737,7 @@ pub(crate) fn can_exec_lsp_conn(
     workspace_id: &str,
     session_id: Option<&str>,
     now: i64,
-) -> bool {
+) -> Result<bool, ToolFailure> {
     match session_id {
         Some(sid) if !sid.trim().is_empty() => {
             mcp_studio_storage::mcp_sessions::has_lsp_exec_delegate(
@@ -4732,9 +4746,14 @@ pub(crate) fn can_exec_lsp_conn(
                 sid.trim(),
                 now,
             )
-            .unwrap_or(false)
+            .map_err(|e| {
+                ToolFailure::new(
+                    "db_error",
+                    format!("failed to check lsp_exec delegation: {e}"),
+                )
+            })
         }
-        _ => false,
+        _ => Ok(false),
     }
 }
 
@@ -4747,23 +4766,30 @@ pub(crate) fn effective_lsp_allowed_conn(
     mode: mcp_studio_ast_engine::SymbolSourceMode,
     pressure: mcp_studio_core::resources::PressureLevel,
     now: i64,
-) -> bool {
+) -> Result<bool, ToolFailure> {
     if matches!(mode, mcp_studio_ast_engine::SymbolSourceMode::Auto)
         && !pressure.allow_auto_lsp_sidecar()
     {
-        return false;
+        return Ok(false);
     }
     can_exec_lsp_conn(conn, workspace_id, session_id, now)
 }
 
 impl ToolRuntime {
-    pub fn can_exec_lsp(&self, workspace_id: &str, session_id: Option<&str>, now: i64) -> bool {
+    pub fn can_exec_lsp(
+        &self,
+        workspace_id: &str,
+        session_id: Option<&str>,
+        now: i64,
+    ) -> Result<bool, ToolFailure> {
         match session_id {
             Some(sid) if !sid.trim().is_empty() => {
                 let conn = mcp_studio_core::lock(&self.db);
-                can_exec_lsp_conn(conn.conn(), workspace_id, Some(sid), now)
+                can_exec_lsp_conn(conn.conn(), workspace_id, Some(sid), now).inspect_err(|_| {
+                    self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                })
             }
-            _ => false,
+            _ => Ok(false),
         }
     }
 
@@ -4776,11 +4802,11 @@ impl ToolRuntime {
         session_id: Option<&str>,
         mode: mcp_studio_ast_engine::SymbolSourceMode,
         now: i64,
-    ) -> bool {
+    ) -> Result<bool, ToolFailure> {
         if matches!(mode, mcp_studio_ast_engine::SymbolSourceMode::Auto)
             && !self.governor.level().allow_auto_lsp_sidecar()
         {
-            return false;
+            return Ok(false);
         }
         self.can_exec_lsp(workspace_id, session_id, now)
     }
@@ -4791,7 +4817,7 @@ impl ToolRuntime {
         session_id: Option<&str>,
         now: i64,
     ) -> Result<(), ToolFailure> {
-        if !self.can_exec_lsp(workspace_id, session_id, now) {
+        if !self.can_exec_lsp(workspace_id, session_id, now)? {
             return Err(ToolFailure::new(
                 "lsp_not_delegated",
                 "session does not have lsp_exec delegation (required for LSP execution); grant it from the workspace Connected Sessions panel in the dashboard",
