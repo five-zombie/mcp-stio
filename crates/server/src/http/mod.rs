@@ -441,15 +441,41 @@ async fn workspace_health_for(
     headers: HeaderMap,
 ) -> Response {
     let is_public = auth::is_public_request(&headers);
-    let (ws, rt) = {
+    let lookup: Result<_, (&'static str, String)> = {
         let db = mcp_studio_core::lock(&state.runtime.db);
-        let ws = mcp_studio_storage::workspaces::get(db.conn(), &workspace_id)
-            .ok()
-            .flatten();
-        let rt = mcp_studio_storage::workspaces::get_runtime(db.conn(), &workspace_id)
-            .ok()
-            .flatten();
-        (ws, rt)
+        mcp_studio_storage::workspaces::get(db.conn(), &workspace_id)
+            .map_err(|err| ("failed to load workspace for health check", err.to_string()))
+            .and_then(|ws| {
+                mcp_studio_storage::workspaces::get_runtime(db.conn(), &workspace_id)
+                    .map(|rt| (ws, rt))
+                    .map_err(|err| {
+                        (
+                            "failed to load workspace runtime for health check",
+                            err.to_string(),
+                        )
+                    })
+            })
+    };
+    let (ws, rt) = match lookup {
+        Ok(pair) => pair,
+        Err((msg, err)) => {
+            let detail = record_http_db_error(&state, msg, &workspace_id, err);
+            log_mcp_route(
+                &state,
+                &workspace_id,
+                "GET",
+                "/health",
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &detail,
+            );
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": { "code": "db_error", "message": "database error" }
+                })),
+            )
+                .into_response();
+        }
     };
     let live_port = state.control.supervisor.actual_port(&workspace_id);
     match ws {
@@ -547,13 +573,38 @@ async fn not_found() -> Response {
         .into_response()
 }
 
+/// Return HTTP `500` (`db_error`) with `Vary: Origin` when workspace CORS evaluation fails (`T-SH.3`).
+fn cors_error_response(message: &str) -> Response {
+    let resp = (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(serde_json::json!({
+            "error": { "code": "db_error", "message": message }
+        })),
+    )
+        .into_response();
+    apply_response_headers(resp, &[("Vary".into(), "Origin".into())])
+}
+
 /// Preflight `OPTIONS /mcp`: answered WITHOUT auth per T-5.7; foreign origin → 403 without ACAO.
 async fn mcp_options_for(
     State(state): State<SharedState>,
     workspace_id: String,
     headers: HeaderMap,
 ) -> Response {
-    let decision = evaluate_workspace_cors(&state.runtime, &workspace_id, &headers, true);
+    let decision = match evaluate_workspace_cors(&state, &workspace_id, &headers, true) {
+        Ok(decision) => decision,
+        Err(detail) => {
+            log_mcp_route(
+                &state,
+                &workspace_id,
+                "OPTIONS",
+                "/mcp",
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("cors_policy_error: {detail}"),
+            );
+            return cors_error_response("failed to evaluate workspace CORS policy");
+        }
+    };
     let status = if decision.allowed {
         StatusCode::NO_CONTENT
     } else {
@@ -590,7 +641,20 @@ where
     F: FnOnce(State<SharedState>, String) -> Fut,
     Fut: std::future::Future<Output = Response>,
 {
-    let cors_decision = evaluate_workspace_cors(&state.runtime, &workspace_id, &headers, false);
+    let cors_decision = match evaluate_workspace_cors(&state, &workspace_id, &headers, false) {
+        Ok(decision) => decision,
+        Err(detail) => {
+            log_mcp_route(
+                &state.0,
+                &workspace_id,
+                method,
+                path,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("cors_policy_error: {detail}"),
+            );
+            return cors_error_response("failed to evaluate workspace CORS policy");
+        }
+    };
     if headers.contains_key("origin") && !cors_decision.allowed {
         let resp = (
             StatusCode::FORBIDDEN,
@@ -638,35 +702,49 @@ where
 }
 
 fn evaluate_workspace_cors(
-    runtime: &ToolRuntime,
+    state: &AppState,
     workspace_id: &str,
     headers: &HeaderMap,
     is_preflight: bool,
-) -> mcp_studio_core::cors::CorsDecision {
+) -> Result<mcp_studio_core::cors::CorsDecision, String> {
     let origin = headers.get("origin").and_then(|v| v.to_str().ok());
-    let (cors_cfg, req_headers, public_urls) = {
-        let db = mcp_studio_core::lock(&runtime.db);
+    let loaded: Result<_, (&'static str, String)> = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
         let ws = mcp_studio_storage::workspaces::get(db.conn(), workspace_id)
-            .ok()
-            .flatten();
-        let cfg = ws
-            .as_ref()
-            .map(|w| mcp_studio_core::cors::CorsConfig::from_json(&w.cors_json))
-            .unwrap_or_default();
-        let req_h: Vec<String> = ws
-            .as_ref()
-            .and_then(|w| serde_json::from_str(&w.require_headers_json).ok())
-            .unwrap_or_default();
-        let pub_urls =
-            mcp_studio_storage::tunnels::list_active_public_urls(db.conn(), workspace_id)
-                .unwrap_or_default();
-        (cfg, req_h, pub_urls)
+            .map_err(|err| ("failed to load workspace for CORS policy", err.to_string()));
+        ws.and_then(|ws| {
+            let (cfg, req_h) = match ws {
+                Some(w) => {
+                    let cfg: mcp_studio_core::cors::CorsConfig = serde_json::from_str(&w.cors_json)
+                        .map_err(|err| ("invalid workspace cors_json", err.to_string()))?;
+                    let req_h: Vec<String> = serde_json::from_str(&w.require_headers_json)
+                        .map_err(|err| {
+                            ("invalid workspace require_headers_json", err.to_string())
+                        })?;
+                    (cfg, req_h)
+                }
+                None => (mcp_studio_core::cors::CorsConfig::default(), Vec::new()),
+            };
+            let pub_urls =
+                mcp_studio_storage::tunnels::list_active_public_urls(db.conn(), workspace_id)
+                    .map_err(|err| {
+                        (
+                            "failed to load active tunnel URLs for CORS",
+                            err.to_string(),
+                        )
+                    })?;
+            Ok((cfg, req_h, pub_urls))
+        })
     };
-    mcp_studio_core::cors::evaluate_cors_with_public_urls(
+    let (cors_cfg, req_headers, public_urls) = match loaded {
+        Ok(tuple) => tuple,
+        Err((msg, err)) => return Err(record_http_db_error(state, msg, workspace_id, err)),
+    };
+    Ok(mcp_studio_core::cors::evaluate_cors_with_public_urls(
         &cors_cfg,
         origin,
         &public_urls,
         &req_headers,
         is_preflight,
-    )
+    ))
 }

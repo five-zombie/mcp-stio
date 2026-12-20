@@ -3,24 +3,66 @@
 
 use super::*;
 
+/// Increment `persist_errors`, log a structured warning, and format an HTTP DB error (`T-SH.3`).
+pub(super) fn record_http_db_error(
+    state: &AppState,
+    msg: &str,
+    workspace_id: &str,
+    err: impl std::fmt::Display,
+) -> String {
+    state
+        .runtime
+        .metrics
+        .persist_errors
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    state.control.logger.warn(
+        msg,
+        &[
+            crate::logging::field("workspace_id", workspace_id),
+            crate::logging::field("error", &err.to_string()),
+        ],
+    );
+    format!("{msg}: {err}")
+}
+
+/// Build a JSON-RPC `-32603` HTTP `500` response carrying `data.code = "db_error"` (`T-SH.3`).
+pub(super) fn db_error_rpc_response(req_id: Option<&serde_json::Value>, message: &str) -> Response {
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": req_id.cloned().unwrap_or(serde_json::Value::Null),
+        "error": {
+            "code": -32603,
+            "message": message,
+            "data": { "code": "db_error" },
+        }
+    });
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        [("content-type", "application/json")],
+        body.to_string(),
+    )
+        .into_response()
+}
+
 pub(super) fn is_active_persisted_session(
     state: &AppState,
     workspace_id: &str,
     session_id: &str,
     now: i64,
-) -> bool {
+) -> Result<bool, String> {
     let conn = mcp_studio_core::lock(&state.runtime.db);
     mcp_studio_storage::mcp_sessions::get_session(conn.conn(), workspace_id, session_id)
-        .ok()
-        .flatten()
-        .is_some_and(|rec| rec.expires_at > now)
+        .map(|opt| opt.is_some_and(|rec| rec.expires_at > now))
+        .map_err(|e| {
+            record_http_db_error(state, "failed to load persisted session", workspace_id, e)
+        })
 }
 
 pub(super) fn peek_single_session_id(
     state: &AppState,
     principal: &auth::Principal,
     now: i64,
-) -> Option<String> {
+) -> Result<Option<String>, String> {
     let conn = mcp_studio_core::lock(&state.runtime.db);
     mcp_studio_storage::mcp_sessions::peek_active_single_session(
         conn.conn(),
@@ -29,9 +71,15 @@ pub(super) fn peek_single_session_id(
         &principal.subject,
         now,
     )
-    .ok()
-    .flatten()
-    .map(|g| g.session_key)
+    .map(|opt| opt.map(|g| g.session_key))
+    .map_err(|e| {
+        record_http_db_error(
+            state,
+            "failed to peek active single session",
+            &principal.workspace_id,
+            e,
+        )
+    })
 }
 
 /// Resolve, 5h-refresh, or >24h-rollover an authorized OAuth `Single session` grant

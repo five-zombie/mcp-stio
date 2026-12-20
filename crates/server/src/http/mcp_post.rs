@@ -10,7 +10,23 @@ pub(super) async fn mcp_post_for(
     body: axum::body::Bytes,
 ) -> Response {
     // Evaluate CORS for browser requests (when an Origin is present). Auth is still required afterwards.
-    let cors_decision = evaluate_workspace_cors(&state.runtime, &workspace_id, &headers, false);
+    let cors_decision = match evaluate_workspace_cors(&state, &workspace_id, &headers, false) {
+        Ok(decision) => decision,
+        Err(detail) => {
+            log_mcp_route(
+                &state,
+                &workspace_id,
+                "POST",
+                "/mcp",
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("cors_policy_error: {detail}"),
+            );
+            return apply_response_headers(
+                db_error_rpc_response(None, "failed to evaluate workspace CORS policy"),
+                &[("Vary".into(), "Origin".into())],
+            );
+        }
+    };
     if headers.contains_key("origin") && !cors_decision.allowed {
         let origin = headers
             .get("origin")
@@ -229,18 +245,38 @@ pub(super) async fn mcp_post_for(
             }
         } else {
             if let BodySessionId::Uuid(ref uuid) = body_session {
-                if !is_active_persisted_session(&state, &principal.workspace_id, uuid, now) {
-                    return apply_response_headers(
-                        to_response(mcp::HandleResult::error(
-                            400,
-                            parsed.req_id.as_ref(),
-                            -32602,
-                            &format!(
-                                "unknown or expired session_id '{uuid}'; pass session_id: null on your first tools/call to claim a server-issued session"
+                match is_active_persisted_session(&state, &principal.workspace_id, uuid, now) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return apply_response_headers(
+                            to_response(mcp::HandleResult::error(
+                                400,
+                                parsed.req_id.as_ref(),
+                                -32602,
+                                &format!(
+                                    "unknown or expired session_id '{uuid}'; pass session_id: null on your first tools/call to claim a server-issued session"
+                                ),
+                            )),
+                            &response_headers,
+                        );
+                    }
+                    Err(detail) => {
+                        log_mcp_route(
+                            &state,
+                            &workspace_id,
+                            "POST",
+                            "/mcp",
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            &format!("session_lookup_error: {detail}"),
+                        );
+                        return apply_response_headers(
+                            db_error_rpc_response(
+                                parsed.req_id.as_ref(),
+                                "failed to verify persisted session",
                             ),
-                        )),
-                        &response_headers,
-                    );
+                            &response_headers,
+                        );
+                    }
                 }
                 let agent_label = req_agent_id_header
                     .clone()
@@ -339,18 +375,38 @@ pub(super) async fn mcp_post_for(
             match body_session {
                 BodySessionId::Invalid(_) => {}
                 BodySessionId::Uuid(ref uuid) => {
-                    if !is_active_persisted_session(&state, &principal.workspace_id, uuid, now) {
-                        return apply_response_headers(
-                            to_response(mcp::HandleResult::error(
-                                400,
-                                parsed.req_id.as_ref(),
-                                -32602,
-                                &format!(
-                                    "unknown or expired session_id '{uuid}'; pass session_id: null on your first tools/call to claim a server-issued session"
+                    match is_active_persisted_session(&state, &principal.workspace_id, uuid, now) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return apply_response_headers(
+                                to_response(mcp::HandleResult::error(
+                                    400,
+                                    parsed.req_id.as_ref(),
+                                    -32602,
+                                    &format!(
+                                        "unknown or expired session_id '{uuid}'; pass session_id: null on your first tools/call to claim a server-issued session"
+                                    ),
+                                )),
+                                &response_headers,
+                            );
+                        }
+                        Err(detail) => {
+                            log_mcp_route(
+                                &state,
+                                &workspace_id,
+                                "POST",
+                                "/mcp",
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                &format!("session_lookup_error: {detail}"),
+                            );
+                            return apply_response_headers(
+                                db_error_rpc_response(
+                                    parsed.req_id.as_ref(),
+                                    "failed to verify persisted session",
                                 ),
-                            )),
-                            &response_headers,
-                        );
+                                &response_headers,
+                            );
+                        }
                     }
                     let agent_label = req_agent_id_header
                         .clone()
@@ -596,7 +652,27 @@ pub(super) async fn mcp_post_for(
                     );
                 }
                 // Read-only peek so delegation gates see the pinned session without mutating DB on denied calls.
-                (peek_single_session_id(&state, &principal, now), false)
+                let peeked = match peek_single_session_id(&state, &principal, now) {
+                    Ok(sid) => sid,
+                    Err(detail) => {
+                        log_mcp_route(
+                            &state,
+                            &workspace_id,
+                            "POST",
+                            "/mcp",
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            &format!("single_session_peek_error: {detail}"),
+                        );
+                        return apply_response_headers(
+                            db_error_rpc_response(
+                                parsed.req_id.as_ref(),
+                                "failed to verify active single session",
+                            ),
+                            &response_headers,
+                        );
+                    }
+                };
+                (peeked, false)
             } else {
                 match effective_body_session {
                     BodySessionId::Missing => {
@@ -626,34 +702,74 @@ pub(super) async fn mcp_post_for(
                             && let Some(bound_uuid) =
                                 state.sessions.peek_persistent_id(hsid, &binding, now)
                         {
-                            if is_active_persisted_session(
+                            match is_active_persisted_session(
                                 &state,
                                 &principal.workspace_id,
                                 &bound_uuid,
                                 now,
                             ) {
-                                (Some(bound_uuid), false)
-                            } else {
-                                (None, true)
+                                Ok(true) => (Some(bound_uuid), false),
+                                Ok(false) => (None, true),
+                                Err(detail) => {
+                                    log_mcp_route(
+                                        &state,
+                                        &workspace_id,
+                                        "POST",
+                                        "/mcp",
+                                        StatusCode::INTERNAL_SERVER_ERROR,
+                                        &format!("session_lookup_error: {detail}"),
+                                    );
+                                    return apply_response_headers(
+                                        db_error_rpc_response(
+                                            parsed.req_id.as_ref(),
+                                            "failed to verify persisted session",
+                                        ),
+                                        &response_headers,
+                                    );
+                                }
                             }
                         } else {
                             (None, false)
                         }
                     }
                     BodySessionId::Uuid(uuid) => {
-                        if !is_active_persisted_session(&state, &principal.workspace_id, &uuid, now)
-                        {
-                            return apply_response_headers(
-                                to_response(mcp::HandleResult::error(
-                                    400,
-                                    parsed.req_id.as_ref(),
-                                    -32602,
-                                    &format!(
-                                        "unknown or expired session_id '{uuid}'; pass session_id: null on your first tools/call to claim a server-issued session"
+                        match is_active_persisted_session(
+                            &state,
+                            &principal.workspace_id,
+                            &uuid,
+                            now,
+                        ) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                return apply_response_headers(
+                                    to_response(mcp::HandleResult::error(
+                                        400,
+                                        parsed.req_id.as_ref(),
+                                        -32602,
+                                        &format!(
+                                            "unknown or expired session_id '{uuid}'; pass session_id: null on your first tools/call to claim a server-issued session"
+                                        ),
+                                    )),
+                                    &response_headers,
+                                );
+                            }
+                            Err(detail) => {
+                                log_mcp_route(
+                                    &state,
+                                    &workspace_id,
+                                    "POST",
+                                    "/mcp",
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    &format!("session_lookup_error: {detail}"),
+                                );
+                                return apply_response_headers(
+                                    db_error_rpc_response(
+                                        parsed.req_id.as_ref(),
+                                        "failed to verify persisted session",
                                     ),
-                                )),
-                                &response_headers,
-                            );
+                                    &response_headers,
+                                );
+                            }
                         }
                         (Some(uuid), false)
                     }

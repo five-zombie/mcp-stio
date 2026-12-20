@@ -5688,10 +5688,10 @@ async fn t_debt_4_resource_base_fails_closed_on_db_errors() {
 async fn c1_lsp_exec_gates_fail_closed_on_db_errors() {
     use std::sync::atomic::Ordering;
 
-    // 1. Missing `mcp_session_delegations`: invoke `check_lsp_exec_gate` and `check_batch_steps_auth`
-    //    directly because `POST /mcp` with a body UUID hits `is_active_persisted_session` first
-    //    (`get_session` subqueries `mcp_session_delegations` and masks DB errors via `.ok().flatten()`).
-    let (state, _token) = bearer_state(&["tools:read", "tickets:read"]);
+    // 1. Missing `mcp_session_delegations`: verify both direct helpers and end-to-end
+    //    `POST /mcp` (`initialize` and `tools/call` with a body UUID) fail closed with 500 / db_error
+    //    rather than masking the SQLite error as HTTP 400 in `is_active_persisted_session`.
+    let (state, token) = bearer_state(&["tools:read", "tickets:read"]);
     let ws_id = auth::default_workspace().to_string();
     let agent_sid = "c1c1c1c1-9999-4333-8444-555555555555";
     {
@@ -5763,6 +5763,70 @@ async fn c1_lsp_exec_gates_fail_closed_on_db_errors() {
     assert_eq!(del_batch_j["error"]["code"], -32603);
     assert_eq!(del_batch_j["error"]["data"]["code"], "db_error");
 
+    let app = mcp_router(state.max_body).with_state(state.clone());
+    let init_uuid_body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "session_id": agent_sid,
+        }
+    });
+    let init_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .header("host", HOST)
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::from(init_uuid_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(init_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let init_j = json_body(init_resp).await;
+    assert_eq!(init_j["error"]["code"], -32603);
+    assert_eq!(init_j["error"]["data"]["code"], "db_error");
+    assert_eq!(
+        state.runtime.metrics.persist_errors.load(Ordering::Relaxed),
+        3
+    );
+
+    let call_body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 11,
+        "method": "tools/call",
+        "params": {
+            "name": "symbol.list",
+            "arguments": { "session_id": agent_sid, "path": "scripts/player.gd" }
+        }
+    });
+    let call_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .header("host", HOST)
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::from(call_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(call_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let call_j = json_body(call_resp).await;
+    assert_eq!(call_j["error"]["code"], -32603);
+    assert_eq!(call_j["error"]["data"]["code"], "db_error");
+    assert_eq!(
+        state.runtime.metrics.persist_errors.load(Ordering::Relaxed),
+        4
+    );
+
     // Absent workspace (`Ok(None)`) is distinct from DB error and leaves `persist_errors` unchanged.
     assert!(
         check_lsp_exec_gate(
@@ -5776,7 +5840,7 @@ async fn c1_lsp_exec_gates_fail_closed_on_db_errors() {
     );
     assert_eq!(
         state.runtime.metrics.persist_errors.load(Ordering::Relaxed),
-        2
+        4
     );
 
     // 2. Missing `workspace_http_policy`: `check_lsp_exec_gate` and `check_batch_steps_auth`
@@ -5838,5 +5902,438 @@ async fn c1_lsp_exec_gates_fail_closed_on_db_errors() {
             .persist_errors
             .load(Ordering::Relaxed),
         2
+    );
+}
+
+#[tokio::test]
+async fn t_sh_3_http_session_cors_and_health_fail_closed_on_db_errors() {
+    use std::sync::atomic::Ordering;
+
+    // 1. Healthy DB: unknown UUID still returns HTTP 400 (`-32602`), and absent workspace
+    //    in `evaluate_workspace_cors` returns `Ok` without incrementing `persist_errors`.
+    let (state, token) = bearer_state(&["tools:read", "tickets:read"]);
+    state.runtime.start_queue();
+    let ws_id = auth::default_workspace().to_string();
+    let app = mcp_router(state.max_body).with_state(state.clone());
+
+    assert!(
+        !is_active_persisted_session(
+            &state,
+            &ws_id,
+            "00000000-0000-4000-8000-000000000000",
+            now_ms()
+        )
+        .unwrap()
+    );
+    let unknown_list = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/list",
+        "params": { "session_id": "00000000-0000-4000-8000-000000000000" }
+    });
+    let unknown_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .header("host", HOST)
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::from(unknown_list.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unknown_resp.status(), StatusCode::BAD_REQUEST);
+    let unknown_j = json_body(unknown_resp).await;
+    assert_eq!(unknown_j["error"]["code"], -32602);
+
+    let mut origin_headers = HeaderMap::new();
+    origin_headers.insert(
+        axum::http::header::ORIGIN,
+        axum::http::HeaderValue::from_static("https://foreign.example"),
+    );
+    let absent_cors =
+        evaluate_workspace_cors(&state, "ws-does-not-exist", &origin_headers, false).unwrap();
+    assert!(!absent_cors.allowed);
+    assert_eq!(
+        state.runtime.metrics.persist_errors.load(Ordering::Relaxed),
+        0
+    );
+
+    // 2. Bind a transport `Mcp-Session-Id` header to a persisted UUID, then drop
+    //    `mcp_session_delegations`: both `tools/list` (body UUID) and `tools/call`
+    //    (`session_id: null` with bound header) must fail closed with 500 / db_error.
+    let init_resp = app
+        .clone()
+        .oneshot(request(Method::POST, "/mcp", Some(&token), None))
+        .await
+        .unwrap();
+    assert_eq!(init_resp.status(), StatusCode::OK);
+    let hdr_sid = init_resp
+        .headers()
+        .get(mcp::SESSION_HEADER)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let claim_body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": { "name": "workflow.status", "arguments": { "session_id": null } }
+    });
+    let claim_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .header("host", HOST)
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .header(mcp::SESSION_HEADER, &hdr_sid)
+                .body(Body::from(claim_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(claim_resp.status(), StatusCode::OK);
+    let claim_j = json_body(claim_resp).await;
+    let bound_uuid = claim_j["result"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        conn.conn()
+            .execute("DROP TABLE mcp_session_delegations", [])
+            .unwrap();
+    }
+
+    assert!(is_active_persisted_session(&state, &ws_id, &bound_uuid, now_ms()).is_err());
+    assert_eq!(
+        state.runtime.metrics.persist_errors.load(Ordering::Relaxed),
+        1
+    );
+
+    let list_uuid_body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/list",
+        "params": { "session_id": &bound_uuid }
+    });
+    let list_err_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .header("host", HOST)
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::from(list_uuid_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_err_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let list_err_j = json_body(list_err_resp).await;
+    assert_eq!(list_err_j["error"]["code"], -32603);
+    assert_eq!(list_err_j["error"]["data"]["code"], "db_error");
+    assert_eq!(
+        state.runtime.metrics.persist_errors.load(Ordering::Relaxed),
+        2
+    );
+
+    let null_bound_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .header("host", HOST)
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .header(mcp::SESSION_HEADER, &hdr_sid)
+                .body(Body::from(claim_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(null_bound_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let null_bound_j = json_body(null_bound_resp).await;
+    assert_eq!(null_bound_j["error"]["code"], -32603);
+    assert_eq!(null_bound_j["error"]["data"]["code"], "db_error");
+    assert_eq!(
+        state.runtime.metrics.persist_errors.load(Ordering::Relaxed),
+        3
+    );
+
+    // 3. `peek_single_session_id` fails closed when `oauth_single_session_grants` or
+    //    `mcp_session_delegations` is missing.
+    let (ss_state, _) = bearer_state(&["tools:read", "tickets:read"]);
+    let ss_ws = auth::default_workspace().to_string();
+    let ss_principal = auth::Principal {
+        workspace_id: ss_ws.clone(),
+        subject: "oauth:user:1".into(),
+        scopes: vec!["tools:read".into()],
+        kind: auth::PrincipalKind::OAuth,
+        single_session: true,
+        client_id: Some("cli-tsh3".into()),
+    };
+    {
+        let conn = mcp_studio_core::lock(&ss_state.runtime.db);
+        let now = now_ms();
+        let res = mcp_studio_storage::mcp_sessions::resolve_workspace_single_session(
+            conn.conn(),
+            &ss_ws,
+            &ss_principal.subject,
+            "cli-tsh3",
+            Some("tsh3-agent"),
+            mcp::PROTOCOL_VERSION,
+            now,
+        )
+        .unwrap();
+        assert!(!res.session_key.is_empty());
+    }
+    assert!(
+        peek_single_session_id(&ss_state, &ss_principal, now_ms())
+            .unwrap()
+            .is_some()
+    );
+    {
+        let conn = mcp_studio_core::lock(&ss_state.runtime.db);
+        conn.conn()
+            .execute("DROP TABLE mcp_session_delegations", [])
+            .unwrap();
+    }
+    assert!(peek_single_session_id(&ss_state, &ss_principal, now_ms()).is_err());
+    assert_eq!(
+        ss_state
+            .runtime
+            .metrics
+            .persist_errors
+            .load(Ordering::Relaxed),
+        1
+    );
+    {
+        let conn = mcp_studio_core::lock(&ss_state.runtime.db);
+        conn.conn()
+            .execute("DROP TABLE oauth_single_session_grants", [])
+            .unwrap();
+    }
+    assert!(peek_single_session_id(&ss_state, &ss_principal, now_ms()).is_err());
+    assert_eq!(
+        ss_state
+            .runtime
+            .metrics
+            .persist_errors
+            .load(Ordering::Relaxed),
+        2
+    );
+
+    // 4. `evaluate_workspace_cors` fails closed on corrupt `cors_json`, corrupt
+    //    `require_headers_json`, missing `tunnel_config`, and missing `workspaces`.
+    let (cors_state, cors_token) = bearer_state(&["tools:read"]);
+    let cors_ws = auth::default_workspace().to_string();
+    let cors_app = mcp_router(cors_state.max_body).with_state(cors_state.clone());
+    {
+        let conn = mcp_studio_core::lock(&cors_state.runtime.db);
+        mcp_studio_storage::workspaces::set_cors(conn.conn(), &cors_ws, "{not-json", now_ms())
+            .unwrap();
+    }
+    let opt_bad_cors = cors_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::OPTIONS)
+                .uri("/mcp")
+                .header("host", HOST)
+                .header("origin", "https://example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(opt_bad_cors.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        opt_bad_cors
+            .headers()
+            .get("vary")
+            .and_then(|v| v.to_str().ok()),
+        Some("Origin")
+    );
+    let post_bad_cors = cors_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .header("host", HOST)
+                .header("origin", "https://example.com")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {cors_token}"))
+                .body(initialize_body())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(post_bad_cors.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let post_bad_cors_j = json_body(post_bad_cors).await;
+    assert_eq!(post_bad_cors_j["error"]["code"], -32603);
+    assert_eq!(post_bad_cors_j["error"]["data"]["code"], "db_error");
+    assert_eq!(
+        cors_state
+            .runtime
+            .metrics
+            .persist_errors
+            .load(Ordering::Relaxed),
+        2
+    );
+
+    {
+        let conn = mcp_studio_core::lock(&cors_state.runtime.db);
+        mcp_studio_storage::workspaces::set_cors(
+            conn.conn(),
+            &cors_ws,
+            r#"{"mode":"auto"}"#,
+            now_ms(),
+        )
+        .unwrap();
+        mcp_studio_storage::workspaces::set_headers(
+            conn.conn(),
+            &cors_ws,
+            None,
+            Some("{not-json"),
+            now_ms(),
+        )
+        .unwrap();
+    }
+    let oauth_bad_req = cors_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/.well-known/oauth-protected-resource")
+                .header("host", HOST)
+                .header("origin", "https://example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(oauth_bad_req.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        oauth_bad_req
+            .headers()
+            .get("vary")
+            .and_then(|v| v.to_str().ok()),
+        Some("Origin")
+    );
+    assert_eq!(
+        cors_state
+            .runtime
+            .metrics
+            .persist_errors
+            .load(Ordering::Relaxed),
+        3
+    );
+
+    {
+        let conn = mcp_studio_core::lock(&cors_state.runtime.db);
+        mcp_studio_storage::workspaces::set_headers(
+            conn.conn(),
+            &cors_ws,
+            None,
+            Some("[]"),
+            now_ms(),
+        )
+        .unwrap();
+        conn.conn().execute("DROP TABLE tunnel_config", []).unwrap();
+    }
+    let opt_no_tunnel = cors_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::OPTIONS)
+                .uri("/mcp")
+                .header("host", HOST)
+                .header("origin", "https://example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(opt_no_tunnel.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        cors_state
+            .runtime
+            .metrics
+            .persist_errors
+            .load(Ordering::Relaxed),
+        4
+    );
+
+    // 5. `workspace_health_for` (`/health` and `/healthz`) fails closed on missing
+    //    `workspace_runtime` or `workspaces`, and `OPTIONS /mcp` fails closed without `workspaces`.
+    {
+        let conn = mcp_studio_core::lock(&cors_state.runtime.db);
+        conn.conn()
+            .execute("DROP TABLE workspace_runtime", [])
+            .unwrap();
+    }
+    let health_no_rt = cors_app
+        .clone()
+        .oneshot(request(Method::GET, "/health", None, None))
+        .await
+        .unwrap();
+    assert_eq!(health_no_rt.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let health_no_rt_j = json_body(health_no_rt).await;
+    assert_eq!(health_no_rt_j["error"]["code"], "db_error");
+    assert_eq!(
+        cors_state
+            .runtime
+            .metrics
+            .persist_errors
+            .load(Ordering::Relaxed),
+        5
+    );
+
+    {
+        let conn = mcp_studio_core::lock(&cors_state.runtime.db);
+        conn.conn().execute("DROP TABLE workspaces", []).unwrap();
+    }
+    let healthz_no_ws = cors_app
+        .clone()
+        .oneshot(request(Method::GET, "/healthz", None, None))
+        .await
+        .unwrap();
+    assert_eq!(healthz_no_ws.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let healthz_no_ws_j = json_body(healthz_no_ws).await;
+    assert_eq!(healthz_no_ws_j["error"]["code"], "db_error");
+
+    let opt_no_ws = cors_app
+        .oneshot(
+            Request::builder()
+                .method(Method::OPTIONS)
+                .uri("/mcp")
+                .header("host", HOST)
+                .header("origin", "https://example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(opt_no_ws.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        cors_state
+            .runtime
+            .metrics
+            .persist_errors
+            .load(Ordering::Relaxed),
+        7
     );
 }
