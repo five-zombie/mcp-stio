@@ -29,7 +29,7 @@ rand = "0.9"
 hex = "0.4"
 zeroize = "1"
 # OAuth resource server (F3c): JWT verification (JWKS) + JWKS fetch.
-jsonwebtoken = { version = "10.3", features = ["rust_crypto"] }
+jsonwebtoken = { version = "12.0", features = ["rust_crypto"] }
 ureq = "2"
 # util
 
