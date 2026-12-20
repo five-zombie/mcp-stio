@@ -6861,3 +6861,117 @@ async fn aud_a2_01_ensure_ticket_lock_propagates_db_error() {
         ensure_ticket_lock(db.conn(), DEFAULT_WORKSPACE, "t_01", "src/lib.rs", "").unwrap_err();
     assert_eq!(err.code, "db_error");
 }
+
+#[tokio::test]
+async fn t_debt_1_corrupt_ignored_paths_json_fails_closed_across_tools() {
+    let rt = runtime();
+    let proj = std::env::temp_dir().join(format!(
+        "mcp-studio-t-debt-1-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(proj.join("src")).unwrap();
+    std::fs::write(proj.join("src/lib.rs"), "pub fn sample() -> i32 { 1 }\n").unwrap();
+
+    let ws_id = {
+        let db = mcp_studio_core::lock(&rt.db);
+        let ws = mcp_studio_storage::workspaces::create(
+            db.conn(),
+            &mcp_studio_storage::workspaces::NewWorkspace {
+                slug: "t-debt-1-ws".into(),
+                title: "T-DEBT-1 WS".into(),
+                description: String::new(),
+                project_dir: proj.to_string_lossy().into_owned(),
+                host: "127.0.0.1".into(),
+                preferred_port: None,
+                mcp_name: "t-debt-1".into(),
+                mcp_version: "0.1.0".into(),
+                mcp_instructions: String::new(),
+                auth_mode: "none".into(),
+                auto_start: false,
+                symbol_source: "auto".into(),
+                ignored_paths_json: "[]".into(),
+            },
+            100,
+        )
+        .unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO workspace_http_policy (workspace_id, ignored_paths_json, updated_at)
+                 VALUES (?1, '{not-valid-json', 101)
+                 ON CONFLICT(workspace_id) DO UPDATE SET ignored_paths_json = excluded.ignored_paths_json",
+                params![ws.id],
+            )
+            .unwrap();
+        ws.id
+    };
+
+    let cases: Vec<(&str, Result<Value, ToolFailure>)> = vec![
+        (
+            "buffer.open",
+            rt.handle_buffer_open(
+                &ws_id,
+                "agent-1",
+                None,
+                &json!({ "ticket_id": "t_01", "path": "src/lib.rs" }),
+                102,
+            ),
+        ),
+        (
+            "symbol.rename.preview",
+            rt.handle_symbol_op(
+                &ws_id,
+                "symbol.rename",
+                "agent-1",
+                None,
+                &json!({ "preview": true, "old_name": "sample", "new_name": "renamed" }),
+                103,
+            ),
+        ),
+        (
+            "symbol.transform.preview",
+            rt.handle_symbol_transform(
+                &ws_id,
+                "agent-1",
+                None,
+                &json!({ "preview": true, "query": "(identifier) @id", "replacement": "x" }),
+                104,
+            ),
+        ),
+        (
+            "workspace_project_dir_and_exclusions",
+            rt.workspace_project_dir_and_exclusions(&ws_id, false)
+                .map(|_| Value::Null),
+        ),
+        (
+            "symbol.find",
+            rt.handle_symbol_query(
+                &ws_id,
+                "symbol.find",
+                None,
+                &json!({ "name": "sample", "scope": "workspace" }),
+            ),
+        ),
+        (
+            "git.status",
+            rt.handle_git_tool(&ws_id, "git.status", "agent-1", &json!({}), 105, false),
+        ),
+    ];
+
+    let expected = cases.len() as u64;
+    for (label, res) in cases {
+        let err = res.expect_err(label);
+        assert_eq!(err.code, "db_error", "{label}: {}", err.message);
+        assert!(
+            err.message.contains("ignored_paths_json"),
+            "{label}: {}",
+            err.message
+        );
+    }
+    assert_eq!(rt.metrics.persist_errors.load(Ordering::Relaxed), expected);
+
+    std::fs::remove_dir_all(&proj).ok();
+}

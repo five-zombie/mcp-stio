@@ -103,8 +103,7 @@ impl ToolRuntime {
                 ));
             }
             let dir = PathBuf::from(&ws.project_dir);
-            let ignored: Vec<String> =
-                serde_json::from_str(&ws.ignored_paths_json).unwrap_or_default();
+            let ignored = self.parse_workspace_ignored_paths(&ws.ignored_paths_json)?;
             let enforce_trusted = !self.trusted_dir_projects.is_empty();
             mcp_studio_core::policy::resolve_safe_path(
                 &dir,
@@ -1044,8 +1043,7 @@ impl ToolRuntime {
                     "workspace project_dir is not configured",
                 ));
             }
-            let ignored: Vec<String> =
-                serde_json::from_str(&ws.ignored_paths_json).unwrap_or_default();
+            let ignored = self.parse_workspace_ignored_paths(&ws.ignored_paths_json)?;
             (PathBuf::from(&ws.project_dir), ignored)
         };
         self.sync_workspace_index_nonblocking(workspace_id, &proj_dir, &ignored, now)?;
@@ -1323,9 +1321,21 @@ impl ToolRuntime {
                     repo::get_ticket(conn.conn(), workspace_id, tid),
                 ) && !ws.project_dir.trim().is_empty()
                 {
-                    let ignored: Vec<String> =
-                        serde_json::from_str(&ws.ignored_paths_json).unwrap_or_default();
-                    Some((PathBuf::from(&ws.project_dir), ignored, ticket))
+                    match self.parse_workspace_ignored_paths(&ws.ignored_paths_json) {
+                        Ok(ignored) => Some((PathBuf::from(&ws.project_dir), ignored, ticket)),
+                        Err(e) => {
+                            eprintln!(
+                                "{}",
+                                json!({
+                                    "level": "warn",
+                                    "msg": "skipping symbol index sync: corrupt workspace ignored_paths_json",
+                                    "workspace_id": workspace_id,
+                                    "error": e.message,
+                                })
+                            );
+                            None
+                        }
+                    }
                 } else {
                     None
                 }
@@ -1593,8 +1603,7 @@ impl ToolRuntime {
                     "workspace project_dir is not configured",
                 ));
             }
-            let ignored: Vec<String> =
-                serde_json::from_str(&ws.ignored_paths_json).unwrap_or_default();
+            let ignored = self.parse_workspace_ignored_paths(&ws.ignored_paths_json)?;
             let proj_dir = PathBuf::from(&ws.project_dir);
 
             let mut mpaths: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();

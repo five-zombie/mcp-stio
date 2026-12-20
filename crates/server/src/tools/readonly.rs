@@ -134,8 +134,7 @@ impl ToolRuntime {
                     "workspace project_dir is not configured",
                 ));
             }
-            let ignored: Vec<String> =
-                serde_json::from_str(&ws.ignored_paths_json).unwrap_or_default();
+            let ignored = self.parse_workspace_ignored_paths(&ws.ignored_paths_json)?;
             (PathBuf::from(&ws.project_dir), ignored)
         };
         let exclusions = mcp_studio_core::policy::effective_read_exclusions(
@@ -677,8 +676,7 @@ impl ToolRuntime {
                     "workspace project_dir is not configured",
                 ));
             }
-            let ignored: Vec<String> =
-                serde_json::from_str(&ws.ignored_paths_json).unwrap_or_default();
+            let ignored = self.parse_workspace_ignored_paths(&ws.ignored_paths_json)?;
             (PathBuf::from(&ws.project_dir), ignored, ws.symbol_source)
         };
 

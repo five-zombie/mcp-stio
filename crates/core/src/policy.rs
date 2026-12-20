@@ -227,6 +227,18 @@ pub fn load_gitignore_patterns(project_root: &Path) -> Vec<String> {
     out
 }
 
+/// Parse workspace `ignored_paths_json` into ignore patterns.
+///
+/// Empty or whitespace-only input returns `Ok(Vec::new())`; invalid JSON returns an error
+/// so callers fail closed instead of silently dropping path exclusions.
+pub fn parse_ignored_paths_json(raw: &str) -> Result<Vec<String>, serde_json::Error> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_str::<Vec<String>>(trimmed)
+}
+
 /// Merge workspace `ignored_paths` with optional `.gitignore` patterns (deduplicated).
 pub fn effective_read_exclusions(
     project_root: &Path,
@@ -2827,5 +2839,20 @@ mod tests {
                 .is_ok()
         );
         assert!(guard.tracked_session_count() <= 3);
+    }
+
+    #[test]
+    fn t_debt_1_parse_ignored_paths_json_handles_empty_valid_and_corrupt() {
+        assert_eq!(parse_ignored_paths_json("").unwrap(), Vec::<String>::new());
+        assert_eq!(
+            parse_ignored_paths_json("   \n\t").unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            parse_ignored_paths_json(r#"[".env","secrets/"]"#).unwrap(),
+            vec![".env".to_string(), "secrets/".to_string()]
+        );
+        assert!(parse_ignored_paths_json("{not-valid-json").is_err());
+        assert!(parse_ignored_paths_json(r#"{"pattern":".env"}"#).is_err());
     }
 }

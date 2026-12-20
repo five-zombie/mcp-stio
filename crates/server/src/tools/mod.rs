@@ -1192,6 +1192,21 @@ impl ToolRuntime {
         }
     }
 
+    /// Parse workspace `ignored_paths_json`, counting `persist_errors` and failing closed
+    /// with `db_error` when the stored JSON is corrupt.
+    pub(super) fn parse_workspace_ignored_paths(
+        &self,
+        raw: &str,
+    ) -> Result<Vec<String>, ToolFailure> {
+        mcp_studio_core::policy::parse_ignored_paths_json(raw).map_err(|e| {
+            self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+            ToolFailure::new(
+                "db_error",
+                format!("corrupt workspace ignored_paths_json: {e}"),
+            )
+        })
+    }
+
     /// Read the active Git branch name from `<project_dir>/.git/HEAD` if available.
     pub fn workspace_git_branch(&self, workspace_id: &str) -> Option<String> {
         let project_dir = {

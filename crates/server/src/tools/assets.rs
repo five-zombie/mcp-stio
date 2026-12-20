@@ -222,18 +222,8 @@ impl ToolRuntime {
                 .filter(|p| !p.trim().is_empty())
                 .map(std::path::PathBuf::from);
             let ignored: Vec<String> = match ws_opt.as_ref() {
-                Some(w) if !w.ignored_paths_json.trim().is_empty() => {
-                    serde_json::from_str::<Vec<String>>(&w.ignored_paths_json).map_err(|e| {
-                        self.metrics
-                            .persist_errors
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        ToolFailure::new(
-                            "db_error",
-                            format!("corrupt workspace ignored_paths_json: {e}"),
-                        )
-                    })?
-                }
-                _ => Vec::new(),
+                Some(w) => self.parse_workspace_ignored_paths(&w.ignored_paths_json)?,
+                None => Vec::new(),
             };
             (proj, kdir, ignored)
         };

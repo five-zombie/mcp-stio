@@ -34,8 +34,7 @@ impl ToolRuntime {
             } else {
                 PathBuf::from(&ws.project_dir)
             };
-            let ignored: Vec<String> =
-                serde_json::from_str(&ws.ignored_paths_json).unwrap_or_default();
+            let ignored = self.parse_workspace_ignored_paths(&ws.ignored_paths_json)?;
             (dir, ignored)
         };
         let ctx = crate::git_ops::GitCtx {
