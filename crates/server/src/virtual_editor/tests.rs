@@ -1,0 +1,772 @@
+use super::*;
+
+fn temp_workspace(tag: &str) -> (PathBuf, PathBuf) {
+    let base = std::env::temp_dir().join(format!(
+        "mcp-studio-ve-t35-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let proj = base.join("proj");
+    let journal = base.join("journals");
+    std::fs::create_dir_all(proj.join("src")).unwrap();
+    std::fs::create_dir_all(&journal).unwrap();
+    (base, proj)
+}
+
+fn update_target(path: &str) -> Vec<FileTarget> {
+    vec![FileTarget {
+        path: path.to_string(),
+        op: FileOp::Update,
+        symbol: None,
+    }]
+}
+
+#[test]
+fn shared_arc_base_trunk_deduplicates_ram_across_concurrent_tickets() {
+    let (base, proj) = temp_workspace("arc-dedup");
+    let content = "a".repeat(4096);
+    std::fs::write(proj.join("src/big.txt"), &content).unwrap();
+
+    let mut mgr = VirtualEditorManager::new(base.join("journals"));
+    let targets = update_target("src/big.txt");
+
+    mgr.open_buffer(
+        "ws1",
+        &proj,
+        "t1",
+        "agent-a",
+        "src/big.txt",
+        &targets,
+        None,
+        1_000,
+    )
+    .unwrap();
+    let ram_one = mgr.workspace_ram_bytes("ws1");
+    assert_eq!(
+        ram_one, 4096,
+        "single unpatched session must share one 4KiB Arc<[u8]> with BufferStore"
+    );
+
+    mgr.open_buffer(
+        "ws1",
+        &proj,
+        "t2",
+        "agent-b",
+        "src/big.txt",
+        &targets,
+        None,
+        2_000,
+    )
+    .unwrap();
+    let ram_two = mgr.workspace_ram_bytes("ws1");
+    assert_eq!(
+        ram_two, 4096,
+        "second ticket opening identical file version must share the exact same Arc<[u8]> without 2x RAM"
+    );
+
+    let ws = mgr.workspaces.get("ws1").unwrap();
+    let s1 = ws
+        .sessions
+        .get(&("t1".into(), "src/big.txt".into()))
+        .unwrap();
+    let s2 = ws
+        .sessions
+        .get(&("t2".into(), "src/big.txt".into()))
+        .unwrap();
+    assert!(Arc::ptr_eq(&s1.base_trunk, &s2.base_trunk));
+
+    std::fs::remove_dir_all(&base).ok();
+}
+
+#[test]
+fn reclaim_evicts_cold_buffers_preserves_pinned_and_reloads_deltas_transparently() {
+    let (base, proj) = temp_workspace("reclaim-reload");
+    std::fs::write(proj.join("src/a.rs"), "pub fn alpha() -> i32 { 1 }\n").unwrap();
+    std::fs::write(
+        proj.join("src/b.rs"),
+        "pub fn beta() -> i32 { 200 }\npub fn gamma() -> i32 { 300 }\n",
+    )
+    .unwrap();
+
+    let mut mgr = VirtualEditorManager::new(base.join("journals"));
+    let t_a = update_target("src/a.rs");
+    let t_b = update_target("src/b.rs");
+
+    mgr.open_buffer("ws1", &proj, "t1", "agent-a", "src/a.rs", &t_a, None, 1_000)
+        .unwrap();
+    mgr.open_buffer("ws1", &proj, "t2", "agent-b", "src/b.rs", &t_b, None, 2_000)
+        .unwrap();
+
+    // Patch both tickets so both have live delta ops in their SSD journals.
+    mgr.patch_buffer_snippet(
+        "ws1", "t1", None, "src/a.rs", "alpha", "{ 1 }", "{ 111 }", None, 3_000,
+    )
+    .unwrap();
+    mgr.patch_buffer_snippet(
+        "ws1", "t2", None, "src/b.rs", "beta", "{ 200 }", "{ 222 }", None, 4_000,
+    )
+    .unwrap();
+
+    // Pin t1 (simulating QuiesceGate) and trigger Critical reclaim.
+    mgr.set_ticket_pinned("ws1", "t1", "src/a.rs", true)
+        .unwrap();
+    let stats = mgr.reclaim(PressureLevel::Critical, 0, 100_000, true);
+    assert!(
+        stats.idle_evicted + stats.budget_evicted >= 1,
+        "cold non-pinned buffer t2 must be evicted: {stats:?}"
+    );
+
+    {
+        let ws = mgr.workspaces.get("ws1").unwrap();
+        let id1 = session_store_id("t1", "src/a.rs");
+        let id2 = session_store_id("t2", "src/b.rs");
+        assert!(
+            ws.store.is_materialized(&id1, "src/a.rs"),
+            "pinned buffer t1 must remain materialized"
+        );
+        assert!(
+            !ws.store.is_materialized(&id2, "src/b.rs"),
+            "unpinned cold buffer t2 must be evicted to SSD journal"
+        );
+    }
+
+    // Accessing evicted t2 transparently reloads from base_trunk + journal with delta intact!
+    let preview = mgr.preview_buffer("ws1", "t2", None, "src/b.rs").unwrap();
+    assert_eq!(
+        preview,
+        "pub fn beta() -> i32 { 222 }\npub fn gamma() -> i32 { 300 }\n"
+    );
+
+    // Follow-up non-overlapping patch & commit on the reloaded buffer must preserve both deltas.
+    mgr.patch_buffer_snippet(
+        "ws1", "t2", None, "src/b.rs", "gamma", "{ 300 }", "{ 333 }", None, 101_000,
+    )
+    .unwrap();
+    let committed = mgr
+        .commit_ticket("ws1", &proj, "t2", &t_b, CommitOptions::default(), 102_000)
+        .unwrap();
+    assert_eq!(committed.len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(proj.join("src/b.rs")).unwrap(),
+        "pub fn beta() -> i32 { 222 }\npub fn gamma() -> i32 { 333 }\n"
+    );
+
+    std::fs::remove_dir_all(&base).ok();
+}
+
+#[test]
+fn orphan_committed_log_pruned_when_last_session_for_path_finishes() {
+    let (base, proj) = temp_workspace("prune-log");
+    std::fs::write(
+        proj.join("src/lib.rs"),
+        "pub fn one() -> i32 { 1 }\npub fn two() -> i32 { 2 }\n",
+    )
+    .unwrap();
+
+    let mut mgr = VirtualEditorManager::new(base.join("journals"));
+    let targets = update_target("src/lib.rs");
+
+    // Open two concurrent sessions on the same file.
+    mgr.open_buffer(
+        "ws1",
+        &proj,
+        "t1",
+        "agent-a",
+        "src/lib.rs",
+        &targets,
+        None,
+        1_000,
+    )
+    .unwrap();
+    mgr.open_buffer(
+        "ws1",
+        &proj,
+        "t2",
+        "agent-b",
+        "src/lib.rs",
+        &targets,
+        None,
+        1_100,
+    )
+    .unwrap();
+
+    mgr.patch_buffer_snippet(
+        "ws1",
+        "t1",
+        None,
+        "src/lib.rs",
+        "one",
+        "{ 1 }",
+        "{ 10 }",
+        None,
+        2_000,
+    )
+    .unwrap();
+    mgr.commit_ticket(
+        "ws1",
+        &proj,
+        "t1",
+        &targets,
+        CommitOptions::default(),
+        3_000,
+    )
+    .unwrap();
+
+    // While t2 is still open on src/lib.rs, committed_log MUST be retained for rebasing.
+    assert!(
+        mgr.workspaces
+            .get("ws1")
+            .unwrap()
+            .committed_log
+            .contains_key("src/lib.rs")
+    );
+
+    // Once t2 finishes (discard or commit), orphan committed_log entry is automatically pruned.
+    mgr.discard_buffer("ws1", "t2").unwrap();
+    assert!(
+        !mgr.workspaces
+            .get("ws1")
+            .unwrap()
+            .committed_log
+            .contains_key("src/lib.rs"),
+        "orphan committed_log must be pruned when no active sessions reference the path"
+    );
+
+    std::fs::remove_dir_all(&base).ok();
+}
+
+#[test]
+fn i2_a1_three_sequential_patches_preview_equals_committed_disk_bytes() {
+    let (base, proj) = temp_workspace("i2-a1-multi-patch");
+    let orig = concat!(
+        "package main\n\n",
+        "func first() int { return 1 }\n",
+        "func second() int { return 2 }\n",
+        "func third() int { return 3 }\n",
+    );
+    std::fs::write(proj.join("src/main.go"), orig).unwrap();
+
+    let mut mgr = VirtualEditorManager::new(base.join("journals"));
+    let targets = update_target("src/main.go");
+    mgr.open_buffer(
+        "ws1",
+        &proj,
+        "t1",
+        "agent-a",
+        "src/main.go",
+        &targets,
+        None,
+        1_000,
+    )
+    .unwrap();
+
+    // Three consecutive length-changing patches (each shifts downstream byte offsets).
+    mgr.patch_buffer_snippet(
+        "ws1",
+        "t1",
+        None,
+        "src/main.go",
+        "",
+        "return 1",
+        "return 100001",
+        None,
+        1_100,
+    )
+    .unwrap();
+    mgr.patch_buffer_snippet(
+        "ws1",
+        "t1",
+        None,
+        "src/main.go",
+        "",
+        "return 2",
+        "return 200002",
+        None,
+        1_200,
+    )
+    .unwrap();
+    mgr.patch_buffer_snippet(
+        "ws1",
+        "t1",
+        None,
+        "src/main.go",
+        "",
+        "return 3",
+        "return 300003",
+        None,
+        1_300,
+    )
+    .unwrap();
+
+    let preview = mgr
+        .preview_buffer("ws1", "t1", None, "src/main.go")
+        .unwrap();
+    let committed = mgr
+        .commit_ticket(
+            "ws1",
+            &proj,
+            "t1",
+            &targets,
+            CommitOptions::default(),
+            1_400,
+        )
+        .unwrap();
+    assert_eq!(committed.len(), 1);
+    let disk = std::fs::read_to_string(proj.join("src/main.go")).unwrap();
+    assert_eq!(
+        preview, disk,
+        "buffer.preview must be 100% byte-identical to disk after buffer.commit"
+    );
+    assert!(disk.contains("return 100001"));
+    assert!(disk.contains("return 200002"));
+    assert!(disk.contains("return 300003"));
+
+    std::fs::remove_dir_all(&base).ok();
+}
+
+#[test]
+fn i2_a2_zero_range_prepend_guard_and_whole_file_replace_mode() {
+    let (base, proj) = temp_workspace("i2-a2-replace-guard");
+    let orig = "pub fn old() -> i32 { 1 }\n";
+    std::fs::write(proj.join("src/lib.rs"), orig).unwrap();
+
+    let mut mgr = VirtualEditorManager::new(base.join("journals"));
+    let targets = update_target("src/lib.rs");
+    mgr.open_buffer(
+        "ws1",
+        &proj,
+        "t1",
+        "agent-a",
+        "src/lib.rs",
+        &targets,
+        None,
+        1_000,
+    )
+    .unwrap();
+
+    // Guard rejects start=0, end=0 on non-empty update buffer without allow_prepend=true.
+    let err = mgr
+        .patch_buffer(
+            "ws1",
+            "t1",
+            None,
+            "src/lib.rs",
+            "",
+            0,
+            0,
+            "pub fn replaced() -> i32 { 2 }\n",
+            None,
+            false,
+            1_100,
+        )
+        .unwrap_err();
+    assert!(err.contains("refusing to prepend"), "err={err}");
+    assert_eq!(
+        mgr.preview_buffer("ws1", "t1", None, "src/lib.rs").unwrap(),
+        orig,
+        "rejected prepend must leave buffer untouched"
+    );
+
+    // Explicit whole-file replace replaces the entire file cleanly without prepending.
+    let new_file = "pub fn replaced() -> i32 { 2 }\n";
+    mgr.replace_buffer("ws1", "t1", None, "src/lib.rs", new_file, None, 1_200)
+        .unwrap();
+    let preview = mgr.preview_buffer("ws1", "t1", None, "src/lib.rs").unwrap();
+    assert_eq!(preview, new_file);
+
+    // Explicit allow_prepend=true still permits intentional header insertion at byte 0.
+    mgr.patch_buffer(
+        "ws1",
+        "t1",
+        None,
+        "src/lib.rs",
+        "",
+        0,
+        0,
+        "// header\n",
+        None,
+        true,
+        1_300,
+    )
+    .unwrap();
+    let preview_with_header = mgr.preview_buffer("ws1", "t1", None, "src/lib.rs").unwrap();
+    assert_eq!(
+        preview_with_header,
+        "// header\npub fn replaced() -> i32 { 2 }\n"
+    );
+
+    mgr.commit_ticket(
+        "ws1",
+        &proj,
+        "t1",
+        &targets,
+        CommitOptions::default(),
+        1_400,
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(proj.join("src/lib.rs")).unwrap(),
+        preview_with_header
+    );
+
+    std::fs::remove_dir_all(&base).ok();
+}
+
+#[test]
+fn i2_a3_preflight_fail_discard_reopen_repatch_commit_has_no_stale_conflict() {
+    let (base, proj) = temp_workspace("i2-a3-stale-purge");
+    let mut mgr = VirtualEditorManager::new(base.join("journals"));
+    let create_targets = vec![
+        FileTarget {
+            path: "src/good.rs".to_string(),
+            op: FileOp::Create,
+            symbol: None,
+        },
+        FileTarget {
+            path: "src/bad.rs".to_string(),
+            op: FileOp::Create,
+            symbol: None,
+        },
+    ];
+
+    // Open two new files (both use unit `__file__`); one valid, one broken syntax.
+    mgr.open_buffer(
+        "ws1",
+        &proj,
+        "t1",
+        "agent-a",
+        "src/good.rs",
+        &[create_targets[0].clone()],
+        Some(true),
+        1_000,
+    )
+    .unwrap();
+    mgr.open_buffer(
+        "ws1",
+        &proj,
+        "t1",
+        "agent-a",
+        "src/bad.rs",
+        &[create_targets[1].clone()],
+        Some(true),
+        1_000,
+    )
+    .unwrap();
+
+    mgr.replace_buffer(
+        "ws1",
+        "t1",
+        None,
+        "src/good.rs",
+        "pub fn ok() -> i32 { 1 }\n",
+        None,
+        1_100,
+    )
+    .unwrap();
+    mgr.replace_buffer(
+        "ws1",
+        "t1",
+        None,
+        "src/bad.rs",
+        "pub fn broken( -> {\n",
+        None,
+        1_100,
+    )
+    .unwrap();
+
+    // Commit fails preflight on src/bad.rs -> MUST NOT write src/good.rs or leave stale `__file__` units.
+    let fail_err = mgr
+        .commit_ticket(
+            "ws1",
+            &proj,
+            "t1",
+            &create_targets,
+            CommitOptions::default(),
+            1_200,
+        )
+        .unwrap_err();
+    assert!(fail_err.contains("preflight failed"), "err={fail_err}");
+    assert!(
+        !proj.join("src/good.rs").exists(),
+        "two-phase preflight failure must leave disk untouched"
+    );
+
+    // Discard -> reopen -> re-patch -> commit must succeed without `first-committer-wins`.
+    mgr.discard_buffer("ws1", "t1").unwrap();
+    mgr.open_buffer(
+        "ws1",
+        &proj,
+        "t1",
+        "agent-a",
+        "src/good.rs",
+        &[create_targets[0].clone()],
+        Some(true),
+        1_300,
+    )
+    .unwrap();
+    mgr.open_buffer(
+        "ws1",
+        &proj,
+        "t1",
+        "agent-a",
+        "src/bad.rs",
+        &[create_targets[1].clone()],
+        Some(true),
+        1_300,
+    )
+    .unwrap();
+    mgr.replace_buffer(
+        "ws1",
+        "t1",
+        None,
+        "src/good.rs",
+        "pub fn ok() -> i32 { 1 }\n",
+        None,
+        1_400,
+    )
+    .unwrap();
+    mgr.replace_buffer(
+        "ws1",
+        "t1",
+        None,
+        "src/bad.rs",
+        "pub fn fixed() -> i32 { 2 }\n",
+        None,
+        1_400,
+    )
+    .unwrap();
+
+    let committed = mgr
+        .commit_ticket(
+            "ws1",
+            &proj,
+            "t1",
+            &create_targets,
+            CommitOptions::default(),
+            1_500,
+        )
+        .unwrap();
+    assert_eq!(committed.len(), 2);
+    assert_eq!(
+        std::fs::read_to_string(proj.join("src/good.rs")).unwrap(),
+        "pub fn ok() -> i32 { 1 }\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(proj.join("src/bad.rs")).unwrap(),
+        "pub fn fixed() -> i32 { 2 }\n"
+    );
+
+    std::fs::remove_dir_all(&base).ok();
+}
+
+#[test]
+fn f42_copy_asset_to_workspace_enforces_boundaries_extensions_and_locks() {
+    use mcp_studio_core::editor::commit::CopyConflictPolicy;
+    use mcp_studio_core::editor::gate::Begin;
+
+    let (base, proj) = temp_workspace("f42-asset-copy");
+    let assets_img_dir = proj.join(".specs/raw-assets/images");
+    let assets_raw_dir = proj.join(".specs/raw-assets/raws");
+    std::fs::create_dir_all(&assets_img_dir).unwrap();
+    std::fs::create_dir_all(&assets_raw_dir).unwrap();
+    std::fs::create_dir_all(proj.join(".git")).unwrap();
+
+    let png_bytes: Vec<u8> = [
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0xFF, 0x00, 0xEE, 0x11,
+    ]
+    .to_vec();
+    let src_png = assets_img_dir.join("logo.png");
+    std::fs::write(&src_png, &png_bytes).unwrap();
+
+    let src_md = assets_raw_dir.join("guide.md");
+    std::fs::write(
+        &src_md, "# Guide
+",
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("src/guide.md"),
+        "# Existing
+",
+    )
+    .unwrap();
+
+    let mut mgr = VirtualEditorManager::new(base.join("journals"));
+    let ignored = vec!["generated/".to_string()];
+
+    // 1. Custom knowledge_dir (`.specs/`) rejected via `is_knowledges_path_in`.
+    let err = mgr
+        .copy_asset_to_workspace(
+            "ws1",
+            &proj,
+            ".specs",
+            &ignored,
+            "t1",
+            &src_png,
+            "logo.png",
+            ".specs/logo.png",
+            CopyConflictPolicy::Reject,
+            1_000,
+        )
+        .unwrap_err();
+    assert!(err.contains(".specs/"), "expected .specs/ rejection: {err}");
+
+    // 2. Forbidden directory rejected.
+    let err = mgr
+        .copy_asset_to_workspace(
+            "ws1",
+            &proj,
+            ".specs",
+            &ignored,
+            "t1",
+            &src_png,
+            "logo.png",
+            ".git/logo.png",
+            CopyConflictPolicy::Reject,
+            1_000,
+        )
+        .unwrap_err();
+    assert!(err.contains("forbidden"), "{err}");
+
+    // 3. ignored_paths rejected.
+    let err = mgr
+        .copy_asset_to_workspace(
+            "ws1",
+            &proj,
+            ".specs",
+            &ignored,
+            "t1",
+            &src_png,
+            "logo.png",
+            "generated/logo.png",
+            CopyConflictPolicy::Reject,
+            1_000,
+        )
+        .unwrap_err();
+    assert!(err.contains("ignored_paths"), "{err}");
+
+    // 4. Extension mismatch rejected (both different ext and missing ext).
+    let err = mgr
+        .copy_asset_to_workspace(
+            "ws1",
+            &proj,
+            ".specs",
+            &ignored,
+            "t1",
+            &src_png,
+            "logo.png",
+            "public/logo.js",
+            CopyConflictPolicy::Reject,
+            1_000,
+        )
+        .unwrap_err();
+    assert!(err.contains("extension_mismatch"), "{err}");
+
+    let err = mgr
+        .copy_asset_to_workspace(
+            "ws1",
+            &proj,
+            ".specs",
+            &ignored,
+            "t1",
+            &src_png,
+            "logo.png",
+            "public/logo",
+            CopyConflictPolicy::Reject,
+            1_000,
+        )
+        .unwrap_err();
+    assert!(err.contains("extension_mismatch"), "{err}");
+
+    // 5. File opened in virtual buffer by another ticket rejected.
+    let targets = update_target("src/guide.md");
+    mgr.open_buffer(
+        "ws1",
+        &proj,
+        "t_other",
+        "agent-other",
+        "src/guide.md",
+        &targets,
+        None,
+        1_100,
+    )
+    .unwrap();
+    let err = mgr
+        .copy_asset_to_workspace(
+            "ws1",
+            &proj,
+            ".specs",
+            &ignored,
+            "t1",
+            &src_md,
+            "guide.md",
+            "src/guide.md",
+            CopyConflictPolicy::Overwrite,
+            1_200,
+        )
+        .unwrap_err();
+    assert!(err.contains("opened in a virtual buffer"), "{err}");
+
+    // 6. Destination held by QuiesceGate rejected.
+    {
+        let ws = mgr.ensure_workspace("ws1", &proj).unwrap();
+        assert!(matches!(
+            ws.pipeline
+                .gate_mut()
+                .begin("public/held.png", "t_other", 1_250),
+            Begin::Acquired { .. }
+        ));
+    }
+    let err = mgr
+        .copy_asset_to_workspace(
+            "ws1",
+            &proj,
+            ".specs",
+            &ignored,
+            "t1",
+            &src_png,
+            "logo.png",
+            "public/held.png",
+            CopyConflictPolicy::Reject,
+            1_300,
+        )
+        .unwrap_err();
+    assert!(err.contains("held"), "{err}");
+    {
+        let ws = mgr.ensure_workspace("ws1", &proj).unwrap();
+        let _ = ws
+            .pipeline
+            .gate_mut()
+            .finish("public/held.png", "t_other", 1_310);
+    }
+
+    // 7. Valid binary copy succeeds and leaves source untouched.
+    let copied = mgr
+        .copy_asset_to_workspace(
+            "ws1",
+            &proj,
+            ".specs",
+            &ignored,
+            "t1",
+            &src_png,
+            "logo.png",
+            "public/logo.png",
+            CopyConflictPolicy::Reject,
+            1_400,
+        )
+        .unwrap();
+    assert_eq!(copied.dest_path, "public/logo.png");
+    assert_eq!(copied.bytes, png_bytes.len() as u64);
+    assert!(!copied.replaced);
+    assert!(!copied.renamed);
+    assert_eq!(
+        std::fs::read(proj.join("public/logo.png")).unwrap(),
+        png_bytes
+    );
+    assert_eq!(std::fs::read(&src_png).unwrap(), png_bytes);
+
+    std::fs::remove_dir_all(&base).ok();
+}
