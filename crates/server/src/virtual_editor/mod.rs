@@ -2199,7 +2199,7 @@ impl VirtualEditorManager {
                     ..
                 } => {
                     let after_bytes =
-                        std::fs::read(project_dir.join(&pub_path)).unwrap_or_default();
+                        read_bytes_or_empty_if_not_found(&project_dir.join(&pub_path), &pub_path)?;
                     let after_hash = sha256_bytes(&after_bytes);
                     let after_content = String::from_utf8_lossy(&after_bytes).into_owned();
                     let diff = build_unified_diff(&pub_path, &before_content, &after_content, 3);
@@ -2228,7 +2228,8 @@ impl VirtualEditorManager {
 
         // 2. Execute atomic file deletions (`op: "delete"`, `symbol: None`) through `QuiesceGate`.
         for del_path in &whole_file_deletes {
-            let before_disk_bytes = std::fs::read(project_dir.join(del_path)).unwrap_or_default();
+            let before_disk_bytes =
+                read_bytes_or_empty_if_not_found(&project_dir.join(del_path), del_path)?;
             let before_hash = sha256_bytes(&before_disk_bytes);
             let before_content = String::from_utf8_lossy(&before_disk_bytes).into_owned();
             let diff = build_unified_diff(del_path, &before_content, "", 3);
@@ -2443,6 +2444,16 @@ pub struct AssetCopyOutcome {
     pub renamed: bool,
 }
 
+/// Read file bytes, returning empty bytes only when the path is absent (`NotFound`).
+/// Propagates all other I/O errors so provenance hashes and diffs are never corrupted silently.
+fn read_bytes_or_empty_if_not_found(abs: &Path, label: &str) -> Result<Vec<u8>, String> {
+    match std::fs::read(abs) {
+        Ok(bytes) => Ok(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("failed reading '{label}': {e}")),
+    }
+}
+
 /// Selectively revert a previously recorded `ProvenanceEntry` on disk atomically.
 pub fn revert_provenance_entry(
     project_dir: &Path,
@@ -2456,7 +2467,7 @@ pub fn revert_provenance_entry(
     let rel = safe_relative(&entry.path)
         .ok_or_else(|| format!("invalid path in provenance entry: '{}'", entry.path))?;
     let abs = project_dir.join(&rel);
-    let current_bytes = std::fs::read(&abs).unwrap_or_default();
+    let current_bytes = read_bytes_or_empty_if_not_found(&abs, &entry.path)?;
     let current_hash = sha256_bytes(&current_bytes);
     if !force && current_hash != entry.after_hash {
         return Err(format!(

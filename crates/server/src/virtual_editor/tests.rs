@@ -770,3 +770,99 @@ fn f42_copy_asset_to_workspace_enforces_boundaries_extensions_and_locks() {
 
     std::fs::remove_dir_all(&base).ok();
 }
+
+#[test]
+fn aud_a2_04_read_bytes_distinguishes_not_found_from_io_error() {
+    let (base, proj) = temp_workspace("aud-a2-04-read");
+    let file_path = proj.join("src/ok.txt");
+    std::fs::write(&file_path, b"hello").unwrap();
+    assert_eq!(
+        read_bytes_or_empty_if_not_found(&file_path, "src/ok.txt").unwrap(),
+        b"hello"
+    );
+
+    let missing_path = proj.join("src/missing.txt");
+    assert_eq!(
+        read_bytes_or_empty_if_not_found(&missing_path, "src/missing.txt").unwrap(),
+        Vec::<u8>::new()
+    );
+
+    // Reading a directory always fails with a non-NotFound I/O error (even as root).
+    let dir_path = proj.join("src/is_a_dir");
+    std::fs::create_dir_all(&dir_path).unwrap();
+    let err = read_bytes_or_empty_if_not_found(&dir_path, "src/is_a_dir").unwrap_err();
+    assert!(err.contains("failed reading 'src/is_a_dir'"), "{err}");
+
+    std::fs::remove_dir_all(&base).ok();
+}
+
+#[test]
+fn aud_a2_04_commit_delete_and_revert_propagate_non_not_found_io_errors() {
+    let (base, proj) = temp_workspace("aud-a2-04-prov");
+    let dir_target = proj.join("src/target.rs");
+    std::fs::create_dir_all(&dir_target).unwrap();
+
+    // 1. commit_ticket whole-file delete aborts with read error instead of hashing empty bytes.
+    let mut mgr = VirtualEditorManager::new(base.join("journals"));
+    let delete_manifest = vec![FileTarget {
+        path: "src/target.rs".to_string(),
+        op: FileOp::Delete,
+        symbol: None,
+    }];
+    let del_err = mgr
+        .commit_ticket(
+            "ws1",
+            &proj,
+            "t_del",
+            &delete_manifest,
+            CommitOptions::default(),
+            1_000,
+        )
+        .unwrap_err();
+    assert!(
+        del_err.contains("failed reading 'src/target.rs'"),
+        "{del_err}"
+    );
+    assert!(
+        dir_target.is_dir(),
+        "directory must remain intact on read error"
+    );
+
+    // 2. revert_provenance_entry propagates non-NotFound I/O error even with force=true.
+    let empty_hash = sha256_bytes(&[]);
+    let entry_dir = ProvenanceEntry {
+        id: 1,
+        workspace_id: "ws1".into(),
+        ticket_id: "t_rev".into(),
+        agent_id: "agent-a".into(),
+        mcp_session_id: None,
+        model_entry_key: None,
+        path: "src/target.rs".into(),
+        op: "published".into(),
+        before_hash: sha256_bytes(b"old"),
+        after_hash: empty_hash.clone(),
+        before_content: "old".into(),
+        unified_diff: String::new(),
+        created_at: 1,
+        reverted_at: None,
+    };
+    let rev_err = revert_provenance_entry(&proj, &entry_dir, true).unwrap_err();
+    assert!(
+        rev_err.contains("failed reading 'src/target.rs'"),
+        "{rev_err}"
+    );
+
+    // 3. revert_provenance_entry still treats NotFound cleanly as empty current bytes.
+    let entry_missing = ProvenanceEntry {
+        path: "src/already_removed.rs".into(),
+        before_hash: empty_hash.clone(),
+        after_hash: empty_hash.clone(),
+        before_content: String::new(),
+        ..entry_dir
+    };
+    let (new_hash, _diff, op) = revert_provenance_entry(&proj, &entry_missing, false).unwrap();
+    assert_eq!(new_hash, empty_hash);
+    assert_eq!(op, "deleted");
+
+    std::fs::remove_dir_all(&base).ok();
+}
