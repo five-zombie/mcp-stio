@@ -25,7 +25,7 @@ fn test_state(setup_token: Option<&str>) -> SharedState {
     let cfg = crate::config::Config::default();
     crate::http::build_state(
         &cfg,
-        "/tmp/mcp-studio-control-test",
+        &dir.to_string_lossy(),
         runtime,
         setup_token,
         Arc::new(Logger::new(crate::config::Level::Error)),
@@ -1170,7 +1170,7 @@ async fn trusted_proxy_https_origin_and_secure_cookie() {
     let runtime = crate::tools::ToolRuntime::new(db, 60_000);
     let state = crate::http::build_state(
         &cfg,
-        "/tmp/mcp-studio-cp-tls-test",
+        &dir.to_string_lossy(),
         runtime,
         Some("tok-tls-1"),
         Arc::new(Logger::new(crate::config::Level::Error)),
@@ -2261,7 +2261,7 @@ async fn f26_guard_admits_configured_public_origin() {
     let runtime = crate::tools::ToolRuntime::new(db, 60_000);
     let state = crate::http::build_state(
         &cfg,
-        "/tmp/mcp-studio-cp-puborigin",
+        &dir.to_string_lossy(),
         runtime,
         Some("tok-pub-1"),
         Arc::new(Logger::new(crate::config::Level::Error)),
@@ -2321,7 +2321,7 @@ async fn wildcard_bind_allows_loopback_and_ip_literals_but_rejects_foreign_domai
     let runtime = crate::tools::ToolRuntime::new(db, 60_000);
     let state = crate::http::build_state(
         &cfg,
-        "/tmp/mcp-studio-cp-wildcard",
+        &dir.to_string_lossy(),
         runtime,
         Some("tok-wildcard-1"),
         Arc::new(Logger::new(crate::config::Level::Error)),

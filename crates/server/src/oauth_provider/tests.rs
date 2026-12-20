@@ -48,7 +48,7 @@ fn oauth_test_state() -> (SharedState, String, i64) {
     let cfg = crate::config::Config::default();
     let state = crate::http::build_state(
         &cfg,
-        "/tmp/mcp-studio-oauth-test",
+        &dir.to_string_lossy(),
         runtime.clone(),
         None,
         Arc::new(crate::logging::Logger::new(crate::config::Level::Error)),
@@ -477,7 +477,7 @@ fn oauth_state_with_config(cfg: crate::config::Config) -> (SharedState, String, 
     let runtime = crate::tools::ToolRuntime::new(db, 60_000);
     let state = crate::http::build_state(
         &cfg,
-        "/tmp/mcp-studio-oauth-cfg-test",
+        &dir.to_string_lossy(),
         runtime.clone(),
         None,
         Arc::new(crate::logging::Logger::new(crate::config::Level::Error)),

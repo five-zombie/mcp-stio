@@ -2341,7 +2341,13 @@ mod tests {
         let rt = crate::tools::ToolRuntime::new_with_options(db, 5000, pepper, mk, vec![]);
         let cfg = crate::config::Config::default();
         let logger = Arc::new(crate::logging::Logger::new(crate::config::Level::Error));
-        let state = crate::http::build_state(&cfg, "/tmp", rt, None, logger);
+        let state = crate::http::build_state(
+            &cfg,
+            &std::env::temp_dir().to_string_lossy(),
+            rt,
+            None,
+            logger,
+        );
 
         let now = crate::control::now_ms();
         let user_id = {

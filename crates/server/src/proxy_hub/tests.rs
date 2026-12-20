@@ -32,7 +32,13 @@ fn test_state() -> SharedState {
     let rt = crate::tools::ToolRuntime::new_with_options(db, 5000, pepper, mk, vec![]);
     let cfg = crate::config::Config::default();
     let logger = Arc::new(crate::logging::Logger::new(crate::config::Level::Error));
-    crate::http::build_state(&cfg, "/tmp", rt, None, logger)
+    crate::http::build_state(
+        &cfg,
+        &std::env::temp_dir().to_string_lossy(),
+        rt,
+        None,
+        logger,
+    )
 }
 
 async fn spawn_mock_serena() -> (u16, oneshot::Sender<()>) {

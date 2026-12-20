@@ -40,7 +40,7 @@ fn bearer_state(scopes: &[&str]) -> (SharedState, String) {
     let cfg = crate::config::Config::default();
     let state = build_state(
         &cfg,
-        "/tmp/mcp-studio-http-test",
+        &dir.to_string_lossy(),
         runtime.clone(),
         None,
         Arc::new(crate::logging::Logger::new(crate::config::Level::Error)),
