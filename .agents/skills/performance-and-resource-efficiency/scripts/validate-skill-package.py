@@ -12,7 +12,7 @@ from pathlib import Path
 NAME_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 LINK_PATTERN = re.compile(r"\]\(([^)]+)\)")
 INLINE_CODE_PATTERN = re.compile(r"`[^`\n]+`")
-MAX_FILE_BYTES = 1024 * 1024
+MAX_FILE_BYTES = 1024 * 1024  # hardcode-approved(rachmanzz:2026-12-21): internal safety cap, unit-tested
 
 
 def _read_bounded_text(path: Path, label: str) -> str:

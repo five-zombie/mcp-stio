@@ -1,0 +1,6 @@
+interface:
+  display_name: "Commit Parity Push Gate"
+  short_description: "Gate commits, parity, and 99% main pushes"
+  default_prompt: "Use $commit-parity-push-gate for this change: create one unique git commit per action, account for any functional or schema reduction with concrete explanations, verify confidence with live checks before pushing to main, and divert uncertain work to an emergency branch."
+policy:
+  allow_implicit_invocation: true

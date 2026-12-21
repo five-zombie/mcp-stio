@@ -1,0 +1,6 @@
+interface:
+  display_name: "SRP and Reuse Gate"
+  short_description: "Enforce SRP, reuse-first search, and lib extraction timing"
+  default_prompt: "Use $srp-reuse-gate before writing any new function or module: declare one single responsibility, record the reuse-first search with real queries and inspected files, decide reuse, extend, extract to a language-appropriate library, or create local, and run the gate script with the completed manifest."
+policy:
+  allow_implicit_invocation: true

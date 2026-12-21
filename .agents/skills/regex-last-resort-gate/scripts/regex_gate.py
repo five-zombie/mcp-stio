@@ -19,11 +19,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import os
 import re
+import stat
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+
+MAX_MANIFEST_BYTES = 16 * 1024 * 1024  # hardcode-approved(rachmanzz:2026-12-21): internal safety cap, unit-tested
 
 try:
     import re._parser as sre_parser  # Python 3.11+
@@ -1034,7 +1039,7 @@ def _leading_unbounded_in_seq(seq: Any, is_unbounded_fn: Any) -> Any | None:
 
 
 def _extract_trivial_literals(
-    node: Any, cur_flags: int, max_alts: int = 64
+    node: Any, cur_flags: int, max_alts: int = 64  # hardcode-approved(rachmanzz:2026-12-21): internal limit, callers may override
 ) -> tuple[list[str], bool] | None:
     """Returns `(literal_alternatives, used_ignorecase)` if AST matches only a finite literal set."""
     used_ic = False
@@ -1699,7 +1704,24 @@ def run_redos_probe(
             "probe_count": len(probes),
         }
 
-    data = json.loads(proc.stdout)
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        return {
+            "ok": False,
+            "timed_out": False,
+            "worst_ms": 0.0,
+            "slow_probes": [{"error": f"invalid probe JSON output: {exc}"}],
+            "probe_count": len(probes),
+        }
+    if not isinstance(data, dict):
+        return {
+            "ok": False,
+            "timed_out": False,
+            "worst_ms": 0.0,
+            "slow_probes": [{"error": "probe output root must be a JSON object"}],
+            "probe_count": len(probes),
+        }
     slow = data.get("slow", [])
     return {
         "ok": not bool(slow),
@@ -1966,10 +1988,15 @@ def evaluate_regex_gate(
 ) -> dict[str, Any]:
     if min_tests < 5:
         raise GateError(f"--min-tests floor is 5 (1 test is never enough), got {min_tests}")
-    if min_accuracy < 90.0 or min_accuracy > 100.0:
-        raise GateError(f"--min-accuracy must be within [90.0, 100.0], got {min_accuracy}")
-    if redos_max_ms <= 0.0 or redos_timeout_s <= 0.0:
-        raise GateError("ReDoS timing thresholds must be > 0")
+    if not math.isfinite(min_accuracy) or min_accuracy < 90.0 or min_accuracy > 100.0:
+        raise GateError(f"--min-accuracy must be finite and within [90.0, 100.0], got {min_accuracy}")
+    if (
+        not math.isfinite(redos_max_ms)
+        or not math.isfinite(redos_timeout_s)
+        or redos_max_ms <= 0.0
+        or redos_timeout_s <= 0.0
+    ):
+        raise GateError("ReDoS timing thresholds must be finite and > 0")
 
     clean = validate_manifest(manifest)
     alt_res = check_alternatives(clean["alternatives_evaluated"])
@@ -2135,9 +2162,29 @@ def format_human_report(res: dict[str, Any]) -> str:
 
 
 def _load_json(path_str: str) -> Any:
+    path = Path(path_str)
+    if path.is_symlink():
+        raise GateError(f"manifest must not be a symlink: '{path_str}'")
     try:
-        return json.loads(Path(path_str).read_text(encoding="utf-8"))
-    except OSError as exc:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(path), flags)
+        with os.fdopen(fd, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                raise GateError(f"manifest must be a regular file: '{path_str}'")
+            if st.st_size > MAX_MANIFEST_BYTES:
+                raise GateError(
+                    f"manifest exceeds maximum size ({MAX_MANIFEST_BYTES} bytes): '{path_str}'"
+                )
+            raw = fh.read(MAX_MANIFEST_BYTES + 1)
+        if len(raw) > MAX_MANIFEST_BYTES:
+            raise GateError(
+                f"manifest exceeds maximum size ({MAX_MANIFEST_BYTES} bytes): '{path_str}'"
+            )
+        return json.loads(raw.decode("utf-8"))
+    except GateError:
+        raise
+    except (OSError, UnicodeDecodeError) as exc:
         raise GateError(f"failed to read manifest '{path_str}': {exc}") from exc
     except json.JSONDecodeError as exc:
         raise GateError(f"invalid JSON in manifest '{path_str}': {exc}") from exc
@@ -2199,6 +2246,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.init_manifest:
             out = Path(args.init_manifest)
+            if out.exists() or out.is_symlink():
+                raise GateError(f"refusing to overwrite existing manifest path: {out}")
             out.write_text(json.dumps(SAMPLE_MANIFEST, indent=2) + "\n", encoding="utf-8")
             print(f"Wrote starter regex gate manifest to {out}")
             return 0
@@ -2209,6 +2258,8 @@ def main(argv: list[str] | None = None) -> int:
             raw_flags = [f.strip() for f in args.flags.split(",") if f.strip()]
             if args.manifest:
                 m = _load_json(args.manifest)
+                if not isinstance(m, dict):
+                    raise GateError("manifest JSON root must be an object")
                 if not pat and isinstance(m.get("pattern"), str):
                     pat = m["pattern"]
                 if not raw_flags and isinstance(m.get("flags"), list):

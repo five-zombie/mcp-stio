@@ -1,0 +1,6 @@
+interface:
+  display_name: "Regex Last Resort Gate"
+  short_description: "Use regex last; validate >= 90% and trap false confirmations"
+  default_prompt: "Use $regex-last-resort-gate before writing any regular expression: prove simpler string methods, stdlib parsers, or AST/grammar tools cannot work, then validate the approved regex against false confirmations, ReDoS, encoding traps, and portability with a >= 90% multi-case test gate."
+policy:
+  allow_implicit_invocation: true

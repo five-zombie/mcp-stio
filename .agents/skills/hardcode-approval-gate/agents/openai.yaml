@@ -1,0 +1,6 @@
+interface:
+  display_name: "Hardcode Approval Gate"
+  short_description: "Approve hardcodes with provenance or route them to config"
+  default_prompt: "Use $hardcode-approval-gate before introducing any port, host, URL, path, timeout, retry count, or credential literal: prefer configuration, otherwise ask the user for approval, record it in the manifest, attach a hardcode-approved(approver:date): reason comment, and run the gate script over the changed files."
+policy:
+  allow_implicit_invocation: true

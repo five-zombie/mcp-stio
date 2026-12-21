@@ -1,23 +1,23 @@
 {
   "skills": {
     "api-contracts-and-integrations": {
-      "commit": "92db30b6f3e61147f4c793ff647dc91179cb23fc",
-      "computedHash": "fad1f88daf47749b81a7a94aa42a4eeffb4271a6e462cbb9fc03f52cb67623ff",
+      "commit": "86c0b569f949962a94536896d2e172f69b2d7d68",
+      "computedHash": "a4ad75dcad009fca33c72434930af82f08b359708e9ebcf9068a60468d709bd8",
       "installMode": "copy",
       "skillPath": "skills/api-contracts-and-integrations/SKILL.md",
       "source": "rachmanzz/skills",
       "sourceType": "github"
     },
     "application-security-and-isolation": {
-      "commit": "92db30b6f3e61147f4c793ff647dc91179cb23fc",
-      "computedHash": "fbc2db807c6bd1648e63f7822bbd40cc5f0ef2519bdc032cc4e4d9632327cc29",
+      "commit": "86c0b569f949962a94536896d2e172f69b2d7d68",
+      "computedHash": "41964290b9904acbc701ccb4742bb2c85da23baa140e7e41f01430ae185dee3a",
       "installMode": "copy",
       "skillPath": "skills/application-security-and-isolation/SKILL.md",
       "source": "rachmanzz/skills",
       "sourceType": "github"
     },
     "architecture-and-config-hygiene": {
-      "commit": "92db30b6f3e61147f4c793ff647dc91179cb23fc",
+      "commit": "86c0b569f949962a94536896d2e172f69b2d7d68",
       "computedHash": "4db451f797d3f303229e3379b13cdb09407de1202a91480e98ff637d776750e0",
       "installMode": "copy",
       "skillPath": "skills/architecture-and-config-hygiene/SKILL.md",
@@ -25,15 +25,23 @@
       "sourceType": "github"
     },
     "business-logic-and-input-validation": {
-      "commit": "92db30b6f3e61147f4c793ff647dc91179cb23fc",
+      "commit": "86c0b569f949962a94536896d2e172f69b2d7d68",
       "computedHash": "53d914c6a445387d88a2567a844ca9a36dcd11a482805694e235ac33be10042c",
       "installMode": "copy",
       "skillPath": "skills/business-logic-and-input-validation/SKILL.md",
       "source": "rachmanzz/skills",
       "sourceType": "github"
     },
+    "commit-parity-push-gate": {
+      "commit": "86c0b569f949962a94536896d2e172f69b2d7d68",
+      "computedHash": "0aa299ef9badf1970e0c34f39edfb9d14149113bf0b16c20ecd744551930c4b9",
+      "installMode": "copy",
+      "skillPath": "skills/commit-parity-push-gate/SKILL.md",
+      "source": "rachmanzz/skills",
+      "sourceType": "github"
+    },
     "data-integrity-and-lifecycle": {
-      "commit": "92db30b6f3e61147f4c793ff647dc91179cb23fc",
+      "commit": "86c0b569f949962a94536896d2e172f69b2d7d68",
       "computedHash": "019780e8d9e61a09c0ee255f366209c941019b2f6822d11c8301a1e32957659f",
       "installMode": "copy",
       "skillPath": "skills/data-integrity-and-lifecycle/SKILL.md",
@@ -41,15 +49,23 @@
       "sourceType": "github"
     },
     "evidence-led-concurrency-and-delivery": {
-      "commit": "92db30b6f3e61147f4c793ff647dc91179cb23fc",
+      "commit": "86c0b569f949962a94536896d2e172f69b2d7d68",
       "computedHash": "fef8277dd0f2be3384932e4ca27d9974726e9cc34224d2dea9db51dccaf4f802",
       "installMode": "copy",
       "skillPath": "skills/evidence-led-concurrency-and-delivery/SKILL.md",
       "source": "rachmanzz/skills",
       "sourceType": "github"
     },
+    "hardcode-approval-gate": {
+      "commit": "86c0b569f949962a94536896d2e172f69b2d7d68",
+      "computedHash": "75eef38d97cd37d9faceb752d855cad67605761af78dc3f2143a12c944d7ec0a",
+      "installMode": "copy",
+      "skillPath": "skills/hardcode-approval-gate/SKILL.md",
+      "source": "rachmanzz/skills",
+      "sourceType": "github"
+    },
     "observability-and-audit-trail": {
-      "commit": "92db30b6f3e61147f4c793ff647dc91179cb23fc",
+      "commit": "86c0b569f949962a94536896d2e172f69b2d7d68",
       "computedHash": "86486da0b47a01715b37bbe5cc1082723eec2cbb251d7fc7ff507167421900f5",
       "installMode": "copy",
       "skillPath": "skills/observability-and-audit-trail/SKILL.md",
@@ -57,18 +73,42 @@
       "sourceType": "github"
     },
     "performance-and-resource-efficiency": {
-      "commit": "92db30b6f3e61147f4c793ff647dc91179cb23fc",
-      "computedHash": "d93249f538fb85b0629bb3785f98b052a73b5986540f3b3ff10ded1242a2bfe1",
+      "commit": "86c0b569f949962a94536896d2e172f69b2d7d68",
+      "computedHash": "f187df89937ab84d20ffb35ceaeda2ea792e855fb5e851c425c1edeae7a54b1e",
       "installMode": "copy",
       "skillPath": "skills/performance-and-resource-efficiency/SKILL.md",
       "source": "rachmanzz/skills",
       "sourceType": "github"
     },
+    "prompt-confidence-gate": {
+      "commit": "86c0b569f949962a94536896d2e172f69b2d7d68",
+      "computedHash": "6ea690993524e0ec0ea34e2fabc169f14a9bfc051976e945659fe8106c3cfd94",
+      "installMode": "copy",
+      "skillPath": "skills/prompt-confidence-gate/SKILL.md",
+      "source": "rachmanzz/skills",
+      "sourceType": "github"
+    },
+    "regex-last-resort-gate": {
+      "commit": "86c0b569f949962a94536896d2e172f69b2d7d68",
+      "computedHash": "f0375655933278ab780e3bdc42ae9f26bab11cdd0251b7c238c672ca637f7ce3",
+      "installMode": "copy",
+      "skillPath": "skills/regex-last-resort-gate/SKILL.md",
+      "source": "rachmanzz/skills",
+      "sourceType": "github"
+    },
     "resilience-and-error-handling": {
-      "commit": "92db30b6f3e61147f4c793ff647dc91179cb23fc",
+      "commit": "86c0b569f949962a94536896d2e172f69b2d7d68",
       "computedHash": "145db31e626acbec1bb8b25ab54dfdcf65fe13a0d0832437338e969c660c5d80",
       "installMode": "copy",
       "skillPath": "skills/resilience-and-error-handling/SKILL.md",
+      "source": "rachmanzz/skills",
+      "sourceType": "github"
+    },
+    "srp-reuse-gate": {
+      "commit": "86c0b569f949962a94536896d2e172f69b2d7d68",
+      "computedHash": "fd0f4911e702b3d2fc8e2ba9a74b17fb5cab544563f148a91d264dabca7cba4c",
+      "installMode": "copy",
+      "skillPath": "skills/srp-reuse-gate/SKILL.md",
       "source": "rachmanzz/skills",
       "sourceType": "github"
     }

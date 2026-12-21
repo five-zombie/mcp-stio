@@ -15,6 +15,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import regex_gate as rg  # noqa: E402
 
 
+def _find_repo_root() -> Path:
+    """Walk up from this script to the nearest directory containing .git."""
+    here = Path(__file__).resolve().parent
+    for candidate in here.parents:
+        if (candidate / ".git").exists():
+            return candidate
+    return here.parents[4]
+
+
 def _default_alts(**overrides: object) -> dict[str, object]:
     data: dict[str, object] = {
         "exact_string": {
@@ -665,12 +674,38 @@ class RegexGateTests(unittest.TestCase):
         self.assertEqual(scanned_sp, [(["a", "aa"], False, False)])
 
     def test_blindspot5_gitignore_excludes_python_bytecode(self) -> None:
-        repo_root = Path(__file__).resolve().parents[4]
+        repo_root = _find_repo_root()
         gitignore_path = repo_root / ".gitignore"
         self.assertTrue(gitignore_path.is_file(), ".gitignore must exist at repository root")
         lines = {line.strip() for line in gitignore_path.read_text(encoding="utf-8").splitlines()}
         self.assertIn("__pycache__/", lines)
         self.assertIn("*.pyc", lines)
+
+    def test_d29_non_finite_thresholds_array_manifest_and_init_overwrite_guard(self) -> None:
+        manifest = _base_manifest()
+        with self.assertRaises(rg.GateError):
+            rg.evaluate_regex_gate(manifest, min_accuracy=float("nan"))
+        with self.assertRaises(rg.GateError):
+            rg.evaluate_regex_gate(manifest, redos_max_ms=float("nan"))
+        with self.assertRaises(rg.GateError):
+            rg.evaluate_regex_gate(manifest, redos_timeout_s=float("inf"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            arr_file = Path(tmp) / "array.json"
+            arr_file.write_text("[]", encoding="utf-8")
+            rc = rg.main(["--suggest-traps", "--manifest", str(arr_file)])
+            self.assertEqual(rc, 1)
+
+            existing = Path(tmp) / "existing.json"
+            existing.write_text("{}", encoding="utf-8")
+            rc_overwrite = rg.main(["--init-manifest", str(existing)])
+            self.assertEqual(rc_overwrite, 1)
+            self.assertEqual(existing.read_text(encoding="utf-8"), "{}")
+
+            link = Path(tmp) / "link.json"
+            link.symlink_to(arr_file)
+            with self.assertRaises(rg.GateError):
+                rg._load_json(str(link))
 
 
 if __name__ == "__main__":

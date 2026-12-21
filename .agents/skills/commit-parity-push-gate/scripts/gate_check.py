@@ -25,13 +25,17 @@ import argparse
 import ast
 import datetime as dt
 import json
+import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
 from collections import Counter
 from pathlib import Path
 from typing import Any
+
+MAX_JSON_BYTES = 16 * 1024 * 1024  # hardcode-approved(rachmanzz:2026-12-21): internal safety cap, unit-tested
 
 
 EXIT_CODES = {
@@ -2144,7 +2148,7 @@ def validate_manifest(manifest: Any) -> dict[str, Any]:
 def execute_verification_check(
     repo: Path,
     spec: str,
-    timeout_s: int = 300,
+    timeout_s: int = 300,  # hardcode-approved(rachmanzz:2026-12-21): API default, callers may override
 ) -> dict[str, Any]:
     """Parses `NAME=CMD` and runs it safely without a shell inside `repo`."""
     if timeout_s <= 0:
@@ -2675,7 +2679,7 @@ def evaluate_gate(
             ]
             if git_info.get("remote_tracking_exists") and git_info.get("ahead_of_remote", 0) > 0:
                 next_commands.append(
-                    f"git branch -f {current_branch} origin/{current_branch}  # Rewinds local {current_branch} safely AFTER push succeeds"
+                    f"git branch -f {current_branch} origin/{current_branch}  # Run manually AFTER the push succeeds - the agent must not execute force ref updates"
                 )
             elif not git_info.get("remote_tracking_exists"):
                 next_commands.append(
@@ -2822,10 +2826,29 @@ def format_human_report(result: dict[str, Any]) -> str:
 
 
 def _load_json_file(path_str: str, label: str) -> Any:
+    path = Path(path_str)
+    if path.is_symlink():
+        raise GateError(f"{label} must not be a symlink: '{path_str}'")
     try:
-        text = Path(path_str).read_text(encoding="utf-8")
-        return json.loads(text)
-    except OSError as exc:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(path), flags)
+        with os.fdopen(fd, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                raise GateError(f"{label} must be a regular file: '{path_str}'")
+            if st.st_size > MAX_JSON_BYTES:
+                raise GateError(
+                    f"{label} exceeds maximum size ({MAX_JSON_BYTES} bytes): '{path_str}'"
+                )
+            raw = fh.read(MAX_JSON_BYTES + 1)
+        if len(raw) > MAX_JSON_BYTES:
+            raise GateError(
+                f"{label} exceeds maximum size ({MAX_JSON_BYTES} bytes): '{path_str}'"
+            )
+        return json.loads(raw.decode("utf-8"))
+    except GateError:
+        raise
+    except (OSError, UnicodeDecodeError) as exc:
         raise GateError(f"failed to read {label} '{path_str}': {exc}") from exc
     except json.JSONDecodeError as exc:
         raise GateError(f"invalid JSON in {label} '{path_str}': {exc}") from exc
@@ -2886,6 +2909,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.init_manifest:
             out_path = Path(args.init_manifest)
+            if out_path.exists() or out_path.is_symlink():
+                raise GateError(f"refusing to overwrite existing manifest path: {out_path}")
             out_path.write_text(json.dumps(SAMPLE_MANIFEST, indent=2) + "\n", encoding="utf-8")
             print(f"Wrote starter gate manifest to {out_path}")
             return 0

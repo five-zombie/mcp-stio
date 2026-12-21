@@ -821,6 +821,19 @@ where
         self.assertEqual(rc, 1)
         self.assertIn("--schema-aliases requires --before-schema", json.loads(buf.getvalue())["error"])
 
+    def test_d29_load_json_rejects_symlink_and_init_manifest_no_overwrite(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            real_file = Path(tmp) / "manifest.json"
+            real_file.write_text("{}", encoding="utf-8")
+            link = Path(tmp) / "link.json"
+            link.symlink_to(real_file)
+            with self.assertRaises(gc.GateError):
+                gc._load_json_file(str(link), "manifest")
+
+            rc_overwrite = gc.main(["--init-manifest", str(real_file)])
+            self.assertEqual(rc_overwrite, 1)
+            self.assertEqual(real_file.read_text(encoding="utf-8"), "{}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -25,7 +25,7 @@ EVIDENCE_REQUIRED_STATUSES = {
     "PARTIAL",
 }
 REQUIRED_COLUMNS = ("claim", "evidence", "status", "validation")
-MAX_FILE_BYTES = 1024 * 1024
+MAX_FILE_BYTES = 1024 * 1024  # hardcode-approved(rachmanzz:2026-12-21): internal safety cap, unit-tested
 
 
 def _read_bounded_text(path: Path, label: str) -> str:
