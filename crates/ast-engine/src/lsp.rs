@@ -19,6 +19,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::source::SymbolSource;
 use crate::symbol::{AstError, AstLanguage, Position, Range, Reference, Symbol, SymbolKind};
@@ -37,6 +38,10 @@ const MAX_LSP_STDERR_BYTES: usize = 4 * 1024;
 const LSP_STDERR_EOF_WAIT_MS: u64 = 50;
 const LSP_EXIT_GRACE_MS: u64 = 150;
 const LSP_EXIT_POLL_MS: u64 = 5;
+const LSP_ERR_CONTENT_MODIFIED: i64 = -32801;
+const LSP_ERR_SERVER_CANCELLED: i64 = -32802;
+const MAX_CONTENT_MODIFIED_RETRIES: usize = 6;
+const CONTENT_MODIFIED_BASE_BACKOFF_MS: u64 = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LspTextDocumentSync {
@@ -54,6 +59,7 @@ struct LspServerCapabilities {
     references_provider: bool,
     hover_provider: bool,
     rename_provider: bool,
+    diagnostic_provider: bool,
 }
 
 impl Default for LspServerCapabilities {
@@ -66,6 +72,7 @@ impl Default for LspServerCapabilities {
             references_provider: false,
             hover_provider: false,
             rename_provider: false,
+            diagnostic_provider: false,
         }
     }
 }
@@ -117,7 +124,14 @@ struct PooledLspEntry {
     session: LspStdioSession,
     last_used: Instant,
     doc_versions: HashMap<String, i64>,
-    next_req_id: i64,
+    doc_hashes: HashMap<String, [u8; 32]>,
+}
+
+fn hash_source_bytes(source: &str) -> [u8; 32] {
+    let digest = Sha256::digest(source.as_bytes());
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
 }
 
 fn lsp_session_pool() -> &'static Mutex<HashMap<LspPoolKey, PooledLspEntry>> {
@@ -348,7 +362,7 @@ impl LspSidecarSource {
         op: F,
     ) -> Result<(T, Vec<LspDiagnostic>), AstError>
     where
-        F: FnOnce(&mut LspStdioSession, i64, &str) -> Result<T, AstError>,
+        F: FnOnce(&mut LspStdioSession, &str) -> Result<T, AstError>,
     {
         let (bin, args) = self.resolve_command().ok_or_else(|| {
             AstError::ExternalUnavailable(format!(
@@ -388,7 +402,6 @@ impl LspSidecarSource {
                 LspStdioSession::spawn(&bin, &args, &self.project_dir, self.init_timeout)?;
             let root_uri = self.root_uri();
             let init_res = session.request(
-                1,
                 "initialize",
                 json!({
                     "processId": std::process::id(),
@@ -400,7 +413,13 @@ impl LspSidecarSource {
                             },
                             "definition": {},
                             "references": {},
-                            "publishDiagnostics": {}
+                            "publishDiagnostics": {},
+                            "diagnostic": {}
+                        },
+                        "workspace": {
+                            "diagnostics": {
+                                "refreshSupport": true
+                            }
                         }
                     }
                 }),
@@ -411,7 +430,7 @@ impl LspSidecarSource {
                 session,
                 last_used: Instant::now(),
                 doc_versions: HashMap::new(),
-                next_req_id: 2,
+                doc_hashes: HashMap::new(),
             }
         };
 
@@ -419,11 +438,15 @@ impl LspSidecarSource {
         entry.session.collected_diagnostics.clear();
         let doc_uri = self.document_uri();
         entry.session.target_doc_uri = Some(doc_uri.clone());
-        let next_ver = entry.doc_versions.get(&doc_uri).copied().unwrap_or(0) + 1;
+        let prev_ver = entry.doc_versions.get(&doc_uri).copied().unwrap_or(0);
+        let source_hash = hash_source_bytes(source);
+        let unchanged = prev_ver > 0 && entry.doc_hashes.get(&doc_uri) == Some(&source_hash);
+        let next_ver = prev_ver + 1;
 
-        let sync_res = if next_ver == 1 {
+        let sync_res = if prev_ver == 0 {
             if entry.session.capabilities.open_close {
                 entry.doc_versions.insert(doc_uri.clone(), next_ver);
+                entry.doc_hashes.insert(doc_uri.clone(), source_hash);
                 entry.session.notify(
                     "textDocument/didOpen",
                     json!({
@@ -438,9 +461,14 @@ impl LspSidecarSource {
             } else {
                 Ok(())
             }
+        } else if unchanged {
+            // Skip redundant didChange when overlay bytes match so servers like `rust-analyzer`
+            // do not cancel in-flight requests with `-32801 ContentModified`.
+            Ok(())
         } else if entry.session.capabilities.text_document_sync != LspTextDocumentSync::None {
             // Whole-document contentChanges (without `range`) are valid for both Full and Incremental sync.
             entry.doc_versions.insert(doc_uri.clone(), next_ver);
+            entry.doc_hashes.insert(doc_uri.clone(), source_hash);
             entry.session.notify(
                 "textDocument/didChange",
                 json!({
@@ -455,17 +483,16 @@ impl LspSidecarSource {
             Ok(())
         };
         if let Err(e) = sync_res {
-            if next_ver == 1 {
+            if prev_ver == 0 {
                 entry.doc_versions.remove(&doc_uri);
+                entry.doc_hashes.remove(&doc_uri);
             }
             entry.session.target_doc_uri = None;
             shutdown_lsp_session(&mut entry);
             return Err(e);
         }
 
-        let req_id = entry.next_req_id;
-        entry.next_req_id = entry.next_req_id.saturating_add(1);
-        match op(&mut entry.session, req_id, &doc_uri) {
+        match op(&mut entry.session, &doc_uri) {
             Ok(out) => {
                 let diags = std::mem::take(&mut entry.session.collected_diagnostics);
                 entry.session.target_doc_uri = None;
@@ -501,20 +528,26 @@ impl LspSidecarSource {
         method: &str,
         params: Value,
     ) -> Result<(Value, Vec<LspDiagnostic>), AstError> {
-        self.with_warm_session(source, |session, req_id, _| {
-            session.request(req_id, method, params)
-        })
+        self.with_warm_session(source, |session, _| session.request(method, params))
     }
 
-    /// Push `source` as an in-memory document overlay (`didOpen` / `didChange`) and drain
-    /// published diagnostics within a short bounded window (for pre-commit diagnostic gating).
+    /// Push `source` as an in-memory document overlay (`didOpen` / `didChange`) and collect
+    /// diagnostics via pull (`textDocument/diagnostic`) when advertised by the server or
+    /// push (`textDocument/publishDiagnostics`) otherwise within `wait_budget`.
     pub fn check_overlay_diagnostics(
         &self,
         source: &str,
         wait_budget: Duration,
     ) -> Result<Vec<LspDiagnostic>, AstError> {
-        let (_, diags) = self.with_warm_session(source, |session, _, doc_uri| {
-            session.drain_diagnostics_until(doc_uri, wait_budget);
+        let (_, diags) = self.with_warm_session(source, |session, doc_uri| {
+            if session.capabilities.diagnostic_provider {
+                let pulled = session.pull_diagnostics(doc_uri, wait_budget)?;
+                if let Some(items) = pulled {
+                    session.collected_diagnostics = items;
+                }
+            } else {
+                session.drain_diagnostics_until(doc_uri, wait_budget);
+            }
             Ok(())
         })?;
         Ok(diags)
@@ -550,12 +583,11 @@ impl SymbolSource for LspSidecarSource {
 
         // First query `textDocument/definition` when we have a position and the server advertises it.
         if let Some(pos) = pos {
-            let (def_val, _) = self.with_warm_session(source, |session, req_id, uri| {
+            let (def_val, _) = self.with_warm_session(source, |session, uri| {
                 if !session.capabilities.definition_provider {
                     return Ok(Value::Null);
                 }
                 session.request(
-                    req_id,
                     "textDocument/definition",
                     json!({
                         "textDocument": { "uri": uri },
@@ -833,10 +865,8 @@ fn shutdown_lsp_session(entry: &mut PooledLspEntry) {
         }
     }
     entry.doc_versions.clear();
-    if let Err(e) = entry
-        .session
-        .request_best_effort(entry.next_req_id, "shutdown", Value::Null)
-    {
+    entry.doc_hashes.clear();
+    if let Err(e) = entry.session.request_best_effort("shutdown", Value::Null) {
         // Server already closed or unresponsive; still attempt exit notification.
         eprintln!("mcp-studio-ast-engine: LSP shutdown request warning: {e}");
     }
@@ -869,6 +899,7 @@ struct LspStdioSession {
     stderr_tail: Arc<(Mutex<StderrTailState>, Condvar)>,
     capabilities: LspServerCapabilities,
     timeout: Duration,
+    next_req_id: i64,
     target_doc_uri: Option<String>,
     collected_diagnostics: Vec<LspDiagnostic>,
 }
@@ -954,6 +985,7 @@ impl LspStdioSession {
             stderr_tail,
             capabilities: LspServerCapabilities::default(),
             timeout,
+            next_req_id: 1,
             target_doc_uri: None,
             collected_diagnostics: Vec::new(),
         })
@@ -1033,7 +1065,9 @@ impl LspStdioSession {
                     "result": vec![Value::Null; count],
                 })
             }
-            "window/workDoneProgress/create" | "client/registerCapability" => json!({
+            "window/workDoneProgress/create"
+            | "client/registerCapability"
+            | "workspace/diagnostic/refresh" => json!({
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": Value::Null,
@@ -1062,15 +1096,23 @@ impl LspStdioSession {
         }
     }
 
-    fn request(&mut self, id: i64, method: &str, params: Value) -> Result<Value, AstError> {
+    fn alloc_req_id(&mut self) -> i64 {
+        let id = self.next_req_id;
+        self.next_req_id = self.next_req_id.saturating_add(1);
+        id
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Result<Value, AstError> {
+        let mut cur_id = self.alloc_req_id();
         self.send_json(&json!({
             "jsonrpc": "2.0",
-            "id": id,
+            "id": cur_id,
             "method": method,
             "params": params,
         }))?;
 
         let deadline = Instant::now() + self.timeout;
+        let mut retries = 0usize;
         loop {
             let now = Instant::now();
             if now >= deadline {
@@ -1118,8 +1160,43 @@ impl LspStdioSession {
                 continue;
             }
 
-            if msg.get("id").and_then(|v| v.as_i64()) == Some(id) {
+            if msg.get("id").and_then(|v| v.as_i64()) == Some(cur_id) {
                 if let Some(err) = msg.get("error") {
+                    let code = err.get("code").and_then(|c| c.as_i64());
+                    let retrigger = code == Some(LSP_ERR_CONTENT_MODIFIED)
+                        || (code == Some(LSP_ERR_SERVER_CANCELLED)
+                            && method == "textDocument/diagnostic"
+                            && err
+                                .get("data")
+                                .and_then(|d| d.get("retriggerRequest"))
+                                .and_then(|b| b.as_bool())
+                                == Some(true));
+                    if retrigger
+                        && retries < MAX_CONTENT_MODIFIED_RETRIES
+                        && method != "initialize"
+                        && method != "shutdown"
+                    {
+                        let backoff_ms =
+                            CONTENT_MODIFIED_BASE_BACKOFF_MS.saturating_mul(1u64 << retries.min(4));
+                        let now = Instant::now();
+                        if now < deadline {
+                            let wait = Duration::from_millis(backoff_ms).min(deadline - now);
+                            if !wait.is_zero() {
+                                thread::sleep(wait);
+                            }
+                            if Instant::now() < deadline {
+                                retries += 1;
+                                cur_id = self.alloc_req_id();
+                                self.send_json(&json!({
+                                    "jsonrpc": "2.0",
+                                    "id": cur_id,
+                                    "method": method,
+                                    "params": params,
+                                }))?;
+                                continue;
+                            }
+                        }
+                    }
                     let message = err
                         .get("message")
                         .and_then(|m| m.as_str())
@@ -1136,15 +1213,25 @@ impl LspStdioSession {
         }
     }
 
-    fn request_best_effort(
+    fn pull_diagnostics(
         &mut self,
-        id: i64,
-        method: &str,
-        params: Value,
-    ) -> Result<Value, AstError> {
+        target_uri: &str,
+        budget: Duration,
+    ) -> Result<Option<Vec<LspDiagnostic>>, AstError> {
+        let prev = self.timeout;
+        self.timeout = budget;
+        let res = self.request(
+            "textDocument/diagnostic",
+            json!({ "textDocument": { "uri": target_uri } }),
+        );
+        self.timeout = prev;
+        res.map(|v| parse_diagnostic_report(&v))
+    }
+
+    fn request_best_effort(&mut self, method: &str, params: Value) -> Result<Value, AstError> {
         let prev = self.timeout;
         self.timeout = Duration::from_millis(200);
-        let res = self.request(id, method, params);
+        let res = self.request(method, params);
         self.timeout = prev;
         res
     }
@@ -1270,6 +1357,7 @@ fn parse_server_capabilities(init_result: &Value) -> LspServerCapabilities {
         references_provider: capability_enabled(caps, "referencesProvider"),
         hover_provider: capability_enabled(caps, "hoverProvider"),
         rename_provider: capability_enabled(caps, "renameProvider"),
+        diagnostic_provider: capability_enabled(caps, "diagnosticProvider"),
     }
 }
 
@@ -1480,10 +1568,25 @@ fn parse_references(
     out
 }
 
+fn parse_diagnostic_report(result: &Value) -> Option<Vec<LspDiagnostic>> {
+    match result.get("kind").and_then(|v| v.as_str()) {
+        Some("unchanged") => None,
+        Some("full") | None => result
+            .get("items")
+            .and_then(|v| v.as_array())
+            .map(|arr| parse_diagnostic_items(arr)),
+        _ => None,
+    }
+}
+
 fn parse_published_diagnostics(params: &Value) -> Vec<LspDiagnostic> {
     let Some(arr) = params.get("diagnostics").and_then(|v| v.as_array()) else {
         return Vec::new();
     };
+    parse_diagnostic_items(arr)
+}
+
+fn parse_diagnostic_items(arr: &[Value]) -> Vec<LspDiagnostic> {
     let mut out = Vec::new();
     for d in arr {
         let severity = match d.get("severity").and_then(|v| v.as_u64()).unwrap_or(1) {
@@ -1769,7 +1872,7 @@ const x = run();
                     session,
                     last_used: Instant::now() - age,
                     doc_versions: HashMap::new(),
-                    next_req_id: 2,
+                    doc_hashes: HashMap::new(),
                 },
             )
         };
@@ -2719,6 +2822,233 @@ func local() {}
         assert!(!lsp.is_session_warm());
 
         reap_lsp_sessions(Duration::ZERO, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t_sh_10_doc_hashes_pull_diagnostics_refresh_and_content_modified_retry() {
+        // 1. Capability parsing for LSP 3.17 `diagnosticProvider`.
+        let caps_diag = parse_server_capabilities(&json!({
+            "capabilities": {
+                "diagnosticProvider": {
+                    "identifier": "rust-analyzer",
+                    "interFileDependencies": true,
+                    "workspaceDiagnostics": false
+                }
+            }
+        }));
+        assert!(caps_diag.diagnostic_provider);
+        assert!(!parse_server_capabilities(&json!({ "capabilities": {} })).diagnostic_provider);
+
+        // 2. Pull diagnostic report parsing (`full` vs `unchanged`).
+        let full_report = json!({
+            "kind": "full",
+            "items": [{
+                "range": { "start": { "line": 1, "character": 4 }, "end": { "line": 1, "character": 8 } },
+                "severity": 1,
+                "code": "E0308",
+                "message": "mismatched types"
+            }]
+        });
+        let full_items = parse_diagnostic_report(&full_report).unwrap();
+        assert_eq!(full_items.len(), 1);
+        assert_eq!(full_items[0].severity, "error");
+        assert_eq!(full_items[0].code.as_deref(), Some("E0308"));
+        assert_eq!(full_items[0].line, 2);
+        assert_eq!(full_items[0].column, 5);
+        assert!(parse_diagnostic_report(&json!({ "kind": "unchanged" })).is_none());
+
+        // 3. End-to-end mock LSP exercising:
+        //    - `workspace/diagnostic/refresh` -> `result: null`
+        //    - `doc_hashes` skips redundant `didChange` on identical source
+        //    - `textDocument/diagnostic` retries `-32802` when `retriggerRequest: true`
+        //    - `textDocument/diagnostic` fails fast on `-32802` when `retriggerRequest: false`
+        //    - `textDocument/documentSymbol` retries `-32801` (`ContentModified`) with monotonic IDs
+        let _guard = pool_test_lock();
+        reap_lsp_sessions(Duration::ZERO, 0);
+
+        let dir = std::env::temp_dir().join(format!(
+            "mcp_studio_lsp_tsh10_{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join("src")).unwrap();
+        let mock_script = dir.join("mock_pull_retry.py");
+        let log_path = dir.join("events.log");
+        let log_lit = serde_json::to_string(&log_path.to_string_lossy().into_owned()).unwrap();
+        let header = format!(
+            "#!/usr/bin/env python3
+import sys, json
+LOG_PATH = {log_lit}
+"
+        );
+        let lines = [
+            "def log(obj):",
+            "    with open(LOG_PATH, 'a', encoding='utf-8') as lf:",
+            "        lf.write(json.dumps(obj) + '\\n')",
+            "def read_msg():",
+            "    headers = {}",
+            "    while True:",
+            "        line = sys.stdin.readline()",
+            "        if not line: return None",
+            "        line = line.strip()",
+            "        if not line: break",
+            "        if ':' in line:",
+            "            k, v = line.split(':', 1)",
+            "            headers[k.strip().lower()] = v.strip()",
+            "    n = int(headers.get('content-length', '0'))",
+            "    return json.loads(sys.stdin.read(n)) if n > 0 else None",
+            "def send_msg(obj):",
+            "    raw = json.dumps(obj).encode('utf-8')",
+            "    hdr = ('Content-Length: ' + str(len(raw))).encode('ascii') + b'\\r\\n\\r\\n'",
+            "    sys.stdout.buffer.write(hdr + raw)",
+            "    sys.stdout.buffer.flush()",
+            "sym_calls = 0",
+            "diag_calls = 0",
+            "current_text = ''",
+            "while True:",
+            "    msg = read_msg()",
+            "    if msg is None: break",
+            "    method, req_id = msg.get('method'), msg.get('id')",
+            "    if method == 'initialize':",
+            "        send_msg({'jsonrpc': '2.0', 'id': 1, 'method': 'workspace/diagnostic/refresh', 'params': None})",
+            "        ref_reply = read_msg()",
+            "        log({'kind': 'refresh_reply', 'msg': ref_reply})",
+            "        send_msg({'jsonrpc': '2.0', 'id': req_id, 'result': {'capabilities': {'textDocumentSync': 1, 'documentSymbolProvider': True, 'diagnosticProvider': {'identifier': 'mock', 'interFileDependencies': False, 'workspaceDiagnostics': False}}}})",
+            "    elif method == 'textDocument/didOpen':",
+            "        current_text = msg['params']['textDocument']['text']",
+            "        log({'kind': 'didOpen', 'ver': msg['params']['textDocument']['version']})",
+            "    elif method == 'textDocument/didChange':",
+            "        current_text = msg['params']['contentChanges'][0]['text']",
+            "        log({'kind': 'didChange', 'ver': msg['params']['textDocument']['version']})",
+            "    elif method == 'textDocument/documentSymbol':",
+            "        sym_calls += 1",
+            "        log({'kind': 'docSym', 'id': req_id, 'attempt': sym_calls})",
+            "        if sym_calls == 1:",
+            "            send_msg({'jsonrpc': '2.0', 'id': req_id, 'error': {'code': -32801, 'message': 'content modified'}})",
+            "        else:",
+            "            send_msg({'jsonrpc': '2.0', 'id': req_id, 'result': []})",
+            "    elif method == 'textDocument/diagnostic':",
+            "        diag_calls += 1",
+            "        log({'kind': 'diag', 'id': req_id, 'attempt': diag_calls})",
+            "        if 'NON_RETRY_CANCEL' in current_text:",
+            "            send_msg({'jsonrpc': '2.0', 'id': req_id, 'error': {'code': -32802, 'message': 'cancelled permanently', 'data': {'retriggerRequest': False}}})",
+            "        elif diag_calls == 1:",
+            "            send_msg({'jsonrpc': '2.0', 'id': req_id, 'error': {'code': -32802, 'message': 'server cancelled', 'data': {'retriggerRequest': True}}})",
+            "        else:",
+            "            items = [{'range': {'start': {'line': 0, 'character': 0}, 'end': {'line': 0, 'character': 3}}, 'severity': 1, 'code': 'E0308', 'message': 'bad type'}] if 'BROKEN' in current_text else []",
+            "            send_msg({'jsonrpc': '2.0', 'id': req_id, 'result': {'kind': 'full', 'items': items}})",
+            "    elif method == 'shutdown':",
+            "        log({'kind': 'shutdown', 'id': req_id})",
+            "        send_msg({'jsonrpc': '2.0', 'id': req_id, 'result': None})",
+            "    elif method == 'exit':",
+            "        break",
+        ];
+        fs::write(
+            &mock_script,
+            format!(
+                "{header}{}",
+                lines.join(
+                    "
+"
+                )
+            ),
+        )
+        .unwrap();
+
+        let lsp = LspSidecarSource::new(&dir)
+            .with_file_path("src/lib.rs")
+            .with_binary("python3")
+            .with_args([mock_script.to_string_lossy().to_string()])
+            .with_init_timeout(Duration::from_secs(2))
+            .with_timeout(Duration::from_secs(2));
+
+        // First call opens v1, retries `-32801` once, and succeeds.
+        assert!(
+            lsp.list_symbols(
+                "pub fn ok() {}
+"
+            )
+            .unwrap()
+            .is_empty()
+        );
+        // Identical source skips `didChange`; pull diagnostics retries `-32802` (`retriggerRequest: true`).
+        let clean_diags = lsp
+            .check_overlay_diagnostics(
+                "pub fn ok() {}
+",
+                Duration::from_secs(2),
+            )
+            .unwrap();
+        assert!(clean_diags.is_empty());
+        // Changed source sends `didChange` v2 and pulls `E0308`.
+        let broken_diags = lsp
+            .check_overlay_diagnostics(
+                "pub fn BROKEN() {}
+",
+                Duration::from_secs(2),
+            )
+            .unwrap();
+        assert_eq!(broken_diags.len(), 1);
+        assert_eq!(broken_diags[0].code.as_deref(), Some("E0308"));
+        // Same broken source skips redundant `didChange`.
+        let broken_again = lsp
+            .check_overlay_diagnostics(
+                "pub fn BROKEN() {}
+",
+                Duration::from_secs(2),
+            )
+            .unwrap();
+        assert_eq!(broken_again.len(), 1);
+        // Non-retriggerable `-32802` fails closed without retrying.
+        let cancel_err = lsp
+            .check_overlay_diagnostics(
+                "pub fn NON_RETRY_CANCEL() {}
+",
+                Duration::from_secs(2),
+            )
+            .unwrap_err();
+        assert!(
+            cancel_err.to_string().contains("cancelled permanently"),
+            "{cancel_err}"
+        );
+
+        reap_lsp_sessions(Duration::ZERO, 0);
+
+        let entries: Vec<Value> = fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let refresh = entries
+            .iter()
+            .find(|e| e["kind"] == "refresh_reply")
+            .unwrap();
+        assert_eq!(refresh["msg"]["id"], 1);
+        assert_eq!(refresh["msg"]["result"], Value::Null);
+
+        assert_eq!(entries.iter().filter(|e| e["kind"] == "didOpen").count(), 1);
+        // Only 2 didChanges: BROKEN and NON_RETRY_CANCEL (identical calls skipped).
+        assert_eq!(
+            entries.iter().filter(|e| e["kind"] == "didChange").count(),
+            2
+        );
+        // docSym retried once (-32801).
+        assert_eq!(entries.iter().filter(|e| e["kind"] == "docSym").count(), 2);
+        // diag calls: 2 (retrigger + success for ok) + 1 (BROKEN) + 1 (BROKEN cached) + 1 (NON_RETRY_CANCEL no retry) = 5.
+        assert_eq!(entries.iter().filter(|e| e["kind"] == "diag").count(), 5);
+
+        // Verify all client request IDs were strictly monotonically increasing without collisions or +100_000 jumps.
+        let req_ids: Vec<i64> = entries
+            .iter()
+            .filter(|e| matches!(e["kind"].as_str(), Some("docSym" | "diag" | "shutdown")))
+            .map(|e| e["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(req_ids, vec![2, 3, 4, 5, 6, 7, 8, 9]);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
