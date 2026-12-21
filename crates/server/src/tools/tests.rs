@@ -8307,3 +8307,88 @@ async fn t_sh_11_tools_profile_workflow_git_and_helpers_fail_closed() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn t_sh_15_hover_and_workspace_symbols_require_lsp_exec_delegation() {
+    let now = 1_796_342_600_000i64;
+    let rt = runtime();
+    let ws_id = DEFAULT_WORKSPACE.to_string();
+    let dir = std::env::temp_dir().join(format!(
+        "mcp-studio-t-sh-15-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("src/lib.rs"), "pub fn greet() -> i32 { 42 }\n").unwrap();
+
+    let sid = "tsh15-session-no-lsp";
+    {
+        let db = mcp_studio_core::lock(&rt.db);
+        mcp_studio_storage::workspaces::update(
+            db.conn(),
+            &ws_id,
+            &mcp_studio_storage::workspaces::WorkspacePatch {
+                project_dir: Some(dir.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+        mcp_studio_storage::mcp_sessions::touch_session(db.conn(), &ws_id, sid, now).unwrap();
+    }
+
+    // Unconditional D44 gating check regardless of workspace symbol_source mode.
+    assert!(requires_lsp_exec_delegation("symbol.hover", None));
+    assert!(requires_lsp_exec_delegation("symbol.hover", Some("auto")));
+    assert!(requires_lsp_exec_delegation("symbol.hover", Some("lsp")));
+    assert!(requires_lsp_exec_delegation(
+        "symbol.workspace_symbols",
+        None
+    ));
+    assert!(requires_lsp_exec_delegation(
+        "symbol.workspace_symbols",
+        Some("auto")
+    ));
+    assert!(requires_lsp_exec_delegation(
+        "symbol.workspace_symbols",
+        Some("lsp")
+    ));
+
+    let hover_err = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "agent-sh15",
+            Some(sid),
+            &json!({
+                "name": "symbol.hover",
+                "arguments": { "path": "src/lib.rs", "name": "greet" }
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(hover_err.code, "lsp_not_delegated");
+
+    let ws_err = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "agent-sh15",
+            Some(sid),
+            &json!({
+                "name": "symbol.workspace_symbols",
+                "arguments": { "query": "greet" }
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(ws_err.code, "lsp_not_delegated");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

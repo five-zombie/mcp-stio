@@ -95,6 +95,8 @@ pub fn required_scope(tool: &str) -> &'static str {
         | "symbol.list"
         | "symbol.find"
         | "symbol.references"
+        | "symbol.hover"
+        | "symbol.workspace_symbols"
         | "batch.exec"
         | "tools.schema"
         | "profile.get"

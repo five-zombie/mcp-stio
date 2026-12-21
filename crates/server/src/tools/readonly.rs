@@ -687,6 +687,116 @@ impl ToolRuntime {
         let budget = self.symbol_info_budget();
         let now = now_ms();
 
+        if tool == "symbol.workspace_symbols" {
+            let query = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .map(|n| n.clamp(1, 200) as usize)
+                .unwrap_or(50);
+
+            let mode = mcp_studio_ast_engine::SymbolSourceMode::Lsp;
+            let lsp_allowed = self.effective_lsp_allowed(workspace_id, session_id, mode, now)?;
+            if !lsp_allowed {
+                return Err(ToolFailure::new(
+                    "lsp_not_delegated",
+                    "session is not delegated for lsp_exec (D44)",
+                ));
+            }
+
+            let target_rel = if let Some(p) = rel_path_opt {
+                mcp_studio_core::policy::resolve_safe_path(&proj_dir, p, &ignored, false, &[])
+                    .map_err(|e| ToolFailure::new("scope_denied", e.to_string()))?;
+                p.to_string()
+            } else if proj_dir.join("Cargo.toml").exists() {
+                "Cargo.toml".to_string()
+            } else if proj_dir.join("go.mod").exists() {
+                "go.mod".to_string()
+            } else if proj_dir.join("package.json").exists() {
+                "package.json".to_string()
+            } else if proj_dir.join("project.godot").exists() {
+                "project.godot".to_string()
+            } else {
+                return Err(ToolFailure::new(
+                    "invalid_params",
+                    "path is required when workspace root language cannot be auto-detected",
+                ));
+            };
+
+            let lang = mcp_studio_ast_engine::AstLanguage::from_path(&target_rel)
+                .or_else(|| {
+                    if target_rel == "Cargo.toml" {
+                        Some(mcp_studio_ast_engine::AstLanguage::Rust)
+                    } else if target_rel == "go.mod" {
+                        Some(mcp_studio_ast_engine::AstLanguage::Go)
+                    } else if target_rel == "package.json" {
+                        Some(mcp_studio_ast_engine::AstLanguage::TypeScript)
+                    } else if target_rel == "project.godot" {
+                        Some(mcp_studio_ast_engine::AstLanguage::GdScript)
+                    } else {
+                        None
+                    }
+                })
+                .ok_or_else(|| {
+                    ToolFailure::new(
+                        "invalid_params",
+                        format!("unsupported language for '{target_rel}'"),
+                    )
+                })?;
+
+            let lsp_bin = mcp_studio_ast_engine::detect_lsp_in_path_for_project(lang, &proj_dir)
+                .ok_or_else(|| {
+                    ToolFailure::new(
+                        "lsp_unavailable",
+                        format!("no LSP server found for language {:?}", lang),
+                    )
+                })?;
+
+            let lsp = mcp_studio_ast_engine::LspSidecarSource::new(&proj_dir)
+                .with_language(lang)
+                .with_file_path(target_rel.as_str())
+                .with_binary(lsp_bin);
+            let hits = lsp
+                .workspace_symbols(query)
+                .map_err(|e| ToolFailure::new("ast_error", e.to_string()))?;
+
+            let total = hits.len();
+            let mut items = Vec::new();
+            let mut used_bytes = 64usize;
+            let mut truncated = false;
+            for h in hits.into_iter().take(limit) {
+                let entry = json!({
+                    "name": h.name,
+                    "kind": h.kind.as_str(),
+                    "container_name": h.container_name,
+                    "path": h.location.path,
+                    "line": h.location.span.as_ref().map(|s| s.start.row + 1),
+                    "column": h.location.span.as_ref().map(|s| s.start.column + 1),
+                });
+                let item_len = entry.to_string().len() + 1;
+                if !items.is_empty() && used_bytes.saturating_add(item_len) > budget {
+                    truncated = true;
+                    break;
+                }
+                used_bytes = used_bytes.saturating_add(item_len);
+                items.push(entry);
+            }
+            let omitted = total.saturating_sub(items.len());
+            return Ok(json!({
+                "backend": "lsp",
+                "query": query,
+                "symbols": items,
+                "total": total,
+                "truncated": truncated,
+                "omitted_count": omitted,
+                "symbol_info_budget": budget,
+            }));
+        }
+
         // Cross-file workspace index path for `symbol.find` / `symbol.references` when `path` is
         // omitted or `scope == "workspace"`.
         if matches!(tool, "symbol.find" | "symbol.references")
@@ -987,6 +1097,88 @@ impl ToolRuntime {
                     obj.insert("truncated".to_string(), json!(true));
                 }
                 Ok(payload)
+            }
+            "symbol.hover" => {
+                let eff_mode = mcp_studio_ast_engine::SymbolSourceMode::Lsp;
+                let hover_allowed =
+                    self.effective_lsp_allowed(workspace_id, session_id, eff_mode, now)?;
+                if !hover_allowed {
+                    return Err(ToolFailure::new(
+                        "lsp_not_delegated",
+                        "session is not delegated for lsp_exec (D44)",
+                    ));
+                }
+                let lang =
+                    mcp_studio_ast_engine::AstLanguage::from_path(rel_path).ok_or_else(|| {
+                        ToolFailure::new(
+                            "invalid_params",
+                            format!("unsupported language for '{rel_path}'"),
+                        )
+                    })?;
+                let lsp_bin =
+                    mcp_studio_ast_engine::detect_lsp_in_path_for_project(lang, &proj_dir)
+                        .ok_or_else(|| {
+                            ToolFailure::new(
+                                "lsp_unavailable",
+                                format!("no LSP server found for language {:?}", lang),
+                            )
+                        })?;
+                let lsp = mcp_studio_ast_engine::LspSidecarSource::new(&proj_dir)
+                    .with_language(lang)
+                    .with_file_path(rel_path)
+                    .with_binary(lsp_bin);
+
+                let line_opt = args
+                    .get("line")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize);
+                let col_opt = args
+                    .get("column")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize);
+                let hover = if let (Some(line), Some(col)) = (line_opt, col_opt) {
+                    lsp.hover_at(&source_text, line, col)
+                } else {
+                    let name = args
+                        .get("name")
+                        .or_else(|| args.get("symbol"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            ToolFailure::new(
+                                "invalid_params",
+                                "either 'name' or both 'line' and 'column' are required",
+                            )
+                        })?;
+                    lsp.hover_symbol(&source_text, name)
+                }
+                .map_err(|e| ToolFailure::new("ast_error", e.to_string()))?;
+
+                match hover {
+                    Some(info) => {
+                        let content_cap = budget.saturating_sub(256).max(128);
+                        let (bounded, truncated) = truncate_utf8_chars(&info.contents, content_cap);
+                        Ok(json!({
+                            "found": true,
+                            "path": rel_path,
+                            "backend": "lsp",
+                            "contents": bounded,
+                            "truncated": truncated,
+                            "range": info.range.map(|r| json!({
+                                "start_line": r.start.row + 1,
+                                "start_column": r.start.column + 1,
+                                "end_line": r.end.row + 1,
+                                "end_column": r.end.column + 1,
+                            })),
+                        }))
+                    }
+                    None => Ok(json!({
+                        "found": false,
+                        "path": rel_path,
+                        "backend": "lsp",
+                    })),
+                }
             }
             "symbol.references" => {
                 let name = args

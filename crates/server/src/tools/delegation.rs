@@ -8,6 +8,9 @@ use super::ToolRuntime;
 
 /// True when the tool or workspace mode triggers external LSP sidecar execution.
 pub fn requires_lsp_exec_delegation(tool: &str, symbol_source_mode: Option<&str>) -> bool {
+    if matches!(tool, "symbol.hover" | "symbol.workspace_symbols") {
+        return true;
+    }
     symbol_source_mode.is_some_and(|m| m.eq_ignore_ascii_case("lsp"))
         && matches!(
             tool,

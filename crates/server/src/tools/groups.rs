@@ -117,6 +117,8 @@ pub const TOOL_GROUPS: &[ToolGroup] = &[
             "symbol.list",
             "symbol.find",
             "symbol.references",
+            "symbol.hover",
+            "symbol.workspace_symbols",
             "symbol.replace",
             "symbol.insert",
             "symbol.rename",

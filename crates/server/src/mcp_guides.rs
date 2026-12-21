@@ -1537,6 +1537,45 @@ pub fn tool_input_schema(tool: &str, session_prop: Value) -> Value {
             ],
             &["name"],
         ),
+        "symbol.hover" => schema_with(
+            session_prop,
+            vec![
+                ("path", s("Relative file path inside the workspace.")),
+                (
+                    "name",
+                    s("Optional symbol name to hover over (used when line/column are omitted)."),
+                ),
+                (
+                    "line",
+                    json!({ "type": "integer", "minimum": 0, "description": "Optional 0-based line number for hover position." }),
+                ),
+                (
+                    "column",
+                    json!({ "type": "integer", "minimum": 0, "description": "Optional 0-based UTF-16 column offset for hover position." }),
+                ),
+            ],
+            &["path"],
+        ),
+        "symbol.workspace_symbols" => schema_with(
+            session_prop,
+            vec![
+                (
+                    "query",
+                    s("Symbol search query string (may be empty to list workspace symbols)."),
+                ),
+                (
+                    "path",
+                    s(
+                        "Optional relative file path used to select the language server (defaults to workspace root detection).",
+                    ),
+                ),
+                (
+                    "limit",
+                    json!({ "type": "integer", "minimum": 1, "maximum": 200, "description": "Maximum number of symbols to return (default 50, bounded by symbol_info_budget)." }),
+                ),
+            ],
+            &["query"],
+        ),
         "symbol.replace" => schema_with(
             session_prop,
             vec![

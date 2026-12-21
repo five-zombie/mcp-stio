@@ -257,6 +257,14 @@ pub const TOOLS: &[ToolDef] = &[
         description: "Find all references to a symbol in a workspace file (T-10.1).",
     },
     ToolDef {
+        name: "symbol.hover",
+        description: "Get LSP hover documentation and type info for a symbol or 0-based position in a workspace file (requires lsp_exec delegation per D44, T-SH.15).",
+    },
+    ToolDef {
+        name: "symbol.workspace_symbols",
+        description: "Search symbols across the workspace via LSP workspace/symbol (requires lsp_exec delegation per D44, T-SH.15).",
+    },
+    ToolDef {
         name: "symbol.replace",
         description: "Replace an AST symbol in an open virtual buffer (virtual:write).",
     },

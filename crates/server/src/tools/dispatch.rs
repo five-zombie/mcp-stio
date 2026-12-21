@@ -673,7 +673,11 @@ impl ToolRuntime {
             "code.grep" => {
                 return self.handle_code_grep(workspace_id, args);
             }
-            "symbol.list" | "symbol.find" | "symbol.references" => {
+            "symbol.list"
+            | "symbol.find"
+            | "symbol.references"
+            | "symbol.hover"
+            | "symbol.workspace_symbols" => {
                 return self.handle_symbol_query(workspace_id, tool, session_id, args);
             }
             "symbol.replace" | "symbol.insert" | "symbol.rename" | "symbol.delete" => {
