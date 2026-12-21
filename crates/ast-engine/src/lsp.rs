@@ -1,18 +1,20 @@
-//! Optional stdio JSON-RPC 2.0 LSP sidecar adapter (`T-15.3` / `D37`).
+//! Optional stdio / TCP JSON-RPC 2.0 LSP sidecar adapter (`T-15.3` / `D37` / `T-SH.15`).
 //!
 //! Architectural rules:
 //! - Never embeds or requires an external LSP daemon by default.
 //! - When `symbol_source` is `"lsp"` (or `"auto"` with a configured/detected LSP server),
-//!   communicates over standard LSP `Content-Length` stdio framing with bounded
-//!   timeouts and RAII `kill()` + `wait()` cleanup (zero zombie processes).
+//!   communicates over standard LSP `Content-Length` framing via either stdio pipes or TCP
+//!   (for Godot `--lsp-port` attach or headless loopback spawn) with bounded timeouts and
+//!   RAII `kill()` + `wait()` cleanup for owned child processes (zero zombie processes).
 //! - Converts LSP 0-based `(line, character)` ranges into exact UTF-8 byte offsets
 //!   under the exact same `SymbolSource` contract as `TreeSitterSource`.
 
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, Shutdown, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
@@ -43,6 +45,10 @@ const MAX_LSP_STDERR_BYTES: usize = 4 * 1024;
 const LSP_STDERR_EOF_WAIT_MS: u64 = 50;
 const LSP_EXIT_GRACE_MS: u64 = 150;
 const LSP_EXIT_POLL_MS: u64 = 5;
+// Bounded polling interval and per-attempt connect slice while waiting for a spawned
+// loopback TCP LSP (e.g. Godot `--headless --editor --lsp-port`) to begin listening.
+const LSP_TCP_CONNECT_POLL_MS: u64 = 50;
+const LSP_TCP_ATTEMPT_TIMEOUT_MS: u64 = 200;
 const LSP_ERR_CONTENT_MODIFIED: i64 = -32801;
 const LSP_ERR_SERVER_CANCELLED: i64 = -32802;
 const MAX_CONTENT_MODIFIED_RETRIES: usize = 6;
@@ -128,15 +134,21 @@ fn decode_stderr_tail(buf: &VecDeque<u8>) -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum LspPoolTransport {
+    Stdio { bin: PathBuf, args: Vec<String> },
+    GodotTcp { bin: PathBuf, args: Vec<String> },
+    TcpAttach { host: String, port: u16 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct LspPoolKey {
     project_dir: PathBuf,
     lang: AstLanguage,
-    bin: PathBuf,
-    args: Vec<String>,
+    transport: LspPoolTransport,
 }
 
 struct PooledLspEntry {
-    session: LspStdioSession,
+    session: LspClientSession,
     last_used: Instant,
     doc_versions: HashMap<String, i64>,
     doc_hashes: HashMap<String, [u8; 32]>,
@@ -285,7 +297,60 @@ impl LspWorkspaceEdit {
     }
 }
 
-/// Optional stdio JSON-RPC LSP adapter for a single workspace + file (`T-15.3`).
+/// LSP `FormattingOptions` sent with `textDocument/formatting` (`T-SH.15`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LspFormattingOptions {
+    pub tab_size: u32,
+    pub insert_spaces: bool,
+    pub trim_trailing_whitespace: Option<bool>,
+    pub insert_final_newline: Option<bool>,
+    pub trim_final_newlines: Option<bool>,
+}
+
+impl Default for LspFormattingOptions {
+    fn default() -> Self {
+        Self {
+            tab_size: 4,
+            insert_spaces: true,
+            trim_trailing_whitespace: None,
+            insert_final_newline: None,
+            trim_final_newlines: None,
+        }
+    }
+}
+
+impl LspFormattingOptions {
+    /// Default formatting options tailored to language indentation conventions.
+    pub fn for_language(lang: AstLanguage) -> Self {
+        Self {
+            insert_spaces: !matches!(lang, AstLanguage::Go | AstLanguage::GdScript),
+            ..Self::default()
+        }
+    }
+
+    fn to_json(self) -> Result<Value, AstError> {
+        if self.tab_size == 0 {
+            return Err(AstError::ExternalUnavailable(
+                "invalid LSP formatting tab_size: must be >= 1".to_string(),
+            ));
+        }
+        let mut obj = serde_json::Map::new();
+        obj.insert("tabSize".to_string(), json!(self.tab_size));
+        obj.insert("insertSpaces".to_string(), json!(self.insert_spaces));
+        if let Some(v) = self.trim_trailing_whitespace {
+            obj.insert("trimTrailingWhitespace".to_string(), json!(v));
+        }
+        if let Some(v) = self.insert_final_newline {
+            obj.insert("insertFinalNewline".to_string(), json!(v));
+        }
+        if let Some(v) = self.trim_final_newlines {
+            obj.insert("trimFinalNewlines".to_string(), json!(v));
+        }
+        Ok(Value::Object(obj))
+    }
+}
+
+/// Optional stdio / TCP JSON-RPC LSP adapter for a single workspace + file (`T-15.3` / `T-SH.15`).
 #[derive(Debug, Clone)]
 pub struct LspSidecarSource {
     project_dir: PathBuf,
@@ -293,6 +358,7 @@ pub struct LspSidecarSource {
     lang: AstLanguage,
     bin_override: Option<PathBuf>,
     args_override: Option<Vec<String>>,
+    tcp_override: Option<(String, u16)>,
     timeout: Duration,
     init_timeout: Duration,
     init_timeout_explicit: bool,
@@ -306,6 +372,7 @@ impl LspSidecarSource {
             lang: AstLanguage::Rust,
             bin_override: None,
             args_override: None,
+            tcp_override: None,
             timeout: Duration::from_millis(DEFAULT_LSP_TIMEOUT_MS),
             init_timeout: Duration::from_millis(DEFAULT_LSP_INIT_TIMEOUT_MS),
             init_timeout_explicit: false,
@@ -327,8 +394,28 @@ impl LspSidecarSource {
     }
 
     pub fn with_binary(mut self, bin: impl Into<PathBuf>) -> Self {
+        self.tcp_override = None;
         self.bin_override = Some(bin.into());
         self
+    }
+
+    /// Attach to an already-running loopback LSP TCP server (such as Godot editor `--lsp-port`).
+    /// Non-loopback hosts are rejected when resolving the connection. Reaping or dropping an
+    /// attached session closes only the socket and never stops the external server process.
+    pub fn with_tcp_addr(mut self, host: impl Into<String>, port: u16) -> Self {
+        self.bin_override = None;
+        self.tcp_override = Some((host.into(), port));
+        self
+    }
+
+    /// Parse and configure a loopback TCP LSP endpoint (`tcp://host:port` or `host:port`).
+    pub fn with_tcp_endpoint(self, endpoint: &str) -> Result<Self, AstError> {
+        let (host, port) = parse_tcp_endpoint(endpoint).ok_or_else(|| {
+            AstError::ExternalUnavailable(format!(
+                "invalid or non-loopback LSP TCP endpoint: '{endpoint}' (only loopback hosts are permitted)"
+            ))
+        })?;
+        Ok(self.with_tcp_addr(host, port))
     }
 
     pub fn with_args<I, S>(mut self, args: I) -> Self
@@ -366,22 +453,22 @@ impl LspSidecarSource {
         self.init_timeout
     }
 
-    /// True if an LSP server binary is explicitly configured or discoverable for `self.lang`.
+    /// True if an LSP server binary or valid loopback TCP endpoint is explicitly configured
+    /// or discoverable for `self.lang` in `self.project_dir`.
     pub fn is_installed(&self) -> bool {
-        self.resolve_command().is_some()
+        matches!(self.resolve_target(), Ok(Some(_)))
     }
 
-    /// True when a non-expired warm sidecar session for `(project_dir, lang, bin, args)`
-    /// is already present in the pool (avoids triggering a cold-start spawn).
+    /// True when a non-expired warm sidecar session for `(project_dir, lang, transport)`
+    /// is already present in the pool (avoids triggering a cold-start spawn or connect).
     pub fn is_session_warm(&self) -> bool {
-        let Some((bin, args)) = self.resolve_command() else {
+        let Ok(Some(transport)) = self.resolve_target() else {
             return false;
         };
         let key = LspPoolKey {
             project_dir: self.project_dir.clone(),
             lang: self.lang,
-            bin,
-            args,
+            transport,
         };
         let idle_ttl = Duration::from_secs(DEFAULT_LSP_IDLE_TTL_SECS);
         let pool = lsp_session_pool()
@@ -391,34 +478,56 @@ impl LspSidecarSource {
             .is_some_and(|entry| entry.last_used.elapsed() < idle_ttl)
     }
 
-    fn resolve_command(&self) -> Option<(PathBuf, Vec<String>)> {
+    fn resolve_target(&self) -> Result<Option<LspPoolTransport>, AstError> {
+        if let Some((ref host, port)) = self.tcp_override {
+            let trimmed = host.trim();
+            if is_valid_tcp_host_port(trimmed, port) {
+                return Ok(Some(LspPoolTransport::TcpAttach {
+                    host: trimmed.to_string(),
+                    port,
+                }));
+            }
+            return Err(AstError::ExternalUnavailable(format!(
+                "invalid or non-loopback LSP TCP endpoint '{trimmed}:{port}': only loopback hosts are permitted"
+            )));
+        }
         if let Some(ref explicit) = self.bin_override {
-            let resolved = resolve_executable(&explicit.to_string_lossy())?;
+            let Some(resolved) = resolve_executable(&explicit.to_string_lossy()) else {
+                return Ok(None);
+            };
             let args = self
                 .args_override
                 .clone()
                 .unwrap_or_else(|| default_args_for_binary(&resolved, self.lang));
-            return Some((resolved, args));
+            return Ok(Some(classify_binary_transport(resolved, args, self.lang)));
         }
-        if let Some(env_bin) = env_lsp_binary_for(self.lang)
+        if let Some((host, port)) = env_lsp_tcp_for(self.lang)? {
+            return Ok(Some(LspPoolTransport::TcpAttach { host, port }));
+        }
+        if let Some(env_bin) = env_lsp_binary_for(self.lang)?
             && let Some(resolved) = resolve_executable(&env_bin)
         {
             let args = self
                 .args_override
                 .clone()
                 .unwrap_or_else(|| default_args_for_binary(&resolved, self.lang));
-            return Some((resolved, args));
+            return Ok(Some(classify_binary_transport(resolved, args, self.lang)));
         }
         for (candidate, default_args) in default_candidates_for(self.lang) {
             if let Some(resolved) = resolve_executable(candidate) {
+                if !is_candidate_allowed_for_project(self.lang, &resolved, Some(&self.project_dir))
+                {
+                    // Avoid spawning a headless Godot editor for stray `.gd` files outside a Godot project.
+                    continue;
+                }
                 let args = self
                     .args_override
                     .clone()
                     .unwrap_or_else(|| default_args.iter().map(|s| (*s).to_string()).collect());
-                return Some((resolved, args));
+                return Ok(Some(classify_binary_transport(resolved, args, self.lang)));
             }
         }
-        None
+        Ok(None)
     }
 
     fn document_uri(&self) -> String {
@@ -432,9 +541,9 @@ impl LspSidecarSource {
     }
 
     fn acquire_warm_entry(&self) -> Result<(LspPoolKey, Duration, PooledLspEntry), AstError> {
-        let (bin, args) = self.resolve_command().ok_or_else(|| {
+        let transport = self.resolve_target()?.ok_or_else(|| {
             AstError::ExternalUnavailable(format!(
-                "no LSP server binary available for {}",
+                "no LSP server binary or TCP endpoint available for {}",
                 self.lang.as_str()
             ))
         })?;
@@ -442,8 +551,7 @@ impl LspSidecarSource {
         let key = LspPoolKey {
             project_dir: self.project_dir.clone(),
             lang: self.lang,
-            bin: bin.clone(),
-            args: args.clone(),
+            transport: transport.clone(),
         };
         let idle_ttl = Duration::from_secs(DEFAULT_LSP_IDLE_TTL_SECS);
         let (existing, evicted) = {
@@ -466,8 +574,20 @@ impl LspSidecarSource {
         let entry = if let Some(existing) = existing {
             existing
         } else {
-            let mut session =
-                LspStdioSession::spawn(&bin, &args, &self.project_dir, self.init_timeout)?;
+            let mut session = match &transport {
+                LspPoolTransport::Stdio { bin, args } => {
+                    LspClientSession::spawn_stdio(bin, args, &self.project_dir, self.init_timeout)?
+                }
+                LspPoolTransport::GodotTcp { bin, args } => LspClientSession::spawn_godot_tcp(
+                    bin,
+                    args,
+                    &self.project_dir,
+                    self.init_timeout,
+                )?,
+                LspPoolTransport::TcpAttach { host, port } => {
+                    LspClientSession::connect_tcp(host, *port, self.init_timeout)?
+                }
+            };
             let root_uri = self.root_uri();
             let init_res = session.request(
                 "initialize",
@@ -487,6 +607,9 @@ impl LspSidecarSource {
                             "rename": {
                                 "dynamicRegistration": false,
                                 "prepareSupport": true
+                            },
+                            "formatting": {
+                                "dynamicRegistration": false
                             },
                             "publishDiagnostics": {},
                             "diagnostic": {}
@@ -556,10 +679,10 @@ impl LspSidecarSource {
     /// capability inspection, `workspace/symbol`, and other project-wide queries).
     fn with_warm_project_session<T, F>(&self, op: F) -> Result<T, AstError>
     where
-        F: FnOnce(&mut LspStdioSession) -> Result<T, AstError>,
+        F: FnOnce(&mut LspClientSession) -> Result<T, AstError>,
     {
         let (key, idle_ttl, mut entry) = self.acquire_warm_entry()?;
-        entry.session.timeout = self.timeout;
+        entry.session.set_timeout(self.timeout);
         entry.session.collected_diagnostics.clear();
         entry.session.target_doc_uri = None;
         let res = op(&mut entry.session);
@@ -574,10 +697,10 @@ impl LspSidecarSource {
         op: F,
     ) -> Result<(T, Vec<LspDiagnostic>), AstError>
     where
-        F: FnOnce(&mut LspStdioSession, &str) -> Result<T, AstError>,
+        F: FnOnce(&mut LspClientSession, &str) -> Result<T, AstError>,
     {
         let (key, idle_ttl, mut entry) = self.acquire_warm_entry()?;
-        entry.session.timeout = self.timeout;
+        entry.session.set_timeout(self.timeout);
         entry.session.collected_diagnostics.clear();
         let doc_uri = self.document_uri();
         entry.session.target_doc_uri = Some(doc_uri.clone());
@@ -869,6 +992,54 @@ impl LspSidecarSource {
         self.rename_at(source, pos.row, pos.column, new_name)
     }
 
+    /// Query `textDocument/formatting` for the active overlay without mutating disk files.
+    ///
+    /// Returns `Ok(None)` when the server does not advertise `documentFormattingProvider`.
+    /// Returns `Ok(Some(edits))` when supported (`edits` is empty if no changes are needed).
+    pub fn format_document_edits(
+        &self,
+        source: &str,
+        options: &LspFormattingOptions,
+    ) -> Result<Option<Vec<LspTextEdit>>, AstError> {
+        let doc_path = self.rel_file.as_deref().unwrap_or("buffer");
+        let opts_json = options.to_json()?;
+        let (val, _) = self.with_warm_session(source, |session, uri| {
+            if !session.capabilities.document_formatting_provider {
+                return Ok((false, Value::Null));
+            }
+            let res = session.request(
+                "textDocument/formatting",
+                json!({
+                    "textDocument": { "uri": uri },
+                    "options": opts_json,
+                }),
+            )?;
+            Ok((true, res))
+        })?;
+        let (supported, raw) = val;
+        if !supported {
+            return Ok(None);
+        }
+        parse_formatting_edits(&raw, source, doc_path).map(Some)
+    }
+
+    /// Format `source` via `textDocument/formatting` and apply the returned edits in memory.
+    ///
+    /// Returns `Ok(None)` when the server does not advertise `documentFormattingProvider`.
+    pub fn format_document(
+        &self,
+        source: &str,
+        options: &LspFormattingOptions,
+    ) -> Result<Option<String>, AstError> {
+        let Some(edits) = self.format_document_edits(source, options)? else {
+            return Ok(None);
+        };
+        if edits.is_empty() {
+            return Ok(Some(source.to_string()));
+        }
+        apply_text_edits(source, &edits).map(Some)
+    }
+
     /// Query `textDocument/documentSymbol` and also return any published diagnostics.
     pub fn document_symbols_with_diagnostics(
         &self,
@@ -989,7 +1160,7 @@ impl SymbolSource for LspSidecarSource {
     fn ast_boundaries(&self, source: &str) -> Result<Vec<Range>, AstError> {
         if !self.is_installed() {
             return Err(AstError::ExternalUnavailable(format!(
-                "no LSP server binary available for {}",
+                "no LSP server binary or TCP endpoint available for {}",
                 self.lang.as_str()
             )));
         }
@@ -997,23 +1168,212 @@ impl SymbolSource for LspSidecarSource {
     }
 }
 
-/// Detect whether any default (or env-configured) LSP binary is installed in `PATH` for `lang`.
-pub fn detect_lsp_in_path(lang: AstLanguage) -> Option<PathBuf> {
-    if let Some(env_bin) = env_lsp_binary_for(lang)
+fn is_candidate_allowed_for_project(
+    lang: AstLanguage,
+    resolved: &Path,
+    project_dir: Option<&Path>,
+) -> bool {
+    if lang == AstLanguage::GdScript && is_godot_editor_binary(resolved) {
+        return project_dir.is_some_and(|dir| dir.join("project.godot").is_file());
+    }
+    true
+}
+
+fn detect_lsp_binary(lang: AstLanguage, project_dir: Option<&Path>) -> Option<PathBuf> {
+    // Do not fall through to unrelated binaries when an explicit TCP env var is set or malformed.
+    match env_lsp_tcp_for(lang) {
+        Ok(Some(_)) => return None,
+        Err(e) => {
+            eprintln!("mcp-studio-ast-engine: {e}");
+            return None;
+        }
+        Ok(None) => {}
+    }
+    let env_bin = match env_lsp_binary_for(lang) {
+        Ok(opt) => opt,
+        Err(e) => {
+            eprintln!("mcp-studio-ast-engine: {e}");
+            return None;
+        }
+    };
+    if let Some(env_bin) = env_bin
         && let Some(resolved) = resolve_executable(&env_bin)
     {
         return Some(resolved);
     }
     for (cand, _) in default_candidates_for(lang) {
-        if let Some(resolved) = resolve_executable(cand) {
+        if let Some(resolved) = resolve_executable(cand)
+            && is_candidate_allowed_for_project(lang, &resolved, project_dir)
+        {
             return Some(resolved);
         }
     }
     None
 }
 
-fn env_lsp_binary_for(lang: AstLanguage) -> Option<String> {
-    let specific_key = match lang {
+/// Detect whether any default (or env-configured) LSP binary is installed in `PATH` for `lang`.
+///
+/// Godot editor binaries are skipped here because no project directory is supplied to verify
+/// `project.godot`; use [`detect_lsp_in_path_for_project`] when checking a specific workspace.
+pub fn detect_lsp_in_path(lang: AstLanguage) -> Option<PathBuf> {
+    detect_lsp_binary(lang, None)
+}
+
+/// Detect an installed LSP binary for `lang` within `project_dir`, matching `LspSidecarSource`
+/// discovery rules (including requiring `project.godot` before selecting `godot`/`godot4`).
+pub fn detect_lsp_in_path_for_project(lang: AstLanguage, project_dir: &Path) -> Option<PathBuf> {
+    detect_lsp_binary(lang, Some(project_dir))
+}
+
+fn is_loopback_tcp_host(host: &str) -> bool {
+    let h = host.trim();
+    if h.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let unbracketed = h
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(h);
+    unbracketed
+        .parse::<IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn is_valid_tcp_host_port(host: &str, port: u16) -> bool {
+    port > 0
+        && !host.is_empty()
+        && !host
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#'))
+        && is_loopback_tcp_host(host)
+}
+
+/// Parse a loopback-only LSP TCP endpoint formatted as `tcp://host:port`, `host:port`,
+/// `tcp://[::1]:port`, or `[::1]:port`. Accepts only `127.0.0.0/8`, `::1`, or `localhost`
+/// and rejects non-loopback hosts, zero ports, paths, whitespace, and non-`tcp` schemes.
+pub fn parse_tcp_endpoint(raw: &str) -> Option<(String, u16)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let addr = if let Some((scheme, rest)) = trimmed.split_once("://") {
+        if !scheme.eq_ignore_ascii_case("tcp") {
+            return None;
+        }
+        rest
+    } else if trimmed.contains("://") {
+        return None;
+    } else {
+        trimmed
+    };
+    let (host, port_str) = if let Some(after_open) = addr.strip_prefix('[') {
+        let (v6_host, rest) = after_open.split_once(']')?;
+        let port_str = rest.strip_prefix(':')?;
+        (v6_host, port_str)
+    } else {
+        addr.rsplit_once(':')?
+    };
+    if host.contains(':') && !addr.starts_with('[') {
+        return None;
+    }
+    let port = port_str.parse::<u16>().ok()?;
+    if !is_valid_tcp_host_port(host, port) {
+        return None;
+    }
+    Some((host.to_string(), port))
+}
+
+fn is_godot_editor_binary(bin: &Path) -> bool {
+    let fname = bin
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if fname.contains("gdscript-language-server") {
+        return false;
+    }
+    let stem = fname.strip_suffix(".exe").unwrap_or(&fname);
+    stem == "godot"
+        || stem == "godot4"
+        || stem.starts_with("godot-")
+        || stem.starts_with("godot_")
+        || stem.starts_with("godot4-")
+        || stem.starts_with("godot4_")
+}
+
+fn classify_binary_transport(
+    bin: PathBuf,
+    args: Vec<String>,
+    lang: AstLanguage,
+) -> LspPoolTransport {
+    if lang == AstLanguage::GdScript && is_godot_editor_binary(&bin) {
+        LspPoolTransport::GodotTcp { bin, args }
+    } else {
+        LspPoolTransport::Stdio { bin, args }
+    }
+}
+
+fn starts_with_tcp_scheme(s: &str) -> bool {
+    // Use `str::get` so multi-byte UTF-8 values spanning byte 6 never panic.
+    s.get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("tcp://"))
+}
+
+fn parse_env_tcp_endpoints(
+    dedicated: Result<String, std::env::VarError>,
+    generic: Result<String, std::env::VarError>,
+) -> Result<Option<(String, u16)>, AstError> {
+    match dedicated {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return parse_tcp_endpoint(trimmed).map(Some).ok_or_else(|| {
+                    AstError::ExternalUnavailable(format!(
+                        "invalid or non-loopback MCP_STUDIO_LSP_GDSCRIPT_TCP endpoint: '{trimmed}' (only loopback hosts are permitted)"
+                    ))
+                });
+            }
+        }
+        Err(std::env::VarError::NotPresent) => {}
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(AstError::ExternalUnavailable(
+                "MCP_STUDIO_LSP_GDSCRIPT_TCP must be valid UTF-8".to_string(),
+            ));
+        }
+    }
+    match generic {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if starts_with_tcp_scheme(trimmed) {
+                return parse_tcp_endpoint(trimmed).map(Some).ok_or_else(|| {
+                    AstError::ExternalUnavailable(format!(
+                        "invalid or non-loopback MCP_STUDIO_LSP_GDSCRIPT TCP endpoint: '{trimmed}' (only loopback hosts are permitted)"
+                    ))
+                });
+            }
+        }
+        Err(std::env::VarError::NotPresent) => {}
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(AstError::ExternalUnavailable(
+                "MCP_STUDIO_LSP_GDSCRIPT must be valid UTF-8".to_string(),
+            ));
+        }
+    }
+    Ok(None)
+}
+
+fn env_lsp_tcp_for(lang: AstLanguage) -> Result<Option<(String, u16)>, AstError> {
+    if lang != AstLanguage::GdScript {
+        return Ok(None);
+    }
+    parse_env_tcp_endpoints(
+        std::env::var("MCP_STUDIO_LSP_GDSCRIPT_TCP"),
+        std::env::var("MCP_STUDIO_LSP_GDSCRIPT"),
+    )
+}
+
+fn env_lsp_binary_key(lang: AstLanguage) -> &'static str {
+    match lang {
         AstLanguage::Rust => "MCP_STUDIO_LSP_RUST",
         AstLanguage::TypeScript | AstLanguage::Tsx | AstLanguage::JavaScript => {
             "MCP_STUDIO_LSP_TYPESCRIPT"
@@ -1021,17 +1381,52 @@ fn env_lsp_binary_for(lang: AstLanguage) -> Option<String> {
         AstLanguage::Python => "MCP_STUDIO_LSP_PYTHON",
         AstLanguage::Go => "MCP_STUDIO_LSP_GO",
         AstLanguage::GdScript => "MCP_STUDIO_LSP_GDSCRIPT",
-    };
-    std::env::var(specific_key)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            std::env::var("MCP_STUDIO_LSP_BIN")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        })
+    }
+}
+
+fn parse_env_lsp_binary(
+    specific_key: &str,
+    specific: Result<String, std::env::VarError>,
+    global: Result<String, std::env::VarError>,
+) -> Result<Option<String>, AstError> {
+    match specific {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !starts_with_tcp_scheme(trimmed) {
+                return Ok(Some(trimmed.to_string()));
+            }
+        }
+        Err(std::env::VarError::NotPresent) => {}
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(AstError::ExternalUnavailable(format!(
+                "{specific_key} must be valid UTF-8"
+            )));
+        }
+    }
+    match global {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Ok(Some(trimmed.to_string()));
+            }
+        }
+        Err(std::env::VarError::NotPresent) => {}
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(AstError::ExternalUnavailable(
+                "MCP_STUDIO_LSP_BIN must be valid UTF-8".to_string(),
+            ));
+        }
+    }
+    Ok(None)
+}
+
+fn env_lsp_binary_for(lang: AstLanguage) -> Result<Option<String>, AstError> {
+    let specific_key = env_lsp_binary_key(lang);
+    parse_env_lsp_binary(
+        specific_key,
+        std::env::var(specific_key),
+        std::env::var("MCP_STUDIO_LSP_BIN"),
+    )
 }
 
 fn default_candidates_for(lang: AstLanguage) -> &'static [(&'static str, &'static [&'static str])] {
@@ -1042,7 +1437,11 @@ fn default_candidates_for(lang: AstLanguage) -> &'static [(&'static str, &'stati
         }
         AstLanguage::Python => &[("pyright-langserver", &["--stdio"]), ("pylsp", &[])],
         AstLanguage::Go => &[("gopls", &[])],
-        AstLanguage::GdScript => &[("gdscript-language-server", &["--stdio"])],
+        AstLanguage::GdScript => &[
+            ("gdscript-language-server", &["--stdio"]),
+            ("godot", &[]),
+            ("godot4", &[]),
+        ],
     }
 }
 
@@ -1055,7 +1454,11 @@ fn default_args_for_binary(bin: &Path, lang: AstLanguage) -> Vec<String> {
     if fname.contains("typescript-language-server") || fname.contains("pyright-langserver") {
         return vec!["--stdio".to_string()];
     }
-    if fname.contains("rust-analyzer") || fname.contains("gopls") || fname.contains("pylsp") {
+    if fname.contains("rust-analyzer")
+        || fname.contains("gopls")
+        || fname.contains("pylsp")
+        || is_godot_editor_binary(bin)
+    {
         return Vec::new();
     }
     default_candidates_for(lang)
@@ -1064,24 +1467,50 @@ fn default_args_for_binary(bin: &Path, lang: AstLanguage) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound
+                && e.kind() != std::io::ErrorKind::NotADirectory
+            {
+                eprintln!(
+                    "mcp-studio-ast-engine: failed inspecting candidate executable '{}': {e}",
+                    path.display()
+                );
+            }
+            return false;
+        }
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 fn resolve_executable(name_or_path: &str) -> Option<PathBuf> {
     let p = Path::new(name_or_path);
     if p.components().count() > 1 {
-        return fs::metadata(p)
-            .ok()
-            .filter(|m| m.is_file())
-            .map(|_| p.to_path_buf());
+        return is_executable_file(p).then(|| p.to_path_buf());
     }
     let path_var = std::env::var_os("PATH")?;
     let exe_suffix = if cfg!(windows) { ".exe" } else { "" };
     for dir in std::env::split_paths(&path_var) {
         let cand = dir.join(name_or_path);
-        if fs::metadata(&cand).ok().is_some_and(|m| m.is_file()) {
+        if is_executable_file(&cand) {
             return Some(cand);
         }
         if !exe_suffix.is_empty() && !name_or_path.ends_with(exe_suffix) {
             let cand_exe = dir.join(format!("{name_or_path}{exe_suffix}"));
-            if fs::metadata(&cand_exe).ok().is_some_and(|m| m.is_file()) {
+            if is_executable_file(&cand_exe) {
                 return Some(cand_exe);
             }
         }
@@ -1292,7 +1721,7 @@ fn path_to_file_uri(path: &Path) -> String {
     }
 }
 
-// ------------------------------------------------------------------ stdio session
+// ------------------------------------------------------------ stdio / TCP session
 
 struct ChildGuard {
     child: Child,
@@ -1340,6 +1769,203 @@ fn wait_for_graceful_exit(child: &mut Child, grace: Duration) {
     }
 }
 
+enum LspTransportWriter {
+    Stdio(ChildStdin),
+    Tcp(TcpStream),
+}
+
+impl LspTransportWriter {
+    fn write_frame(&mut self, header: &[u8], body: &[u8]) -> std::io::Result<()> {
+        match self {
+            Self::Stdio(stdin) => stdin
+                .write_all(header)
+                .and_then(|_| stdin.write_all(body))
+                .and_then(|_| stdin.flush()),
+            Self::Tcp(stream) => stream
+                .write_all(header)
+                .and_then(|_| stream.write_all(body))
+                .and_then(|_| stream.flush()),
+        }
+    }
+
+    fn set_write_timeout(&self, timeout: Duration) {
+        if let Self::Tcp(stream) = self {
+            let effective = timeout.max(Duration::from_millis(1));
+            if let Err(e) = stream.set_write_timeout(Some(effective)) {
+                eprintln!("mcp-studio-ast-engine: LSP TCP set_write_timeout warning: {e}");
+            }
+        }
+    }
+
+    fn close(self) {
+        match self {
+            Self::Stdio(stdin) => drop(stdin),
+            Self::Tcp(stream) => {
+                if let Err(e) = stream.shutdown(Shutdown::Both)
+                    && e.kind() != std::io::ErrorKind::NotConnected
+                {
+                    eprintln!("mcp-studio-ast-engine: LSP TCP shutdown warning: {e}");
+                }
+            }
+        }
+    }
+}
+
+fn spawn_stderr_tail_reader(stderr: ChildStderr) -> Arc<(Mutex<StderrTailState>, Condvar)> {
+    let stderr_tail = Arc::new((
+        Mutex::new(StderrTailState {
+            buf: VecDeque::with_capacity(MAX_LSP_STDERR_BYTES),
+            done: false,
+        }),
+        Condvar::new(),
+    ));
+    let tail_writer = Arc::clone(&stderr_tail);
+    thread::spawn(move || {
+        let mut reader = stderr;
+        let mut buf = [0u8; 1024];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let (lock, _) = &*tail_writer;
+                    let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    append_stderr_tail(&mut state.buf, &buf[..n], MAX_LSP_STDERR_BYTES);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        let (lock, cvar) = &*tail_writer;
+        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.done = true;
+        cvar.notify_all();
+    });
+    stderr_tail
+}
+
+fn read_stderr_tail(
+    stderr_tail: &Arc<(Mutex<StderrTailState>, Condvar)>,
+    wait_for_eof: bool,
+) -> String {
+    let (lock, cvar) = &**stderr_tail;
+    let guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let state = if wait_for_eof && !guard.done {
+        let (waited, _) = cvar
+            .wait_timeout_while(guard, Duration::from_millis(LSP_STDERR_EOF_WAIT_MS), |s| {
+                !s.done
+            })
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        waited
+    } else {
+        guard
+    };
+    decode_stderr_tail(&state.buf)
+}
+
+fn spawn_frame_reader<R: Read + Send + 'static>(stream: R) -> Receiver<Result<Value, String>> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stream);
+        loop {
+            match read_lsp_frame(&mut reader) {
+                Ok(Some(msg)) => {
+                    if tx.send(Ok(msg)).is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    if tx.send(Err(err)).is_err() {
+                        // Receiver dropped before error delivery.
+                    }
+                    break;
+                }
+            }
+        }
+    });
+    rx
+}
+
+fn configure_tcp_stream(stream: &TcpStream, write_timeout: Duration) -> Result<(), AstError> {
+    if let Err(e) = stream.set_nodelay(true) {
+        eprintln!("mcp-studio-ast-engine: LSP TCP set_nodelay warning: {e}");
+    }
+    let effective = write_timeout.max(Duration::from_millis(1));
+    stream.set_write_timeout(Some(effective)).map_err(|e| {
+        AstError::ExternalUnavailable(format!("failed to set LSP TCP write timeout: {e}"))
+    })
+}
+
+fn connect_tcp_bounded(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, AstError> {
+    if !is_valid_tcp_host_port(host, port) {
+        return Err(AstError::ExternalUnavailable(format!(
+            "invalid or non-loopback LSP TCP endpoint '{host}:{port}': only loopback hosts are permitted"
+        )));
+    }
+    let unbracketed = host
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host.trim());
+    let mut addrs: Vec<std::net::SocketAddr> = (unbracketed, port)
+        .to_socket_addrs()
+        .map_err(|e| {
+            AstError::ExternalUnavailable(format!(
+                "failed to resolve LSP TCP endpoint '{host}:{port}': {e}"
+            ))
+        })?
+        // Re-check resolved IPs so a modified hosts entry cannot redirect `localhost` off loopback.
+        .filter(|addr| addr.ip().is_loopback())
+        .collect();
+    // Prefer IPv4 loopback because Godot binds `127.0.0.1` by default.
+    addrs.sort_by_key(|addr| u8::from(!addr.is_ipv4()));
+    addrs.dedup();
+    if addrs.is_empty() {
+        return Err(AstError::ExternalUnavailable(format!(
+            "LSP TCP endpoint '{host}:{port}' resolved to no loopback addresses"
+        )));
+    }
+    let deadline = Instant::now() + timeout;
+    let mut last_err = None;
+    for addr in addrs {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        match TcpStream::connect_timeout(&addr, deadline - now) {
+            Ok(stream) => {
+                configure_tcp_stream(&stream, timeout)?;
+                return Ok(stream);
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let detail = last_err
+        .map(|e| e.to_string())
+        .unwrap_or_else(|| "connection deadline exhausted".to_string());
+    Err(AstError::ExternalUnavailable(format!(
+        "failed to connect to LSP TCP endpoint '{host}:{port}': {detail}"
+    )))
+}
+
+fn reserve_loopback_port() -> Result<u16, AstError> {
+    // Godot `--lsp-port` binds IPv4 loopback (`127.0.0.1`) by default; dropping the listener
+    // before spawning carries the standard ephemeral-port TOCTOU race if another process binds it.
+    let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|e| {
+        AstError::ExternalUnavailable(format!(
+            "failed to reserve loopback port for Godot LSP: {e}"
+        ))
+    })?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| {
+            AstError::ExternalUnavailable(format!("failed to inspect reserved Godot LSP port: {e}"))
+        })?
+        .port();
+    drop(listener);
+    Ok(port)
+}
+
 fn shutdown_lsp_session(entry: &mut PooledLspEntry) {
     if entry.session.capabilities.open_close {
         let mut uris: Vec<String> = entry.doc_versions.keys().cloned().collect();
@@ -1355,24 +1981,29 @@ fn shutdown_lsp_session(entry: &mut PooledLspEntry) {
     }
     entry.doc_versions.clear();
     entry.doc_hashes.clear();
-    if let Err(e) = entry.session.request_best_effort("shutdown", Value::Null) {
-        // Server already closed or unresponsive; still attempt exit notification.
-        eprintln!("mcp-studio-ast-engine: LSP shutdown request warning: {e}");
-    }
-    let exit_sent = match entry.session.notify("exit", Value::Null) {
-        Ok(()) => true,
-        Err(e) => {
-            eprintln!("mcp-studio-ast-engine: LSP exit notify warning: {e}");
-            false
+    let exit_sent = if entry.session.child.is_some() {
+        if let Err(e) = entry.session.request_best_effort("shutdown", Value::Null) {
+            // Server already closed or unresponsive (Godot returns -32601); still attempt exit.
+            eprintln!("mcp-studio-ast-engine: LSP shutdown request warning: {e}");
         }
+        match entry.session.notify("exit", Value::Null) {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("mcp-studio-ast-engine: LSP exit notify warning: {e}");
+                false
+            }
+        }
+    } else {
+        // Attached external TCP server (e.g. a running Godot editor): close only our socket
+        // so the external editor process stays alive.
+        false
     };
-    // Close stdin so the child sees EOF right after `exit` before any forced SIGKILL on drop.
-    drop(entry.session.guard.child.stdin.take());
-    if exit_sent {
-        wait_for_graceful_exit(
-            &mut entry.session.guard.child,
-            Duration::from_millis(LSP_EXIT_GRACE_MS),
-        );
+    // Close stdin/socket so the peer sees EOF before any forced SIGKILL on owned child drop.
+    if let Some(writer) = entry.session.writer.take() {
+        writer.close();
+    }
+    if exit_sent && let Some(guard) = entry.session.child.as_mut() {
+        wait_for_graceful_exit(&mut guard.child, Duration::from_millis(LSP_EXIT_GRACE_MS));
     }
 }
 
@@ -1382,10 +2013,11 @@ impl Drop for ChildGuard {
     }
 }
 
-struct LspStdioSession {
-    guard: ChildGuard,
+struct LspClientSession {
+    child: Option<ChildGuard>,
+    writer: Option<LspTransportWriter>,
     rx: Receiver<Result<Value, String>>,
-    stderr_tail: Arc<(Mutex<StderrTailState>, Condvar)>,
+    stderr_tail: Option<Arc<(Mutex<StderrTailState>, Condvar)>>,
     capabilities: LspServerCapabilities,
     timeout: Duration,
     next_req_id: i64,
@@ -1393,8 +2025,13 @@ struct LspStdioSession {
     collected_diagnostics: Vec<LspDiagnostic>,
 }
 
-impl LspStdioSession {
-    fn spawn(bin: &Path, args: &[String], cwd: &Path, timeout: Duration) -> Result<Self, AstError> {
+impl LspClientSession {
+    fn spawn_stdio(
+        bin: &Path,
+        args: &[String],
+        cwd: &Path,
+        timeout: Duration,
+    ) -> Result<Self, AstError> {
         let mut child = Command::new(bin)
             .args(args)
             .current_dir(cwd)
@@ -1404,6 +2041,12 @@ impl LspStdioSession {
             .spawn()
             .map_err(|e| AstError::ExternalUnavailable(format!("failed to spawn LSP: {e}")))?;
 
+        let Some(stdin) = child.stdin.take() else {
+            terminate_lsp_child(&mut child);
+            return Err(AstError::ExternalUnavailable(
+                "LSP stdin pipe unavailable".to_string(),
+            ));
+        };
         let Some(stdout) = child.stdout.take() else {
             terminate_lsp_child(&mut child);
             return Err(AstError::ExternalUnavailable(
@@ -1417,61 +2060,14 @@ impl LspStdioSession {
             ));
         };
 
-        let stderr_tail = Arc::new((
-            Mutex::new(StderrTailState {
-                buf: VecDeque::with_capacity(MAX_LSP_STDERR_BYTES),
-                done: false,
-            }),
-            Condvar::new(),
-        ));
-        let tail_writer = Arc::clone(&stderr_tail);
-        thread::spawn(move || {
-            let mut reader = stderr;
-            let mut buf = [0u8; 1024];
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        let (lock, _) = &*tail_writer;
-                        let mut state =
-                            lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                        append_stderr_tail(&mut state.buf, &buf[..n], MAX_LSP_STDERR_BYTES);
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
-                }
-            }
-            let (lock, cvar) = &*tail_writer;
-            let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.done = true;
-            cvar.notify_all();
-        });
-
-        let (tx, rx) = mpsc::channel();
-        thread::spawn(move || {
-            let mut reader = BufReader::new(stdout);
-            loop {
-                match read_lsp_frame(&mut reader) {
-                    Ok(Some(msg)) => {
-                        if tx.send(Ok(msg)).is_err() {
-                            break;
-                        }
-                    }
-                    Ok(None) => break,
-                    Err(err) => {
-                        if tx.send(Err(err)).is_err() {
-                            // Receiver dropped before error delivery.
-                        }
-                        break;
-                    }
-                }
-            }
-        });
+        let stderr_tail = spawn_stderr_tail_reader(stderr);
+        let rx = spawn_frame_reader(stdout);
 
         Ok(Self {
-            guard: ChildGuard { child },
+            child: Some(ChildGuard { child }),
+            writer: Some(LspTransportWriter::Stdio(stdin)),
             rx,
-            stderr_tail,
+            stderr_tail: Some(stderr_tail),
             capabilities: LspServerCapabilities::default(),
             timeout,
             next_req_id: 1,
@@ -1480,20 +2076,133 @@ impl LspStdioSession {
         })
     }
 
-    fn stderr_tail_text(&self, wait_for_eof: bool) -> String {
-        let (lock, cvar) = &*self.stderr_tail;
-        let guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let state = if wait_for_eof && !guard.done {
-            let (waited, _) = cvar
-                .wait_timeout_while(guard, Duration::from_millis(LSP_STDERR_EOF_WAIT_MS), |s| {
-                    !s.done
-                })
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            waited
-        } else {
-            guard
+    fn connect_tcp(host: &str, port: u16, timeout: Duration) -> Result<Self, AstError> {
+        let write_stream = connect_tcp_bounded(host, port, timeout)?;
+        let read_stream = write_stream.try_clone().map_err(|e| {
+            AstError::ExternalUnavailable(format!("failed to clone LSP TCP stream: {e}"))
+        })?;
+        let rx = spawn_frame_reader(read_stream);
+        Ok(Self {
+            child: None,
+            writer: Some(LspTransportWriter::Tcp(write_stream)),
+            rx,
+            stderr_tail: None,
+            capabilities: LspServerCapabilities::default(),
+            timeout,
+            next_req_id: 1,
+            target_doc_uri: None,
+            collected_diagnostics: Vec::new(),
+        })
+    }
+
+    fn spawn_godot_tcp(
+        bin: &Path,
+        extra_args: &[String],
+        cwd: &Path,
+        init_timeout: Duration,
+    ) -> Result<Self, AstError> {
+        let port = reserve_loopback_port()?;
+        let mut child = Command::new(bin)
+            .args(["--headless", "--editor", "--path"])
+            .arg(cwd)
+            .arg("--lsp-port")
+            .arg(port.to_string())
+            .args(extra_args)
+            .current_dir(cwd)
+            .stdin(Stdio::null())
+            // Discard stdout so verbose headless editor logs never block on a full pipe.
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                AstError::ExternalUnavailable(format!("failed to spawn Godot LSP editor: {e}"))
+            })?;
+
+        let Some(stderr) = child.stderr.take() else {
+            terminate_lsp_child(&mut child);
+            return Err(AstError::ExternalUnavailable(
+                "Godot LSP stderr pipe unavailable".to_string(),
+            ));
         };
-        decode_stderr_tail(&state.buf)
+        let stderr_tail = spawn_stderr_tail_reader(stderr);
+        let mut guard = ChildGuard { child };
+        let addr: std::net::SocketAddr = ([127, 0, 0, 1], port).into();
+        let deadline = Instant::now() + init_timeout;
+        let poll = Duration::from_millis(LSP_TCP_CONNECT_POLL_MS);
+
+        let write_stream = loop {
+            match guard.child.try_wait() {
+                Ok(Some(status)) => {
+                    let tail = read_stderr_tail(&stderr_tail, true);
+                    let base = format!("Godot LSP exited early with status {status}");
+                    let msg = if tail.is_empty() {
+                        base
+                    } else {
+                        format!("{base} (stderr tail: {tail})")
+                    };
+                    return Err(AstError::ExternalUnavailable(msg));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    return Err(AstError::ExternalUnavailable(format!(
+                        "failed polling Godot LSP child: {e}"
+                    )));
+                }
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                let tail = read_stderr_tail(&stderr_tail, false);
+                let base = format!(
+                    "Godot LSP TCP port 127.0.0.1:{port} did not become ready within {}ms",
+                    init_timeout.as_millis()
+                );
+                let msg = if tail.is_empty() {
+                    base
+                } else {
+                    format!("{base} (stderr tail: {tail})")
+                };
+                return Err(AstError::ExternalUnavailable(msg));
+            }
+            let attempt = Duration::from_millis(LSP_TCP_ATTEMPT_TIMEOUT_MS).min(deadline - now);
+            if let Ok(stream) = TcpStream::connect_timeout(&addr, attempt) {
+                configure_tcp_stream(&stream, init_timeout)?;
+                break stream;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if !remaining.is_zero() {
+                thread::sleep(poll.min(remaining));
+            }
+        };
+
+        let read_stream = write_stream.try_clone().map_err(|e| {
+            AstError::ExternalUnavailable(format!("failed to clone Godot LSP TCP stream: {e}"))
+        })?;
+        let rx = spawn_frame_reader(read_stream);
+        Ok(Self {
+            child: Some(guard),
+            writer: Some(LspTransportWriter::Tcp(write_stream)),
+            rx,
+            stderr_tail: Some(stderr_tail),
+            capabilities: LspServerCapabilities::default(),
+            timeout: init_timeout,
+            next_req_id: 1,
+            target_doc_uri: None,
+            collected_diagnostics: Vec::new(),
+        })
+    }
+
+    fn set_timeout(&mut self, timeout: Duration) {
+        self.timeout = timeout;
+        if let Some(ref writer) = self.writer {
+            writer.set_write_timeout(timeout);
+        }
+    }
+
+    fn stderr_tail_text(&self, wait_for_eof: bool) -> String {
+        match self.stderr_tail.as_ref() {
+            Some(tail) => read_stderr_tail(tail, wait_for_eof),
+            None => String::new(),
+        }
     }
 
     fn format_error_with_stderr(&self, msg: String, wait_for_eof: bool) -> String {
@@ -1509,20 +2218,16 @@ impl LspStdioSession {
         let body = serde_json::to_vec(payload)
             .map_err(|e| AstError::ExternalUnavailable(format!("LSP serialize error: {e}")))?;
         let header = format!("Content-Length: {}\r\n\r\n", body.len());
-        let Some(stdin) = self.guard.child.stdin.as_mut() else {
+        let Some(writer) = self.writer.as_mut() else {
             return Err(AstError::ExternalUnavailable(
-                self.format_error_with_stderr("LSP stdin pipe closed".to_string(), true),
+                self.format_error_with_stderr("LSP transport closed".to_string(), true),
             ));
         };
-        stdin
-            .write_all(header.as_bytes())
-            .and_then(|_| stdin.write_all(&body))
-            .and_then(|_| stdin.flush())
-            .map_err(|e| {
-                AstError::ExternalUnavailable(
-                    self.format_error_with_stderr(format!("LSP write failed: {e}"), true),
-                )
-            })
+        writer.write_frame(header.as_bytes(), &body).map_err(|e| {
+            AstError::ExternalUnavailable(
+                self.format_error_with_stderr(format!("LSP write failed: {e}"), true),
+            )
+        })
     }
 
     fn notify(&mut self, method: &str, params: Value) -> Result<(), AstError> {
@@ -1579,7 +2284,7 @@ impl LspStdioSession {
             return;
         };
         let uri = params.get("uri").and_then(|u| u.as_str()).unwrap_or("");
-        if uri == target {
+        if file_uris_equal(uri, target) {
             self.collected_diagnostics
                 .extend(parse_published_diagnostics(params));
         }
@@ -1708,20 +2413,20 @@ impl LspStdioSession {
         budget: Duration,
     ) -> Result<Option<Vec<LspDiagnostic>>, AstError> {
         let prev = self.timeout;
-        self.timeout = budget;
+        self.set_timeout(budget);
         let res = self.request(
             "textDocument/diagnostic",
             json!({ "textDocument": { "uri": target_uri } }),
         );
-        self.timeout = prev;
+        self.set_timeout(prev);
         res.map(|v| parse_diagnostic_report(&v))
     }
 
     fn request_best_effort(&mut self, method: &str, params: Value) -> Result<Value, AstError> {
         let prev = self.timeout;
-        self.timeout = Duration::from_millis(200);
+        self.set_timeout(Duration::from_millis(200));
         let res = self.request(method, params);
-        self.timeout = prev;
+        self.set_timeout(prev);
         res
     }
 
@@ -1750,7 +2455,7 @@ impl LspStdioSession {
                 && let Some(params) = msg.get("params")
             {
                 let uri = params.get("uri").and_then(|u| u.as_str()).unwrap_or("");
-                if uri == target_uri {
+                if file_uris_equal(uri, target_uri) {
                     self.collected_diagnostics
                         .extend(parse_published_diagnostics(params));
                     break;
@@ -2562,6 +3267,81 @@ fn parse_workspace_edit(
     Ok(LspWorkspaceEdit::default())
 }
 
+fn parse_formatting_edits(
+    result: &Value,
+    source: &str,
+    path: &str,
+) -> Result<Vec<LspTextEdit>, AstError> {
+    if result.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(arr) = result.as_array() else {
+        return Err(AstError::ExternalUnavailable(format!(
+            "invalid LSP formatting response for '{path}': expected array or null"
+        )));
+    };
+    let mut edits = Vec::with_capacity(arr.len());
+    for edit_val in arr {
+        edits.push(parse_text_edit(edit_val, Some(source), path)?);
+    }
+    Ok(edits)
+}
+
+/// Apply LSP `TextEdit` replacements to `source` in a single linear pass.
+///
+/// Preserves the original order of zero-length insertions at the same offset and fails closed
+/// on invalid span ordering, out-of-bounds/non-UTF-8 offsets, or overlapping edit ranges.
+pub fn apply_text_edits(source: &str, edits: &[LspTextEdit]) -> Result<String, AstError> {
+    if edits.is_empty() {
+        return Ok(source.to_string());
+    }
+    let mut resolved: Vec<(usize, usize, usize, &str)> = Vec::with_capacity(edits.len());
+    for (idx, edit) in edits.iter().enumerate() {
+        if !is_valid_span_order(edit.span) {
+            return Err(AstError::ExternalUnavailable(
+                "invalid LSP TextEdit range: end precedes start".to_string(),
+            ));
+        }
+        let (start_byte, end_byte) = match edit.span.byte_range {
+            Some((s, e)) => (s, e),
+            None => {
+                let s =
+                    line_col_to_byte_offset(source, edit.span.start.row, edit.span.start.column);
+                let e =
+                    line_col_to_byte_offset(source, edit.span.end.row, edit.span.end.column).max(s);
+                (s, e)
+            }
+        };
+        if start_byte > end_byte
+            || end_byte > source.len()
+            || !source.is_char_boundary(start_byte)
+            || !source.is_char_boundary(end_byte)
+        {
+            return Err(AstError::ExternalUnavailable(format!(
+                "invalid LSP TextEdit byte range [{start_byte}..{end_byte}] for source length {}",
+                source.len()
+            )));
+        }
+        resolved.push((start_byte, end_byte, idx, edit.new_text.as_str()));
+    }
+    resolved.sort_by_key(|&(start, end, idx, _)| (start, end, idx));
+
+    let mut out = String::with_capacity(source.len());
+    let mut cursor = 0usize;
+    for (start, end, _, new_text) in resolved {
+        if start < cursor {
+            return Err(AstError::ExternalUnavailable(format!(
+                "overlapping LSP TextEdit ranges at byte offset {start} (previous end {cursor})"
+            )));
+        }
+        out.push_str(&source[cursor..start]);
+        out.push_str(new_text);
+        cursor = end;
+    }
+    out.push_str(&source[cursor..]);
+    Ok(out)
+}
+
 fn parse_hover_response(result: &Value, source: &str) -> Option<LspHoverInfo> {
     let obj = result.as_object()?;
     let contents_val = obj.get("contents")?;
@@ -2876,10 +3656,12 @@ const x = run();
             let key = LspPoolKey {
                 project_dir: proj.clone(),
                 lang: AstLanguage::Rust,
-                bin: PathBuf::from("python3"),
-                args: vec![script_arg.clone()],
+                transport: LspPoolTransport::Stdio {
+                    bin: PathBuf::from("python3"),
+                    args: vec![script_arg.clone()],
+                },
             };
-            let session = LspStdioSession::spawn(
+            let session = LspClientSession::spawn_stdio(
                 Path::new("python3"),
                 std::slice::from_ref(&script_arg),
                 &proj,
@@ -5330,6 +6112,890 @@ LOG_PATH = {log_lit}
         assert!(esc_err.to_string().contains("rejected URI"), "{esc_err}");
 
         reap_lsp_sessions(Duration::ZERO, 0);
+        let _ = fs::remove_dir_all(&base_tmp);
+    }
+
+    #[test]
+    fn t_sh_15_formatting_options_edits_and_apply() {
+        // 1. Language defaults and tab_size validation in to_json().
+        assert!(LspFormattingOptions::for_language(AstLanguage::Rust).insert_spaces);
+        assert!(LspFormattingOptions::for_language(AstLanguage::TypeScript).insert_spaces);
+        assert!(LspFormattingOptions::for_language(AstLanguage::Python).insert_spaces);
+        assert!(!LspFormattingOptions::for_language(AstLanguage::Go).insert_spaces);
+        assert!(!LspFormattingOptions::for_language(AstLanguage::GdScript).insert_spaces);
+
+        let opts_json = LspFormattingOptions {
+            tab_size: 2,
+            insert_spaces: true,
+            trim_trailing_whitespace: Some(true),
+            insert_final_newline: None,
+            trim_final_newlines: Some(false),
+        }
+        .to_json()
+        .unwrap();
+        assert_eq!(opts_json["tabSize"], 2);
+        assert_eq!(opts_json["insertSpaces"], true);
+        assert_eq!(opts_json["trimTrailingWhitespace"], true);
+        assert!(opts_json.get("insertFinalNewline").is_none());
+        assert_eq!(opts_json["trimFinalNewlines"], false);
+
+        let zero_err = LspFormattingOptions {
+            tab_size: 0,
+            ..LspFormattingOptions::default()
+        }
+        .to_json()
+        .unwrap_err();
+        assert!(zero_err.to_string().contains("tab_size"), "{zero_err}");
+
+        // 2. parse_formatting_edits and apply_text_edits edge cases.
+        let src = "/* 🚀 */ fn  bad(x:i32)->i32{x}\n";
+        assert!(
+            parse_formatting_edits(&Value::Null, src, "a.rs")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            parse_formatting_edits(&json!([]), src, "a.rs")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(parse_formatting_edits(&json!({}), src, "a.rs").is_err());
+        assert!(
+            parse_formatting_edits(
+                &json!([{
+                    "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 1 } },
+                    "snippet": "$1"
+                }]),
+                src,
+                "a.rs"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_formatting_edits(
+                &json!([{
+                    "range": { "start": { "line": 0, "character": 5 }, "end": { "line": 0, "character": 2 } },
+                    "newText": "x"
+                }]),
+                src,
+                "a.rs"
+            )
+            .is_err()
+        );
+
+        assert_eq!(apply_text_edits(src, &[]).unwrap(), src);
+
+        let fn_col = byte_offset_to_line_col_utf16(src, src.find("  ").unwrap()).column;
+        let colon_col = byte_offset_to_line_col_utf16(src, src.find(":i32").unwrap()).column;
+        let raw_edits = json!([
+            {
+                "range": { "start": { "line": 0, "character": colon_col + 1 }, "end": { "line": 0, "character": colon_col + 1 } },
+                "newText": " "
+            },
+            {
+                "range": { "start": { "line": 0, "character": fn_col }, "end": { "line": 0, "character": fn_col + 2 } },
+                "newText": " "
+            }
+        ]);
+        let parsed = parse_formatting_edits(&raw_edits, src, "a.rs").unwrap();
+        assert_eq!(
+            apply_text_edits(src, &parsed).unwrap(),
+            "/* 🚀 */ fn bad(x: i32)->i32{x}\n"
+        );
+
+        // Zero-length inserts at identical offset preserve input order; adjacent insert + replace works.
+        let mk_edit =
+            |s_col: usize, e_col: usize, br: Option<(usize, usize)>, txt: &str| LspTextEdit {
+                span: TextSpan {
+                    start: Position {
+                        row: 0,
+                        column: s_col,
+                    },
+                    end: Position {
+                        row: 0,
+                        column: e_col,
+                    },
+                    byte_range: br,
+                },
+                new_text: txt.to_string(),
+            };
+        let ordered = apply_text_edits(
+            "abc",
+            &[
+                mk_edit(1, 1, Some((1, 1)), "X"),
+                mk_edit(1, 1, Some((1, 1)), "Y"),
+                mk_edit(1, 2, Some((1, 2)), "Z"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(ordered, "aXYZc");
+
+        // Fail-closed errors: reversed span, out-of-bounds, split UTF-8, overlapping, duplicate.
+        let emoji_src = "🚀";
+        for bad in [
+            vec![mk_edit(2, 1, Some((2, 1)), "x")],
+            vec![mk_edit(0, 99, Some((0, 99)), "x")],
+            vec![mk_edit(0, 1, Some((0, 2)), "x")],
+            vec![
+                mk_edit(0, 2, Some((0, 2)), "a"),
+                mk_edit(1, 3, Some((1, 3)), "b"),
+            ],
+            vec![
+                mk_edit(0, 2, Some((0, 2)), "a"),
+                mk_edit(0, 2, Some((0, 2)), "b"),
+            ],
+        ] {
+            let target = if bad[0].span.byte_range == Some((0, 2)) && bad.len() == 1 {
+                emoji_src
+            } else {
+                "abcd"
+            };
+            assert!(
+                apply_text_edits(target, &bad).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+
+        // 3. Mock stdio LSP formatting checks (capability negotiation, gating, null, disk immutability).
+        let base_tmp = std::env::temp_dir().join(format!(
+            "mcp_studio_lsp_tsh15_fmt_{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let proj = base_tmp.join("proj");
+        fs::create_dir_all(proj.join("src")).unwrap();
+        let disk_src = "pub fn   bad(x:i32)->i32{x+1}\n";
+        fs::write(proj.join("src").join("lib.rs"), disk_src).unwrap();
+
+        let _guard = pool_test_lock();
+        reap_lsp_sessions(Duration::ZERO, 0);
+
+        let log_gated = base_tmp.join("fmt_gated.jsonl");
+        let log_gated_lit =
+            serde_json::to_string(&log_gated.to_string_lossy().into_owned()).unwrap();
+        let mock_gated = base_tmp.join("mock_fmt_gated.py");
+        fs::write(
+            &mock_gated,
+            [
+                "#!/usr/bin/env python3",
+                "import sys, json",
+                &format!("LOG_PATH = {log_gated_lit}"),
+                "def log(ev):",
+                "    with open(LOG_PATH, 'a', encoding='utf-8') as f: f.write(json.dumps(ev) + '\\n')",
+                "def read_msg():",
+                "    hdr = {}",
+                "    while True:",
+                "        line = sys.stdin.buffer.readline().decode('ascii')",
+                "        if not line: return None",
+                "        line = line.strip()",
+                "        if not line: break",
+                "        if ':' in line:",
+                "            k, v = line.split(':', 1); hdr[k.strip().lower()] = v.strip()",
+                "    n = int(hdr.get('content-length', '0'))",
+                "    return json.loads(sys.stdin.buffer.read(n).decode('utf-8')) if n > 0 else None",
+                "def send_msg(obj):",
+                "    raw = json.dumps(obj).encode('utf-8')",
+                "    sys.stdout.buffer.write(f'Content-Length: {len(raw)}\\r\\n\\r\\n'.encode('ascii') + raw)",
+                "    sys.stdout.buffer.flush()",
+                "while True:",
+                "    msg = read_msg()",
+                "    if msg is None: break",
+                "    m = msg.get('method')",
+                "    rid = msg.get('id')",
+                "    log({'method': m})",
+                "    if m == 'initialize':",
+                "        log({'caps': msg['params']['capabilities']})",
+                "        send_msg({'jsonrpc': '2.0', 'id': rid, 'result': {'capabilities': {'documentFormattingProvider': False}}})",
+                "    elif m == 'textDocument/formatting':",
+                "        send_msg({'jsonrpc': '2.0', 'id': rid, 'result': []})",
+                "    elif m == 'shutdown':",
+                "        send_msg({'jsonrpc': '2.0', 'id': rid, 'result': None})",
+                "    elif m == 'exit':",
+                "        break",
+                "",
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+
+        let lsp_gated = LspSidecarSource::new(&proj)
+            .with_file_path("src/lib.rs")
+            .with_binary("python3")
+            .with_args([mock_gated.to_string_lossy().to_string()])
+            .with_init_timeout(Duration::from_secs(2))
+            .with_timeout(Duration::from_secs(2));
+
+        // Zero tab_size fails before spawning a session.
+        let bad_opts = LspFormattingOptions {
+            tab_size: 0,
+            ..LspFormattingOptions::default()
+        };
+        assert!(lsp_gated.format_document(disk_src, &bad_opts).is_err());
+        assert_eq!(lsp_session_count(), 0);
+
+        assert!(
+            lsp_gated
+                .format_document(
+                    disk_src,
+                    &LspFormattingOptions::for_language(AstLanguage::Rust)
+                )
+                .unwrap()
+                .is_none()
+        );
+        reap_lsp_sessions(Duration::ZERO, 0);
+
+        let gated_events: Vec<Value> = fs::read_to_string(&log_gated)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let client_caps = gated_events
+            .iter()
+            .find_map(|e| e.get("caps"))
+            .expect("caps logged");
+        assert_eq!(
+            client_caps["textDocument"]["formatting"]["dynamicRegistration"],
+            false
+        );
+        assert!(
+            gated_events
+                .iter()
+                .all(|e| e.get("method").and_then(Value::as_str) != Some("textDocument/formatting"))
+        );
+
+        let mock_ok = base_tmp.join("mock_fmt_ok.py");
+        fs::write(
+            &mock_ok,
+            [
+                "#!/usr/bin/env python3",
+                "import sys, json",
+                "def read_msg():",
+                "    hdr = {}",
+                "    while True:",
+                "        line = sys.stdin.buffer.readline().decode('ascii')",
+                "        if not line: return None",
+                "        line = line.strip()",
+                "        if not line: break",
+                "        if ':' in line:",
+                "            k, v = line.split(':', 1); hdr[k.strip().lower()] = v.strip()",
+                "    n = int(hdr.get('content-length', '0'))",
+                "    return json.loads(sys.stdin.buffer.read(n).decode('utf-8')) if n > 0 else None",
+                "def send_msg(obj):",
+                "    raw = json.dumps(obj).encode('utf-8')",
+                "    sys.stdout.buffer.write(f'Content-Length: {len(raw)}\\r\\n\\r\\n'.encode('ascii') + raw)",
+                "    sys.stdout.buffer.flush()",
+                "doc_text = ''",
+                "while True:",
+                "    msg = read_msg()",
+                "    if msg is None: break",
+                "    m = msg.get('method')",
+                "    rid = msg.get('id')",
+                "    if m == 'initialize':",
+                "        send_msg({'jsonrpc': '2.0', 'id': rid, 'result': {'capabilities': {'documentFormattingProvider': True}}})",
+                "    elif m == 'textDocument/didOpen' or m == 'textDocument/didChange':",
+                "        doc_text = msg['params']['textDocument']['text'] if m == 'textDocument/didOpen' else msg['params']['contentChanges'][0]['text']",
+                "    elif m == 'textDocument/formatting':",
+                "        if 'already_clean' in doc_text:",
+                "            send_msg({'jsonrpc': '2.0', 'id': rid, 'result': None})",
+                "        else:",
+                "            send_msg({'jsonrpc': '2.0', 'id': rid, 'result': [{'range': {'start': {'line': 0, 'character': 7}, 'end': {'line': 0, 'character': 9}}, 'newText': ''}]})",
+                "    elif m == 'shutdown':",
+                "        send_msg({'jsonrpc': '2.0', 'id': rid, 'result': None})",
+                "    elif m == 'exit':",
+                "        break",
+                "",
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+
+        let lsp_ok = LspSidecarSource::new(&proj)
+            .with_file_path("src/lib.rs")
+            .with_binary("python3")
+            .with_args([mock_ok.to_string_lossy().to_string()])
+            .with_init_timeout(Duration::from_secs(2))
+            .with_timeout(Duration::from_secs(2));
+
+        let formatted = lsp_ok
+            .format_document(
+                disk_src,
+                &LspFormattingOptions::for_language(AstLanguage::Rust),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(formatted, "pub fn bad(x:i32)->i32{x+1}\n");
+        assert_eq!(
+            fs::read_to_string(proj.join("src").join("lib.rs")).unwrap(),
+            disk_src
+        );
+
+        let clean = "pub fn already_clean() {}\n";
+        assert_eq!(
+            lsp_ok
+                .format_document(
+                    clean,
+                    &LspFormattingOptions::for_language(AstLanguage::Rust)
+                )
+                .unwrap()
+                .as_deref(),
+            Some(clean)
+        );
+
+        reap_lsp_sessions(Duration::ZERO, 0);
+        let _ = fs::remove_dir_all(&base_tmp);
+    }
+
+    #[test]
+    fn t_sh_15_tcp_loopback_env_godot_and_attach_lifecycle() {
+        // 1. parse_tcp_endpoint loopback-only policy.
+        for (raw, expected) in [
+            ("127.0.0.1:6005", ("127.0.0.1", 6005)),
+            ("tcp://127.0.0.1:6005", ("127.0.0.1", 6005)),
+            ("127.0.0.2:6006", ("127.0.0.2", 6006)),
+            ("[::1]:6005", ("::1", 6005)),
+            ("tcp://[::1]:6005", ("::1", 6005)),
+            ("localhost:6005", ("localhost", 6005)),
+            ("tcp://LOCALHOST:6005", ("LOCALHOST", 6005)),
+        ] {
+            let parsed = parse_tcp_endpoint(raw).unwrap_or_else(|| panic!("expected valid: {raw}"));
+            assert_eq!((parsed.0.as_str(), parsed.1), expected);
+        }
+        let wrong_scheme = format!("{}://127.0.0.1:6005", "http");
+        for rejected in [
+            "",
+            "0.0.0.0:6005",
+            "[::]:6005",
+            "192.168.1.10:6005",
+            "10.0.0.1:6005",
+            "169.254.169.254:80",
+            "remote.invalid:6005",
+            "tcp://[::ffff:127.0.0.1]:6005",
+            "127.0.0.1:0",
+            wrong_scheme.as_str(),
+            "127.0.0.1:6005/path",
+            "127.0.0.1:abc",
+            "::1:6005",
+            "127.0.0.1: 6005",
+        ] {
+            assert!(
+                parse_tcp_endpoint(rejected).is_none(),
+                "expected parse_tcp_endpoint to reject {rejected:?}"
+            );
+        }
+
+        // 2. Pure env var parser fails closed on invalid/non-loopback/non-UTF-8 overrides.
+        assert_eq!(
+            parse_env_tcp_endpoints(
+                Err(std::env::VarError::NotPresent),
+                Err(std::env::VarError::NotPresent),
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_env_tcp_endpoints(Ok("   ".into()), Ok("/usr/bin/godot".into())).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_env_tcp_endpoints(Ok("127.0.0.1:6005".into()), Ok("tcp://bad".into())).unwrap(),
+            Some(("127.0.0.1".into(), 6005))
+        );
+        assert!(
+            parse_env_tcp_endpoints(
+                Ok("192.168.1.5:6005".into()),
+                Ok("tcp://127.0.0.1:6005".into())
+            )
+            .is_err()
+        );
+        assert!(
+            parse_env_tcp_endpoints(
+                Ok("not-an-addr".into()),
+                Err(std::env::VarError::NotPresent)
+            )
+            .is_err()
+        );
+        assert!(
+            parse_env_tcp_endpoints(
+                Err(std::env::VarError::NotPresent),
+                Ok("tcp://remote.invalid:6005".into()),
+            )
+            .is_err()
+        );
+        assert!(
+            parse_env_tcp_endpoints(
+                Err(std::env::VarError::NotUnicode(std::ffi::OsString::from(
+                    "bad"
+                ))),
+                Err(std::env::VarError::NotPresent),
+            )
+            .is_err()
+        );
+
+        // 3. Godot binary classification and project.godot gate.
+        assert!(is_godot_editor_binary(Path::new("/usr/bin/godot")));
+        assert!(is_godot_editor_binary(Path::new("/usr/bin/godot4")));
+        assert!(is_godot_editor_binary(Path::new("/tmp/godot-mock")));
+        assert!(is_godot_editor_binary(Path::new("godot4_linux.exe")));
+        assert!(!is_godot_editor_binary(Path::new(
+            "/usr/bin/gdscript-language-server"
+        )));
+
+        let base_tmp = std::env::temp_dir().join(format!(
+            "mcp_studio_lsp_tsh15_tcp_{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let proj = base_tmp.join("gd_proj");
+        let non_gd = base_tmp.join("plain");
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&non_gd).unwrap();
+        assert!(!is_candidate_allowed_for_project(
+            AstLanguage::GdScript,
+            Path::new("/usr/bin/godot"),
+            None
+        ));
+        assert!(!is_candidate_allowed_for_project(
+            AstLanguage::GdScript,
+            Path::new("/usr/bin/godot"),
+            Some(&non_gd)
+        ));
+        assert!(is_candidate_allowed_for_project(
+            AstLanguage::GdScript,
+            Path::new("/usr/bin/gdscript-language-server"),
+            Some(&non_gd)
+        ));
+        fs::write(proj.join("project.godot"), "config_version=5\n").unwrap();
+        assert!(is_candidate_allowed_for_project(
+            AstLanguage::GdScript,
+            Path::new("/usr/bin/godot"),
+            Some(&proj)
+        ));
+
+        let gd_src = "extends Node\n\nfunc greet(label: String) -> String:\n\treturn label\n";
+        fs::write(proj.join("player.gd"), gd_src).unwrap();
+
+        // with_tcp_endpoint and with_tcp_addr enforce loopback only.
+        assert!(
+            LspSidecarSource::new(&proj)
+                .with_tcp_endpoint("tcp://192.168.1.10:6005")
+                .is_err()
+        );
+        let non_loopback = LspSidecarSource::new(&proj)
+            .with_file_path("player.gd")
+            .with_tcp_addr("10.0.0.1", 6005);
+        assert!(!non_loopback.is_installed());
+        assert!(!non_loopback.is_session_warm());
+        let lb_err = non_loopback.server_capabilities().unwrap_err();
+        assert!(lb_err.to_string().contains("loopback"), "{lb_err}");
+
+        // 4. TcpAttach against an in-process loopback server simulating Godot LSP framing.
+        let _guard = pool_test_lock();
+        reap_lsp_sessions(Duration::ZERO, 0);
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let methods_log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let methods_bg = Arc::clone(&methods_log);
+
+        let server_handle = thread::spawn(move || {
+            let write_frame = |stream: &mut TcpStream, obj: &Value| {
+                let raw = serde_json::to_vec(obj).unwrap();
+                let hdr = format!("Content-Length: {}\r\n\r\n", raw.len());
+                stream.write_all(hdr.as_bytes()).unwrap();
+                stream.write_all(&raw).unwrap();
+                stream.flush().unwrap();
+            };
+            // Accept two sequential connections to prove first reap did NOT shut down the listener.
+            for conn_idx in 0..2 {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut writer = stream;
+                while let Ok(Some(msg)) = read_lsp_frame(&mut reader) {
+                    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                    let id = msg.get("id").cloned();
+                    methods_bg
+                        .lock()
+                        .unwrap()
+                        .push(format!("{conn_idx}:{method}"));
+                    match method {
+                        "initialize" => {
+                            write_frame(
+                                &mut writer,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "gdscript_client/changeWorkspace",
+                                    "params": { "path": "/tmp/mock" }
+                                }),
+                            );
+                            write_frame(
+                                &mut writer,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "capabilities": {
+                                            "textDocumentSync": { "openClose": true, "change": 1 },
+                                            "documentSymbolProvider": true,
+                                            "hoverProvider": true,
+                                            "documentFormattingProvider": false
+                                        }
+                                    }
+                                }),
+                            );
+                        }
+                        "initialized" => {
+                            write_frame(
+                                &mut writer,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "gdscript/capabilities",
+                                    "params": { "native_classes": [] }
+                                }),
+                            );
+                        }
+                        "textDocument/documentSymbol" => {
+                            write_frame(
+                                &mut writer,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": [{
+                                        "name": "greet",
+                                        "kind": 6,
+                                        "range": {
+                                            "start": { "line": 2, "character": 0 },
+                                            "end": { "line": 3, "character": 13 }
+                                        },
+                                        "selectionRange": {
+                                            "start": { "line": 2, "character": 5 },
+                                            "end": { "line": 2, "character": 10 }
+                                        }
+                                    }]
+                                }),
+                            );
+                        }
+                        "textDocument/hover" => {
+                            write_frame(
+                                &mut writer,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "contents": {
+                                            "kind": "markdown",
+                                            "value": "func greet(label: String) -> String"
+                                        }
+                                    }
+                                }),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        let attach_lsp = LspSidecarSource::new(&proj)
+            .with_file_path("player.gd")
+            .with_tcp_endpoint(&format!("tcp://127.0.0.1:{port}"))
+            .unwrap()
+            .with_init_timeout(Duration::from_secs(2))
+            .with_timeout(Duration::from_secs(2));
+
+        let caps = attach_lsp.server_capabilities().unwrap();
+        assert!(caps.document_symbol_provider);
+        assert!(caps.hover_provider);
+        assert!(!caps.document_formatting_provider);
+
+        let syms = attach_lsp.list_symbols(gd_src).unwrap();
+        assert_eq!(syms.len(), 1);
+        assert_eq!(syms[0].name, "greet");
+
+        let hover = attach_lsp.hover_symbol(gd_src, "greet").unwrap().unwrap();
+        assert!(hover.contents.contains("func greet"));
+
+        assert!(
+            attach_lsp
+                .format_document(
+                    gd_src,
+                    &LspFormattingOptions::for_language(AstLanguage::GdScript)
+                )
+                .unwrap()
+                .is_none()
+        );
+
+        assert_eq!(reap_lsp_sessions(Duration::ZERO, 0), 1);
+
+        // Reconnect proves the external TCP server remained alive after reap.
+        let syms_2 = attach_lsp.list_symbols(gd_src).unwrap();
+        assert_eq!(syms_2.len(), 1);
+        assert_eq!(reap_lsp_sessions(Duration::ZERO, 0), 1);
+        server_handle.join().unwrap();
+
+        let recorded = methods_log.lock().unwrap().clone();
+        assert!(
+            recorded.contains(&"0:textDocument/didClose".to_string()),
+            "{recorded:?}"
+        );
+        assert!(
+            recorded
+                .iter()
+                .all(|m| !m.ends_with(":shutdown") && !m.ends_with(":exit")),
+            "TcpAttach must never send shutdown/exit to external server: {recorded:?}"
+        );
+
+        // 5. Managed GodotTcp spawn via mock executable named `godot-mock`.
+        let mock_godot = base_tmp.join("godot-mock");
+        let args_log = base_tmp.join("godot_args.json");
+        let args_log_lit = serde_json::to_string(&args_log.to_string_lossy().into_owned()).unwrap();
+        fs::write(
+            &mock_godot,
+            [
+                "#!/usr/bin/env python3",
+                "import sys, json, socket",
+                &format!("ARGS_LOG = {args_log_lit}"),
+                "with open(ARGS_LOG, 'w', encoding='utf-8') as f: json.dump(sys.argv[1:], f)",
+                "port = int(sys.argv[sys.argv.index('--lsp-port') + 1])",
+                "# Emit noisy startup stdout (> 64 KiB) to verify stdout discard prevents pipe deadlock.",
+                "sys.stdout.write(('loading_editor_layout\\n') * 5000)",
+                "sys.stdout.flush()",
+                "srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)",
+                "srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)",
+                "srv.bind(('127.0.0.1', port))",
+                "srv.listen(1)",
+                "conn, _ = srv.accept()",
+                "rf = conn.makefile('rb')",
+                "def read_msg():",
+                "    hdr = {}",
+                "    while True:",
+                "        line = rf.readline().decode('ascii')",
+                "        if not line: return None",
+                "        line = line.strip()",
+                "        if not line: break",
+                "        if ':' in line:",
+                "            k, v = line.split(':', 1); hdr[k.strip().lower()] = v.strip()",
+                "    n = int(hdr.get('content-length', '0'))",
+                "    return json.loads(rf.read(n).decode('utf-8')) if n > 0 else None",
+                "def send_msg(obj):",
+                "    raw = json.dumps(obj).encode('utf-8')",
+                "    conn.sendall(f'Content-Length: {len(raw)}\\r\\n\\r\\n'.encode('ascii') + raw)",
+                "while True:",
+                "    msg = read_msg()",
+                "    if msg is None: break",
+                "    m = msg.get('method')",
+                "    rid = msg.get('id')",
+                "    if m == 'initialize':",
+                "        send_msg({'jsonrpc': '2.0', 'id': rid, 'result': {'capabilities': {'documentSymbolProvider': True, 'hoverProvider': True, 'documentFormattingProvider': False}}})",
+                "    elif m == 'textDocument/documentSymbol':",
+                "        send_msg({'jsonrpc': '2.0', 'id': rid, 'result': [{'name': 'greet', 'kind': 6, 'range': {'start': {'line': 2, 'character': 0}, 'end': {'line': 3, 'character': 13}}}]})",
+                "    elif m == 'shutdown':",
+                "        send_msg({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32601, 'message': 'Method not found: shutdown'}})",
+                "    elif m == 'exit':",
+                "        break",
+                "rf.close(); conn.close(); srv.close()",
+                "",
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&mock_godot).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&mock_godot, perms).unwrap();
+        }
+
+        let spawn_lsp = LspSidecarSource::new(&proj)
+            .with_file_path("player.gd")
+            .with_binary(&mock_godot)
+            .with_init_timeout(Duration::from_secs(5))
+            .with_timeout(Duration::from_secs(3));
+        assert!(matches!(
+            spawn_lsp.resolve_target().unwrap(),
+            Some(LspPoolTransport::GodotTcp { .. })
+        ));
+        let spawned_syms = spawn_lsp.list_symbols(gd_src).unwrap();
+        assert_eq!(spawned_syms.len(), 1);
+        assert_eq!(spawned_syms[0].name, "greet");
+        assert_eq!(reap_lsp_sessions(Duration::ZERO, 0), 1);
+
+        let cli_args: Vec<String> =
+            serde_json::from_str(&fs::read_to_string(&args_log).unwrap()).unwrap();
+        assert!(cli_args.contains(&"--headless".to_string()), "{cli_args:?}");
+        assert!(cli_args.contains(&"--editor".to_string()), "{cli_args:?}");
+        assert!(cli_args.contains(&"--lsp-port".to_string()), "{cli_args:?}");
+        assert!(!cli_args.contains(&"--stdio".to_string()), "{cli_args:?}");
+
+        let _ = fs::remove_dir_all(&base_tmp);
+    }
+
+    #[test]
+    fn t_sh_15_utf8_prefix_diag_uri_exec_bit_and_env_not_unicode() {
+        // 1. UTF-8 safe `tcp://` prefix detection (multi-byte strings spanning byte offset 6).
+        for multi_byte in ["🦀🦀", "éééé", "éa", "🚀tcp://127.0.0.1:6005", "tc", ""] {
+            assert!(
+                !starts_with_tcp_scheme(multi_byte),
+                "unexpected tcp:// match for {multi_byte:?}"
+            );
+        }
+        assert!(starts_with_tcp_scheme("tcp://127.0.0.1:6005"));
+        assert!(starts_with_tcp_scheme("TCP://[::1]:6005"));
+        assert_eq!(
+            parse_env_tcp_endpoints(Err(std::env::VarError::NotPresent), Ok("🦀🦀".to_string()),)
+                .unwrap(),
+            None
+        );
+
+        // 2. Fail-closed `VarError::NotUnicode` handling in `parse_env_lsp_binary`.
+        assert_eq!(
+            parse_env_lsp_binary(
+                "MCP_STUDIO_LSP_RUST",
+                Err(std::env::VarError::NotPresent),
+                Err(std::env::VarError::NotPresent),
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_env_lsp_binary(
+                "MCP_STUDIO_LSP_GDSCRIPT",
+                Ok("🦀🦀".to_string()),
+                Ok("/bin/fallback".to_string()),
+            )
+            .unwrap(),
+            Some("🦀🦀".to_string())
+        );
+        assert_eq!(
+            parse_env_lsp_binary(
+                "MCP_STUDIO_LSP_GDSCRIPT",
+                Ok("TCP://127.0.0.1:6005".to_string()),
+                Ok("/bin/fallback".to_string()),
+            )
+            .unwrap(),
+            Some("/bin/fallback".to_string())
+        );
+        let err_spec = parse_env_lsp_binary(
+            "MCP_STUDIO_LSP_RUST",
+            Err(std::env::VarError::NotUnicode(std::ffi::OsString::from(
+                "bad",
+            ))),
+            Ok("/bin/fallback".to_string()),
+        )
+        .unwrap_err();
+        assert!(
+            err_spec
+                .to_string()
+                .contains("MCP_STUDIO_LSP_RUST must be valid UTF-8"),
+            "{err_spec}"
+        );
+        let err_glob = parse_env_lsp_binary(
+            "MCP_STUDIO_LSP_RUST",
+            Ok("   ".to_string()),
+            Err(std::env::VarError::NotUnicode(std::ffi::OsString::from(
+                "bad",
+            ))),
+        )
+        .unwrap_err();
+        assert!(
+            err_glob
+                .to_string()
+                .contains("MCP_STUDIO_LSP_BIN must be valid UTF-8"),
+            "{err_glob}"
+        );
+
+        // 3. Executable bit enforcement on Unix inside `resolve_executable`.
+        let base_tmp = std::env::temp_dir().join(format!(
+            "mcp_studio_lsp_tsh15_fixes_{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base_tmp).unwrap();
+        let non_exec = base_tmp.join("not_executable_lsp");
+        let yes_exec = base_tmp.join("yes_executable_lsp");
+        fs::write(
+            &non_exec,
+            "#!/bin/sh
+",
+        )
+        .unwrap();
+        fs::write(
+            &yes_exec,
+            "#!/bin/sh
+",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
+            fs::set_permissions(&yes_exec, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(
+                resolve_executable(&non_exec.to_string_lossy()).is_none(),
+                "non-executable file must not resolve as LSP binary"
+            );
+            assert_eq!(
+                resolve_executable(&yes_exec.to_string_lossy()),
+                Some(yes_exec.clone())
+            );
+        }
+
+        // 4. `capture_published_diagnostics` and `drain_diagnostics_until` compare URIs via `file_uris_equal`.
+        let (tx, rx) = mpsc::channel();
+        let mut session = LspClientSession {
+            child: None,
+            writer: None,
+            rx,
+            stderr_tail: None,
+            capabilities: LspServerCapabilities::default(),
+            timeout: Duration::from_secs(1),
+            next_req_id: 1,
+            target_doc_uri: Some("file:///tmp/my%20dir/a.rs".to_string()),
+            collected_diagnostics: Vec::new(),
+        };
+        session.capture_published_diagnostics(&json!({
+            "uri": "file:///tmp/my%20dir/b.rs",
+            "diagnostics": [{ "severity": 1, "message": "wrong file", "range": { "start": { "line": 0, "character": 0 } } }]
+        }));
+        session.capture_published_diagnostics(&json!({
+            "uri": "file:///tmp/my dir/a.rs",
+            "diagnostics": [{ "severity": 1, "message": "captured decoded", "range": { "start": { "line": 0, "character": 0 } } }]
+        }));
+        assert_eq!(session.collected_diagnostics.len(), 1);
+        assert_eq!(session.collected_diagnostics[0].message, "captured decoded");
+
+        session.collected_diagnostics.clear();
+        tx.send(Ok(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {
+                "uri": "file:///tmp/my dir/other.rs",
+                "diagnostics": [{ "severity": 1, "message": "ignore", "range": { "start": { "line": 0, "character": 0 } } }]
+            }
+        })))
+        .unwrap();
+        tx.send(Ok(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {
+                "uri": "file:///tmp/my dir/a.rs",
+                "diagnostics": [{ "severity": 2, "message": "drained decoded", "range": { "start": { "line": 1, "character": 2 } } }]
+            }
+        })))
+        .unwrap();
+        session.drain_diagnostics_until("file:///tmp/my%20dir/a.rs", Duration::from_millis(500));
+        assert_eq!(session.collected_diagnostics.len(), 1);
+        assert_eq!(session.collected_diagnostics[0].message, "drained decoded");
+
         let _ = fs::remove_dir_all(&base_tmp);
     }
 }

@@ -39,7 +39,7 @@ MCP Studio is built for **structured, specification-driven execution**. It expec
 
 ### Programming Languages Matrix
 
-MCP Studio ships with **7 built-in `tree-sitter` grammars** compiled directly into the single binary (`mcp-studio-ast-engine`), plus optional `knl-view` graph tracing, optional stdio LSP sidecar delegation (`symbol_source = "lsp"` or `"auto"`), and structured compiler/linter checkers in `ticket.check`:
+MCP Studio ships with **7 built-in `tree-sitter` grammars** compiled directly into the single binary (`mcp-studio-ast-engine`), plus optional `knl-view` graph tracing, optional stdio/loopback-TCP LSP sidecar delegation (`symbol_source = "lsp"` or `"auto"`), and structured compiler/linter checkers in `ticket.check`:
 
 | Language | File Extensions | Built-in `tree-sitter` AST (`symbol.*` & `public_contract_hash`) | Commit Syntax Preflight | `ticket.check` Compiler / Linter | Default LSP Sidecar Discovery (`symbol_source = "lsp"` / `"auto"`) |
 | --- | --- | --- | --- | --- | --- |
@@ -49,7 +49,7 @@ MCP Studio ships with **7 built-in `tree-sitter` grammars** compiled directly in
 | **JavaScript** | `.js`, `.jsx`, `.mjs`, `.cjs` | Full (functions, classes/methods, arrow bindings, imports/exports) | `tree-sitter-javascript` (`0.25`) | `tsc --noEmit` (when `tsconfig.json` is present) | `typescript-language-server --stdio` |
 | **Python** | `.py`, `.pyi` | Full (`def` / `async def`, nested `class` methods, `import` / `from ... import`) | `tree-sitter-python` (`0.25`) | `ruff check --output-format=json` | `pyright-langserver --stdio` / `pylsp` |
 | **Go** | `.go` | Full (`func`, methods, `struct`, `interface`, grouped `import`, cross-package symbol mapping) | `tree-sitter-go` (`0.25`) + automatic `gofmt -e` fallback (`3s` timeout) | `go build ./...` + `go vet ./...` (including import-cycle detection) + optional `go test ./...` | `gopls` |
-| **GDScript (Godot 4)** | `.gd` | Full (`func`, `class`, `class_name`, `signal`, `enum`, `preload` imports) | `tree-sitter-gdscript` (`6.1`) | Via registered Workspace Command (`cmd.exec`) | `godot` / `gdtoolkit` (if configured) |
+| **GDScript (Godot 4)** | `.gd` | Full (`func`, `class`, `class_name`, `signal`, `enum`, `preload` imports) | `tree-sitter-gdscript` (`6.1`) | Via registered Workspace Command (`cmd.exec`) | `gdscript-language-server --stdio`, or `godot`/`godot4` `--lsp-port` loopback TCP when `project.godot` exists (`MCP_STUDIO_LSP_GDSCRIPT_TCP` / `MCP_STUDIO_LSP_GDSCRIPT`) |
 | **Other Text / Config / Markup** | `.md`, `.json`, `.toml`, `.yaml`, `.sql`, `.html`, `.css`, `.sh`, etc. | Not parsed as AST symbols (use `file.read`, `code.grep`, `buffer.patch`) | Non-empty & valid UTF-8 check | Via registered Workspace Command (`cmd.exec`) | — |
 
 > **Note on AST-Scoped Edits:** `symbol.replace`, `symbol.insert`, `symbol.rename`, `symbol.delete`, and `symbol.transform` operate on files supported by the 7 built-in grammars above. All other UTF-8 text files can still be edited atomically with eager ticket locks via `buffer.open` → `buffer.patch` → `buffer.commit`.

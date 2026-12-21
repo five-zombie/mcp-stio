@@ -10,10 +10,14 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use std::net::TcpListener;
+use std::process::{Command, Stdio};
+
 use mcp_studio_ast_engine::{
-    AstLanguage, CrossFileReference, LspDiagnostic, LspHoverInfo, LspPrepareRename,
-    LspSidecarSource, SymbolKind, SymbolSource, WorkspaceSymbolHit, detect_lsp_in_path,
-    file_uri_to_rel_path, lsp_session_count, reap_lsp_sessions,
+    AstLanguage, CrossFileReference, LspDiagnostic, LspFormattingOptions, LspHoverInfo,
+    LspPrepareRename, LspSidecarSource, SymbolKind, SymbolSource, WorkspaceSymbolHit,
+    detect_lsp_in_path, detect_lsp_in_path_for_project, file_uri_to_rel_path, lsp_session_count,
+    reap_lsp_sessions,
 };
 
 fn integration_lock() -> MutexGuard<'static, ()> {
@@ -452,6 +456,31 @@ pub fn other() -> i32 {
             .contains("recompute")
     );
 
+    // 3d. textDocument/formatting via rust-analyzer (separate probe file, disk untouched)
+    let fmt_probe_rs = "pub fn   bad( x:i32 )->i32{x+1}\n";
+    let fmt_probe_rs_path = dir.join("src/fmt_probe.rs");
+    write_file(&fmt_probe_rs_path, fmt_probe_rs);
+    let lsp_fmt = LspSidecarSource::new(&dir)
+        .with_binary(&ra_bin)
+        .with_file_path("src/fmt_probe.rs")
+        .with_init_timeout(Duration::from_secs(30))
+        .with_timeout(Duration::from_secs(15));
+    let formatted_rs = lsp_fmt
+        .format_document(
+            fmt_probe_rs,
+            &LspFormattingOptions::for_language(AstLanguage::Rust),
+        )
+        .unwrap()
+        .expect("expected formatting output from rust-analyzer");
+    assert!(
+        formatted_rs.contains("pub fn bad(x: i32) -> i32"),
+        "unexpected rust-analyzer formatting: {formatted_rs:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(&fmt_probe_rs_path).unwrap(),
+        fmt_probe_rs
+    );
+
     // 4. didChange with type error -> error diagnostic appears on alpha.rs
     let alpha_err_diags =
         wait_for_diagnostics(&lsp_alpha, alpha_broken, Duration::from_secs(20), |ds| {
@@ -739,6 +768,31 @@ func Other() int {
             .contains("Recompute")
     );
 
+    // 3d. textDocument/formatting via gopls (separate probe file, disk untouched)
+    let fmt_probe_go = "package lspprobe\n\nfunc Bad( x   int ) int {return x+1}\n";
+    let fmt_probe_go_path = dir.join("fmt_probe.go");
+    write_file(&fmt_probe_go_path, fmt_probe_go);
+    let lsp_fmt = LspSidecarSource::new(&dir)
+        .with_binary(&gopls_bin)
+        .with_file_path("fmt_probe.go")
+        .with_init_timeout(Duration::from_secs(30))
+        .with_timeout(Duration::from_secs(15));
+    let formatted_go = lsp_fmt
+        .format_document(
+            fmt_probe_go,
+            &LspFormattingOptions::for_language(AstLanguage::Go),
+        )
+        .unwrap()
+        .expect("expected formatting output from gopls");
+    assert_eq!(
+        formatted_go, "package lspprobe\n\nfunc Bad(x int) int { return x + 1 }\n",
+        "unexpected gopls formatting: {formatted_go:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(&fmt_probe_go_path).unwrap(),
+        fmt_probe_go
+    );
+
     // 4. didChange with type error -> error diagnostic appears on alpha.go
     let alpha_err_diags =
         wait_for_diagnostics(&lsp_alpha, alpha_broken, Duration::from_secs(20), |ds| {
@@ -774,5 +828,141 @@ func Other() int {
     assert_eq!(lsp_session_count(), 0);
     assert_no_zombie_or_lingering_lsp("gopls");
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn t_sh_15_godot_real_tcp_integration() {
+    let dir = temp_project_dir("godot");
+    write_file(
+        &dir.join("project.godot"),
+        "[application]\nconfig/name=\"LspProbe\"\nconfig_version=5\n",
+    );
+    let gd_src = "\
+extends Node
+
+func greet(label: String) -> String:
+\treturn \"hi \" + label
+";
+    write_file(&dir.join("player.gd"), gd_src);
+
+    let Some(godot_bin) = detect_lsp_in_path_for_project(AstLanguage::GdScript, &dir) else {
+        eprintln!("SKIP t_sh_15_godot_real_tcp_integration: godot not found in PATH");
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    };
+    let bin_name = godot_bin
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if !bin_name.starts_with("godot") {
+        eprintln!(
+            "SKIP t_sh_15_godot_real_tcp_integration: non-godot GDScript LSP configured: {}",
+            godot_bin.display()
+        );
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    }
+    eprintln!("Using Godot at {}", godot_bin.display());
+
+    // Without project.godot, generic detect_lsp_in_path must not report Godot editor as active.
+    assert!(
+        detect_lsp_in_path(AstLanguage::GdScript).is_none(),
+        "detect_lsp_in_path(GdScript) must not return Godot editor without project_dir"
+    );
+
+    let _guard = integration_lock();
+    reap_lsp_sessions(Duration::ZERO, 0);
+
+    // 1. Managed GodotTcp spawn via `--lsp-port`.
+    let managed = LspSidecarSource::new(&dir)
+        .with_binary(&godot_bin)
+        .with_file_path("player.gd")
+        .with_init_timeout(Duration::from_secs(20))
+        .with_timeout(Duration::from_secs(10));
+    let caps = managed.server_capabilities().unwrap();
+    assert!(caps.document_symbol_provider, "godot caps: {caps:?}");
+    assert!(caps.hover_provider, "godot caps: {caps:?}");
+    assert!(caps.definition_provider, "godot caps: {caps:?}");
+    assert!(caps.references_provider, "godot caps: {caps:?}");
+    assert!(caps.prepare_rename_provider, "godot caps: {caps:?}");
+    assert!(!caps.document_formatting_provider, "godot caps: {caps:?}");
+
+    let syms = managed.list_symbols(gd_src).unwrap();
+    assert!(
+        syms.iter().any(|s| s.name.ends_with("greet")),
+        "expected greet symbol from Godot LSP, got: {syms:?}"
+    );
+    let hover = wait_for_hover(&managed, gd_src, "greet", Duration::from_secs(10))
+        .expect("expected hover info for greet from Godot LSP");
+    assert!(hover.contents.contains("greet"), "godot hover: {hover:?}");
+    assert!(
+        managed
+            .format_document(
+                gd_src,
+                &LspFormattingOptions::for_language(AstLanguage::GdScript)
+            )
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(lsp_session_count(), 1);
+    assert_eq!(reap_lsp_sessions(Duration::ZERO, 0), 1);
+    assert_eq!(lsp_session_count(), 0);
+    assert_no_zombie_or_lingering_lsp("godot");
+
+    // 2. TcpAttach against an externally running Godot editor: reap must leave editor alive.
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let mut external = Command::new(&godot_bin)
+        .args(["--headless", "--editor", "--path"])
+        .arg(&dir)
+        .arg("--lsp-port")
+        .arg(port.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let wait_deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if std::net::TcpStream::connect_timeout(
+            &([127, 0, 0, 1], port).into(),
+            Duration::from_millis(200),
+        )
+        .is_ok()
+        {
+            break;
+        }
+        if Instant::now() >= wait_deadline {
+            let _ = external.kill();
+            let _ = external.wait();
+            panic!("external Godot did not open TCP port {port} in time");
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+
+    let attached = LspSidecarSource::new(&dir)
+        .with_file_path("player.gd")
+        .with_tcp_endpoint(&format!("tcp://127.0.0.1:{port}"))
+        .unwrap()
+        .with_init_timeout(Duration::from_secs(15))
+        .with_timeout(Duration::from_secs(10));
+    let attach_syms = attached.list_symbols(gd_src).unwrap();
+    assert!(
+        attach_syms.iter().any(|s| s.name.ends_with("greet")),
+        "expected greet symbol from attached Godot LSP, got: {attach_syms:?}"
+    );
+    assert_eq!(reap_lsp_sessions(Duration::ZERO, 0), 1);
+    assert!(
+        external.try_wait().unwrap().is_none(),
+        "reaping TcpAttach must not terminate the external Godot process"
+    );
+
+    let _ = external.kill();
+    let _ = external.wait();
+    assert_no_zombie_or_lingering_lsp("godot");
     let _ = fs::remove_dir_all(&dir);
 }

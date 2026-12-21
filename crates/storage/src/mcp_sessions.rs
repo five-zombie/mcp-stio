@@ -494,7 +494,7 @@ pub fn has_ticket_create_delegate(
     has_capability_delegation(conn, workspace_id, session_key, "ticket_create", now)
 }
 
-/// Grant or revoke per-session LSP execution delegation (`LspSidecarSource` / `LspStdioSession`)
+/// Grant or revoke per-session LSP execution delegation (`LspSidecarSource` / `LspClientSession`)
 /// for an active session and write an audit entry.
 pub fn set_lsp_exec_delegate(
     conn: &Connection,

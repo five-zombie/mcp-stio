@@ -2905,7 +2905,9 @@ func move_unit(delta: float) -> void:
     assert!(
         strict_lsp_err
             .message
-            .contains("no LSP server binary available")
+            .contains("no LSP server binary or TCP endpoint available"),
+        "unexpected strict LSP error: {}",
+        strict_lsp_err.message
     );
 
     // Switching to `symbol_source = "auto"` falls back cleanly to built-in `tree-sitter`
