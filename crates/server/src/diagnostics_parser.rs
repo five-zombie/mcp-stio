@@ -583,31 +583,31 @@ pub fn parse_gdscript_output(raw: &str, project_dir: &Path) -> Vec<StructuredDia
             pending_godot_msg = Some(("warning", rest.trim().to_string()));
             continue;
         }
-        if let Some((sev, msg)) = pending_godot_msg.take() {
-            if let Some(at_rest) = trimmed.strip_prefix("At: ") {
-                let loc = at_rest
-                    .trim()
-                    .strip_prefix("res://")
-                    .unwrap_or(at_rest.trim());
-                if let Some((file_part, line_str)) = loc.rsplit_once(':')
-                    && let Ok(line_num) = line_str.trim().parse::<usize>()
-                    && !file_part.trim().is_empty()
-                {
-                    out.push(StructuredDiagnostic {
-                        tool: "godot".to_string(),
-                        file: normalize_diag_path(file_part.trim(), project_dir),
-                        line: line_num,
-                        column: 1,
-                        end_line: None,
-                        end_column: None,
-                        severity: sev.to_string(),
-                        code: Some("godot_check".to_string()),
-                        message: msg,
-                        symbol: None,
-                        symbol_kind: None,
-                    });
-                    continue;
-                }
+        if let Some((sev, msg)) = pending_godot_msg.take()
+            && let Some(at_rest) = trimmed.strip_prefix("At: ")
+        {
+            let loc = at_rest
+                .trim()
+                .strip_prefix("res://")
+                .unwrap_or(at_rest.trim());
+            if let Some((file_part, line_str)) = loc.rsplit_once(':')
+                && let Ok(line_num) = line_str.trim().parse::<usize>()
+                && !file_part.trim().is_empty()
+            {
+                out.push(StructuredDiagnostic {
+                    tool: "godot".to_string(),
+                    file: normalize_diag_path(file_part.trim(), project_dir),
+                    line: line_num,
+                    column: 1,
+                    end_line: None,
+                    end_column: None,
+                    severity: sev.to_string(),
+                    code: Some("godot_check".to_string()),
+                    message: msg,
+                    symbol: None,
+                    symbol_kind: None,
+                });
+                continue;
             }
         }
 
