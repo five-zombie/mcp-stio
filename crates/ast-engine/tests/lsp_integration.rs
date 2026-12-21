@@ -11,8 +11,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mcp_studio_ast_engine::{
-    AstLanguage, LspDiagnostic, LspSidecarSource, SymbolKind, SymbolSource, detect_lsp_in_path,
-    lsp_session_count, reap_lsp_sessions,
+    AstLanguage, LspDiagnostic, LspHoverInfo, LspSidecarSource, SymbolKind, SymbolSource,
+    detect_lsp_in_path, file_uri_to_rel_path, lsp_session_count, reap_lsp_sessions,
 };
 
 fn integration_lock() -> MutexGuard<'static, ()> {
@@ -54,6 +54,22 @@ where
             return diags;
         }
         thread::sleep(Duration::from_millis(250));
+    }
+}
+
+fn wait_for_hover(
+    source: &LspSidecarSource,
+    text: &str,
+    name: &str,
+    timeout: Duration,
+) -> Option<LspHoverInfo> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let hover = source.hover_symbol(text, name).unwrap();
+        if hover.is_some() || Instant::now() >= deadline {
+            return hover;
+        }
+        thread::sleep(Duration::from_millis(300));
     }
 }
 
@@ -199,6 +215,28 @@ pub fn other() -> i32 {
         .with_init_timeout(Duration::from_secs(30))
         .with_timeout(Duration::from_secs(15));
 
+    // 0. Project-level capabilities via `with_warm_project_session` (no `didOpen`)
+    let caps = lsp_alpha.server_capabilities().unwrap();
+    assert!(caps.document_symbol_provider, "ra caps: {caps:?}");
+    assert!(caps.definition_provider, "ra caps: {caps:?}");
+    assert!(caps.references_provider, "ra caps: {caps:?}");
+    assert!(caps.hover_provider, "ra caps: {caps:?}");
+    assert!(caps.rename_provider, "ra caps: {caps:?}");
+    assert!(caps.workspace_symbol_provider, "ra caps: {caps:?}");
+    assert!(caps.document_formatting_provider, "ra caps: {caps:?}");
+    assert_eq!(lsp_session_count(), 1);
+    let alpha_uri = format!(
+        "file://{}",
+        fs::canonicalize(dir.join("src/alpha.rs"))
+            .unwrap()
+            .display()
+    );
+    assert_eq!(
+        file_uri_to_rel_path(&dir, &alpha_uri).as_deref(),
+        Some("src/alpha.rs")
+    );
+    assert!(file_uri_to_rel_path(&dir, "file:///etc/passwd").is_none());
+
     // 1. didOpen + documentSymbol
     let (syms, _) = lsp_alpha
         .document_symbols_with_diagnostics(alpha_clean)
@@ -225,6 +263,22 @@ pub fn other() -> i32 {
     assert_eq!(def.name, "compute");
     assert!(def.is_public);
     assert_eq!(def.range.start.row, 0);
+
+    // 2b. hover (`hover_symbol` + `hover_at`; poll briefly because rust-analyzer returns `null` during cold workspace loading)
+    let hover = wait_for_hover(&lsp_alpha, alpha_clean, "compute", Duration::from_secs(20))
+        .expect("expected hover info for compute from rust-analyzer");
+    assert!(
+        hover.contents.contains("compute") && hover.contents.contains("i32"),
+        "unexpected rust-analyzer hover: {hover:?}"
+    );
+    let hover_pos = lsp_alpha
+        .hover_at(alpha_clean, 0, 7)
+        .unwrap()
+        .expect("expected hover_at info for compute");
+    assert!(
+        hover_pos.contents.contains("compute"),
+        "unexpected rust-analyzer hover_at: {hover_pos:?}"
+    );
 
     // 3. references (wait briefly for initial rust-analyzer workspace indexing)
     let refs = wait_for_references(
@@ -334,6 +388,26 @@ func Other() int {
         .with_init_timeout(Duration::from_secs(30))
         .with_timeout(Duration::from_secs(15));
 
+    // 0. Project-level capabilities via `with_warm_project_session` (no `didOpen`)
+    let caps = lsp_alpha.server_capabilities().unwrap();
+    assert!(caps.document_symbol_provider, "gopls caps: {caps:?}");
+    assert!(caps.definition_provider, "gopls caps: {caps:?}");
+    assert!(caps.references_provider, "gopls caps: {caps:?}");
+    assert!(caps.hover_provider, "gopls caps: {caps:?}");
+    assert!(caps.rename_provider, "gopls caps: {caps:?}");
+    assert!(caps.workspace_symbol_provider, "gopls caps: {caps:?}");
+    assert!(caps.document_formatting_provider, "gopls caps: {caps:?}");
+    assert_eq!(lsp_session_count(), 1);
+    let alpha_uri = format!(
+        "file://{}",
+        fs::canonicalize(dir.join("alpha.go")).unwrap().display()
+    );
+    assert_eq!(
+        file_uri_to_rel_path(&dir, &alpha_uri).as_deref(),
+        Some("alpha.go")
+    );
+    assert!(file_uri_to_rel_path(&dir, "file:///etc/passwd").is_none());
+
     // 1. didOpen + documentSymbol + Go uppercase visibility
     let (syms, _) = lsp_alpha
         .document_symbols_with_diagnostics(alpha_clean)
@@ -365,6 +439,22 @@ func Other() int {
     assert_eq!(def.name, "Compute");
     assert!(def.is_public);
     assert_eq!(def.range.start.row, 2);
+
+    // 2b. hover (`hover_symbol` + `hover_at`)
+    let hover = wait_for_hover(&lsp_alpha, alpha_clean, "Compute", Duration::from_secs(20))
+        .expect("expected hover info for Compute from gopls");
+    assert!(
+        hover.contents.contains("Compute") && hover.contents.contains("int"),
+        "unexpected gopls hover: {hover:?}"
+    );
+    let hover_pos = lsp_alpha
+        .hover_at(alpha_clean, 2, 5)
+        .unwrap()
+        .expect("expected hover_at info for Compute");
+    assert!(
+        hover_pos.contents.contains("Compute"),
+        "unexpected gopls hover_at: {hover_pos:?}"
+    );
 
     // 3. references
     let refs = wait_for_references(

@@ -43,23 +43,29 @@ const LSP_ERR_SERVER_CANCELLED: i64 = -32802;
 const MAX_CONTENT_MODIFIED_RETRIES: usize = 6;
 const CONTENT_MODIFIED_BASE_BACKOFF_MS: u64 = 100;
 
+/// Sync mode advertised by the LSP server's `textDocumentSync` capability.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LspTextDocumentSync {
+pub enum LspTextDocumentSync {
     None,
     Full,
     Incremental,
 }
 
+/// Parsed subset of LSP `ServerCapabilities` used by `mcp-studio` (`T-SH.7`, `T-SH.15`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct LspServerCapabilities {
-    text_document_sync: LspTextDocumentSync,
-    open_close: bool,
-    document_symbol_provider: bool,
-    definition_provider: bool,
-    references_provider: bool,
-    hover_provider: bool,
-    rename_provider: bool,
-    diagnostic_provider: bool,
+pub struct LspServerCapabilities {
+    pub text_document_sync: LspTextDocumentSync,
+    pub open_close: bool,
+    pub document_symbol_provider: bool,
+    pub definition_provider: bool,
+    pub references_provider: bool,
+    pub hover_provider: bool,
+    pub rename_provider: bool,
+    pub prepare_rename_provider: bool,
+    pub workspace_symbol_provider: bool,
+    pub document_formatting_provider: bool,
+    pub document_range_formatting_provider: bool,
+    pub diagnostic_provider: bool,
 }
 
 impl Default for LspServerCapabilities {
@@ -72,6 +78,10 @@ impl Default for LspServerCapabilities {
             references_provider: false,
             hover_provider: false,
             rename_provider: false,
+            prepare_rename_provider: false,
+            workspace_symbol_provider: false,
+            document_formatting_provider: false,
+            document_range_formatting_provider: false,
             diagnostic_provider: false,
         }
     }
@@ -206,6 +216,14 @@ pub struct LspDiagnostic {
     pub message: String,
     pub line: usize,
     pub column: usize,
+}
+
+/// Hover documentation and type signature returned by `textDocument/hover`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspHoverInfo {
+    pub contents: String,
+    pub is_markdown: bool,
+    pub range: Option<Range>,
 }
 
 /// Optional stdio JSON-RPC LSP adapter for a single workspace + file (`T-15.3`).
@@ -354,16 +372,7 @@ impl LspSidecarSource {
         path_to_file_uri(&self.project_dir)
     }
 
-    /// Execute a bounded LSP request using a warm pooled session (reusing initialized
-    /// sidecar processes across calls and reaping idle sessions past TTL).
-    fn with_warm_session<T, F>(
-        &self,
-        source: &str,
-        op: F,
-    ) -> Result<(T, Vec<LspDiagnostic>), AstError>
-    where
-        F: FnOnce(&mut LspStdioSession, &str) -> Result<T, AstError>,
-    {
+    fn acquire_warm_entry(&self) -> Result<(LspPoolKey, Duration, PooledLspEntry), AstError> {
         let (bin, args) = self.resolve_command().ok_or_else(|| {
             AstError::ExternalUnavailable(format!(
                 "no LSP server binary available for {}",
@@ -395,7 +404,7 @@ impl LspSidecarSource {
         };
         shutdown_evicted_sessions(evicted);
 
-        let mut entry = if let Some(existing) = existing {
+        let entry = if let Some(existing) = existing {
             existing
         } else {
             let mut session =
@@ -413,6 +422,9 @@ impl LspSidecarSource {
                             },
                             "definition": {},
                             "references": {},
+                            "hover": {
+                                "contentFormat": ["markdown", "plaintext"]
+                            },
                             "publishDiagnostics": {},
                             "diagnostic": {}
                         },
@@ -433,7 +445,71 @@ impl LspSidecarSource {
                 doc_hashes: HashMap::new(),
             }
         };
+        Ok((key, idle_ttl, entry))
+    }
 
+    fn finish_warm_entry<T>(
+        key: LspPoolKey,
+        idle_ttl: Duration,
+        mut entry: PooledLspEntry,
+        res: Result<T, AstError>,
+    ) -> Result<(T, Vec<LspDiagnostic>), AstError> {
+        match res {
+            Ok(out) => {
+                let diags = std::mem::take(&mut entry.session.collected_diagnostics);
+                entry.session.target_doc_uri = None;
+                entry.last_used = Instant::now();
+                let overflow = {
+                    let mut pool = lsp_session_pool()
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let mut overflow = drain_evicted_entries(
+                        &mut pool,
+                        idle_ttl,
+                        MAX_POOLED_LSP_SESSIONS.saturating_sub(1),
+                    );
+                    if let Some(prev) = pool.insert(key, entry) {
+                        overflow.push(prev);
+                    }
+                    overflow
+                };
+                shutdown_evicted_sessions(overflow);
+                Ok((out, diags))
+            }
+            Err(e) => {
+                entry.session.target_doc_uri = None;
+                shutdown_lsp_session(&mut entry);
+                Err(e)
+            }
+        }
+    }
+
+    /// Execute a project-scoped LSP operation on a warm pooled session without opening
+    /// or mutating any document overlay (avoids dummy `buffer.rs` `didOpen` calls for
+    /// capability inspection, `workspace/symbol`, and other project-wide queries).
+    fn with_warm_project_session<T, F>(&self, op: F) -> Result<T, AstError>
+    where
+        F: FnOnce(&mut LspStdioSession) -> Result<T, AstError>,
+    {
+        let (key, idle_ttl, mut entry) = self.acquire_warm_entry()?;
+        entry.session.timeout = self.timeout;
+        entry.session.collected_diagnostics.clear();
+        entry.session.target_doc_uri = None;
+        let res = op(&mut entry.session);
+        Self::finish_warm_entry(key, idle_ttl, entry, res).map(|(out, _)| out)
+    }
+
+    /// Execute a bounded LSP request using a warm pooled session (reusing initialized
+    /// sidecar processes across calls and reaping idle sessions past TTL).
+    fn with_warm_session<T, F>(
+        &self,
+        source: &str,
+        op: F,
+    ) -> Result<(T, Vec<LspDiagnostic>), AstError>
+    where
+        F: FnOnce(&mut LspStdioSession, &str) -> Result<T, AstError>,
+    {
+        let (key, idle_ttl, mut entry) = self.acquire_warm_entry()?;
         entry.session.timeout = self.timeout;
         entry.session.collected_diagnostics.clear();
         let doc_uri = self.document_uri();
@@ -492,34 +568,8 @@ impl LspSidecarSource {
             return Err(e);
         }
 
-        match op(&mut entry.session, &doc_uri) {
-            Ok(out) => {
-                let diags = std::mem::take(&mut entry.session.collected_diagnostics);
-                entry.session.target_doc_uri = None;
-                entry.last_used = Instant::now();
-                let overflow = {
-                    let mut pool = lsp_session_pool()
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    let mut overflow = drain_evicted_entries(
-                        &mut pool,
-                        idle_ttl,
-                        MAX_POOLED_LSP_SESSIONS.saturating_sub(1),
-                    );
-                    if let Some(prev) = pool.insert(key, entry) {
-                        overflow.push(prev);
-                    }
-                    overflow
-                };
-                shutdown_evicted_sessions(overflow);
-                Ok((out, diags))
-            }
-            Err(e) => {
-                entry.session.target_doc_uri = None;
-                shutdown_lsp_session(&mut entry);
-                Err(e)
-            }
-        }
+        let res = op(&mut entry.session, &doc_uri);
+        Self::finish_warm_entry(key, idle_ttl, entry, res)
     }
 
     fn query_method(
@@ -553,6 +603,60 @@ impl LspSidecarSource {
         Ok(diags)
     }
 
+    /// Return the server's parsed capabilities using a project-level session without
+    /// opening any document overlay.
+    pub fn server_capabilities(&self) -> Result<LspServerCapabilities, AstError> {
+        self.with_warm_project_session(|session| Ok(session.capabilities.clone()))
+    }
+
+    /// Query `textDocument/hover` at a 0-based `(line, character_utf16)` position.
+    /// Returns `Ok(None)` when the server does not advertise `hoverProvider` or returns null/empty.
+    pub fn hover_at(
+        &self,
+        source: &str,
+        line: usize,
+        character_utf16: usize,
+    ) -> Result<Option<LspHoverInfo>, AstError> {
+        let (val, _) = self.with_warm_session(source, |session, uri| {
+            if !session.capabilities.hover_provider {
+                return Ok(Value::Null);
+            }
+            session.request(
+                "textDocument/hover",
+                json!({
+                    "textDocument": { "uri": uri },
+                    "position": { "line": line, "character": character_utf16 }
+                }),
+            )
+        })?;
+        Ok(parse_hover_response(&val, source))
+    }
+
+    /// Resolve `name` in `source` and query `textDocument/hover` at its identifier position.
+    pub fn hover_symbol(&self, source: &str, name: &str) -> Result<Option<LspHoverInfo>, AstError> {
+        let Some(pos) = self.resolve_symbol_position(source, name)? else {
+            return Ok(None);
+        };
+        self.hover_at(source, pos.row, pos.column)
+    }
+
+    fn resolve_symbol_position(
+        &self,
+        source: &str,
+        name: &str,
+    ) -> Result<Option<Position>, AstError> {
+        match definition_name_range_in(source, name, self.lang) {
+            Ok(Some(nr)) => Ok(Some(byte_offset_to_line_col_utf16(source, nr.start_byte))),
+            Ok(None) => Ok(self.find_definition(source, name)?.map(|s| s.range.start)),
+            Err(e) => {
+                eprintln!(
+                    "mcp-studio-ast-engine: definition_name_range_in failed for '{name}', falling back to find_definition: {e}"
+                );
+                Ok(self.find_definition(source, name)?.map(|s| s.range.start))
+            }
+        }
+    }
+
     /// Query `textDocument/documentSymbol` and also return any published diagnostics.
     pub fn document_symbols_with_diagnostics(
         &self,
@@ -577,7 +681,7 @@ impl SymbolSource for LspSidecarSource {
     fn find_definition(&self, source: &str, name: &str) -> Result<Option<Symbol>, AstError> {
         let doc_uri = self.document_uri();
         let pos = match definition_name_range_in(source, name, self.lang) {
-            Ok(opt) => opt.map(|r| r.start),
+            Ok(opt) => opt.map(|r| byte_offset_to_line_col_utf16(source, r.start_byte)),
             Err(e) => {
                 eprintln!(
                     "mcp-studio-ast-engine: definition_name_range_in failed for '{name}', falling back to documentSymbol: {e}"
@@ -642,23 +746,23 @@ impl SymbolSource for LspSidecarSource {
         let doc_uri = self.document_uri();
         let leaf = name.rsplit("::").next().unwrap_or(name);
 
-        let pos = if let Ok(Some(nr)) = definition_name_range_in(source, name, self.lang) {
-            nr.start
-        } else if let Some(sym) = self.find_definition(source, name)? {
-            sym.range.start
-        } else {
+        let Some(pos) = self.resolve_symbol_position(source, name)? else {
             return Ok(Vec::new());
         };
 
-        let (val, _) = self.query_method(
-            source,
-            "textDocument/references",
-            json!({
-                "textDocument": { "uri": doc_uri },
-                "position": { "line": pos.row, "character": pos.column },
-                "context": { "includeDeclaration": false }
-            }),
-        )?;
+        let (val, _) = self.with_warm_session(source, |session, uri| {
+            if !session.capabilities.references_provider {
+                return Ok(Value::Null);
+            }
+            session.request(
+                "textDocument/references",
+                json!({
+                    "textDocument": { "uri": uri },
+                    "position": { "line": pos.row, "character": pos.column },
+                    "context": { "includeDeclaration": false }
+                }),
+            )
+        })?;
 
         Ok(parse_references(&val, source, &doc_uri, leaf))
     }
@@ -798,9 +902,190 @@ fn lsp_language_id(lang: AstLanguage) -> &'static str {
     }
 }
 
+fn percent_encode_uri_path(raw: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        let safe = matches!(
+            b,
+            b'A'..=b'Z'
+                | b'a'..=b'z'
+                | b'0'..=b'9'
+                | b'-'
+                | b'.'
+                | b'_'
+                | b'~'
+                | b'/'
+                | b':'
+                | b'@'
+                | b'!'
+                | b'$'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b';'
+                | b'='
+        );
+        if safe {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_uri_path(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = hex_nibble(*bytes.get(i + 1)?)?;
+            let lo = hex_nibble(*bytes.get(i + 2)?)?;
+            let decoded = (hi << 4) | lo;
+            if decoded == 0 {
+                return None;
+            }
+            out.push(decoded);
+            i += 3;
+        } else {
+            if bytes[i] == 0 {
+                return None;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn decode_file_uri_path(uri: &str) -> Option<PathBuf> {
+    let (scheme, rest) = uri.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("file") {
+        return None;
+    }
+    // Strip raw query/fragment before decoding so percent-encoded `%23`/`%3F` in filenames survive.
+    let before_query = rest.split(['?', '#']).next().unwrap_or(rest);
+    let slash_idx = before_query.find('/')?;
+    let authority = &before_query[..slash_idx];
+    let raw_path = &before_query[slash_idx..];
+    if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    let decoded = percent_decode_uri_path(raw_path)?;
+    if decoded.split(['/', '\\']).any(|seg| seg == "..") {
+        return None;
+    }
+    #[cfg(windows)]
+    let normalized = {
+        let b = decoded.as_bytes();
+        if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+            decoded[1..].to_string()
+        } else {
+            decoded
+        }
+    };
+    #[cfg(not(windows))]
+    let normalized = decoded;
+    let candidate = PathBuf::from(normalized);
+    if !candidate.is_absolute() {
+        return None;
+    }
+    Some(candidate)
+}
+
+fn file_uris_equal(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    match (decode_file_uri_path(a), decode_file_uri_path(b)) {
+        (Some(pa), Some(pb)) => pa == pb,
+        _ => false,
+    }
+}
+
+/// Convert a `file://` LSP URI to a workspace-relative POSIX path, enforcing strict
+/// percent-decoding (rejecting non-hex escapes, NUL bytes, and invalid UTF-8), empty or
+/// `localhost` authority, no `..` traversal, and canonicalized containment inside `project_dir`
+/// (rejecting symlinks and dangling intermediate symlinks that escape the workspace).
+pub fn file_uri_to_rel_path(project_dir: &Path, uri: &str) -> Option<String> {
+    let candidate = decode_file_uri_path(uri)?;
+    if candidate
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let root = fs::canonicalize(project_dir).ok()?;
+    let resolved = match fs::canonicalize(&candidate) {
+        Ok(canon) => canon,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Walk up to the deepest existing ancestor while rejecting any dangling symlink.
+            let mut cur = candidate.as_path();
+            let mut tail: Vec<std::ffi::OsString> = Vec::new();
+            let canon_anc = loop {
+                if let Ok(meta) = fs::symlink_metadata(cur)
+                    && meta.file_type().is_symlink()
+                {
+                    return None;
+                }
+                match fs::canonicalize(cur) {
+                    Ok(anc) => break anc,
+                    Err(ae) if ae.kind() == std::io::ErrorKind::NotFound => {
+                        let name = cur.file_name()?;
+                        tail.push(name.to_os_string());
+                        cur = cur.parent()?;
+                    }
+                    Err(_) => return None,
+                }
+            };
+            let mut rebuilt = canon_anc;
+            for part in tail.into_iter().rev() {
+                if part == "." {
+                    continue;
+                }
+                rebuilt.push(part);
+            }
+            rebuilt
+        }
+        Err(_) => return None,
+    };
+    if !resolved.starts_with(&root) {
+        return None;
+    }
+    let rel = resolved.strip_prefix(&root).ok()?;
+    let parts: Vec<String> = rel
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(os) => Some(os.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
 fn path_to_file_uri(path: &Path) -> String {
     let abs = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let s = abs.to_string_lossy().replace('\\', "/");
+    let s = percent_encode_uri_path(&abs.to_string_lossy().replace('\\', "/"));
     if s.starts_with('/') {
         format!("file://{s}")
     } else {
@@ -1351,6 +1636,14 @@ fn parse_text_document_sync(val: Option<&Value>) -> (LspTextDocumentSync, bool) 
     }
 }
 
+fn parse_prepare_rename_capability(caps: &Value) -> bool {
+    caps.get("renameProvider")
+        .and_then(|v| v.as_object())
+        .and_then(|obj| obj.get("prepareProvider"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
 fn parse_server_capabilities(init_result: &Value) -> LspServerCapabilities {
     let caps = init_result.get("capabilities").unwrap_or(&Value::Null);
     let (text_document_sync, open_close) = parse_text_document_sync(caps.get("textDocumentSync"));
@@ -1362,7 +1655,35 @@ fn parse_server_capabilities(init_result: &Value) -> LspServerCapabilities {
         references_provider: capability_enabled(caps, "referencesProvider"),
         hover_provider: capability_enabled(caps, "hoverProvider"),
         rename_provider: capability_enabled(caps, "renameProvider"),
+        prepare_rename_provider: parse_prepare_rename_capability(caps),
+        workspace_symbol_provider: capability_enabled(caps, "workspaceSymbolProvider"),
+        document_formatting_provider: capability_enabled(caps, "documentFormattingProvider"),
+        document_range_formatting_provider: capability_enabled(
+            caps,
+            "documentRangeFormattingProvider",
+        ),
         diagnostic_provider: capability_enabled(caps, "diagnosticProvider"),
+    }
+}
+
+fn byte_offset_to_line_col_utf16(source: &str, byte_offset: usize) -> Position {
+    let clamped = byte_offset.min(source.len());
+    let mut row = 0usize;
+    let mut col_utf16 = 0usize;
+    for (idx, ch) in source.char_indices() {
+        if idx >= clamped {
+            break;
+        }
+        if ch == '\n' {
+            row += 1;
+            col_utf16 = 0;
+        } else {
+            col_utf16 += ch.len_utf16();
+        }
+    }
+    Position {
+        row,
+        column: col_utf16,
     }
 }
 
@@ -1476,7 +1797,7 @@ fn parse_definition_range(result: &Value, source: &str, expected_uri: &str) -> O
         .or_else(|| first.get("targetUri"))
         .and_then(|v| v.as_str())
         .unwrap_or(expected_uri);
-    if uri != expected_uri {
+    if !file_uris_equal(uri, expected_uri) {
         return None;
     }
     let range_val = first
@@ -1554,7 +1875,7 @@ fn parse_references(
             .or_else(|| item.get("targetUri"))
             .and_then(|v| v.as_str())
             .unwrap_or(expected_uri);
-        if uri != expected_uri {
+        if !file_uris_equal(uri, expected_uri) {
             continue;
         }
         let range_val = item
@@ -1571,6 +1892,62 @@ fn parse_references(
         }
     }
     out
+}
+
+fn format_marked_string(val: &Value) -> Option<String> {
+    match val {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Value::Object(obj) => {
+            let text = obj.get("value").and_then(|v| v.as_str())?.trim();
+            if text.is_empty() {
+                return None;
+            }
+            let lang = obj
+                .get("language")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if lang.is_empty() {
+                Some(text.to_string())
+            } else {
+                Some(format!("```{lang}\n{text}\n```"))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_hover_response(result: &Value, source: &str) -> Option<LspHoverInfo> {
+    let obj = result.as_object()?;
+    let contents_val = obj.get("contents")?;
+    let (contents, is_markdown) = match contents_val {
+        Value::Object(c_obj) if c_obj.get("kind").is_some() => {
+            let is_md = c_obj.get("kind").and_then(|v| v.as_str()) == Some("markdown");
+            let text = c_obj.get("value").and_then(|v| v.as_str())?.trim();
+            (text.to_string(), is_md)
+        }
+        Value::Array(arr) => {
+            let parts: Vec<String> = arr.iter().filter_map(format_marked_string).collect();
+            (parts.join("\n\n"), true)
+        }
+        other => (format_marked_string(other)?, true),
+    };
+    if contents.is_empty() {
+        return None;
+    }
+    let range = obj.get("range").and_then(|r| parse_lsp_range(r, source));
+    Some(LspHoverInfo {
+        contents,
+        is_markdown,
+        range,
+    })
 }
 
 fn parse_diagnostic_report(result: &Value) -> Option<Vec<LspDiagnostic>> {
@@ -2172,6 +2549,10 @@ while True:
         assert!(caps_obj.references_provider);
         assert!(!caps_obj.hover_provider);
         assert!(caps_obj.rename_provider);
+        assert!(caps_obj.prepare_rename_provider);
+        assert!(!caps_obj.workspace_symbol_provider);
+        assert!(!caps_obj.document_formatting_provider);
+        assert!(!caps_obj.document_range_formatting_provider);
 
         let caps_no_oc = parse_server_capabilities(&json!({
             "capabilities": {
@@ -3055,5 +3436,407 @@ LOG_PATH = {log_lit}
         assert_eq!(req_ids, vec![2, 3, 4, 5, 6, 7, 8, 9]);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t_sh_15_foundation_uri_caps_project_session_references_gate_and_hover() {
+        // 1. Capabilities parsing across rename/prepareRename, workspace/symbol, and formatting.
+        let caps_bool_rename = parse_server_capabilities(&json!({
+            "capabilities": {
+                "renameProvider": true,
+                "workspaceSymbolProvider": { "resolveProvider": true },
+                "documentFormattingProvider": true,
+                "documentRangeFormattingProvider": { "workDoneProgress": false }
+            }
+        }));
+        assert!(caps_bool_rename.rename_provider);
+        assert!(!caps_bool_rename.prepare_rename_provider);
+        assert!(caps_bool_rename.workspace_symbol_provider);
+        assert!(caps_bool_rename.document_formatting_provider);
+        assert!(caps_bool_rename.document_range_formatting_provider);
+
+        let caps_prepare_false = parse_server_capabilities(&json!({
+            "capabilities": {
+                "renameProvider": { "prepareProvider": false }
+            }
+        }));
+        assert!(caps_prepare_false.rename_provider);
+        assert!(!caps_prepare_false.prepare_rename_provider);
+
+        // 2. UTF-8 <-> UTF-16 position round-trip.
+        let utf8_src = "let x = \"🚀\"; fn target() {}\n";
+        let target_byte = utf8_src.find("target").unwrap();
+        let pos = byte_offset_to_line_col_utf16(utf8_src, target_byte);
+        assert_eq!(pos.row, 0);
+        // "🚀" is 4 UTF-8 bytes but 2 UTF-16 code units.
+        assert_eq!(pos.column, target_byte - 2);
+        assert_eq!(
+            line_col_to_byte_offset(utf8_src, pos.row, pos.column),
+            target_byte
+        );
+
+        // 3. Hover response parsing across LSP 3.17 shapes.
+        let md_hover = parse_hover_response(
+            &json!({
+                "contents": { "kind": "markdown", "value": "```rust\npub fn compute(x: i32) -> i32\n```\n" },
+                "range": {
+                    "start": { "line": 0, "character": 17 },
+                    "end": { "line": 0, "character": 23 }
+                }
+            }),
+            utf8_src,
+        )
+        .unwrap();
+        assert!(md_hover.is_markdown);
+        assert!(md_hover.contents.contains("pub fn compute"));
+        assert_eq!(md_hover.range.unwrap().start.row, 0);
+
+        let plain_hover = parse_hover_response(
+            &json!({ "contents": { "kind": "plaintext", "value": "  fn plain()  " } }),
+            utf8_src,
+        )
+        .unwrap();
+        assert!(!plain_hover.is_markdown);
+        assert_eq!(plain_hover.contents, "fn plain()");
+        assert!(plain_hover.range.is_none());
+
+        let bare_hover =
+            parse_hover_response(&json!({ "contents": "doc line" }), utf8_src).unwrap();
+        assert!(bare_hover.is_markdown);
+        assert_eq!(bare_hover.contents, "doc line");
+
+        let obj_marked = parse_hover_response(
+            &json!({ "contents": { "language": "go", "value": "func Compute(x int) int" } }),
+            utf8_src,
+        )
+        .unwrap();
+        assert!(obj_marked.is_markdown);
+        assert_eq!(obj_marked.contents, "```go\nfunc Compute(x int) int\n```");
+
+        let arr_marked = parse_hover_response(
+            &json!({
+                "contents": [
+                    { "language": "rust", "value": "fn f()" },
+                    "   ",
+                    "Helper docs"
+                ]
+            }),
+            utf8_src,
+        )
+        .unwrap();
+        assert_eq!(arr_marked.contents, "```rust\nfn f()\n```\n\nHelper docs");
+
+        assert!(parse_hover_response(&Value::Null, utf8_src).is_none());
+        assert!(parse_hover_response(&json!({ "contents": [] }), utf8_src).is_none());
+        assert!(
+            parse_hover_response(
+                &json!({ "contents": { "kind": "markdown", "value": "  " } }),
+                utf8_src
+            )
+            .is_none()
+        );
+
+        // 4. URI percent-encoding/decoding & strict containment checks.
+        let base_tmp = std::env::temp_dir().join(format!(
+            "mcp_studio_lsp_tsh15_uri_{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let proj = base_tmp.join("my proj");
+        let outside = base_tmp.join("outside.rs");
+        let spaced_file = proj.join("src").join("hello world.rs");
+        let hash_file = proj.join("src").join("a#1?2.rs");
+        fs::create_dir_all(proj.join("src")).unwrap();
+        fs::write(&spaced_file, "fn spaced() {}\n").unwrap();
+        fs::write(&hash_file, "fn hashed() {}\n").unwrap();
+        fs::write(&outside, "fn secret() {}\n").unwrap();
+
+        let encoded_spaced = path_to_file_uri(&spaced_file);
+        assert!(encoded_spaced.contains("my%20proj"), "{encoded_spaced}");
+        assert!(
+            encoded_spaced.contains("hello%20world.rs"),
+            "{encoded_spaced}"
+        );
+        assert_eq!(
+            file_uri_to_rel_path(&proj, &encoded_spaced).as_deref(),
+            Some("src/hello world.rs")
+        );
+        let unencoded_spaced = encoded_spaced.replace("%20", " ");
+        assert!(file_uris_equal(&encoded_spaced, &unencoded_spaced));
+        let localhost_uri = encoded_spaced.replacen("file://", "file://localhost", 1);
+        assert_eq!(
+            file_uri_to_rel_path(&proj, &localhost_uri).as_deref(),
+            Some("src/hello world.rs")
+        );
+
+        // Percent-encoded `#` and `?` in filename survive while trailing raw fragment is stripped.
+        let encoded_hash = path_to_file_uri(&hash_file);
+        assert!(encoded_hash.contains("a%231%3F2.rs"), "{encoded_hash}");
+        assert_eq!(
+            file_uri_to_rel_path(&proj, &format!("{encoded_hash}#L10")).as_deref(),
+            Some("src/a#1?2.rs")
+        );
+
+        // Nonexistent overlay file inside a real project directory is allowed.
+        let new_file_uri = path_to_file_uri(&proj.join("src").join("future_overlay.rs"));
+        assert_eq!(
+            file_uri_to_rel_path(&proj, &new_file_uri).as_deref(),
+            Some("src/future_overlay.rs")
+        );
+
+        // Rejections: scheme, authority, malformed escapes, NUL, invalid UTF-8, traversal, root, outside.
+        let proj_uri = path_to_file_uri(&proj);
+        assert!(file_uri_to_rel_path(&proj, &proj_uri).is_none());
+        assert!(file_uri_to_rel_path(&proj, "untitled:/src/a.rs").is_none());
+        assert!(file_uri_to_rel_path(&proj, "custom-scheme://host/src/a.rs").is_none());
+        assert!(file_uri_to_rel_path(&proj, "file://evil.example/tmp/a.rs").is_none());
+        assert!(file_uri_to_rel_path(&proj, &format!("{proj_uri}/src/%2")).is_none());
+        assert!(file_uri_to_rel_path(&proj, &format!("{proj_uri}/src/%ZZ.rs")).is_none());
+        assert!(file_uri_to_rel_path(&proj, &format!("{proj_uri}/src/bad%00.rs")).is_none());
+        assert!(file_uri_to_rel_path(&proj, &format!("{proj_uri}/src/%FF.rs")).is_none());
+        assert!(
+            file_uri_to_rel_path(&proj, &format!("{proj_uri}/src/../src/hello%20world.rs"))
+                .is_none()
+        );
+        assert!(
+            file_uri_to_rel_path(&proj, &format!("{proj_uri}/src/%2E%2E/outside.rs")).is_none()
+        );
+        assert!(
+            file_uri_to_rel_path(&proj, &format!("{proj_uri}/src/..%5C..%5Cetc/passwd")).is_none()
+        );
+        assert!(file_uri_to_rel_path(&proj, &path_to_file_uri(&outside)).is_none());
+
+        #[cfg(unix)]
+        {
+            let escape_link = proj.join("src").join("escape_link.rs");
+            std::os::unix::fs::symlink(&outside, &escape_link).unwrap();
+            assert!(file_uri_to_rel_path(&proj, &path_to_file_uri(&escape_link)).is_none());
+
+            let dangling_dir = proj.join("src").join("dangling_dir");
+            std::os::unix::fs::symlink(base_tmp.join("nonexistent_outside_dir"), &dangling_dir)
+                .unwrap();
+            let raw_dangling = format!("{proj_uri}/src/dangling_dir/new.rs");
+            assert!(file_uri_to_rel_path(&proj, &raw_dangling).is_none());
+        }
+
+        // 5. Mock LSP checks: `with_warm_project_session` (no didOpen), capability gating on
+        //    `references_provider`/`hover_provider`, and full `hover` + UTF-16 position flow.
+        let _guard = pool_test_lock();
+        reap_lsp_sessions(Duration::ZERO, 0);
+
+        let log_gated = base_tmp.join("gated.jsonl");
+        let log_gated_lit =
+            serde_json::to_string(&log_gated.to_string_lossy().into_owned()).unwrap();
+        let mock_gated = base_tmp.join("mock_gated.py");
+        fs::write(
+            &mock_gated,
+            [
+                "#!/usr/bin/env python3",
+                "import sys, json",
+                &format!("LOG_PATH = {log_gated_lit}"),
+                "def log(ev):",
+                "    with open(LOG_PATH, 'a', encoding='utf-8') as f: f.write(json.dumps(ev) + '\\n')",
+                "def read_msg():",
+                "    hdr = {}",
+                "    while True:",
+                "        line = sys.stdin.buffer.readline().decode('ascii')",
+                "        if not line: return None",
+                "        line = line.strip()",
+                "        if not line: break",
+                "        if ':' in line:",
+                "            k, v = line.split(':', 1); hdr[k.strip().lower()] = v.strip()",
+                "    n = int(hdr.get('content-length', '0'))",
+                "    return json.loads(sys.stdin.buffer.read(n).decode('utf-8')) if n > 0 else None",
+                "def send_msg(obj):",
+                "    raw = json.dumps(obj).encode('utf-8')",
+                "    sys.stdout.buffer.write(f'Content-Length: {len(raw)}\\r\\n\\r\\n'.encode('ascii') + raw)",
+                "    sys.stdout.buffer.flush()",
+                "while True:",
+                "    msg = read_msg()",
+                "    if msg is None: break",
+                "    m = msg.get('method')",
+                "    rid = msg.get('id')",
+                "    log({'method': m})",
+                "    if m == 'initialize':",
+                "        log({'caps': msg['params']['capabilities']})",
+                "        send_msg({'jsonrpc': '2.0', 'id': rid, 'result': {'capabilities': {'documentSymbolProvider': True, 'referencesProvider': False, 'hoverProvider': False}}})",
+                "    elif m == 'textDocument/references':",
+                "        send_msg({'jsonrpc': '2.0', 'id': rid, 'result': [{'uri': 'file:///should-not-run', 'range': {'start': {'line': 0, 'character': 0}, 'end': {'line': 0, 'character': 1}}}]})",
+                "    elif m == 'textDocument/hover':",
+                "        send_msg({'jsonrpc': '2.0', 'id': rid, 'result': {'contents': 'should-not-run'}})",
+                "    elif m == 'shutdown':",
+                "        send_msg({'jsonrpc': '2.0', 'id': rid, 'result': None})",
+                "    elif m == 'exit':",
+                "        break",
+                "",
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+
+        let lsp_gated = LspSidecarSource::new(&proj)
+            .with_file_path("src/hello world.rs")
+            .with_binary("python3")
+            .with_args([mock_gated.to_string_lossy().to_string()])
+            .with_init_timeout(Duration::from_secs(2))
+            .with_timeout(Duration::from_secs(2));
+
+        let caps = lsp_gated.server_capabilities().unwrap();
+        assert!(caps.document_symbol_provider);
+        assert!(!caps.references_provider);
+        assert!(!caps.hover_provider);
+        assert_eq!(lsp_session_count(), 1);
+
+        // Before any document call, zero `didOpen` was sent.
+        let before_doc: Vec<Value> = fs::read_to_string(&log_gated)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(
+            before_doc
+                .iter()
+                .all(|e| e.get("method").and_then(Value::as_str) != Some("textDocument/didOpen")),
+            "server_capabilities() must not emit didOpen: {before_doc:?}"
+        );
+        let client_caps = before_doc
+            .iter()
+            .find_map(|e| e.get("caps"))
+            .expect("initialize client capabilities logged");
+        assert_eq!(
+            client_caps["textDocument"]["hover"]["contentFormat"],
+            json!(["markdown", "plaintext"])
+        );
+        assert!(client_caps["workspace"].get("applyEdit").is_none());
+
+        let sample_src = "pub fn target() {}\n";
+        assert!(
+            lsp_gated
+                .find_references(sample_src, "target")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            lsp_gated
+                .hover_symbol(sample_src, "target")
+                .unwrap()
+                .is_none()
+        );
+        assert!(lsp_gated.hover_at(sample_src, 0, 7).unwrap().is_none());
+        reap_lsp_sessions(Duration::ZERO, 0);
+
+        let after_gated: Vec<Value> = fs::read_to_string(&log_gated)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(
+            after_gated
+                .iter()
+                .all(|e| e.get("method").and_then(Value::as_str) != Some("textDocument/references")),
+            "references_provider=false must suppress textDocument/references RPC: {after_gated:?}"
+        );
+        assert!(
+            after_gated
+                .iter()
+                .all(|e| e.get("method").and_then(Value::as_str) != Some("textDocument/hover")),
+            "hover_provider=false must suppress textDocument/hover RPC: {after_gated:?}"
+        );
+
+        // Enabled mock server: hover + UTF-16 position + unencoded spaced URI matching in references.
+        let log_ok = base_tmp.join("ok.jsonl");
+        let log_ok_lit = serde_json::to_string(&log_ok.to_string_lossy().into_owned()).unwrap();
+        let mock_ok = base_tmp.join("mock_ok.py");
+        fs::write(
+            &mock_ok,
+            [
+                "#!/usr/bin/env python3",
+                "import sys, json",
+                "from urllib.parse import unquote",
+                &format!("LOG_PATH = {log_ok_lit}"),
+                "def log(ev):",
+                "    with open(LOG_PATH, 'a', encoding='utf-8') as f: f.write(json.dumps(ev) + '\\n')",
+                "def read_msg():",
+                "    hdr = {}",
+                "    while True:",
+                "        line = sys.stdin.buffer.readline().decode('ascii')",
+                "        if not line: return None",
+                "        line = line.strip()",
+                "        if not line: break",
+                "        if ':' in line:",
+                "            k, v = line.split(':', 1); hdr[k.strip().lower()] = v.strip()",
+                "    n = int(hdr.get('content-length', '0'))",
+                "    return json.loads(sys.stdin.buffer.read(n).decode('utf-8')) if n > 0 else None",
+                "def send_msg(obj):",
+                "    raw = json.dumps(obj).encode('utf-8')",
+                "    sys.stdout.buffer.write(f'Content-Length: {len(raw)}\\r\\n\\r\\n'.encode('ascii') + raw)",
+                "    sys.stdout.buffer.flush()",
+                "doc_uri = ''",
+                "while True:",
+                "    msg = read_msg()",
+                "    if msg is None: break",
+                "    m = msg.get('method')",
+                "    rid = msg.get('id')",
+                "    if m == 'initialize':",
+                "        send_msg({'jsonrpc': '2.0', 'id': rid, 'result': {'capabilities': {'hoverProvider': True, 'referencesProvider': True, 'renameProvider': {'prepareProvider': True}, 'workspaceSymbolProvider': True, 'documentFormattingProvider': True}}})",
+                "    elif m == 'textDocument/didOpen':",
+                "        doc_uri = msg['params']['textDocument']['uri']",
+                "    elif m == 'textDocument/hover':",
+                "        pos = msg['params']['position']",
+                "        log({'kind': 'hover', 'pos': pos})",
+                "        if pos['line'] == 0:",
+                "            send_msg({'jsonrpc': '2.0', 'id': rid, 'result': {'contents': {'kind': 'markdown', 'value': '```rust\\npub fn target()\\n```'}, 'range': {'start': pos, 'end': {'line': pos['line'], 'character': pos['character'] + 6}}}})",
+                "        else:",
+                "            send_msg({'jsonrpc': '2.0', 'id': rid, 'result': None})",
+                "    elif m == 'textDocument/references':",
+                "        send_msg({'jsonrpc': '2.0', 'id': rid, 'result': [{'uri': unquote(doc_uri), 'range': {'start': {'line': 0, 'character': 0}, 'end': {'line': 0, 'character': 6}}}]})",
+                "    elif m == 'shutdown':",
+                "        send_msg({'jsonrpc': '2.0', 'id': rid, 'result': None})",
+                "    elif m == 'exit':",
+                "        break",
+                "",
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+
+        let lsp_ok = LspSidecarSource::new(&proj)
+            .with_file_path("src/hello world.rs")
+            .with_binary("python3")
+            .with_args([mock_ok.to_string_lossy().to_string()])
+            .with_init_timeout(Duration::from_secs(2))
+            .with_timeout(Duration::from_secs(2));
+
+        let ok_caps = lsp_ok.server_capabilities().unwrap();
+        assert!(ok_caps.hover_provider);
+        assert!(ok_caps.references_provider);
+        assert!(ok_caps.prepare_rename_provider);
+        assert!(ok_caps.workspace_symbol_provider);
+        assert!(ok_caps.document_formatting_provider);
+
+        let emoji_src = "/* 🚀 */ pub fn target() {}\n\n";
+        let hover = lsp_ok.hover_symbol(emoji_src, "target").unwrap().unwrap();
+        assert!(hover.is_markdown);
+        assert!(hover.contents.contains("pub fn target()"));
+        assert!(lsp_ok.hover_at(emoji_src, 1, 0).unwrap().is_none());
+
+        let refs = lsp_ok.find_references(emoji_src, "target").unwrap();
+        assert_eq!(refs.len(), 1);
+        reap_lsp_sessions(Duration::ZERO, 0);
+
+        let ok_entries: Vec<Value> = fs::read_to_string(&log_ok)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let expected_col =
+            byte_offset_to_line_col_utf16(emoji_src, emoji_src.find("target").unwrap()).column;
+        assert_eq!(ok_entries[0]["pos"]["line"], 0);
+        assert_eq!(ok_entries[0]["pos"]["character"], expected_col);
+
+        let _ = fs::remove_dir_all(&base_tmp);
     }
 }
