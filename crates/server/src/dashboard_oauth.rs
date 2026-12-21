@@ -1249,7 +1249,8 @@ LW+sxsD83UbTkMOaquwR5Ec=
             )
             .route(
                 "/token",
-                post(move || {
+                // Drain incoming POST bytes before responding to mitigate macOS/BSD RST on unread sockets.
+                post(move |_body: axum::body::Bytes| {
                     let iss = iss_tok.clone();
                     let nonce_slot = next_nonce.clone();
                     async move {
