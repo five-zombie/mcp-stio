@@ -1679,6 +1679,7 @@ impl ToolRuntime {
             | "ticket.list"
             | "ticket.history"
             | "ticket.contract"
+            | "ticket.propose_contract_change"
             | "ticket.ref"
             | "ticket.read"
             | "ticket.notices"
