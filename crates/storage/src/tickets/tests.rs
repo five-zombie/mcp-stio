@@ -2473,3 +2473,20 @@ fn effort_s_claim_auto_extends_without_hold_then_releases_on_second_expiry() {
         assert_eq!(expired_audit, 1);
     });
 }
+
+#[test]
+fn t_sh_12b_parse_ticket_files_strict_and_acquire_manifest_locks_fail_closed() {
+    let (_dir, db, now) = setup();
+    assert!(parse_ticket_files_strict("{not-json").is_err());
+    assert!(parse_ticket_files("{not-json").is_empty());
+
+    let t = with_conn(&db, |c| {
+        create_ticket(c, DEFAULT_WORKSPACE, "T", "", "[]", None, now)
+    })
+    .unwrap();
+    let err = with_conn(&db, |c| {
+        acquire_manifest_locks(c, DEFAULT_WORKSPACE, &t.id, "{not-json")
+    })
+    .unwrap_err();
+    assert!(matches!(err, TicketError::Db(DbError::Sql(_))));
+}

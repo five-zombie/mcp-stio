@@ -64,8 +64,27 @@ fn has_path(conn: &Connection, ws: &str, from: &str, target: &str) -> Result<boo
     Ok(false)
 }
 
+/// Strictly parse `files_json` into manifest `FileTarget` entries without swallowing errors.
+pub fn parse_ticket_files_strict(files_json: &str) -> Result<Vec<FileTarget>, TicketError> {
+    serde_json::from_str::<Vec<FileTarget>>(files_json)
+        .map_err(|e| TicketError::Db(DbError::Sql(format!("corrupt files_json: {e}"))))
+}
+
 pub fn parse_ticket_files(files_json: &str) -> Vec<FileTarget> {
-    serde_json::from_str::<Vec<FileTarget>>(files_json).unwrap_or_default()
+    match parse_ticket_files_strict(files_json) {
+        Ok(list) => list,
+        Err(e) => {
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "level": "warn",
+                    "msg": "corrupt ticket files_json; returning empty list",
+                    "error": e.to_string(),
+                })
+            );
+            Vec::new()
+        }
+    }
 }
 
 /// Eagerly acquire `ticket_locks` for every entry in `files_json` inside an active transaction.
@@ -75,7 +94,7 @@ pub fn acquire_manifest_locks(
     ticket_id: &str,
     files_json: &str,
 ) -> Result<(), TicketError> {
-    for target in parse_ticket_files(files_json) {
+    for target in parse_ticket_files_strict(files_json)? {
         let sym = target.symbol.as_deref().unwrap_or("");
         add_lock(conn, ws, ticket_id, &target.path, sym)?;
     }

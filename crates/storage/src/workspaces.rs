@@ -1593,16 +1593,16 @@ pub fn export_portable_bundle(
     let ignored_paths =
         mcp_studio_core::policy::parse_ignored_paths_json(&ws.ignored_paths_json)
             .map_err(|e| WorkspaceError::Db(format!("corrupt ignored_paths_json: {e}")))?;
-    let cors: serde_json::Value =
-        serde_json::from_str(&ws.cors_json).unwrap_or_else(|_| default_portable_cors());
-    let response_headers: serde_json::Value =
-        serde_json::from_str(&ws.response_headers_json).unwrap_or_else(|_| default_portable_obj());
-    let require_headers: Vec<String> =
-        serde_json::from_str(&ws.require_headers_json).unwrap_or_default();
-    let policy_raw =
-        get_policy_dsl(conn, &ws.id).unwrap_or_else(|_| DEFAULT_POLICY_DSL_JSON.into());
-    let policy_dsl = mcp_studio_core::policy::parse_policy_dsl(&policy_raw).unwrap_or_default();
-    let quotas = get_quotas(conn, &ws.id).unwrap_or_default();
+    let cors: serde_json::Value = serde_json::from_str(&ws.cors_json)
+        .map_err(|e| WorkspaceError::Db(format!("corrupt cors_json: {e}")))?;
+    let response_headers: serde_json::Value = serde_json::from_str(&ws.response_headers_json)
+        .map_err(|e| WorkspaceError::Db(format!("corrupt response_headers_json: {e}")))?;
+    let require_headers: Vec<String> = serde_json::from_str(&ws.require_headers_json)
+        .map_err(|e| WorkspaceError::Db(format!("corrupt require_headers_json: {e}")))?;
+    let policy_raw = get_policy_dsl(conn, &ws.id).map_err(|e| WorkspaceError::Db(e.to_string()))?;
+    let policy_dsl = mcp_studio_core::policy::parse_policy_dsl(&policy_raw)
+        .map_err(|e| WorkspaceError::Db(format!("corrupt policy_dsl: {e}")))?;
+    let quotas = get_quotas(conn, &ws.id).map_err(|e| WorkspaceError::Db(e.to_string()))?;
 
     Ok(PortableWorkspaceBundle {
         format_version: PORTABLE_BUNDLE_FORMAT_VERSION,
@@ -2379,5 +2379,53 @@ mod tests {
         for bad in ["[::1]", "0.0.0.0", "192.168.1.1", "example.com", ""] {
             assert!(!is_loopback_host(bad), "expected non-loopback: {bad:?}");
         }
+    }
+
+    #[test]
+    fn t_sh_12b_export_portable_bundle_rejects_corrupt_json_fields() {
+        let dir = std::env::temp_dir().join(format!(
+            "mcp-studio-ws-tsh12b-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("t.db");
+        let db = crate::db::Db::open(&db_path).unwrap();
+        crate::db::migrate(&db, &db_path, &dir.join("b"), 1).unwrap();
+        let ws = create(
+            db.conn(),
+            &NewWorkspace {
+                slug: "tsh12b-export".into(),
+                title: "TSH12B Export".into(),
+                description: String::new(),
+                project_dir: dir.to_string_lossy().into_owned(),
+                host: "127.0.0.1".into(),
+                preferred_port: None,
+                mcp_name: "mcp-tsh12b".into(),
+                mcp_version: "0.1.0".into(),
+                mcp_instructions: String::new(),
+                auth_mode: "bearer".into(),
+                auto_start: false,
+                symbol_source: "auto".into(),
+                ignored_paths_json: "[]".into(),
+            },
+            1,
+        )
+        .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE workspace_http_policy SET cors_json = '{bad' WHERE workspace_id = ?1",
+                params![ws.id],
+            )
+            .unwrap();
+        let err = export_portable_bundle(db.conn(), &ws.id).unwrap_err();
+        assert!(
+            matches!(err, WorkspaceError::Db(ref m) if m.contains("cors_json")),
+            "{err:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

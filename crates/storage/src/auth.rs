@@ -165,7 +165,20 @@ fn scopes_json(scopes: &[String]) -> String {
 }
 
 fn scopes_parse(raw: &str) -> Vec<String> {
-    serde_json::from_str::<Vec<String>>(raw).unwrap_or_default()
+    match serde_json::from_str::<Vec<String>>(raw) {
+        Ok(list) => list,
+        Err(e) => {
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "level": "warn",
+                    "msg": "corrupt scopes_json in auth store; failing closed to empty list",
+                    "error": e.to_string(),
+                })
+            );
+            Vec::new()
+        }
+    }
 }
 
 /// True when the principal has `scope`.

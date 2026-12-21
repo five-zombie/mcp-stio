@@ -1102,6 +1102,17 @@ pub fn create_token_with_scopes(
     })
 }
 
+fn parse_scopes_row(raw: &str, col: usize) -> rusqlite::Result<Vec<String>> {
+    serde_json::from_str::<Vec<String>>(raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(col, rusqlite::types::Type::Text, Box::new(e))
+    })
+}
+
+fn parse_scopes_json(raw: &str) -> Result<Vec<String>, ProxyHubError> {
+    serde_json::from_str::<Vec<String>>(raw)
+        .map_err(|e| ProxyHubError::Db(DbError::Sql(format!("corrupt scopes_json: {e}"))))
+}
+
 pub fn list_tokens(conn: &Connection, proxy_id: &str) -> Result<Vec<ProxyApiToken>, ProxyHubError> {
     let mut stmt = conn
         .prepare(
@@ -1114,7 +1125,7 @@ pub fn list_tokens(conn: &Connection, proxy_id: &str) -> Result<Vec<ProxyApiToke
     let rows = stmt
         .query_map(params![proxy_id], |r| {
             let scopes_raw: String = r.get(3)?;
-            let scopes: Vec<String> = serde_json::from_str(&scopes_raw).unwrap_or_default();
+            let scopes: Vec<String> = parse_scopes_row(&scopes_raw, 3)?;
             Ok(ProxyApiToken {
                 id: r.get(0)?,
                 proxy_id: r.get(1)?,
@@ -1148,7 +1159,7 @@ pub fn verify_token(
             params![hash, proxy_id],
             |r| {
                 let scopes_raw: String = r.get(3)?;
-                let scopes: Vec<String> = serde_json::from_str(&scopes_raw).unwrap_or_default();
+                let scopes: Vec<String> = parse_scopes_row(&scopes_raw, 3)?;
                 Ok(ProxyApiToken {
                     id: r.get(0)?,
                     proxy_id: r.get(1)?,
@@ -1242,7 +1253,7 @@ pub fn rotate_token(
     if expires_at.is_some_and(|exp| now >= exp) {
         return Err(ProxyHubError::TokenExpired);
     }
-    let scopes: Vec<String> = serde_json::from_str(&scopes_raw).unwrap_or_default();
+    let scopes: Vec<String> = parse_scopes_json(&scopes_raw)?;
 
     conn.execute_batch("BEGIN IMMEDIATE;").map_err(map_db)?;
     let res = (|| -> Result<CreatedProxyToken, ProxyHubError> {
@@ -1275,7 +1286,7 @@ pub fn get_oauth_config(
         params![proxy_id],
         |r| {
             let scopes_raw: String = r.get(3)?;
-            let scopes: Vec<String> = serde_json::from_str(&scopes_raw).unwrap_or_default();
+            let scopes: Vec<String> = parse_scopes_row(&scopes_raw, 3)?;
             Ok(ProxyOAuthConfig {
                 proxy_id: r.get(0)?,
                 issuer: r.get(1)?,

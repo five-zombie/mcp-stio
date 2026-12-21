@@ -126,10 +126,8 @@ pub fn reindex_file(
         return Ok((0, 0));
     };
 
-    let Ok((symbols, refs)) = extract_file_index(source, lang) else {
-        // Keep previous index intact if AST parsing fails unexpectedly.
-        return Ok((0, 0));
-    };
+    let (symbols, refs) = extract_file_index(source, lang)
+        .map_err(|e| DbError::Sql(format!("failed to extract AST index for '{rel_path}': {e}")))?;
 
     let sp = conn.unchecked_transaction().map_err(sql_err)?;
     sp.execute(
