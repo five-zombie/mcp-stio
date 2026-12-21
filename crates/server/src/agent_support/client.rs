@@ -235,8 +235,12 @@ fn github_json_request(
         )
     })?;
 
+    // Use per-phase timeouts (matching `proxy_hub/forward.rs`) instead of a single
+    // global `.timeout(...)` wrapper (`DeadlineStream`) to harden macOS loopback I/O.
     let agent = ureq::AgentBuilder::new()
-        .timeout(GITHUB_HTTP_TIMEOUT)
+        .timeout_connect(GITHUB_HTTP_TIMEOUT.min(Duration::from_secs(10)))
+        .timeout_read(GITHUB_HTTP_TIMEOUT)
+        .timeout_write(GITHUB_HTTP_TIMEOUT)
         .redirects(0)
         .build();
 
