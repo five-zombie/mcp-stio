@@ -677,8 +677,22 @@ pub(super) fn check_batch_steps_auth(
         }
         {
             let (arg_path, arg_branch) = extract_args_path_and_branch(step.get("arguments"));
-            let effective_branch =
-                arg_branch.or_else(|| state.runtime.workspace_git_branch(&principal.workspace_id));
+            let effective_branch = match arg_branch {
+                Some(b) => Some(b),
+                None => state
+                    .runtime
+                    .workspace_git_branch(&principal.workspace_id)
+                    .map_err(|tf| {
+                        state.control.logger.warn(
+                            "failed to resolve workspace git branch for batch policy check",
+                            &[
+                                crate::logging::field("workspace_id", &principal.workspace_id),
+                                crate::logging::field("error", &tf.message),
+                            ],
+                        );
+                        AuthDenied::new(500, "db_error", tf.message)
+                    })?,
+            };
             let pctx = mcp_studio_core::policy::PolicyContext {
                 agent_id: Some(effective_agent_id),
                 session_source: Some(mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID),
@@ -774,7 +788,7 @@ pub(super) fn check_batch_steps_auth(
 pub(super) fn build_active_profile_resource(
     runtime: &ToolRuntime,
     workspace_id: &str,
-) -> serde_json::Value {
+) -> Result<serde_json::Value, String> {
     let (
         user_profile,
         proj_dir,
@@ -785,12 +799,20 @@ pub(super) fn build_active_profile_resource(
         user_profile_skipped,
     ) = {
         let db = mcp_studio_core::lock(&runtime.db);
-        let u = mcp_studio_storage::profile::get_user_profile(db.conn())
-            .ok()
-            .flatten();
-        let ws = mcp_studio_storage::workspaces::get(db.conn(), workspace_id)
-            .ok()
-            .flatten();
+        let u = mcp_studio_storage::profile::get_user_profile(db.conn()).map_err(|e| {
+            runtime
+                .metrics
+                .persist_errors
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            format!("failed to load user profile: {e}")
+        })?;
+        let ws = mcp_studio_storage::workspaces::get(db.conn(), workspace_id).map_err(|e| {
+            runtime
+                .metrics
+                .persist_errors
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            format!("failed to load workspace for profile resource: {e}")
+        })?;
         let dir = ws
             .as_ref()
             .map(|w| w.project_dir.clone())
@@ -816,11 +838,19 @@ pub(super) fn build_active_profile_resource(
     } else {
         "greenfield"
     };
-    let project_profile = proj_dir.as_deref().and_then(|d| {
-        crate::knowledges::read_project_profile_in(std::path::Path::new(d), &knowledge_dir)
-            .ok()
-            .flatten()
-    });
+    let project_profile = match proj_dir.as_deref() {
+        Some(d) => {
+            crate::knowledges::read_project_profile_in(std::path::Path::new(d), &knowledge_dir)
+                .map_err(|e| {
+                    runtime
+                        .metrics
+                        .persist_errors
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    format!("failed to read project profile: {e}")
+                })?
+        }
+        None => None,
+    };
     let audit_deferred = deferral.is_active(changes_since_audit);
     let audit_due = mcp_studio_core::profile::is_audit_due(
         project_profile.as_ref(),
@@ -848,7 +878,7 @@ pub(super) fn build_active_profile_resource(
         "audit_deferred_reason": deferral.reason,
     });
     let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string());
-    serde_json::json!({
+    Ok(serde_json::json!({
         "contents": [
             {
                 "uri": "mcp-studio://profile/active",
@@ -856,13 +886,13 @@ pub(super) fn build_active_profile_resource(
                 "text": text,
             }
         ]
-    })
+    }))
 }
 
 pub(super) fn workspace_identity(
     runtime: &ToolRuntime,
     workspace_id: &str,
-) -> (String, String, String, String) {
+) -> Result<(String, String, String, String), String> {
     let db = mcp_studio_core::lock(&runtime.db);
     let knl_installed = crate::knowledges::is_knl_view_installed();
     let session_hint = "Session contract: every tool call requires `session_id` (string UUID or null). Pass `session_id: null` ONLY on your first tool call to claim a new session UUID; thereafter ALWAYS pass that exact returned `session_id` UUID on every subsequent tool call.";
@@ -901,9 +931,14 @@ pub(super) fn workspace_identity(
                 let groups_hint = r#"MCP Tool Groups (grouped mode active): `tools/list` exposes 11 domain group facades (`group.workflow`, `group.plans`, `group.tickets`, `group.files`, `group.editor`, `group.symbols`, `group.knowledge`, `group.assets`, `group.jobs`, `group.git`, `group.github`), plus `batch.exec`, `tools.schema`, and optional `group.upstream`. Invoke any tool via its group using `{"session_id": "<uuid|null>", "action": "<canonical_tool>", "arguments": {...}}` (e.g. `group.workflow` with `action="workflow.status"`, or `group.tickets` with `action="ticket.claim"`). Call `tools.schema` (`{"tool": "<canonical_tool>"}` or `{"group": "<domain>"}`) on demand for exact parameter schemas. Inside `batch.exec`, always use canonical tool names in `steps[].name` (never `group.*`)."#;
                 instructions = format!("{instructions}\n\n{groups_hint}");
             }
-            let user_profile = mcp_studio_storage::profile::get_user_profile(db.conn())
-                .ok()
-                .flatten();
+            let user_profile =
+                mcp_studio_storage::profile::get_user_profile(db.conn()).map_err(|e| {
+                    runtime
+                        .metrics
+                        .persist_errors
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    format!("failed to load user profile for workspace identity: {e}")
+                })?;
             let changes_since_audit =
                 mcp_studio_storage::profile::get_workspace_audit_changes(db.conn(), workspace_id)
                     .unwrap_or(0);
@@ -922,8 +957,13 @@ pub(super) fn workspace_identity(
                     std::path::Path::new(&ws.project_dir),
                     &kdir,
                 )
-                .ok()
-                .flatten()
+                .map_err(|e| {
+                    runtime
+                        .metrics
+                        .persist_errors
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    format!("failed to read project profile for workspace identity: {e}")
+                })?
             };
             let audit_due = mcp_studio_core::profile::is_audit_due(
                 project_profile.as_ref(),
@@ -951,7 +991,7 @@ pub(super) fn workspace_identity(
             } else {
                 resolved_name
             };
-            (
+            Ok((
                 name,
                 title,
                 if ws.mcp_version.is_empty() {
@@ -960,9 +1000,9 @@ pub(super) fn workspace_identity(
                     ws.mcp_version
                 },
                 instructions,
-            )
+            ))
         }
-        _ => (
+        Ok(None) => Ok((
             mcp::SERVER_NAME.to_string(),
             mcp::SERVER_NAME.to_string(),
             VERSION.to_string(),
@@ -973,7 +1013,14 @@ pub(super) fn workspace_identity(
             } else {
                 session_hint.to_string()
             },
-        ),
+        )),
+        Err(e) => {
+            runtime
+                .metrics
+                .persist_errors
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Err(format!("failed to load workspace identity: {e}"))
+        }
     }
 }
 

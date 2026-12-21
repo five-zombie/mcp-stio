@@ -338,6 +338,66 @@ pub(crate) fn format_origin_service_url(scheme: &str, host: &str, port: u16) -> 
     format!("{scheme}://{bracketed}:{port}")
 }
 
+fn read_optional_secret_utf8(
+    state: &SharedState,
+    conn: &rusqlite::Connection,
+    owner_type: SecretOwnerType,
+    owner_id: &str,
+    secret_name: &str,
+    context: &str,
+) -> Result<Option<String>, ApiError> {
+    let raw = match secrets::get_secret(
+        conn,
+        &state.runtime.master_key.key,
+        owner_type,
+        owner_id,
+        secret_name,
+    ) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Ok(None),
+        Err(e) => {
+            state
+                .runtime
+                .metrics
+                .persist_errors
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            state.control.logger.warn(
+                "failed to read Cloudflare secret",
+                &[
+                    crate::logging::field("owner_id", owner_id),
+                    crate::logging::field("secret_name", secret_name),
+                    crate::logging::field("error", &e.to_string()),
+                ],
+            );
+            return Err(ApiError::owned(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "secret_error",
+                format!("failed to read {context}"),
+            ));
+        }
+    };
+    let text = std::str::from_utf8(&raw).map_err(|_| {
+        state
+            .runtime
+            .metrics
+            .persist_errors
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        state.control.logger.warn(
+            "stored Cloudflare secret is not valid UTF-8",
+            &[
+                crate::logging::field("owner_id", owner_id),
+                crate::logging::field("secret_name", secret_name),
+            ],
+        );
+        ApiError::owned(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "secret_error",
+            format!("stored {context} is not valid UTF-8"),
+        )
+    })?;
+    Ok(Some(text.to_string()))
+}
+
 pub(super) fn resolve_workspace_context(
     state: &SharedState,
     workspace_id: &str,
@@ -393,20 +453,15 @@ pub(super) fn resolve_workspace_context(
 
     let hostname = cfg.composed_hostname().or(stored_hostname);
 
-    let token_extracted = secrets::get_secret(
+    let token_extracted = read_optional_secret_utf8(
+        state,
         db.conn(),
-        &state.runtime.master_key.key,
         SecretOwnerType::Tunnel,
         &ws.id,
         TUNNEL_SECRET_NAME,
-    )
-    .ok()
-    .flatten()
-    .and_then(|bytes| {
-        std::str::from_utf8(&bytes)
-            .ok()
-            .and_then(extract_ids_from_tunnel_token)
-    });
+        "workspace tunnel token",
+    )?
+    .and_then(|s| extract_ids_from_tunnel_token(&s));
 
     let global_cf = tunnels::get_cf_global_settings(db.conn()).map_err(map_storage_err)?;
 
@@ -430,28 +485,24 @@ pub(super) fn resolve_workspace_context(
         (None, "missing")
     };
 
-    let override_tok = secrets::get_secret(
+    let override_tok = read_optional_secret_utf8(
+        state,
         db.conn(),
-        &state.runtime.master_key.key,
         SecretOwnerType::Tunnel,
         &ws.id,
         CF_API_TOKEN_SECRET_NAME,
-    )
-    .ok()
-    .flatten()
-    .and_then(|b| std::str::from_utf8(&b).ok().map(str::to_string))
+        "workspace Cloudflare API token override",
+    )?
     .filter(|s| !s.trim().is_empty());
 
-    let global_tok = secrets::get_secret(
+    let global_tok = read_optional_secret_utf8(
+        state,
         db.conn(),
-        &state.runtime.master_key.key,
         SecretOwnerType::Tunnel,
         CF_GLOBAL_SECRET_OWNER_ID,
         CF_API_TOKEN_SECRET_NAME,
-    )
-    .ok()
-    .flatten()
-    .and_then(|b| std::str::from_utf8(&b).ok().map(str::to_string))
+        "global Cloudflare API token",
+    )?
     .filter(|s| !s.trim().is_empty());
 
     let has_override_api_token = override_tok.is_some();
@@ -550,20 +601,15 @@ pub(super) fn resolve_proxy_context(
 
     let hostname = cfg.composed_hostname().or(stored_hostname);
 
-    let token_extracted = secrets::get_secret(
+    let token_extracted = read_optional_secret_utf8(
+        state,
         db.conn(),
-        &state.runtime.master_key.key,
         SecretOwnerType::ProxyInstance,
         &px.id,
         SECRET_TUNNEL_TOKEN,
-    )
-    .ok()
-    .flatten()
-    .and_then(|bytes| {
-        std::str::from_utf8(&bytes)
-            .ok()
-            .and_then(extract_ids_from_tunnel_token)
-    });
+        "proxy tunnel token",
+    )?
+    .and_then(|s| extract_ids_from_tunnel_token(&s));
 
     let global_cf = tunnels::get_cf_global_settings(db.conn()).map_err(map_storage_err)?;
 
@@ -589,28 +635,24 @@ pub(super) fn resolve_proxy_context(
         (None, "missing")
     };
 
-    let override_tok = secrets::get_secret(
+    let override_tok = read_optional_secret_utf8(
+        state,
         db.conn(),
-        &state.runtime.master_key.key,
         SecretOwnerType::ProxyInstance,
         &px.id,
         CF_API_TOKEN_SECRET_NAME,
-    )
-    .ok()
-    .flatten()
-    .and_then(|b| std::str::from_utf8(&b).ok().map(str::to_string))
+        "proxy Cloudflare API token override",
+    )?
     .filter(|s| !s.trim().is_empty());
 
-    let global_tok = secrets::get_secret(
+    let global_tok = read_optional_secret_utf8(
+        state,
         db.conn(),
-        &state.runtime.master_key.key,
         SecretOwnerType::Tunnel,
         CF_GLOBAL_SECRET_OWNER_ID,
         CF_API_TOKEN_SECRET_NAME,
-    )
-    .ok()
-    .flatten()
-    .and_then(|b| std::str::from_utf8(&b).ok().map(str::to_string))
+        "global Cloudflare API token",
+    )?
     .filter(|s| !s.trim().is_empty());
 
     let has_override_api_token = override_tok.is_some();

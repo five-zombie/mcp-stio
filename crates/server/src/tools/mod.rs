@@ -914,12 +914,25 @@ impl ToolRuntime {
         };
         let proj_dir = {
             let conn = mcp_studio_core::lock(&self.db);
-            mcp_studio_storage::workspaces::get(conn.conn(), workspace_id)
-                .ok()
-                .flatten()
-                .map(|w| w.project_dir)
-                .filter(|p| !p.trim().is_empty())
-                .map(PathBuf::from)
+            match mcp_studio_storage::workspaces::get(conn.conn(), workspace_id) {
+                Ok(opt) => opt
+                    .map(|w| w.project_dir)
+                    .filter(|p| !p.trim().is_empty())
+                    .map(PathBuf::from),
+                Err(e) => {
+                    self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                    eprintln!(
+                        "{}",
+                        json!({
+                            "level": "warn",
+                            "msg": "failed to load workspace project_dir for memory claim estimate",
+                            "workspace_id": workspace_id,
+                            "error": e.to_string(),
+                        })
+                    );
+                    None
+                }
+            }
         };
         let Some(dir) = proj_dir else {
             return MIN_FILE_CLAIM_BYTES;
@@ -1285,21 +1298,40 @@ impl ToolRuntime {
     }
 
     /// Read the active Git branch name from `<project_dir>/.git/HEAD` if available.
-    pub fn workspace_git_branch(&self, workspace_id: &str) -> Option<String> {
-        let project_dir = {
+    pub fn workspace_git_branch(&self, workspace_id: &str) -> Result<Option<String>, ToolFailure> {
+        let Some(project_dir) = ({
             let db = mcp_studio_core::lock(&self.db);
-            workspace_project_dir(db.conn(), workspace_id)?
+            workspace_project_dir(db.conn(), workspace_id).inspect_err(|_| {
+                self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+            })?
+        }) else {
+            return Ok(None);
         };
-        let head = std::fs::read_to_string(project_dir.join(".git/HEAD")).ok()?;
+        let head = match std::fs::read_to_string(project_dir.join(".git/HEAD")) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                eprintln!(
+                    "{}",
+                    json!({
+                        "level": "warn",
+                        "msg": "failed to read .git/HEAD for workspace branch lookup",
+                        "workspace_id": workspace_id,
+                        "error": e.to_string(),
+                    })
+                );
+                return Ok(None);
+            }
+        };
         let trimmed = head.trim();
         if let Some(ref_path) = trimmed.strip_prefix("ref:") {
             let r = ref_path.trim();
-            return Some(r.strip_prefix("refs/heads/").unwrap_or(r).to_string());
+            return Ok(Some(r.strip_prefix("refs/heads/").unwrap_or(r).to_string()));
         }
         if !trimmed.is_empty() {
-            return Some(trimmed.chars().take(12).collect());
+            return Ok(Some(trimmed.chars().take(12).collect()));
         }
-        None
+        Ok(None)
     }
 
     #[cfg(test)]
@@ -2139,7 +2171,9 @@ impl ToolRuntime {
                     other => ToolFailure::new("invalid_params", other.to_string()),
                 })?;
 
-                let ws_kdir = workspace_knowledge_dir(conn, workspace_id);
+                let ws_kdir = workspace_knowledge_dir(conn, workspace_id).inspect_err(|_| {
+                    self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                })?;
                 for target in &targets {
                     if crate::virtual_editor::is_knowledges_path_in(&target.path, &ws_kdir) {
                         return Err(ToolFailure::new(
@@ -2203,9 +2237,11 @@ impl ToolRuntime {
                     }
                 }
 
-                let ws_info = mcp_studio_storage::workspaces::get(conn, workspace_id)
-                    .ok()
-                    .flatten();
+                let ws_info =
+                    mcp_studio_storage::workspaces::get(conn, workspace_id).map_err(|e| {
+                        self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                        ToolFailure::new("db_error", format!("failed to load workspace: {e}"))
+                    })?;
                 let proj_dir = ws_info
                     .as_ref()
                     .map(|w| w.project_dir.clone())
@@ -2485,8 +2521,15 @@ impl ToolRuntime {
                 // Planning-first gate (D22 / T-9.2): when another agent already holds an active
                 // ticket in this workspace (parallel multi-agent claim), require `.knowledges`
                 // planning artifacts on disk if the workspace has a project_dir.
-                if let Some(ref dir) = workspace_project_dir(conn, workspace_id) {
-                    let ws_kdir = workspace_knowledge_dir(conn, workspace_id);
+                if let Some(ref dir) =
+                    workspace_project_dir(conn, workspace_id).inspect_err(|_| {
+                        self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                    })?
+                {
+                    let ws_kdir =
+                        workspace_knowledge_dir(conn, workspace_id).inspect_err(|_| {
+                            self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                        })?;
                     let other_active = repo::list_tickets(conn, workspace_id, None)
                         .unwrap_or_default()
                         .into_iter()
@@ -2611,7 +2654,9 @@ impl ToolRuntime {
                     other => ToolFailure::new("invalid_params", other.to_string()),
                 })?;
 
-                let req_kdir = workspace_knowledge_dir(conn, workspace_id);
+                let req_kdir = workspace_knowledge_dir(conn, workspace_id).inspect_err(|_| {
+                    self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                })?;
                 for target in &targets {
                     if crate::virtual_editor::is_knowledges_path_in(&target.path, &req_kdir) {
                         return Err(ToolFailure::new(
@@ -2659,9 +2704,11 @@ impl ToolRuntime {
                     }
                 }
 
-                let ws_info = mcp_studio_storage::workspaces::get(conn, workspace_id)
-                    .ok()
-                    .flatten();
+                let ws_info =
+                    mcp_studio_storage::workspaces::get(conn, workspace_id).map_err(|e| {
+                        self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                        ToolFailure::new("db_error", format!("failed to load workspace: {e}"))
+                    })?;
                 let proj_dir = ws_info
                     .as_ref()
                     .map(|w| w.project_dir.clone())
@@ -2783,9 +2830,11 @@ impl ToolRuntime {
                     .get("open_to_others")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                let ws_info = mcp_studio_storage::workspaces::get(conn, workspace_id)
-                    .ok()
-                    .flatten();
+                let ws_info =
+                    mcp_studio_storage::workspaces::get(conn, workspace_id).map_err(|e| {
+                        self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                        ToolFailure::new("db_error", format!("failed to load workspace: {e}"))
+                    })?;
                 let proj_dir = ws_info
                     .as_ref()
                     .map(|w| w.project_dir.clone())
@@ -5250,8 +5299,12 @@ impl ToolRuntime {
             let t = repo::get_ticket(conn.conn(), workspace_id, tid)
                 .map_err(fail)?
                 .ok_or_else(|| ToolFailure::new("not_found", "ticket not found"))?;
-            let dir = workspace_project_dir(conn.conn(), workspace_id);
-            let kdir = workspace_knowledge_dir(conn.conn(), workspace_id);
+            let dir = workspace_project_dir(conn.conn(), workspace_id).inspect_err(|_| {
+                self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+            })?;
+            let kdir = workspace_knowledge_dir(conn.conn(), workspace_id).inspect_err(|_| {
+                self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+            })?;
             (t, dir, kdir)
         };
 
@@ -5311,21 +5364,39 @@ impl ToolRuntime {
     }
 }
 
-fn workspace_project_dir(conn: &rusqlite::Connection, workspace_id: &str) -> Option<PathBuf> {
+fn workspace_project_dir(
+    conn: &rusqlite::Connection,
+    workspace_id: &str,
+) -> Result<Option<PathBuf>, ToolFailure> {
     mcp_studio_storage::workspaces::get(conn, workspace_id)
-        .ok()
-        .flatten()
-        .map(|w| w.project_dir)
-        .filter(|p| !p.trim().is_empty())
-        .map(PathBuf::from)
+        .map(|opt| {
+            opt.map(|w| w.project_dir)
+                .filter(|p| !p.trim().is_empty())
+                .map(PathBuf::from)
+        })
+        .map_err(|e| {
+            ToolFailure::new(
+                "db_error",
+                format!("failed to load workspace project_dir: {e}"),
+            )
+        })
 }
 
-fn workspace_knowledge_dir(conn: &rusqlite::Connection, workspace_id: &str) -> String {
+fn workspace_knowledge_dir(
+    conn: &rusqlite::Connection,
+    workspace_id: &str,
+) -> Result<String, ToolFailure> {
     mcp_studio_storage::workspaces::get(conn, workspace_id)
-        .ok()
-        .flatten()
-        .map(|w| crate::knowledges::effective_knowledge_dir(&w.knowledge_dir))
-        .unwrap_or_else(|| crate::knowledges::KNOWLEDGES_DIR.to_string())
+        .map(|opt| {
+            opt.map(|w| crate::knowledges::effective_knowledge_dir(&w.knowledge_dir))
+                .unwrap_or_else(|| crate::knowledges::KNOWLEDGES_DIR.to_string())
+        })
+        .map_err(|e| {
+            ToolFailure::new(
+                "db_error",
+                format!("failed to load workspace knowledge_dir: {e}"),
+            )
+        })
 }
 
 fn resolve_effective_file_targets(ticket: &repo::Ticket, args: &Value) -> Vec<domain::FileTarget> {
@@ -5617,9 +5688,41 @@ pub fn pending_notices_for_workspace_with_session(
     // Server-side audit cadence piggyback notice (F23 / D41).
     let (proj_dir_opt, knowledge_dir, changes_since_audit, deferral) = {
         let conn = mcp_studio_core::lock(&rt.db);
+        let pdir = match workspace_project_dir(conn.conn(), workspace_id) {
+            Ok(d) => d,
+            Err(e) => {
+                rt.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                eprintln!(
+                    "{}",
+                    json!({
+                        "level": "warn",
+                        "msg": "failed to load workspace project_dir for audit_due notice",
+                        "workspace_id": workspace_id,
+                        "error": e.message,
+                    })
+                );
+                None
+            }
+        };
+        let kdir = match workspace_knowledge_dir(conn.conn(), workspace_id) {
+            Ok(k) => k,
+            Err(e) => {
+                rt.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                eprintln!(
+                    "{}",
+                    json!({
+                        "level": "warn",
+                        "msg": "failed to load workspace knowledge_dir for audit_due notice",
+                        "workspace_id": workspace_id,
+                        "error": e.message,
+                    })
+                );
+                crate::knowledges::KNOWLEDGES_DIR.to_string()
+            }
+        };
         (
-            workspace_project_dir(conn.conn(), workspace_id),
-            workspace_knowledge_dir(conn.conn(), workspace_id),
+            pdir,
+            kdir,
             mcp_studio_storage::profile::get_workspace_audit_changes(conn.conn(), workspace_id)
                 .unwrap_or(0),
             mcp_studio_storage::profile::get_workspace_audit_deferral(conn.conn(), workspace_id)

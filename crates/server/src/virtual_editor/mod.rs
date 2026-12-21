@@ -1624,8 +1624,7 @@ impl VirtualEditorManager {
         let mut planned: Vec<BlockEdit> = Vec::with_capacity(matches.len());
         for m in &matches {
             let enclosing = enclosing_symbol_in(&current_str, m.start_byte, lang)
-                .ok()
-                .flatten()
+                .map_err(|e| format!("failed to resolve enclosing symbol on '{rel_path}': {e}"))?
                 .map(|s| s.name);
             if !whole_file {
                 let Some(ref sym_name) = enclosing else {

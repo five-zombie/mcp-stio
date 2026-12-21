@@ -273,13 +273,27 @@ fn map_dispute_err_to_api(e: DisputeError) -> ApiError {
     }
 }
 
-fn operator_actor_id(state: &SharedState, user_id: i64) -> String {
+fn operator_actor_id(state: &SharedState, user_id: i64) -> Result<String, ApiError> {
     let conn = mcp_studio_core::lock(&state.runtime.db);
-    mcp_studio_storage::accounts::get_user(conn.conn())
-        .ok()
-        .flatten()
+    let user = mcp_studio_storage::accounts::get_user(conn.conn()).map_err(|e| {
+        state
+            .runtime
+            .metrics
+            .persist_errors
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        state.control.logger.warn(
+            "failed to resolve operator actor id",
+            &[crate::logging::field("error", &e.to_string())],
+        );
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "db_error",
+            "database error",
+        )
+    })?;
+    Ok(user
         .map(|u| u.username)
-        .unwrap_or_else(|| format!("user:{user_id}"))
+        .unwrap_or_else(|| format!("user:{user_id}")))
 }
 
 /// `GET /api/v1/workspaces/{id}/disputes` — list disputes with votes, tally, and catch-up events (`R5`).
@@ -488,7 +502,7 @@ pub async fn dispute_resolve(
     let (_, auth) = session_from(&state, &headers, now)?;
     require_csrf(&headers, &auth)?;
     let ws_id = ensure_workspace(&state, &id)?;
-    let actor = operator_actor_id(&state, auth.user_id);
+    let actor = operator_actor_id(&state, auth.user_id)?;
 
     let requested = match body
         .resolution
@@ -543,7 +557,7 @@ pub async fn dispute_escalate(
     let (_, auth) = session_from(&state, &headers, now)?;
     require_csrf(&headers, &auth)?;
     let ws_id = ensure_workspace(&state, &id)?;
-    let actor = operator_actor_id(&state, auth.user_id);
+    let actor = operator_actor_id(&state, auth.user_id)?;
     let reason = body
         .reason
         .as_deref()

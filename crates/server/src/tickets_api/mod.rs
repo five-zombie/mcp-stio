@@ -23,6 +23,32 @@ use mcp_studio_storage::workspaces;
 #[cfg(test)]
 mod tests;
 
+fn resolve_actor_username(
+    state: &SharedState,
+    conn: &rusqlite::Connection,
+    user_id: i64,
+) -> Result<String, ApiError> {
+    let user = mcp_studio_storage::accounts::get_user(conn).map_err(|e| {
+        state
+            .runtime
+            .metrics
+            .persist_errors
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        state.control.logger.warn(
+            "failed to resolve operator username",
+            &[crate::logging::field("error", &e.to_string())],
+        );
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "db_error",
+            "database error",
+        )
+    })?;
+    Ok(user
+        .map(|u| u.username)
+        .unwrap_or_else(|| format!("user:{user_id}")))
+}
+
 #[derive(Deserialize, Default)]
 pub struct TicketsQuery {
     pub state: Option<String>,
@@ -897,11 +923,7 @@ pub async fn ticket_add_note(
 
     let (saved, notice_id) = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
-        let author = mcp_studio_storage::accounts::get_user(conn.conn())
-            .ok()
-            .flatten()
-            .map(|u| u.username)
-            .unwrap_or_else(|| format!("user:{}", auth.user_id));
+        let author = resolve_actor_username(&state, conn.conn(), auth.user_id)?;
         repo::add_ticket_note(
             conn.conn(),
             &ws.id,
@@ -980,11 +1002,7 @@ pub async fn ticket_delete(
                     "ticket not found",
                 )
             })?;
-        let uname = mcp_studio_storage::accounts::get_user(conn.conn())
-            .ok()
-            .flatten()
-            .map(|u| u.username)
-            .unwrap_or_else(|| format!("user:{}", auth.user_id));
+        let uname = resolve_actor_username(&state, conn.conn(), auth.user_id)?;
         (t, uname)
     };
 
@@ -1156,11 +1174,7 @@ pub async fn ticket_approve_request(
 
     let ticket = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
-        let username = mcp_studio_storage::accounts::get_user(conn.conn())
-            .ok()
-            .flatten()
-            .map(|u| u.username)
-            .unwrap_or_else(|| format!("user:{}", auth.user_id));
+        let username = resolve_actor_username(&state, conn.conn(), auth.user_id)?;
         repo::approve_ticket_request(
             conn.conn(),
             &ws.id,
@@ -1245,11 +1259,7 @@ pub async fn ticket_reject_request(
 
     let ticket = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
-        let username = mcp_studio_storage::accounts::get_user(conn.conn())
-            .ok()
-            .flatten()
-            .map(|u| u.username)
-            .unwrap_or_else(|| format!("user:{}", auth.user_id));
+        let username = resolve_actor_username(&state, conn.conn(), auth.user_id)?;
         repo::reject_ticket_request(
             conn.conn(),
             &ws.id,
@@ -1316,11 +1326,7 @@ pub async fn ticket_release_ownership(
 
     let ticket = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
-        let username = mcp_studio_storage::accounts::get_user(conn.conn())
-            .ok()
-            .flatten()
-            .map(|u| u.username)
-            .unwrap_or_else(|| format!("user:{}", auth.user_id));
+        let username = resolve_actor_username(&state, conn.conn(), auth.user_id)?;
         repo::release_ticket_ownership(
             conn.conn(),
             &ws.id,
@@ -1387,11 +1393,7 @@ pub async fn ticket_review_request(
 
     let ticket = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
-        let username = mcp_studio_storage::accounts::get_user(conn.conn())
-            .ok()
-            .flatten()
-            .map(|u| u.username)
-            .unwrap_or_else(|| format!("user:{}", auth.user_id));
+        let username = resolve_actor_username(&state, conn.conn(), auth.user_id)?;
         let res = if body.resume {
             repo::resume_ticket_request_from_review(
                 conn.conn(),
@@ -1472,11 +1474,7 @@ pub async fn ticket_extend_claim(
 
     let ticket = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
-        let username = mcp_studio_storage::accounts::get_user(conn.conn())
-            .ok()
-            .flatten()
-            .map(|u| u.username)
-            .unwrap_or_else(|| format!("user:{}", auth.user_id));
+        let username = resolve_actor_username(&state, conn.conn(), auth.user_id)?;
         repo::extend_ticket_claim(
             conn.conn(),
             &ws.id,
@@ -1551,11 +1549,7 @@ pub async fn ticket_set_priority(
 
     let ticket = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
-        let username = mcp_studio_storage::accounts::get_user(conn.conn())
-            .ok()
-            .flatten()
-            .map(|u| u.username)
-            .unwrap_or_else(|| format!("user:{}", auth.user_id));
+        let username = resolve_actor_username(&state, conn.conn(), auth.user_id)?;
         repo::set_ticket_priority_session(
             conn.conn(),
             &ws.id,
@@ -1689,11 +1683,7 @@ pub async fn ticket_override_verification(
             })
             .collect();
 
-        let uname = mcp_studio_storage::accounts::get_user(conn.conn())
-            .ok()
-            .flatten()
-            .map(|u| u.username)
-            .unwrap_or_else(|| format!("user:{}", auth.user_id));
+        let uname = resolve_actor_username(&state, conn.conn(), auth.user_id)?;
 
         repo::audit(
             conn.conn(),
@@ -1972,11 +1962,7 @@ pub async fn workspace_session_rename_alias(
 
     let updated = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
-        let username = mcp_studio_storage::accounts::get_user(conn.conn())
-            .ok()
-            .flatten()
-            .map(|u| u.username)
-            .unwrap_or_else(|| format!("user:{}", auth.user_id));
+        let username = resolve_actor_username(&state, conn.conn(), auth.user_id)?;
         mcp_studio_storage::mcp_sessions::set_alias(
             conn.conn(),
             &ws.id,
@@ -2034,11 +2020,7 @@ pub async fn workspace_session_set_lsp_exec_delegate(
 
     let updated = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
-        let username = mcp_studio_storage::accounts::get_user(conn.conn())
-            .ok()
-            .flatten()
-            .map(|u| u.username)
-            .unwrap_or_else(|| format!("user:{}", auth.user_id));
+        let username = resolve_actor_username(&state, conn.conn(), auth.user_id)?;
         mcp_studio_storage::mcp_sessions::set_lsp_exec_delegate(
             conn.conn(),
             &ws.id,
@@ -2110,11 +2092,7 @@ pub async fn workspace_session_reset_breaker(
 
     {
         let conn = mcp_studio_core::lock(&state.runtime.db);
-        let username = mcp_studio_storage::accounts::get_user(conn.conn())
-            .ok()
-            .flatten()
-            .map(|u| u.username)
-            .unwrap_or_else(|| format!("user:{}", auth.user_id));
+        let username = resolve_actor_username(&state, conn.conn(), auth.user_id)?;
         let meta = json!({
             "workspace_id": ws.id,
             "session_id": session_id,
@@ -2188,11 +2166,7 @@ pub async fn workspace_session_set_knowledge_write_delegate(
 
     let updated = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
-        let username = mcp_studio_storage::accounts::get_user(conn.conn())
-            .ok()
-            .flatten()
-            .map(|u| u.username)
-            .unwrap_or_else(|| format!("user:{}", auth.user_id));
+        let username = resolve_actor_username(&state, conn.conn(), auth.user_id)?;
         mcp_studio_storage::mcp_sessions::set_knowledge_write_delegate(
             conn.conn(),
             &ws.id,
@@ -2266,11 +2240,7 @@ pub async fn workspace_session_set_ticket_create_delegate(
 
     let updated = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
-        let username = mcp_studio_storage::accounts::get_user(conn.conn())
-            .ok()
-            .flatten()
-            .map(|u| u.username)
-            .unwrap_or_else(|| format!("user:{}", auth.user_id));
+        let username = resolve_actor_username(&state, conn.conn(), auth.user_id)?;
         mcp_studio_storage::mcp_sessions::set_ticket_create_delegate(
             conn.conn(),
             &ws.id,
@@ -2493,11 +2463,7 @@ pub async fn plan_approve(
 
     let (updated, prog) = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
-        let username = mcp_studio_storage::accounts::get_user(conn.conn())
-            .ok()
-            .flatten()
-            .map(|u| u.username)
-            .unwrap_or_else(|| format!("user:{}", auth.user_id));
+        let username = resolve_actor_username(&state, conn.conn(), auth.user_id)?;
         let p =
             mcp_studio_storage::plans::approve_plan(conn.conn(), &ws.id, &plan_id, &username, now)
                 .map_err(|e| match e {
@@ -2553,11 +2519,7 @@ pub async fn plan_reject(
 
     let (updated, prog) = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
-        let username = mcp_studio_storage::accounts::get_user(conn.conn())
-            .ok()
-            .flatten()
-            .map(|u| u.username)
-            .unwrap_or_else(|| format!("user:{}", auth.user_id));
+        let username = resolve_actor_username(&state, conn.conn(), auth.user_id)?;
         let p = mcp_studio_storage::plans::reject_plan(
             conn.conn(),
             &ws.id,

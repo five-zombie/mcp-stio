@@ -230,14 +230,25 @@ impl ToolRuntime {
                 let tid = row.map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
                 blocked_by_dep.insert(tid);
             }
-            let sess_rec = session_id.and_then(|sid| {
-                mcp_studio_storage::mcp_sessions::get_session(conn.conn(), workspace_id, sid)
-                    .ok()
-                    .flatten()
-            });
-            let user_profile = mcp_studio_storage::profile::get_user_profile(conn.conn())
-                .ok()
-                .flatten();
+            let sess_rec = match session_id {
+                Some(sid) => {
+                    mcp_studio_storage::mcp_sessions::get_session(conn.conn(), workspace_id, sid)
+                        .map_err(|e| {
+                            self.metrics
+                                .persist_errors
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            ToolFailure::new("db_error", format!("failed to load session: {e}"))
+                        })?
+                }
+                None => None,
+            };
+            let user_profile =
+                mcp_studio_storage::profile::get_user_profile(conn.conn()).map_err(|e| {
+                    self.metrics
+                        .persist_errors
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    ToolFailure::new("db_error", format!("failed to load user profile: {e}"))
+                })?;
             let changes_since_audit =
                 mcp_studio_storage::profile::get_workspace_audit_changes(conn.conn(), workspace_id)
                     .unwrap_or(0);
@@ -294,8 +305,12 @@ impl ToolRuntime {
                         None,
                         check_now,
                     )
-                    .ok()
-                    .flatten();
+                    .map_err(|e| {
+                        self.metrics
+                            .persist_errors
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        ToolFailure::new("db_error", format!("failed to evaluate probe gate: {e}"))
+                    })?;
                     if let Some(status) = ps {
                         probe_statuses.insert(t.id.clone(), status);
                     }
@@ -368,11 +383,20 @@ impl ToolRuntime {
             .as_deref()
             .map(|d| crate::knowledges::inspect_knowledge_tiers_in(d, &knowledge_dir));
         let tier1_ready = tier_report.as_ref().is_some_and(|r| r.tier1_ready);
-        let project_profile = proj_dir.as_deref().and_then(|d| {
-            crate::knowledges::read_project_profile_in(d, &knowledge_dir)
-                .ok()
-                .flatten()
-        });
+        let project_profile = match proj_dir.as_deref() {
+            Some(d) => {
+                crate::knowledges::read_project_profile_in(d, &knowledge_dir).map_err(|e| {
+                    self.metrics
+                        .persist_errors
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    ToolFailure::new(
+                        "profile_error",
+                        format!("failed to read project profile: {e}"),
+                    )
+                })?
+            }
+            None => None,
+        };
         let user_profile_ready = user_profile.is_some();
         let project_profile_ready = project_profile.is_some();
         let is_brownfield = proj_dir

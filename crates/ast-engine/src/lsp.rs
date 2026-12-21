@@ -576,10 +576,15 @@ impl SymbolSource for LspSidecarSource {
 
     fn find_definition(&self, source: &str, name: &str) -> Result<Option<Symbol>, AstError> {
         let doc_uri = self.document_uri();
-        let pos = definition_name_range_in(source, name, self.lang)
-            .ok()
-            .flatten()
-            .map(|r| r.start);
+        let pos = match definition_name_range_in(source, name, self.lang) {
+            Ok(opt) => opt.map(|r| r.start),
+            Err(e) => {
+                eprintln!(
+                    "mcp-studio-ast-engine: definition_name_range_in failed for '{name}', falling back to documentSymbol: {e}"
+                );
+                None
+            }
+        };
 
         // First query `textDocument/definition` when we have a position and the server advertises it.
         if let Some(pos) = pos {

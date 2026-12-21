@@ -219,7 +219,11 @@ impl ToolRuntime {
         if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
             let ws_kdir = {
                 let conn = mcp_studio_core::lock(&self.db);
-                super::workspace_knowledge_dir(conn.conn(), workspace_id)
+                super::workspace_knowledge_dir(conn.conn(), workspace_id).inspect_err(|_| {
+                    self.metrics
+                        .persist_errors
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                })?
             };
             if crate::virtual_editor::is_knowledges_path_in(rel_path, &ws_kdir) {
                 let clean_rel = rel_path.trim().trim_start_matches("./");

@@ -505,16 +505,45 @@ impl ProxyHubSupervisor {
                 .ok_or_else(|| {
                     ProxyHubActionError::new("tunnel_unavailable", "proxy tunnel is not configured")
                 })?;
-            let tok = secrets::get_secret(
+            let tok = match secrets::get_secret(
                 db.conn(),
                 &state.runtime.master_key.key,
                 SecretOwnerType::ProxyInstance,
                 proxy_id,
                 SECRET_TUNNEL_TOKEN,
-            )
-            .ok()
-            .flatten()
-            .and_then(|z| String::from_utf8(z.to_vec()).ok());
+            ) {
+                Ok(Some(z)) => Some(String::from_utf8(z.to_vec()).map_err(|_| {
+                    state
+                        .runtime
+                        .metrics
+                        .persist_errors
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    state.control.logger.warn(
+                        "stored proxy tunnel token is not valid UTF-8",
+                        &[field("proxy_id", proxy_id)],
+                    );
+                    ProxyHubActionError::new(
+                        "secret_error",
+                        "stored proxy tunnel token is not valid UTF-8",
+                    )
+                })?),
+                Ok(None) => None,
+                Err(e) => {
+                    state
+                        .runtime
+                        .metrics
+                        .persist_errors
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    state.control.logger.warn(
+                        "failed to read proxy tunnel token",
+                        &[field("proxy_id", proxy_id), field("error", &e.to_string())],
+                    );
+                    return Err(ProxyHubActionError::new(
+                        "secret_error",
+                        format!("failed to read proxy tunnel token: {e}"),
+                    ));
+                }
+            };
             (px, tun, tok)
         };
 
@@ -902,27 +931,37 @@ fn evaluate_proxy_cors(
     px: &ProxyInstance,
     headers: &HeaderMap,
     is_preflight: bool,
-) -> mcp_studio_core::cors::CorsDecision {
+) -> Result<mcp_studio_core::cors::CorsDecision, String> {
     let origin = headers.get("origin").and_then(|v| v.to_str().ok());
     let cors_cfg = mcp_studio_core::cors::CorsConfig::from_json(&px.cors_json);
     let public_urls: Vec<String> = {
         let db = mcp_studio_core::lock(&state.runtime.db);
         repo::get_tunnel(db.conn(), &px.id)
-            .ok()
-            .flatten()
+            .map_err(|e| {
+                state
+                    .runtime
+                    .metrics
+                    .persist_errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                state.control.logger.warn(
+                    "failed to load proxy tunnel config for CORS",
+                    &[field("proxy_id", &px.id), field("error", &e.to_string())],
+                );
+                format!("failed to load proxy tunnel config for CORS: {e}")
+            })?
             .filter(|t| t.provider != "none")
             .and_then(|t| t.hostname)
             .filter(|h| !h.is_empty())
             .map(|h| vec![format!("https://{h}")])
             .unwrap_or_default()
     };
-    mcp_studio_core::cors::evaluate_cors_with_public_urls(
+    Ok(mcp_studio_core::cors::evaluate_cors_with_public_urls(
         &cors_cfg,
         origin,
         &public_urls,
         &[],
         is_preflight,
-    )
+    ))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1708,7 +1747,19 @@ async fn handle_proxy_request(
 
     // 1. CORS preflight (no auth required)
     if method == Method::OPTIONS {
-        let decision = evaluate_proxy_cors(&state, &px, &req_headers, true);
+        let decision = match evaluate_proxy_cors(&state, &px, &req_headers, true) {
+            Ok(d) => d,
+            Err(_) => {
+                let resp = (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({
+                        "error": { "code": "db_error", "message": "failed to evaluate proxy CORS policy" }
+                    })),
+                )
+                    .into_response();
+                return apply_cors_headers(resp, &[("Vary".into(), "Origin".into())]);
+            }
+        };
         let status = if decision.allowed {
             StatusCode::NO_CONTENT
         } else {
@@ -1722,7 +1773,19 @@ async fn handle_proxy_request(
     }
 
     // 2. CORS check on browser requests with Origin header
-    let cors_decision = evaluate_proxy_cors(&state, &px, &req_headers, false);
+    let cors_decision = match evaluate_proxy_cors(&state, &px, &req_headers, false) {
+        Ok(d) => d,
+        Err(_) => {
+            let resp = (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "error": { "code": "db_error", "message": "failed to evaluate proxy CORS policy" }
+                })),
+            )
+                .into_response();
+            return apply_cors_headers(resp, &[("Vary".into(), "Origin".into())]);
+        }
+    };
     if req_headers.contains_key("origin") && !cors_decision.allowed {
         let resp = (
             StatusCode::FORBIDDEN,

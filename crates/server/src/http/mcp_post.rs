@@ -222,7 +222,27 @@ pub(super) async fn mcp_post_for(
                     .map(str::to_string)
             });
         let negotiated = mcp::negotiate_protocol_version(requested_protocol.as_deref());
-        let (name, title, ver, instr) = workspace_identity(&state.runtime, &principal.workspace_id);
+        let (name, title, ver, instr) =
+            match workspace_identity(&state.runtime, &principal.workspace_id) {
+                Ok(id_tuple) => id_tuple,
+                Err(detail) => {
+                    log_mcp_route(
+                        &state,
+                        &workspace_id,
+                        "POST",
+                        "/mcp",
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &format!("workspace_identity_error: {detail}"),
+                    );
+                    return apply_response_headers(
+                        db_error_rpc_response(
+                            parsed.req_id.as_ref(),
+                            "failed to load workspace identity",
+                        ),
+                        &response_headers,
+                    );
+                }
+            };
         let pinned_single_sid = if principal.single_session {
             match resolve_and_maintain_single_session(
                 &state,
@@ -549,7 +569,26 @@ pub(super) async fn mcp_post_for(
                 );
             };
             if uri == "mcp-studio://profile/active" {
-                let res = build_active_profile_resource(&state.runtime, &workspace_id);
+                let res = match build_active_profile_resource(&state.runtime, &workspace_id) {
+                    Ok(v) => v,
+                    Err(detail) => {
+                        log_mcp_route(
+                            &state,
+                            &workspace_id,
+                            "POST",
+                            "/mcp",
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            &format!("profile_resource_error: {detail}"),
+                        );
+                        return apply_response_headers(
+                            db_error_rpc_response(
+                                parsed.req_id.as_ref(),
+                                "failed to load active profile resource",
+                            ),
+                            &response_headers,
+                        );
+                    }
+                };
                 return apply_response_headers(
                     to_response(mcp::HandleResult::ok(parsed.req_id.as_ref(), res)),
                     &response_headers,
@@ -584,13 +623,51 @@ pub(super) async fn mcp_post_for(
                     let outer_args = raw_params
                         .get("arguments")
                         .unwrap_or(&serde_json::Value::Null);
+                    let prechecked_upstream = if n == tools::groups::UPSTREAM_GROUP {
+                        let candidate = outer_args
+                            .get("action")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| {
+                                !s.is_empty()
+                                    && !s.starts_with(tools::groups::GROUP_PREFIX)
+                                    && *s != "batch.exec"
+                            });
+                        match candidate {
+                            Some(action) => {
+                                match state.control.proxy.is_upstream_tool(
+                                    &state,
+                                    &principal.workspace_id,
+                                    action,
+                                ) {
+                                    Ok(v) => v,
+                                    Err(pe) => {
+                                        log_mcp_route(
+                                            &state,
+                                            &workspace_id,
+                                            "POST",
+                                            "/mcp",
+                                            StatusCode::INTERNAL_SERVER_ERROR,
+                                            &format!("upstream_lookup_error: {}", pe.message),
+                                        );
+                                        return apply_response_headers(
+                                            db_error_rpc_response(
+                                                parsed.req_id.as_ref(),
+                                                "failed to check upstream tool registry",
+                                            ),
+                                            &response_headers,
+                                        );
+                                    }
+                                }
+                            }
+                            None => false,
+                        }
+                    } else {
+                        false
+                    };
                     let resolved =
-                        match tools::groups::resolve_group_invocation(n, outer_args, |action| {
-                            state.control.proxy.is_upstream_tool(
-                                &state,
-                                &principal.workspace_id,
-                                action,
-                            )
+                        match tools::groups::resolve_group_invocation(n, outer_args, |_| {
+                            prechecked_upstream
                         }) {
                             Ok(inv) => inv,
                             Err(msg) => {
@@ -803,22 +880,60 @@ pub(super) async fn mcp_post_for(
             }
 
             // Scope + tool allowlist/denylist are checked BEFORE queue / proxy.
-            let is_upstream = called_name.as_deref().is_some_and(|n| {
-                state
-                    .control
-                    .proxy
-                    .is_upstream_tool(&state, &principal.workspace_id, n)
-            });
+            let is_upstream =
+                match called_name.as_deref() {
+                    Some(n) => match state.control.proxy.is_upstream_tool(
+                        &state,
+                        &principal.workspace_id,
+                        n,
+                    ) {
+                        Ok(v) => v,
+                        Err(pe) => {
+                            log_mcp_route(
+                                &state,
+                                &workspace_id,
+                                "POST",
+                                "/mcp",
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                &format!("upstream_lookup_error: {}", pe.message),
+                            );
+                            return apply_response_headers(
+                                db_error_rpc_response(
+                                    parsed.req_id.as_ref(),
+                                    "failed to check upstream tool registry",
+                                ),
+                                &response_headers,
+                            );
+                        }
+                    },
+                    None => false,
+                };
             if let Some(name) = called_name.as_deref() {
                 let needed_scope = if is_upstream {
-                    if state.control.proxy.is_upstream_tool_read_only(
+                    match state.control.proxy.is_upstream_tool_read_only(
                         &state,
                         &principal.workspace_id,
                         name,
                     ) {
-                        "tools:read"
-                    } else {
-                        "proxy:write"
+                        Ok(true) => "tools:read",
+                        Ok(false) => "proxy:write",
+                        Err(pe) => {
+                            log_mcp_route(
+                                &state,
+                                &workspace_id,
+                                "POST",
+                                "/mcp",
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                &format!("upstream_readonly_error: {}", pe.message),
+                            );
+                            return apply_response_headers(
+                                db_error_rpc_response(
+                                    parsed.req_id.as_ref(),
+                                    "failed to check upstream tool metadata",
+                                ),
+                                &response_headers,
+                            );
+                        }
                     }
                 } else {
                     auth::required_scope(name)
@@ -846,8 +961,29 @@ pub(super) async fn mcp_post_for(
                 // Phase 17 (T-17.2): evaluate deterministic workspace Policy DSL before admission to queue.
                 {
                     let (arg_path, arg_branch) = extract_args_path_and_branch(effective_args);
-                    let effective_branch = arg_branch
-                        .or_else(|| state.runtime.workspace_git_branch(&principal.workspace_id));
+                    let effective_branch = match arg_branch {
+                        Some(b) => Some(b),
+                        None => match state.runtime.workspace_git_branch(&principal.workspace_id) {
+                            Ok(b) => b,
+                            Err(tf) => {
+                                log_mcp_route(
+                                    &state,
+                                    &workspace_id,
+                                    "POST",
+                                    "/mcp",
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    &format!("workspace_branch_error: {}", tf.message),
+                                );
+                                return apply_response_headers(
+                                    db_error_rpc_response(
+                                        parsed.req_id.as_ref(),
+                                        "failed to resolve workspace git branch",
+                                    ),
+                                    &response_headers,
+                                );
+                            }
+                        },
+                    };
                     let pctx = mcp_studio_core::policy::PolicyContext {
                         agent_id: Some(&effective_agent_id),
                         session_source: Some(mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID),

@@ -600,16 +600,47 @@ pub(crate) async fn auth_oauth_callback(
                     "dashboard OAuth not configured",
                 )
             })?;
-        let sec = secrets::get_secret(
+        let sec = match secrets::get_secret(
             conn.conn(),
             &state.runtime.master_key.key,
             SecretOwnerType::DashboardOauth,
             OAUTH_OWNER_ID,
             CLIENT_SECRET_NAME,
-        )
-        .ok()
-        .flatten()
-        .and_then(|z| String::from_utf8(z.to_vec()).ok());
+        ) {
+            Ok(Some(z)) => Some(String::from_utf8(z.to_vec()).map_err(|_| {
+                state
+                    .runtime
+                    .metrics
+                    .persist_errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                state.control.logger.warn(
+                    "stored dashboard OAuth client secret is not valid UTF-8",
+                    &[],
+                );
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "secret_error",
+                    "stored dashboard OAuth client secret is not valid UTF-8",
+                )
+            })?),
+            Ok(None) => None,
+            Err(e) => {
+                state
+                    .runtime
+                    .metrics
+                    .persist_errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                state.control.logger.warn(
+                    "failed to read dashboard OAuth client secret",
+                    &[crate::logging::field("error", &e.to_string())],
+                );
+                return Err(ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "secret_error",
+                    "failed to read dashboard OAuth client secret",
+                ));
+            }
+        };
         (cfg, sec)
     };
 

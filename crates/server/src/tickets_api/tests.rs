@@ -4002,3 +4002,62 @@ async fn t_debt_3_tickets_list_and_detail_propagate_subquery_db_errors() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn t_sh_11_resolve_actor_username_propagates_db_errors() {
+    use std::sync::atomic::Ordering;
+
+    let dir = std::env::temp_dir().join(format!(
+        "mcp-studio-tickets-tsh11-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("t.db");
+    let db = mcp_studio_storage::db::Db::open(&db_path).unwrap();
+    mcp_studio_storage::db::migrate(&db, &db_path, &dir.join("b"), 1).unwrap();
+    let rt = crate::tools::ToolRuntime::new(db, 60_000);
+    let cfg = crate::config::Config::default();
+    let logger = std::sync::Arc::new(crate::logging::Logger::new(crate::config::Level::Error));
+    let state = crate::http::build_state(&cfg, &dir.to_string_lossy(), rt, Some("tok"), logger);
+
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        assert_eq!(
+            resolve_actor_username(&state, conn.conn(), 42)
+                .ok()
+                .unwrap(),
+            "user:42"
+        );
+        mcp_studio_storage::accounts::create_user(
+            conn.conn(),
+            "operator_sh11",
+            "Operator SH11",
+            "hash",
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_actor_username(&state, conn.conn(), 1).ok().unwrap(),
+            "operator_sh11"
+        );
+        assert_eq!(
+            state.runtime.metrics.persist_errors.load(Ordering::Relaxed),
+            0
+        );
+
+        conn.conn().execute("DROP TABLE users", []).unwrap();
+        let err = resolve_actor_username(&state, conn.conn(), 1).unwrap_err();
+        assert_eq!(err.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(err.code(), "db_error");
+        assert_eq!(
+            state.runtime.metrics.persist_errors.load(Ordering::Relaxed),
+            1
+        );
+    }
+
+    std::fs::remove_dir_all(&dir).ok();
+}

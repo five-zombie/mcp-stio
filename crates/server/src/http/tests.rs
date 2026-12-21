@@ -6524,3 +6524,79 @@ async fn t_sh_4_http_policy_quota_and_delegation_gates_fail_closed_on_db_errors(
         3
     );
 }
+
+#[tokio::test]
+async fn t_sh_11_profile_resource_identity_and_upstream_gate_fail_closed() {
+    use std::sync::atomic::Ordering;
+
+    let (state, token) = bearer_state(&["tools:read"]);
+    let ws_id = auth::default_workspace().to_string();
+    let app = mcp_router(state.max_body).with_state(state.clone());
+
+    {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        db.conn().execute("DROP TABLE user_profile", []).unwrap();
+    }
+    assert!(build_active_profile_resource(&state.runtime, &ws_id).is_err());
+    assert!(workspace_identity(&state.runtime, &ws_id).is_err());
+    assert_eq!(
+        state.runtime.metrics.persist_errors.load(Ordering::Relaxed),
+        2
+    );
+
+    let init_resp = app
+        .clone()
+        .oneshot(request(Method::POST, "/mcp", Some(&token), None))
+        .await
+        .unwrap();
+    assert_eq!(init_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let init_j = json_body(init_resp).await;
+    assert_eq!(init_j["error"]["code"], -32603);
+    assert_eq!(init_j["error"]["data"]["code"], "db_error");
+
+    // Upstream registry failure returns 500 db_error on group.upstream call.
+    let (up_state, up_token) = bearer_state(&["tools:read", "proxy:write"]);
+    let sid = "00000000-0000-4000-8000-000000000011";
+    seed_test_session(&up_state, sid);
+    {
+        let db = mcp_studio_core::lock(&up_state.runtime.db);
+        db.conn()
+            .execute("DROP TABLE upstream_connections", [])
+            .unwrap();
+    }
+    let up_app = mcp_router(up_state.max_body).with_state(up_state.clone());
+    let group_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 9,
+        "method": "tools/call",
+        "params": {
+            "name": "group.upstream",
+            "arguments": { "session_id": sid, "action": "ext.ping" }
+        }
+    });
+    let up_resp = up_app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .header("host", HOST)
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {up_token}"))
+                .body(Body::from(group_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let up_j = json_body(up_resp).await;
+    assert_eq!(up_j["error"]["code"], -32603);
+    assert_eq!(up_j["error"]["data"]["code"], "db_error");
+    assert_eq!(
+        up_state
+            .runtime
+            .metrics
+            .persist_errors
+            .load(Ordering::Relaxed),
+        1
+    );
+}

@@ -1855,3 +1855,93 @@ fn t_sh_4_public_auth_flags_fail_closed_on_db_errors() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn t_sh_11_read_optional_secret_utf8_fails_closed_on_decrypt_and_utf8_errors() {
+    use std::sync::atomic::Ordering;
+
+    let dir = std::env::temp_dir().join(format!(
+        "mcp-studio-t-sh-11-cf-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("t.db");
+    let db = mcp_studio_storage::db::Db::open(&db_path).unwrap();
+    mcp_studio_storage::db::migrate(&db, &db_path, &dir.join("b"), 1).unwrap();
+    let rt = ToolRuntime::new(db, 60_000);
+    let cfg = Config::default();
+    let logger = Arc::new(Logger::new(crate::config::Level::Error));
+    let state = http::build_state(&cfg, &dir.to_string_lossy(), rt, Some("tok-1"), logger);
+
+    {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        // Absent secret returns Ok(None) without incrementing persist_errors.
+        let missing = read_optional_secret_utf8(
+            &state,
+            db.conn(),
+            SecretOwnerType::Tunnel,
+            CF_GLOBAL_SECRET_OWNER_ID,
+            CF_API_TOKEN_SECRET_NAME,
+            "global token",
+        )
+        .ok()
+        .unwrap();
+        assert!(missing.is_none());
+        assert_eq!(
+            state.runtime.metrics.persist_errors.load(Ordering::Relaxed),
+            0
+        );
+
+        // Invalid UTF-8 secret fails closed with 500 secret_error.
+        secrets::put_secret(
+            db.conn(),
+            &state.runtime.master_key.key,
+            1,
+            SecretOwnerType::Tunnel,
+            "owner-bad-utf8",
+            CF_API_TOKEN_SECRET_NAME,
+            &[0xff, 0xfe],
+            1,
+        )
+        .unwrap();
+        let utf8_err = read_optional_secret_utf8(
+            &state,
+            db.conn(),
+            SecretOwnerType::Tunnel,
+            "owner-bad-utf8",
+            CF_API_TOKEN_SECRET_NAME,
+            "bad utf8 token",
+        )
+        .unwrap_err();
+        assert_eq!(utf8_err.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(utf8_err.code(), "secret_error");
+        assert_eq!(
+            state.runtime.metrics.persist_errors.load(Ordering::Relaxed),
+            1
+        );
+
+        // Corrupt secret row (wrong ciphertext/tag) fails closed with 500 secret_error.
+        db.conn().execute("DROP TABLE secrets", []).unwrap();
+        let db_err = read_optional_secret_utf8(
+            &state,
+            db.conn(),
+            SecretOwnerType::Tunnel,
+            CF_GLOBAL_SECRET_OWNER_ID,
+            CF_API_TOKEN_SECRET_NAME,
+            "global token",
+        )
+        .unwrap_err();
+        assert_eq!(db_err.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(db_err.code(), "secret_error");
+        assert_eq!(
+            state.runtime.metrics.persist_errors.load(Ordering::Relaxed),
+            2
+        );
+    }
+
+    std::fs::remove_dir_all(&dir).ok();
+}

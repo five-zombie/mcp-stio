@@ -8218,3 +8218,90 @@ fn t_sh_9_manifest_validation_skips_cold_lsp_in_auto_mode_and_preserves_lsp_mode
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn t_sh_11_tools_profile_workflow_git_and_helpers_fail_closed() {
+    let now = 1_796_342_500_000i64;
+    let rt = runtime();
+    let ws_id = DEFAULT_WORKSPACE.to_string();
+    let dir = std::env::temp_dir().join(format!(
+        "mcp-studio-t-sh-11-tools-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sid = "tsh11-session-1";
+    {
+        let db = mcp_studio_core::lock(&rt.db);
+        mcp_studio_storage::workspaces::update(
+            db.conn(),
+            &ws_id,
+            &mcp_studio_storage::workspaces::WorkspacePatch {
+                project_dir: Some(dir.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+        mcp_studio_storage::mcp_sessions::upsert_session(
+            db.conn(),
+            &ws_id,
+            sid,
+            mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID,
+            Some("agent-sh11"),
+            "2025-06-18",
+            3_600_000,
+            now,
+        )
+        .unwrap();
+        db.conn().execute("DROP TABLE user_profile", []).unwrap();
+    }
+
+    assert_eq!(
+        rt.require_profiling_gate(&ws_id).unwrap_err().code,
+        "db_error"
+    );
+    assert_eq!(
+        rt.handle_profile_tool(&ws_id, "profile.set_user", Some(sid), &json!({}), now)
+            .unwrap_err()
+            .code,
+        "db_error"
+    );
+    assert_eq!(
+        rt.handle_workflow_status(&ws_id, Some(sid))
+            .unwrap_err()
+            .code,
+        "db_error"
+    );
+    assert_eq!(rt.metrics.persist_errors.load(Ordering::Relaxed), 3);
+
+    {
+        let db = mcp_studio_core::lock(&rt.db);
+        db.conn().execute("DROP TABLE workspaces", []).unwrap();
+        assert_eq!(
+            workspace_project_dir(db.conn(), &ws_id).unwrap_err().code,
+            "db_error"
+        );
+        assert_eq!(
+            workspace_knowledge_dir(db.conn(), &ws_id).unwrap_err().code,
+            "db_error"
+        );
+    }
+    assert_eq!(
+        rt.workspace_git_branch(&ws_id).unwrap_err().code,
+        "db_error"
+    );
+    assert_eq!(
+        rt.handle_git_tool(&ws_id, "git.status", "agent-sh11", &json!({}), now, false)
+            .unwrap_err()
+            .code,
+        "db_error"
+    );
+    let _ = rt.estimate_workspace_file_bytes(&ws_id, &json!({ "path": "src/lib.rs" }));
+    assert_eq!(rt.metrics.persist_errors.load(Ordering::Relaxed), 6);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

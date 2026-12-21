@@ -17,9 +17,13 @@ impl ToolRuntime {
     pub(super) fn require_profiling_gate(&self, workspace_id: &str) -> Result<(), ToolFailure> {
         let (proj_dir, knowledge_dir, user_profile_ready, user_profile_skipped, ws_skipped) = {
             let conn = mcp_studio_core::lock(&self.db);
-            let ws = mcp_studio_storage::workspaces::get(conn.conn(), workspace_id)
-                .ok()
-                .flatten();
+            let ws =
+                mcp_studio_storage::workspaces::get(conn.conn(), workspace_id).map_err(|e| {
+                    self.metrics
+                        .persist_errors
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    ToolFailure::new("db_error", format!("failed to load workspace: {e}"))
+                })?;
             let dir = ws
                 .as_ref()
                 .map(|w| w.project_dir.clone())
@@ -30,8 +34,12 @@ impl ToolRuntime {
                 .map(|w| crate::knowledges::effective_knowledge_dir(&w.knowledge_dir))
                 .unwrap_or_else(|| crate::knowledges::KNOWLEDGES_DIR.to_string());
             let u_ready = mcp_studio_storage::profile::get_user_profile(conn.conn())
-                .ok()
-                .flatten()
+                .map_err(|e| {
+                    self.metrics
+                        .persist_errors
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    ToolFailure::new("db_error", format!("failed to load user profile: {e}"))
+                })?
                 .is_some();
             let u_skip =
                 mcp_studio_storage::profile::is_user_profile_skipped(conn.conn()).unwrap_or(false);
@@ -49,8 +57,15 @@ impl ToolRuntime {
         let is_brownfield = crate::knowledges::is_brownfield_project_in(&dir, &knowledge_dir);
         let project_profile_ready =
             crate::knowledges::read_project_profile_in(&dir, &knowledge_dir)
-                .ok()
-                .flatten()
+                .map_err(|e| {
+                    self.metrics
+                        .persist_errors
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    ToolFailure::new(
+                        "profile_error",
+                        format!("failed to read project profile: {e}"),
+                    )
+                })?
                 .is_some();
         let user_required = !is_brownfield && !user_profile_ready && !user_profile_skipped;
         let project_required = if is_brownfield {
@@ -94,8 +109,16 @@ impl ToolRuntime {
         let (proj_dir, knowledge_dir) = {
             let conn = mcp_studio_core::lock(&self.db);
             (
-                workspace_project_dir(conn.conn(), workspace_id),
-                workspace_knowledge_dir(conn.conn(), workspace_id),
+                workspace_project_dir(conn.conn(), workspace_id).inspect_err(|_| {
+                    self.metrics
+                        .persist_errors
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                })?,
+                workspace_knowledge_dir(conn.conn(), workspace_id).inspect_err(|_| {
+                    self.metrics
+                        .persist_errors
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                })?,
             )
         };
 
@@ -148,11 +171,19 @@ impl ToolRuntime {
                 } else {
                     "greenfield"
                 };
-                let project_profile = proj_dir.as_deref().and_then(|d| {
-                    crate::knowledges::read_project_profile_in(d, &knowledge_dir)
-                        .ok()
-                        .flatten()
-                });
+                let project_profile = match proj_dir.as_deref() {
+                    Some(d) => crate::knowledges::read_project_profile_in(d, &knowledge_dir)
+                        .map_err(|e| {
+                            self.metrics
+                                .persist_errors
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            ToolFailure::new(
+                                "profile_error",
+                                format!("failed to read project profile: {e}"),
+                            )
+                        })?,
+                    None => None,
+                };
                 let audit_deferred = deferral.is_active(changes_since_audit);
                 let audit_due = mcp_studio_core::profile::is_audit_due(
                     project_profile.as_ref(),
@@ -239,8 +270,15 @@ impl ToolRuntime {
                 let mut profile = {
                     let conn = mcp_studio_core::lock(&self.db);
                     mcp_studio_storage::profile::get_user_profile(conn.conn())
-                        .ok()
-                        .flatten()
+                        .map_err(|e| {
+                            self.metrics
+                                .persist_errors
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            ToolFailure::new(
+                                "db_error",
+                                format!("failed to load user profile: {e}"),
+                            )
+                        })?
                         .unwrap_or_default()
                 };
                 if let Some(v) = args.get("role").and_then(|v| v.as_str()) {
@@ -352,8 +390,15 @@ impl ToolRuntime {
                 }
 
                 let mut profile = crate::knowledges::read_project_profile_in(&dir, &knowledge_dir)
-                    .ok()
-                    .flatten()
+                    .map_err(|e| {
+                        self.metrics
+                            .persist_errors
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        ToolFailure::new(
+                            "profile_error",
+                            format!("failed to read project profile: {e}"),
+                        )
+                    })?
                     .unwrap_or_default();
 
                 if let Some(v) = args.get("project_type").and_then(|v| v.as_str()) {

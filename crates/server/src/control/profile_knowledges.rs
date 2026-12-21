@@ -99,6 +99,24 @@ pub(super) async fn account_profile_delete(
     .into_response())
 }
 
+fn profile_lookup_err(
+    state: &SharedState,
+    code: &'static str,
+    msg: &'static str,
+    err: impl std::fmt::Display,
+) -> ApiError {
+    state
+        .runtime
+        .metrics
+        .persist_errors
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    state
+        .control
+        .logger
+        .warn(msg, &[crate::logging::field("error", &err.to_string())]);
+    ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, code, msg)
+}
+
 pub(super) async fn account_profile_put(
     State(state): State<SharedState>,
     headers: HeaderMap,
@@ -111,8 +129,7 @@ pub(super) async fn account_profile_put(
     let mut profile = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
         mcp_studio_storage::profile::get_user_profile(conn.conn())
-            .ok()
-            .flatten()
+            .map_err(|e| profile_lookup_err(&state, "db_error", "failed to load user profile", e))?
             .unwrap_or_default()
     };
     if let Some(v) = req.role {
@@ -244,9 +261,10 @@ pub(super) async fn ws_profile_get(
             .ok_or_else(|| {
                 ApiError::new(StatusCode::NOT_FOUND, "not_found", "workspace not found")
             })?;
-        let user_profile = mcp_studio_storage::profile::get_user_profile(conn.conn())
-            .ok()
-            .flatten();
+        let user_profile =
+            mcp_studio_storage::profile::get_user_profile(conn.conn()).map_err(|e| {
+                profile_lookup_err(&state, "db_error", "failed to load user profile", e)
+            })?;
         let changes =
             mcp_studio_storage::profile::get_workspace_audit_changes(conn.conn(), &id).unwrap_or(0);
         let deferral = mcp_studio_storage::profile::get_workspace_audit_deferral(conn.conn(), &id)
@@ -271,8 +289,9 @@ pub(super) async fn ws_profile_get(
             std::path::Path::new(&ws.project_dir),
             &ws.knowledge_dir,
         )
-        .ok()
-        .flatten()
+        .map_err(|e| {
+            profile_lookup_err(&state, "profile_error", "failed to read project profile", e)
+        })?
     };
     let audit_deferred = deferral.is_active(changes_since_audit);
     let audit_due = mcp_studio_core::profile::is_audit_due(
@@ -348,8 +367,9 @@ pub(super) async fn ws_profile_put(
     }
     let dir = std::path::PathBuf::from(&ws.project_dir);
     let mut profile = crate::knowledges::read_project_profile_in(&dir, &ws.knowledge_dir)
-        .ok()
-        .flatten()
+        .map_err(|e| {
+            profile_lookup_err(&state, "profile_error", "failed to read project profile", e)
+        })?
         .unwrap_or_default();
 
     let clean_vec = |v: Vec<String>| -> Vec<String> {
@@ -567,8 +587,9 @@ pub(super) async fn ws_knowledges_list(
     let tiers = crate::knowledges::inspect_knowledge_tiers_in(dir, &kdir);
     let is_brownfield = crate::knowledges::is_brownfield_project_in(dir, &kdir);
     let project_profile_ready = crate::knowledges::read_project_profile_in(dir, &kdir)
-        .ok()
-        .flatten()
+        .map_err(|e| {
+            profile_lookup_err(&state, "profile_error", "failed to read project profile", e)
+        })?
         .is_some();
     Ok(Json(json!({
         "data": {

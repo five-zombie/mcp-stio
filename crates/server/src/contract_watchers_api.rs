@@ -413,9 +413,25 @@ pub async fn contract_watchers_patch(
             now,
         )
         .map_err(map_cw_err)?;
-        let provider = ws_repo::get(conn.conn(), &sub.provider_workspace_id)
-            .ok()
-            .flatten();
+        let provider = ws_repo::get(conn.conn(), &sub.provider_workspace_id).map_err(|e| {
+            state
+                .runtime
+                .metrics
+                .persist_errors
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            state.control.logger.warn(
+                "failed to query provider workspace for contract watcher update",
+                &[
+                    crate::logging::field("provider_workspace_id", &sub.provider_workspace_id),
+                    crate::logging::field("error", &e.to_string()),
+                ],
+            );
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "db_error",
+                "failed to query provider workspace",
+            )
+        })?;
         let uid = auth.user_id.to_string();
         audit_conn_target(
             &state.control.logger,
@@ -517,10 +533,26 @@ pub fn evaluate_provider_commit(
     // 1. Short DB lock: look up provider metadata and matching enabled subscriptions.
     let (provider_slug, provider_ignored, matched_subs) = {
         let conn = mcp_studio_core::lock(&runtime.db);
-        let Some(provider) = ws_repo::get(conn.conn(), provider_workspace_id)
-            .ok()
-            .flatten()
-        else {
+        let provider_opt = match ws_repo::get(conn.conn(), provider_workspace_id) {
+            Ok(opt) => opt,
+            Err(e) => {
+                runtime
+                    .metrics
+                    .persist_errors
+                    .fetch_add(1, Ordering::Relaxed);
+                eprintln!(
+                    "{}",
+                    json!({
+                        "level": "warn",
+                        "msg": "skipping contract watcher evaluation: failed to query provider workspace",
+                        "provider_workspace_id": provider_workspace_id,
+                        "error": e.to_string(),
+                    })
+                );
+                return Vec::new();
+            }
+        };
+        let Some(provider) = provider_opt else {
             return Vec::new();
         };
         let ignored = match runtime.parse_workspace_ignored_paths(&provider.ignored_paths_json) {

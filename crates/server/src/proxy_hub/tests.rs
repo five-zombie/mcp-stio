@@ -1759,3 +1759,40 @@ async fn sse_merger_stops_immediately_on_client_disconnect() {
             .is_err()
     );
 }
+
+#[test]
+fn t_sh_11_evaluate_proxy_cors_fails_closed_on_db_error() {
+    use std::sync::atomic::Ordering;
+
+    let state = test_state();
+    let now = 1_700_000_099_000i64;
+    let px = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        let px = repo::create_proxy(
+            db.conn(),
+            &NewProxyInstance {
+                slug: Some("tsh11-cors-px".into()),
+                title: "TSH11 CORS Proxy".into(),
+                description: String::new(),
+                host: LOOPBACK.into(),
+                preferred_port: None,
+                target_url: format!("{LOOPBACK}:19997"),
+                transport: "streamable".into(),
+                timeout_ms: 5_000,
+                allow_localhost_target: true,
+                auto_start: false,
+            },
+            now,
+        )
+        .unwrap();
+        db.conn().execute("DROP TABLE proxy_tunnels", []).unwrap();
+        px
+    };
+
+    let err = evaluate_proxy_cors(&state, &px, &HeaderMap::new(), false).unwrap_err();
+    assert!(err.contains("proxy tunnel config"), "{err}");
+    assert_eq!(
+        state.runtime.metrics.persist_errors.load(Ordering::Relaxed),
+        1
+    );
+}

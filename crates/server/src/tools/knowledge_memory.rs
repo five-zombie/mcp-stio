@@ -19,8 +19,16 @@ impl ToolRuntime {
         let (proj_dir_opt, knowledge_dir) = {
             let conn = mcp_studio_core::lock(&self.db);
             (
-                workspace_project_dir(conn.conn(), workspace_id),
-                workspace_knowledge_dir(conn.conn(), workspace_id),
+                workspace_project_dir(conn.conn(), workspace_id).inspect_err(|_| {
+                    self.metrics
+                        .persist_errors
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                })?,
+                workspace_knowledge_dir(conn.conn(), workspace_id).inspect_err(|_| {
+                    self.metrics
+                        .persist_errors
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                })?,
             )
         };
         let proj_dir = proj_dir_opt.ok_or_else(|| {
@@ -294,6 +302,11 @@ impl ToolRuntime {
                 }
 
                 let detected = workspace_project_dir(conn.conn(), workspace_id)
+                    .inspect_err(|_| {
+                        self.metrics
+                            .persist_errors
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    })?
                     .and_then(|dir| mcp_studio_core::policy::detect_project_stack(&dir).ok());
                 let summary_val = json!({
                     "notes": summary_arg.unwrap_or(""),

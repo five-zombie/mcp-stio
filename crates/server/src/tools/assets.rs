@@ -215,7 +215,11 @@ impl ToolRuntime {
             let conn = mcp_studio_core::lock(&self.db);
             let ws_opt = workspaces::get(conn.conn(), workspace_id)
                 .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
-            let kdir = workspace_knowledge_dir(conn.conn(), workspace_id);
+            let kdir = workspace_knowledge_dir(conn.conn(), workspace_id).inspect_err(|_| {
+                self.metrics
+                    .persist_errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            })?;
             let proj = ws_opt
                 .as_ref()
                 .map(|w| w.project_dir.clone())

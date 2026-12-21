@@ -723,10 +723,20 @@ impl ToolRuntime {
 
             let (proj_dir, knowledge_dir, entry) = {
                 let conn = mcp_studio_core::lock(&self.db);
-                let dir = workspace_project_dir(conn.conn(), workspace_id).ok_or_else(|| {
-                    ToolFailure::new("invalid_params", "workspace project_dir is not configured")
-                })?;
-                let kdir = workspace_knowledge_dir(conn.conn(), workspace_id);
+                let dir = workspace_project_dir(conn.conn(), workspace_id)
+                    .inspect_err(|_| {
+                        self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                    })?
+                    .ok_or_else(|| {
+                        ToolFailure::new(
+                            "invalid_params",
+                            "workspace project_dir is not configured",
+                        )
+                    })?;
+                let kdir =
+                    workspace_knowledge_dir(conn.conn(), workspace_id).inspect_err(|_| {
+                        self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                    })?;
                 let rec = mcp_studio_storage::edit_provenance::get_entry(
                     conn.conn(),
                     workspace_id,
@@ -2183,9 +2193,13 @@ impl ToolRuntime {
 
         let proj_dir = {
             let conn = mcp_studio_core::lock(&self.db);
-            workspace_project_dir(conn.conn(), workspace_id).ok_or_else(|| {
-                ToolFailure::new("invalid_params", "workspace project_dir is not configured")
-            })?
+            workspace_project_dir(conn.conn(), workspace_id)
+                .inspect_err(|_| {
+                    self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                })?
+                .ok_or_else(|| {
+                    ToolFailure::new("invalid_params", "workspace project_dir is not configured")
+                })?
         };
 
         let mut merged = Vec::new();

@@ -291,18 +291,36 @@ impl ProxyManager {
         state: &SharedState,
         workspace_id: &str,
         full_name: &str,
-    ) -> bool {
+    ) -> Result<bool, ProxyError> {
         let Some((prefix, _)) = split_namespaced_tool(full_name) else {
-            return false;
+            return Ok(false);
         };
         if prefix == "ticket" {
-            return false;
+            return Ok(false);
         }
         let db = mcp_studio_core::lock(&state.runtime.db);
         upstreams::get_by_name(db.conn(), workspace_id, prefix)
-            .ok()
-            .flatten()
-            .is_some()
+            .map(|opt| opt.is_some())
+            .map_err(|e| {
+                state
+                    .runtime
+                    .metrics
+                    .persist_errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                state.control.logger.warn(
+                    "failed to lookup upstream connection for tool routing",
+                    &[
+                        crate::logging::field("workspace_id", workspace_id),
+                        crate::logging::field("prefix", prefix),
+                        crate::logging::field("error", &e.to_string()),
+                    ],
+                );
+                ProxyError::new(
+                    500,
+                    "db_error",
+                    format!("failed to lookup upstream '{prefix}': {e}"),
+                )
+            })
     }
 
     /// Is this upstream tool marked `readOnlyHint`?
@@ -311,25 +329,43 @@ impl ProxyManager {
         state: &SharedState,
         workspace_id: &str,
         full_name: &str,
-    ) -> bool {
+    ) -> Result<bool, ProxyError> {
         let Some((prefix, raw_tool)) = split_namespaced_tool(full_name) else {
-            return false;
+            return Ok(false);
         };
         let conn_id = {
             let db = mcp_studio_core::lock(&state.runtime.db);
             upstreams::get_by_name(db.conn(), workspace_id, prefix)
-                .ok()
-                .flatten()
+                .map_err(|e| {
+                    state
+                        .runtime
+                        .metrics
+                        .persist_errors
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    state.control.logger.warn(
+                        "failed to lookup upstream connection for readOnlyHint check",
+                        &[
+                            crate::logging::field("workspace_id", workspace_id),
+                            crate::logging::field("prefix", prefix),
+                            crate::logging::field("error", &e.to_string()),
+                        ],
+                    );
+                    ProxyError::new(
+                        500,
+                        "db_error",
+                        format!("failed to lookup upstream '{prefix}': {e}"),
+                    )
+                })?
                 .map(|c| c.id)
         };
         let Some(id) = conn_id else {
-            return false;
+            return Ok(false);
         };
         let slots = mcp_studio_core::lock(&self.slots);
-        slots
+        Ok(slots
             .get(&id)
             .and_then(|s| s.tools.iter().find(|t| t.name == raw_tool))
-            .is_some_and(|t| t.read_only)
+            .is_some_and(|t| t.read_only))
     }
 
     /// Test the upstream connection: `initialize` + `tools/list` (T-6.8 / T-6.5 / T-6.9).
@@ -467,7 +503,7 @@ impl ProxyManager {
             ));
         }
 
-        let is_read_only = self.is_upstream_tool_read_only(state, workspace_id, full_tool_name);
+        let is_read_only = self.is_upstream_tool_read_only(state, workspace_id, full_tool_name)?;
 
         // T-6.6: check the read-only cache before touching the upstream.
         let cache_key = if is_read_only {
@@ -702,16 +738,56 @@ fn load_connection_with_secrets(
 
     let mut secret_headers = Vec::new();
     for m in meta {
-        if let Some(header_name) = m.name.strip_prefix(SECRET_HEADER_PREFIX)
-            && let Ok(Some(z)) = secrets::get_secret(
+        if let Some(header_name) = m.name.strip_prefix(SECRET_HEADER_PREFIX) {
+            let Some(z) = secrets::get_secret(
                 db.conn(),
                 &state.runtime.master_key.key,
                 SecretOwnerType::UpstreamConnection,
                 connection_id,
                 &m.name,
             )
-            && let Ok(val) = String::from_utf8(z.to_vec())
-        {
+            .map_err(|e| {
+                state
+                    .runtime
+                    .metrics
+                    .persist_errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                state.control.logger.warn(
+                    "failed to read upstream secret header",
+                    &[
+                        crate::logging::field("connection_id", connection_id),
+                        crate::logging::field("header_name", header_name),
+                        crate::logging::field("error", &e.to_string()),
+                    ],
+                );
+                ProxyError::new(
+                    500,
+                    "secret_error",
+                    format!("failed to read secret header '{header_name}': {e}"),
+                )
+            })?
+            else {
+                continue;
+            };
+            let val = String::from_utf8(z.to_vec()).map_err(|_| {
+                state
+                    .runtime
+                    .metrics
+                    .persist_errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                state.control.logger.warn(
+                    "stored upstream secret header is not valid UTF-8",
+                    &[
+                        crate::logging::field("connection_id", connection_id),
+                        crate::logging::field("header_name", header_name),
+                    ],
+                );
+                ProxyError::new(
+                    500,
+                    "secret_error",
+                    format!("stored secret header '{header_name}' is not valid UTF-8"),
+                )
+            })?;
             secret_headers.push((header_name.to_string(), val));
         }
     }
@@ -1129,6 +1205,120 @@ mod tests {
             .call_upstream_tool(&state, &ws_id, "mock.ping", &json!({}), None, 1_000)
             .unwrap_err();
         assert_eq!(call_err.code, "unsafe_upstream");
+        assert_eq!(
+            state.runtime.metrics.persist_errors.load(Ordering::Relaxed),
+            3
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn t_sh_11_upstream_helpers_and_secret_headers_fail_closed() {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+
+        let dir = std::env::temp_dir().join(format!(
+            "mcp-studio-proxy-tsh11-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("t.db");
+        let db = mcp_studio_storage::db::Db::open(&db_path).unwrap();
+        mcp_studio_storage::db::migrate(&db, &db_path, &dir.join("b"), 1).unwrap();
+        let rt = crate::tools::ToolRuntime::new(db, 60_000);
+        let cfg = crate::config::Config::default();
+        let logger = Arc::new(crate::logging::Logger::new(crate::config::Level::Error));
+        let state = crate::http::build_state(&cfg, &dir.to_string_lossy(), rt, Some("tok"), logger);
+        let ws_id = {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            mcp_studio_storage::workspaces::create(
+                db.conn(),
+                &mcp_studio_storage::workspaces::NewWorkspace {
+                    slug: "ws-tsh11-proxy".into(),
+                    title: "WS TSH11".into(),
+                    description: String::new(),
+                    project_dir: dir.to_string_lossy().into_owned(),
+                    host: "127.0.0.1".into(),
+                    preferred_port: None,
+                    mcp_name: "mcp-tsh11".into(),
+                    mcp_version: "0.1.0".into(),
+                    mcp_instructions: String::new(),
+                    auth_mode: "bearer".into(),
+                    auto_start: false,
+                    symbol_source: "auto".into(),
+                    ignored_paths_json: "[]".into(),
+                },
+                1,
+            )
+            .unwrap()
+            .id
+        };
+        let pm = ProxyManager::default();
+        {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            let headers = std::collections::BTreeMap::new();
+            upstreams::create(
+                db.conn(),
+                &upstreams::NewUpstream {
+                    id: "up-sh11",
+                    workspace_id: &ws_id,
+                    name: "ext",
+                    url: "https://example.com/mcp",
+                    transport: "streamable",
+                    auth_mode: "none",
+                    headers: &headers,
+                    timeout_ms: 1_000,
+                    health_path: "/health",
+                    enabled: true,
+                    now: 1,
+                },
+                SsrfPolicy::default(),
+            )
+            .unwrap();
+            secrets::put_secret(
+                db.conn(),
+                &state.runtime.master_key.key,
+                1,
+                SecretOwnerType::UpstreamConnection,
+                "up-sh11",
+                &format!("{SECRET_HEADER_PREFIX}Authorization"),
+                b"Bearer s",
+                1,
+            )
+            .unwrap();
+            // Corrupt ciphertext bytes so get_secret fails closed instead of silently skipping header.
+            db.conn()
+                .execute(
+                    "UPDATE secrets SET ciphertext = X'deadbeef' WHERE owner_id = 'up-sh11'",
+                    [],
+                )
+                .unwrap();
+        }
+        let sec_err = load_connection_with_secrets(&state, "up-sh11").unwrap_err();
+        assert_eq!(sec_err.status, 500);
+        assert_eq!(sec_err.code, "secret_error");
+        assert_eq!(
+            state.runtime.metrics.persist_errors.load(Ordering::Relaxed),
+            1
+        );
+
+        {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            db.conn()
+                .execute("DROP TABLE upstream_connections", [])
+                .unwrap();
+        }
+        let u_err = pm.is_upstream_tool(&state, &ws_id, "ext.ping").unwrap_err();
+        assert_eq!(u_err.code, "db_error");
+        let ro_err = pm
+            .is_upstream_tool_read_only(&state, &ws_id, "ext.ping")
+            .unwrap_err();
+        assert_eq!(ro_err.code, "db_error");
         assert_eq!(
             state.runtime.metrics.persist_errors.load(Ordering::Relaxed),
             3

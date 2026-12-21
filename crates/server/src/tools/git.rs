@@ -22,10 +22,7 @@ impl ToolRuntime {
     ) -> Result<Value, ToolFailure> {
         let (proj_dir, ignored_paths) = {
             let conn = mcp_studio_core::lock(&self.db);
-            let ws = mcp_studio_storage::workspaces::get(conn.conn(), workspace_id)
-                .ok()
-                .flatten()
-                .ok_or_else(|| ToolFailure::new("not_found", "workspace not found"))?;
+            let ws = self.load_workspace_required(conn.conn(), workspace_id, "for git tool")?;
             let dir = if ws.project_dir.trim().is_empty() {
                 return Err(ToolFailure::new(
                     "invalid_params",
@@ -78,7 +75,11 @@ impl ToolRuntime {
     ) -> Result<Value, ToolFailure> {
         let proj_dir = {
             let conn = mcp_studio_core::lock(&self.db);
-            workspace_project_dir(conn.conn(), workspace_id)
+            workspace_project_dir(conn.conn(), workspace_id).inspect_err(|_| {
+                self.metrics
+                    .persist_errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            })?
         };
         let ctx = crate::gh_ops::GhCtx {
             project_dir: proj_dir.as_deref(),
