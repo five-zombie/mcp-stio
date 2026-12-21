@@ -1829,7 +1829,25 @@ pub async fn workspace_sessions_list(
     let (rep_policy, session_entries) = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
         let cap_policy = mcp_studio_storage::capability::get_workspace_policy(conn.conn(), &ws.id)
-            .unwrap_or_default();
+            .map_err(|e| {
+                state
+                    .runtime
+                    .metrics
+                    .persist_errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                state.control.logger.warn(
+                    "failed to load workspace capability policy",
+                    &[
+                        crate::logging::field("workspace_id", &ws.id),
+                        crate::logging::field("error", &e.to_string()),
+                    ],
+                );
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "db_error",
+                    "database error",
+                )
+            })?;
         let raw_sessions =
             mcp_studio_storage::mcp_sessions::list_active_sessions(conn.conn(), &ws.id, now)
                 .map_err(|_| {
@@ -1846,19 +1864,73 @@ pub async fn workspace_sessions_list(
                 &ws.id,
                 &s.session_key,
             )
-            .unwrap_or_default();
+            .map_err(|e| {
+                state
+                    .runtime
+                    .metrics
+                    .persist_errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                state.control.logger.warn(
+                    "failed to load session capability manifest",
+                    &[
+                        crate::logging::field("workspace_id", &ws.id),
+                        crate::logging::field("error", &e.to_string()),
+                    ],
+                );
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "db_error",
+                    "database error",
+                )
+            })?;
             let profile = mcp_studio_storage::capability::get_session_profile(
                 conn.conn(),
                 &ws.id,
                 &s.session_key,
             )
-            .unwrap_or_default();
+            .map_err(|e| {
+                state
+                    .runtime
+                    .metrics
+                    .persist_errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                state.control.logger.warn(
+                    "failed to load session capability profile",
+                    &[
+                        crate::logging::field("workspace_id", &ws.id),
+                        crate::logging::field("error", &e.to_string()),
+                    ],
+                );
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "db_error",
+                    "database error",
+                )
+            })?;
             let reputations = mcp_studio_storage::reputation::list_session_reputations(
                 conn.conn(),
                 &ws.id,
                 &manifest,
             )
-            .unwrap_or_default();
+            .map_err(|e| {
+                state
+                    .runtime
+                    .metrics
+                    .persist_errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                state.control.logger.warn(
+                    "failed to load session reputations",
+                    &[
+                        crate::logging::field("workspace_id", &ws.id),
+                        crate::logging::field("error", &e.to_string()),
+                    ],
+                );
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "db_error",
+                    "database error",
+                )
+            })?;
             out.push((s, manifest, profile, reputations));
         }
         (cap_policy.reputation_policy(), out)

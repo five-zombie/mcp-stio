@@ -249,43 +249,50 @@ impl ToolRuntime {
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     ToolFailure::new("db_error", format!("failed to load user profile: {e}"))
                 })?;
+            let wf_db_err = |msg: &str, e: &dyn std::fmt::Display| {
+                self.metrics
+                    .persist_errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                ToolFailure::new("db_error", format!("{msg}: {e}"))
+            };
             let changes_since_audit =
                 mcp_studio_storage::profile::get_workspace_audit_changes(conn.conn(), workspace_id)
-                    .unwrap_or(0);
+                    .map_err(|e| wf_db_err("failed to load workspace audit changes", &e))?;
             let deferral = mcp_studio_storage::profile::get_workspace_audit_deferral(
                 conn.conn(),
                 workspace_id,
             )
-            .unwrap_or_default();
+            .map_err(|e| wf_db_err("failed to load workspace audit deferral", &e))?;
             let profiling_skipped = mcp_studio_storage::profile::is_workspace_profiling_skipped(
                 conn.conn(),
                 workspace_id,
             )
-            .unwrap_or(false);
+            .map_err(|e| wf_db_err("failed to load workspace profiling skip state", &e))?;
             let user_profile_skipped =
-                mcp_studio_storage::profile::is_user_profile_skipped(conn.conn()).unwrap_or(false);
+                mcp_studio_storage::profile::is_user_profile_skipped(conn.conn())
+                    .map_err(|e| wf_db_err("failed to load user profiling skip state", &e))?;
             let cap_policy =
                 mcp_studio_storage::capability::get_workspace_policy(conn.conn(), workspace_id)
-                    .unwrap_or_default();
+                    .map_err(|e| wf_db_err("failed to load workspace capability policy", &e))?;
             let session_snapshot = mcp_studio_storage::capability::load_session_snapshot(
                 conn.conn(),
                 workspace_id,
                 session_id,
             )
-            .unwrap_or_default();
+            .map_err(|e| wf_db_err("failed to load session capability snapshot", &e))?;
             let session_reputations = mcp_studio_storage::reputation::list_session_reputations(
                 conn.conn(),
                 workspace_id,
                 &session_snapshot.models,
             )
-            .unwrap_or_default();
+            .map_err(|e| wf_db_err("failed to load session reputations", &e))?;
             let knowledge_reads = match session_id.map(str::trim).filter(|s| !s.is_empty()) {
                 Some(sid) => mcp_studio_storage::capability::list_knowledge_read_paths(
                     conn.conn(),
                     workspace_id,
                     sid,
                 )
-                .unwrap_or_default(),
+                .map_err(|e| wf_db_err("failed to load knowledge read paths", &e))?,
                 None => std::collections::BTreeSet::new(),
             };
             let rep_policy = cap_policy.reputation_policy();

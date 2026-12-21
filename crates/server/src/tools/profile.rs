@@ -41,13 +41,26 @@ impl ToolRuntime {
                     ToolFailure::new("db_error", format!("failed to load user profile: {e}"))
                 })?
                 .is_some();
-            let u_skip =
-                mcp_studio_storage::profile::is_user_profile_skipped(conn.conn()).unwrap_or(false);
+            let u_skip = mcp_studio_storage::profile::is_user_profile_skipped(conn.conn())
+                .map_err(|e| {
+                    self.metrics
+                        .persist_errors
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    ToolFailure::new("db_error", format!("failed to load user skip state: {e}"))
+                })?;
             let w_skip = mcp_studio_storage::profile::is_workspace_profiling_skipped(
                 conn.conn(),
                 workspace_id,
             )
-            .unwrap_or(false);
+            .map_err(|e| {
+                self.metrics
+                    .persist_errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                ToolFailure::new(
+                    "db_error",
+                    format!("failed to load workspace skip state: {e}"),
+                )
+            })?;
             (dir, kdir, u_ready, u_skip, w_skip)
         };
 
@@ -588,9 +601,25 @@ impl ToolRuntime {
                         conn.conn(),
                         workspace_id,
                     )
-                    .unwrap_or(false);
+                    .map_err(|e| {
+                        self.metrics
+                            .persist_errors
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        ToolFailure::new(
+                            "db_error",
+                            format!("failed to load workspace skip state: {e}"),
+                        )
+                    })?;
                     let u_sk = mcp_studio_storage::profile::is_user_profile_skipped(conn.conn())
-                        .unwrap_or(false);
+                        .map_err(|e| {
+                            self.metrics
+                                .persist_errors
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            ToolFailure::new(
+                                "db_error",
+                                format!("failed to load user skip state: {e}"),
+                            )
+                        })?;
                     (ws_sk, u_sk)
                 };
                 Ok(json!({

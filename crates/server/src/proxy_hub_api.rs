@@ -255,9 +255,44 @@ fn build_proxy_view(state: &SharedState, px: &ProxyInstance) -> Result<Value, Re
         .filter(|h| !h.is_empty())
         .map(|h| format!("https://{h}"));
     let forwarded_headers: BTreeMap<String, String> =
-        serde_json::from_str(&px.forwarded_headers_json).unwrap_or_default();
-    let cors: Value =
-        serde_json::from_str(&px.cors_json).unwrap_or_else(|_| json!({ "mode": "auto" }));
+        serde_json::from_str(&px.forwarded_headers_json).map_err(|e| {
+            state
+                .runtime
+                .metrics
+                .persist_errors
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            state.control.logger.warn(
+                "corrupt proxy forwarded_headers_json",
+                &[
+                    crate::logging::field("proxy_id", &px.id),
+                    crate::logging::field("error", &e.to_string()),
+                ],
+            );
+            err_resp(
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "db_error",
+                "corrupt proxy forwarded_headers_json",
+            )
+        })?;
+    let cors: Value = serde_json::from_str(&px.cors_json).map_err(|e| {
+        state
+            .runtime
+            .metrics
+            .persist_errors
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        state.control.logger.warn(
+            "corrupt proxy cors_json",
+            &[
+                crate::logging::field("proxy_id", &px.id),
+                crate::logging::field("error", &e.to_string()),
+            ],
+        );
+        err_resp(
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "db_error",
+            "corrupt proxy cors_json",
+        )
+    })?;
 
     Ok(json!({
         "id": px.id,
@@ -1320,8 +1355,25 @@ pub async fn proxy_cors_get(
     };
     match px {
         Ok(Some(p)) => {
-            let cors: Value =
-                serde_json::from_str(&p.cors_json).unwrap_or_else(|_| json!({ "mode": "auto" }));
+            let cors: Value = serde_json::from_str(&p.cors_json).map_err(|e| {
+                state
+                    .runtime
+                    .metrics
+                    .persist_errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                state.control.logger.warn(
+                    "corrupt proxy cors_json",
+                    &[
+                        crate::logging::field("proxy_id", &p.id),
+                        crate::logging::field("error", &e.to_string()),
+                    ],
+                );
+                ApiError::new(
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    "db_error",
+                    "corrupt proxy cors_json",
+                )
+            })?;
             Ok((StatusCode::OK, Json(json!({ "cors": cors }))).into_response())
         }
         Ok(None) => Ok(err_resp(
@@ -1376,8 +1428,25 @@ pub async fn proxy_cors_put(
     };
     match res {
         Ok(p) => {
-            let cors: Value =
-                serde_json::from_str(&p.cors_json).unwrap_or_else(|_| json!({ "mode": "auto" }));
+            let cors: Value = serde_json::from_str(&p.cors_json).map_err(|e| {
+                state
+                    .runtime
+                    .metrics
+                    .persist_errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                state.control.logger.warn(
+                    "corrupt proxy cors_json",
+                    &[
+                        crate::logging::field("proxy_id", &p.id),
+                        crate::logging::field("error", &e.to_string()),
+                    ],
+                );
+                ApiError::new(
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    "db_error",
+                    "corrupt proxy cors_json",
+                )
+            })?;
             Ok((StatusCode::OK, Json(json!({ "cors": cors }))).into_response())
         }
         Err(e) => Ok(map_repo_err(e)),

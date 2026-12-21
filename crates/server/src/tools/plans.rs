@@ -34,7 +34,12 @@ impl ToolRuntime {
         let milestones = mcp_studio_storage::plans::parse_milestones(&plan.milestones_json);
         let raw_drafts = mcp_studio_storage::plans::parse_draft_tickets(&plan.draft_tickets_json);
         let plan_krefs: Vec<String> =
-            serde_json::from_str(&plan.knowledge_refs_json).unwrap_or_default();
+            serde_json::from_str(&plan.knowledge_refs_json).map_err(|e| {
+                self.metrics
+                    .persist_errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                ToolFailure::new("db_error", format!("corrupt plan knowledge_refs_json: {e}"))
+            })?;
 
         let (norm_drafts, topo_order) =
             match validate_plan_structure(&plan.title, &plan.goal, &milestones, &raw_drafts) {
@@ -547,7 +552,15 @@ impl ToolRuntime {
                     "goal": p.goal,
                     "kind": p.kind,
                     "status": p.status,
-                    "knowledge_refs": serde_json::from_str::<Value>(&p.knowledge_refs_json).unwrap_or(json!([])),
+                    "knowledge_refs": serde_json::from_str::<Value>(&p.knowledge_refs_json).map_err(|e| {
+                        self.metrics
+                            .persist_errors
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        ToolFailure::new(
+                            "db_error",
+                            format!("corrupt plan knowledge_refs_json: {e}"),
+                        )
+                    })?,
                     "milestones": plan_repo::parse_milestones(&p.milestones_json),
                     "draft_tickets": plan_repo::parse_draft_tickets(&p.draft_tickets_json),
                     "approved": p.approved_at.is_some(),

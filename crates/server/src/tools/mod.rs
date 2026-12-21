@@ -5499,12 +5499,24 @@ fn parse_scope_entries(val: &Value) -> Vec<String> {
             .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
             .filter(|s| !s.is_empty())
             .collect(),
-        Value::String(s) => serde_json::from_str::<Vec<String>>(s)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|x| x.trim().to_string())
-            .filter(|x| !x.is_empty())
-            .collect(),
+        Value::String(s) => match serde_json::from_str::<Vec<String>>(s) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!(
+                    "{}",
+                    json!({
+                        "level": "warn",
+                        "msg": "invalid JSON string for scope entries; ignoring",
+                        "error": e.to_string(),
+                    })
+                );
+                Vec::new()
+            }
+        }
+        .into_iter()
+        .map(|x| x.trim().to_string())
+        .filter(|x| !x.is_empty())
+        .collect(),
         _ => Vec::new(),
     }
 }

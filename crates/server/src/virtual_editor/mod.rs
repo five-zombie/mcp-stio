@@ -2169,8 +2169,16 @@ impl VirtualEditorManager {
                 committed_since_base,
             };
 
-            let before_disk_bytes =
-                std::fs::read(project_dir.join(&path)).unwrap_or_else(|_| base_trunk.to_vec());
+            let before_disk_bytes = match std::fs::read(project_dir.join(&path)) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => base_trunk.to_vec(),
+                Err(e) => {
+                    purge_failed_commit_state(ws, ticket_id, &ticket_paths, now_ms);
+                    return Err(format!(
+                        "commit failed on '{path}': failed to read current disk file: {e}"
+                    ));
+                }
+            };
             let before_hash = sha256_bytes(&before_disk_bytes);
             let before_content = String::from_utf8_lossy(&before_disk_bytes).into_owned();
 

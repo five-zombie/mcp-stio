@@ -1018,11 +1018,43 @@ pub async fn workspaces_export(
         .runtime
         .parse_workspace_ignored_paths(&exp.ignored_paths_json)
         .map_err(|f| ApiError::owned(StatusCode::INTERNAL_SERVER_ERROR, "db_error", f.message))?;
-    let resp_headers: Value =
-        serde_json::from_str(&exp.response_headers_json).unwrap_or_else(|_| json!({}));
+    let resp_headers: Value = serde_json::from_str(&exp.response_headers_json).map_err(|e| {
+        state
+            .runtime
+            .metrics
+            .persist_errors
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        ApiError::owned(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "db_error",
+            format!("corrupt response_headers_json: {e}"),
+        )
+    })?;
     let req_headers: Vec<String> =
-        serde_json::from_str(&exp.require_headers_json).unwrap_or_default();
-    let cors: Value = serde_json::from_str(&exp.cors_json).unwrap_or_else(|_| json!({}));
+        serde_json::from_str(&exp.require_headers_json).map_err(|e| {
+            state
+                .runtime
+                .metrics
+                .persist_errors
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            ApiError::owned(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "db_error",
+                format!("corrupt require_headers_json: {e}"),
+            )
+        })?;
+    let cors: Value = serde_json::from_str(&exp.cors_json).map_err(|e| {
+        state
+            .runtime
+            .metrics
+            .persist_errors
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        ApiError::owned(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "db_error",
+            format!("corrupt cors_json: {e}"),
+        )
+    })?;
 
     Ok(Json(json!({
         "data": {

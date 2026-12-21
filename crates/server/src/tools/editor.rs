@@ -1680,14 +1680,29 @@ impl ToolRuntime {
                 continue;
             };
             let abs = proj_dir.join(rel_path);
-            let Ok(src) = std::fs::read_to_string(&abs) else {
-                if rel_path_opt.is_some() {
-                    return Err(ToolFailure::new(
-                        "not_found",
-                        format!("cannot read file '{rel_path}'"),
-                    ));
+            let src = match std::fs::read_to_string(&abs) {
+                Ok(s) => s,
+                Err(e) => {
+                    if rel_path_opt.is_some() {
+                        return Err(ToolFailure::new(
+                            "not_found",
+                            format!("cannot read file '{rel_path}': {e}"),
+                        ));
+                    }
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        eprintln!(
+                            "{}",
+                            json!({
+                                "level": "warn",
+                                "msg": "skipping unreadable file during symbol transform",
+                                "workspace_id": workspace_id,
+                                "path": rel_path,
+                                "error": e.to_string(),
+                            })
+                        );
+                    }
+                    continue;
                 }
-                continue;
             };
             let matches = match mcp_studio_ast_engine::ast_transform_in(
                 &src,
