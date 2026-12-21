@@ -1678,6 +1678,7 @@ impl ToolRuntime {
             | "ticket.release"
             | "ticket.list"
             | "ticket.history"
+            | "ticket.contract"
             | "ticket.ref"
             | "ticket.read"
             | "ticket.notices"
