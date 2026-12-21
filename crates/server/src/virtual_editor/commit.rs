@@ -1,0 +1,453 @@
+//! Atomic ticket commit pipeline and streaming asset copy into workspace.
+
+use std::path::Path;
+use std::time::Duration;
+
+use mcp_studio_ast_engine::AstLanguage;
+use mcp_studio_core::editor::buffer::safe_relative;
+use mcp_studio_core::editor::commit::{CommitOutcome, CommitRequest};
+use mcp_studio_core::editor::diff::{build_unified_diff, sha256_bytes};
+use mcp_studio_core::editor::preflight::syntax_preflight_in;
+use mcp_studio_core::editor::stitcher::BlockEdit;
+use mcp_studio_core::tickets::{FileOp, FileTarget};
+
+use super::VirtualEditorManager;
+use super::helpers::*;
+use super::types::*;
+
+impl VirtualEditorManager {
+    /// Commit all active file buffers (and any manifest whole-file `delete` targets) for `ticket_id`
+    /// via two-phase validation + `CommitPipeline` (`QuiesceGate` + unified `stitch_buffer` +
+    /// preflight + optional LSP overlay + formatter + atomic publish, `I2-A.1` / `I2-A.3` / `I2-B.2`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_ticket(
+        &mut self,
+        workspace_id: &str,
+        project_dir: &Path,
+        ticket_id: &str,
+        manifest: &[FileTarget],
+        options: CommitOptions<'_>,
+        now_ms: i64,
+    ) -> Result<Vec<CommittedFileEntry>, String> {
+        let ws = self.ensure_workspace(workspace_id, project_dir)?;
+
+        let mut ticket_paths: Vec<String> = ws
+            .sessions
+            .keys()
+            .filter(|(tid, _)| tid == ticket_id)
+            .map(|(_, p)| p.clone())
+            .collect();
+        ticket_paths.sort();
+
+        // Include whole-file `delete` entries from the ticket manifest even if `buffer.open`
+        // was not explicitly called for them.
+        let mut whole_file_deletes: Vec<String> = manifest
+            .iter()
+            .filter(|t| t.op == FileOp::Delete && t.symbol.is_none())
+            .map(|t| t.path.clone())
+            .collect();
+        whole_file_deletes.sort();
+        whole_file_deletes.dedup();
+
+        if ticket_paths.is_empty() && whole_file_deletes.is_empty() {
+            return Err(format!("no open buffer for ticket '{ticket_id}'"));
+        }
+
+        // Check if any open session is frozen before mutating disk.
+        for p in &ticket_paths {
+            if let Some(sess) = ws.sessions.get(&(ticket_id.to_string(), p.clone()))
+                && sess.frozen
+            {
+                return Err("buffer is frozen because ticket is pending".to_string());
+            }
+        }
+
+        // All paths touched by this ticket (excluded from dangling-module check on delete).
+        let mut all_touched_paths: Vec<String> = manifest.iter().map(|t| t.path.clone()).collect();
+        for p in &ticket_paths {
+            if !all_touched_paths.contains(p) {
+                all_touched_paths.push(p.clone());
+            }
+        }
+
+        // Verify no dangling Rust module/import references remain before deleting any `.rs` file.
+        for del_path in &whole_file_deletes {
+            if is_knowledges_path(del_path) {
+                let kdir = crate::knowledges::KNOWLEDGES_DIR;
+                return Err(format!("virtual:write cannot delete files in {kdir}/"));
+            }
+            let dangling =
+                find_dangling_rust_module_refs(project_dir, del_path, &all_touched_paths);
+            if !dangling.is_empty() {
+                return Err(format!(
+                    "cannot delete '{del_path}': active Rust module/import references remain at {}",
+                    dangling.join(", ")
+                ));
+            }
+        }
+
+        // Fail fast if any target file is already held by another commit before touching disk.
+        for p in ticket_paths.iter().chain(whole_file_deletes.iter()) {
+            if ws.pipeline.gate().is_held(p) {
+                return Err(format!("file '{p}' is currently held by another commit"));
+            }
+        }
+
+        // Phase 1: Pure stitch + syntax preflight + optional LSP overlay diagnostics across ALL
+        // non-delete files BEFORE writing any file to disk or recording any `committed_log` unit.
+        // Uses the exact same `stitch_session_bytes` (`stitch_buffer`) as `buffer.preview`.
+        let mut prevalidated: Vec<(String, TicketBufferSession, Vec<BlockEdit>, Vec<u8>)> =
+            Vec::with_capacity(ticket_paths.len());
+        for path in &ticket_paths {
+            let Some(sess) = ws
+                .sessions
+                .get(&(ticket_id.to_string(), path.clone()))
+                .cloned()
+            else {
+                continue;
+            };
+            if sess.staged_delete {
+                continue;
+            }
+            let committed_since_base: Vec<BlockEdit> = ws
+                .committed_log
+                .get(path)
+                .map(|log| log.get(sess.base_commit_idx..).unwrap_or(&[]).to_vec())
+                .unwrap_or_default();
+            let stitched = match stitch_session_bytes(ws, path, &sess) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    purge_failed_commit_state(ws, ticket_id, &ticket_paths, now_ms);
+                    return Err(format!("commit failed on '{path}': {e}"));
+                }
+            };
+            let detected_lang = AstLanguage::from_path(path);
+            let preflight_res = (|| -> Result<(), String> {
+                let text = std::str::from_utf8(&stitched)
+                    .map_err(|_| "file is not valid UTF-8".to_string())?;
+                if !options.skip_syntax_preflight
+                    && let Some(lang) = detected_lang
+                {
+                    syntax_preflight_in(&stitched, lang)?;
+                }
+                if let Some(resolver) = options.diagnostic_resolver {
+                    let file_resolver = resolver.clone().with_file_path(path);
+                    let diags = file_resolver
+                        .check_overlay_diagnostics(
+                            text,
+                            Duration::from_millis(
+                                mcp_studio_ast_engine::DEFAULT_LSP_OVERLAY_WAIT_MS,
+                            ),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    let errors: Vec<String> = diags
+                        .into_iter()
+                        .filter(|d| d.severity == "error")
+                        .map(|d| format!("{}:{}: {}", d.line, d.column, d.message))
+                        .collect();
+                    if !errors.is_empty() {
+                        return Err(format!(
+                            "LSP diagnostic gate failed:\n{}",
+                            errors.join("\n")
+                        ));
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(e) = preflight_res {
+                purge_failed_commit_state(ws, ticket_id, &ticket_paths, now_ms);
+                return Err(format!("commit failed on '{path}': preflight failed: {e}"));
+            }
+            prevalidated.push((path.clone(), sess, committed_since_base, stitched));
+        }
+
+        let mut committed_entries = Vec::new();
+
+        // Phase 2: Execute non-delete open sessions (create / update) through CommitPipeline.
+        for (path, sess, committed_since_base, expected_stitched) in prevalidated {
+            let base_trunk = sess.base_trunk.clone();
+            let edits = sess.edits.clone();
+            let store_id = session_store_id(ticket_id, &path);
+            let req = CommitRequest {
+                ticket_id: &store_id,
+                path: &path,
+                base_trunk: &base_trunk,
+                edits: edits.clone(),
+                committed_since_base,
+            };
+
+            let before_disk_bytes = match std::fs::read(project_dir.join(&path)) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => base_trunk.to_vec(),
+                Err(e) => {
+                    purge_failed_commit_state(ws, ticket_id, &ticket_paths, now_ms);
+                    return Err(format!(
+                        "commit failed on '{path}': failed to read current disk file: {e}"
+                    ));
+                }
+            };
+            let before_hash = sha256_bytes(&before_disk_bytes);
+            let before_content = String::from_utf8_lossy(&before_disk_bytes).into_owned();
+
+            ws.pipeline.set_auto_format(options.auto_format);
+            let commit_res = ws.pipeline.commit(
+                &mut ws.store,
+                &req,
+                |bytes| {
+                    if bytes != expected_stitched.as_slice() {
+                        return Err("internal stitch parity mismatch between preview and commit"
+                            .to_string());
+                    }
+                    Ok(())
+                },
+                now_ms,
+            );
+            ws.pipeline.set_auto_format(false);
+            let outcome = match commit_res {
+                Ok(out) => out,
+                Err(e) => {
+                    purge_failed_commit_state(ws, ticket_id, &ticket_paths, now_ms);
+                    return Err(format!("commit failed on '{path}': {e}"));
+                }
+            };
+
+            match outcome {
+                CommitOutcome::Published {
+                    path: pub_path,
+                    bytes,
+                    ..
+                } => {
+                    let after_bytes =
+                        read_bytes_or_empty_if_not_found(&project_dir.join(&pub_path), &pub_path)?;
+                    let after_hash = sha256_bytes(&after_bytes);
+                    let after_content = String::from_utf8_lossy(&after_bytes).into_owned();
+                    let diff = build_unified_diff(&pub_path, &before_content, &after_content, 3);
+                    ws.committed_log
+                        .entry(pub_path.clone())
+                        .or_default()
+                        .extend(edits);
+                    ws.sessions
+                        .remove(&(ticket_id.to_string(), pub_path.clone()));
+                    committed_entries.push(CommittedFileEntry::Published {
+                        path: pub_path,
+                        bytes,
+                        before_hash,
+                        after_hash,
+                        before_content,
+                        unified_diff: diff.unified_diff,
+                    });
+                }
+                CommitOutcome::Deleted { .. } => {}
+                CommitOutcome::Deferred => {
+                    purge_failed_commit_state(ws, ticket_id, &ticket_paths, now_ms);
+                    return Err(format!("file '{path}' is currently held by another commit"));
+                }
+            }
+        }
+
+        // 2. Execute atomic file deletions (`op: "delete"`, `symbol: None`) through `QuiesceGate`.
+        for del_path in &whole_file_deletes {
+            let before_disk_bytes =
+                read_bytes_or_empty_if_not_found(&project_dir.join(del_path), del_path)?;
+            let before_hash = sha256_bytes(&before_disk_bytes);
+            let before_content = String::from_utf8_lossy(&before_disk_bytes).into_owned();
+            let diff = build_unified_diff(del_path, &before_content, "", 3);
+
+            let store_id = session_store_id(ticket_id, del_path);
+            let outcome = ws
+                .pipeline
+                .delete_file(&mut ws.store, &store_id, del_path, now_ms)
+                .map_err(|e| format!("atomic delete failed on '{del_path}': {e}"))?;
+            match outcome {
+                CommitOutcome::Deleted { path: rm_path, .. } => {
+                    ws.sessions
+                        .remove(&(ticket_id.to_string(), rm_path.clone()));
+                    ws.committed_log.remove(&rm_path);
+                    committed_entries.push(CommittedFileEntry::Deleted {
+                        path: rm_path,
+                        before_hash,
+                        before_content,
+                        unified_diff: diff.unified_diff,
+                    });
+                }
+                CommitOutcome::Deferred => {
+                    return Err(format!(
+                        "file '{del_path}' is currently held by another commit"
+                    ));
+                }
+                CommitOutcome::Published { .. } => {}
+            }
+        }
+
+        // Clean up any CoW branches remaining for this ticket.
+        let branch_keys: Vec<(String, String)> = ws
+            .branches
+            .keys()
+            .filter(|(tid, _, _)| tid == ticket_id)
+            .map(|(_, p, b)| (p.clone(), b.clone()))
+            .collect();
+        for (p, b) in branch_keys {
+            ws.branches
+                .remove(&(ticket_id.to_string(), p.clone(), b.clone()));
+            // Best-effort branch journal cleanup after primary ticket commit.
+            if let Err(e) = ws.store.discard(&branch_store_id(ticket_id, &p, &b)) {
+                eprintln!(
+                    "mcp-studio: failed to discard branch journal for {ticket_id}/{p}@{b}: {e}"
+                );
+            }
+        }
+        prune_orphan_committed_logs(ws);
+
+        Ok(committed_entries)
+    }
+
+    /// Stream-copy a reference asset from `<knowledge_dir>/raw-assets/` into the workspace source
+    /// tree under `CommitPipeline::copy_file_streaming` (`F42` / `T-42.4`).
+    ///
+    /// Enforces `is_knowledges_path_in`, forbidden root segments, `ignored_paths`, identical
+    /// source/destination extension (`extension_mismatch`), `QuiesceGate`, and cross-ticket buffer
+    /// isolation without loading binary files into RAM or `BufferStore`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_asset_to_workspace(
+        &mut self,
+        workspace_id: &str,
+        project_dir: &Path,
+        knowledge_dir: &str,
+        ignored_paths: &[String],
+        ticket_id: &str,
+        source_abs: &Path,
+        source_filename: &str,
+        dest_rel: &str,
+        conflict_policy: mcp_studio_core::editor::commit::CopyConflictPolicy,
+        now_ms: i64,
+    ) -> Result<AssetCopyOutcome, String> {
+        let rel = safe_relative(dest_rel)
+            .ok_or_else(|| format!("invalid destination path: '{dest_rel}'"))?;
+        let norm_dest = rel.to_string_lossy().replace('\\', "/");
+
+        if is_knowledges_path_in(&norm_dest, knowledge_dir) {
+            let kdir = crate::knowledges::effective_knowledge_dir(knowledge_dir);
+            return Err(format!(
+                "cannot copy asset into {kdir}/ via asset.copy (knowledge & raw-assets are read-only from MCP)"
+            ));
+        }
+
+        const FORBIDDEN_DEST_SEGMENTS: &[&str] = &[
+            ".git",
+            ".github",
+            ".vscode",
+            ".idea",
+            ".venv",
+            "venv",
+            "node_modules",
+            "target",
+            "__pycache__",
+            ".knl-data",
+            ".next",
+            ".zig-cache",
+            ".dev-data",
+        ];
+        if rel.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::Normal(seg)
+                    if seg
+                        .to_str()
+                        .is_some_and(|s| FORBIDDEN_DEST_SEGMENTS.contains(&s))
+            )
+        }) {
+            return Err(format!(
+                "destination path '{norm_dest}' targets a forbidden directory"
+            ));
+        }
+
+        for pat in ignored_paths {
+            let trimmed = pat.trim().trim_start_matches("./").trim_end_matches('/');
+            if !trimmed.is_empty()
+                && (norm_dest == trimmed || norm_dest.starts_with(&format!("{trimmed}/")))
+            {
+                return Err(format!(
+                    "destination path '{norm_dest}' is excluded by workspace ignored_paths"
+                ));
+            }
+        }
+
+        let src_ext = source_filename
+            .rsplit_once('.')
+            .map(|(_, e)| e.to_ascii_lowercase())
+            .filter(|e| !e.is_empty())
+            .ok_or_else(|| "source asset must have an extension".to_string())?;
+        let dst_ext = norm_dest
+            .rsplit_once('.')
+            .map(|(_, e)| e.to_ascii_lowercase())
+            .filter(|e| !e.is_empty())
+            .ok_or_else(|| {
+                "extension_mismatch: destination path must have the same extension as source"
+                    .to_string()
+            })?;
+        if src_ext != dst_ext {
+            return Err(format!(
+                "extension_mismatch: source extension '.{src_ext}' does not match destination '.{dst_ext}'"
+            ));
+        }
+
+        let canon_project = std::fs::canonicalize(project_dir)
+            .map_err(|e| format!("project_dir is not accessible: {e}"))?;
+        let dest_abs = canon_project.join(&rel);
+        if let Some(parent) = dest_abs.parent()
+            && parent.exists()
+        {
+            let canon_parent = std::fs::canonicalize(parent)
+                .map_err(|e| format!("destination parent is not accessible: {e}"))?;
+            if !canon_parent.starts_with(&canon_project) {
+                return Err("destination path escapes project_dir boundary".to_string());
+            }
+        }
+
+        let ws = self.ensure_workspace(workspace_id, &canon_project)?;
+        if ws.pipeline.gate().is_held(&norm_dest) {
+            return Err(format!(
+                "destination '{norm_dest}' is currently held by another commit"
+            ));
+        }
+        if ws
+            .sessions
+            .keys()
+            .any(|(tid, p)| tid != ticket_id && p == &norm_dest)
+        {
+            return Err(format!(
+                "destination '{norm_dest}' is currently opened in a virtual buffer by another ticket"
+            ));
+        }
+
+        let outcome = ws.pipeline.copy_file_streaming(
+            source_abs,
+            &norm_dest,
+            ticket_id,
+            conflict_policy,
+            now_ms,
+        );
+        match outcome {
+            Ok(mcp_studio_core::editor::commit::CopyOutcome::Copied {
+                dest_path,
+                bytes,
+                sha256,
+                before_hash,
+                replaced,
+                renamed,
+                ..
+            }) => Ok(AssetCopyOutcome {
+                dest_path,
+                bytes,
+                sha256,
+                before_hash,
+                replaced,
+                renamed,
+            }),
+            Ok(mcp_studio_core::editor::commit::CopyOutcome::Deferred) => Err(format!(
+                "destination '{norm_dest}' is currently held by another commit"
+            )),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
