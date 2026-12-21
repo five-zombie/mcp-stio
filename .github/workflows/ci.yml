@@ -15,7 +15,7 @@ jobs:
           cache: false
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          components: rustfmt, clippy, rust-analyzer
       - uses: Swatinem/rust-cache@v2
       - name: fail-closed static gate
         run: python3 scripts/check_fail_closed.py
@@ -37,6 +37,8 @@ jobs:
           go-version: '1.26'
           cache: false
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rust-analyzer
       - uses: Swatinem/rust-cache@v2
       - name: cargo test
         run: cargo test --workspace
