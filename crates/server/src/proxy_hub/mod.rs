@@ -255,7 +255,18 @@ impl ProxyHubSupervisor {
         if !workspaces::is_loopback_host(&px.host) {
             let allowed = {
                 let db = mcp_studio_core::lock(&state.runtime.db);
-                repo::proxy_allows_public_tunnel(db.conn(), &px).unwrap_or(false)
+                repo::proxy_allows_public_tunnel(db.conn(), &px).map_err(|e| {
+                    state
+                        .runtime
+                        .metrics
+                        .persist_errors
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    state.control.logger.warn(
+                        "failed to evaluate proxy public bind policy",
+                        &[field("proxy_id", proxy_id), field("error", &e.to_string())],
+                    );
+                    ProxyHubActionError::new("db_error", e.to_string())
+                })?
             };
             if !allowed {
                 let msg = if px.mcp_mode == repo::MCP_MODE_COORDINATED {
@@ -551,7 +562,18 @@ impl ProxyHubSupervisor {
         // unless edge auth (bearer/oauth) is active for public context.
         let allowed = {
             let db = mcp_studio_core::lock(&state.runtime.db);
-            repo::proxy_allows_public_tunnel(db.conn(), &px).unwrap_or(false)
+            repo::proxy_allows_public_tunnel(db.conn(), &px).map_err(|e| {
+                state
+                    .runtime
+                    .metrics
+                    .persist_errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                state.control.logger.warn(
+                    "failed to evaluate proxy public tunnel policy",
+                    &[field("proxy_id", proxy_id), field("error", &e.to_string())],
+                );
+                ProxyHubActionError::new("db_error", e.to_string())
+            })?
         };
         if !allowed {
             let msg = if px.mcp_mode == repo::MCP_MODE_COORDINATED {

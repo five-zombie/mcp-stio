@@ -913,8 +913,42 @@ pub async fn proxy_tunnel_get(
                     Ok(t) => t,
                     Err(e) => return Ok(map_repo_err(e)),
                 };
-                let has_tok = repo::has_tunnel_token(db.conn(), &id).unwrap_or(false);
-                let allows_pub = repo::proxy_allows_public_tunnel(db.conn(), &p).unwrap_or(false);
+                let has_tok = match repo::has_tunnel_token(db.conn(), &id) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        state
+                            .runtime
+                            .metrics
+                            .persist_errors
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        state.control.logger.warn(
+                            "failed to check proxy tunnel token presence",
+                            &[
+                                crate::logging::field("proxy_id", &id),
+                                crate::logging::field("error", &e.to_string()),
+                            ],
+                        );
+                        return Ok(map_repo_err(e));
+                    }
+                };
+                let allows_pub = match repo::proxy_allows_public_tunnel(db.conn(), &p) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        state
+                            .runtime
+                            .metrics
+                            .persist_errors
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        state.control.logger.warn(
+                            "failed to evaluate proxy public tunnel policy",
+                            &[
+                                crate::logging::field("proxy_id", &id),
+                                crate::logging::field("error", &e.to_string()),
+                            ],
+                        );
+                        return Ok(map_repo_err(e));
+                    }
+                };
                 Ok((p, tun, has_tok, allows_pub))
             }
             Ok(None) => Err(ProxyHubError::NotFound),
@@ -2878,5 +2912,50 @@ mod tests {
         .await;
         assert_eq!(st_patch, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(body_patch["error"]["code"], "db_error");
+    }
+
+    #[tokio::test]
+    async fn t_sh_12_proxy_tunnel_get_fails_closed_on_policy_db_error() {
+        use std::sync::atomic::Ordering;
+
+        let (app, state, cookie, csrf) = setup_control_router_with_state();
+        let (st, created) = send(
+            &app,
+            Method::POST,
+            "/api/v1/proxies",
+            &cookie,
+            Some(&csrf),
+            Some(json!({
+                "title": "TSH12 Tunnel Get",
+                "target_url": "https://example.com/mcp",
+                "transport": "streamable",
+                "host": "127.0.0.1"
+            })),
+        )
+        .await;
+        assert_eq!(st, axum::http::StatusCode::CREATED);
+        let pid = created["proxy"]["id"].as_str().unwrap().to_string();
+
+        {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            db.conn()
+                .execute("DROP TABLE proxy_auth_methods", [])
+                .unwrap();
+        }
+        let (st_err, body_err) = send(
+            &app,
+            Method::GET,
+            &format!("/api/v1/proxies/{pid}/tunnel"),
+            &cookie,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st_err, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body_err["error"]["code"], "db_error");
+        assert_eq!(
+            state.runtime.metrics.persist_errors.load(Ordering::Relaxed),
+            1
+        );
     }
 }

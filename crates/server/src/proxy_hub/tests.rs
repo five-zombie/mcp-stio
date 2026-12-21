@@ -1796,3 +1796,54 @@ fn t_sh_11_evaluate_proxy_cors_fails_closed_on_db_error() {
         1
     );
 }
+
+#[tokio::test]
+async fn t_sh_12_proxy_start_and_tunnel_start_fail_closed_on_policy_db_error() {
+    use std::sync::atomic::Ordering;
+
+    let state = test_state();
+    let now = 1_700_000_120_000i64;
+    let pid = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        let px = repo::create_proxy(
+            db.conn(),
+            &NewProxyInstance {
+                slug: Some("tsh12-policy-px".into()),
+                title: "TSH12 Policy Proxy".into(),
+                description: String::new(),
+                host: "0.0.0.0".into(),
+                preferred_port: None,
+                target_url: "https://example.com/mcp".into(),
+                transport: "streamable".into(),
+                timeout_ms: 5_000,
+                allow_localhost_target: false,
+                auto_start: false,
+            },
+            now,
+        )
+        .unwrap();
+        repo::upsert_tunnel(db.conn(), &px.id, "cloudflare", None, None, now).unwrap();
+        db.conn()
+            .execute("DROP TABLE proxy_auth_methods", [])
+            .unwrap();
+        px.id
+    };
+
+    let start_err = state
+        .control
+        .proxy_hub
+        .start(&state, &pid, false, now)
+        .await
+        .unwrap_err();
+    assert_eq!(start_err.code, "db_error");
+    let tun_err = state
+        .control
+        .proxy_hub
+        .start_tunnel(&state, &pid, now)
+        .unwrap_err();
+    assert_eq!(tun_err.code, "db_error");
+    assert_eq!(
+        state.runtime.metrics.persist_errors.load(Ordering::Relaxed),
+        2
+    );
+}

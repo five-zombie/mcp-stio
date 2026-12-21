@@ -397,7 +397,25 @@ pub async fn tunnel_start(
     // Reject immediately with 422 when no public-capable auth method is enabled (D42).
     let allows_public = {
         let db = mcp_studio_core::lock(&state.runtime.db);
-        mcp_studio_storage::auth::workspace_allows_public_auth(db.conn(), &ws.id).unwrap_or(false)
+        mcp_studio_storage::auth::workspace_allows_public_auth(db.conn(), &ws.id).map_err(|e| {
+            state
+                .runtime
+                .metrics
+                .persist_errors
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            state.control.logger.warn(
+                "failed to evaluate workspace public auth policy",
+                &[
+                    crate::logging::field("workspace_id", &ws.id),
+                    crate::logging::field("error", &e.to_string()),
+                ],
+            );
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "db_error",
+                "failed to evaluate workspace public auth policy",
+            )
+        })?
     };
     if !allows_public {
         return Err(ApiError::new(
@@ -531,7 +549,25 @@ pub async fn tunnel_restart(
 
     let allows_public = {
         let db = mcp_studio_core::lock(&state.runtime.db);
-        mcp_studio_storage::auth::workspace_allows_public_auth(db.conn(), &ws.id).unwrap_or(false)
+        mcp_studio_storage::auth::workspace_allows_public_auth(db.conn(), &ws.id).map_err(|e| {
+            state
+                .runtime
+                .metrics
+                .persist_errors
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            state.control.logger.warn(
+                "failed to evaluate workspace public auth policy",
+                &[
+                    crate::logging::field("workspace_id", &ws.id),
+                    crate::logging::field("error", &e.to_string()),
+                ],
+            );
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "db_error",
+                "failed to evaluate workspace public auth policy",
+            )
+        })?
     };
     if !allows_public {
         return Err(ApiError::new(
@@ -1783,6 +1819,73 @@ LW+sxsD83UbTkMOaquwR5Ec=
         assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let body = read_json(res).await;
         assert_eq!(body["error"]["code"], "internal_error");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn t_sh_12_tunnel_start_and_restart_fail_closed_on_auth_db_error() {
+        use std::sync::atomic::Ordering;
+
+        let (dir, state, cookie, csrf) = setup_state();
+        let ws_id = {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            let ws = workspaces::create(
+                db.conn(),
+                &workspaces::NewWorkspace {
+                    slug: "tsh12-tun-ws".into(),
+                    title: "TSH12 Tunnel WS".into(),
+                    description: String::new(),
+                    project_dir: dir.to_string_lossy().into_owned(),
+                    host: "127.0.0.1".into(),
+                    preferred_port: None,
+                    mcp_name: "mcp-tsh12-tun".into(),
+                    mcp_version: "0.1.0".into(),
+                    mcp_instructions: String::new(),
+                    auth_mode: "bearer".into(),
+                    auto_start: false,
+                    symbol_source: "auto".into(),
+                    ignored_paths_json: "[]".into(),
+                },
+                1,
+            )
+            .unwrap();
+            db.conn()
+                .execute("DROP TABLE workspace_auth_methods", [])
+                .unwrap();
+            ws.id
+        };
+
+        let app = control::router(state.clone());
+        for action in ["start", "restart"] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!(
+                            "/api/v1/workspaces/{ws_id}/tunnel/actions/{action}"
+                        ))
+                        .header(header::HOST, CP_HOST)
+                        .header(header::COOKIE, &cookie)
+                        .header("x-csrf-token", &csrf)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                res.status(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "action={action}"
+            );
+            let body = read_json(res).await;
+            assert_eq!(body["error"]["code"], "db_error", "action={action}");
+        }
+        assert_eq!(
+            state.runtime.metrics.persist_errors.load(Ordering::Relaxed),
+            2
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }
