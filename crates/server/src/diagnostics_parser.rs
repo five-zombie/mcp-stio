@@ -562,6 +562,104 @@ fn looks_like_go_output(raw: &str, project_dir: &Path) -> bool {
             .any(|l| parse_go_file_line(l, project_dir, "error", "go_build").is_some())
 }
 
+/// Parse `gdlint` (`path/to/file.gd:12: Error: message (rule-name)`) and Godot
+/// `--check-only` (`ERROR: ... At: res://path/to/file.gd:12`) diagnostics.
+pub fn parse_gdscript_output(raw: &str, project_dir: &Path) -> Vec<StructuredDiagnostic> {
+    let mut out = Vec::new();
+    let mut pending_godot_msg: Option<(&str, String)> = None;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        // Godot CLI: "ERROR: ..." / "WARNING: ..." followed by "At: res://foo.gd:12"
+        if let Some(rest) = trimmed.strip_prefix("ERROR:") {
+            pending_godot_msg = Some(("error", rest.trim().to_string()));
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("WARNING:") {
+            pending_godot_msg = Some(("warning", rest.trim().to_string()));
+            continue;
+        }
+        if let Some((sev, msg)) = pending_godot_msg.take() {
+            if let Some(at_rest) = trimmed.strip_prefix("At: ") {
+                let loc = at_rest
+                    .trim()
+                    .strip_prefix("res://")
+                    .unwrap_or(at_rest.trim());
+                if let Some((file_part, line_str)) = loc.rsplit_once(':')
+                    && let Ok(line_num) = line_str.trim().parse::<usize>()
+                    && !file_part.trim().is_empty()
+                {
+                    out.push(StructuredDiagnostic {
+                        tool: "godot".to_string(),
+                        file: normalize_diag_path(file_part.trim(), project_dir),
+                        line: line_num,
+                        column: 1,
+                        end_line: None,
+                        end_column: None,
+                        severity: sev.to_string(),
+                        code: Some("godot_check".to_string()),
+                        message: msg,
+                        symbol: None,
+                        symbol_kind: None,
+                    });
+                    continue;
+                }
+            }
+        }
+
+        // gdlint: "player.gd:12: Error: message (rule-name)"
+        if let Some((file_part, rest)) = trimmed.split_once(':')
+            && file_part.trim().ends_with(".gd")
+            && let Some((line_str, tail)) = rest.split_once(':')
+            && let Ok(line_num) = line_str.trim().parse::<usize>()
+        {
+            let tail = tail.trim();
+            let (severity, msg_raw) = if let Some(m) = tail.strip_prefix("Error:") {
+                ("error", m.trim())
+            } else if let Some(m) = tail.strip_prefix("Warning:") {
+                ("warning", m.trim())
+            } else {
+                ("error", tail)
+            };
+            let (message, code) = if let Some(open) = msg_raw.rfind(" (")
+                && msg_raw.ends_with(')')
+            {
+                let rule = &msg_raw[open + 2..msg_raw.len() - 1];
+                let msg = msg_raw[..open].trim();
+                (msg.to_string(), Some(rule.to_string()))
+            } else {
+                (msg_raw.to_string(), Some("gdlint".to_string()))
+            };
+            out.push(StructuredDiagnostic {
+                tool: "gdlint".to_string(),
+                file: normalize_diag_path(file_part.trim(), project_dir),
+                line: line_num,
+                column: 1,
+                end_line: None,
+                end_column: None,
+                severity: severity.to_string(),
+                code,
+                message,
+                symbol: None,
+                symbol_kind: None,
+            });
+        }
+    }
+
+    out
+}
+
+fn looks_like_gdscript_output(raw: &str) -> bool {
+    raw.contains("res://") && (raw.contains(".gd:") || raw.contains("At: res://"))
+        || raw
+            .lines()
+            .any(|l| l.contains(".gd:") && (l.contains("Error:") || l.contains("Warning:")))
+}
+
 /// Parse structured diagnostics automatically or according to an explicit checker hint.
 pub fn parse_auto(
     checker_hint: Option<&str>,
@@ -578,6 +676,9 @@ pub fn parse_auto(
         Some("tsc" | "typescript") => ("tsc", parse_tsc_output(raw, project_dir)),
         Some("ruff" | "python") => ("ruff", parse_ruff_json(raw, project_dir)),
         Some("go" | "golang") => ("go", parse_go_output(raw, project_dir)),
+        Some("gdlint" | "gdscript" | "godot") => {
+            ("gdlint", parse_gdscript_output(raw, project_dir))
+        }
         _ => {
             if raw.contains("\"compiler-message\"") {
                 ("cargo", parse_cargo_json(raw, project_dir))
@@ -591,6 +692,8 @@ pub fn parse_auto(
                 ("tsc", parse_tsc_output(raw, project_dir))
             } else if looks_like_go_output(raw, project_dir) {
                 ("go", parse_go_output(raw, project_dir))
+            } else if looks_like_gdscript_output(raw) {
+                ("gdlint", parse_gdscript_output(raw, project_dir))
             } else {
                 ("auto", Vec::new())
             }
@@ -842,6 +945,11 @@ pub fn run_workspace_checker(
         Some("go" | "golang") => {
             return run_go_checker(project_dir);
         }
+        Some("gdlint" | "gdscript" | "godot") => {
+            let mut c = Command::new("gdlint");
+            c.args(["."]);
+            ("gdlint", c)
+        }
         Some("auto") | None => {
             if project_dir.join("Cargo.toml").is_file() {
                 let mut c = Command::new("cargo");
@@ -859,16 +967,20 @@ pub fn run_workspace_checker(
                 ("ruff", c)
             } else if project_dir.join("go.mod").is_file() {
                 return run_go_checker(project_dir);
+            } else if project_dir.join("project.godot").is_file() {
+                let mut c = Command::new("gdlint");
+                c.args(["."]);
+                ("gdlint", c)
             } else {
                 return Err(
-                    "no supported checker config found (expected Cargo.toml, tsconfig.json, pyproject.toml/ruff.toml, or go.mod)"
+                    "no supported checker config found (expected Cargo.toml, tsconfig.json, pyproject.toml/ruff.toml, go.mod, or project.godot)"
                         .to_string(),
                 );
             }
         }
         Some(other) => {
             return Err(format!(
-                "unsupported checker '{other}': expected auto, cargo, tsc, ruff, or go"
+                "unsupported checker '{other}': expected auto, cargo, tsc, ruff, go, or gdlint"
             ));
         }
     };
@@ -1067,5 +1179,35 @@ pkg/foo.go:4:14: fmt.Printf format %d has arg \"x\" of wrong type string\n";
         assert_eq!(diags_v[0].file, "pkg/foo.go");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn t_sh_15d_parses_gdlint_and_godot_check_diagnostics() {
+        let proj = Path::new("/tmp/godot_demo");
+        let raw_gdlint = "\
+scripts/player.gd:14: Error: Line is longer than 100 characters (max-line-length)\n\
+scripts/hud.gd:7: Warning: Unused argument 'delta' (unused-argument)\n";
+        let (tool, diags) = parse_auto(None, raw_gdlint, proj);
+        assert_eq!(tool, "gdlint");
+        assert_eq!(diags.len(), 2);
+        assert_eq!(diags[0].file, "scripts/player.gd");
+        assert_eq!(diags[0].line, 14);
+        assert_eq!(diags[0].severity, "error");
+        assert_eq!(diags[0].code.as_deref(), Some("max-line-length"));
+        assert_eq!(diags[1].file, "scripts/hud.gd");
+        assert_eq!(diags[1].line, 7);
+        assert_eq!(diags[1].severity, "warning");
+        assert_eq!(diags[1].code.as_deref(), Some("unused-argument"));
+
+        let raw_godot = "\
+ERROR: Parse Error: Identifier \"GameState\" not declared in the current scope.\n\
+   At: res://scripts/ui.gd:22\n";
+        let (tool2, diags2) = parse_auto(Some("godot"), raw_godot, proj);
+        assert_eq!(tool2, "gdlint");
+        assert_eq!(diags2.len(), 1);
+        assert_eq!(diags2[0].file, "scripts/ui.gd");
+        assert_eq!(diags2[0].line, 22);
+        assert_eq!(diags2[0].severity, "error");
+        assert_eq!(diags2[0].code.as_deref(), Some("godot_check"));
     }
 }

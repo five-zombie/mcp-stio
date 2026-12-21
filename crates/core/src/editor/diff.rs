@@ -425,7 +425,7 @@ fn formatter_command_for(
             vec!["--stdin-filepath", prettier_buffer_filename(lang, path)],
         )),
         AstLanguage::Python => Some(("ruff", vec!["format", "--stdin-filename", "buffer.py", "-"])),
-        AstLanguage::GdScript => None,
+        AstLanguage::GdScript => Some(("gdformat", vec!["-"])),
     }
 }
 
@@ -568,7 +568,7 @@ mod tests {
         );
         assert_eq!(
             formatter_command_for(AstLanguage::GdScript, Some("player.gd")),
-            None
+            Some(("gdformat", vec!["-"]))
         );
     }
 }

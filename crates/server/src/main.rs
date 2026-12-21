@@ -1435,6 +1435,7 @@ fn format_setup_token_block(token: &str, color: bool) -> String {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn systemd_quote_arg(arg: &str) -> String {
     if arg.is_empty()
         || arg
@@ -1448,6 +1449,7 @@ fn systemd_quote_arg(arg: &str) -> String {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn render_systemd_user_unit(
     bin_path: &std::path::Path,
     cfg: &config::Config,
@@ -1521,6 +1523,7 @@ fn render_systemd_user_unit(
     )
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn resolve_home_dir(env: &EnvLookup) -> PathBuf {
     match env.get("HOME").filter(|s| !s.trim().is_empty()) {
         Some(h) => PathBuf::from(h),
