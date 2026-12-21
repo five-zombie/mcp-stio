@@ -163,8 +163,27 @@ pub async fn tunnel_get(
             let listener_running = state.control.supervisor.is_running(&ws.id);
             let allows_public = {
                 let db = mcp_studio_core::lock(&state.runtime.db);
-                mcp_studio_storage::auth::workspace_allows_public_auth(db.conn(), &ws.id)
-                    .unwrap_or(false)
+                mcp_studio_storage::auth::workspace_allows_public_auth(db.conn(), &ws.id).map_err(
+                    |e| {
+                        state
+                            .runtime
+                            .metrics
+                            .persist_errors
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        state.control.logger.warn(
+                            "failed to evaluate workspace public auth policy",
+                            &[
+                                crate::logging::field("workspace_id", &ws.id),
+                                crate::logging::field("error", &e.to_string()),
+                            ],
+                        );
+                        ApiError::new(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "db_error",
+                            "failed to evaluate workspace public auth policy",
+                        )
+                    },
+                )?
             };
             let (synced_status, synced_err) = if !allows_public {
                 (

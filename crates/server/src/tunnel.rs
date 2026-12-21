@@ -232,7 +232,24 @@ impl TunnelSupervisor {
         let allows_public = {
             let conn = mcp_studio_core::lock(&state.runtime.db);
             mcp_studio_storage::auth::workspace_allows_public_auth(conn.conn(), workspace_id)
-                .unwrap_or(false)
+                .map_err(|e| {
+                    state
+                        .runtime
+                        .metrics
+                        .persist_errors
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    state.control.logger.warn(
+                        "failed to evaluate workspace public auth policy",
+                        &[
+                            crate::logging::field("workspace_id", workspace_id),
+                            crate::logging::field("error", &e.to_string()),
+                        ],
+                    );
+                    TunnelActionError::new(
+                        "db_error",
+                        format!("failed to evaluate workspace public auth policy: {e}"),
+                    )
+                })?
         };
         if !allows_public {
             return Err(TunnelActionError::new(
