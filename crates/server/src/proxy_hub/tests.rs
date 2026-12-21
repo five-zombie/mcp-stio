@@ -1599,8 +1599,11 @@ async fn as_d2_coordinated_tools_call_local_intercept_rate_limit_and_audit() {
     )
     .await;
     assert_eq!(upstream_calls.load(Ordering::SeqCst), 0);
-    let text_out = ok_resp["result"]["content"][0]["text"].as_str().unwrap();
-    let parsed_out: Value = serde_json::from_str(text_out).unwrap();
+    let text_out = ok_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected tool text output in proxy response: {ok_resp}"));
+    let parsed_out: Value = serde_json::from_str(text_out)
+        .unwrap_or_else(|e| panic!("expected JSON text output ({e}): {text_out}"));
     assert_eq!(parsed_out["issue_number"], 101);
     assert_eq!(parsed_out["author_login"], "mcp-studio-bot[bot]");
     assert_eq!(parsed_out["labels"], json!(["agent-support", "bug"]));
