@@ -11,8 +11,9 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mcp_studio_ast_engine::{
-    AstLanguage, LspDiagnostic, LspHoverInfo, LspSidecarSource, SymbolKind, SymbolSource,
-    detect_lsp_in_path, file_uri_to_rel_path, lsp_session_count, reap_lsp_sessions,
+    AstLanguage, CrossFileReference, LspDiagnostic, LspHoverInfo, LspSidecarSource, SymbolKind,
+    SymbolSource, WorkspaceSymbolHit, detect_lsp_in_path, file_uri_to_rel_path, lsp_session_count,
+    reap_lsp_sessions,
 };
 
 fn integration_lock() -> MutexGuard<'static, ()> {
@@ -68,6 +69,39 @@ fn wait_for_hover(
         let hover = source.hover_symbol(text, name).unwrap();
         if hover.is_some() || Instant::now() >= deadline {
             return hover;
+        }
+        thread::sleep(Duration::from_millis(300));
+    }
+}
+
+fn wait_for_workspace_symbols(
+    source: &LspSidecarSource,
+    query: &str,
+    predicate: impl Fn(&[WorkspaceSymbolHit]) -> bool,
+    timeout: Duration,
+) -> Vec<WorkspaceSymbolHit> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let hits = source.workspace_symbols(query).unwrap();
+        if predicate(&hits) || Instant::now() >= deadline {
+            return hits;
+        }
+        thread::sleep(Duration::from_millis(300));
+    }
+}
+
+fn wait_for_cross_file_references(
+    source: &LspSidecarSource,
+    text: &str,
+    name: &str,
+    predicate: impl Fn(&[CrossFileReference]) -> bool,
+    timeout: Duration,
+) -> Vec<CrossFileReference> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let refs = source.find_references_cross_file(text, name).unwrap();
+        if predicate(&refs) || Instant::now() >= deadline {
+            return refs;
         }
         thread::sleep(Duration::from_millis(300));
     }
@@ -197,7 +231,7 @@ pub fn caller() -> i32 {
 ";
     let beta_clean = "\
 pub fn other() -> i32 {
-    42
+    crate::alpha::compute(40) + 2
 }
 ";
     write_file(&dir.join("src/lib.rs"), "pub mod alpha;\npub mod beta;\n");
@@ -236,6 +270,32 @@ pub fn other() -> i32 {
         Some("src/alpha.rs")
     );
     assert!(file_uri_to_rel_path(&dir, "file:///etc/passwd").is_none());
+
+    // 0b. workspace/symbol via `with_warm_project_session` (before any `didOpen`)
+    let ws_hits = wait_for_workspace_symbols(
+        &lsp_alpha,
+        "compute",
+        |hits| {
+            hits.iter()
+                .any(|h| h.name == "compute" && h.location.path == "src/alpha.rs")
+        },
+        Duration::from_secs(20),
+    );
+    let ws_compute = ws_hits
+        .iter()
+        .find(|h| h.name == "compute" && h.location.path == "src/alpha.rs")
+        .unwrap_or_else(|| {
+            panic!("expected workspace/symbol hit for compute in src/alpha.rs, got: {ws_hits:?}")
+        });
+    assert_eq!(ws_compute.kind, SymbolKind::Function);
+    if let Some(range) = ws_compute.location.range() {
+        let slice = &alpha_clean[range.start_byte..range.end_byte];
+        assert!(
+            slice.contains("compute"),
+            "unexpected workspace/symbol slice: {slice:?}"
+        );
+    }
+    assert_eq!(lsp_session_count(), 1);
 
     // 1. didOpen + documentSymbol
     let (syms, _) = lsp_alpha
@@ -292,6 +352,39 @@ pub fn other() -> i32 {
         refs.len() >= 2,
         "expected at least 2 references to compute, got: {refs:?}"
     );
+
+    // 3b. cross-file references spanning src/alpha.rs and src/beta.rs
+    let xf_refs = wait_for_cross_file_references(
+        &lsp_alpha,
+        alpha_clean,
+        "compute",
+        |rs| {
+            rs.iter().any(|r| r.path == "src/alpha.rs")
+                && rs.iter().any(|r| r.path == "src/beta.rs")
+        },
+        Duration::from_secs(20),
+    );
+    assert!(
+        xf_refs.iter().any(|r| r.path == "src/alpha.rs")
+            && xf_refs.iter().any(|r| r.path == "src/beta.rs"),
+        "expected cross-file references in both src/alpha.rs and src/beta.rs, got: {xf_refs:?}"
+    );
+    for r in &xf_refs {
+        let (s, e) = r
+            .span
+            .byte_range
+            .unwrap_or_else(|| panic!("expected byte_range for {r:?}"));
+        let text = if r.path == "src/alpha.rs" {
+            alpha_clean
+        } else {
+            beta_clean
+        };
+        assert_eq!(
+            &text[s..e],
+            "compute",
+            "unexpected cross-file ref slice for {r:?}"
+        );
+    }
 
     // 4. didChange with type error -> error diagnostic appears on alpha.rs
     let alpha_err_diags =
@@ -371,7 +464,7 @@ func helper() int {
 package lspprobe
 
 func Other() int {
-\treturn 42
+\treturn Compute(40) + 2
 }
 ";
     write_file(&dir.join("alpha.go"), alpha_clean);
@@ -407,6 +500,32 @@ func Other() int {
         Some("alpha.go")
     );
     assert!(file_uri_to_rel_path(&dir, "file:///etc/passwd").is_none());
+
+    // 0b. workspace/symbol via `with_warm_project_session` (before any `didOpen`)
+    let ws_hits = wait_for_workspace_symbols(
+        &lsp_alpha,
+        "Compute",
+        |hits| {
+            hits.iter()
+                .any(|h| h.name == "Compute" && h.location.path == "alpha.go")
+        },
+        Duration::from_secs(20),
+    );
+    let ws_compute = ws_hits
+        .iter()
+        .find(|h| h.name == "Compute" && h.location.path == "alpha.go")
+        .unwrap_or_else(|| {
+            panic!("expected workspace/symbol hit for Compute in alpha.go, got: {ws_hits:?}")
+        });
+    assert_eq!(ws_compute.kind, SymbolKind::Function);
+    if let Some(range) = ws_compute.location.range() {
+        let slice = &alpha_clean[range.start_byte..range.end_byte];
+        assert!(
+            slice.contains("Compute"),
+            "unexpected workspace/symbol slice: {slice:?}"
+        );
+    }
+    assert_eq!(lsp_session_count(), 1);
 
     // 1. didOpen + documentSymbol + Go uppercase visibility
     let (syms, _) = lsp_alpha
@@ -468,6 +587,35 @@ func Other() int {
         refs.len() >= 2,
         "expected at least 2 references to Compute, got: {refs:?}"
     );
+
+    // 3b. cross-file references spanning alpha.go and beta.go
+    let xf_refs = wait_for_cross_file_references(
+        &lsp_alpha,
+        alpha_clean,
+        "Compute",
+        |rs| rs.iter().any(|r| r.path == "alpha.go") && rs.iter().any(|r| r.path == "beta.go"),
+        Duration::from_secs(20),
+    );
+    assert!(
+        xf_refs.iter().any(|r| r.path == "alpha.go") && xf_refs.iter().any(|r| r.path == "beta.go"),
+        "expected cross-file references in both alpha.go and beta.go, got: {xf_refs:?}"
+    );
+    for r in &xf_refs {
+        let (s, e) = r
+            .span
+            .byte_range
+            .unwrap_or_else(|| panic!("expected byte_range for {r:?}"));
+        let text = if r.path == "alpha.go" {
+            alpha_clean
+        } else {
+            beta_clean
+        };
+        assert_eq!(
+            &text[s..e],
+            "Compute",
+            "unexpected cross-file ref slice for {r:?}"
+        );
+    }
 
     // 4. didChange with type error -> error diagnostic appears on alpha.go
     let alpha_err_diags =

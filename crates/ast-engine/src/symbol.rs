@@ -136,6 +136,63 @@ pub struct Reference {
     pub range: Range,
 }
 
+/// A 0-based `(row, column)` span within a file (`column` in UTF-16 code units, matching LSP).
+///
+/// `byte_range` stores `(start_byte, end_byte)` when exact UTF-8 source text is available
+/// (active overlay or bounded disk read) and is `None` otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextSpan {
+    pub start: Position,
+    pub end: Position,
+    pub byte_range: Option<(usize, usize)>,
+}
+
+impl TextSpan {
+    /// Convert to a `Range` when exact UTF-8 byte offsets are known.
+    pub fn to_range(self) -> Option<Range> {
+        let (start_byte, end_byte) = self.byte_range?;
+        Some(Range {
+            start_byte,
+            end_byte,
+            start: self.start,
+            end: self.end,
+        })
+    }
+}
+
+/// A workspace-relative file location returned by cross-file queries (`T-SH.15`).
+///
+/// `span` is `None` when an LSP 3.17 `WorkspaceSymbol` supplies only a `uri` without a `range`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileLocation {
+    pub path: String,
+    pub span: Option<TextSpan>,
+}
+
+impl FileLocation {
+    /// Convert the inner span to a `Range` when both `span` and UTF-8 byte offsets are known.
+    pub fn range(&self) -> Option<Range> {
+        self.span?.to_range()
+    }
+}
+
+/// A cross-file reference occurrence with a workspace-relative POSIX path (`T-SH.15`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrossFileReference {
+    pub name: String,
+    pub path: String,
+    pub span: TextSpan,
+}
+
+/// A workspace-wide symbol match returned by `workspace/symbol` (`T-SH.15`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceSymbolHit {
+    pub name: String,
+    pub container_name: Option<String>,
+    pub kind: SymbolKind,
+    pub location: FileLocation,
+}
+
 /// Result of looking up a symbol's public contract hash — distinguishes a
 /// public symbol, a private symbol, and a missing symbol so callers can return
 /// an explicit error instead of silently degrading.

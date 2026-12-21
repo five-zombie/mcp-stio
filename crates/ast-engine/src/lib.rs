@@ -25,8 +25,8 @@ pub use lsp::{
 };
 pub use source::SymbolSource;
 pub use symbol::{
-    AstError, AstLanguage, ContractHash, Position, Range, Reference, Symbol, SymbolKind,
-    SyntaxError,
+    AstError, AstLanguage, ContractHash, CrossFileReference, FileLocation, Position, Range,
+    Reference, Symbol, SymbolKind, SyntaxError, TextSpan, WorkspaceSymbolHit,
 };
 pub use treesitter::{
     AstTransformMatch, ImportDecl, ImportDeclKind, TREE_SITTER_GO_VERSION, TreeSitterSource,

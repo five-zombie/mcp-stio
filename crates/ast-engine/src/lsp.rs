@@ -22,7 +22,10 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::source::SymbolSource;
-use crate::symbol::{AstError, AstLanguage, Position, Range, Reference, Symbol, SymbolKind};
+use crate::symbol::{
+    AstError, AstLanguage, CrossFileReference, FileLocation, Position, Range, Reference, Symbol,
+    SymbolKind, TextSpan, WorkspaceSymbolHit,
+};
 use crate::treesitter::{TreeSitterSource, definition_name_range_in};
 
 /// Default timeout for warm per-request LSP RPC calls (`documentSymbol`, `definition`, `references`).
@@ -34,6 +37,8 @@ pub const DEFAULT_LSP_OVERLAY_WAIT_MS: u64 = 2_000;
 pub const DEFAULT_LSP_IDLE_TTL_SECS: u64 = 120;
 pub const MAX_POOLED_LSP_SESSIONS: usize = 4;
 const MAX_LSP_FRAME_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CROSS_FILE_SOURCE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CROSS_FILE_SOURCE_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_LSP_STDERR_BYTES: usize = 4 * 1024;
 const LSP_STDERR_EOF_WAIT_MS: u64 = 50;
 const LSP_EXIT_GRACE_MS: u64 = 150;
@@ -429,6 +434,7 @@ impl LspSidecarSource {
                             "diagnostic": {}
                         },
                         "workspace": {
+                            "symbol": {},
                             "diagnostics": {
                                 "refreshSupport": true
                             }
@@ -657,6 +663,59 @@ impl LspSidecarSource {
         }
     }
 
+    fn request_references_raw(&self, source: &str, pos: Position) -> Result<Value, AstError> {
+        let (val, _) = self.with_warm_session(source, |session, uri| {
+            if !session.capabilities.references_provider {
+                return Ok(Value::Null);
+            }
+            session.request(
+                "textDocument/references",
+                json!({
+                    "textDocument": { "uri": uri },
+                    "position": { "line": pos.row, "character": pos.column },
+                    "context": { "includeDeclaration": false }
+                }),
+            )
+        })?;
+        Ok(val)
+    }
+
+    /// Query `textDocument/references` across all files contained within `project_dir`.
+    ///
+    /// Foreign URIs outside `project_dir`, symlink escapes, and malformed `file://` URIs are
+    /// dropped via `file_uri_to_rel_path`. Active document overlays use `source`; other files
+    /// use bounded cached UTF-8 disk reads for `byte_range` computation.
+    pub fn find_references_cross_file(
+        &self,
+        source: &str,
+        name: &str,
+    ) -> Result<Vec<CrossFileReference>, AstError> {
+        let leaf = name.rsplit("::").next().unwrap_or(name);
+        let Some(pos) = self.resolve_symbol_position(source, name)? else {
+            return Ok(Vec::new());
+        };
+        let val = self.request_references_raw(source, pos)?;
+        let active_rel = file_uri_to_rel_path(&self.project_dir, &self.document_uri());
+        Ok(parse_cross_file_references(
+            &val,
+            &self.project_dir,
+            active_rel.as_deref().map(|rel| (rel, source)),
+            leaf,
+        ))
+    }
+
+    /// Query `workspace/symbol` using a project-level session without opening any document
+    /// overlay. Returns `Ok(Vec::new())` when `workspaceSymbolProvider` is not advertised.
+    pub fn workspace_symbols(&self, query: &str) -> Result<Vec<WorkspaceSymbolHit>, AstError> {
+        let val = self.with_warm_project_session(|session| {
+            if !session.capabilities.workspace_symbol_provider {
+                return Ok(Value::Null);
+            }
+            session.request("workspace/symbol", json!({ "query": query }))
+        })?;
+        Ok(parse_workspace_symbols(&val, &self.project_dir))
+    }
+
     /// Query `textDocument/documentSymbol` and also return any published diagnostics.
     pub fn document_symbols_with_diagnostics(
         &self,
@@ -750,20 +809,7 @@ impl SymbolSource for LspSidecarSource {
             return Ok(Vec::new());
         };
 
-        let (val, _) = self.with_warm_session(source, |session, uri| {
-            if !session.capabilities.references_provider {
-                return Ok(Value::Null);
-            }
-            session.request(
-                "textDocument/references",
-                json!({
-                    "textDocument": { "uri": uri },
-                    "position": { "line": pos.row, "character": pos.column },
-                    "context": { "includeDeclaration": false }
-                }),
-            )
-        })?;
-
+        let val = self.request_references_raw(source, pos)?;
         Ok(parse_references(&val, source, &doc_uri, leaf))
     }
 
@@ -1713,29 +1759,117 @@ fn line_col_to_byte_offset(source: &str, target_line: usize, target_col_utf16: u
     line_start + rest.find('\n').unwrap_or(rest.len())
 }
 
-fn parse_lsp_range(val: &Value, source: &str) -> Option<Range> {
+fn parse_lsp_positions(val: &Value) -> Option<(Position, Position)> {
     let start = val.get("start")?;
     let end = val.get("end")?;
     let s_line = start.get("line")?.as_u64()? as usize;
     let s_col = start.get("character")?.as_u64()? as usize;
     let e_line = end.get("line")?.as_u64()? as usize;
     let e_col = end.get("character")?.as_u64()? as usize;
-
-    let start_byte = line_col_to_byte_offset(source, s_line, s_col);
-    let end_byte = line_col_to_byte_offset(source, e_line, e_col).max(start_byte);
-
-    Some(Range {
-        start_byte,
-        end_byte,
-        start: Position {
+    Some((
+        Position {
             row: s_line,
             column: s_col,
         },
-        end: Position {
+        Position {
             row: e_line,
             column: e_col,
         },
+    ))
+}
+
+fn parse_text_span(val: &Value, source: Option<&str>) -> Option<TextSpan> {
+    let (start, end) = parse_lsp_positions(val)?;
+    let byte_range = source.map(|src| {
+        let start_byte = line_col_to_byte_offset(src, start.row, start.column);
+        let end_byte = line_col_to_byte_offset(src, end.row, end.column).max(start_byte);
+        (start_byte, end_byte)
+    });
+    Some(TextSpan {
+        start,
+        end,
+        byte_range,
     })
+}
+
+fn parse_lsp_range(val: &Value, source: &str) -> Option<Range> {
+    parse_text_span(val, Some(source))?.to_range()
+}
+
+fn read_bounded_project_utf8(root: &Path, rel_path: &str, max_bytes: usize) -> Option<String> {
+    let full = root.join(rel_path);
+    let sym_meta = fs::symlink_metadata(&full).ok()?;
+    if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+        return None;
+    }
+    let canon = fs::canonicalize(&full).ok()?;
+    if !canon.starts_with(root) || canon == *root {
+        return None;
+    }
+    let file = fs::File::open(&canon).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_bytes as u64 {
+        return None;
+    }
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    file.take(limit).read_to_end(&mut buf).ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+struct CrossFileSourceCache<'a> {
+    root: Option<PathBuf>,
+    active_doc: Option<(&'a str, &'a str)>,
+    disk_cache: HashMap<String, Option<String>>,
+    cached_bytes: usize,
+}
+
+impl<'a> CrossFileSourceCache<'a> {
+    fn new(project_dir: &Path, active_doc: Option<(&'a str, &'a str)>) -> Self {
+        let root = match fs::canonicalize(project_dir) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                eprintln!(
+                    "mcp-studio-ast-engine: failed to canonicalize project_dir for cross-file read '{}': {e}",
+                    project_dir.display()
+                );
+                None
+            }
+        };
+        Self {
+            root,
+            active_doc,
+            disk_cache: HashMap::new(),
+            cached_bytes: 0,
+        }
+    }
+
+    fn get(&mut self, rel_path: &str) -> Option<&str> {
+        if let Some((active_rel, active_src)) = self.active_doc
+            && active_rel == rel_path
+        {
+            return Some(active_src);
+        }
+        if !self.disk_cache.contains_key(rel_path) {
+            let loaded = self.root.as_ref().and_then(|root| {
+                read_bounded_project_utf8(root, rel_path, MAX_CROSS_FILE_SOURCE_BYTES)
+            });
+            let added = loaded.as_ref().map_or(0, String::len);
+            if loaded.is_some()
+                && self.cached_bytes.saturating_add(added) <= MAX_CROSS_FILE_SOURCE_CACHE_BYTES
+            {
+                self.cached_bytes = self.cached_bytes.saturating_add(added);
+                self.disk_cache.insert(rel_path.to_string(), loaded);
+            } else {
+                // Record `None` to avoid re-reading oversized/unreadable files or exceeding cache cap.
+                self.disk_cache.insert(rel_path.to_string(), None);
+            }
+        }
+        self.disk_cache.get(rel_path).and_then(|o| o.as_deref())
+    }
 }
 
 /// Map LSP `SymbolKind` numbers to `mcp-studio`'s 5-kind contract aligned with
@@ -1890,6 +2024,105 @@ fn parse_references(
                 range,
             });
         }
+    }
+    out
+}
+
+fn parse_cross_file_references(
+    result: &Value,
+    project_dir: &Path,
+    active_doc: Option<(&str, &str)>,
+    leaf_name: &str,
+) -> Vec<CrossFileReference> {
+    let Some(arr) = result.as_array() else {
+        return Vec::new();
+    };
+    let mut cache = CrossFileSourceCache::new(project_dir, active_doc);
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(uri) = item
+            .get("uri")
+            .or_else(|| item.get("targetUri"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        let Some(path) = file_uri_to_rel_path(project_dir, uri) else {
+            continue;
+        };
+        let Some(range_val) = item
+            .get("range")
+            .or_else(|| item.get("targetSelectionRange"))
+            .or_else(|| item.get("targetRange"))
+        else {
+            continue;
+        };
+        let src = cache.get(&path);
+        let Some(span) = parse_text_span(range_val, src) else {
+            continue;
+        };
+        out.push(CrossFileReference {
+            name: leaf_name.to_string(),
+            path,
+            span,
+        });
+    }
+    out
+}
+
+fn parse_workspace_symbols(result: &Value, project_dir: &Path) -> Vec<WorkspaceSymbolHit> {
+    let Some(arr) = result.as_array() else {
+        return Vec::new();
+    };
+    let mut cache = CrossFileSourceCache::new(project_dir, None);
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(name) = item
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(kind) = item
+            .get("kind")
+            .and_then(Value::as_u64)
+            .and_then(map_lsp_symbol_kind)
+        else {
+            continue;
+        };
+        let Some(loc) = item.get("location") else {
+            continue;
+        };
+        let Some(uri) = loc.get("uri").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(path) = file_uri_to_rel_path(project_dir, uri) else {
+            continue;
+        };
+        let span = match loc.get("range") {
+            None | Some(Value::Null) => None,
+            Some(range_val) => {
+                let src = cache.get(&path);
+                let Some(parsed) = parse_text_span(range_val, src) else {
+                    continue;
+                };
+                Some(parsed)
+            }
+        };
+        let container_name = item
+            .get("containerName")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        out.push(WorkspaceSymbolHit {
+            name: name.to_string(),
+            container_name,
+            kind,
+            location: FileLocation { path, span },
+        });
     }
     out
 }
@@ -3837,6 +4070,405 @@ LOG_PATH = {log_lit}
         assert_eq!(ok_entries[0]["pos"]["line"], 0);
         assert_eq!(ok_entries[0]["pos"]["character"], expected_col);
 
+        let _ = fs::remove_dir_all(&base_tmp);
+    }
+
+    #[test]
+    fn t_sh_15_cross_file_references_and_workspace_symbols() {
+        let base_tmp = std::env::temp_dir().join(format!(
+            "mcp_studio_lsp_tsh15_xf_{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let proj = base_tmp.join("proj");
+        let outside = base_tmp.join("outside.rs");
+        fs::create_dir_all(proj.join("src")).unwrap();
+
+        let alpha_disk = "pub fn target() {}\n// disk version\n";
+        let alpha_overlay = "pub fn target() {}\npub fn call() { target(); }\n";
+        let beta_disk = "/* 🚀 */ pub fn caller() { target(); }\n";
+        let binary_path = proj.join("src").join("bin.rs");
+        let huge_path = proj.join("src").join("huge.rs");
+
+        fs::write(proj.join("src").join("alpha.rs"), alpha_disk).unwrap();
+        fs::write(proj.join("src").join("beta.rs"), beta_disk).unwrap();
+        fs::write(&binary_path, [0xff, 0xfe, 0x80]).unwrap();
+        fs::write(&huge_path, vec![b'a'; MAX_CROSS_FILE_SOURCE_BYTES + 1]).unwrap();
+        fs::write(&outside, "pub fn secret() {}\n").unwrap();
+
+        let alpha_uri = path_to_file_uri(&proj.join("src").join("alpha.rs"));
+        let beta_uri = path_to_file_uri(&proj.join("src").join("beta.rs"));
+        let binary_uri = path_to_file_uri(&binary_path);
+        let huge_uri = path_to_file_uri(&huge_path);
+        let missing_uri = path_to_file_uri(&proj.join("src").join("ghost.rs"));
+        let outside_uri = path_to_file_uri(&outside);
+
+        #[cfg(unix)]
+        let escape_uri = {
+            let link = proj.join("src").join("escape.rs");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            path_to_file_uri(&link)
+        };
+
+        let beta_col =
+            byte_offset_to_line_col_utf16(beta_disk, beta_disk.find("target").unwrap()).column;
+        let overlay_call_col =
+            byte_offset_to_line_col_utf16(alpha_overlay, alpha_overlay.rfind("target").unwrap())
+                .column;
+
+        // 1. Cross-file references parsing (overlay vs disk, non-UTF-8, oversized, missing, LocationLink, rejects).
+        let mut raw_refs = vec![
+            // Active overlay file (line 1 exists only in overlay, not disk!)
+            json!({
+                "uri": alpha_uri,
+                "range": {
+                    "start": { "line": 1, "character": overlay_call_col },
+                    "end": { "line": 1, "character": overlay_call_col + 6 }
+                }
+            }),
+            // Sibling file with multi-byte emoji before `target` (UTF-16 column)
+            json!({
+                "targetUri": beta_uri,
+                "targetSelectionRange": {
+                    "start": { "line": 0, "character": beta_col },
+                    "end": { "line": 0, "character": beta_col + 6 }
+                }
+            }),
+            // Valid contained paths whose contents cannot be decoded / exceed cap / do not exist
+            json!({
+                "uri": binary_uri,
+                "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 3 } }
+            }),
+            json!({
+                "uri": huge_uri,
+                "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 6 } }
+            }),
+            json!({
+                "uri": missing_uri,
+                "range": { "start": { "line": 2, "character": 4 }, "end": { "line": 2, "character": 10 } }
+            }),
+            // Rejected entries: outside, missing uri, malformed range, traversal
+            json!({
+                "uri": outside_uri,
+                "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 6 } }
+            }),
+            json!({
+                "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 6 } }
+            }),
+            json!({
+                "uri": beta_uri,
+                "range": { "start": { "line": 0 } }
+            }),
+            json!({
+                "uri": format!("{}/src/%2E%2E/outside.rs", path_to_file_uri(&proj)),
+                "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 6 } }
+            }),
+        ];
+        #[cfg(unix)]
+        raw_refs.push(json!({
+            "uri": escape_uri,
+            "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 6 } }
+        }));
+
+        let xf_refs = parse_cross_file_references(
+            &Value::Array(raw_refs),
+            &proj,
+            Some(("src/alpha.rs", alpha_overlay)),
+            "target",
+        );
+        assert_eq!(xf_refs.len(), 5, "{xf_refs:?}");
+
+        assert_eq!(xf_refs[0].path, "src/alpha.rs");
+        assert_eq!(xf_refs[0].name, "target");
+        let (as_, ae) = xf_refs[0].span.byte_range.unwrap();
+        assert_eq!(&alpha_overlay[as_..ae], "target");
+        assert_eq!(xf_refs[0].span.to_range().unwrap().start_byte, as_);
+
+        assert_eq!(xf_refs[1].path, "src/beta.rs");
+        let (bs, be) = xf_refs[1].span.byte_range.unwrap();
+        assert_eq!(&beta_disk[bs..be], "target");
+
+        assert_eq!(xf_refs[2].path, "src/bin.rs");
+        assert!(xf_refs[2].span.byte_range.is_none());
+        assert!(xf_refs[2].span.to_range().is_none());
+
+        assert_eq!(xf_refs[3].path, "src/huge.rs");
+        assert!(xf_refs[3].span.byte_range.is_none());
+
+        assert_eq!(xf_refs[4].path, "src/ghost.rs");
+        assert!(xf_refs[4].span.byte_range.is_none());
+        assert_eq!(xf_refs[4].span.start, Position { row: 2, column: 4 });
+
+        // 2. Workspace symbols parsing (SymbolInformation, URI-only WorkspaceSymbol, null range, rejects).
+        let raw_ws = json!([
+            {
+                "name": "target",
+                "kind": 12,
+                "containerName": "alpha",
+                "location": {
+                    "uri": alpha_uri,
+                    "range": {
+                        "start": { "line": 0, "character": 7 },
+                        "end": { "line": 0, "character": 13 }
+                    }
+                }
+            },
+            {
+                "name": "caller",
+                "kind": 12,
+                "location": { "uri": beta_uri }
+            },
+            {
+                "name": "AlphaStruct",
+                "kind": 23,
+                "containerName": "   ",
+                "location": { "uri": alpha_uri, "range": null }
+            },
+            // Dropped: unmapped kind (Constant = 14), malformed range, empty name, outside URI
+            {
+                "name": "CONST_VAL",
+                "kind": 14,
+                "location": { "uri": alpha_uri }
+            },
+            {
+                "name": "bad_range",
+                "kind": 12,
+                "location": { "uri": alpha_uri, "range": { "start": "oops" } }
+            },
+            {
+                "name": "   ",
+                "kind": 12,
+                "location": { "uri": alpha_uri }
+            },
+            {
+                "name": "secret",
+                "kind": 12,
+                "location": { "uri": outside_uri }
+            }
+        ]);
+        let ws_hits = parse_workspace_symbols(&raw_ws, &proj);
+        assert_eq!(ws_hits.len(), 3, "{ws_hits:?}");
+
+        assert_eq!(ws_hits[0].name, "target");
+        assert_eq!(ws_hits[0].container_name.as_deref(), Some("alpha"));
+        assert_eq!(ws_hits[0].kind, SymbolKind::Function);
+        assert_eq!(ws_hits[0].location.path, "src/alpha.rs");
+        let r0 = ws_hits[0].location.range().unwrap();
+        assert_eq!(&alpha_disk[r0.start_byte..r0.end_byte], "target");
+
+        assert_eq!(ws_hits[1].name, "caller");
+        assert!(ws_hits[1].container_name.is_none());
+        assert_eq!(ws_hits[1].location.path, "src/beta.rs");
+        assert!(ws_hits[1].location.span.is_none());
+        assert!(ws_hits[1].location.range().is_none());
+
+        assert_eq!(ws_hits[2].name, "AlphaStruct");
+        assert!(ws_hits[2].container_name.is_none());
+        assert_eq!(ws_hits[2].kind, SymbolKind::Struct);
+        assert!(ws_hits[2].location.span.is_none());
+
+        // 3. Mock LSP verification: `workspace.symbol` advertised (no `applyEdit`),
+        //    capability gating suppresses `workspace/symbol` RPC, and live call uses
+        //    `with_warm_project_session` with zero `didOpen`.
+        let _guard = pool_test_lock();
+        reap_lsp_sessions(Duration::ZERO, 0);
+
+        let log_gated = base_tmp.join("ws_gated.jsonl");
+        let log_gated_lit =
+            serde_json::to_string(&log_gated.to_string_lossy().into_owned()).unwrap();
+        let mock_gated = base_tmp.join("mock_ws_gated.py");
+        fs::write(
+            &mock_gated,
+            [
+                "#!/usr/bin/env python3",
+                "import sys, json",
+                &format!("LOG_PATH = {log_gated_lit}"),
+                "def log(ev):",
+                "    with open(LOG_PATH, 'a', encoding='utf-8') as f: f.write(json.dumps(ev) + '\\n')",
+                "def read_msg():",
+                "    hdr = {}",
+                "    while True:",
+                "        line = sys.stdin.buffer.readline().decode('ascii')",
+                "        if not line: return None",
+                "        line = line.strip()",
+                "        if not line: break",
+                "        if ':' in line:",
+                "            k, v = line.split(':', 1); hdr[k.strip().lower()] = v.strip()",
+                "    n = int(hdr.get('content-length', '0'))",
+                "    return json.loads(sys.stdin.buffer.read(n).decode('utf-8')) if n > 0 else None",
+                "def send_msg(obj):",
+                "    raw = json.dumps(obj).encode('utf-8')",
+                "    sys.stdout.buffer.write(f'Content-Length: {len(raw)}\\r\\n\\r\\n'.encode('ascii') + raw)",
+                "    sys.stdout.buffer.flush()",
+                "while True:",
+                "    msg = read_msg()",
+                "    if msg is None: break",
+                "    m = msg.get('method')",
+                "    rid = msg.get('id')",
+                "    log({'method': m})",
+                "    if m == 'initialize':",
+                "        log({'caps': msg['params']['capabilities']})",
+                "        send_msg({'jsonrpc': '2.0', 'id': rid, 'result': {'capabilities': {'workspaceSymbolProvider': False, 'referencesProvider': False}}})",
+                "    elif m == 'workspace/symbol':",
+                "        send_msg({'jsonrpc': '2.0', 'id': rid, 'result': [{'name': 'should_not_run', 'kind': 12, 'location': {'uri': 'file:///tmp/x.rs'}}]})",
+                "    elif m == 'textDocument/references':",
+                "        send_msg({'jsonrpc': '2.0', 'id': rid, 'result': []})",
+                "    elif m == 'shutdown':",
+                "        send_msg({'jsonrpc': '2.0', 'id': rid, 'result': None})",
+                "    elif m == 'exit':",
+                "        break",
+                "",
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+
+        let lsp_gated = LspSidecarSource::new(&proj)
+            .with_file_path("src/alpha.rs")
+            .with_binary("python3")
+            .with_args([mock_gated.to_string_lossy().to_string()])
+            .with_init_timeout(Duration::from_secs(2))
+            .with_timeout(Duration::from_secs(2));
+
+        assert!(lsp_gated.workspace_symbols("target").unwrap().is_empty());
+        assert!(
+            lsp_gated
+                .find_references_cross_file(alpha_overlay, "target")
+                .unwrap()
+                .is_empty()
+        );
+        reap_lsp_sessions(Duration::ZERO, 0);
+
+        let gated_events: Vec<Value> = fs::read_to_string(&log_gated)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let client_caps = gated_events
+            .iter()
+            .find_map(|e| e.get("caps"))
+            .expect("client caps logged");
+        assert!(client_caps["workspace"].get("symbol").is_some());
+        assert!(client_caps["workspace"].get("applyEdit").is_none());
+        assert!(
+            gated_events
+                .iter()
+                .all(|e| e.get("method").and_then(Value::as_str) != Some("workspace/symbol")),
+            "workspace_symbol_provider=false must suppress RPC: {gated_events:?}"
+        );
+        assert!(
+            gated_events
+                .iter()
+                .all(|e| e.get("method").and_then(Value::as_str) != Some("textDocument/references")),
+            "references_provider=false must suppress RPC: {gated_events:?}"
+        );
+
+        // Live mock server supporting both `workspace/symbol` and cross-file `textDocument/references`.
+        let log_ok = base_tmp.join("ws_ok.jsonl");
+        let log_ok_lit = serde_json::to_string(&log_ok.to_string_lossy().into_owned()).unwrap();
+        let alpha_uri_lit = serde_json::to_string(&alpha_uri).unwrap();
+        let beta_uri_lit = serde_json::to_string(&beta_uri).unwrap();
+        let outside_uri_lit = serde_json::to_string(&outside_uri).unwrap();
+        let mock_ok = base_tmp.join("mock_ws_ok.py");
+        fs::write(
+            &mock_ok,
+            [
+                "#!/usr/bin/env python3",
+                "import sys, json",
+                &format!("LOG_PATH = {log_ok_lit}"),
+                &format!("ALPHA_URI = {alpha_uri_lit}"),
+                &format!("BETA_URI = {beta_uri_lit}"),
+                &format!("OUTSIDE_URI = {outside_uri_lit}"),
+                &format!("BETA_COL = {beta_col}"),
+                &format!("OVERLAY_COL = {overlay_call_col}"),
+                "def log(ev):",
+                "    with open(LOG_PATH, 'a', encoding='utf-8') as f: f.write(json.dumps(ev) + '\\n')",
+                "def read_msg():",
+                "    hdr = {}",
+                "    while True:",
+                "        line = sys.stdin.buffer.readline().decode('ascii')",
+                "        if not line: return None",
+                "        line = line.strip()",
+                "        if not line: break",
+                "        if ':' in line:",
+                "            k, v = line.split(':', 1); hdr[k.strip().lower()] = v.strip()",
+                "    n = int(hdr.get('content-length', '0'))",
+                "    return json.loads(sys.stdin.buffer.read(n).decode('utf-8')) if n > 0 else None",
+                "def send_msg(obj):",
+                "    raw = json.dumps(obj).encode('utf-8')",
+                "    sys.stdout.buffer.write(f'Content-Length: {len(raw)}\\r\\n\\r\\n'.encode('ascii') + raw)",
+                "    sys.stdout.buffer.flush()",
+                "while True:",
+                "    msg = read_msg()",
+                "    if msg is None: break",
+                "    m = msg.get('method')",
+                "    rid = msg.get('id')",
+                "    log({'method': m})",
+                "    if m == 'initialize':",
+                "        send_msg({'jsonrpc': '2.0', 'id': rid, 'result': {'capabilities': {'workspaceSymbolProvider': True, 'referencesProvider': True}}})",
+                "    elif m == 'workspace/symbol':",
+                "        send_msg({'jsonrpc': '2.0', 'id': rid, 'result': [",
+                "            {'name': 'target', 'kind': 12, 'containerName': 'alpha', 'location': {'uri': ALPHA_URI, 'range': {'start': {'line': 0, 'character': 7}, 'end': {'line': 0, 'character': 13}}}},",
+                "            {'name': 'caller', 'kind': 12, 'location': {'uri': BETA_URI}},",
+                "            {'name': 'secret', 'kind': 12, 'location': {'uri': OUTSIDE_URI}}",
+                "        ]})",
+                "    elif m == 'textDocument/references':",
+                "        send_msg({'jsonrpc': '2.0', 'id': rid, 'result': [",
+                "            {'uri': ALPHA_URI, 'range': {'start': {'line': 1, 'character': OVERLAY_COL}, 'end': {'line': 1, 'character': OVERLAY_COL + 6}}},",
+                "            {'uri': BETA_URI, 'range': {'start': {'line': 0, 'character': BETA_COL}, 'end': {'line': 0, 'character': BETA_COL + 6}}},",
+                "            {'uri': OUTSIDE_URI, 'range': {'start': {'line': 0, 'character': 7}, 'end': {'line': 0, 'character': 13}}}",
+                "        ]})",
+                "    elif m == 'shutdown':",
+                "        send_msg({'jsonrpc': '2.0', 'id': rid, 'result': None})",
+                "    elif m == 'exit':",
+                "        break",
+                "",
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+
+        let lsp_ok = LspSidecarSource::new(&proj)
+            .with_file_path("src/alpha.rs")
+            .with_binary("python3")
+            .with_args([mock_ok.to_string_lossy().to_string()])
+            .with_init_timeout(Duration::from_secs(2))
+            .with_timeout(Duration::from_secs(2));
+
+        let hits = lsp_ok.workspace_symbols("target").unwrap();
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        assert_eq!(hits[0].location.path, "src/alpha.rs");
+        assert_eq!(hits[1].location.path, "src/beta.rs");
+        assert!(hits[1].location.span.is_none());
+
+        // `workspace_symbols` used `with_warm_project_session`: zero `didOpen` emitted so far.
+        let before_refs: Vec<Value> = fs::read_to_string(&log_ok)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(
+            before_refs
+                .iter()
+                .all(|e| e.get("method").and_then(Value::as_str) != Some("textDocument/didOpen")),
+            "workspace_symbols() must not emit didOpen: {before_refs:?}"
+        );
+
+        let refs = lsp_ok
+            .find_references_cross_file(alpha_overlay, "target")
+            .unwrap();
+        assert_eq!(refs.len(), 2, "{refs:?}");
+        assert_eq!(refs[0].path, "src/alpha.rs");
+        assert_eq!(refs[1].path, "src/beta.rs");
+        let (r0s, r0e) = refs[0].span.byte_range.unwrap();
+        assert_eq!(&alpha_overlay[r0s..r0e], "target");
+        let (r1s, r1e) = refs[1].span.byte_range.unwrap();
+        assert_eq!(&beta_disk[r1s..r1e], "target");
+
+        reap_lsp_sessions(Duration::ZERO, 0);
         let _ = fs::remove_dir_all(&base_tmp);
     }
 }
