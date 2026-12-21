@@ -1376,7 +1376,8 @@ async fn as_d2_coordinated_tools_call_local_intercept_rate_limit_and_audit() {
     let gh_app = Router::new()
             .route(
                 "/app/installations/777001/access_tokens",
-                post(|| async {
+                // Drain incoming POST bytes before responding to mitigate macOS/BSD RST on unread sockets (`os error 22`).
+                post(|_body: axum::body::Bytes| async {
                     (
                         StatusCode::CREATED,
                         Json(json!({
