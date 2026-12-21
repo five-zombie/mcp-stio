@@ -1,0 +1,317 @@
+//! Ticket workspace directory lookup, lock checks, scope matching, and manifest validation.
+
+use std::path::PathBuf;
+
+use rusqlite::{OptionalExtension, params};
+use serde_json::{Value, json};
+
+use mcp_studio_core::queue::ToolFailure;
+use mcp_studio_core::tickets as domain;
+use mcp_studio_storage::tickets as repo;
+use mcp_studio_storage::tickets::TicketError;
+
+use super::{fail, manifest_symbol_resolver};
+
+pub(super) fn workspace_project_dir(
+    conn: &rusqlite::Connection,
+    workspace_id: &str,
+) -> Result<Option<PathBuf>, ToolFailure> {
+    mcp_studio_storage::workspaces::get(conn, workspace_id)
+        .map(|opt| {
+            opt.map(|w| w.project_dir)
+                .filter(|p| !p.trim().is_empty())
+                .map(PathBuf::from)
+        })
+        .map_err(|e| {
+            ToolFailure::new(
+                "db_error",
+                format!("failed to load workspace project_dir: {e}"),
+            )
+        })
+}
+
+pub(super) fn workspace_knowledge_dir(
+    conn: &rusqlite::Connection,
+    workspace_id: &str,
+) -> Result<String, ToolFailure> {
+    mcp_studio_storage::workspaces::get(conn, workspace_id)
+        .map(|opt| {
+            opt.map(|w| crate::knowledges::effective_knowledge_dir(&w.knowledge_dir))
+                .unwrap_or_else(|| crate::knowledges::KNOWLEDGES_DIR.to_string())
+        })
+        .map_err(|e| {
+            ToolFailure::new(
+                "db_error",
+                format!("failed to load workspace knowledge_dir: {e}"),
+            )
+        })
+}
+
+pub(super) fn resolve_effective_file_targets(
+    ticket: &repo::Ticket,
+    args: &Value,
+) -> Vec<domain::FileTarget> {
+    let parsed = repo::parse_ticket_files(&ticket.files_json);
+    if !parsed.is_empty() {
+        return parsed;
+    }
+    let scope_entries = args
+        .get("scope_json")
+        .or_else(|| args.get("scope"))
+        .map(parse_scope_entries)
+        .unwrap_or_default();
+    scope_entries
+        .into_iter()
+        .map(|path| domain::FileTarget {
+            op: domain::FileOp::Update,
+            path,
+            symbol: None,
+        })
+        .collect()
+}
+
+pub(super) fn ensure_ticket_lock(
+    conn: &rusqlite::Connection,
+    workspace_id: &str,
+    ticket_id: &str,
+    path: &str,
+    symbol: &str,
+) -> Result<(), ToolFailure> {
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT ticket_id FROM ticket_locks WHERE workspace_id = ?1 AND path = ?2 AND symbol = ?3",
+            params![workspace_id, path, symbol],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
+    if existing.as_deref() == Some(ticket_id) {
+        return Ok(());
+    }
+    repo::add_lock(conn, workspace_id, ticket_id, path, symbol).map_err(|e| match e {
+        TicketError::Duplicate(msg) => ToolFailure::new("lock_conflict", msg),
+        other => fail(other),
+    })
+}
+
+pub(super) fn verify_ticket_holds_lock(
+    conn: &rusqlite::Connection,
+    workspace_id: &str,
+    ticket_id: &str,
+    path: &str,
+    lock_symbol: &str,
+) -> Result<(), ToolFailure> {
+    // Check if ticket holds a whole-file lock `(path, "")` or matching symbol lock on `path`.
+    let held_symbols: Vec<String> = if let Ok(mut stmt) = conn.prepare(
+        "SELECT symbol FROM ticket_locks WHERE workspace_id = ?1 AND ticket_id = ?2 AND path = ?3",
+    ) && let Ok(rows) =
+        stmt.query_map(params![workspace_id, ticket_id, path], |r| r.get(0))
+    {
+        rows.flatten().collect()
+    } else {
+        Vec::new()
+    };
+
+    if held_symbols.iter().any(|s| s.is_empty()) {
+        return Ok(());
+    }
+    if !lock_symbol.is_empty() && held_symbols.iter().any(|s| s == lock_symbol) {
+        return Ok(());
+    }
+    if lock_symbol.is_empty() && !held_symbols.is_empty() {
+        // Symbol-locked files reject whole-file edits in VirtualEditorManager with a descriptive error.
+        return Ok(());
+    }
+    Err(ToolFailure::new(
+        "scope_denied",
+        if lock_symbol.is_empty() {
+            format!("ticket '{ticket_id}' does not hold a lock on '{path}'")
+        } else {
+            format!("ticket '{ticket_id}' does not hold a lock on '{path}#{lock_symbol}'")
+        },
+    ))
+}
+
+/// Truncate `text` safely at a UTF-8 character boundary within `max_chars` (`T-10.4`).
+pub fn truncate_utf8_chars(text: &str, max_chars: usize) -> (String, bool) {
+    if text.chars().count() <= max_chars {
+        return (text.to_string(), false);
+    }
+    let suffix = format!("...[truncated to {max_chars} chars]");
+    let keep = max_chars.saturating_sub(suffix.chars().count());
+    let prefix: String = text.chars().take(keep).collect();
+    (format!("{prefix}{suffix}"), true)
+}
+
+pub(super) fn parse_scope_entries(val: &Value) -> Vec<String> {
+    match val {
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty())
+            .collect(),
+        Value::String(s) => match serde_json::from_str::<Vec<String>>(s) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!(
+                    "{}",
+                    json!({
+                        "level": "warn",
+                        "msg": "invalid JSON string for scope entries; ignoring",
+                        "error": e.to_string(),
+                    })
+                );
+                Vec::new()
+            }
+        }
+        .into_iter()
+        .map(|x| x.trim().to_string())
+        .filter(|x| !x.is_empty())
+        .collect(),
+        _ => Vec::new(),
+    }
+}
+
+pub(super) fn path_in_scope(rel_path: &str, scope: &[String]) -> bool {
+    let norm = rel_path.trim().trim_start_matches("./");
+    for entry in scope {
+        let e = entry.trim().trim_start_matches("./").trim_end_matches('/');
+        if e.is_empty() {
+            continue;
+        }
+        if e == "*" || norm == e || norm.starts_with(&format!("{e}/")) {
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)] // manifest validator receives workspace policy + AST context directly
+pub(crate) fn validate_bugfix_manifest_targets(
+    proj_dir: Option<&std::path::Path>,
+    knowledge_dir: &str,
+    targets: &[domain::FileTarget],
+    ignored_paths: &[String],
+    symbol_source_mode: &str,
+    lsp_allowed: bool,
+    trusted_dir_projects: &[PathBuf],
+    tool_label: &str,
+) -> Result<(), ToolFailure> {
+    let kdir = crate::knowledges::effective_knowledge_dir(knowledge_dir);
+    for target in targets {
+        if crate::virtual_editor::is_knowledges_path_in(&target.path, &kdir) {
+            return Err(ToolFailure::new(
+                "scope_denied",
+                format!("{tool_label} files cannot include {kdir}/"),
+            ));
+        }
+    }
+    let Some(dir) = proj_dir else {
+        return Ok(());
+    };
+    let enforce_trusted = !trusted_dir_projects.is_empty();
+    let manifest_paths = domain::scope_paths_from_manifest(targets);
+    let mode =
+        mcp_studio_ast_engine::SymbolSourceMode::parse(symbol_source_mode).unwrap_or_default();
+    use mcp_studio_ast_engine::SymbolSource;
+
+    for target in targets {
+        let safe_abs = mcp_studio_core::policy::resolve_safe_path(
+            dir,
+            &target.path,
+            ignored_paths,
+            enforce_trusted,
+            trusted_dir_projects,
+        )
+        .map_err(|e| ToolFailure::new("scope_denied", e.to_string()))?;
+        match target.op {
+            domain::FileOp::Create => {
+                if safe_abs.exists() {
+                    return Err(ToolFailure::new(
+                        "invalid_params",
+                        format!(
+                            "cannot create '{}': file already exists on disk",
+                            target.path
+                        ),
+                    ));
+                }
+            }
+            domain::FileOp::Update | domain::FileOp::Delete => {
+                if !safe_abs.exists() {
+                    return Err(ToolFailure::new(
+                        "invalid_params",
+                        format!("target file '{}' does not exist on disk", target.path),
+                    ));
+                }
+                if let Some(ref sym) = target.symbol {
+                    let src = std::fs::read_to_string(&safe_abs).map_err(|e| {
+                        ToolFailure::new(
+                            "io_error",
+                            format!("failed to read '{}': {e}", target.path),
+                        )
+                    })?;
+                    let resolver = manifest_symbol_resolver(mode, dir, &target.path, lsp_allowed);
+                    let found = resolver
+                        .find_definition(&src, sym)
+                        .map_err(|e| ToolFailure::new("ast_error", e.to_string()))?;
+                    if found.is_none() {
+                        return Err(ToolFailure::new(
+                            "symbol_not_found",
+                            format!("symbol '{}' not found in '{}'", sym, target.path),
+                        ));
+                    }
+                } else if target.op == domain::FileOp::Delete {
+                    let dangling = crate::virtual_editor::find_dangling_rust_module_refs(
+                        dir,
+                        &target.path,
+                        &manifest_paths,
+                    );
+                    if !dangling.is_empty() {
+                        return Err(ToolFailure::new(
+                            "invalid_params",
+                            format!(
+                                "cannot delete '{}': active Rust module/import references remain at {} (include referring files in this ticket or remove references first)",
+                                target.path,
+                                dangling.join(", ")
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn normalize_ticket_knowledge_refs(
+    proj_dir: Option<&std::path::Path>,
+    knowledge_dir: &str,
+    raw_refs: &[String],
+) -> Result<Vec<String>, ToolFailure> {
+    let kdir = crate::knowledges::effective_knowledge_dir(knowledge_dir);
+    let prefix = format!("{kdir}/");
+    let mut normalized_refs = Vec::with_capacity(raw_refs.len());
+    for r in raw_refs {
+        if let Some(dir) = proj_dir {
+            let (norm, _) = crate::knowledges::validate_ticket_knowledge_ref_in(dir, &kdir, r)
+                .map_err(|e| ToolFailure::new("invalid_params", e))?;
+            normalized_refs.push(norm);
+        } else {
+            let rest = r.strip_prefix(&prefix).unwrap_or("");
+            if !r.starts_with(&prefix)
+                || rest.trim().is_empty()
+                || r.contains("..")
+                || r.contains('\0')
+                || r.contains('\\')
+                || r.contains(".knl-data")
+            {
+                return Err(ToolFailure::new(
+                    "invalid_params",
+                    format!("invalid_knowledge_ref: '{r}' must be a relative path under {kdir}/"),
+                ));
+            }
+            normalized_refs.push(r.clone());
+        }
+    }
+    Ok(normalized_refs)
+}
