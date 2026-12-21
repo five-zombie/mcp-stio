@@ -668,7 +668,7 @@ pub(crate) async fn auth_oauth_callback(
 
     let policy = state.runtime.ssrf_policy();
     let disc = discover_oidc(&issuer, policy).await?;
-    let id_token = exchange_code_for_id_token(
+    let id_token = match exchange_code_for_id_token(
         &disc.token_endpoint,
         code,
         &pending.code_verifier,
@@ -677,7 +677,17 @@ pub(crate) async fn auth_oauth_callback(
         client_secret.as_deref(),
         policy,
     )
-    .await?;
+    .await
+    {
+        Ok(tok) => tok,
+        Err((api_err, detail)) => {
+            state.control.logger.warn(
+                "dashboard OAuth token exchange failed",
+                &[crate::logging::field("error", &detail)],
+            );
+            return Err(api_err);
+        }
+    };
 
     let jwks = fetch_jwks(&disc.jwks_uri, policy).await?;
     let claims = verify_id_token(&id_token, &issuer, &client_id, &pending.nonce, &jwks, now)?;
@@ -860,7 +870,7 @@ async fn exchange_code_for_id_token(
     client_id: &str,
     client_secret: Option<&str>,
     policy: mcp_studio_core::proxy::SsrfPolicy,
-) -> Result<String, ApiError> {
+) -> Result<String, (ApiError, String)> {
     let url = token_endpoint.to_string();
     let mut form = format!(
         "grant_type=authorization_code&code={}&code_verifier={}&redirect_uri={}&client_id={}",
@@ -888,18 +898,24 @@ async fn exchange_code_for_id_token(
         serde_json::from_str(&text).map_err(|e| format!("token response is not JSON: {e}"))
     })
     .await
-    .map_err(|_| {
-        ApiError::new(
-            StatusCode::BAD_GATEWAY,
-            "oauth_exchange_failed",
-            "token exchange worker failed",
+    .map_err(|e| {
+        (
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "oauth_exchange_failed",
+                "token exchange worker failed",
+            ),
+            format!("token exchange worker join error: {e}"),
         )
     })?
-    .map_err(|_| {
-        ApiError::new(
-            StatusCode::BAD_GATEWAY,
-            "oauth_exchange_failed",
-            "OAuth code-to-token exchange failed",
+    .map_err(|detail| {
+        (
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "oauth_exchange_failed",
+                "OAuth code-to-token exchange failed",
+            ),
+            detail,
         )
     })?;
 
@@ -907,10 +923,13 @@ async fn exchange_code_for_id_token(
         .and_then(|v| v.as_str())
         .map(str::to_string)
         .ok_or_else(|| {
-            ApiError::new(
-                StatusCode::BAD_GATEWAY,
-                "oauth_missing_id_token",
-                "provider token response does not contain id_token",
+            (
+                ApiError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "oauth_missing_id_token",
+                    "provider token response does not contain id_token",
+                ),
+                "provider token response does not contain id_token".to_string(),
             )
         })
 }
