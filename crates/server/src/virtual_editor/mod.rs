@@ -173,22 +173,29 @@ impl VirtualEditorManager {
         workspace_id: &str,
         project_dir: &Path,
     ) -> Result<&mut WorkspaceVirtualState, String> {
+        // Canonicalize so symlink aliases (e.g. macOS `/var` vs `/private/var`)
+        // never trigger a spurious reinit that wipes active sessions and locks (`AUD-CI-02`).
+        let canon_project = match std::fs::canonicalize(project_dir) {
+            Ok(p) => p,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => project_dir.to_path_buf(),
+            Err(e) => return Err(format!("project_dir is not accessible: {e}")),
+        };
         let needs_reinit = self
             .workspaces
             .get(workspace_id)
-            .is_some_and(|w| w.project_dir != project_dir);
+            .is_some_and(|w| w.project_dir != canon_project);
         if needs_reinit {
             self.workspaces.remove(workspace_id);
         }
         if !self.workspaces.contains_key(workspace_id) {
             let store = BufferStore::new(&self.journal_root, workspace_id, BufferConfig::default())
                 .map_err(|e| format!("failed to initialize buffer store: {e}"))?;
-            let pipeline = CommitPipeline::new(project_dir, DEFAULT_HOLD_TIMEOUT_MS)
+            let pipeline = CommitPipeline::new(&canon_project, DEFAULT_HOLD_TIMEOUT_MS)
                 .with_line_ending(self.line_ending);
             self.workspaces.insert(
                 workspace_id.to_string(),
                 WorkspaceVirtualState {
-                    project_dir: project_dir.to_path_buf(),
+                    project_dir: canon_project,
                     store,
                     pipeline,
                     sessions: HashMap::new(),

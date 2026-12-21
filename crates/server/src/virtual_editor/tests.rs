@@ -866,3 +866,96 @@ fn aud_a2_04_commit_delete_and_revert_propagate_non_not_found_io_errors() {
 
     std::fs::remove_dir_all(&base).ok();
 }
+
+#[cfg(unix)]
+#[test]
+fn aud_ci_02_symlink_and_canonical_project_dir_preserve_sessions_and_gate() {
+    use mcp_studio_core::editor::commit::CopyConflictPolicy;
+    use mcp_studio_core::editor::gate::Begin;
+
+    let (base, proj) = temp_workspace("aud-ci-02-symlink");
+    let proj_link = base.join("proj-link");
+    std::os::unix::fs::symlink(&proj, &proj_link).unwrap();
+    let canon_proj = std::fs::canonicalize(&proj).unwrap();
+
+    std::fs::create_dir_all(proj.join("public")).unwrap();
+    std::fs::write(proj.join("src/guide.md"), b"# old guide\n").unwrap();
+    std::fs::write(proj.join("public/held.png"), b"oldpng").unwrap();
+
+    let src_dir = base.join("raw");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let src_md = src_dir.join("guide.md");
+    let src_png = src_dir.join("logo.png");
+    std::fs::write(&src_md, b"# new\n").unwrap();
+    std::fs::write(&src_png, b"\x89PNG\r\n\x1a\n").unwrap();
+
+    let ignored: Vec<String> = Vec::new();
+    let mut mgr = VirtualEditorManager::new(base.join("journals"));
+
+    // Open session and acquire QuiesceGate hold through the symlink alias.
+    let targets = update_target("src/guide.md");
+    mgr.open_buffer(
+        "ws1",
+        &proj_link,
+        "t_other",
+        "agent-other",
+        "src/guide.md",
+        &targets,
+        None,
+        1_000,
+    )
+    .unwrap();
+    {
+        let ws = mgr.ensure_workspace("ws1", &proj_link).unwrap();
+        assert!(matches!(
+            ws.pipeline
+                .gate_mut()
+                .begin("public/held.png", "t_other", 1_050),
+            Begin::Acquired { .. }
+        ));
+    }
+
+    // Calling copy_asset_to_workspace with the canonical path must not wipe session or gate state.
+    let err = mgr
+        .copy_asset_to_workspace(
+            "ws1",
+            &canon_proj,
+            ".specs",
+            &ignored,
+            "t1",
+            &src_md,
+            "guide.md",
+            "src/guide.md",
+            CopyConflictPolicy::Overwrite,
+            1_100,
+        )
+        .unwrap_err();
+    assert!(err.contains("opened in a virtual buffer"), "{err}");
+
+    let err = mgr
+        .copy_asset_to_workspace(
+            "ws1",
+            &canon_proj,
+            ".specs",
+            &ignored,
+            "t1",
+            &src_png,
+            "logo.png",
+            "public/held.png",
+            CopyConflictPolicy::Overwrite,
+            1_200,
+        )
+        .unwrap_err();
+    assert!(err.contains("held"), "{err}");
+
+    // Confirm both the session and QuiesceGate hold remain intact across both aliases.
+    let ws = mgr.ensure_workspace("ws1", &proj_link).unwrap();
+    assert!(
+        ws.sessions
+            .contains_key(&("t_other".to_string(), "src/guide.md".to_string()))
+    );
+    assert!(ws.pipeline.gate().is_held("public/held.png"));
+    assert_eq!(ws.project_dir, canon_proj);
+
+    std::fs::remove_dir_all(&base).ok();
+}
