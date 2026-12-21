@@ -24,7 +24,12 @@ use crate::source::SymbolSource;
 use crate::symbol::{AstError, AstLanguage, Position, Range, Reference, Symbol, SymbolKind};
 use crate::treesitter::{TreeSitterSource, definition_name_range_in};
 
-const DEFAULT_LSP_TIMEOUT_MS: u64 = 2_500;
+/// Default timeout for warm per-request LSP RPC calls (`documentSymbol`, `definition`, `references`).
+pub const DEFAULT_LSP_TIMEOUT_MS: u64 = 2_500;
+/// Default timeout for cold-start LSP `initialize` handshakes (gives `rust-analyzer`/`gopls` room to boot).
+pub const DEFAULT_LSP_INIT_TIMEOUT_MS: u64 = 10_000;
+/// Default wait budget when draining `textDocument/publishDiagnostics` after an in-memory overlay update.
+pub const DEFAULT_LSP_OVERLAY_WAIT_MS: u64 = 2_000;
 pub const DEFAULT_LSP_IDLE_TTL_SECS: u64 = 120;
 pub const MAX_POOLED_LSP_SESSIONS: usize = 4;
 const MAX_LSP_FRAME_BYTES: usize = 2 * 1024 * 1024;
@@ -198,6 +203,8 @@ pub struct LspSidecarSource {
     bin_override: Option<PathBuf>,
     args_override: Option<Vec<String>>,
     timeout: Duration,
+    init_timeout: Duration,
+    init_timeout_explicit: bool,
 }
 
 impl LspSidecarSource {
@@ -209,6 +216,8 @@ impl LspSidecarSource {
             bin_override: None,
             args_override: None,
             timeout: Duration::from_millis(DEFAULT_LSP_TIMEOUT_MS),
+            init_timeout: Duration::from_millis(DEFAULT_LSP_INIT_TIMEOUT_MS),
+            init_timeout_explicit: false,
         }
     }
 
@@ -240,14 +249,55 @@ impl LspSidecarSource {
         self
     }
 
+    /// Set the warm per-request timeout. If `with_init_timeout` has not been called,
+    /// this also caps the cold-start `initialize` timeout so callers requesting a tight
+    /// budget are never blocked by the longer cold-start default.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        if !self.init_timeout_explicit {
+            self.init_timeout = timeout;
+        }
         self
+    }
+
+    /// Override the cold-start `initialize` handshake timeout independently of warm requests.
+    pub fn with_init_timeout(mut self, timeout: Duration) -> Self {
+        self.init_timeout = timeout;
+        self.init_timeout_explicit = true;
+        self
+    }
+
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    pub fn init_timeout(&self) -> Duration {
+        self.init_timeout
     }
 
     /// True if an LSP server binary is explicitly configured or discoverable for `self.lang`.
     pub fn is_installed(&self) -> bool {
         self.resolve_command().is_some()
+    }
+
+    /// True when a non-expired warm sidecar session for `(project_dir, lang, bin, args)`
+    /// is already present in the pool (avoids triggering a cold-start spawn).
+    pub fn is_session_warm(&self) -> bool {
+        let Some((bin, args)) = self.resolve_command() else {
+            return false;
+        };
+        let key = LspPoolKey {
+            project_dir: self.project_dir.clone(),
+            lang: self.lang,
+            bin,
+            args,
+        };
+        let idle_ttl = Duration::from_secs(DEFAULT_LSP_IDLE_TTL_SECS);
+        let pool = lsp_session_pool()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pool.get(&key)
+            .is_some_and(|entry| entry.last_used.elapsed() < idle_ttl)
     }
 
     fn resolve_command(&self) -> Option<(PathBuf, Vec<String>)> {
@@ -334,7 +384,8 @@ impl LspSidecarSource {
         let mut entry = if let Some(existing) = existing {
             existing
         } else {
-            let mut session = LspStdioSession::spawn(&bin, &args, &self.project_dir, self.timeout)?;
+            let mut session =
+                LspStdioSession::spawn(&bin, &args, &self.project_dir, self.init_timeout)?;
             let root_uri = self.root_uri();
             let init_res = session.request(
                 1,
@@ -2545,6 +2596,127 @@ func local() {}
         let events = fs::read_to_string(&log_path).unwrap();
         assert!(events.contains("definition"), "{events}");
         assert!(events.contains("documentSymbol"), "{events}");
+
+        reap_lsp_sessions(Duration::ZERO, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t_sh_9_separate_init_and_warm_timeouts_and_warm_check() {
+        // 1. Default constants separate cold-start initialize vs warm request timeouts.
+        let default_lsp = LspSidecarSource::new(".");
+        assert_eq!(
+            default_lsp.init_timeout(),
+            Duration::from_millis(DEFAULT_LSP_INIT_TIMEOUT_MS)
+        );
+        assert_eq!(
+            default_lsp.timeout(),
+            Duration::from_millis(DEFAULT_LSP_TIMEOUT_MS)
+        );
+        assert!(default_lsp.init_timeout() > default_lsp.timeout());
+
+        // Setting warm timeout alone caps init timeout too (back-compat for tight budgets).
+        let tight = LspSidecarSource::new(".").with_timeout(Duration::from_millis(250));
+        assert_eq!(tight.timeout(), Duration::from_millis(250));
+        assert_eq!(tight.init_timeout(), Duration::from_millis(250));
+
+        // Setting init timeout independently keeps both distinct regardless of builder order.
+        let split_a = LspSidecarSource::new(".")
+            .with_timeout(Duration::from_millis(200))
+            .with_init_timeout(Duration::from_millis(1_500));
+        assert_eq!(split_a.timeout(), Duration::from_millis(200));
+        assert_eq!(split_a.init_timeout(), Duration::from_millis(1_500));
+
+        let split_b = LspSidecarSource::new(".")
+            .with_init_timeout(Duration::from_millis(1_500))
+            .with_timeout(Duration::from_millis(200));
+        assert_eq!(split_b.timeout(), Duration::from_millis(200));
+        assert_eq!(split_b.init_timeout(), Duration::from_millis(1_500));
+
+        // 2. Runtime behavior: cold-start sleeps 350ms (> 180ms warm timeout, < 1500ms init timeout),
+        //    warm request succeeds fast, and a slow warm request times out at the warm timeout.
+        let _guard = pool_test_lock();
+        reap_lsp_sessions(Duration::ZERO, 0);
+
+        let dir = std::env::temp_dir().join(format!(
+            "mcp_studio_lsp_tsh9_to_{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join("src")).unwrap();
+        let mock_script = dir.join("mock_split_timeout.py");
+        let lines = [
+            "#!/usr/bin/env python3",
+            "import sys, json, time",
+            "def read_msg():",
+            "    headers = {}",
+            "    while True:",
+            "        line = sys.stdin.readline()",
+            "        if not line: return None",
+            "        line = line.strip()",
+            "        if not line: break",
+            "        if ':' in line:",
+            "            k, v = line.split(':', 1)",
+            "            headers[k.strip().lower()] = v.strip()",
+            "    n = int(headers.get('content-length', '0'))",
+            "    return json.loads(sys.stdin.read(n)) if n > 0 else None",
+            "def send_msg(obj):",
+            "    raw = json.dumps(obj).encode('utf-8')",
+            "    hdr = ('Content-Length: ' + str(len(raw))).encode('ascii') + b'\\r\\n\\r\\n'",
+            "    sys.stdout.buffer.write(hdr + raw)",
+            "    sys.stdout.buffer.flush()",
+            "slow_warm = False",
+            "while True:",
+            "    msg = read_msg()",
+            "    if msg is None: break",
+            "    method, req_id = msg.get('method'), msg.get('id')",
+            "    if method == 'initialize':",
+            "        time.sleep(0.35)",
+            "        send_msg({'jsonrpc': '2.0', 'id': req_id, 'result': {'capabilities': {'textDocumentSync': 1, 'documentSymbolProvider': True}}})",
+            "    elif method == 'textDocument/didChange':",
+            "        changes = msg.get('params', {}).get('contentChanges', [])",
+            "        if changes and 'SLOW_WARM' in changes[0].get('text', ''):",
+            "            slow_warm = True",
+            "    elif method == 'textDocument/documentSymbol':",
+            "        if slow_warm: time.sleep(0.45)",
+            "        send_msg({'jsonrpc': '2.0', 'id': req_id, 'result': []})",
+            "    elif method == 'shutdown':",
+            "        send_msg({'jsonrpc': '2.0', 'id': req_id, 'result': None})",
+            "    elif method == 'exit':",
+            "        break",
+        ];
+        fs::write(&mock_script, lines.join("\n")).unwrap();
+
+        let lsp = LspSidecarSource::new(&dir)
+            .with_file_path("src/lib.rs")
+            .with_binary("python3")
+            .with_args([mock_script.to_string_lossy().to_string()])
+            .with_init_timeout(Duration::from_millis(1_500))
+            .with_timeout(Duration::from_millis(180));
+
+        assert!(!lsp.is_session_warm());
+        assert!(
+            lsp.list_symbols(
+                "fn ok() {}
+"
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert!(lsp.is_session_warm());
+
+        let warm_err = lsp
+            .list_symbols(
+                "fn SLOW_WARM() {}
+",
+            )
+            .unwrap_err();
+        let warm_msg = warm_err.to_string();
+        assert!(warm_msg.contains("timed out after 180ms"), "{warm_msg}");
+        assert!(!lsp.is_session_warm());
 
         reap_lsp_sessions(Duration::ZERO, 0);
         let _ = fs::remove_dir_all(&dir);

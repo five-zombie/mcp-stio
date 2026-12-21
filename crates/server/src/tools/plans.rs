@@ -241,12 +241,12 @@ impl ToolRuntime {
                             if let Some(ref sym) = target.symbol {
                                 match std::fs::read_to_string(&safe_abs) {
                                     Ok(src) => {
-                                        let resolver =
-                                            mcp_studio_ast_engine::CompositeSymbolSource::new(
-                                                mode, dir,
-                                            )
-                                            .with_lsp_allowed(lsp_allowed)
-                                            .with_file_path(&target.path);
+                                        let resolver = super::manifest_symbol_resolver(
+                                            mode,
+                                            dir,
+                                            &target.path,
+                                            lsp_allowed,
+                                        );
                                         match resolver.find_definition(&src, sym) {
                                             Ok(Some(_)) => {}
                                             Ok(None) => issues.push(PlanValidationIssue::ticket(

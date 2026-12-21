@@ -8166,3 +8166,55 @@ async fn t_sh_4_policy_quota_and_delegations_fail_closed_on_db_errors() {
 
     let _ = std::fs::remove_dir_all(&proj);
 }
+
+#[test]
+fn t_sh_9_manifest_validation_skips_cold_lsp_in_auto_mode_and_preserves_lsp_mode() {
+    use mcp_studio_ast_engine::{SymbolSourceMode, lsp_session_count, reap_lsp_sessions};
+    use std::time::Duration;
+
+    reap_lsp_sessions(Duration::ZERO, 0);
+    let dir = std::env::temp_dir().join(format!(
+        "mcp-studio-t-sh-9-manifest-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let rs_file = dir.join("src/lib.rs");
+    std::fs::write(
+        &rs_file,
+        "pub fn demo() {}
+",
+    )
+    .unwrap();
+
+    // Cold pool + Auto mode: manifest validation disables LSP to avoid unnecessary cold-start.
+    let auto_res = manifest_symbol_resolver(SymbolSourceMode::Auto, &dir, "src/lib.rs", true);
+    assert!(!auto_res.is_lsp_allowed());
+    assert!(!auto_res.is_lsp_active());
+    assert_eq!(lsp_session_count(), 0);
+    assert!(
+        auto_res
+            .find_definition_with_backend(
+                "pub fn demo() {}
+",
+                "demo"
+            )
+            .unwrap()
+            .1
+            .is_some()
+    );
+    assert_eq!(lsp_session_count(), 0);
+
+    // Explicit Lsp mode keeps LSP enabled for delegated sessions (`D44`, `K-LSP-01`).
+    let lsp_res = manifest_symbol_resolver(SymbolSourceMode::Lsp, &dir, "src/lib.rs", true);
+    assert!(lsp_res.is_lsp_allowed());
+
+    // Undelegated sessions remain blocked in Lsp mode.
+    let denied_res = manifest_symbol_resolver(SymbolSourceMode::Lsp, &dir, "src/lib.rs", false);
+    assert!(!denied_res.is_lsp_allowed());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

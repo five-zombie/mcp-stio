@@ -2127,7 +2127,12 @@ impl VirtualEditorManager {
                 if let Some(resolver) = options.diagnostic_resolver {
                     let file_resolver = resolver.clone().with_file_path(path);
                     let diags = file_resolver
-                        .check_overlay_diagnostics(text, Duration::from_millis(800))
+                        .check_overlay_diagnostics(
+                            text,
+                            Duration::from_millis(
+                                mcp_studio_ast_engine::DEFAULT_LSP_OVERLAY_WAIT_MS,
+                            ),
+                        )
                         .map_err(|e| e.to_string())?;
                     let errors: Vec<String> = diags
                         .into_iter()

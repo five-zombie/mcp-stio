@@ -391,29 +391,70 @@ fn lcs_line_diff<'a>(old: &[&'a str], new: &[&'a str]) -> Vec<DiffOp<'a>> {
     ops
 }
 
+fn prettier_buffer_filename(lang: AstLanguage, path: Option<&str>) -> &'static str {
+    let ext = path
+        .and_then(|p| p.rsplit(['/', '\\']).next())
+        .and_then(|name| name.rsplit_once('.'))
+        .map(|(_, e)| e.to_ascii_lowercase());
+    match lang {
+        AstLanguage::Tsx => "buffer.tsx",
+        AstLanguage::JavaScript => match ext.as_deref() {
+            Some("jsx") => "buffer.jsx",
+            Some("mjs") => "buffer.mjs",
+            Some("cjs") => "buffer.cjs",
+            _ => "buffer.js",
+        },
+        AstLanguage::TypeScript => match ext.as_deref() {
+            Some("mts") => "buffer.mts",
+            Some("cts") => "buffer.cts",
+            _ => "buffer.ts",
+        },
+        _ => "buffer.ts",
+    }
+}
+
+fn formatter_command_for(
+    lang: AstLanguage,
+    path: Option<&str>,
+) -> Option<(&'static str, Vec<&'static str>)> {
+    match lang {
+        AstLanguage::Rust => Some(("rustfmt", vec!["--emit", "stdout"])),
+        AstLanguage::Go => Some(("gofmt", vec![])),
+        AstLanguage::TypeScript | AstLanguage::Tsx | AstLanguage::JavaScript => Some((
+            "prettier",
+            vec!["--stdin-filepath", prettier_buffer_filename(lang, path)],
+        )),
+        AstLanguage::Python => Some(("ruff", vec!["format", "--stdin-filename", "buffer.py", "-"])),
+        AstLanguage::GdScript => None,
+    }
+}
+
 /// Format UTF-8 source bytes in memory using the language's standard formatter (`rustfmt`,
 /// `gofmt`, `prettier`, `ruff`) when installed. Falls back cleanly to the original bytes if
 /// the binary is unavailable or returns non-zero.
 pub fn format_bytes_in_memory(bytes: &[u8], lang: Option<AstLanguage>) -> Vec<u8> {
+    format_bytes_in_memory_for_path(bytes, lang, None)
+}
+
+/// Format UTF-8 source bytes in memory using the original relative `path` extension when
+/// available so `prettier` selects the right parser for `.ts`/`.tsx`/`.js`/`.jsx` (`T-SH.9`).
+pub fn format_bytes_in_memory_for_path(
+    bytes: &[u8],
+    lang: Option<AstLanguage>,
+    path: Option<&str>,
+) -> Vec<u8> {
     let Some(lang) = lang else {
         return bytes.to_vec();
     };
     let Ok(source) = std::str::from_utf8(bytes) else {
         return bytes.to_vec();
     };
-
-    let (bin, args): (&str, &[&str]) = match lang {
-        AstLanguage::Rust => ("rustfmt", &["--emit", "stdout"]),
-        AstLanguage::Go => ("gofmt", &[]),
-        AstLanguage::TypeScript | AstLanguage::Tsx | AstLanguage::JavaScript => {
-            ("prettier", &["--stdin-filepath", "buffer.ts"])
-        }
-        AstLanguage::Python => ("ruff", &["format", "--stdin-filename", "buffer.py", "-"]),
-        AstLanguage::GdScript => return bytes.to_vec(),
+    let Some((bin, args)) = formatter_command_for(lang, path) else {
+        return bytes.to_vec();
     };
 
     let Ok(mut child) = Command::new(bin)
-        .args(args)
+        .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -493,5 +534,41 @@ mod tests {
             Some("deadbeef"),
         );
         assert!(matches!(res, SnippetPatchOutcome::HashMismatch { .. }));
+    }
+
+    #[test]
+    fn t_sh_9_formatter_uses_exact_ts_tsx_js_extension() {
+        let cases = [
+            (AstLanguage::TypeScript, Some("src/mod.ts"), "buffer.ts"),
+            (AstLanguage::TypeScript, Some("src/mod.mts"), "buffer.mts"),
+            (AstLanguage::TypeScript, Some("src/mod.cts"), "buffer.cts"),
+            (AstLanguage::Tsx, Some("src/App.tsx"), "buffer.tsx"),
+            (AstLanguage::JavaScript, Some("src/index.js"), "buffer.js"),
+            (AstLanguage::JavaScript, Some("src/View.JSX"), "buffer.jsx"),
+            (AstLanguage::JavaScript, Some("src/esm.mjs"), "buffer.mjs"),
+            (AstLanguage::JavaScript, Some("src/cjs.cjs"), "buffer.cjs"),
+            (AstLanguage::JavaScript, None, "buffer.js"),
+        ];
+        for (lang, path, expected) in cases {
+            let (bin, args) = formatter_command_for(lang, path).expect("prettier command");
+            assert_eq!(bin, "prettier");
+            assert_eq!(args, vec!["--stdin-filepath", expected]);
+        }
+        assert_eq!(
+            formatter_command_for(AstLanguage::Rust, Some("src/lib.rs")),
+            Some(("rustfmt", vec!["--emit", "stdout"]))
+        );
+        assert_eq!(
+            formatter_command_for(AstLanguage::Go, Some("main.go")),
+            Some(("gofmt", vec![]))
+        );
+        assert_eq!(
+            formatter_command_for(AstLanguage::Python, Some("app.py")),
+            Some(("ruff", vec!["format", "--stdin-filename", "buffer.py", "-"]))
+        );
+        assert_eq!(
+            formatter_command_for(AstLanguage::GdScript, Some("player.gd")),
+            None
+        );
     }
 }

@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use sha2::{Digest, Sha256};
 
 use super::buffer::{BufferStore, safe_relative};
-use super::diff::format_bytes_in_memory;
+use super::diff::format_bytes_in_memory_for_path;
 use super::gate::{Begin, BlockedOp, QuiesceGate};
 use super::stitcher::{BlockEdit, StitchError, stitch_buffer};
 
@@ -268,7 +268,7 @@ impl CommitPipeline {
             )?;
             preflight(&stitched).map_err(CommitError::Preflight)?;
             let formatted = if auto_format {
-                format_bytes_in_memory(&stitched, detected_lang)
+                format_bytes_in_memory_for_path(&stitched, detected_lang, Some(req.path))
             } else {
                 stitched
             };

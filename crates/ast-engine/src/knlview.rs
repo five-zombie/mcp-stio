@@ -298,6 +298,26 @@ impl CompositeSymbolSource {
         self
     }
 
+    pub fn with_lsp_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.lsp = self.lsp.with_timeout(timeout);
+        self
+    }
+
+    pub fn with_lsp_init_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.lsp = self.lsp.with_init_timeout(timeout);
+        self
+    }
+
+    pub fn is_lsp_warm(&self) -> bool {
+        if !self.lsp_allowed {
+            return false;
+        }
+        match self.mode {
+            SymbolSourceMode::TreeSitter | SymbolSourceMode::External => false,
+            SymbolSourceMode::Auto | SymbolSourceMode::Lsp => self.lsp.is_session_warm(),
+        }
+    }
+
     pub fn mode(&self) -> SymbolSourceMode {
         self.mode
     }
@@ -395,7 +415,7 @@ impl CompositeSymbolSource {
         }
     }
 
-    fn auto_fallback<T, F>(&self, op: F) -> Result<T, AstError>
+    fn auto_fallback_with_backend<T, F>(&self, op: F) -> Result<(&'static str, T), AstError>
     where
         F: Fn(&dyn SymbolSource) -> Result<T, AstError>,
     {
@@ -403,86 +423,85 @@ impl CompositeSymbolSource {
             && self.lsp.is_installed()
             && let Ok(res) = op(&self.lsp)
         {
-            return Ok(res);
+            return Ok(("lsp+treesitter", res));
         }
         if self.knl_view.is_installed()
             && let Ok(res) = op(&self.knl_view)
         {
-            return Ok(res);
+            return Ok(("knl-view+treesitter", res));
         }
-        op(&self.tree_sitter)
+        op(&self.tree_sitter).map(|res| ("treesitter", res))
+    }
+
+    fn run_with_backend<T, F>(&self, op: F) -> Result<(&'static str, T), AstError>
+    where
+        F: Fn(&dyn SymbolSource) -> Result<T, AstError>,
+    {
+        if !self.lsp_allowed && matches!(self.mode, SymbolSourceMode::Lsp) {
+            return Err(AstError::ExternalUnavailable(
+                "LSP execution is not delegated for this session".to_string(),
+            ));
+        }
+        match self.mode {
+            SymbolSourceMode::TreeSitter => op(&self.tree_sitter).map(|res| ("treesitter", res)),
+            SymbolSourceMode::External => {
+                op(&self.knl_view).map(|res| ("knl-view+treesitter", res))
+            }
+            SymbolSourceMode::Lsp => op(&self.lsp).map(|res| ("lsp+treesitter", res)),
+            SymbolSourceMode::Auto => self.auto_fallback_with_backend(op),
+        }
+    }
+
+    /// Return `(actual_backend_label, symbols)` reflecting whichever backend actually succeeded.
+    pub fn list_symbols_with_backend(
+        &self,
+        source: &str,
+    ) -> Result<(&'static str, Vec<Symbol>), AstError> {
+        self.run_with_backend(|s| s.list_symbols(source))
+    }
+
+    /// Return `(actual_backend_label, symbol)` reflecting whichever backend actually succeeded.
+    pub fn find_definition_with_backend(
+        &self,
+        source: &str,
+        name: &str,
+    ) -> Result<(&'static str, Option<Symbol>), AstError> {
+        self.run_with_backend(|s| s.find_definition(source, name))
+    }
+
+    /// Return `(actual_backend_label, references)` reflecting whichever backend actually succeeded.
+    pub fn find_references_with_backend(
+        &self,
+        source: &str,
+        name: &str,
+    ) -> Result<(&'static str, Vec<Reference>), AstError> {
+        self.run_with_backend(|s| s.find_references(source, name))
     }
 }
 
 impl SymbolSource for CompositeSymbolSource {
     fn list_symbols(&self, source: &str) -> Result<Vec<Symbol>, AstError> {
-        if !self.lsp_allowed && matches!(self.mode, SymbolSourceMode::Lsp) {
-            return Err(AstError::ExternalUnavailable(
-                "LSP execution is not delegated for this session".to_string(),
-            ));
-        }
-        match self.mode {
-            SymbolSourceMode::TreeSitter => self.tree_sitter.list_symbols(source),
-            SymbolSourceMode::External => self.knl_view.list_symbols(source),
-            SymbolSourceMode::Lsp => self.lsp.list_symbols(source),
-            SymbolSourceMode::Auto => self.auto_fallback(|s| s.list_symbols(source)),
-        }
+        self.list_symbols_with_backend(source).map(|(_, v)| v)
     }
 
     fn find_definition(&self, source: &str, name: &str) -> Result<Option<Symbol>, AstError> {
-        if !self.lsp_allowed && matches!(self.mode, SymbolSourceMode::Lsp) {
-            return Err(AstError::ExternalUnavailable(
-                "LSP execution is not delegated for this session".to_string(),
-            ));
-        }
-        match self.mode {
-            SymbolSourceMode::TreeSitter => self.tree_sitter.find_definition(source, name),
-            SymbolSourceMode::External => self.knl_view.find_definition(source, name),
-            SymbolSourceMode::Lsp => self.lsp.find_definition(source, name),
-            SymbolSourceMode::Auto => self.auto_fallback(|s| s.find_definition(source, name)),
-        }
+        self.find_definition_with_backend(source, name)
+            .map(|(_, v)| v)
     }
 
     fn find_references(&self, source: &str, name: &str) -> Result<Vec<Reference>, AstError> {
-        if !self.lsp_allowed && matches!(self.mode, SymbolSourceMode::Lsp) {
-            return Err(AstError::ExternalUnavailable(
-                "LSP execution is not delegated for this session".to_string(),
-            ));
-        }
-        match self.mode {
-            SymbolSourceMode::TreeSitter => self.tree_sitter.find_references(source, name),
-            SymbolSourceMode::External => self.knl_view.find_references(source, name),
-            SymbolSourceMode::Lsp => self.lsp.find_references(source, name),
-            SymbolSourceMode::Auto => self.auto_fallback(|s| s.find_references(source, name)),
-        }
+        self.find_references_with_backend(source, name)
+            .map(|(_, v)| v)
     }
 
     fn enclosing_symbol(&self, source: &str, offset: usize) -> Result<Option<Symbol>, AstError> {
-        if !self.lsp_allowed && matches!(self.mode, SymbolSourceMode::Lsp) {
-            return Err(AstError::ExternalUnavailable(
-                "LSP execution is not delegated for this session".to_string(),
-            ));
-        }
-        match self.mode {
-            SymbolSourceMode::TreeSitter => self.tree_sitter.enclosing_symbol(source, offset),
-            SymbolSourceMode::External => self.knl_view.enclosing_symbol(source, offset),
-            SymbolSourceMode::Lsp => self.lsp.enclosing_symbol(source, offset),
-            SymbolSourceMode::Auto => self.auto_fallback(|s| s.enclosing_symbol(source, offset)),
-        }
+        self.run_with_backend(|s| s.enclosing_symbol(source, offset))
+            .map(|(_, v)| v)
     }
 
     fn ast_boundaries(&self, source: &str) -> Result<Vec<Range>, AstError> {
-        if !self.lsp_allowed && matches!(self.mode, SymbolSourceMode::Lsp) {
-            return Err(AstError::ExternalUnavailable(
-                "LSP execution is not delegated for this session".to_string(),
-            ));
-        }
-        match self.mode {
-            SymbolSourceMode::TreeSitter => self.tree_sitter.ast_boundaries(source),
-            SymbolSourceMode::External => self.knl_view.ast_boundaries(source),
-            SymbolSourceMode::Lsp => self.lsp.ast_boundaries(source),
-            SymbolSourceMode::Auto => self.auto_fallback(|s| s.ast_boundaries(source)),
-        }
+        self.run_with_backend(|s| s.ast_boundaries(source))
+            .map(|(_, v)| v)
     }
 }
 
@@ -661,5 +680,54 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn t_sh_9_actual_backend_label_reflects_fallback_in_auto_mode() {
+        let dir = std::env::temp_dir().join(format!(
+            "mcp_studio_knl_tsh9_{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let failing_lsp = dir.join("fail_lsp.py");
+        fs::write(
+            &failing_lsp,
+            "import sys
+sys.exit(1)
+",
+        )
+        .unwrap();
+
+        let auto_fallback = CompositeSymbolSource::new(SymbolSourceMode::Auto, &dir)
+            .with_knl_view_binary("/nonexistent-bin-dir/knl-view-missing")
+            .with_lsp_binary("python3")
+            .with_lsp_args([failing_lsp.to_string_lossy().to_string()])
+            .with_file_path("src/lib.rs");
+        // Pre-flight check sees `python3` installed, but actual execution falls back to tree-sitter.
+        assert_eq!(auto_fallback.active_backend_label(), "lsp+treesitter");
+
+        let (list_backend, syms) = auto_fallback
+            .list_symbols_with_backend(SAMPLE_RUST)
+            .unwrap();
+        assert_eq!(list_backend, "treesitter");
+        assert_eq!(syms.len(), 2);
+
+        let (def_backend, def) = auto_fallback
+            .find_definition_with_backend(SAMPLE_RUST, "greet")
+            .unwrap();
+        assert_eq!(def_backend, "treesitter");
+        assert!(def.is_some());
+
+        let (refs_backend, refs) = auto_fallback
+            .find_references_with_backend(SAMPLE_RUST, "greet")
+            .unwrap();
+        assert_eq!(refs_backend, "treesitter");
+        assert!(refs.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

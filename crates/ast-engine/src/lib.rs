@@ -18,7 +18,8 @@ pub use knlview::{
     detect_knl_view_in_path,
 };
 pub use lsp::{
-    DEFAULT_LSP_IDLE_TTL_SECS, LspDiagnostic, LspSidecarSource, MAX_POOLED_LSP_SESSIONS,
+    DEFAULT_LSP_IDLE_TTL_SECS, DEFAULT_LSP_INIT_TIMEOUT_MS, DEFAULT_LSP_OVERLAY_WAIT_MS,
+    DEFAULT_LSP_TIMEOUT_MS, LspDiagnostic, LspSidecarSource, MAX_POOLED_LSP_SESSIONS,
     detect_lsp_in_path, lsp_session_count, reap_lsp_sessions,
 };
 pub use source::SymbolSource;

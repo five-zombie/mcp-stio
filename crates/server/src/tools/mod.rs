@@ -2286,12 +2286,12 @@ impl ToolRuntime {
                                             format!("failed to read '{}': {e}", target.path),
                                         )
                                     })?;
-                                    let resolver =
-                                        mcp_studio_ast_engine::CompositeSymbolSource::new(
-                                            mode, dir,
-                                        )
-                                        .with_lsp_allowed(lsp_allowed)
-                                        .with_file_path(&target.path);
+                                    let resolver = manifest_symbol_resolver(
+                                        mode,
+                                        dir,
+                                        &target.path,
+                                        lsp_allowed,
+                                    );
                                     let found =
                                         resolver.find_definition(&src, sym).map_err(|e| {
                                             ToolFailure::new("ast_error", e.to_string())
@@ -4850,6 +4850,23 @@ pub(crate) fn can_exec_lsp_conn(
 
 /// Gate optional `symbol_source = "auto"` LSP sidecars under memory pressure (`D48`) while
 /// preserving explicit `symbol_source = "lsp"` for sessions with `lsp_exec` delegation (`D44`, `K-LSP-05`).
+/// Build a symbol resolver for manifest target validation that avoids cold-starting an LSP
+/// sidecar in `Auto` mode (reusing an already-warm session when permitted), while keeping
+/// explicit `Lsp` mode enabled for delegated sessions (`D44`, `T-SH.9`).
+pub(super) fn manifest_symbol_resolver(
+    mode: mcp_studio_ast_engine::SymbolSourceMode,
+    dir: &std::path::Path,
+    rel_path: &str,
+    lsp_allowed: bool,
+) -> mcp_studio_ast_engine::CompositeSymbolSource {
+    let resolver = mcp_studio_ast_engine::CompositeSymbolSource::new(mode, dir)
+        .with_lsp_allowed(lsp_allowed)
+        .with_file_path(rel_path);
+    let use_lsp = lsp_allowed
+        && (matches!(mode, mcp_studio_ast_engine::SymbolSourceMode::Lsp) || resolver.is_lsp_warm());
+    resolver.with_lsp_allowed(use_lsp)
+}
+
 pub(crate) fn effective_lsp_allowed_conn(
     conn: &rusqlite::Connection,
     workspace_id: &str,
@@ -5811,9 +5828,7 @@ pub(crate) fn validate_bugfix_manifest_targets(
                             format!("failed to read '{}': {e}", target.path),
                         )
                     })?;
-                    let resolver = mcp_studio_ast_engine::CompositeSymbolSource::new(mode, dir)
-                        .with_lsp_allowed(lsp_allowed)
-                        .with_file_path(&target.path);
+                    let resolver = manifest_symbol_resolver(mode, dir, &target.path, lsp_allowed);
                     let found = resolver
                         .find_definition(&src, sym)
                         .map_err(|e| ToolFailure::new("ast_error", e.to_string()))?;

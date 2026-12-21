@@ -876,13 +876,11 @@ impl ToolRuntime {
         let resolver = mcp_studio_ast_engine::CompositeSymbolSource::new(mode, &proj_dir)
             .with_lsp_allowed(lsp_allowed)
             .with_file_path(rel_path);
-        let backend = resolver.active_backend_label();
 
-        use mcp_studio_ast_engine::SymbolSource;
         match tool {
             "symbol.list" => {
-                let symbols = resolver
-                    .list_symbols(&source_text)
+                let (backend, symbols) = resolver
+                    .list_symbols_with_backend(&source_text)
                     .map_err(|e| ToolFailure::new("ast_error", e.to_string()))?;
                 let total = symbols.len();
                 let mut items = Vec::new();
@@ -923,8 +921,8 @@ impl ToolRuntime {
                     .or_else(|| args.get("symbol"))
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| ToolFailure::new("invalid_params", "name is required"))?;
-                let sym = resolver
-                    .find_definition(&source_text, name)
+                let (backend, sym) = resolver
+                    .find_definition_with_backend(&source_text, name)
                     .map_err(|e| ToolFailure::new("ast_error", e.to_string()))?;
                 let graph = resolver
                     .trace_symbol_graph(name)
@@ -992,8 +990,8 @@ impl ToolRuntime {
                     .or_else(|| args.get("symbol"))
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| ToolFailure::new("invalid_params", "name is required"))?;
-                let refs = resolver
-                    .find_references(&source_text, name)
+                let (backend, refs) = resolver
+                    .find_references_with_backend(&source_text, name)
                     .map_err(|e| ToolFailure::new("ast_error", e.to_string()))?;
                 let total = refs.len();
                 let mut items = Vec::new();
