@@ -19,9 +19,10 @@ pub use knlview::{
 };
 pub use lsp::{
     DEFAULT_LSP_IDLE_TTL_SECS, DEFAULT_LSP_INIT_TIMEOUT_MS, DEFAULT_LSP_OVERLAY_WAIT_MS,
-    DEFAULT_LSP_TIMEOUT_MS, LspDiagnostic, LspHoverInfo, LspServerCapabilities, LspSidecarSource,
-    LspTextDocumentSync, MAX_POOLED_LSP_SESSIONS, detect_lsp_in_path, file_uri_to_rel_path,
-    lsp_session_count, reap_lsp_sessions,
+    DEFAULT_LSP_TIMEOUT_MS, LspDiagnostic, LspDocumentEdit, LspHoverInfo, LspPrepareRename,
+    LspServerCapabilities, LspSidecarSource, LspTextDocumentSync, LspTextEdit, LspWorkspaceEdit,
+    MAX_POOLED_LSP_SESSIONS, detect_lsp_in_path, file_uri_to_rel_path, lsp_session_count,
+    reap_lsp_sessions,
 };
 pub use source::SymbolSource;
 pub use symbol::{

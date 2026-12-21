@@ -231,6 +231,60 @@ pub struct LspHoverInfo {
     pub range: Option<Range>,
 }
 
+/// Result returned by `textDocument/prepareRename` (`T-SH.15`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LspPrepareRename {
+    /// Editable span returned directly as `Range` or `{ range, placeholder }`.
+    Range {
+        span: TextSpan,
+        placeholder: Option<String>,
+    },
+    /// Server requested default client rename behavior (`{ "defaultBehavior": true }`).
+    DefaultBehavior,
+}
+
+/// A single replacement edit inside an `LspDocumentEdit` (`T-SH.15`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspTextEdit {
+    pub span: TextSpan,
+    pub new_text: String,
+}
+
+/// All text edits targeting a single workspace-relative file inside an `LspWorkspaceEdit` (`T-SH.15`).
+///
+/// `version` carries `OptionalVersionedTextDocumentIdentifier.version` when parsed from
+/// `documentChanges` (`None` for `changes` maps or when omitted/null by the server).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspDocumentEdit {
+    pub path: String,
+    pub version: Option<i64>,
+    pub edits: Vec<LspTextEdit>,
+}
+
+/// Parsed LSP `WorkspaceEdit` (`changes` or `documentChanges`) with every URI validated
+/// against `project_dir` via `file_uri_to_rel_path` (`T-SH.15`).
+///
+/// `mcp-studio` never advertises or executes `workspace/applyEdit` and never writes directly
+/// to disk; callers convert these edits into Virtual Editor patches or previews.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LspWorkspaceEdit {
+    pub documents: Vec<LspDocumentEdit>,
+    /// `true` when parsed from `documentChanges`; `false` when parsed from `changes` or empty.
+    pub from_document_changes: bool,
+}
+
+impl LspWorkspaceEdit {
+    /// True when the edit carries no document edit entries.
+    pub fn is_empty(&self) -> bool {
+        self.documents.is_empty()
+    }
+
+    /// Total number of individual `TextEdit` replacements across all documents.
+    pub fn total_edits(&self) -> usize {
+        self.documents.iter().map(|doc| doc.edits.len()).sum()
+    }
+}
+
 /// Optional stdio JSON-RPC LSP adapter for a single workspace + file (`T-15.3`).
 #[derive(Debug, Clone)]
 pub struct LspSidecarSource {
@@ -430,11 +484,18 @@ impl LspSidecarSource {
                             "hover": {
                                 "contentFormat": ["markdown", "plaintext"]
                             },
+                            "rename": {
+                                "dynamicRegistration": false,
+                                "prepareSupport": true
+                            },
                             "publishDiagnostics": {},
                             "diagnostic": {}
                         },
                         "workspace": {
                             "symbol": {},
+                            "workspaceEdit": {
+                                "documentChanges": true
+                            },
                             "diagnostics": {
                                 "refreshSupport": true
                             }
@@ -714,6 +775,98 @@ impl LspSidecarSource {
             session.request("workspace/symbol", json!({ "query": query }))
         })?;
         Ok(parse_workspace_symbols(&val, &self.project_dir))
+    }
+
+    /// Query `textDocument/prepareRename` at a 0-based `(line, character_utf16)` position.
+    ///
+    /// Returns `Ok(None)` when the server does not advertise both `renameProvider` and
+    /// `prepareProvider`, returns `null`, or sets `defaultBehavior: false`.
+    pub fn prepare_rename_at(
+        &self,
+        source: &str,
+        line: usize,
+        character_utf16: usize,
+    ) -> Result<Option<LspPrepareRename>, AstError> {
+        let (val, _) = self.with_warm_session(source, |session, uri| {
+            if !session.capabilities.rename_provider
+                || !session.capabilities.prepare_rename_provider
+            {
+                return Ok(Value::Null);
+            }
+            session.request(
+                "textDocument/prepareRename",
+                json!({
+                    "textDocument": { "uri": uri },
+                    "position": { "line": line, "character": character_utf16 }
+                }),
+            )
+        })?;
+        parse_prepare_rename_response(&val, source)
+    }
+
+    /// Resolve `name` in `source` and query `textDocument/prepareRename` at its identifier position.
+    pub fn prepare_rename_symbol(
+        &self,
+        source: &str,
+        name: &str,
+    ) -> Result<Option<LspPrepareRename>, AstError> {
+        let Some(pos) = self.resolve_symbol_position(source, name)? else {
+            return Ok(None);
+        };
+        self.prepare_rename_at(source, pos.row, pos.column)
+    }
+
+    /// Query `textDocument/rename` at a 0-based `(line, character_utf16)` position and parse the
+    /// returned `WorkspaceEdit` without modifying any file on disk.
+    ///
+    /// Returns `Ok(None)` when the server does not advertise `renameProvider` or returns `null`.
+    /// Fails closed if `new_name` is invalid, if the edit contains resource operations
+    /// (`create`/`rename`/`delete`), or if any URI fails `file_uri_to_rel_path`.
+    pub fn rename_at(
+        &self,
+        source: &str,
+        line: usize,
+        character_utf16: usize,
+        new_name: &str,
+    ) -> Result<Option<LspWorkspaceEdit>, AstError> {
+        validate_rename_new_name(new_name)?;
+        let (val, _) = self.with_warm_session(source, |session, uri| {
+            if !session.capabilities.rename_provider {
+                return Ok(Value::Null);
+            }
+            session.request(
+                "textDocument/rename",
+                json!({
+                    "textDocument": { "uri": uri },
+                    "position": { "line": line, "character": character_utf16 },
+                    "newName": new_name
+                }),
+            )
+        })?;
+        if val.is_null() {
+            return Ok(None);
+        }
+        let active_rel = file_uri_to_rel_path(&self.project_dir, &self.document_uri());
+        let edit = parse_workspace_edit(
+            &val,
+            &self.project_dir,
+            active_rel.as_deref().map(|rel| (rel, source)),
+        )?;
+        Ok(Some(edit))
+    }
+
+    /// Resolve `name` in `source` and query `textDocument/rename` at its identifier position.
+    pub fn rename_symbol(
+        &self,
+        source: &str,
+        name: &str,
+        new_name: &str,
+    ) -> Result<Option<LspWorkspaceEdit>, AstError> {
+        validate_rename_new_name(new_name)?;
+        let Some(pos) = self.resolve_symbol_position(source, name)? else {
+            return Ok(None);
+        };
+        self.rename_at(source, pos.row, pos.column, new_name)
     }
 
     /// Query `textDocument/documentSymbol` and also return any published diagnostics.
@@ -2155,6 +2308,258 @@ fn format_marked_string(val: &Value) -> Option<String> {
         }
         _ => None,
     }
+}
+
+fn validate_rename_new_name(new_name: &str) -> Result<(), AstError> {
+    if new_name.trim().is_empty() || new_name.contains(['\0', '\r', '\n']) {
+        return Err(AstError::ExternalUnavailable(
+            "invalid rename new_name: must be non-empty single-line text without NUL".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn is_valid_span_order(span: TextSpan) -> bool {
+    (span.end.row, span.end.column) >= (span.start.row, span.start.column)
+}
+
+fn parse_prepare_rename_response(
+    result: &Value,
+    source: &str,
+) -> Result<Option<LspPrepareRename>, AstError> {
+    if result.is_null() {
+        return Ok(None);
+    }
+    let Some(obj) = result.as_object() else {
+        return Err(AstError::ExternalUnavailable(
+            "invalid LSP prepareRename response: expected object or null".to_string(),
+        ));
+    };
+    if let Some(flag_val) = obj.get("defaultBehavior") {
+        let Some(flag) = flag_val.as_bool() else {
+            return Err(AstError::ExternalUnavailable(
+                "invalid LSP prepareRename defaultBehavior: expected boolean".to_string(),
+            ));
+        };
+        return if flag {
+            Ok(Some(LspPrepareRename::DefaultBehavior))
+        } else {
+            Ok(None)
+        };
+    }
+    if let Some(range_val) = obj.get("range") {
+        let Some(span) = parse_text_span(range_val, Some(source)) else {
+            return Err(AstError::ExternalUnavailable(
+                "invalid LSP prepareRename range".to_string(),
+            ));
+        };
+        if !is_valid_span_order(span) {
+            return Err(AstError::ExternalUnavailable(
+                "invalid LSP prepareRename range: end precedes start".to_string(),
+            ));
+        }
+        let placeholder = match obj.get("placeholder") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(_) => {
+                return Err(AstError::ExternalUnavailable(
+                    "invalid LSP prepareRename placeholder: expected string".to_string(),
+                ));
+            }
+        };
+        return Ok(Some(LspPrepareRename::Range { span, placeholder }));
+    }
+    if obj.contains_key("start") && obj.contains_key("end") {
+        let Some(span) = parse_text_span(result, Some(source)) else {
+            return Err(AstError::ExternalUnavailable(
+                "invalid LSP prepareRename bare range".to_string(),
+            ));
+        };
+        if !is_valid_span_order(span) {
+            return Err(AstError::ExternalUnavailable(
+                "invalid LSP prepareRename range: end precedes start".to_string(),
+            ));
+        }
+        return Ok(Some(LspPrepareRename::Range {
+            span,
+            placeholder: None,
+        }));
+    }
+    Err(AstError::ExternalUnavailable(
+        "invalid LSP prepareRename response: unrecognized object shape".to_string(),
+    ))
+}
+
+fn parse_text_edit(val: &Value, source: Option<&str>, path: &str) -> Result<LspTextEdit, AstError> {
+    let Some(obj) = val.as_object() else {
+        return Err(AstError::ExternalUnavailable(format!(
+            "invalid LSP TextEdit for '{path}': expected object"
+        )));
+    };
+    let Some(range_val) = obj.get("range") else {
+        return Err(AstError::ExternalUnavailable(format!(
+            "invalid LSP TextEdit for '{path}': missing range"
+        )));
+    };
+    let Some(span) = parse_text_span(range_val, source) else {
+        return Err(AstError::ExternalUnavailable(format!(
+            "invalid LSP TextEdit range for '{path}'"
+        )));
+    };
+    if !is_valid_span_order(span) {
+        return Err(AstError::ExternalUnavailable(format!(
+            "invalid LSP TextEdit range for '{path}': end precedes start"
+        )));
+    }
+    let Some(new_text) = obj.get("newText").and_then(Value::as_str) else {
+        return Err(AstError::ExternalUnavailable(format!(
+            "invalid LSP TextEdit for '{path}': missing string newText"
+        )));
+    };
+    Ok(LspTextEdit {
+        span,
+        new_text: new_text.to_string(),
+    })
+}
+
+fn parse_workspace_edit_array(
+    arr: &[Value],
+    project_dir: &Path,
+    cache: &mut CrossFileSourceCache<'_>,
+) -> Result<Vec<LspDocumentEdit>, AstError> {
+    let mut documents = Vec::new();
+    for entry in arr {
+        let Some(obj) = entry.as_object() else {
+            return Err(AstError::ExternalUnavailable(
+                "invalid LSP WorkspaceEdit documentChanges entry: expected object".to_string(),
+            ));
+        };
+        if let Some(kind_val) = obj.get("kind") {
+            let kind = kind_val.as_str().unwrap_or("<non-string>");
+            return Err(AstError::ExternalUnavailable(format!(
+                "unsupported LSP WorkspaceEdit resource operation '{kind}'"
+            )));
+        }
+        let Some(td) = obj.get("textDocument").and_then(Value::as_object) else {
+            return Err(AstError::ExternalUnavailable(
+                "invalid LSP TextDocumentEdit: missing textDocument object".to_string(),
+            ));
+        };
+        let Some(uri) = td.get("uri").and_then(Value::as_str) else {
+            return Err(AstError::ExternalUnavailable(
+                "invalid LSP TextDocumentEdit: missing string uri".to_string(),
+            ));
+        };
+        let Some(path) = file_uri_to_rel_path(project_dir, uri) else {
+            return Err(AstError::ExternalUnavailable(format!(
+                "LSP WorkspaceEdit rejected URI outside workspace or invalid: {uri}"
+            )));
+        };
+        let version = match td.get("version") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_i64().ok_or_else(|| {
+                AstError::ExternalUnavailable(format!(
+                    "invalid LSP TextDocumentEdit version for '{path}': expected integer or null"
+                ))
+            })?),
+        };
+        let Some(edits_arr) = obj.get("edits").and_then(Value::as_array) else {
+            return Err(AstError::ExternalUnavailable(format!(
+                "invalid LSP TextDocumentEdit for '{path}': missing edits array"
+            )));
+        };
+        let src = cache.get(&path);
+        let mut edits = Vec::with_capacity(edits_arr.len());
+        for edit_val in edits_arr {
+            edits.push(parse_text_edit(edit_val, src, &path)?);
+        }
+        if !edits.is_empty() {
+            documents.push(LspDocumentEdit {
+                path,
+                version,
+                edits,
+            });
+        }
+    }
+    Ok(documents)
+}
+
+fn parse_workspace_edit_map(
+    map: &serde_json::Map<String, Value>,
+    project_dir: &Path,
+    cache: &mut CrossFileSourceCache<'_>,
+) -> Result<Vec<LspDocumentEdit>, AstError> {
+    let mut documents = Vec::new();
+    for (uri, edits_val) in map {
+        let Some(path) = file_uri_to_rel_path(project_dir, uri) else {
+            return Err(AstError::ExternalUnavailable(format!(
+                "LSP WorkspaceEdit rejected URI outside workspace or invalid: {uri}"
+            )));
+        };
+        let Some(edits_arr) = edits_val.as_array() else {
+            return Err(AstError::ExternalUnavailable(format!(
+                "invalid LSP WorkspaceEdit changes entry for '{path}': expected edits array"
+            )));
+        };
+        let src = cache.get(&path);
+        let mut edits = Vec::with_capacity(edits_arr.len());
+        for edit_val in edits_arr {
+            edits.push(parse_text_edit(edit_val, src, &path)?);
+        }
+        if !edits.is_empty() {
+            documents.push(LspDocumentEdit {
+                path,
+                version: None,
+                edits,
+            });
+        }
+    }
+    Ok(documents)
+}
+
+/// Parse an LSP `WorkspaceEdit` preferring `documentChanges` over `changes` per LSP 3.17.
+///
+/// Fails closed if any URI fails `file_uri_to_rel_path`, if any `documentChanges` entry is a
+/// resource operation (`create`/`rename`/`delete`), or if any edit entry is malformed.
+fn parse_workspace_edit(
+    result: &Value,
+    project_dir: &Path,
+    active_doc: Option<(&str, &str)>,
+) -> Result<LspWorkspaceEdit, AstError> {
+    if result.is_null() {
+        return Ok(LspWorkspaceEdit::default());
+    }
+    let Some(obj) = result.as_object() else {
+        return Err(AstError::ExternalUnavailable(
+            "invalid LSP WorkspaceEdit: expected object or null".to_string(),
+        ));
+    };
+    let mut cache = CrossFileSourceCache::new(project_dir, active_doc);
+    if let Some(doc_changes) = obj.get("documentChanges").filter(|v| !v.is_null()) {
+        let Some(arr) = doc_changes.as_array() else {
+            return Err(AstError::ExternalUnavailable(
+                "invalid LSP WorkspaceEdit documentChanges: expected array".to_string(),
+            ));
+        };
+        let documents = parse_workspace_edit_array(arr, project_dir, &mut cache)?;
+        return Ok(LspWorkspaceEdit {
+            documents,
+            from_document_changes: true,
+        });
+    }
+    if let Some(changes) = obj.get("changes").filter(|v| !v.is_null()) {
+        let Some(map) = changes.as_object() else {
+            return Err(AstError::ExternalUnavailable(
+                "invalid LSP WorkspaceEdit changes: expected object map".to_string(),
+            ));
+        };
+        let documents = parse_workspace_edit_map(map, project_dir, &mut cache)?;
+        return Ok(LspWorkspaceEdit {
+            documents,
+            from_document_changes: false,
+        });
+    }
+    Ok(LspWorkspaceEdit::default())
 }
 
 fn parse_hover_response(result: &Value, source: &str) -> Option<LspHoverInfo> {
@@ -4467,6 +4872,462 @@ LOG_PATH = {log_lit}
         assert_eq!(&alpha_overlay[r0s..r0e], "target");
         let (r1s, r1e) = refs[1].span.byte_range.unwrap();
         assert_eq!(&beta_disk[r1s..r1e], "target");
+
+        reap_lsp_sessions(Duration::ZERO, 0);
+        let _ = fs::remove_dir_all(&base_tmp);
+    }
+
+    #[test]
+    fn t_sh_15_prepare_rename_and_workspace_edit_without_apply_edit() {
+        let base_tmp = std::env::temp_dir().join(format!(
+            "mcp_studio_lsp_tsh15_ren_{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let proj = base_tmp.join("proj");
+        let outside = base_tmp.join("outside.rs");
+        fs::create_dir_all(proj.join("src")).unwrap();
+
+        let alpha_disk = "pub fn compute(x: i32) -> i32 { x + 1 }\n";
+        let alpha_overlay = "/* 🚀 */ pub fn compute(x: i32) -> i32 { compute(x) }\n";
+        let beta_disk = "pub fn other() -> i32 { crate::alpha::compute(40) }\n";
+        fs::write(proj.join("src").join("alpha.rs"), alpha_disk).unwrap();
+        fs::write(proj.join("src").join("beta.rs"), beta_disk).unwrap();
+        fs::write(&outside, "pub fn secret() {}\n").unwrap();
+
+        let alpha_uri = path_to_file_uri(&proj.join("src").join("alpha.rs"));
+        let beta_uri = path_to_file_uri(&proj.join("src").join("beta.rs"));
+        let outside_uri = path_to_file_uri(&outside);
+        #[cfg(unix)]
+        let escape_uri = {
+            let link = proj.join("src").join("escape.rs");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            path_to_file_uri(&link)
+        };
+
+        let alpha_def_col =
+            byte_offset_to_line_col_utf16(alpha_overlay, alpha_overlay.find("compute").unwrap())
+                .column;
+        let alpha_call_col =
+            byte_offset_to_line_col_utf16(alpha_overlay, alpha_overlay.rfind("compute").unwrap())
+                .column;
+        let beta_call_col =
+            byte_offset_to_line_col_utf16(beta_disk, beta_disk.find("compute").unwrap()).column;
+
+        // 1. new_name validation.
+        for bad in ["", "   ", "a\nb", "a\rb", "a\0b"] {
+            assert!(
+                validate_rename_new_name(bad).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+        assert!(validate_rename_new_name("recompute").is_ok());
+
+        // 2. prepareRename response parsing across LSP 3.17 variants and malformed shapes.
+        assert!(
+            parse_prepare_rename_response(&Value::Null, alpha_overlay)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            parse_prepare_rename_response(&json!({ "defaultBehavior": true }), alpha_overlay)
+                .unwrap(),
+            Some(LspPrepareRename::DefaultBehavior)
+        );
+        assert!(
+            parse_prepare_rename_response(&json!({ "defaultBehavior": false }), alpha_overlay)
+                .unwrap()
+                .is_none()
+        );
+        let bare = parse_prepare_rename_response(
+            &json!({
+                "start": { "line": 0, "character": alpha_def_col },
+                "end": { "line": 0, "character": alpha_def_col + 7 }
+            }),
+            alpha_overlay,
+        )
+        .unwrap()
+        .unwrap();
+        match bare {
+            LspPrepareRename::Range { span, placeholder } => {
+                assert!(placeholder.is_none());
+                let (s, e) = span.byte_range.unwrap();
+                assert_eq!(&alpha_overlay[s..e], "compute");
+            }
+            LspPrepareRename::DefaultBehavior => panic!("expected Range"),
+        }
+        let with_ph = parse_prepare_rename_response(
+            &json!({
+                "range": {
+                    "start": { "line": 0, "character": alpha_def_col },
+                    "end": { "line": 0, "character": alpha_def_col + 7 }
+                },
+                "placeholder": "compute"
+            }),
+            alpha_overlay,
+        )
+        .unwrap()
+        .unwrap();
+        match with_ph {
+            LspPrepareRename::Range { span, placeholder } => {
+                assert_eq!(placeholder.as_deref(), Some("compute"));
+                let (s, e) = span.byte_range.unwrap();
+                assert_eq!(&alpha_overlay[s..e], "compute");
+            }
+            LspPrepareRename::DefaultBehavior => panic!("expected Range"),
+        }
+        for bad_prep in [
+            json!("oops"),
+            json!({ "defaultBehavior": "yes" }),
+            json!({ "foo": 1 }),
+            json!({ "range": { "start": { "line": 0, "character": 5 }, "end": { "line": 0, "character": 2 } } }),
+            json!({ "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 1 } }, "placeholder": 123 }),
+            json!({ "start": { "line": 0, "character": 5 }, "end": { "line": 0, "character": 2 } }),
+        ] {
+            assert!(
+                parse_prepare_rename_response(&bad_prep, alpha_overlay).is_err(),
+                "expected prepareRename error for {bad_prep}"
+            );
+        }
+
+        // 3. WorkspaceEdit parsing: null, empty, documentChanges (preferred), changes, and fail-closed errors.
+        assert!(
+            parse_workspace_edit(&Value::Null, &proj, None)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            parse_workspace_edit(&json!({}), &proj, None)
+                .unwrap()
+                .is_empty()
+        );
+
+        let doc_changes_val = json!({
+            "documentChanges": [
+                {
+                    "textDocument": { "uri": alpha_uri, "version": 3 },
+                    "edits": [
+                        {
+                            "range": { "start": { "line": 0, "character": alpha_def_col }, "end": { "line": 0, "character": alpha_def_col + 7 } },
+                            "newText": "recompute",
+                            "annotationId": "rename-1"
+                        },
+                        {
+                            "range": { "start": { "line": 0, "character": alpha_call_col }, "end": { "line": 0, "character": alpha_call_col + 7 } },
+                            "newText": "recompute"
+                        }
+                    ]
+                },
+                {
+                    "textDocument": { "uri": beta_uri, "version": null },
+                    "edits": [
+                        {
+                            "range": { "start": { "line": 0, "character": beta_call_col }, "end": { "line": 0, "character": beta_call_col + 7 } },
+                            "newText": "recompute"
+                        }
+                    ]
+                },
+                {
+                    "textDocument": { "uri": beta_uri, "version": 0 },
+                    "edits": []
+                }
+            ],
+            "changes": {
+                "file:///ignored-because-documentChanges-wins": []
+            }
+        });
+        let we_dc = parse_workspace_edit(
+            &doc_changes_val,
+            &proj,
+            Some(("src/alpha.rs", alpha_overlay)),
+        )
+        .unwrap();
+        assert!(we_dc.from_document_changes);
+        assert!(!we_dc.is_empty());
+        assert_eq!(we_dc.documents.len(), 2);
+        assert_eq!(we_dc.total_edits(), 3);
+        assert_eq!(we_dc.documents[0].path, "src/alpha.rs");
+        assert_eq!(we_dc.documents[0].version, Some(3));
+        let (s0, e0) = we_dc.documents[0].edits[0].span.byte_range.unwrap();
+        assert_eq!(&alpha_overlay[s0..e0], "compute");
+        assert_eq!(we_dc.documents[0].edits[0].new_text, "recompute");
+        let (s1, e1) = we_dc.documents[0].edits[1].span.byte_range.unwrap();
+        assert_eq!(&alpha_overlay[s1..e1], "compute");
+        assert_eq!(we_dc.documents[1].path, "src/beta.rs");
+        assert_eq!(we_dc.documents[1].version, None);
+        let (bs, be) = we_dc.documents[1].edits[0].span.byte_range.unwrap();
+        assert_eq!(&beta_disk[bs..be], "compute");
+
+        let changes_val = json!({
+            "changes": {
+                alpha_uri.clone(): [
+                    {
+                        "range": { "start": { "line": 0, "character": 7 }, "end": { "line": 0, "character": 14 } },
+                        "newText": "recompute"
+                    }
+                ],
+                beta_uri.clone(): [
+                    {
+                        "range": { "start": { "line": 0, "character": beta_call_col }, "end": { "line": 0, "character": beta_call_col + 7 } },
+                        "newText": "recompute"
+                    }
+                ]
+            }
+        });
+        let we_map = parse_workspace_edit(&changes_val, &proj, None).unwrap();
+        assert!(!we_map.from_document_changes);
+        assert_eq!(we_map.documents.len(), 2);
+        assert_eq!(we_map.total_edits(), 2);
+        assert!(we_map.documents.iter().all(|d| d.version.is_none()));
+        let alpha_entry = we_map
+            .documents
+            .iter()
+            .find(|d| d.path == "src/alpha.rs")
+            .unwrap();
+        let (as_, ae) = alpha_entry.edits[0].span.byte_range.unwrap();
+        assert_eq!(&alpha_disk[as_..ae], "compute");
+
+        let mut bad_edits = vec![
+            // Resource operations rejected fail-closed.
+            json!({ "documentChanges": [{ "kind": "create", "uri": alpha_uri }] }),
+            json!({ "documentChanges": [{ "kind": "rename", "oldUri": alpha_uri, "newUri": beta_uri }] }),
+            json!({ "documentChanges": [{ "kind": "delete", "uri": beta_uri }] }),
+            // Escaping / traversal URIs rejected fail-closed.
+            json!({ "documentChanges": [{ "textDocument": { "uri": outside_uri, "version": 1 }, "edits": [] }] }),
+            json!({ "changes": { outside_uri.clone(): [] } }),
+            json!({ "changes": { format!("{}/src/%2E%2E/outside.rs", path_to_file_uri(&proj)): [] } }),
+            // Malformed structures rejected fail-closed.
+            json!([]),
+            json!({ "documentChanges": {} }),
+            json!({ "changes": [] }),
+            json!({ "documentChanges": [{ "textDocument": { "uri": alpha_uri, "version": "1" }, "edits": [] }] }),
+            json!({ "documentChanges": [{ "textDocument": { "uri": alpha_uri }, "edits": [{ "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 1 } }, "snippet": "$1" }] }] }),
+            json!({ "changes": { alpha_uri.clone(): [{ "range": { "start": { "line": 1, "character": 0 }, "end": { "line": 0, "character": 0 } }, "newText": "x" }] } }),
+        ];
+        #[cfg(unix)]
+        bad_edits.push(json!({ "changes": { escape_uri: [] } }));
+        for bad_val in bad_edits {
+            assert!(
+                parse_workspace_edit(&bad_val, &proj, Some(("src/alpha.rs", alpha_overlay)))
+                    .is_err(),
+                "expected WorkspaceEdit error for {bad_val}"
+            );
+        }
+
+        // 4. Mock LSP: capabilities negotiation, capability gating, applyEdit rejection (-32601),
+        //    and cross-file rename returning edits without modifying disk.
+        let _guard = pool_test_lock();
+        reap_lsp_sessions(Duration::ZERO, 0);
+
+        let log_gated = base_tmp.join("ren_gated.jsonl");
+        let log_gated_lit =
+            serde_json::to_string(&log_gated.to_string_lossy().into_owned()).unwrap();
+        let mock_gated = base_tmp.join("mock_ren_gated.py");
+        fs::write(
+            &mock_gated,
+            [
+                "#!/usr/bin/env python3",
+                "import sys, json",
+                &format!("LOG_PATH = {log_gated_lit}"),
+                "def log(ev):",
+                "    with open(LOG_PATH, 'a', encoding='utf-8') as f: f.write(json.dumps(ev) + '\\n')",
+                "def read_msg():",
+                "    hdr = {}",
+                "    while True:",
+                "        line = sys.stdin.buffer.readline().decode('ascii')",
+                "        if not line: return None",
+                "        line = line.strip()",
+                "        if not line: break",
+                "        if ':' in line:",
+                "            k, v = line.split(':', 1); hdr[k.strip().lower()] = v.strip()",
+                "    n = int(hdr.get('content-length', '0'))",
+                "    return json.loads(sys.stdin.buffer.read(n).decode('utf-8')) if n > 0 else None",
+                "def send_msg(obj):",
+                "    raw = json.dumps(obj).encode('utf-8')",
+                "    sys.stdout.buffer.write(f'Content-Length: {len(raw)}\\r\\n\\r\\n'.encode('ascii') + raw)",
+                "    sys.stdout.buffer.flush()",
+                "while True:",
+                "    msg = read_msg()",
+                "    if msg is None: break",
+                "    m = msg.get('method')",
+                "    rid = msg.get('id')",
+                "    log({'method': m})",
+                "    if m == 'initialize':",
+                "        log({'caps': msg['params']['capabilities']})",
+                "        send_msg({'jsonrpc': '2.0', 'id': rid, 'result': {'capabilities': {'renameProvider': True}}})",
+                "    elif m == 'textDocument/prepareRename':",
+                "        send_msg({'jsonrpc': '2.0', 'id': rid, 'result': {'defaultBehavior': True}})",
+                "    elif m == 'textDocument/rename':",
+                "        send_msg({'jsonrpc': '2.0', 'id': 77, 'method': 'workspace/applyEdit', 'params': {'edit': {}}})",
+                "        reply = read_msg()",
+                "        log({'apply_edit_reply': reply})",
+                "        send_msg({'jsonrpc': '2.0', 'id': rid, 'result': None})",
+                "    elif m == 'shutdown':",
+                "        send_msg({'jsonrpc': '2.0', 'id': rid, 'result': None})",
+                "    elif m == 'exit':",
+                "        break",
+                "",
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+
+        let lsp_gated = LspSidecarSource::new(&proj)
+            .with_file_path("src/alpha.rs")
+            .with_binary("python3")
+            .with_args([mock_gated.to_string_lossy().to_string()])
+            .with_init_timeout(Duration::from_secs(2))
+            .with_timeout(Duration::from_secs(2));
+
+        // renameProvider: true without prepareProvider skips prepareRename RPC.
+        assert!(
+            lsp_gated
+                .prepare_rename_symbol(alpha_overlay, "compute")
+                .unwrap()
+                .is_none()
+        );
+        // rename RPC runs, server attempts workspace/applyEdit which client rejects with -32601.
+        assert!(
+            lsp_gated
+                .rename_symbol(alpha_overlay, "compute", "recompute")
+                .unwrap()
+                .is_none()
+        );
+        reap_lsp_sessions(Duration::ZERO, 0);
+
+        let gated_events: Vec<Value> = fs::read_to_string(&log_gated)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let client_caps = gated_events
+            .iter()
+            .find_map(|e| e.get("caps"))
+            .expect("initialize caps logged");
+        assert_eq!(
+            client_caps["textDocument"]["rename"]["prepareSupport"],
+            true
+        );
+        assert_eq!(
+            client_caps["textDocument"]["rename"]["dynamicRegistration"],
+            false
+        );
+        assert_eq!(
+            client_caps["workspace"]["workspaceEdit"]["documentChanges"],
+            true
+        );
+        assert!(client_caps["workspace"].get("applyEdit").is_none());
+        assert!(
+            gated_events
+                .iter()
+                .all(|e| e.get("method").and_then(Value::as_str)
+                    != Some("textDocument/prepareRename")),
+            "prepare_provider=false must suppress prepareRename RPC: {gated_events:?}"
+        );
+        let apply_reply = gated_events
+            .iter()
+            .find_map(|e| e.get("apply_edit_reply"))
+            .expect("applyEdit rejection logged");
+        assert_eq!(apply_reply["id"], 77);
+        assert_eq!(apply_reply["error"]["code"], -32601);
+
+        // Full mock with prepareProvider=true returning cross-file edits + disk immutability check.
+        let mock_ok = base_tmp.join("mock_ren_ok.py");
+        let alpha_uri_lit = serde_json::to_string(&alpha_uri).unwrap();
+        let beta_uri_lit = serde_json::to_string(&beta_uri).unwrap();
+        let outside_uri_lit = serde_json::to_string(&outside_uri).unwrap();
+        fs::write(
+            &mock_ok,
+            [
+                "#!/usr/bin/env python3",
+                "import sys, json",
+                &format!("ALPHA_URI = {alpha_uri_lit}"),
+                &format!("BETA_URI = {beta_uri_lit}"),
+                &format!("OUTSIDE_URI = {outside_uri_lit}"),
+                &format!("ALPHA_DEF_COL = {alpha_def_col}"),
+                &format!("BETA_CALL_COL = {beta_call_col}"),
+                "def read_msg():",
+                "    hdr = {}",
+                "    while True:",
+                "        line = sys.stdin.buffer.readline().decode('ascii')",
+                "        if not line: return None",
+                "        line = line.strip()",
+                "        if not line: break",
+                "        if ':' in line:",
+                "            k, v = line.split(':', 1); hdr[k.strip().lower()] = v.strip()",
+                "    n = int(hdr.get('content-length', '0'))",
+                "    return json.loads(sys.stdin.buffer.read(n).decode('utf-8')) if n > 0 else None",
+                "def send_msg(obj):",
+                "    raw = json.dumps(obj).encode('utf-8')",
+                "    sys.stdout.buffer.write(f'Content-Length: {len(raw)}\\r\\n\\r\\n'.encode('ascii') + raw)",
+                "    sys.stdout.buffer.flush()",
+                "while True:",
+                "    msg = read_msg()",
+                "    if msg is None: break",
+                "    m = msg.get('method')",
+                "    rid = msg.get('id')",
+                "    if m == 'initialize':",
+                "        send_msg({'jsonrpc': '2.0', 'id': rid, 'result': {'capabilities': {'renameProvider': {'prepareProvider': True}}}})",
+                "    elif m == 'textDocument/prepareRename':",
+                "        send_msg({'jsonrpc': '2.0', 'id': rid, 'result': {'range': {'start': {'line': 0, 'character': ALPHA_DEF_COL}, 'end': {'line': 0, 'character': ALPHA_DEF_COL + 7}}, 'placeholder': 'compute'}})",
+                "    elif m == 'textDocument/rename':",
+                "        new_name = msg['params']['newName']",
+                "        if new_name == 'escape_target':",
+                "            send_msg({'jsonrpc': '2.0', 'id': rid, 'result': {'changes': {OUTSIDE_URI: [{'range': {'start': {'line': 0, 'character': 7}, 'end': {'line': 0, 'character': 13}}, 'newText': new_name}]}}})",
+                "        else:",
+                "            send_msg({'jsonrpc': '2.0', 'id': rid, 'result': {'documentChanges': [{'textDocument': {'uri': ALPHA_URI, 'version': 1}, 'edits': [{'range': {'start': {'line': 0, 'character': ALPHA_DEF_COL}, 'end': {'line': 0, 'character': ALPHA_DEF_COL + 7}}, 'newText': new_name}]}, {'textDocument': {'uri': BETA_URI, 'version': None}, 'edits': [{'range': {'start': {'line': 0, 'character': BETA_CALL_COL}, 'end': {'line': 0, 'character': BETA_CALL_COL + 7}}, 'newText': new_name}]}]}})",
+                "    elif m == 'shutdown':",
+                "        send_msg({'jsonrpc': '2.0', 'id': rid, 'result': None})",
+                "    elif m == 'exit':",
+                "        break",
+                "",
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+
+        let lsp_ok = LspSidecarSource::new(&proj)
+            .with_file_path("src/alpha.rs")
+            .with_binary("python3")
+            .with_args([mock_ok.to_string_lossy().to_string()])
+            .with_init_timeout(Duration::from_secs(2))
+            .with_timeout(Duration::from_secs(2));
+
+        let prep = lsp_ok
+            .prepare_rename_symbol(alpha_overlay, "compute")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            prep,
+            LspPrepareRename::Range { placeholder: Some(ref p), .. } if p == "compute"
+        ));
+
+        let ren = lsp_ok
+            .rename_symbol(alpha_overlay, "compute", "recompute")
+            .unwrap()
+            .unwrap();
+        assert!(ren.from_document_changes);
+        assert_eq!(ren.documents.len(), 2);
+        assert_eq!(ren.total_edits(), 2);
+
+        // Disk files remain untouched.
+        assert_eq!(
+            fs::read_to_string(proj.join("src").join("alpha.rs")).unwrap(),
+            alpha_disk
+        );
+        assert_eq!(
+            fs::read_to_string(proj.join("src").join("beta.rs")).unwrap(),
+            beta_disk
+        );
+
+        // Escaping URI from server fails closed.
+        let esc_err = lsp_ok
+            .rename_symbol(alpha_overlay, "compute", "escape_target")
+            .unwrap_err();
+        assert!(esc_err.to_string().contains("rejected URI"), "{esc_err}");
 
         reap_lsp_sessions(Duration::ZERO, 0);
         let _ = fs::remove_dir_all(&base_tmp);

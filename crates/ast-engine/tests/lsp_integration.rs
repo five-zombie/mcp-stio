@@ -11,9 +11,9 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mcp_studio_ast_engine::{
-    AstLanguage, CrossFileReference, LspDiagnostic, LspHoverInfo, LspSidecarSource, SymbolKind,
-    SymbolSource, WorkspaceSymbolHit, detect_lsp_in_path, file_uri_to_rel_path, lsp_session_count,
-    reap_lsp_sessions,
+    AstLanguage, CrossFileReference, LspDiagnostic, LspHoverInfo, LspPrepareRename,
+    LspSidecarSource, SymbolKind, SymbolSource, WorkspaceSymbolHit, detect_lsp_in_path,
+    file_uri_to_rel_path, lsp_session_count, reap_lsp_sessions,
 };
 
 fn integration_lock() -> MutexGuard<'static, ()> {
@@ -85,6 +85,22 @@ fn wait_for_workspace_symbols(
         let hits = source.workspace_symbols(query).unwrap();
         if predicate(&hits) || Instant::now() >= deadline {
             return hits;
+        }
+        thread::sleep(Duration::from_millis(300));
+    }
+}
+
+fn wait_for_prepare_rename(
+    source: &LspSidecarSource,
+    text: &str,
+    name: &str,
+    timeout: Duration,
+) -> Option<LspPrepareRename> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let prep = source.prepare_rename_symbol(text, name).unwrap();
+        if prep.is_some() || Instant::now() >= deadline {
+            return prep;
         }
         thread::sleep(Duration::from_millis(300));
     }
@@ -386,6 +402,56 @@ pub fn other() -> i32 {
         );
     }
 
+    // 3c. prepareRename + cross-file rename (must NOT mutate disk files)
+    let prep = wait_for_prepare_rename(&lsp_alpha, alpha_clean, "compute", Duration::from_secs(20))
+        .expect("expected prepareRename result for compute from rust-analyzer");
+    match prep {
+        LspPrepareRename::Range { span, .. } => {
+            let (s, e) = span
+                .byte_range
+                .expect("expected byte_range for prepareRename");
+            assert_eq!(&alpha_clean[s..e], "compute");
+        }
+        LspPrepareRename::DefaultBehavior => {}
+    }
+    let ren = lsp_alpha
+        .rename_symbol(alpha_clean, "compute", "recompute")
+        .unwrap()
+        .expect("expected WorkspaceEdit for compute from rust-analyzer");
+    assert!(ren.from_document_changes, "ra rename: {ren:?}");
+    let alpha_doc = ren
+        .documents
+        .iter()
+        .find(|d| d.path == "src/alpha.rs")
+        .unwrap_or_else(|| panic!("expected src/alpha.rs in ra WorkspaceEdit: {ren:?}"));
+    let beta_doc = ren
+        .documents
+        .iter()
+        .find(|d| d.path == "src/beta.rs")
+        .unwrap_or_else(|| panic!("expected src/beta.rs in ra WorkspaceEdit: {ren:?}"));
+    assert!(alpha_doc.edits.len() >= 3, "ra alpha edits: {alpha_doc:?}");
+    assert_eq!(beta_doc.edits.len(), 1, "ra beta edits: {beta_doc:?}");
+    for edit in &alpha_doc.edits {
+        let (s, e) = edit.span.byte_range.expect("expected byte_range");
+        assert_eq!(&alpha_clean[s..e], "compute");
+        assert_eq!(edit.new_text, "recompute");
+    }
+    for edit in &beta_doc.edits {
+        let (s, e) = edit.span.byte_range.expect("expected byte_range");
+        assert_eq!(&beta_clean[s..e], "compute");
+        assert_eq!(edit.new_text, "recompute");
+    }
+    assert!(
+        !fs::read_to_string(dir.join("src/alpha.rs"))
+            .unwrap()
+            .contains("recompute")
+    );
+    assert!(
+        !fs::read_to_string(dir.join("src/beta.rs"))
+            .unwrap()
+            .contains("recompute")
+    );
+
     // 4. didChange with type error -> error diagnostic appears on alpha.rs
     let alpha_err_diags =
         wait_for_diagnostics(&lsp_alpha, alpha_broken, Duration::from_secs(20), |ds| {
@@ -616,6 +682,62 @@ func Other() int {
             "unexpected cross-file ref slice for {r:?}"
         );
     }
+
+    // 3c. prepareRename + cross-file rename (must NOT mutate disk files)
+    let prep = wait_for_prepare_rename(&lsp_alpha, alpha_clean, "Compute", Duration::from_secs(20))
+        .expect("expected prepareRename result for Compute from gopls");
+    match prep {
+        LspPrepareRename::Range { span, placeholder } => {
+            let (s, e) = span
+                .byte_range
+                .expect("expected byte_range for prepareRename");
+            assert_eq!(&alpha_clean[s..e], "Compute");
+            if let Some(ph) = placeholder {
+                assert_eq!(ph, "Compute");
+            }
+        }
+        LspPrepareRename::DefaultBehavior => {}
+    }
+    let ren = lsp_alpha
+        .rename_symbol(alpha_clean, "Compute", "Recompute")
+        .unwrap()
+        .expect("expected WorkspaceEdit for Compute from gopls");
+    assert!(ren.from_document_changes, "gopls rename: {ren:?}");
+    let alpha_doc = ren
+        .documents
+        .iter()
+        .find(|d| d.path == "alpha.go")
+        .unwrap_or_else(|| panic!("expected alpha.go in gopls WorkspaceEdit: {ren:?}"));
+    let beta_doc = ren
+        .documents
+        .iter()
+        .find(|d| d.path == "beta.go")
+        .unwrap_or_else(|| panic!("expected beta.go in gopls WorkspaceEdit: {ren:?}"));
+    assert!(
+        alpha_doc.edits.len() >= 3,
+        "gopls alpha edits: {alpha_doc:?}"
+    );
+    assert_eq!(beta_doc.edits.len(), 1, "gopls beta edits: {beta_doc:?}");
+    for edit in &alpha_doc.edits {
+        let (s, e) = edit.span.byte_range.expect("expected byte_range");
+        assert_eq!(&alpha_clean[s..e], "Compute");
+        assert_eq!(edit.new_text, "Recompute");
+    }
+    for edit in &beta_doc.edits {
+        let (s, e) = edit.span.byte_range.expect("expected byte_range");
+        assert_eq!(&beta_clean[s..e], "Compute");
+        assert_eq!(edit.new_text, "Recompute");
+    }
+    assert!(
+        !fs::read_to_string(dir.join("alpha.go"))
+            .unwrap()
+            .contains("Recompute")
+    );
+    assert!(
+        !fs::read_to_string(dir.join("beta.go"))
+            .unwrap()
+            .contains("Recompute")
+    );
 
     // 4. didChange with type error -> error diagnostic appears on alpha.go
     let alpha_err_diags =
