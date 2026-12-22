@@ -76,7 +76,7 @@ impl ToolRuntime {
                 crate::virtual_editor::revert_provenance_entry(&proj_dir, &entry, force)
                     .map_err(|e| ToolFailure::new("revert_failed", e))?;
 
-            let revert_prov_id = {
+            let (revert_prov_id, deleted_after_revert) = {
                 let conn = mcp_studio_core::lock(&self.db);
                 let marked = mcp_studio_storage::edit_provenance::mark_reverted(
                     conn.conn(),
@@ -130,7 +130,8 @@ impl ToolRuntime {
                     })?;
                 }
                 let abs = proj_dir.join(&entry.path);
-                if abs.exists() {
+                let exists_after = abs.exists();
+                if exists_after {
                     match std::fs::read_to_string(&abs) {
                         Ok(content) => {
                             let mtime = mcp_studio_storage::symbol_index::file_mtime_ms(&abs);
@@ -186,8 +187,11 @@ impl ToolRuntime {
                         })
                     );
                 }
-                Some(rev_id)
+                (Some(rev_id), !exists_after)
             };
+            if deleted_after_revert {
+                mcp_studio_ast_engine::close_lsp_document(&proj_dir, &entry.path);
+            }
 
             return Ok(json!({
                 "reverted": true,

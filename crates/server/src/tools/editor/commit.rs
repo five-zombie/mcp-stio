@@ -365,6 +365,11 @@ impl ToolRuntime {
         }
 
         // Phase 35 (T-35.2): evaluate cross-workspace contract watchers outside DB lock.
+        for entry in &committed_entries {
+            if let crate::virtual_editor::CommittedFileEntry::Deleted { path, .. } = entry {
+                mcp_studio_ast_engine::close_lsp_document(&proj_dir, path);
+            }
+        }
         let watcher_paths: Vec<(String, bool)> = committed_entries
             .iter()
             .map(|e| match e {
@@ -440,6 +445,7 @@ impl ToolRuntime {
         let mut merged = Vec::new();
         let mut excluded_pending = Vec::new();
         let mut errors = Vec::new();
+        let mut deleted_paths_to_close = Vec::new();
 
         for tid in candidates {
             let ticket_opt = {
@@ -598,6 +604,7 @@ impl ToolRuntime {
                                             None
                                         }
                                     };
+                                deleted_paths_to_close.push(path.clone());
                                 merged.push(json!({
                                     "ticket_id": tid,
                                     "op": "deleted",
@@ -616,6 +623,10 @@ impl ToolRuntime {
                     }));
                 }
             }
+        }
+
+        for del_path in deleted_paths_to_close {
+            mcp_studio_ast_engine::close_lsp_document(&proj_dir, &del_path);
         }
 
         // Also include any other workspace tickets currently in `pending` state.

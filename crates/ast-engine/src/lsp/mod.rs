@@ -45,7 +45,7 @@ use parse::{
     validate_rename_new_name,
 };
 use transport::{LspClientSession, shutdown_lsp_session};
-use uri::path_to_file_uri;
+use uri::{file_uris_equal, path_to_file_uri};
 
 pub use discovery::{detect_lsp_in_path, detect_lsp_in_path_for_project, parse_tcp_endpoint};
 pub use parse::apply_text_edits;
@@ -194,6 +194,147 @@ pub fn reap_lsp_sessions(idle_ttl: Duration, max_sessions: usize) -> usize {
     let count = evicted.len();
     shutdown_evicted_sessions(evicted);
     count
+}
+
+/// Close open document overlays matching `(project_dir, rel_path)` across warm pooled LSP
+/// sessions (for example after file deletion or revert-to-deleted outside session eviction).
+///
+/// Matches `project_dir` directly or via canonical path (`AUD-CI-02`), removes matching URIs
+/// from `doc_versions`/`doc_hashes`, and sends `textDocument/didClose` outside the global pool
+/// mutex when the server advertises `open_close`. Returns the number of closed document entries.
+pub fn close_lsp_document(project_dir: &std::path::Path, rel_path: &str) -> usize {
+    let rel = rel_path.trim().trim_start_matches("./");
+    if rel.is_empty() {
+        return 0;
+    }
+
+    let canon_dir = std::fs::canonicalize(project_dir).ok();
+    let mut target_uris = vec![path_to_file_uri(&project_dir.join(rel))];
+    if let Some(cd) = canon_dir.as_ref() {
+        let canon_uri = path_to_file_uri(&cd.join(rel));
+        if !target_uris.iter().any(|u| file_uris_equal(u, &canon_uri)) {
+            target_uris.push(canon_uri);
+        }
+    }
+
+    let candidate_keys: Vec<LspPoolKey> = {
+        let pool = lsp_session_pool()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pool.keys().cloned().collect()
+    };
+
+    let matching_keys: Vec<LspPoolKey> = candidate_keys
+        .into_iter()
+        .filter(|key| {
+            if key.project_dir == project_dir {
+                return true;
+            }
+            let Some(cd) = canon_dir.as_deref() else {
+                return false;
+            };
+            if key.project_dir == cd {
+                return true;
+            }
+            std::fs::canonicalize(&key.project_dir)
+                .ok()
+                .as_deref()
+                .is_some_and(|key_canon| key_canon == cd)
+        })
+        .collect();
+
+    if matching_keys.is_empty() {
+        return 0;
+    }
+
+    let entries: Vec<(LspPoolKey, PooledLspEntry)> = {
+        let mut pool = lsp_session_pool()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        matching_keys
+            .into_iter()
+            .filter_map(|key| pool.remove(&key).map(|entry| (key, entry)))
+            .collect()
+    };
+
+    let mut closed_count = 0usize;
+    let mut healthy: Vec<(LspPoolKey, PooledLspEntry)> = Vec::with_capacity(entries.len());
+    let mut broken: Vec<PooledLspEntry> = Vec::new();
+
+    for (key, mut entry) in entries {
+        let key_canon_dir = std::fs::canonicalize(&key.project_dir).ok();
+        let mut per_entry_targets = target_uris.clone();
+        let entry_raw_uri = path_to_file_uri(&key.project_dir.join(rel));
+        if !per_entry_targets
+            .iter()
+            .any(|u| file_uris_equal(u, &entry_raw_uri))
+        {
+            per_entry_targets.push(entry_raw_uri);
+        }
+        if let Some(ecd) = key_canon_dir.as_ref() {
+            let entry_canon_uri = path_to_file_uri(&ecd.join(rel));
+            if !per_entry_targets
+                .iter()
+                .any(|u| file_uris_equal(u, &entry_canon_uri))
+            {
+                per_entry_targets.push(entry_canon_uri);
+            }
+        }
+
+        let mut uris_to_close: Vec<String> = entry
+            .doc_versions
+            .keys()
+            .filter(|uri| per_entry_targets.iter().any(|t| file_uris_equal(uri, t)))
+            .cloned()
+            .collect();
+        uris_to_close.sort();
+
+        let mut transport_failed = false;
+        for uri in uris_to_close {
+            entry.doc_versions.remove(&uri);
+            entry.doc_hashes.remove(&uri);
+            closed_count = closed_count.saturating_add(1);
+            if entry.session.capabilities.open_close
+                && let Err(e) = entry.session.notify(
+                    "textDocument/didClose",
+                    json!({ "textDocument": { "uri": uri } }),
+                )
+            {
+                eprintln!("mcp-studio-ast-engine: LSP didClose notify warning for '{uri}': {e}");
+                transport_failed = true;
+            }
+        }
+
+        if transport_failed {
+            broken.push(entry);
+        } else {
+            healthy.push((key, entry));
+        }
+    }
+
+    let idle_ttl = Duration::from_secs(DEFAULT_LSP_IDLE_TTL_SECS);
+    let overflow = {
+        let mut pool = lsp_session_pool()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut overflow = broken;
+        for (key, entry) in healthy {
+            if let std::collections::hash_map::Entry::Vacant(e) = pool.entry(key) {
+                e.insert(entry);
+            } else {
+                overflow.push(entry);
+            }
+        }
+        overflow.extend(drain_evicted_entries(
+            &mut pool,
+            idle_ttl,
+            MAX_POOLED_LSP_SESSIONS,
+        ));
+        overflow
+    };
+    shutdown_evicted_sessions(overflow);
+
+    closed_count
 }
 
 /// A single diagnostic reported by an LSP server (`textDocument/publishDiagnostics`).

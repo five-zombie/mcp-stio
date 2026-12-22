@@ -3585,3 +3585,138 @@ fn t_sh_15_utf8_prefix_diag_uri_exec_bit_and_env_not_unicode() {
 
     let _ = fs::remove_dir_all(&base_tmp);
 }
+
+#[test]
+fn close_lsp_document_emits_did_close_and_preserves_other_docs() {
+    let _guard = pool_test_lock();
+    reap_lsp_sessions(Duration::ZERO, 0);
+
+    let dir = std::env::temp_dir().join(format!(
+        "mcp_studio_lsp_didclose_{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let real_proj = dir.join("real_proj");
+    fs::create_dir_all(&real_proj).unwrap();
+    let file_a = real_proj.join("a.rs");
+    let file_b = real_proj.join("b.rs");
+    fs::write(&file_a, "fn alpha() {}\n").unwrap();
+    fs::write(&file_b, "fn beta() {}\n").unwrap();
+
+    let log_path = dir.join("didclose.log");
+    let log_literal = serde_json::to_string(&log_path.to_string_lossy().into_owned()).unwrap();
+    let mock_script = dir.join("mock_didclose_lsp.py");
+    fs::write(
+        &mock_script,
+        format!(
+            r#"#!/usr/bin/env python3
+import sys, json
+
+LOG_PATH = {log_literal}
+
+def log_event(text):
+    with open(LOG_PATH, "a", encoding="utf-8") as lf:
+        lf.write(text + "\n")
+
+def read_msg():
+    headers = {{}}
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            return None
+        line = line.strip()
+        if not line:
+            break
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    length = int(headers.get("content-length", "0"))
+    if length <= 0:
+        return None
+    body = sys.stdin.read(length)
+    return json.loads(body)
+
+def send_msg(obj):
+    raw = json.dumps(obj).encode("utf-8")
+    sys.stdout.write(f"Content-Length: {{len(raw)}}\r\n\r\n")
+    sys.stdout.flush()
+    sys.stdout.buffer.write(raw)
+    sys.stdout.buffer.flush()
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        send_msg({{"jsonrpc": "2.0", "id": req_id, "result": {{"capabilities": {{"textDocumentSync": {{"openClose": True, "change": 1}}, "documentSymbolProvider": True}}}}}})
+    elif method == "textDocument/didClose":
+        uri = msg["params"]["textDocument"]["uri"]
+        log_event("close:" + uri)
+    elif method == "textDocument/documentSymbol":
+        send_msg({{"jsonrpc": "2.0", "id": req_id, "result": []}})
+    elif method == "shutdown":
+        send_msg({{"jsonrpc": "2.0", "id": req_id, "result": None}})
+    elif method == "exit":
+        break
+"#
+        ),
+    )
+    .unwrap();
+
+    let lsp_a = LspSidecarSource::new(&real_proj)
+        .with_file_path("a.rs")
+        .with_binary("python3")
+        .with_args([mock_script.to_string_lossy().to_string()]);
+    let lsp_b = LspSidecarSource::new(&real_proj)
+        .with_file_path("b.rs")
+        .with_binary("python3")
+        .with_args([mock_script.to_string_lossy().to_string()]);
+
+    let _ = lsp_a.list_symbols("fn alpha() {}\n").unwrap();
+    let _ = lsp_b.list_symbols("fn beta() {}\n").unwrap();
+    assert_eq!(lsp_session_count(), 1);
+
+    let uri_a = path_to_file_uri(&file_a);
+    let uri_b = path_to_file_uri(&file_b);
+    fs::remove_file(&file_a).unwrap();
+
+    #[cfg(unix)]
+    let close_dir = {
+        let link_proj = dir.join("link_proj");
+        std::os::unix::fs::symlink(&real_proj, &link_proj).unwrap();
+        link_proj
+    };
+    #[cfg(not(unix))]
+    let close_dir = real_proj.clone();
+
+    assert_eq!(close_lsp_document(&close_dir, "a.rs"), 1);
+    assert_eq!(close_lsp_document(&close_dir, "a.rs"), 0);
+    assert_eq!(lsp_session_count(), 1);
+
+    reap_lsp_sessions(Duration::ZERO, 0);
+
+    let log = fs::read_to_string(&log_path).unwrap_or_default();
+    let events: Vec<&str> = log.lines().collect();
+    assert_eq!(
+        events.len(),
+        2,
+        "expected a.rs then b.rs didClose: {events:?}"
+    );
+    assert!(
+        file_uris_equal(events[0].strip_prefix("close:").unwrap_or(""), &uri_a),
+        "first didClose must target a.rs, got {:?}",
+        events[0]
+    );
+    assert!(
+        file_uris_equal(events[1].strip_prefix("close:").unwrap_or(""), &uri_b),
+        "b.rs must remain open until session reap, got {:?}",
+        events[1]
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
