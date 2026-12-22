@@ -11,6 +11,27 @@ use mcp_studio_core::queue::ToolFailure;
 
 use super::{ToolRuntime, now_ms, truncate_utf8_chars};
 
+/// Read a symbol snippet from disk using indexed byte offsets; fails explicitly when
+/// the file cannot be read or the byte range is stale / not aligned to UTF-8 boundaries.
+pub(super) fn load_symbol_snippet(
+    proj_dir: &std::path::Path,
+    rel_path: &str,
+    start_byte: usize,
+    end_byte: usize,
+) -> Result<String, String> {
+    let full = proj_dir.join(rel_path);
+    let src =
+        std::fs::read_to_string(&full).map_err(|e| format!("failed to read '{rel_path}': {e}"))?;
+    src.get(start_byte..end_byte)
+        .map(str::to_string)
+        .ok_or_else(|| {
+            format!(
+                "stale or invalid byte range {start_byte}..{end_byte} for '{rel_path}' (len={})",
+                src.len()
+            )
+        })
+}
+
 impl ToolRuntime {
     /// Non-blocking 3-phase workspace symbol index sync governed by `ResourceGovernor` (`AUD-17` + `D48` / `T-29.4`):
     /// - `L0 Normal`: full directory walk + incremental parse outside DB mutex.
@@ -1052,16 +1073,24 @@ impl ToolRuntime {
             if tool == "symbol.find" {
                 let total = defs.len();
                 let mut items = Vec::new();
+                let mut warnings: Vec<String> = Vec::new();
                 let mut used_bytes = 128usize;
                 let mut truncated = false;
                 let snippet_cap = budget.saturating_sub(320).max(96);
                 for d in defs {
-                    let snippet = std::fs::read_to_string(proj_dir.join(&d.path))
-                        .ok()
-                        .and_then(|src| src.get(d.start_byte..d.end_byte).map(str::to_string))
-                        .unwrap_or_default();
-                    let (bounded_snippet, _) = truncate_utf8_chars(&snippet, snippet_cap);
-                    let entry = json!({
+                    let (source_val, source_error) =
+                        match load_symbol_snippet(&proj_dir, &d.path, d.start_byte, d.end_byte) {
+                            Ok(snippet) => {
+                                let (bounded_snippet, _) =
+                                    truncate_utf8_chars(&snippet, snippet_cap);
+                                (Value::String(bounded_snippet), None)
+                            }
+                            Err(err_msg) => {
+                                warnings.push(format!("{}: {err_msg}", d.name));
+                                (Value::Null, Some(err_msg))
+                            }
+                        };
+                    let mut entry = json!({
                         "path": d.path,
                         "language": d.language,
                         "name": d.name,
@@ -1072,8 +1101,11 @@ impl ToolRuntime {
                         "start_line": d.start_line,
                         "end_line": d.end_line,
                         "contract_hash": d.contract_hash,
-                        "source": bounded_snippet,
+                        "source": source_val,
                     });
+                    if let (Some(err_msg), Some(obj)) = (source_error, entry.as_object_mut()) {
+                        obj.insert("source_error".to_string(), Value::String(err_msg));
+                    }
                     let item_len = entry.to_string().len() + 1;
                     if !items.is_empty() && used_bytes.saturating_add(item_len) > budget {
                         truncated = true;
@@ -1083,7 +1115,7 @@ impl ToolRuntime {
                     items.push(entry);
                 }
                 let omitted = total.saturating_sub(items.len());
-                return Ok(json!({
+                let mut resp = json!({
                     "found": total > 0,
                     "scope": "workspace",
                     "backend": "symbol_index",
@@ -1094,7 +1126,13 @@ impl ToolRuntime {
                     "omitted_count": omitted,
                     "index_stats": index_stats_json,
                     "symbol_info_budget": budget,
-                }));
+                });
+                if !warnings.is_empty()
+                    && let Some(obj) = resp.as_object_mut()
+                {
+                    obj.insert("warnings".to_string(), json!(warnings));
+                }
+                return Ok(resp);
             } else {
                 let mut affected_set: std::collections::BTreeSet<String> =
                     std::collections::BTreeSet::new();

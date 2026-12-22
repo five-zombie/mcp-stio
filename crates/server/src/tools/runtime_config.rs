@@ -252,11 +252,24 @@ impl ToolRuntime {
         let Some(safe_rel) = mcp_studio_core::editor::buffer::safe_relative(rel_path) else {
             return MIN_FILE_CLAIM_BYTES;
         };
-        std::fs::metadata(dir.join(safe_rel))
-            .ok()
-            .filter(|m| m.is_file())
-            .map(|m| m.len().max(MIN_FILE_CLAIM_BYTES))
-            .unwrap_or(MIN_FILE_CLAIM_BYTES)
+        match std::fs::metadata(dir.join(&safe_rel)) {
+            Ok(meta) if meta.is_file() => meta.len().max(MIN_FILE_CLAIM_BYTES),
+            Ok(_) => MIN_FILE_CLAIM_BYTES,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => MIN_FILE_CLAIM_BYTES,
+            Err(e) => {
+                eprintln!(
+                    "{}",
+                    json!({
+                        "level": "warn",
+                        "msg": "failed to inspect file metadata for memory claim estimate",
+                        "workspace_id": workspace_id,
+                        "path": safe_rel.to_string_lossy(),
+                        "error": e.to_string(),
+                    })
+                );
+                MIN_FILE_CLAIM_BYTES
+            }
+        }
     }
 
     /// Configure the persistent SSD journal directory for virtual buffers (called once at boot).

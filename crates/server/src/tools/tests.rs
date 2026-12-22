@@ -8595,3 +8595,239 @@ async fn t_sh_15_rename_refs_and_format_lsp_gate_and_fallback() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn load_symbol_snippet_distinguishes_missing_and_stale_ranges() {
+    let dir = std::env::temp_dir().join(format!(
+        "mcp-studio-load-snippet-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let src = "pub fn greet() -> &'static str { \"halo — dunia\" }\n";
+    std::fs::write(dir.join("src/lib.rs"), src).unwrap();
+
+    // Valid byte range returns the exact source slice.
+    let ok = super::readonly::load_symbol_snippet(&dir, "src/lib.rs", 0, src.len()).unwrap();
+    assert_eq!(ok, src);
+
+    // Missing file reports explicit read failure instead of empty string.
+    let missing_err =
+        super::readonly::load_symbol_snippet(&dir, "src/missing.rs", 0, 10).unwrap_err();
+    assert!(
+        missing_err.contains("failed to read 'src/missing.rs'"),
+        "unexpected error: {missing_err}"
+    );
+
+    // Out-of-bounds range reports stale/invalid range.
+    let oob_err = super::readonly::load_symbol_snippet(&dir, "src/lib.rs", 0, 9_999).unwrap_err();
+    assert!(
+        oob_err.contains("stale or invalid byte range"),
+        "unexpected error: {oob_err}"
+    );
+
+    // Mid-UTF-8 byte offset inside the 3-byte em dash ('—') fails explicitly.
+    let em_dash_pos = src.find('—').unwrap();
+    let utf8_err =
+        super::readonly::load_symbol_snippet(&dir, "src/lib.rs", em_dash_pos, em_dash_pos + 1)
+            .unwrap_err();
+    assert!(
+        utf8_err.contains("stale or invalid byte range"),
+        "unexpected error: {utf8_err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn symbol_find_surfaces_source_error_and_warnings_when_indexed_file_missing() {
+    use mcp_studio_core::resources::{HostMetricsSnapshot, PressureLevel};
+
+    const MIB: u64 = 1024 * 1024;
+    let now = 1_796_342_700_000i64;
+    let rt = runtime();
+    let ws_id = DEFAULT_WORKSPACE.to_string();
+    let dir = std::env::temp_dir().join(format!(
+        "mcp-studio-sym-stale-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let alpha_src = "pub fn alpha() -> i32 { 42 }\n";
+    let beta_src = "pub fn beta() -> i32 { 7 }\n";
+    std::fs::write(dir.join("src/stale.rs"), alpha_src).unwrap();
+    std::fs::write(dir.join("src/ok.rs"), beta_src).unwrap();
+
+    {
+        let db = mcp_studio_core::lock(&rt.db);
+        mcp_studio_storage::workspaces::update(
+            db.conn(),
+            &ws_id,
+            &mcp_studio_storage::workspaces::WorkspacePatch {
+                project_dir: Some(dir.to_string_lossy().into_owned()),
+                symbol_source: Some("treesitter".to_string()),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+        mcp_studio_storage::symbol_index::reindex_file(
+            db.conn(),
+            &ws_id,
+            "src/stale.rs",
+            alpha_src,
+            1_000,
+            now,
+        )
+        .unwrap();
+        mcp_studio_storage::symbol_index::reindex_file(
+            db.conn(),
+            &ws_id,
+            "src/ok.rs",
+            beta_src,
+            1_000,
+            now,
+        )
+        .unwrap();
+    }
+
+    // Remove the indexed file and freeze background index sync at L3 Critical so
+    // `symbol.find` reads the stale SQLite row directly.
+    std::fs::remove_file(dir.join("src/stale.rs")).unwrap();
+    rt.governor.update_host_metrics(
+        HostMetricsSnapshot {
+            mem_total_bytes: 1_000 * MIB,
+            mem_available_bytes: 10 * MIB,
+            self_rss_bytes: 15 * MIB,
+            cgroup_limit_bytes: None,
+            psi_mem_some10: Some(35.0),
+            psi_mem_full10: Some(20.0),
+            psi_cpu_some10: Some(60.0),
+            cpu_cores: 8,
+        },
+        now + 100,
+    );
+    assert_eq!(rt.governor.level(), PressureLevel::Critical);
+
+    let stale_res = rt
+        .call_in_workspace(
+            &ws_id,
+            "agent-sym-stale",
+            &json!({ "name": "symbol.find", "arguments": { "name": "alpha" } }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_res["found"], true);
+    assert_eq!(stale_res["backend"], "symbol_index");
+    let def = &stale_res["definitions"][0];
+    assert!(def["source"].is_null(), "expected null source: {stale_res}");
+    assert!(
+        def["source_error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("failed to read 'src/stale.rs'"),
+        "expected source_error: {stale_res}"
+    );
+    let warnings = stale_res["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1);
+    assert!(
+        warnings[0]
+            .as_str()
+            .unwrap_or("")
+            .contains("alpha: failed to read 'src/stale.rs'"),
+        "unexpected warnings: {stale_res}"
+    );
+
+    // Existing file stays clean without `source_error` or `warnings`.
+    let ok_res = rt
+        .call_in_workspace(
+            &ws_id,
+            "agent-sym-stale",
+            &json!({ "name": "symbol.find", "arguments": { "name": "beta" } }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_res["found"], true);
+    let ok_def = &ok_res["definitions"][0];
+    assert_eq!(ok_def["source"], "pub fn beta() -> i32 { 7 }");
+    assert!(ok_def.get("source_error").is_none());
+    assert!(ok_res.get("warnings").is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn estimate_workspace_file_bytes_handles_sizes_missing_and_non_file() {
+    const MIN_CLAIM: u64 = 4_096;
+    let now = 1_796_342_800_000i64;
+    let rt = runtime();
+    let ws_id = DEFAULT_WORKSPACE.to_string();
+    let dir = std::env::temp_dir().join(format!(
+        "mcp-studio-est-bytes-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("src/small.rs"), b"fn a() {}").unwrap();
+    std::fs::write(dir.join("src/large.rs"), vec![b'x'; 10_000]).unwrap();
+    std::fs::write(dir.join("blocker"), b"not a directory").unwrap();
+
+    {
+        let db = mcp_studio_core::lock(&rt.db);
+        mcp_studio_storage::workspaces::update(
+            db.conn(),
+            &ws_id,
+            &mcp_studio_storage::workspaces::WorkspacePatch {
+                project_dir: Some(dir.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+    }
+
+    assert_eq!(
+        rt.estimate_workspace_file_bytes(&ws_id, &json!({})),
+        MIN_CLAIM
+    );
+    assert_eq!(
+        rt.estimate_workspace_file_bytes(&ws_id, &json!({ "path": "   " })),
+        MIN_CLAIM
+    );
+    assert_eq!(
+        rt.estimate_workspace_file_bytes(&ws_id, &json!({ "path": "../escape.rs" })),
+        MIN_CLAIM
+    );
+    assert_eq!(
+        rt.estimate_workspace_file_bytes(&ws_id, &json!({ "path": "src/small.rs" })),
+        MIN_CLAIM
+    );
+    assert_eq!(
+        rt.estimate_workspace_file_bytes(&ws_id, &json!({ "path": "src/large.rs" })),
+        10_000
+    );
+    assert_eq!(
+        rt.estimate_workspace_file_bytes(&ws_id, &json!({ "path": "src/missing.rs" })),
+        MIN_CLAIM
+    );
+    assert_eq!(
+        rt.estimate_workspace_file_bytes(&ws_id, &json!({ "path": "src" })),
+        MIN_CLAIM
+    );
+    // Triggers non-NotFound metadata error (`ENOTDIR` on Unix) without panicking.
+    assert_eq!(
+        rt.estimate_workspace_file_bytes(&ws_id, &json!({ "path": "blocker/child.rs" })),
+        MIN_CLAIM
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
