@@ -409,6 +409,28 @@ pub fn sync_ticket_delete_to_knowledges_in(
     Ok(updated)
 }
 
+fn load_json_object_or_default(
+    path: &Path,
+    label: &str,
+    default_obj: Value,
+) -> Result<Value, String> {
+    let exists = match fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(format!("failed to inspect {label}: {e}")),
+    };
+    if !exists {
+        return Ok(default_obj);
+    }
+    let raw = fs::read_to_string(path).map_err(|e| format!("failed to read {label}: {e}"))?;
+    let parsed: Value =
+        serde_json::from_str(&raw).map_err(|e| format!("failed to parse {label}: {e}"))?;
+    if !parsed.is_object() {
+        return Err(format!("invalid {label}: expected a JSON object"));
+    }
+    Ok(parsed)
+}
+
 fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = target
         .parent()
@@ -670,27 +692,23 @@ pub fn write_project_profile_in(
 
     let profile_rel = format!("{kdir}/project-profile.md");
     let (norm, abs) = resolve_knowledge_path_in(project_dir, &kdir, &profile_rel, false)?;
-    atomic_write(&abs, rendered.as_bytes())?;
 
     let mut warnings: Vec<String> = Vec::new();
 
-    // Sync `<knowledge_dir>/map.json`
+    // Load and validate existing `<knowledge_dir>/map.json` before writing `project-profile.md`
+    // so corrupt or unreadable metadata fails closed instead of being silently reset.
     let map_rel = format!("{kdir}/map.json");
-    match resolve_knowledge_path_in(project_dir, &kdir, &map_rel, false) {
+    let map_sync = match resolve_knowledge_path_in(project_dir, &kdir, &map_rel, false) {
         Ok((_, map_path)) => {
-            let mut map_val: Value = if map_path.exists() {
-                fs::read_to_string(&map_path)
-                    .ok()
-                    .and_then(|s| serde_json::from_str(&s).ok())
-                    .unwrap_or_else(|| json!({ "sections": {} }))
-            } else {
-                json!({ "sections": {} })
-            };
-            if !map_val.is_object() {
-                map_val = json!({ "sections": {} });
-            }
+            let mut map_val =
+                load_json_object_or_default(&map_path, &map_rel, json!({ "sections": {} }))?;
             if let Some(root_obj) = map_val.as_object_mut() {
                 let sections = root_obj.entry("sections").or_insert_with(|| json!({}));
+                if !sections.is_object() {
+                    return Err(format!(
+                        "invalid {map_rel}: 'sections' must be a JSON object"
+                    ));
+                }
                 if let Some(sec_obj) = sections.as_object_mut() {
                     let tier0 = sec_obj.entry("profile").or_insert_with(
                         || json!({ "title": "Project Profile", "order": 0, "docs": {} }),
@@ -706,17 +724,27 @@ pub fn write_project_profile_in(
                         );
                     }
                 }
-                match serde_json::to_string_pretty(&map_val) {
-                    Ok(pretty) => {
-                        if let Err(e) = atomic_write(&map_path, format!("{pretty}\n").as_bytes()) {
-                            warnings.push(format!("failed to sync {map_rel}: {e}"));
-                        }
-                    }
-                    Err(e) => warnings.push(format!("failed to serialize {map_rel}: {e}")),
+            }
+            Some((map_path, map_val))
+        }
+        Err(e) => {
+            warnings.push(format!("failed to resolve {map_rel}: {e}"));
+            None
+        }
+    };
+
+    atomic_write(&abs, rendered.as_bytes())?;
+
+    // Sync `<knowledge_dir>/map.json`
+    if let Some((map_path, map_val)) = map_sync {
+        match serde_json::to_string_pretty(&map_val) {
+            Ok(pretty) => {
+                if let Err(e) = atomic_write(&map_path, format!("{pretty}\n").as_bytes()) {
+                    warnings.push(format!("failed to sync {map_rel}: {e}"));
                 }
             }
+            Err(e) => warnings.push(format!("failed to serialize {map_rel}: {e}")),
         }
-        Err(e) => warnings.push(format!("failed to resolve {map_rel}: {e}")),
     }
 
     // Sync `<knowledge_dir>/README.md`
@@ -803,19 +831,39 @@ pub fn sync_audit_skills_offline_safe(
         lock_recorded.push(name.to_string());
     }
 
-    // Update `skills-lock.json` at project root without clobbering existing entries.
+    // Update `skills-lock.json` at project root without clobbering existing entries;
+    // fail closed if an existing lock file cannot be read or contains invalid JSON.
     let lock_path = project_dir.join("skills-lock.json");
-    let mut lock_json: Value = if lock_path.is_file() {
-        fs::read_to_string(&lock_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_else(|| json!({ "version": 1, "skills": {} }))
-    } else {
-        json!({ "version": 1, "skills": {} })
+    let mut lock_json = match load_json_object_or_default(
+        &lock_path,
+        "skills-lock.json",
+        json!({ "version": 1, "skills": {} }),
+    ) {
+        Ok(v) => v,
+        Err(msg) => {
+            return json!({
+                "status": "error",
+                "source": trimmed_source,
+                "recorded_in_lock": [],
+                "available_locally": local_cached,
+                "reason": msg,
+                "offline_safe": true
+            });
+        }
     };
     if let Some(root_obj) = lock_json.as_object_mut() {
         root_obj.entry("version").or_insert_with(|| json!(1));
         let skills_map = root_obj.entry("skills").or_insert_with(|| json!({}));
+        if !skills_map.is_object() {
+            return json!({
+                "status": "error",
+                "source": trimmed_source,
+                "recorded_in_lock": [],
+                "available_locally": local_cached,
+                "reason": "invalid skills-lock.json: 'skills' must be a JSON object",
+                "offline_safe": true
+            });
+        }
         if let Some(map_obj) = skills_map.as_object_mut() {
             let src_val = if trimmed_source.is_empty() {
                 mcp_studio_core::profile::DEFAULT_AUDIT_SKILLS_REPO
@@ -1238,6 +1286,140 @@ mod tests {
         .unwrap();
         let err = write_project_profile(&proj, &profile, 1_764_920_000_001).unwrap_err();
         assert!(err.contains("frontmatter"), "unexpected error: {err}");
+
+        fs::remove_dir_all(&proj).ok();
+    }
+
+    #[test]
+    fn write_project_profile_fails_closed_on_corrupt_map_json() {
+        let proj = temp_proj("fail-closed-map-json");
+        let profile = mcp_studio_core::profile::ProjectProfile::default();
+        assert!(write_project_profile(&proj, &profile, 1_764_920_000_000).is_ok());
+        let profile_path = proj.join(".knowledges/project-profile.md");
+        let original_profile = fs::read_to_string(&profile_path).unwrap();
+        let map_path = proj.join(".knowledges/map.json");
+
+        let mut updated = profile.clone();
+        updated.vision = "should not be written".to_string();
+
+        // 1. Corrupt JSON in map.json fails before updating project-profile.md or clobbering map.json.
+        fs::write(&map_path, "{broken json").unwrap();
+        let err = write_project_profile(&proj, &updated, 1_764_920_000_001).unwrap_err();
+        assert!(err.contains("failed to parse"), "unexpected error: {err}");
+        assert_eq!(fs::read_to_string(&map_path).unwrap(), "{broken json");
+        assert_eq!(fs::read_to_string(&profile_path).unwrap(), original_profile);
+
+        // 2. Non-object JSON in map.json fails closed.
+        fs::write(&map_path, "[1, 2, 3]").unwrap();
+        let err = write_project_profile(&proj, &updated, 1_764_920_000_002).unwrap_err();
+        assert!(
+            err.contains("expected a JSON object"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(fs::read_to_string(&map_path).unwrap(), "[1, 2, 3]");
+        assert_eq!(fs::read_to_string(&profile_path).unwrap(), original_profile);
+
+        // 3. Non-object 'sections' in map.json fails closed.
+        fs::write(&map_path, r#"{"sections":"bad"}"#).unwrap();
+        let err = write_project_profile(&proj, &updated, 1_764_920_000_003).unwrap_err();
+        assert!(
+            err.contains("'sections' must be a JSON object"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            fs::read_to_string(&map_path).unwrap(),
+            r#"{"sections":"bad"}"#
+        );
+        assert_eq!(fs::read_to_string(&profile_path).unwrap(), original_profile);
+
+        // 4. Unreadable map.json (directory at path) fails closed.
+        fs::remove_file(&map_path).unwrap();
+        fs::create_dir(&map_path).unwrap();
+        let err = write_project_profile(&proj, &updated, 1_764_920_000_004).unwrap_err();
+        assert!(err.contains("failed to read"), "unexpected error: {err}");
+        assert!(map_path.is_dir());
+        assert_eq!(fs::read_to_string(&profile_path).unwrap(), original_profile);
+
+        fs::remove_dir_all(&proj).ok();
+    }
+
+    #[test]
+    fn sync_audit_skills_fails_closed_on_corrupt_skills_lock() {
+        let proj = temp_proj("fail-closed-skills-lock");
+        let lock_path = proj.join("skills-lock.json");
+        let skills = vec!["resilience-and-error-handling".to_string()];
+
+        // 1. Missing skills-lock.json initializes cleanly.
+        let res = sync_audit_skills_offline_safe(&proj, "local", &skills);
+        assert_eq!(res["status"], "synced_offline_safe");
+        let parsed: Value = serde_json::from_str(&fs::read_to_string(&lock_path).unwrap()).unwrap();
+        assert!(
+            parsed["skills"]["resilience-and-error-handling"].is_object(),
+            "expected skill entry in {parsed}"
+        );
+
+        // 2. Existing entries are preserved when adding a new skill.
+        let next = vec!["data-integrity-and-lifecycle".to_string()];
+        let res = sync_audit_skills_offline_safe(&proj, "local", &next);
+        assert_eq!(res["status"], "synced_offline_safe");
+        let parsed: Value = serde_json::from_str(&fs::read_to_string(&lock_path).unwrap()).unwrap();
+        assert!(parsed["skills"]["resilience-and-error-handling"].is_object());
+        assert!(parsed["skills"]["data-integrity-and-lifecycle"].is_object());
+
+        // 3. Corrupt JSON must fail closed without clobbering existing lock file.
+        fs::write(&lock_path, "{corrupt").unwrap();
+        let res = sync_audit_skills_offline_safe(&proj, "local", &skills);
+        assert_eq!(res["status"], "error");
+        assert_eq!(res["recorded_in_lock"], json!([]));
+        assert!(
+            res["reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("failed to parse"),
+            "unexpected result: {res}"
+        );
+        assert_eq!(fs::read_to_string(&lock_path).unwrap(), "{corrupt");
+
+        // 4. Non-object JSON must fail closed without clobbering.
+        fs::write(&lock_path, "[]").unwrap();
+        let res = sync_audit_skills_offline_safe(&proj, "local", &skills);
+        assert_eq!(res["status"], "error");
+        assert!(
+            res["reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("expected a JSON object"),
+            "unexpected result: {res}"
+        );
+        assert_eq!(fs::read_to_string(&lock_path).unwrap(), "[]");
+
+        // 5. Non-object 'skills' field must fail closed without clobbering.
+        let bad_skills = r#"{"version":1,"skills":[]}"#;
+        fs::write(&lock_path, bad_skills).unwrap();
+        let res = sync_audit_skills_offline_safe(&proj, "local", &skills);
+        assert_eq!(res["status"], "error");
+        assert!(
+            res["reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("'skills' must be a JSON object"),
+            "unexpected result: {res}"
+        );
+        assert_eq!(fs::read_to_string(&lock_path).unwrap(), bad_skills);
+
+        // 6. Unreadable path (directory at skills-lock.json) must fail closed.
+        fs::remove_file(&lock_path).unwrap();
+        fs::create_dir(&lock_path).unwrap();
+        let res = sync_audit_skills_offline_safe(&proj, "local", &skills);
+        assert_eq!(res["status"], "error");
+        assert!(
+            res["reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("failed to read"),
+            "unexpected result: {res}"
+        );
+        assert!(lock_path.is_dir());
 
         fs::remove_dir_all(&proj).ok();
     }
