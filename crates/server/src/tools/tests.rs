@@ -7764,7 +7764,7 @@ async fn c1_lsp_delegation_helpers_and_dispatch_fail_closed_on_db_errors() {
     assert_eq!(rt2.metrics.persist_errors.load(Ordering::Relaxed), 1);
 
     // Case C: Ok(None) (workspace row absent) flows to `not_found` inside `dispatch_args`,
-    // never `db_error` (call directly because `insert_tool_call` maps FK violations to `Duplicate`).
+    // never `db_error` (call directly because `insert_tool_call` rejects missing workspace FK with `DbError::Constraint`).
     let rt3 = runtime();
     let missing_err = rt3
         .dispatch_args(
