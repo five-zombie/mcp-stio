@@ -94,7 +94,7 @@ class CheckFailClosedTests(unittest.TestCase):
         self.assertEqual(hits, [(".ok()...unwrap_or*", 4, "crates/demo/src/lib.rs")])
 
     def test_ignores_safe_patterns_and_unrelated_statements(self) -> None:
-        src = """
+        src = r"""
         pub fn safe<'a>(s: &'a str, ch: char) -> Result<i32, &'static str> {
             let _q = ch == '\'';
             let _ok_flag = parse(s).is_ok();
@@ -106,6 +106,7 @@ class CheckFailClosedTests(unittest.TestCase):
             Ok(_fallback + _after_semi)
         }
         """
+        self.assertNotIn("'", gate.strip_comments_and_strings(r"let _q = ch == '\'';"))
         self.assertEqual(gate.scan_source("crates/demo/src/lib.rs", src), [])
 
     def test_masks_cfg_test_with_braces_in_strings_and_extra_attrs(self) -> None:
