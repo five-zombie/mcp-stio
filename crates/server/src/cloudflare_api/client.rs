@@ -671,11 +671,22 @@ pub(super) fn resolve_and_verify_zone_for_hostname(
             && let Some(zid) = first.get("id").and_then(Value::as_str)
             && valid_cf_identifier(zid)
         {
-            let resolved_name = first
-                .get("name")
-                .and_then(Value::as_str)
-                .and_then(|n| validate_cf_zone_name(n).ok())
-                .unwrap_or(candidate);
+            let raw_name = first.get("name").and_then(Value::as_str).ok_or_else(|| {
+                CfWireError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "cloudflare_invalid_response",
+                    format!(
+                        "Cloudflare zone response for '{candidate}' is missing a valid zone name"
+                    ),
+                )
+            })?;
+            let resolved_name = validate_cf_zone_name(raw_name).map_err(|e| {
+                CfWireError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "cloudflare_invalid_response",
+                    format!("Cloudflare returned invalid zone name for '{candidate}': {e}"),
+                )
+            })?;
             verify_single_label_subdomain_for_zone(hostname, &resolved_name)?;
             return Ok((zid.to_string(), resolved_name));
         }

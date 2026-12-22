@@ -1945,3 +1945,95 @@ fn t_sh_11_read_optional_secret_utf8_fails_closed_on_decrypt_and_utf8_errors() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[tokio::test]
+async fn resolve_and_verify_zone_rejects_missing_or_invalid_zone_name() {
+    let zone_result: Arc<Mutex<Value>> = Arc::new(Mutex::new(json!([])));
+    let st_zones = zone_result.clone();
+    let app = Router::new().route(
+        "/client/v4/zones",
+        get(move || {
+            let st = st_zones.clone();
+            async move {
+                let result = st.lock().unwrap().clone();
+                (
+                    StatusCode::OK,
+                    Json(json!({ "success": true, "result": result })),
+                )
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}/client/v4");
+    let dev_policy = SsrfPolicy {
+        allow_private_dev: true,
+    };
+
+    let run_resolve = |base: String| {
+        tokio::task::spawn_blocking(move || {
+            let cfg = CloudflareRemoteTunnelConfig::default_for(
+                CF_REMOTE_OWNER_WORKSPACE,
+                "ws-zone-test",
+            );
+            resolve_and_verify_zone_for_hostname(
+                &base,
+                LEAST_PRIV_TOKEN,
+                "mcp.agentdev.web.id",
+                &cfg,
+                dev_policy,
+            )
+        })
+    };
+
+    // 1. Valid zone name succeeds.
+    *zone_result.lock().unwrap() = json!([
+        { "id": "zone_agentdev_01", "name": "agentdev.web.id" }
+    ]);
+    let ok = run_resolve(base.clone()).await.unwrap().unwrap();
+    assert_eq!(
+        ok,
+        (
+            "zone_agentdev_01".to_string(),
+            "agentdev.web.id".to_string()
+        )
+    );
+
+    // 2. Missing `name` field fails closed with 502 cloudflare_invalid_response.
+    *zone_result.lock().unwrap() = json!([{ "id": "zone_agentdev_01" }]);
+    let err = run_resolve(base.clone()).await.unwrap().unwrap_err();
+    assert_eq!(err.status, StatusCode::BAD_GATEWAY);
+    assert_eq!(err.code, "cloudflare_invalid_response");
+    assert!(
+        err.message.contains("missing a valid zone name"),
+        "unexpected message: {}",
+        err.message
+    );
+
+    // 3. Non-string `name` field fails closed.
+    *zone_result.lock().unwrap() = json!([{ "id": "zone_agentdev_01", "name": 12345 }]);
+    let err = run_resolve(base.clone()).await.unwrap().unwrap_err();
+    assert_eq!(err.status, StatusCode::BAD_GATEWAY);
+    assert_eq!(err.code, "cloudflare_invalid_response");
+    assert!(
+        err.message.contains("missing a valid zone name"),
+        "unexpected message: {}",
+        err.message
+    );
+
+    // 4. Invalid zone name string fails closed instead of falling back to candidate.
+    *zone_result.lock().unwrap() =
+        json!([{ "id": "zone_agentdev_01", "name": "bad zone!.example" }]);
+    let err = run_resolve(base).await.unwrap().unwrap_err();
+    assert_eq!(err.status, StatusCode::BAD_GATEWAY);
+    assert_eq!(err.code, "cloudflare_invalid_response");
+    assert!(
+        err.message.contains("invalid zone name"),
+        "unexpected message: {}",
+        err.message
+    );
+}
