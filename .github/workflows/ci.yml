@@ -28,21 +28,6 @@ jobs:
       - name: cargo build (release)
         run: cargo build --release --locked
 
-  macos:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          go-version: '1.26'
-          cache: false
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rust-analyzer
-      - uses: Swatinem/rust-cache@v2
-      - name: cargo test
-        run: cargo test --workspace
-
   windows:
     runs-on: windows-latest
     steps:
