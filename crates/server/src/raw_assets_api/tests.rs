@@ -1318,3 +1318,176 @@ async fn audit_raw_asset_increments_persist_errors_on_failure() {
     mcp_studio_core::remove_temp_dir(&data_dir);
     mcp_studio_core::remove_temp_dir(&proj_dir);
 }
+
+#[tokio::test]
+async fn f42b_git_config_endpoint_and_extract_cache_hit() {
+    let (data_dir, proj_dir, _state, app, ws_id, cookie, csrf) =
+        setup_fixture("f42b-api", 1024 * 1024).await;
+
+    // Upload a small RTF document so extraction runs without external host binaries.
+    let rtf = br"{\rtf1\ansi Hello F42b Cache!}";
+    let upload = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!(
+                    "/api/v1/workspaces/{ws_id}/raw-assets?category=raws&filename=note.rtf"
+                ))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .body(Body::from(&rtf[..]))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(upload.status(), StatusCode::CREATED);
+
+    let ext1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "/api/v1/workspaces/{ws_id}/raw-assets/extract?path=.knowledges/raw-assets/raws/note.rtf"
+                ))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ext1.status(), StatusCode::OK);
+    let body1: Value = serde_json::from_slice(&read_bytes(ext1).await).unwrap();
+    assert_eq!(body1["data"]["cache_hit"], false);
+    assert!(
+        body1["data"]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Hello F42b Cache!")
+    );
+
+    let ext2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "/api/v1/workspaces/{ws_id}/raw-assets/extract?path=.knowledges/raw-assets/raws/note.rtf"
+                ))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ext2.status(), StatusCode::OK);
+    let body2: Value = serde_json::from_slice(&read_bytes(ext2).await).unwrap();
+    assert_eq!(body2["data"]["cache_hit"], true);
+
+    // Git config endpoint enforces CSRF and rejects invalid mode.
+    let no_csrf = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/workspaces/{ws_id}/raw-assets/git-config"))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"mode":"gitignore"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+
+    let bad_mode = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/workspaces/{ws_id}/raw-assets/git-config"))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"mode":"unknown"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_mode.status(), StatusCode::BAD_REQUEST);
+
+    let gi1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/workspaces/{ws_id}/raw-assets/git-config"))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"mode":"gitignore"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(gi1.status(), StatusCode::OK);
+    let gi1_body: Value = serde_json::from_slice(&read_bytes(gi1).await).unwrap();
+    assert_eq!(gi1_body["data"]["changed"], true);
+    assert_eq!(gi1_body["data"]["file"], ".gitignore");
+    assert!(
+        std::fs::read_to_string(proj_dir.join(".gitignore"))
+            .unwrap()
+            .contains(".knowledges/raw-assets/videos/")
+    );
+
+    let gi2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/workspaces/{ws_id}/raw-assets/git-config"))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"mode":"gitignore"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(gi2.status(), StatusCode::OK);
+    let gi2_body: Value = serde_json::from_slice(&read_bytes(gi2).await).unwrap();
+    assert_eq!(gi2_body["data"]["changed"], false);
+
+    let lfs = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/workspaces/{ws_id}/raw-assets/git-config"))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"mode":"git_lfs"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(lfs.status(), StatusCode::OK);
+    assert!(
+        std::fs::read_to_string(proj_dir.join(".gitattributes"))
+            .unwrap()
+            .contains("filter=lfs")
+    );
+
+    mcp_studio_core::remove_temp_dir(&data_dir);
+    mcp_studio_core::remove_temp_dir(&proj_dir);
+}

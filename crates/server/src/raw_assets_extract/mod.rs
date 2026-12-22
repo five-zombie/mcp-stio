@@ -18,6 +18,7 @@
 //! - Missing host binaries degrade cleanly to `extractor_available: false` with an install hint.
 //! - Callers acquire `MemoryClaimGuard` (`D48`) before invoking extraction or frame sampling.
 
+mod cache;
 mod odf_rtf;
 mod ooxml;
 mod pdf_video;
@@ -25,6 +26,8 @@ mod subprocess;
 #[cfg(test)]
 mod tests;
 mod zip_xml;
+
+pub use cache::{extract_asset_cached, extract_video_frame_cached};
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;

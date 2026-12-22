@@ -1091,8 +1091,33 @@ function handleRawAssetsUpdatedSse(ev) {
   }
 }
 
+async function applyRaGitConfig(mode) {
+  if (!currentWs) return;
+  const label = mode === "git_lfs" ? ".gitattributes (Git LFS)" : ".gitignore";
+  const btn = mode === "git_lfs" ? $("btn-ra-git-lfs") : $("btn-ra-gitignore");
+  if (btn) btn.disabled = true;
+  const res = await api.post(
+    `${raAssetBaseUrl(currentWs.id)}/git-config`,
+    { mode },
+    api.csrf
+  );
+  if (btn) btn.disabled = false;
+  if (!res.ok) {
+    toast(errMsg(res.data, `Failed to update ${label}`), false);
+    return;
+  }
+  const d = (res.data && res.data.data) || {};
+  const msg = d.changed
+    ? `Updated ${d.file || label}${d.hint ? ` (${d.hint})` : ""}`
+    : `${d.file || label} already up to date`;
+  toast(msg, true);
+  await loadWorkspaceRawAssets();
+}
+
 function bindRawAssets() {
   $("btn-refresh-raw-assets")?.addEventListener("click", () => loadWorkspaceRawAssets());
+  $("btn-ra-gitignore")?.addEventListener("click", () => applyRaGitConfig("gitignore"));
+  $("btn-ra-git-lfs")?.addEventListener("click", () => applyRaGitConfig("git_lfs"));
 
   $("btn-ra-focus-upload")?.addEventListener("click", () => {
     const fi = $("ra-file-input");

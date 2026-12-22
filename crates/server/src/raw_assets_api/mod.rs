@@ -30,8 +30,8 @@ mod helpers;
 mod tests;
 
 pub use handlers::{
-    raw_assets_content, raw_assets_delete, raw_assets_extract, raw_assets_list, raw_assets_rename,
-    raw_assets_upload, raw_assets_video_frame,
+    raw_assets_content, raw_assets_delete, raw_assets_extract, raw_assets_git_config,
+    raw_assets_list, raw_assets_rename, raw_assets_upload, raw_assets_video_frame,
 };
 
 pub(super) const STREAM_CHUNK_BYTES: usize = 64 * 1024;
@@ -89,4 +89,9 @@ pub struct VideoFrameQuery {
 pub struct RenameAssetBody {
     pub path: String,
     pub new_filename: String,
+}
+
+#[derive(Deserialize)]
+pub struct GitConfigBody {
+    pub mode: String,
 }

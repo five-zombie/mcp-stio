@@ -253,6 +253,9 @@ pub(super) fn detect_git_large_asset_warning(
     if !project_dir.join(".git").exists() {
         return None;
     }
+    if super::git_helper::has_raw_assets_git_rule(project_dir, kdir) {
+        return None;
+    }
     const WARN_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
     if used_bytes < WARN_THRESHOLD_BYTES {
         return None;

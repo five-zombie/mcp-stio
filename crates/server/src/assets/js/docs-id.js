@@ -611,6 +611,7 @@ window.MCP_STUDIO_DOCS_I18N.id = {
                 "**Unggah Eksklusif Operator & Kuota Hemat:** Kuota total default **`250 MiB`** per workspace dengan penanganan konflik default **`409 duplicate_asset`** (opsi eksplisit `overwrite` atau `rename`). Biner executable, arsip umum (`.zip`/`.tar.gz`), Office lama (`.doc`/`.ppt`/`.xls`), Office bermakro (`.docm`/`.xlsm`/`.pptm`), dan *zip bomb* ditolak.",
                 "**Tanpa Tulis/Hapus dari MCP:** Agen AI hanya menerima tool baca `group.assets` (`knowledges:read`) dan **`asset.copy`** satu arah (wajib memiliki **keduanya**: `virtual:write` dan `knowledges:read`). Blok MCP `image` native tidak terpotong batas `default_max_tool_answer_chars`.",
                 "**Salin Biner Aman (`asset.copy`):** Menyalin file secara streaming di bawah `QuiesceGate` (`CommitPipeline::copy_file_streaming`), mewajibkan entry manifest tiket aktif untuk `dest_path`, menegakkan kesamaan ekstensi (`extension_mismatch`), memblokir `<knowledge_dir>/` (via `is_knowledges_path_in`), direktori terlarang, dan `ignored_paths`, serta mencatat `edit_provenance` (`op = 'published'`) + `audit_log` (`raw_asset.copy`).",
+                "**Cache Cerdas & Helper Git (`F42b`):** Ekstraksi dokumen dan thumbnail frame video disimpan dalam cache LRU RAM SHA-256 terbatas per workspace (masing-masing `16 MiB`; otomatis gugur saat file ditimpa), dan toolbar Raw Assets menyediakan helper idempoten berpenanda untuk `.gitignore` serta `.gitattributes` (Git LFS).",
               ],
             },
           ],

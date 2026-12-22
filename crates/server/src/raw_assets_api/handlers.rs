@@ -32,9 +32,10 @@ use super::helpers::{
 };
 use super::{
     ASSET_CACHE_CONTROL, AssetContentQuery, AssetExtractQuery, AssetPathQuery,
-    CONTENT_MEM_CLAIM_BYTES, DEFAULT_ASSET_CSP, DEFAULT_VIDEO_FRAME_WIDTH, ListAssetsQuery,
-    MAX_VIDEO_FRAME_WIDTH, MIN_VIDEO_FRAME_WIDTH, RenameAssetBody, STREAM_CHANNEL_CAPACITY,
-    STREAM_CHUNK_BYTES, UPLOAD_MEM_CLAIM_BYTES, UploadAssetQuery, VideoFrameQuery,
+    CONTENT_MEM_CLAIM_BYTES, DEFAULT_ASSET_CSP, DEFAULT_VIDEO_FRAME_WIDTH, GitConfigBody,
+    ListAssetsQuery, MAX_VIDEO_FRAME_WIDTH, MIN_VIDEO_FRAME_WIDTH, RenameAssetBody,
+    STREAM_CHANNEL_CAPACITY, STREAM_CHUNK_BYTES, UPLOAD_MEM_CLAIM_BYTES, UploadAssetQuery,
+    VideoFrameQuery,
 };
 
 pub(super) async fn handle_upload_with_quota(
@@ -380,10 +381,10 @@ pub async fn raw_assets_extract(
     let _mem_guard = claim_memory(&state, mem_bytes).await?;
 
     let rel = query.path;
-    let (entry, outcome) = tokio::task::spawn_blocking(move || {
+    let (entry, outcome, cache_hit) = tokio::task::spawn_blocking(move || {
         let (entry, canon_file) = raw_assets::get_asset_entry(&project_dir, &knowledge_dir, &rel)?;
-        let out = raw_assets_extract::extract_asset(&entry, &canon_file, &req)?;
-        Ok::<_, AssetError>((entry, out))
+        let (out, hit) = raw_assets_extract::extract_asset_cached(&entry, &canon_file, &req)?;
+        Ok::<_, AssetError>((entry, out, hit))
     })
     .await
     .map_err(|e| {
@@ -403,6 +404,7 @@ pub async fn raw_assets_extract(
         "workspace_id": id,
         "asset": asset_json(&entry),
         "extractor_available": outcome.extractor_available,
+        "cache_hit": cache_hit,
         "needs_ocr": outcome.needs_ocr,
         "page": outcome.page,
         "offset": outcome.offset,
@@ -468,15 +470,16 @@ pub async fn raw_assets_video_frame(
     let _mem_guard = claim_memory(&state, MAX_VIDEO_FRAME_BYTES as u64).await?;
 
     let rel = query.path;
-    let (entry, frame_res) = tokio::task::spawn_blocking(move || {
+    let (entry, frame_res, cache_hit) = tokio::task::spawn_blocking(move || {
         let (entry, canon_file) = raw_assets::get_asset_entry(&project_dir, &knowledge_dir, &rel)?;
         if entry.category != AssetCategory::Videos {
             return Err(AssetError::InvalidAsset(
                 "video-frame only supports assets in the videos category".to_string(),
             ));
         }
-        let res = raw_assets_extract::extract_video_frame(&canon_file, at_sec, max_width)?;
-        Ok::<_, AssetError>((entry, res))
+        let (res, hit) =
+            raw_assets_extract::extract_video_frame_cached(&entry, &canon_file, at_sec, max_width)?;
+        Ok::<_, AssetError>((entry, res, hit))
     })
     .await
     .map_err(|e| {
@@ -500,6 +503,7 @@ pub async fn raw_assets_video_frame(
                 "at_sec": at_sec,
                 "max_width": max_width,
                 "extractor_available": false,
+                "cache_hit": cache_hit,
                 "hint": hint,
             }
         }))
@@ -514,6 +518,10 @@ pub async fn raw_assets_video_frame(
             let mut res = (StatusCode::OK, Body::from(bytes)).into_response();
             let h = res.headers_mut();
             h.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime_type));
+            h.insert(
+                "x-cache",
+                HeaderValue::from_static(if cache_hit { "HIT" } else { "MISS" }),
+            );
             if let Ok(v) = HeaderValue::from_str(&content_len.to_string()) {
                 h.insert(header::CONTENT_LENGTH, v);
             }
@@ -649,4 +657,52 @@ pub async fn raw_assets_rename(
         }
     }))
     .into_response())
+}
+
+/// `POST /api/v1/workspaces/{id}/raw-assets/git-config` (`F42b`).
+pub async fn raw_assets_git_config(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<GitConfigBody>,
+) -> Result<Response, ApiError> {
+    let now = now_ms();
+    let (_, auth) = session_from(&state, &headers, now)?;
+    require_csrf(&headers, &auth)?;
+    let (project_dir, knowledge_dir) = load_workspace_dir(&state, &id)?;
+    let mode =
+        raw_assets::GitConfigMode::parse(&body.mode).map_err(|e| map_asset_err(&state, e))?;
+
+    let outcome = tokio::task::spawn_blocking(move || {
+        raw_assets::apply_git_raw_assets_config(&project_dir, &knowledge_dir, mode)
+    })
+    .await
+    .map_err(|e| {
+        state.control.logger.error(
+            "raw asset git config task failed",
+            &[field("detail", &e.to_string())],
+        );
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "git config helper failed",
+        )
+    })?
+    .map_err(|e| map_asset_err(&state, e))?;
+
+    audit_raw_asset(
+        &state,
+        auth.user_id,
+        &id,
+        "raw_asset.git_config",
+        json!({
+            "workspace_id": id,
+            "mode": outcome.mode,
+            "file": outcome.file,
+            "changed": outcome.changed,
+        }),
+        now,
+    );
+
+    Ok(Json(json!({ "data": outcome })).into_response())
 }

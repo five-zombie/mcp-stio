@@ -6,12 +6,18 @@ use std::time::Duration;
 
 use serde::Serialize;
 
+mod git_helper;
 mod ops;
 mod paths;
 mod specs;
 #[cfg(test)]
 mod tests;
 mod validation;
+
+pub use git_helper::{
+    GIT_BLOCK_END, GIT_BLOCK_START, GitConfigMode, GitConfigOutcome, apply_git_raw_assets_config,
+    has_raw_assets_git_rule,
+};
 
 pub use ops::{
     cleanup_orphan_temp_files, delete_asset, get_asset_entry, ingest_asset_stream, list_assets,

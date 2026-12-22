@@ -611,6 +611,7 @@ window.MCP_STUDIO_DOCS_I18N.en = {
                 "**Operator-Only Writes & Lean Quotas:** Total quota defaults to **`250 MiB`** per workspace with default conflict handling **`409 duplicate_asset`** (explicit `overwrite` or `rename` options). Executable binaries, general archives (`.zip`/`.tar.gz`), legacy Office (`.doc`/`.ppt`/`.xls`), macro-enabled Office (`.docm`/`.xlsm`/`.pptm`), and zip bombs are rejected.",
                 "**No MCP Write/Delete:** AI agents only receive `group.assets` read tools (`knowledges:read`) and one-way **`asset.copy`** (requires **both** `virtual:write` and `knowledges:read`). Native MCP `image` blocks bypass `default_max_tool_answer_chars` truncation.",
                 "**Safe Binary Copy (`asset.copy`):** Copies files streaming-only under `QuiesceGate` (`CommitPipeline::copy_file_streaming`), requires an active ticket manifest entry for `dest_path`, enforces matching file extensions (`extension_mismatch`), blocks `<knowledge_dir>/` (via `is_knowledges_path_in`), forbidden dirs, and `ignored_paths`, and logs `edit_provenance` (`op = 'published'`) + `audit_log` (`raw_asset.copy`).",
+                "**Smart Caching & Git Helper (`F42b`):** Expensive document extractions and video-frame thumbnails are cached in bounded workspace-scoped SHA-256 LRU RAM caches (`16 MiB` each; invalidated automatically on overwrite), and the Raw Assets toolbar provides idempotent marker-bounded `.gitignore` and `.gitattributes` (Git LFS) helpers.",
               ],
             },
           ],

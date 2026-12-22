@@ -946,6 +946,10 @@ pub fn router(state: SharedState) -> Router {
             "/api/v1/workspaces/{id}/raw-assets/video-frame",
             get(crate::raw_assets_api::raw_assets_video_frame),
         )
+        .route(
+            "/api/v1/workspaces/{id}/raw-assets/git-config",
+            post(crate::raw_assets_api::raw_assets_git_config),
+        )
         // F12 — Guided Workflow Plans & Milestones (D32 / T-12.6)
         .route(
             "/api/v1/workspaces/{id}/plans",

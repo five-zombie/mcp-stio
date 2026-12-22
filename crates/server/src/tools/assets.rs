@@ -369,11 +369,13 @@ impl ToolRuntime {
                 let (entry, canon_file) =
                     raw_assets::get_asset_entry(&proj_dir, &knowledge_dir, path)
                         .map_err(map_asset_tool_err)?;
-                let outcome = raw_assets_extract::extract_asset(&entry, &canon_file, &req)
-                    .map_err(map_asset_tool_err)?;
+                let (outcome, cache_hit) =
+                    raw_assets_extract::extract_asset_cached(&entry, &canon_file, &req)
+                        .map_err(map_asset_tool_err)?;
                 Ok(json!({
                     "workspace_id": workspace_id,
                     "asset": entry,
+                    "cache_hit": cache_hit,
                     "extraction": outcome,
                 }))
             }
@@ -403,9 +405,14 @@ impl ToolRuntime {
                     let ts = at_sec + (idx as f64) * 1.0;
                     let _guard =
                         claim_sync(self, raw_assets_extract::MAX_VIDEO_FRAME_BYTES as u64)?;
-                    match raw_assets_extract::extract_video_frame(&canon_file, ts, max_width)
-                        .map_err(map_asset_tool_err)?
-                    {
+                    let (frame_res, cache_hit) = raw_assets_extract::extract_video_frame_cached(
+                        &entry,
+                        &canon_file,
+                        ts,
+                        max_width,
+                    )
+                    .map_err(map_asset_tool_err)?;
+                    match frame_res {
                         VideoFrameResult::Unavailable { hint } => {
                             hint_out = Some(hint);
                             break;
@@ -428,6 +435,7 @@ impl ToolRuntime {
                                 "width": width,
                                 "bytes": bytes.len(),
                                 "mime_type": mime_type,
+                                "cache_hit": cache_hit,
                             }));
                         }
                     }
