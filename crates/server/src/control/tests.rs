@@ -3247,7 +3247,7 @@ async fn as_c_dashboard_agent_support_ui_and_docs_served() {
 
     for (uri, needles) in [
         (
-            "/assets/js/workspace.js",
+            "/assets/js/workspace-integrations.js",
             vec![
                 "loadAgentSupportSettings",
                 "saveAgentSupportSettings",

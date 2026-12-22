@@ -62,6 +62,8 @@ const JS_CORE: &str = include_str!("../assets/js/core.js");
 const JS_PROXY_HUB: &str = include_str!("../assets/js/proxy-hub.js");
 const JS_TUNNEL_HOSTS: &str = include_str!("../assets/js/tunnel-hosts.js");
 const JS_WORKSPACE: &str = include_str!("../assets/js/workspace.js");
+const JS_WORKSPACE_TUNNEL: &str = include_str!("../assets/js/workspace-tunnel.js");
+const JS_WORKSPACE_INTEGRATIONS: &str = include_str!("../assets/js/workspace-integrations.js");
 const JS_COMMANDS: &str = include_str!("../assets/js/commands.js");
 const JS_TICKETS_LOGS: &str = include_str!("../assets/js/tickets-logs.js");
 const JS_TICKETS: &str = include_str!("../assets/js/tickets.js");
@@ -378,6 +380,14 @@ pub fn router(state: SharedState) -> Router {
         .route("/assets/js/proxy-hub.js", get(asset_js_proxy_hub))
         .route("/assets/js/tunnel-hosts.js", get(asset_js_tunnel_hosts))
         .route("/assets/js/workspace.js", get(asset_js_workspace))
+        .route(
+            "/assets/js/workspace-tunnel.js",
+            get(asset_js_workspace_tunnel),
+        )
+        .route(
+            "/assets/js/workspace-integrations.js",
+            get(asset_js_workspace_integrations),
+        )
         .route("/assets/js/commands.js", get(asset_js_commands))
         .route("/assets/js/tickets-logs.js", get(asset_js_tickets_logs))
         .route("/assets/js/tickets.js", get(asset_js_tickets))
@@ -1385,6 +1395,14 @@ async fn asset_js_proxy_hub() -> impl IntoResponse {
 
 async fn asset_js_workspace() -> impl IntoResponse {
     js_asset(JS_WORKSPACE)
+}
+
+async fn asset_js_workspace_tunnel() -> impl IntoResponse {
+    js_asset(JS_WORKSPACE_TUNNEL)
+}
+
+async fn asset_js_workspace_integrations() -> impl IntoResponse {
+    js_asset(JS_WORKSPACE_INTEGRATIONS)
 }
 
 async fn asset_js_commands() -> impl IntoResponse {
