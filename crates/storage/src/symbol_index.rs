@@ -62,14 +62,23 @@ pub struct IndexStats {
     pub total_references: usize,
 }
 
+fn metadata_mtime_ms(meta: &fs::Metadata) -> i64 {
+    let modified = match meta.modified() {
+        Ok(t) => t,
+        Err(_) => return 0,
+    };
+    match modified.duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_millis() as i64,
+        Err(_) => 0,
+    }
+}
+
 /// Extract file modification timestamp in milliseconds since Unix epoch (`0` if unavailable).
 pub fn file_mtime_ms(path: &Path) -> i64 {
-    fs::metadata(path)
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    match fs::metadata(path) {
+        Ok(meta) => metadata_mtime_ms(&meta),
+        Err(_) => 0,
+    }
 }
 
 /// Remove all indexed symbols, references, and metadata for a single relative file path atomically.
@@ -301,12 +310,7 @@ fn walk_supported_files(
             if meta.len() > MAX_INDEXABLE_FILE_BYTES {
                 continue;
             }
-            let mtime = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or(0);
+            let mtime = metadata_mtime_ms(&meta);
             out.push((rel_str, mtime));
         }
     }
@@ -379,12 +383,7 @@ pub fn prepare_workspace_index_delta_cooperative(
                 if !meta.is_file() || meta.len() > MAX_INDEXABLE_FILE_BYTES {
                     continue;
                 }
-                let mtime = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_millis() as i64)
-                    .unwrap_or(0);
+                let mtime = metadata_mtime_ms(&meta);
                 disk_files.push((rel_path.clone(), mtime));
             }
         }
@@ -885,6 +884,29 @@ pub fn extra() {}
         assert_eq!(delta.to_upsert.len(), 1);
         assert_eq!(delta.to_upsert[0].rel_path, "src/a.rs");
         assert_eq!(delta.to_remove, vec!["src/gone.rs".to_string()]);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn file_and_metadata_mtime_ms_return_timestamp_or_zero_sentinel() {
+        let dir = std::env::temp_dir().join(format!(
+            "mcp-studio-symidx-mtime-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let present = dir.join("present.rs");
+        std::fs::write(&present, "fn ok() {}\n").unwrap();
+        let missing = dir.join("missing.rs");
+
+        let meta = std::fs::metadata(&present).unwrap();
+        assert!(metadata_mtime_ms(&meta) > 0);
+        assert_eq!(file_mtime_ms(&present), metadata_mtime_ms(&meta));
+        assert_eq!(file_mtime_ms(&missing), 0);
 
         std::fs::remove_dir_all(&dir).ok();
     }

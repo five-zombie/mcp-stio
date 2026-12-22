@@ -2037,3 +2037,35 @@ async fn resolve_and_verify_zone_rejects_missing_or_invalid_zone_name() {
         err.message
     );
 }
+
+#[test]
+fn parse_cf_error_summary_handles_json_errors_empty_errors_non_json_and_status_codes() {
+    let structured = r#"{"errors":[{"code":10000,"message":"Authentication error"},{"message":"Missing scope"}]}"#;
+    let err_401 = parse_cf_error_summary(401, structured);
+    assert_eq!(err_401.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(err_401.code, "cloudflare_auth_failed");
+    assert!(
+        err_401
+            .message
+            .contains("[10000] Authentication error; Missing scope")
+    );
+
+    let empty_errs = r#"{"errors":[]}"#;
+    let err_404 = parse_cf_error_summary(404, empty_errs);
+    assert_eq!(err_404.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(err_404.code, "cloudflare_resource_not_found");
+    assert!(err_404.message.contains("Cloudflare API returned HTTP 404"));
+
+    let no_errs = r#"{"success":false}"#;
+    let err_429 = parse_cf_error_summary(429, no_errs);
+    assert_eq!(err_429.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(err_429.code, "cloudflare_rate_limited");
+    assert!(err_429.message.contains("Cloudflare API returned HTTP 429"));
+
+    let html_body = "<html><body>waf-secret-body</body></html>";
+    let err_502 = parse_cf_error_summary(502, html_body);
+    assert_eq!(err_502.status, StatusCode::BAD_GATEWAY);
+    assert_eq!(err_502.code, "cloudflare_api_error");
+    assert!(err_502.message.contains("Cloudflare API returned HTTP 502"));
+    assert!(!err_502.message.contains("waf-secret-body"));
+}

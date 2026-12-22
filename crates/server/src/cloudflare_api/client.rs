@@ -202,28 +202,34 @@ fn read_bounded_utf8(resp: ureq::Response, max_bytes: usize) -> Result<String, C
     })
 }
 
-fn parse_cf_error_summary(http_code: u16, raw_body: &str) -> CfWireError {
-    let detail = serde_json::from_str::<Value>(raw_body)
-        .ok()
-        .and_then(|v| {
-            let errs = v.get("errors")?.as_array()?;
-            let parts: Vec<String> = errs
-                .iter()
-                .filter_map(|e| {
-                    let msg = e.get("message")?.as_str()?;
-                    match e.get("code").and_then(Value::as_i64) {
-                        Some(c) => Some(format!("[{c}] {msg}")),
-                        None => Some(msg.to_string()),
-                    }
-                })
-                .collect();
-            if parts.is_empty() {
-                None
-            } else {
-                Some(parts.join("; "))
+fn format_cf_error_messages(v: &Value) -> Option<String> {
+    let errs = v.get("errors")?.as_array()?;
+    let parts: Vec<String> = errs
+        .iter()
+        .filter_map(|e| {
+            let msg = e.get("message")?.as_str()?;
+            match e.get("code").and_then(Value::as_i64) {
+                Some(c) => Some(format!("[{c}] {msg}")),
+                None => Some(msg.to_string()),
             }
         })
-        .unwrap_or_else(|| format!("Cloudflare API returned HTTP {http_code}"));
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("; "))
+    }
+}
+
+pub(super) fn parse_cf_error_summary(http_code: u16, raw_body: &str) -> CfWireError {
+    let fallback = || format!("Cloudflare API returned HTTP {http_code}");
+    let detail = match serde_json::from_str::<Value>(raw_body) {
+        Ok(v) => match format_cf_error_messages(&v) {
+            Some(msg) => msg,
+            None => fallback(),
+        },
+        Err(_) => fallback(),
+    };
 
     match http_code {
         401 | 403 => CfWireError::new(

@@ -105,12 +105,22 @@ fn run_gofmt_syntax_check(source: &str, gofmt_bin: &str, timeout: Duration) -> G
         return GofmtCheck::Valid;
     }
 
-    let stderr_text = rx_err
-        .recv_timeout(Duration::from_millis(200))
-        .ok()
-        .map(|b| String::from_utf8_lossy(&b).trim().to_string())
-        .unwrap_or_default();
+    let stderr_text = read_gofmt_stderr(&rx_err, Duration::from_millis(200));
     GofmtCheck::Invalid(stderr_text)
+}
+
+fn read_gofmt_stderr(rx_err: &mpsc::Receiver<Vec<u8>>, timeout: Duration) -> String {
+    match rx_err.recv_timeout(timeout) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).trim().to_string(),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            eprintln!(
+                "mcp-studio: gofmt -e stderr read exceeded {}ms deadline",
+                timeout.as_millis()
+            );
+            "(stderr read deadline exceeded)".to_string()
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => "(stderr channel closed)".to_string(),
+    }
 }
 
 /// Evaluate a `tree-sitter-go` syntax check result with an authoritative bounded
@@ -302,5 +312,28 @@ mod tests {
         assert!(err.contains("tree-sitter-go v"), "err={err}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_gofmt_stderr_handles_ok_timeout_and_disconnected() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(b"syntax err\n".to_vec()).unwrap();
+        assert_eq!(
+            read_gofmt_stderr(&rx, Duration::from_millis(100)),
+            "syntax err"
+        );
+
+        let (_tx_hold, rx_timeout) = mpsc::channel::<Vec<u8>>();
+        let timeout_msg = read_gofmt_stderr(&rx_timeout, Duration::from_millis(20));
+        assert_eq!(timeout_msg, "(stderr read deadline exceeded)");
+        assert!(!timeout_msg.contains("timed out"));
+        assert!(!timeout_msg.contains("fallback unavailable"));
+
+        let (tx_drop, rx_closed) = mpsc::channel::<Vec<u8>>();
+        drop(tx_drop);
+        assert_eq!(
+            read_gofmt_stderr(&rx_closed, Duration::from_millis(100)),
+            "(stderr channel closed)"
+        );
     }
 }

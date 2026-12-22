@@ -1190,6 +1190,17 @@ fn is_systemd_cloudflared_active() -> bool {
 }
 
 #[cfg(target_os = "linux")]
+fn is_cloudflared_cmdline(bytes: &[u8]) -> bool {
+    let Some(first) = bytes.split(|&b| b == 0).next() else {
+        return false;
+    };
+    match std::str::from_utf8(first) {
+        Ok(argv0) => argv0 == "cloudflared" || argv0.ends_with("/cloudflared"),
+        Err(_) => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn scan_cloudflared_processes(
     managed_pids: &std::collections::HashSet<u32>,
 ) -> Vec<CloudflaredProcessInfo> {
@@ -1214,14 +1225,10 @@ fn scan_cloudflared_processes(
         let is_cf = if comm == "cloudflared" {
             true
         } else {
-            std::fs::read(proc_dir.join("cmdline"))
-                .ok()
-                .and_then(|bytes| {
-                    let first = bytes.split(|&b| b == 0).next()?;
-                    let argv0 = std::str::from_utf8(first).ok()?;
-                    Some(argv0 == "cloudflared" || argv0.ends_with("/cloudflared"))
-                })
-                .unwrap_or(false)
+            match std::fs::read(proc_dir.join("cmdline")) {
+                Ok(bytes) => is_cloudflared_cmdline(&bytes),
+                Err(_) => false,
+            }
         };
         if !is_cf {
             continue;
@@ -1472,5 +1479,16 @@ mod tests {
         // invalid host rejected
         let bad_host = format!("{host}; id");
         assert!(build_provider_command(&base_cfg, &bad_host, 9845, None).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn is_cloudflared_cmdline_checks_argv0_and_invalid_utf8() {
+        assert!(is_cloudflared_cmdline(b"cloudflared\0tunnel\0run\0"));
+        assert!(is_cloudflared_cmdline(b"/usr/local/bin/cloudflared\0"));
+        assert!(!is_cloudflared_cmdline(b"/usr/bin/nginx\0"));
+        assert!(!is_cloudflared_cmdline(b"not-cloudflared\0"));
+        assert!(!is_cloudflared_cmdline(b""));
+        assert!(!is_cloudflared_cmdline(b"\xff\xfe\0"));
     }
 }

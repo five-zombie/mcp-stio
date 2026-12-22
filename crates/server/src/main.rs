@@ -1197,6 +1197,30 @@ fn run_workspace_sync_apply_cli(
     }
 }
 
+fn resolve_replication_source_id(
+    machine_id: Option<&str>,
+    hostname_env: Result<String, std::env::VarError>,
+) -> (String, Option<&'static str>) {
+    if let Some(id) = machine_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return (id.to_string(), None);
+    }
+    match hostname_env {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                (trimmed.to_string(), None)
+            } else {
+                ("mcp-studio-local".to_string(), None)
+            }
+        }
+        Err(std::env::VarError::NotPresent) => ("mcp-studio-local".to_string(), None),
+        Err(std::env::VarError::NotUnicode(_)) => (
+            "mcp-studio-local".to_string(),
+            Some("HOSTNAME env var is not valid UTF-8; falling back to default source_id"),
+        ),
+    }
+}
+
 fn run_replication_export_cli(
     database: &db::Db,
     out_path: &std::path::Path,
@@ -1213,16 +1237,11 @@ fn run_replication_export_cli(
         );
         std::process::exit(2);
     };
-    let source_id = machine_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| {
-            std::env::var("HOSTNAME")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        })
-        .unwrap_or_else(|| "mcp-studio-local".to_string());
+    let (source_id, source_warn) =
+        resolve_replication_source_id(machine_id, std::env::var("HOSTNAME"));
+    if let Some(msg) = source_warn {
+        logger.warn(msg, &[]);
+    }
 
     match mcp_studio_storage::replication::export_replication(
         database.conn(),
@@ -1705,7 +1724,10 @@ fn now_ms() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_setup_token_block, render_systemd_user_unit, systemd_quote_arg};
+    use super::{
+        format_setup_token_block, render_systemd_user_unit, resolve_replication_source_id,
+        systemd_quote_arg,
+    };
 
     #[test]
     fn systemd_unit_renders_exec_start_and_trusted_dirs() {
@@ -1762,5 +1784,34 @@ mod tests {
         assert!(rendered.contains("\x1b[36m"));
         assert!(rendered.contains("\x1b[1;92m"));
         assert!(rendered.contains(token));
+    }
+
+    #[test]
+    fn resolve_replication_source_id_handles_precedence_trim_and_var_errors() {
+        assert_eq!(
+            resolve_replication_source_id(Some("  node-a  "), Ok("host-b".to_string())),
+            ("node-a".to_string(), None)
+        );
+        assert_eq!(
+            resolve_replication_source_id(Some("   "), Ok("  host-b  ".to_string())),
+            ("host-b".to_string(), None)
+        );
+        assert_eq!(
+            resolve_replication_source_id(None, Ok("   ".to_string())),
+            ("mcp-studio-local".to_string(), None)
+        );
+        assert_eq!(
+            resolve_replication_source_id(None, Err(std::env::VarError::NotPresent)),
+            ("mcp-studio-local".to_string(), None)
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let non_utf8 = std::ffi::OsString::from_vec(vec![0xff, 0xfe]);
+            let (id, warn) =
+                resolve_replication_source_id(None, Err(std::env::VarError::NotUnicode(non_utf8)));
+            assert_eq!(id, "mcp-studio-local");
+            assert!(warn.is_some());
+        }
     }
 }

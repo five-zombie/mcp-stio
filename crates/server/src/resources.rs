@@ -140,34 +140,58 @@ fn cpu_core_count() -> usize {
         .unwrap_or(1)
 }
 
+#[cfg(target_os = "linux")]
+fn read_optional_telemetry_file(path: &std::path::Path) -> Option<String> {
+    match std::fs::read_to_string(path) {
+        Ok(val) => Some(val),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            eprintln!(
+                "mcp-studio-server: failed to read telemetry file {}: {e}",
+                path.display()
+            );
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_self_rss_bytes() -> u64 {
+    if let Some(status) = read_optional_telemetry_file(std::path::Path::new("/proc/self/status"))
+        && let Some(rss) = parse_proc_status_vm_rss_bytes(&status)
+    {
+        return rss;
+    }
+    match read_optional_telemetry_file(std::path::Path::new("/proc/self/statm")) {
+        Some(statm) => {
+            parse_proc_statm_rss_bytes(&statm, DEFAULT_LINUX_PAGE_SIZE).unwrap_or_default()
+        }
+        None => 0,
+    }
+}
+
 /// Sample current host & process telemetry synchronously (intended for `spawn_blocking`).
 #[cfg(target_os = "linux")]
 pub fn sample_host_metrics() -> HostMetricsSnapshot {
-    let (mem_total_bytes, mem_available_bytes) = std::fs::read_to_string("/proc/meminfo")
-        .ok()
-        .and_then(|s| parse_proc_meminfo(&s))
-        .unwrap_or((0, 0));
+    let (mem_total_bytes, mem_available_bytes) =
+        match read_optional_telemetry_file(std::path::Path::new("/proc/meminfo")) {
+            Some(s) => parse_proc_meminfo(&s).unwrap_or_default(),
+            None => (0, 0),
+        };
 
-    let (psi_mem_some10, psi_mem_full10) = std::fs::read_to_string("/proc/pressure/memory")
-        .ok()
-        .map(|s| parse_proc_pressure(&s))
-        .unwrap_or((None, None));
+    let (psi_mem_some10, psi_mem_full10) =
+        match read_optional_telemetry_file(std::path::Path::new("/proc/pressure/memory")) {
+            Some(s) => parse_proc_pressure(&s),
+            None => (None, None),
+        };
 
-    let (psi_cpu_some10, _) = std::fs::read_to_string("/proc/pressure/cpu")
-        .ok()
-        .map(|s| parse_proc_pressure(&s))
-        .unwrap_or((None, None));
+    let (psi_cpu_some10, _) =
+        match read_optional_telemetry_file(std::path::Path::new("/proc/pressure/cpu")) {
+            Some(s) => parse_proc_pressure(&s),
+            None => (None, None),
+        };
 
-    let self_rss_bytes = std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|s| parse_proc_status_vm_rss_bytes(&s))
-        .or_else(|| {
-            std::fs::read_to_string("/proc/self/statm")
-                .ok()
-                .and_then(|s| parse_proc_statm_rss_bytes(&s, DEFAULT_LINUX_PAGE_SIZE))
-        })
-        .unwrap_or(0);
-
+    let self_rss_bytes = read_self_rss_bytes();
     let cgroup_limit_bytes = sample_cgroup_v2_memory_limit();
 
     HostMetricsSnapshot {
@@ -179,21 +203,6 @@ pub fn sample_host_metrics() -> HostMetricsSnapshot {
         psi_mem_full10,
         psi_cpu_some10,
         cpu_cores: cpu_core_count(),
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn read_cgroup_limit_file(path: &std::path::Path) -> Option<String> {
-    match std::fs::read_to_string(path) {
-        Ok(val) => Some(val),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => {
-            eprintln!(
-                "mcp-studio-server: failed to read cgroup limit {}: {e}",
-                path.display()
-            );
-            None
-        }
     }
 }
 
@@ -215,8 +224,8 @@ fn sample_cgroup_v2_memory_limit() -> Option<u64> {
         if !cur.starts_with(root) {
             break;
         }
-        let high = read_cgroup_limit_file(&cur.join("memory.high"));
-        let max = read_cgroup_limit_file(&cur.join("memory.max"));
+        let high = read_optional_telemetry_file(&cur.join("memory.high"));
+        let max = read_optional_telemetry_file(&cur.join("memory.max"));
         if let Some(lim) = parse_cgroup_memory_limit_bytes(high.as_deref(), max.as_deref()) {
             tightest = Some(tightest.map_or(lim, |prev| prev.min(lim)));
         }
@@ -399,5 +408,28 @@ full avg10=3.50 avg60=0.40 avg300=0.00 total=1423779
             "sampler must emit at least one tick"
         );
         handle.abort();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn read_optional_telemetry_file_handles_present_missing_and_dir_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "mcp-studio-resources-tel-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("metric");
+        std::fs::write(&file, "42\n").unwrap();
+
+        assert_eq!(read_optional_telemetry_file(&file).as_deref(), Some("42\n"));
+        assert_eq!(read_optional_telemetry_file(&dir.join("missing")), None);
+        // Reading a directory triggers a non-NotFound IO error (EISDIR) and still returns None.
+        assert_eq!(read_optional_telemetry_file(&dir), None);
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
