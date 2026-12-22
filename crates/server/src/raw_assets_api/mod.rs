@@ -33,6 +33,7 @@ pub use handlers::{
     raw_assets_content, raw_assets_delete, raw_assets_extract, raw_assets_git_config,
     raw_assets_list, raw_assets_rename, raw_assets_upload, raw_assets_video_frame,
 };
+pub(crate) use helpers::{RawAssetsDirError, resolve_raw_assets_project_dir};
 
 pub(super) const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 pub(super) const STREAM_CHANNEL_CAPACITY: usize = 4;

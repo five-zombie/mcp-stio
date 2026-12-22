@@ -1491,3 +1491,279 @@ async fn f42b_git_config_endpoint_and_extract_cache_hit() {
     mcp_studio_core::remove_temp_dir(&data_dir);
     mcp_studio_core::remove_temp_dir(&proj_dir);
 }
+
+#[tokio::test]
+async fn raw_assets_enforce_project_dir_configured_and_trusted_dirs() {
+    let data_dir = temp_dir("trust-data");
+    let trusted_root = temp_dir("trust-root");
+    let trusted_proj = trusted_root.join("ok-proj");
+    std::fs::create_dir_all(&trusted_proj).unwrap();
+    let untrusted_proj = temp_dir("trust-outside");
+
+    let db_path = data_dir.join("test.db");
+    let db = Db::open(&db_path).unwrap();
+    mcp_studio_storage::db::migrate(&db, &db_path, &data_dir.join("backups"), 1).unwrap();
+
+    let make_ws = |slug: &str, dir: &str| {
+        workspaces::create(
+            db.conn(),
+            &NewWorkspace {
+                slug: slug.into(),
+                title: slug.into(),
+                description: String::new(),
+                project_dir: dir.into(),
+                host: mcp_studio_core::DEFAULT_BIND_HOST.into(),
+                preferred_port: None,
+                mcp_name: slug.into(),
+                mcp_version: "0.1.0".into(),
+                mcp_instructions: String::new(),
+                auth_mode: "bearer".into(),
+                auto_start: false,
+                symbol_source: "auto".into(),
+                ignored_paths_json: "[]".into(),
+            },
+            10,
+        )
+        .unwrap()
+        .id
+    };
+    let ws_empty = make_ws("ra-empty", "");
+    let ws_outside = make_ws("ra-outside", &untrusted_proj.to_string_lossy());
+    let ws_trusted = make_ws("ra-trusted", &trusted_proj.to_string_lossy());
+
+    let rt = ToolRuntime::new_with_options(
+        db,
+        60_000,
+        vec![0x42u8; 32],
+        mcp_studio_storage::secrets::MasterKey::ephemeral([0x5Au8; 32], 1),
+        vec![trusted_root.clone()],
+    );
+    let cfg = Config {
+        trusted_dir_projects: vec![trusted_root.clone()],
+        ..Config::default()
+    };
+    let state = build_state(
+        &cfg,
+        &data_dir.to_string_lossy(),
+        rt,
+        Some("tok-trust-api"),
+        Arc::new(Logger::new(Level::Error)),
+    );
+    let app = control::router(state);
+
+    let mut setup_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/setup")
+        .header(header::HOST, CP_HOST)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-setup-token", "tok-trust-api")
+        .body(Body::from(
+            json!({
+                "username": "operator",
+                "display_name": "Operator",
+                "password": "strong-raw-assets-password-2026"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    setup_req
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 45002))));
+    let setup_res = app.clone().oneshot(setup_req).await.unwrap();
+    assert_eq!(setup_res.status(), StatusCode::CREATED);
+    let cookie = setup_res
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let csrf = read_json(setup_res).await["data"]["csrf_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. Unconfigured (empty) project_dir: detail reports unconfigured & API returns 400.
+    let d_empty = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/v1/workspaces/{ws_empty}"))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(d_empty.status(), StatusCode::OK);
+    let j_empty = read_json(d_empty).await;
+    assert_eq!(j_empty["data"]["project_dir_configured"], false);
+    assert_eq!(j_empty["data"]["project_dir_trusted"], false);
+    assert!(j_empty["data"]["project_dir_trust_error"].is_null());
+
+    let list_empty = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/v1/workspaces/{ws_empty}/raw-assets"))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_empty.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        read_json(list_empty).await["error"]["code"],
+        "invalid_params"
+    );
+
+    let up_empty = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!(
+                    "/api/v1/workspaces/{ws_empty}/raw-assets?category=raws&filename=a.txt"
+                ))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .body(Body::from("hello"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up_empty.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(read_json(up_empty).await["error"]["code"], "invalid_params");
+
+    // 2. Outside trusted_dir_projects: detail reports untrusted & API returns 403.
+    let d_out = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/v1/workspaces/{ws_outside}"))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(d_out.status(), StatusCode::OK);
+    let j_out = read_json(d_out).await;
+    assert_eq!(j_out["data"]["project_dir_configured"], true);
+    assert_eq!(j_out["data"]["project_dir_trusted"], false);
+    assert!(
+        j_out["data"]["project_dir_trust_error"]
+            .as_str()
+            .unwrap()
+            .contains("trusted_dir_projects")
+    );
+
+    let list_out = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/v1/workspaces/{ws_outside}/raw-assets"))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_out.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        read_json(list_out).await["error"]["code"],
+        "untrusted_project_dir"
+    );
+
+    let up_out = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!(
+                    "/api/v1/workspaces/{ws_outside}/raw-assets?category=raws&filename=a.txt"
+                ))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .body(Body::from("hello"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up_out.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        read_json(up_out).await["error"]["code"],
+        "untrusted_project_dir"
+    );
+
+    // 3. Inside trusted_dir_projects: detail reports trusted & list/upload succeed.
+    let d_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/v1/workspaces/{ws_trusted}"))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(d_ok.status(), StatusCode::OK);
+    let j_ok = read_json(d_ok).await;
+    assert_eq!(j_ok["data"]["project_dir_configured"], true);
+    assert_eq!(j_ok["data"]["project_dir_trusted"], true);
+    assert!(j_ok["data"]["project_dir_trust_error"].is_null());
+
+    let list_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/v1/workspaces/{ws_trusted}/raw-assets"))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_ok.status(), StatusCode::OK);
+
+    let up_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!(
+                    "/api/v1/workspaces/{ws_trusted}/raw-assets?category=raws&filename=ok.txt"
+                ))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .body(Body::from("hello"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up_ok.status(), StatusCode::CREATED);
+
+    mcp_studio_core::remove_temp_dir(&data_dir);
+    mcp_studio_core::remove_temp_dir(&trusted_root);
+    mcp_studio_core::remove_temp_dir(&untrusted_proj);
+}

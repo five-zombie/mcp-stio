@@ -78,6 +78,45 @@ impl Read for ChannelReader {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RawAssetsDirError {
+    Unconfigured,
+    Untrusted(String),
+    Invalid(String),
+}
+
+pub(crate) fn resolve_raw_assets_project_dir(
+    raw: &str,
+    trusted_dirs: &[PathBuf],
+) -> Result<PathBuf, RawAssetsDirError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(RawAssetsDirError::Unconfigured);
+    }
+    let path = std::path::Path::new(trimmed);
+    if !trusted_dirs.is_empty() {
+        match mcp_studio_core::policy::validate_project_dir(path, trusted_dirs) {
+            Ok(canon) => Ok(canon),
+            Err(mcp_studio_core::policy::PathPolicyError::UntrustedProjectDir) => {
+                Err(RawAssetsDirError::Untrusted(
+                    "project directory is outside trusted_dir_projects".to_string(),
+                ))
+            }
+            Err(e) => Err(RawAssetsDirError::Invalid(e.to_string())),
+        }
+    } else {
+        let canon = std::fs::canonicalize(path).map_err(|e| {
+            RawAssetsDirError::Invalid(format!("project_dir is not accessible: {e}"))
+        })?;
+        if !canon.is_dir() {
+            return Err(RawAssetsDirError::Invalid(
+                "project_dir is not a directory".to_string(),
+            ));
+        }
+        Ok(canon)
+    }
+}
+
 pub(super) fn load_workspace_dir(
     state: &SharedState,
     id: &str,
@@ -104,14 +143,22 @@ pub(super) fn load_workspace_dir(
                 )
             })?
     };
-    if ws.project_dir.trim().is_empty() {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "invalid_params",
-            "workspace project_dir is not configured",
-        ));
-    }
-    Ok((PathBuf::from(ws.project_dir), ws.knowledge_dir))
+    let canon_dir =
+        resolve_raw_assets_project_dir(&ws.project_dir, &state.runtime.trusted_dir_projects)
+            .map_err(|e| match e {
+                RawAssetsDirError::Unconfigured => ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_params",
+                    "workspace project_dir is not configured",
+                ),
+                RawAssetsDirError::Untrusted(msg) => {
+                    ApiError::owned(StatusCode::FORBIDDEN, "untrusted_project_dir", msg)
+                }
+                RawAssetsDirError::Invalid(msg) => {
+                    ApiError::owned(StatusCode::FORBIDDEN, "boundary_violation", msg)
+                }
+            })?;
+    Ok((canon_dir, ws.knowledge_dir))
 }
 
 pub(super) fn map_asset_err(state: &SharedState, err: AssetError) -> ApiError {

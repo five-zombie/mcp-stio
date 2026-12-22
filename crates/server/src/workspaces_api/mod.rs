@@ -183,6 +183,20 @@ pub(super) fn workspace_detail_json(
             (Vec::new(), true, Value::String(e.message))
         }
     };
+    let (project_dir_configured, project_dir_trusted, project_dir_trust_error) =
+        match crate::raw_assets_api::resolve_raw_assets_project_dir(
+            &ws.project_dir,
+            &state.runtime.trusted_dir_projects,
+        ) {
+            Ok(_) => (true, true, Value::Null),
+            Err(crate::raw_assets_api::RawAssetsDirError::Unconfigured) => {
+                (false, false, Value::Null)
+            }
+            Err(
+                crate::raw_assets_api::RawAssetsDirError::Untrusted(msg)
+                | crate::raw_assets_api::RawAssetsDirError::Invalid(msg),
+            ) => (true, false, Value::String(msg)),
+        };
     let status = rt.map(|r| r.status.as_str()).unwrap_or("stopped");
     let actual_port = rt.and_then(|r| r.actual_port);
     json!({
@@ -191,6 +205,9 @@ pub(super) fn workspace_detail_json(
         "title": ws.title,
         "description": ws.description,
         "project_dir": ws.project_dir,
+        "project_dir_configured": project_dir_configured,
+        "project_dir_trusted": project_dir_trusted,
+        "project_dir_trust_error": project_dir_trust_error,
         "host": ws.host,
         "preferred_port": ws.preferred_port,
         "actual_port": actual_port,

@@ -211,7 +211,7 @@ impl ToolRuntime {
         args: &Value,
         now: i64,
     ) -> Result<Value, ToolFailure> {
-        let (proj_dir_opt, knowledge_dir, ignored_paths) = {
+        let (proj_dir_raw, knowledge_dir, ignored_paths) = {
             let conn = mcp_studio_core::lock(&self.db);
             let ws_opt = workspaces::get(conn.conn(), workspace_id)
                 .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
@@ -223,19 +223,28 @@ impl ToolRuntime {
             let proj = ws_opt
                 .as_ref()
                 .map(|w| w.project_dir.clone())
-                .filter(|p| !p.trim().is_empty())
-                .map(std::path::PathBuf::from);
+                .unwrap_or_default();
             let ignored: Vec<String> = match ws_opt.as_ref() {
                 Some(w) => self.parse_workspace_ignored_paths(&w.ignored_paths_json)?,
                 None => Vec::new(),
             };
             (proj, kdir, ignored)
         };
-        let proj_dir = proj_dir_opt.ok_or_else(|| {
-            ToolFailure::new(
+        let proj_dir = crate::raw_assets_api::resolve_raw_assets_project_dir(
+            &proj_dir_raw,
+            &self.trusted_dir_projects,
+        )
+        .map_err(|e| match e {
+            crate::raw_assets_api::RawAssetsDirError::Unconfigured => ToolFailure::new(
                 "invalid_params",
                 format!("workspace project_dir is not configured for {knowledge_dir}/ access"),
-            )
+            ),
+            crate::raw_assets_api::RawAssetsDirError::Untrusted(msg) => {
+                ToolFailure::new("untrusted_dir", msg)
+            }
+            crate::raw_assets_api::RawAssetsDirError::Invalid(msg) => {
+                ToolFailure::new("boundary_violation", msg)
+            }
         })?;
 
         match tool {
@@ -748,5 +757,77 @@ mod tests {
         let (video2, err2) = map_video_probe_outcome(Ok(unavail));
         assert!(video2.is_none());
         assert_eq!(err2.as_deref(), Some("Install ffmpeg/ffprobe"));
+    }
+
+    #[test]
+    fn trusted_dir_projects_blocks_untrusted_and_allows_trusted_project_dir() {
+        let root = std::env::temp_dir().join(format!(
+            "mcp-studio-assets-trust-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let trusted_root = root.join("trusted");
+        let trusted_proj = trusted_root.join("proj");
+        let outside_proj = root.join("outside");
+        std::fs::create_dir_all(&trusted_proj).unwrap();
+        std::fs::create_dir_all(&outside_proj).unwrap();
+
+        let db_path = root.join("t.db");
+        let db = mcp_studio_storage::db::Db::open(&db_path).unwrap();
+        mcp_studio_storage::db::migrate(&db, &db_path, &root.join("b"), 1).unwrap();
+        let make_ws = |slug: &str, dir: &str| {
+            workspaces::create(
+                db.conn(),
+                &workspaces::NewWorkspace {
+                    slug: slug.into(),
+                    title: slug.into(),
+                    description: String::new(),
+                    project_dir: dir.into(),
+                    host: mcp_studio_core::DEFAULT_BIND_HOST.into(),
+                    preferred_port: None,
+                    mcp_name: slug.into(),
+                    mcp_version: "0.1.0".into(),
+                    mcp_instructions: String::new(),
+                    auth_mode: "bearer".into(),
+                    auto_start: false,
+                    symbol_source: "auto".into(),
+                    ignored_paths_json: "[]".into(),
+                },
+                10,
+            )
+            .unwrap()
+            .id
+        };
+        let ws_empty = make_ws("assets-empty", "");
+        let ws_outside = make_ws("assets-outside", &outside_proj.to_string_lossy());
+        let ws_trusted = make_ws("assets-trusted", &trusted_proj.to_string_lossy());
+
+        let rt = ToolRuntime::new_with_options(
+            db,
+            60_000,
+            vec![0x42u8; 32],
+            mcp_studio_storage::secrets::MasterKey::ephemeral([0x5Au8; 32], 1),
+            vec![trusted_root.clone()],
+        );
+
+        let err_empty = rt
+            .handle_asset_tool(&ws_empty, "asset.list", "agent-1", None, &json!({}), 10)
+            .unwrap_err();
+        assert_eq!(err_empty.code, "invalid_params");
+
+        let err_out = rt
+            .handle_asset_tool(&ws_outside, "asset.list", "agent-1", None, &json!({}), 10)
+            .unwrap_err();
+        assert_eq!(err_out.code, "untrusted_dir");
+
+        let ok_res = rt
+            .handle_asset_tool(&ws_trusted, "asset.list", "agent-1", None, &json!({}), 10)
+            .unwrap();
+        assert_eq!(ok_res["workspace_id"], ws_trusted);
+
+        mcp_studio_core::remove_temp_dir(&root);
     }
 }
