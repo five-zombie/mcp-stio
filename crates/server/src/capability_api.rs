@@ -1260,10 +1260,34 @@ mod tests {
             assert!(html.contains(needle), "index.html missing {needle}");
         }
 
-        let tickets_js = read_text(
+        let governance_js = read_text(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/assets/js/tickets-governance.js")
+                        .header(header::HOST, CP_HOST)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        for needle in [
+            "loadCapabilityPolicy",
+            "loadCapabilityProbes",
+            "populateProbeCommandOptions",
+        ] {
+            assert!(
+                governance_js.contains(needle),
+                "tickets-governance.js missing {needle}"
+            );
+        }
+
+        let live_js = read_text(
             app.oneshot(
                 Request::builder()
-                    .uri("/assets/js/tickets.js")
+                    .uri("/assets/js/tickets-live.js")
                     .header(header::HOST, CP_HOST)
                     .body(Body::empty())
                     .unwrap(),
@@ -1273,13 +1297,10 @@ mod tests {
         )
         .await;
         for needle in [
-            "loadCapabilityPolicy",
-            "loadCapabilityProbes",
-            "populateProbeCommandOptions",
             "workspace.capability_policy_updated",
             "workspace.capability_probes_updated",
         ] {
-            assert!(tickets_js.contains(needle), "tickets.js missing {needle}");
+            assert!(live_js.contains(needle), "tickets-live.js missing {needle}");
         }
 
         std::fs::remove_dir_all(&dir).ok();
