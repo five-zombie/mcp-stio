@@ -474,7 +474,15 @@ pub fn current_key_version(conn: &rusqlite::Connection) -> Result<u32, SecretSto
         )
         .optional()
         .map_err(map_db)?;
-    Ok(raw.and_then(|s| s.parse::<u32>().ok()).unwrap_or(1))
+    match raw {
+        None => Ok(1),
+        Some(s) => match s.parse::<u32>() {
+            Ok(v) if v >= 1 => Ok(v),
+            Ok(_) | Err(_) => Err(SecretStoreError::Db(format!(
+                "invalid app_meta.key_version value: {s:?}"
+            ))),
+        },
+    }
 }
 
 /// Store / overwrite an encrypted secret (AAD = `owner_type:owner_id:name`).
@@ -984,6 +992,49 @@ mod tests {
         let resolved = resolve_master_key(&dir, None).unwrap();
         assert_eq!(resolved.key.as_ref(), k2.as_ref());
         assert_eq!(resolved.path.as_deref(), Some(key_path.as_path()));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn current_key_version_defaults_when_missing_and_rejects_corrupt_values() {
+        let dir = temp_dir("key-version-fail-closed");
+        let db_path = dir.join("s.db");
+        let db = crate::db::Db::open(&db_path).unwrap();
+        crate::db::migrate(&db, &db_path, &dir.join("b"), 1).unwrap();
+        let conn = db.conn();
+
+        // Missing row falls back to version 1.
+        conn.execute("DELETE FROM app_meta WHERE key = 'key_version'", [])
+            .unwrap();
+        assert_eq!(current_key_version(conn).unwrap(), 1);
+
+        // Valid positive integers parse cleanly.
+        for (raw, expected) in [("1", 1), ("7", 7)] {
+            conn.execute(
+                "INSERT INTO app_meta (key, value) VALUES ('key_version', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![raw],
+            )
+            .unwrap();
+            assert_eq!(current_key_version(conn).unwrap(), expected);
+        }
+
+        // Corrupt, zero, negative, whitespace-padded, or overflowing values must fail closed.
+        for bad in ["", "abc", "-1", "0", " 2", "99999999999999"] {
+            conn.execute(
+                "UPDATE app_meta SET value = ?1 WHERE key = 'key_version'",
+                rusqlite::params![bad],
+            )
+            .unwrap();
+            match current_key_version(conn) {
+                Err(SecretStoreError::Db(msg)) => assert!(
+                    msg.contains("invalid app_meta.key_version value"),
+                    "unexpected error for {bad:?}: {msg}"
+                ),
+                other => panic!("expected Db error for {bad:?}, got {other:?}"),
+            }
+        }
 
         std::fs::remove_dir_all(&dir).ok();
     }
