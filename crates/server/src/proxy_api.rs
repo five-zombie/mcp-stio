@@ -246,6 +246,17 @@ pub async fn connections_create(
 
     let created = {
         let db = mcp_studio_core::lock(&state.runtime.db);
+        let kv = if secret_headers.is_empty() {
+            None
+        } else {
+            Some(secrets::current_key_version(db.conn()).map_err(|_| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "secret_error",
+                    "failed to read current key_version",
+                )
+            })?)
+        };
         let conn = upstreams::create(
             db.conn(),
             &NewUpstream {
@@ -265,26 +276,27 @@ pub async fn connections_create(
         )
         .map_err(map_upstream_err)?;
 
-        let kv = secrets::current_key_version(db.conn()).unwrap_or(1);
-        for (hk, hv) in &secret_headers {
-            let sname = format!("{SECRET_HEADER_PREFIX}{hk}");
-            secrets::put_secret(
-                db.conn(),
-                &state.runtime.master_key.key,
-                kv,
-                SecretOwnerType::UpstreamConnection,
-                &conn.id,
-                &sname,
-                hv.as_bytes(),
-                now,
-            )
-            .map_err(|_| {
-                ApiError::new(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "secret_error",
-                    "failed to save upstream secret header",
+        if let Some(kv) = kv {
+            for (hk, hv) in &secret_headers {
+                let sname = format!("{SECRET_HEADER_PREFIX}{hk}");
+                secrets::put_secret(
+                    db.conn(),
+                    &state.runtime.master_key.key,
+                    kv,
+                    SecretOwnerType::UpstreamConnection,
+                    &conn.id,
+                    &sname,
+                    hv.as_bytes(),
+                    now,
                 )
-            })?;
+                .map_err(|_| {
+                    ApiError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "secret_error",
+                        "failed to save upstream secret header",
+                    )
+                })?;
+            }
         }
         let uid = auth.user_id.to_string();
         audit_conn_target(
@@ -401,27 +413,39 @@ pub async fn connections_patch(
             }
         }
 
-        let saved = upstreams::update(db.conn(), &current, policy).map_err(map_upstream_err)?;
-        let kv = secrets::current_key_version(db.conn()).unwrap_or(1);
-        for (hk, hv) in &secret_hdrs {
-            let sname = format!("{SECRET_HEADER_PREFIX}{hk}");
-            secrets::put_secret(
-                db.conn(),
-                &state.runtime.master_key.key,
-                kv,
-                SecretOwnerType::UpstreamConnection,
-                &saved.id,
-                &sname,
-                hv.as_bytes(),
-                now,
-            )
-            .map_err(|_| {
+        let kv = if secret_hdrs.is_empty() {
+            None
+        } else {
+            Some(secrets::current_key_version(db.conn()).map_err(|_| {
                 ApiError::new(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "secret_error",
-                    "failed to save upstream secret header",
+                    "failed to read current key_version",
                 )
-            })?;
+            })?)
+        };
+        let saved = upstreams::update(db.conn(), &current, policy).map_err(map_upstream_err)?;
+        if let Some(kv) = kv {
+            for (hk, hv) in &secret_hdrs {
+                let sname = format!("{SECRET_HEADER_PREFIX}{hk}");
+                secrets::put_secret(
+                    db.conn(),
+                    &state.runtime.master_key.key,
+                    kv,
+                    SecretOwnerType::UpstreamConnection,
+                    &saved.id,
+                    &sname,
+                    hv.as_bytes(),
+                    now,
+                )
+                .map_err(|_| {
+                    ApiError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "secret_error",
+                        "failed to save upstream secret header",
+                    )
+                })?;
+            }
         }
         let uid = auth.user_id.to_string();
         audit_conn_target(
@@ -994,6 +1018,168 @@ mod tests {
 
         h_a.abort();
         h_b.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn connections_create_and_patch_fail_closed_on_corrupt_key_version() {
+        let (dir, state, cookie, csrf) = setup_state();
+        state.control.proxy.set_allow_private_dev(true);
+        let ctrl = control::router(state.clone());
+        let local_mcp_url = |port: u16| format!("{}://127.0.0.1:{port}/mcp", "http");
+
+        // Seed an existing connection with a valid secret before corrupting key_version.
+        let seed_res = ctrl
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!(
+                        "/api/v1/workspaces/{DEFAULT_WORKSPACE}/connections"
+                    ))
+                    .header("host", "127.0.0.1:8787")
+                    .header("cookie", &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "name": "existing",
+                            "url": local_mcp_url(9122),
+                            "transport": "streamable",
+                            "auth_mode": "bearer",
+                            "bearer_token": "tok-initial"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(seed_res.status(), StatusCode::CREATED);
+        let seed_body = read_json(seed_res).await;
+        let existing_id = seed_body["data"]["id"].as_str().unwrap().to_string();
+
+        // Corrupt app_meta.key_version.
+        {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            db.conn()
+                .execute(
+                    "UPDATE app_meta SET value = 'bad-kv' WHERE key = 'key_version'",
+                    [],
+                )
+                .unwrap();
+        }
+
+        // 1. POST with a secret fails closed before inserting a partial upstream row.
+        let create_res = ctrl
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!(
+                        "/api/v1/workspaces/{DEFAULT_WORKSPACE}/connections"
+                    ))
+                    .header("host", "127.0.0.1:8787")
+                    .header("cookie", &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "name": "blocked",
+                            "url": local_mcp_url(9123),
+                            "transport": "streamable",
+                            "auth_mode": "bearer",
+                            "bearer_token": "tok-blocked"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let create_body = read_json(create_res).await;
+        assert_eq!(create_body["error"]["code"], "secret_error");
+        assert!(
+            create_body["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("key_version"),
+            "unexpected error body: {create_body}"
+        );
+        {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            let rows = upstreams::list_by_workspace(db.conn(), DEFAULT_WORKSPACE).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].name, "existing");
+        }
+
+        // 2. PATCH with a secret fails closed before renaming/mutating the existing upstream row.
+        let patch_res = ctrl
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri(format!("/api/v1/connections/{existing_id}"))
+                    .header("host", "127.0.0.1:8787")
+                    .header("cookie", &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "name": "should-not-rename",
+                            "bearer_token": "tok-updated"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(patch_res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let patch_body = read_json(patch_res).await;
+        assert_eq!(patch_body["error"]["code"], "secret_error");
+        assert!(
+            patch_body["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("key_version"),
+            "unexpected error body: {patch_body}"
+        );
+        {
+            let db = mcp_studio_core::lock(&state.runtime.db);
+            let row = upstreams::get(db.conn(), &existing_id).unwrap().unwrap();
+            assert_eq!(row.name, "existing");
+        }
+
+        // 3. POST without secrets does not depend on key_version and succeeds cleanly.
+        let nosec_res = ctrl
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!(
+                        "/api/v1/workspaces/{DEFAULT_WORKSPACE}/connections"
+                    ))
+                    .header("host", "127.0.0.1:8787")
+                    .header("cookie", &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "name": "nosecret",
+                            "url": local_mcp_url(9124),
+                            "transport": "streamable",
+                            "auth_mode": "none"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(nosec_res.status(), StatusCode::CREATED);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

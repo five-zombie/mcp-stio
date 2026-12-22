@@ -355,7 +355,13 @@ pub async fn account_oauth_put(
                     )
                 })?;
             } else {
-                let kv = secrets::current_key_version(conn.conn()).unwrap_or(1);
+                let kv = secrets::current_key_version(conn.conn()).map_err(|_| {
+                    ApiError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "secret_error",
+                        "failed to read current key_version",
+                    )
+                })?;
                 secrets::put_secret(
                     conn.conn(),
                     &state.runtime.master_key.key,

@@ -1214,10 +1214,11 @@ pub fn start_mfa_enrollment(
     if user.mfa_enabled {
         return Err(AccountError::MfaAlreadyEnabled);
     }
+    let kv =
+        secrets::current_key_version(conn).map_err(|e| AccountError::SecretStore(e.to_string()))?;
     let mut secret = generate_totp_secret();
     let secret_base32 = base32_encode(&secret);
     let otpauth_uri = build_otpauth_uri(issuer, &user.username, &secret_base32);
-    let kv = secrets::current_key_version(conn).unwrap_or(1);
     let put_res = secrets::put_secret(
         conn,
         master_key,
@@ -1265,7 +1266,13 @@ pub fn confirm_mfa_enrollment(
         return Err(AccountError::InvalidMfaCode);
     };
 
-    let kv = secrets::current_key_version(conn).unwrap_or(1);
+    let kv = match secrets::current_key_version(conn) {
+        Ok(v) => v,
+        Err(e) => {
+            secret.zeroize();
+            return Err(AccountError::SecretStore(e.to_string()));
+        }
+    };
     let recovery_codes = generate_recovery_codes();
     conn.execute_batch("BEGIN IMMEDIATE;").map_err(sql)?;
     let res = (|| -> Result<(), AccountError> {
@@ -2055,5 +2062,59 @@ mod tests {
             not_null_err,
             AccountError::Db("constraint violation".into())
         );
+    }
+
+    #[test]
+    fn mfa_enrollment_fails_closed_on_corrupt_key_version() {
+        let db = temp_db("mfa-corrupt-kv");
+        let conn = db.conn();
+        let master_key = secrets::generate_key();
+        let h = hash_password("kobar-secret-2026").unwrap();
+        create_user(conn, "admin", "Admin", &h, NOW).unwrap();
+
+        // 1. Corrupt key_version rejects start_mfa_enrollment without storing a pending secret.
+        conn.execute(
+            "UPDATE app_meta SET value = 'corrupt' WHERE key = 'key_version'",
+            [],
+        )
+        .unwrap();
+        match start_mfa_enrollment(conn, &master_key, "MCP Studio", NOW) {
+            Err(AccountError::SecretStore(msg)) => assert!(
+                msg.contains("invalid app_meta.key_version value"),
+                "unexpected error: {msg}"
+            ),
+            other => panic!("expected SecretStore error, got {other:?}"),
+        }
+        let st = get_mfa_status(conn).unwrap();
+        assert!(!st.enabled);
+        assert!(!st.pending);
+
+        // 2. Restore valid key_version so start succeeds, then corrupt before confirm.
+        conn.execute(
+            "UPDATE app_meta SET value = '1' WHERE key = 'key_version'",
+            [],
+        )
+        .unwrap();
+        let start = start_mfa_enrollment(conn, &master_key, "MCP Studio", NOW).unwrap();
+        let raw_secret = base32_decode(&start.secret_base32).unwrap();
+        let valid_code = totp_code_at_ms(&raw_secret, NOW);
+
+        conn.execute(
+            "UPDATE app_meta SET value = '0' WHERE key = 'key_version'",
+            [],
+        )
+        .unwrap();
+        match confirm_mfa_enrollment(conn, &master_key, &valid_code, NOW) {
+            Err(AccountError::SecretStore(msg)) => assert!(
+                msg.contains("invalid app_meta.key_version value"),
+                "unexpected error: {msg}"
+            ),
+            other => panic!("expected SecretStore error, got {other:?}"),
+        }
+        assert!(!get_user(conn).unwrap().unwrap().mfa_enabled);
+        let st_after = get_mfa_status(conn).unwrap();
+        assert!(!st_after.enabled);
+        assert!(st_after.pending);
+        assert_eq!(st_after.recovery_codes_remaining, 0);
     }
 }

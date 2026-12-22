@@ -659,6 +659,19 @@ pub async fn webhooks_create(
 
     let (rec, has_sec) = {
         let db = mcp_studio_core::lock(&state.runtime.db);
+        let secret_kv = if body.secret.as_deref().is_some_and(|s| !s.is_empty()) {
+            Some(
+                mcp_studio_storage::secrets::current_key_version(db.conn()).map_err(|_| {
+                    ApiError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "secret_error",
+                        "failed to read current key_version",
+                    )
+                })?,
+            )
+        } else {
+            None
+        };
         let rec = mcp_studio_storage::webhooks::create(
             db.conn(),
             body.workspace_id.as_deref(),
@@ -670,10 +683,7 @@ pub async fn webhooks_create(
         .map_err(map_webhook_err)?;
 
         let mut has_sec = false;
-        if let Some(ref sec) = body.secret
-            && !sec.is_empty()
-        {
-            let kv = mcp_studio_storage::secrets::current_key_version(db.conn()).unwrap_or(1);
+        if let (Some(sec), Some(kv)) = (&body.secret, secret_kv) {
             mcp_studio_storage::secrets::put_secret(
                 db.conn(),
                 &state.runtime.master_key.key,
@@ -738,6 +748,19 @@ pub async fn webhooks_patch(
 
     let (rec, has_sec) = {
         let db = mcp_studio_core::lock(&state.runtime.db);
+        let secret_kv = if body.secret.as_deref().is_some_and(|s| !s.is_empty()) {
+            Some(
+                mcp_studio_storage::secrets::current_key_version(db.conn()).map_err(|_| {
+                    ApiError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "secret_error",
+                        "failed to read current key_version",
+                    )
+                })?,
+            )
+        } else {
+            None
+        };
         let rec = mcp_studio_storage::webhooks::update(
             db.conn(),
             &id,
@@ -763,8 +786,7 @@ pub async fn webhooks_patch(
                         "failed to remove webhook secret",
                     )
                 })?;
-            } else {
-                let kv = mcp_studio_storage::secrets::current_key_version(db.conn()).unwrap_or(1);
+            } else if let Some(kv) = secret_kv {
                 mcp_studio_storage::secrets::put_secret(
                     db.conn(),
                     &state.runtime.master_key.key,

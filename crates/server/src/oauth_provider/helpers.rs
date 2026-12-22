@@ -204,7 +204,8 @@ pub(super) fn load_or_create_signing_material_for(
     let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
         .map_err(|_| "failed to generate ES256 keypair".to_string())?;
     let pkcs8_der = doc.as_ref().to_vec();
-    let kv = secrets::current_key_version(conn.conn()).unwrap_or(1);
+    let kv = secrets::current_key_version(conn.conn())
+        .map_err(|e| format!("failed to read current key_version: {e}"))?;
     secrets::put_secret(
         conn.conn(),
         &rt.master_key.key,

@@ -887,7 +887,16 @@ fn run_reset_secrets(
     now: i64,
     logger: &Logger,
 ) {
-    let old_version = secrets::current_key_version(database.conn()).unwrap_or(1);
+    let old_version = match secrets::current_key_version(database.conn()) {
+        Ok(v) => v,
+        Err(e) => {
+            logger.error(
+                "failed to read key_version",
+                &[field("error", &e.to_string())],
+            );
+            std::process::exit(2);
+        }
+    };
     let new_version = old_version.saturating_add(1);
 
     let cleared = match secrets::reset_all_secrets(database.conn(), new_version, now) {
