@@ -912,11 +912,30 @@ pub fn execute_cloudflare_sync(
             && valid_cf_identifier(id)
         {
             let proxied = rec.get("proxied").and_then(Value::as_bool).unwrap_or(false);
-            let ttl = rec
-                .get("ttl")
-                .and_then(Value::as_u64)
-                .and_then(|v| u32::try_from(v).ok())
-                .unwrap_or(1);
+            let ttl = match rec.get("ttl") {
+                None | Some(Value::Null) => 1u32,
+                Some(v) => match v.as_u64() {
+                    Some(n) => match u32::try_from(n) {
+                        Ok(ttl) if ttl >= 1 => ttl,
+                        Ok(_) | Err(_) => {
+                            return Err(CfWireError::new(
+                                StatusCode::BAD_GATEWAY,
+                                "cloudflare_invalid_response",
+                                format!(
+                                    "Cloudflare DNS record '{id}' returned out-of-range ttl: {n}"
+                                ),
+                            ));
+                        }
+                    },
+                    None => {
+                        return Err(CfWireError::new(
+                            StatusCode::BAD_GATEWAY,
+                            "cloudflare_invalid_response",
+                            format!("Cloudflare DNS record '{id}' returned non-integer ttl"),
+                        ));
+                    }
+                },
+            };
             existing_owned_cname = Some((id.to_string(), rec_content, proxied, ttl, rec_comment));
             break;
         }

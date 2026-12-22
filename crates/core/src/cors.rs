@@ -364,11 +364,17 @@ pub fn resolve_forwarded(
         };
     }
 
-    let client_ip = x_forwarded_for
+    let client_ip = match x_forwarded_for
         .and_then(|v| v.split(',').next())
         .map(str::trim)
-        .and_then(|s| s.parse::<IpAddr>().ok())
-        .unwrap_or(peer_ip);
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match raw.parse::<IpAddr>() {
+            Ok(ip) => ip,
+            Err(_) => peer_ip,
+        },
+        None => peer_ip,
+    };
     let proto = x_forwarded_proto
         .map(str::trim)
         .filter(|s| matches!(*s, "http" | "https"))

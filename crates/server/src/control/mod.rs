@@ -1588,11 +1588,26 @@ pub(crate) fn require_csrf(
     headers: &HeaderMap,
     auth: &accounts::SessionAuth,
 ) -> Result<(), ApiError> {
-    let provided = headers
-        .get("x-csrf-token")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if provided.is_empty() || !constant_eq(&accounts::token_hash(provided), &auth.csrf_hash) {
+    let provided = match headers.get("x-csrf-token") {
+        Some(val) => match val.to_str() {
+            Ok(s) if !s.is_empty() => s,
+            Ok(_) | Err(_) => {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "csrf_invalid",
+                    "invalid CSRF token",
+                ));
+            }
+        },
+        None => {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "csrf_invalid",
+                "invalid CSRF token",
+            ));
+        }
+    };
+    if !constant_eq(&accounts::token_hash(provided), &auth.csrf_hash) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "csrf_invalid",
@@ -1603,10 +1618,25 @@ pub(crate) fn require_csrf(
 }
 
 fn check_setup_token(state: &AppState, headers: &HeaderMap, now: i64) -> Result<(), ApiError> {
-    let provided = headers
-        .get("x-setup-token")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
+    let provided = match headers.get("x-setup-token") {
+        Some(val) => match val.to_str() {
+            Ok(s) if !s.is_empty() => s,
+            Ok(_) | Err(_) => {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "setup_token_invalid",
+                    "wrong or expired setup token",
+                ));
+            }
+        },
+        None => {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "setup_token_invalid",
+                "wrong or expired setup token",
+            ));
+        }
+    };
     let s = mcp_studio_core::lock(&state.control.setup);
     let ok = match &s.token_hash {
         Some(h) if now < s.expires_at => constant_eq(h, &accounts::token_hash(provided)),
