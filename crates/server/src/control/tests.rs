@@ -3067,6 +3067,7 @@ async fn f42_dashboard_raw_assets_served_and_csp_safe() {
         r#"data-tab="raw-assets""#,
         r#"id="ws-tab-raw-assets-count""#,
         r#"id="tab-raw-assets""#,
+        r#"id="ra-disabled-banner""#,
         r#"id="ra-quota-bar""#,
         r#"id="ra-git-warning""#,
         r#"id="ra-dropzone""#,
@@ -3136,6 +3137,9 @@ async fn f42_dashboard_raw_assets_served_and_csp_safe() {
     assert!(js.contains("loadWorkspaceRawAssets"));
     assert!(js.contains("bindRawAssets"));
     assert!(js.contains("handleRawAssetsUpdatedSse"));
+    assert!(js.contains("raComputeDisabledReason"));
+    assert!(js.contains("raApplyDisabledState"));
+    assert!(js.contains("project_dir_trusted"));
     assert!(js.contains("/raw-assets"));
 }
 

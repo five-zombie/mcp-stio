@@ -753,6 +753,10 @@
   border-color: var(--accent);
   background: var(--accent-soft);
 }
+.ra-dropzone.is-disabled {
+  opacity: 0.55;
+  pointer-events: none;
+}
 .ra-dropzone-head {
   display: flex;
   flex-wrap: wrap;

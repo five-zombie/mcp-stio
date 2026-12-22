@@ -53,6 +53,7 @@ let raQuotaBytes = RA_DEFAULT_QUOTA_BYTES;
 let raGitWarning = null;
 let raLoadedForWsId = null;
 let raDirty = true;
+let raDisabledReason = null;
 let raUploading = false;
 let raSelectedFile = null;
 let raSvgMode = "preview";
@@ -227,6 +228,82 @@ function raUpdateCountBadge(countText) {
   badge.className = Number.isFinite(num) && num > 0 ? "badge badge-emerald" : "badge badge-slate";
 }
 
+function raComputeDisabledReason(ws) {
+  if (!ws) return null;
+  const hasDir = typeof ws.project_dir_configured === "boolean"
+    ? ws.project_dir_configured
+    : Boolean(String(ws.project_dir || "").trim());
+  if (!hasDir) {
+    return "Raw Assets is disabled because this workspace does not have a project_dir configured. Set a project folder in Listener & Path first.";
+  }
+  if (ws.project_dir_trusted === false) {
+    const detail = typeof ws.project_dir_trust_error === "string" && ws.project_dir_trust_error.trim()
+      ? ws.project_dir_trust_error.trim()
+      : "project directory is outside trusted_dir_projects";
+    return `Raw Assets is disabled: ${detail}. Update project_dir in Listener & Path or adjust trusted_dir_projects.`;
+  }
+  return null;
+}
+
+function raApplyDisabledState(reason) {
+  raDisabledReason = reason || null;
+  const disabled = Boolean(raDisabledReason);
+
+  const banner = $("ra-disabled-banner");
+  if (banner) {
+    banner.textContent = raDisabledReason || "";
+    banner.hidden = !disabled;
+  }
+
+  const dropzone = $("ra-dropzone");
+  if (dropzone) {
+    dropzone.classList.toggle("is-disabled", disabled);
+    dropzone.classList.remove("is-dragover");
+    dropzone.setAttribute("aria-disabled", disabled ? "true" : "false");
+  }
+
+  for (const id of [
+    "btn-ra-focus-upload",
+    "btn-refresh-raw-assets",
+    "btn-ra-gitignore",
+    "btn-ra-git-lfs",
+    "ra-file-input",
+    "ra-upload-category",
+    "ra-upload-filename",
+    "ra-upload-conflict",
+    "ra-search",
+  ]) {
+    const el = $(id);
+    if (el) el.disabled = disabled;
+  }
+  for (const btn of document.querySelectorAll("[data-ra-cat]")) {
+    btn.disabled = disabled;
+  }
+  const btnUpload = $("btn-ra-upload");
+  if (btnUpload && (disabled || !raSelectedFile || raUploading)) {
+    btnUpload.disabled = true;
+  }
+
+  if (disabled) {
+    raSelectedFile = null;
+    raItems = [];
+    raSelectedPath = null;
+    raUsedBytes = 0;
+    raGitWarning = null;
+    const fi = $("ra-file-input");
+    if (fi) fi.value = "";
+    const fname = $("ra-upload-filename");
+    if (fname) fname.value = "";
+    const progressWrap = $("ra-upload-progress-wrap");
+    if (progressWrap) progressWrap.hidden = true;
+    setRaBanner($("ra-upload-msg"), "");
+    raResetViewer();
+    raRenderSummary();
+    raRenderList();
+    raUpdateCountBadge("-");
+  }
+}
+
 function resetRawAssetsState() {
   raListSeq += 1;
   raItems = [];
@@ -268,6 +345,8 @@ function resetRawAssetsState() {
   setRaBanner($("ra-upload-msg"), "");
   const btnUpload = $("btn-ra-upload");
   if (btnUpload) btnUpload.disabled = true;
+
+  raApplyDisabledState(raComputeDisabledReason(currentWs));
 }
 
 function raRenderSummary() {
@@ -331,6 +410,14 @@ function raRenderList() {
     const empty = document.createElement("p");
     empty.className = "muted xs";
     empty.textContent = "Open a workspace to manage raw assets.";
+    container.appendChild(empty);
+    return;
+  }
+
+  if (raDisabledReason) {
+    const empty = document.createElement("p");
+    empty.className = "muted xs ra-list-empty";
+    empty.textContent = "Raw Assets unavailable until a trusted project_dir is configured.";
     container.appendChild(empty);
     return;
   }
@@ -415,12 +502,29 @@ function raRenderList() {
 async function loadWorkspaceRawAssets() {
   if (!currentWs) return;
   const wsId = currentWs.id;
+  const initialReason = raComputeDisabledReason(currentWs);
+  if (initialReason) {
+    raListSeq += 1;
+    raApplyDisabledState(initialReason);
+    return;
+  }
+  raApplyDisabledState(null);
   const seq = ++raListSeq;
   const res = await api.get(raAssetBaseUrl(wsId));
   if (seq !== raListSeq || !currentWs || currentWs.id !== wsId) return;
 
   if (!res.ok) {
-    toast(errMsg(res.data, "Failed to load raw assets"), false);
+    const errCode = res.data && res.data.error && res.data.error.code;
+    const msg = errMsg(res.data, "Failed to load raw assets");
+    if (
+      errCode === "untrusted_project_dir" ||
+      errCode === "boundary_violation" ||
+      (errCode === "invalid_params" && msg.includes("project_dir"))
+    ) {
+      raApplyDisabledState(`Raw Assets is disabled: ${msg}.`);
+      return;
+    }
+    toast(msg, false);
     return;
   }
 
@@ -841,6 +945,7 @@ async function showRaRawDocViewer(wsId, item, seq, append) {
 }
 
 function raHandleFilePicked(file) {
+  if (raDisabledReason) return;
   const fileInfo = $("ra-upload-file-info");
   const catSel = $("ra-upload-category");
   const fnameInput = $("ra-upload-filename");
@@ -879,11 +984,11 @@ function raHandleFilePicked(file) {
   if (tooLarge) {
     setRaBanner(msg, `File exceeds the ${raFormatBytes(maxBytes)} limit for ${activeCat}.`, "error");
   }
-  if (btnUpload) btnUpload.disabled = tooLarge || raUploading;
+  if (btnUpload) btnUpload.disabled = tooLarge || raUploading || Boolean(raDisabledReason);
 }
 
 function uploadSelectedRawAsset() {
-  if (!currentWs || !raSelectedFile || raUploading) return;
+  if (!currentWs || raDisabledReason || !raSelectedFile || raUploading) return;
   const wsId = currentWs.id;
   const catSel = $("ra-upload-category");
   const conflictSel = $("ra-upload-conflict");
@@ -1083,7 +1188,7 @@ async function confirmRaDelete() {
 }
 
 function handleRawAssetsUpdatedSse(ev) {
-  if (!currentWs || !ev || ev.workspace_id !== currentWs.id) return;
+  if (!currentWs || raDisabledReason || !ev || ev.workspace_id !== currentWs.id) return;
   if (activeWorkspaceTab === "raw-assets") {
     loadWorkspaceRawAssets();
   } else {
@@ -1092,7 +1197,7 @@ function handleRawAssetsUpdatedSse(ev) {
 }
 
 async function applyRaGitConfig(mode) {
-  if (!currentWs) return;
+  if (!currentWs || raDisabledReason) return;
   const label = mode === "git_lfs" ? ".gitattributes (Git LFS)" : ".gitignore";
   const btn = mode === "git_lfs" ? $("btn-ra-git-lfs") : $("btn-ra-gitignore");
   if (btn) btn.disabled = true;
@@ -1101,7 +1206,7 @@ async function applyRaGitConfig(mode) {
     { mode },
     api.csrf
   );
-  if (btn) btn.disabled = false;
+  if (btn) btn.disabled = Boolean(raDisabledReason);
   if (!res.ok) {
     toast(errMsg(res.data, `Failed to update ${label}`), false);
     return;
@@ -1120,6 +1225,7 @@ function bindRawAssets() {
   $("btn-ra-git-lfs")?.addEventListener("click", () => applyRaGitConfig("git_lfs"));
 
   $("btn-ra-focus-upload")?.addEventListener("click", () => {
+    if (raDisabledReason) return;
     const fi = $("ra-file-input");
     if (fi) fi.click();
   });
@@ -1135,6 +1241,7 @@ function bindRawAssets() {
   if (dropzone) {
     dropzone.addEventListener("dragover", (e) => {
       e.preventDefault();
+      if (raDisabledReason) return;
       dropzone.classList.add("is-dragover");
     });
     dropzone.addEventListener("dragleave", () => {
@@ -1143,6 +1250,7 @@ function bindRawAssets() {
     dropzone.addEventListener("drop", (e) => {
       e.preventDefault();
       dropzone.classList.remove("is-dragover");
+      if (raDisabledReason) return;
       const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
       if (f) raHandleFilePicked(f);
     });
