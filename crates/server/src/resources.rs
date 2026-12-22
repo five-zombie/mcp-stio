@@ -141,15 +141,108 @@ fn cpu_core_count() -> usize {
 }
 
 #[cfg(target_os = "linux")]
+const MAX_TRACKED_TELEMETRY_ERROR_PATHS: usize = 64;
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq, Eq)]
+enum TelemetryLogAction {
+    Log,
+    LogCapReached,
+    Suppress,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct TelemetryErrorTracker {
+    seen: std::collections::HashMap<std::path::PathBuf, std::io::ErrorKind>,
+    overflow_logged: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl TelemetryErrorTracker {
+    fn on_error(&mut self, path: &std::path::Path, kind: std::io::ErrorKind) -> TelemetryLogAction {
+        if let Some(prev) = self.seen.get_mut(path) {
+            if *prev == kind {
+                return TelemetryLogAction::Suppress;
+            }
+            *prev = kind;
+            return TelemetryLogAction::Log;
+        }
+        if self.seen.len() >= MAX_TRACKED_TELEMETRY_ERROR_PATHS {
+            if !self.overflow_logged {
+                self.overflow_logged = true;
+                return TelemetryLogAction::LogCapReached;
+            }
+            return TelemetryLogAction::Suppress;
+        }
+        self.seen.insert(path.to_path_buf(), kind);
+        TelemetryLogAction::Log
+    }
+
+    fn clear_path(&mut self, path: &std::path::Path) -> bool {
+        self.seen.remove(path);
+        if self.seen.is_empty() {
+            self.overflow_logged = false;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+static TELEMETRY_ERR_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+static TELEMETRY_ERR_TRACKER: std::sync::OnceLock<std::sync::Mutex<TelemetryErrorTracker>> =
+    std::sync::OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn telemetry_error_tracker() -> &'static std::sync::Mutex<TelemetryErrorTracker> {
+    TELEMETRY_ERR_TRACKER.get_or_init(|| std::sync::Mutex::new(TelemetryErrorTracker::default()))
+}
+
+#[cfg(target_os = "linux")]
+fn clear_telemetry_error(path: &std::path::Path) {
+    if !TELEMETRY_ERR_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let mut tracker = mcp_studio_core::lock(telemetry_error_tracker());
+    if tracker.clear_path(path) {
+        TELEMETRY_ERR_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn read_optional_telemetry_file(path: &std::path::Path) -> Option<String> {
     match std::fs::read_to_string(path) {
-        Ok(val) => Some(val),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Ok(val) => {
+            clear_telemetry_error(path);
+            Some(val)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            clear_telemetry_error(path);
+            None
+        }
         Err(e) => {
-            eprintln!(
-                "mcp-studio-server: failed to read telemetry file {}: {e}",
-                path.display()
-            );
+            let action = {
+                let mut tracker = mcp_studio_core::lock(telemetry_error_tracker());
+                let action = tracker.on_error(path, e.kind());
+                TELEMETRY_ERR_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
+                action
+            };
+            match action {
+                TelemetryLogAction::Log => eprintln!(
+                    "mcp-studio-server: failed to read telemetry file {}: {e} (suppressing repeats until recovered)",
+                    path.display()
+                ),
+                TelemetryLogAction::LogCapReached => eprintln!(
+                    "mcp-studio-server: failed to read telemetry file {}: {e} (error deduplication cap reached; suppressing further distinct paths until recovered)",
+                    path.display()
+                ),
+                TelemetryLogAction::Suppress => {}
+            }
             None
         }
     }
@@ -431,5 +524,72 @@ full avg10=3.50 avg60=0.40 avg300=0.00 total=1423779
         assert_eq!(read_optional_telemetry_file(&dir), None);
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn telemetry_error_tracker_deduplicates_tracks_kind_changes_clears_and_caps() {
+        let mut tracker = TelemetryErrorTracker::default();
+        let path = std::path::Path::new("/proc/pressure/memory");
+
+        assert_eq!(
+            tracker.on_error(path, std::io::ErrorKind::PermissionDenied),
+            TelemetryLogAction::Log
+        );
+        assert_eq!(
+            tracker.on_error(path, std::io::ErrorKind::PermissionDenied),
+            TelemetryLogAction::Suppress
+        );
+        // Different error kind for the same path logs again.
+        assert_eq!(
+            tracker.on_error(path, std::io::ErrorKind::InvalidData),
+            TelemetryLogAction::Log
+        );
+        assert_eq!(
+            tracker.on_error(path, std::io::ErrorKind::InvalidData),
+            TelemetryLogAction::Suppress
+        );
+        // Recovery clears the entry so a recurrence logs again.
+        assert!(tracker.clear_path(path));
+        assert_eq!(
+            tracker.on_error(path, std::io::ErrorKind::PermissionDenied),
+            TelemetryLogAction::Log
+        );
+        assert!(tracker.clear_path(path));
+
+        for idx in 0..MAX_TRACKED_TELEMETRY_ERROR_PATHS {
+            let p = std::path::PathBuf::from(format!("/sys/fs/cgroup/slice-{idx}/memory.max"));
+            assert_eq!(
+                tracker.on_error(&p, std::io::ErrorKind::PermissionDenied),
+                TelemetryLogAction::Log
+            );
+        }
+        assert_eq!(tracker.seen.len(), MAX_TRACKED_TELEMETRY_ERROR_PATHS);
+        assert_eq!(
+            tracker.on_error(
+                std::path::Path::new("/sys/fs/cgroup/overflow-1/memory.max"),
+                std::io::ErrorKind::PermissionDenied
+            ),
+            TelemetryLogAction::LogCapReached
+        );
+        assert_eq!(
+            tracker.on_error(
+                std::path::Path::new("/sys/fs/cgroup/overflow-2/memory.max"),
+                std::io::ErrorKind::PermissionDenied
+            ),
+            TelemetryLogAction::Suppress
+        );
+        assert_eq!(tracker.seen.len(), MAX_TRACKED_TELEMETRY_ERROR_PATHS);
+
+        // Clearing all paths resets both map and overflow notice state.
+        for idx in 0..MAX_TRACKED_TELEMETRY_ERROR_PATHS {
+            let p = std::path::PathBuf::from(format!("/sys/fs/cgroup/slice-{idx}/memory.max"));
+            let expected_empty = idx + 1 == MAX_TRACKED_TELEMETRY_ERROR_PATHS;
+            assert_eq!(tracker.clear_path(&p), expected_empty);
+        }
+        assert_eq!(
+            tracker.on_error(path, std::io::ErrorKind::PermissionDenied),
+            TelemetryLogAction::Log
+        );
     }
 }
