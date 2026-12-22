@@ -1,0 +1,490 @@
+        <div id="tab-listener" class="tab-panel">
+          <article class="card">
+            <div class="card-head">
+              <h2>Listener &amp; Project Directory Settings</h2>
+              <p class="muted xs">Configure the project folder, bind host, port, and startup behavior for this workspace.</p>
+            </div>
+            <form id="ws-edit-form" class="form-stack">
+              <div class="form-row">
+                <label class="field">
+                  <span>Workspace Name</span>
+                  <input name="title" required minlength="5">
+                </label>
+                <label class="field">
+                  <span>Description</span>
+                  <input name="description" placeholder="Short note (optional)">
+                </label>
+              </div>
+              <label class="field">
+                <span>Project Folder (project_dir)</span>
+                <div class="input-action">
+                  <input name="project_dir" placeholder="/path/to/project">
+                  <button id="btn-pick-edit-dir" type="button" class="btn btn-secondary">
+                    <span class="ico" data-icon="folder"></span>
+                    <span>Choose Folder</span>
+                  </button>
+                </div>
+              </label>
+              <div id="ws-stack-detect-box" class="probe-box" hidden>
+                <div class="probe-head">
+                  <div class="meta-row xs">
+                    <strong class="xs">Detected Stack</strong>
+                    <span id="ws-stack-badges" class="meta-row xs"></span>
+                  </div>
+                  <div class="btn-row">
+                    <button id="btn-ws-detect-stack" type="button" class="btn btn-ghost btn-sm">
+                      <span class="ico" data-icon="refresh"></span>
+                      <span>Re-detect</span>
+                    </button>
+                    <button id="btn-ws-apply-stack" type="button" class="btn btn-secondary btn-sm" hidden>Apply Recommended Ignores &amp; Symbol Source</button>
+                  </div>
+                </div>
+                <p id="ws-stack-note" class="muted xs"></p>
+              </div>
+              <div class="form-row-3">
+                <label class="field">
+                  <span>Bind Host</span>
+                  <input name="host" required placeholder="127.0.0.1">
+                </label>
+                <label class="field">
+                  <span>Listener Port (auto-locked)</span>
+                  <div class="input-action">
+                    <input name="preferred_port" type="number" min="1024" max="65535" placeholder="Auto">
+                    <button id="btn-reset-port" type="button" class="btn btn-secondary" title="Reset the port to get a new one">
+                      <span class="ico" data-icon="refresh"></span>
+                      <span>Reset Port</span>
+                    </button>
+                  </div>
+                </label>
+                <label class="field">
+                  <span>Symbol Source</span>
+                  <select name="symbol_source">
+                    <option value="auto">auto</option>
+                    <option value="knl-view">knl-view</option>
+                    <option value="lsp">lsp</option>
+                    <option value="treesitter">treesitter</option>
+                  </select>
+                </label>
+              </div>
+              <label class="field">
+                <span>MCP Tool List Mode</span>
+                <select name="tool_list_mode" id="ws-tool-list-mode">
+                  <option value="grouped">Grouped (Recommended)</option>
+                  <option value="flat">Flat (All Tools)</option>
+                </select>
+                <span id="ws-tool-list-mode-summary" class="muted xs">Grouped mode exposes domain group facades plus batch.exec and tools.schema (and group.upstream when upstreams are active), covering 100% of built-in tools.</span>
+              </label>
+              <label class="field">
+                <span>Knowledge Directory (default <code>.knowledges</code>, dot-prefixed recommended)</span>
+                <input name="knowledge_dir" placeholder=".knowledges" autocomplete="off" spellcheck="false">
+                <span class="muted xs">Default is <code>.knowledges</code>. Dot-prefixed folders (e.g. <code>.specs</code>, <code>.ai-context</code>) are strongly recommended so internal AI specs do not collide with end-user documentation like <code>docs/</code>. Changing this setting does not move existing files on disk.</span>
+              </label>
+              <div id="ws-kdir-warn" class="modal-warn-box" hidden></div>
+              <label class="field">
+                <span>Read Exclusions (one path/glob per line — applied to file.read, file.list, code.grep, &amp; symbol indexing)</span>
+                <textarea name="ignored_paths" rows="4" placeholder="node_modules&#10;dist&#10;build&#10;target&#10;.env*"></textarea>
+              </label>
+              <label class="check-field">
+                <input name="auto_start" type="checkbox">
+                <span>Auto-start the listener when MCP Studio runs</span>
+              </label>
+              <div class="form-actions">
+                <button type="submit" class="btn btn-primary">
+                  <span class="ico" data-icon="check"></span>
+                  <span>Save Settings</span>
+                </button>
+              </div>
+            </form>
+          </article>
+
+          <article class="card card-danger">
+            <div class="card-head">
+              <h2>Danger Zone — Delete Workspace</h2>
+              <p class="muted xs">The listener will be stopped and all workspace tokens/config deleted. The project folder on disk is not touched.</p>
+            </div>
+            <form id="ws-delete-form" class="form-row">
+              <label class="field">
+                <span>Retype the workspace slug to confirm</span>
+                <input name="confirm_slug" required placeholder="slug-workspace">
+              </label>
+              <div class="form-actions">
+                <button type="submit" class="btn btn-danger">
+                  <span class="ico" data-icon="trash"></span>
+                  <span>Delete Workspace Permanently</span>
+                </button>
+              </div>
+            </form>
+          </article>
+        </div>
+
+        <!-- TAB 1B: COMMANDS (DASHBOARD-ONLY REGISTRY, AUTO-START, CLEAN KILL, MCP ALIAS EXEC) -->
+        <div id="tab-commands" class="tab-panel" hidden>
+          <article class="card">
+            <div class="card-head">
+              <h2 id="ws-cmd-form-title">Add Workspace Command</h2>
+              <p class="muted xs">Define named commands exclusively from the Dashboard (e.g. <code>npm run dev</code>, <code>air</code>, <code>npm run build</code>). MCP agents can only trigger or stop registered aliases via <code>cmd.exec</code> / <code>cmd.kill</code> and can never register raw shell commands.</p>
+            </div>
+            <form id="ws-cmd-form" class="form-stack">
+              <div class="form-row">
+                <label class="field">
+                  <span>Alias (called via MCP)</span>
+                  <input name="alias" required maxlength="64" placeholder="dev, air, build, alias_start" autocomplete="off" spellcheck="false">
+                </label>
+                <label class="field">
+                  <span>Execution Mode</span>
+                  <select name="mode">
+                    <option value="service">service (long-running, no timeout)</option>
+                    <option value="oneshot">oneshot (finite task/build)</option>
+                  </select>
+                </label>
+              </div>
+              <label class="field">
+                <span>Command (supports env vars &amp; shell syntax via sh -c)</span>
+                <input name="command" required maxlength="4096" placeholder="PORT=3000 npm run dev" autocomplete="off" spellcheck="false">
+              </label>
+              <div class="form-row-3">
+                <label class="field">
+                  <span>Working Subfolder (optional, relative to project_dir)</span>
+                  <input name="cwd_rel" maxlength="512" placeholder="apps/web (leave blank for root)" autocomplete="off" spellcheck="false">
+                </label>
+                <label class="field">
+                  <span>Timeout ms (optional)</span>
+                  <input name="timeout_ms" type="number" min="1000" max="3600000" placeholder="None for service / 300000 oneshot">
+                </label>
+                <label class="field">
+                  <span>Description (optional)</span>
+                  <input name="description" maxlength="512" placeholder="Frontend dev server" autocomplete="off">
+                </label>
+              </div>
+              <div class="checkbox-grid">
+                <label class="check-field">
+                  <input name="auto_start" type="checkbox">
+                  <span>Auto-start when MCP Studio boots (VPS / VM)</span>
+                </label>
+                <label class="check-field">
+                  <input name="enabled" type="checkbox" checked>
+                  <span>Enabled (allow Dashboard &amp; MCP execution)</span>
+                </label>
+                <label class="check-field">
+                  <input name="require_for_ticket_done" type="checkbox">
+                  <span>Required for Ticket Done (block <code>done</code> until exit 0 on latest tree)</span>
+                </label>
+              </div>
+              <div class="form-actions">
+                <button type="submit" class="btn btn-primary">
+                  <span class="ico" data-icon="plus"></span>
+                  <span id="ws-cmd-submit-label">Add Command</span>
+                </button>
+                <button id="ws-cmd-cancel-edit" type="button" class="btn btn-ghost" hidden>Cancel Edit</button>
+              </div>
+            </form>
+          </article>
+
+          <article class="card">
+            <div class="card-head card-head-inline">
+              <div>
+                <h2>Registered Commands</h2>
+                <p class="muted xs">Start, restart, or cleanly kill entire process groups without opening a terminal. MCP tools: <code>cmd.list</code>, <code>cmd.status</code>, <code>cmd.exec</code>, <code>cmd.kill</code>.</p>
+              </div>
+              <button id="btn-cmd-refresh" type="button" class="btn btn-secondary btn-sm">
+                <span class="ico" data-icon="refresh"></span>
+                <span>Refresh</span>
+              </button>
+            </div>
+            <p id="ws-cmd-empty" class="muted xs">No commands configured yet. Add one above (e.g. alias <code>dev</code> with command <code>npm run dev</code>).</p>
+            <ul id="ws-cmd-list" class="item-list"></ul>
+          </article>
+
+          <article id="ws-cmd-logs-card" class="card" hidden>
+            <div class="card-head card-head-inline">
+              <div>
+                <h2 id="ws-cmd-logs-title">Output</h2>
+                <p id="ws-cmd-logs-meta" class="muted xs"></p>
+              </div>
+              <div class="btn-row">
+                <button id="btn-cmd-logs-refresh" type="button" class="btn btn-secondary btn-sm">
+                  <span class="ico" data-icon="refresh"></span>
+                  <span>Refresh Output</span>
+                </button>
+                <button id="btn-cmd-logs-close" type="button" class="btn btn-ghost btn-sm">Close</button>
+              </div>
+            </div>
+            <pre id="ws-cmd-logs-out" class="code-box cmd-log-box"></pre>
+          </article>
+        </div>
+
+        <!-- TAB KNOWLEDGES: READ-ONLY .knowledges/ CONCEPT REVIEWER -->
+        <div id="tab-knowledges" class="tab-panel" hidden>
+          <div class="tickets-layout">
+            <article class="card">
+              <div class="card-head-row">
+                <div>
+                  <h2><code id="knl-dir-heading">.knowledges/</code> Docs</h2>
+                  <p class="muted xs">Read-only viewer for reviewing project profile, PRDs, architecture, and roadmap remotely.</p>
+                </div>
+                <button id="btn-refresh-knowledges" type="button" class="btn btn-ghost btn-sm">
+                  <span class="ico" data-icon="refresh"></span>
+                  <span>Refresh</span>
+                </button>
+              </div>
+              <div class="meta-row xs">
+                <span id="knl-mode-badge" class="badge badge-slate">greenfield</span>
+                <span id="knl-profile-badge" class="badge badge-slate">Profile: Missing</span>
+                <span id="knl-tier1-badge" class="badge badge-slate">Tier 1: Missing</span>
+              </div>
+              <div id="knl-nondot-warn" class="modal-warn-box" hidden></div>
+              <label class="field">
+                <span>Filter Files</span>
+                <input id="knl-filter" type="search" placeholder="Search e.g. prd, architecture, profile...">
+              </label>
+              <div id="knl-file-list" class="knl-file-list"></div>
+            </article>
+
+            <article class="card">
+              <div id="knl-doc-empty" class="empty-state">
+                <p class="muted">Select a document on the left to inspect its contents in read-only mode.</p>
+              </div>
+              <div id="knl-doc-body" class="form-stack" hidden>
+                <div class="card-head-row">
+                  <div>
+                    <h2 id="knl-doc-path" class="mono">-</h2>
+                    <p id="knl-doc-meta" class="muted xs">Read-only</p>
+                  </div>
+                  <div class="btn-row">
+                    <button id="btn-knl-copy-path" type="button" class="btn btn-ghost btn-sm">
+                      <span class="ico" data-icon="copy"></span>
+                      <span>Copy Path</span>
+                    </button>
+                    <button id="btn-knl-mode-preview" type="button" class="btn btn-primary btn-sm">Preview</button>
+                    <button id="btn-knl-mode-raw" type="button" class="btn btn-ghost btn-sm">Raw</button>
+                  </div>
+                </div>
+                <div id="knl-doc-preview" class="md-preview"></div>
+                <pre id="knl-doc-raw" class="code-box knl-raw" hidden></pre>
+              </div>
+            </article>
+          </div>
+        </div>
+
+        <!-- TAB RAW ASSETS: OPERATOR-ONLY ASSET MANAGER & SAFE PREVIEW (F42 / FR-17) -->
+        <div id="tab-raw-assets" class="tab-panel" hidden>
+          <article class="card">
+            <div class="card-head-row">
+              <div>
+                <h2><code id="ra-dir-heading">.knowledges/raw-assets/</code></h2>
+                <p class="muted xs">Operator-only uploads (streaming). AI agents read via <code>group.assets</code> and copy one-way into source files via <code>asset.copy</code>.</p>
+              </div>
+              <div class="btn-row">
+                <button id="btn-ra-focus-upload" type="button" class="btn btn-primary btn-sm">
+                  <span class="ico" data-icon="upload"></span>
+                  <span>Choose File</span>
+                </button>
+                <button id="btn-refresh-raw-assets" type="button" class="btn btn-ghost btn-sm">
+                  <span class="ico" data-icon="refresh"></span>
+                  <span>Refresh</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="ra-summary-grid">
+              <div class="ra-quota-wrap">
+                <div class="ra-quota-head xs">
+                  <span class="muted">Storage Quota</span>
+                  <strong id="ra-quota-text" class="mono">0 B / 250 MiB (0%)</strong>
+                </div>
+                <progress id="ra-quota-bar" class="ra-progress" value="0" max="100"></progress>
+              </div>
+              <div class="meta-row xs">
+                <span class="muted">Extractors:</span>
+                <span id="ra-ext-pdftotext" class="badge badge-slate">pdftotext: missing</span>
+                <span id="ra-ext-ffprobe" class="badge badge-slate">ffprobe: missing</span>
+                <span id="ra-ext-ffmpeg" class="badge badge-slate">ffmpeg: missing</span>
+              </div>
+            </div>
+
+            <div id="ra-git-warning" class="modal-warn-box" hidden></div>
+
+            <div id="ra-dropzone" class="ra-dropzone" role="region" aria-label="Upload raw asset">
+              <div class="ra-dropzone-head">
+                <div class="ra-dropzone-copy">
+                  <span class="ico" data-icon="upload"></span>
+                  <div>
+                    <strong class="sm">Drop a file here or pick one to upload</strong>
+                    <p id="ra-upload-file-info" class="muted xs">Allowed: PNG, JPG, WebP, GIF, SVG, HTML, MP4, WebM, MOV, PDF, DOCX, PPTX, XLSX, ODT, ODP, ODS, RTF, TXT, MD, CSV.</p>
+                  </div>
+                </div>
+                <input id="ra-file-input" type="file" class="ra-file-input" aria-label="Select asset file" accept=".png,.jpg,.jpeg,.webp,.gif,.svg,.html,.htm,.mp4,.webm,.mov,.pdf,.docx,.pptx,.xlsx,.odt,.odp,.ods,.rtf,.txt,.md,.csv">
+              </div>
+
+              <div class="ra-upload-controls">
+                <label class="field">
+                  <span>Category</span>
+                  <select id="ra-upload-category">
+                    <option value="images">images (max 5 MiB)</option>
+                    <option value="svgs">svgs (max 2 MiB)</option>
+                    <option value="html">html (max 5 MiB)</option>
+                    <option value="videos">videos (max 50 MiB)</option>
+                    <option value="raws">raws (docs 15 MiB / text 10 MiB)</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Filename</span>
+                  <input id="ra-upload-filename" type="text" placeholder="Auto-filled from selected file" autocomplete="off" spellcheck="false">
+                </label>
+                <label class="field">
+                  <span>Conflict Policy</span>
+                  <select id="ra-upload-conflict">
+                    <option value="reject" selected>Reject if exists (409)</option>
+                    <option value="overwrite">Overwrite existing</option>
+                    <option value="rename">Auto-rename</option>
+                  </select>
+                </label>
+                <div class="ra-upload-submit-wrap">
+                  <button id="btn-ra-upload" type="button" class="btn btn-primary btn-sm" disabled>
+                    <span class="ico" data-icon="upload"></span>
+                    <span>Upload Asset</span>
+                  </button>
+                </div>
+              </div>
+
+              <div id="ra-upload-progress-wrap" class="ra-progress-wrap" hidden>
+                <progress id="ra-upload-progress" class="ra-progress" value="0" max="100"></progress>
+                <span id="ra-upload-progress-label" class="muted xs mono">0%</span>
+              </div>
+              <p id="ra-upload-msg" class="cf-remote-msg xs" role="status" aria-live="polite" hidden></p>
+            </div>
+          </article>
+
+          <div class="tickets-layout">
+            <article class="card">
+              <div class="ra-filter-pills" role="group" aria-label="Filter assets by category">
+                <button type="button" class="ra-pill is-active" data-ra-cat="" aria-pressed="true">All</button>
+                <button type="button" class="ra-pill" data-ra-cat="images" aria-pressed="false">Images</button>
+                <button type="button" class="ra-pill" data-ra-cat="svgs" aria-pressed="false">SVGs</button>
+                <button type="button" class="ra-pill" data-ra-cat="html" aria-pressed="false">HTML</button>
+                <button type="button" class="ra-pill" data-ra-cat="videos" aria-pressed="false">Videos</button>
+                <button type="button" class="ra-pill" data-ra-cat="raws" aria-pressed="false">Raws</button>
+              </div>
+              <label class="field">
+                <span>Search Assets</span>
+                <input id="ra-search" type="search" placeholder="Search by filename or category...">
+              </label>
+              <div id="ra-asset-list" class="ra-asset-list" role="listbox" aria-label="Workspace raw assets"></div>
+            </article>
+
+            <article class="card">
+              <div id="ra-viewer-empty" class="empty-state">
+                <p class="muted">Select an asset on the left to preview safely, inspect extracted text, copy its MCP path, rename, or delete.</p>
+              </div>
+
+              <div id="ra-viewer-body" class="form-stack" hidden>
+                <div class="card-head-row">
+                  <div>
+                    <h2 id="ra-viewer-filename" class="mono">-</h2>
+                    <p id="ra-viewer-path" class="muted xs mono">-</p>
+                    <div class="meta-row xs">
+                      <span id="ra-viewer-category" class="badge badge-slate">-</span>
+                      <span id="ra-viewer-mime" class="muted mono">-</span>
+                      <span id="ra-viewer-size" class="muted">-</span>
+                      <span id="ra-viewer-sha" class="muted mono">-</span>
+                      <span id="ra-viewer-updated" class="muted">-</span>
+                    </div>
+                  </div>
+                  <div class="btn-row">
+                    <button id="btn-ra-copy-path" type="button" class="btn btn-ghost btn-sm">
+                      <span class="ico" data-icon="copy"></span>
+                      <span>Copy MCP Path</span>
+                    </button>
+                    <button id="btn-ra-rename" type="button" class="btn btn-ghost btn-sm">
+                      <span>Rename</span>
+                    </button>
+                    <a id="ra-viewer-download" class="btn btn-ghost btn-sm" href="#" download>
+                      <span class="ico" data-icon="download"></span>
+                      <span>Download</span>
+                    </a>
+                    <button id="btn-ra-delete" type="button" class="btn btn-danger-soft btn-sm">
+                      <span class="ico" data-icon="trash"></span>
+                      <span>Delete</span>
+                    </button>
+                  </div>
+                </div>
+
+                <!-- Image Preview -->
+                <div id="ra-view-image" class="ra-viewer-pane" hidden>
+                  <div class="ra-media-stage">
+                    <img id="ra-img-preview" class="ra-img-preview" alt="">
+                  </div>
+                  <p id="ra-img-dims" class="muted xs mono">-</p>
+                </div>
+
+                <!-- SVG Preview (strictly non-inline img + Raw XML textContent) -->
+                <div id="ra-view-svg" class="ra-viewer-pane" hidden>
+                  <div class="btn-row">
+                    <button id="btn-ra-svg-preview" type="button" class="btn btn-primary btn-sm">Preview (img)</button>
+                    <button id="btn-ra-svg-raw" type="button" class="btn btn-ghost btn-sm">Raw XML</button>
+                  </div>
+                  <div class="ra-media-stage">
+                    <img id="ra-svg-img" class="ra-img-preview" alt="">
+                    <pre id="ra-svg-raw" class="code-box ra-text-preview" hidden></pre>
+                  </div>
+                  <button id="btn-ra-svg-more" type="button" class="btn btn-ghost btn-sm" hidden>Load more XML</button>
+                </div>
+
+                <!-- HTML Preview (Source + sandboxed iframe without scripts/same-origin) -->
+                <div id="ra-view-html" class="ra-viewer-pane" hidden>
+                  <div class="ra-viewer-toolbar">
+                    <div class="btn-row">
+                      <button id="btn-ra-html-source" type="button" class="btn btn-primary btn-sm">Source</button>
+                      <button id="btn-ra-html-sandbox" type="button" class="btn btn-ghost btn-sm">Sandboxed Preview</button>
+                    </div>
+                    <span class="muted xs">Scripts and same-origin access are disabled in sandboxed preview.</span>
+                  </div>
+                  <pre id="ra-html-raw" class="code-box ra-text-preview"></pre>
+                  <iframe id="ra-html-frame" class="ra-html-frame" sandbox="" title="Sandboxed HTML preview" hidden></iframe>
+                  <button id="btn-ra-html-more" type="button" class="btn btn-ghost btn-sm" hidden>Load more source</button>
+                </div>
+
+                <!-- Video Preview (Range 206 streaming + ffprobe meta + optional ffmpeg frame) -->
+                <div id="ra-view-video" class="ra-viewer-pane" hidden>
+                  <video id="ra-video-player" class="ra-video-player" controls preload="metadata"></video>
+                  <p id="ra-video-meta" class="muted xs mono">-</p>
+                  <div class="ra-frame-box">
+                    <div class="ra-viewer-toolbar">
+                      <label class="checkbox-inline xs">
+                        <span>Frame at (sec)</span>
+                        <input id="ra-video-frame-at" class="ra-frame-input" type="number" min="0" step="0.5" value="0">
+                      </label>
+                      <button id="btn-ra-extract-frame" type="button" class="btn btn-ghost btn-sm">Extract Test Frame</button>
+                    </div>
+                    <p id="ra-video-frame-msg" class="cf-remote-msg xs" role="status" aria-live="polite" hidden></p>
+                    <img id="ra-video-frame-img" class="ra-img-preview" alt="Extracted video frame" hidden>
+                  </div>
+                </div>
+
+                <!-- Raw Document Text Extraction -->
+                <div id="ra-view-raw" class="ra-viewer-pane" hidden>
+                  <div class="ra-viewer-toolbar">
+                    <div class="meta-row xs">
+                      <span id="ra-raw-ocr-badge" class="badge badge-amber" hidden>needs_ocr</span>
+                      <span id="ra-raw-office-note" class="muted xs" hidden>Downloads as attachment for safety.</span>
+                    </div>
+                    <label id="ra-raw-sheet-wrap" class="checkbox-inline xs" hidden>
+                      <span>Sheet</span>
+                      <select id="ra-raw-sheet-select"></select>
+                    </label>
+                  </div>
+                  <p id="ra-raw-hint" class="cf-remote-msg xs" role="status" aria-live="polite" hidden></p>
+                  <div id="ra-raw-pager" class="btn-row" hidden>
+                    <button id="btn-ra-raw-prev" type="button" class="btn btn-ghost btn-sm">Prev</button>
+                    <span id="ra-raw-page-info" class="muted xs mono">Page 1</span>
+                    <button id="btn-ra-raw-next" type="button" class="btn btn-ghost btn-sm">Next</button>
+                    <button id="btn-ra-raw-more" type="button" class="btn btn-ghost btn-sm" hidden>Load more text</button>
+                  </div>
+                  <pre id="ra-raw-text" class="code-box ra-text-preview"></pre>
+                </div>
+              </div>
+            </article>
+          </div>
+        </div>
+
+        <!-- TAB TICKETS: PLANS, MILESTONES, TASK BOARD & OPERATOR NOTES (D27–D32) -->

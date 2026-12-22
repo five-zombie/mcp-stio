@@ -1,0 +1,384 @@
+      <!-- =================== PAGE: GLOBAL SETTINGS ===================== -->
+      <section id="page-settings" class="page" hidden>
+        <header class="page-head">
+          <div>
+            <h1>Global Settings</h1>
+            <p class="muted">Operator account security and runtime instance info.</p>
+          </div>
+        </header>
+
+        <div class="tabs" role="tablist">
+          <button type="button" class="tab is-active" data-settings-tab="account"><span class="ico" data-icon="shield"></span><span>Account &amp; Security</span></button>
+          <button type="button" class="tab" data-settings-tab="cloudflare"><span class="ico" data-icon="globe"></span><span>Cloudflare Tunnel</span></button>
+          <button type="button" class="tab" data-settings-tab="agent-support"><span class="ico" data-icon="plug"></span><span>Agent Support Bot</span></button>
+          <button type="button" class="tab" data-settings-tab="instance"><span class="ico" data-icon="cpu"></span><span>Instance &amp; Runtime</span></button>
+        </div>
+
+        <!-- SETTINGS TAB 1: ACCOUNT, PASSWORD, MFA & ACTIVE SESSIONS -->
+        <div id="settings-tab-account" class="tab-panel">
+          <div class="panel-grid">
+            <article class="card">
+              <div class="card-head">
+                <h2>Operator Account</h2>
+              </div>
+              <form id="account-form" class="form-stack">
+                <label class="field">
+                  <span>Display name</span>
+                  <input name="display_name" required>
+                </label>
+                <div class="form-actions">
+                  <button type="submit" class="btn btn-primary">Save Profile</button>
+                </div>
+              </form>
+
+              <hr class="divider">
+
+              <div class="card-head">
+                <h3>Change Password</h3>
+                <p class="muted xs">Minimum 12 characters. Sessions on other devices are revoked automatically.</p>
+              </div>
+              <form id="password-form" class="form-stack" autocomplete="off">
+                <label class="field">
+                  <span>Current password</span>
+                  <input name="current_password" type="password" required>
+                </label>
+                <label class="field">
+                  <span>New password</span>
+                  <input name="new_password" type="password" required minlength="12">
+                </label>
+                <div class="form-actions">
+                  <button type="submit" class="btn btn-secondary">Update Password</button>
+                </div>
+              </form>
+            </article>
+
+            <div class="stack-col">
+              <article class="card">
+                <div class="card-head-row">
+                  <div>
+                    <h2>Two-Factor Authentication (TOTP MFA)</h2>
+                    <p id="mfa-status-desc" class="muted xs">Protect dashboard sign-in with an RFC 6238 authenticator app.</p>
+                  </div>
+                  <span id="mfa-status-badge" class="badge">Disabled</span>
+                </div>
+
+                <div id="mfa-disabled-actions" class="form-actions">
+                  <button id="mfa-enroll-btn" type="button" class="btn btn-primary">Enable TOTP MFA</button>
+                </div>
+
+                <div id="mfa-enroll-box" class="form-stack" hidden>
+                  <p class="muted xs">Add this secret or URI to your authenticator app, then verify with a 6-digit code.</p>
+                  <label class="field">
+                    <span>Secret (Base32)</span>
+                    <input id="mfa-secret-out" readonly>
+                  </label>
+                  <label class="field">
+                    <span>otpauth URI</span>
+                    <input id="mfa-uri-out" readonly>
+                  </label>
+                  <form id="mfa-confirm-form" class="form-stack" autocomplete="off">
+                    <label class="field">
+                      <span>Verification code (6 digits)</span>
+                      <input name="code" required inputmode="numeric" autocomplete="one-time-code" placeholder="123456">
+                    </label>
+                    <div class="form-actions">
+                      <button type="submit" class="btn btn-primary">Verify &amp; Activate MFA</button>
+                    </div>
+                  </form>
+                </div>
+
+                <div id="mfa-recovery-box" class="form-stack" hidden>
+                  <p class="muted xs">Save these one-time recovery codes now. They will not be shown again.</p>
+                  <pre id="mfa-recovery-list" class="code-box"></pre>
+                </div>
+
+                <form id="mfa-disable-form" class="form-stack" autocomplete="off" hidden>
+                  <label class="field">
+                    <span>Current password</span>
+                    <input name="current_password" type="password" required>
+                  </label>
+                  <label class="field">
+                    <span>Authenticator code (or recovery code)</span>
+                    <input name="otp" required autocomplete="one-time-code" placeholder="123456 or XXXX-XXXX">
+                  </label>
+                  <div class="form-actions">
+                    <button type="submit" class="btn btn-danger-soft">Disable MFA</button>
+                  </div>
+                </form>
+              </article>
+
+              <article class="card">
+                <div class="card-head-row">
+                  <div>
+                    <h2>Active Sessions</h2>
+                    <p class="muted xs">Browser sessions that are currently authenticated.</p>
+                  </div>
+                  <button id="logout-all" type="button" class="btn btn-danger-soft btn-sm">Logout All</button>
+                </div>
+                <ul id="session-list" class="item-list"></ul>
+              </article>
+            </div>
+          </div>
+        </div>
+
+        <!-- SETTINGS TAB 2: CLOUDFLARE TUNNEL GLOBAL CREDENTIALS -->
+        <div id="settings-tab-cloudflare" class="tab-panel" hidden>
+          <div class="panel-grid">
+            <article class="card">
+              <div class="card-head-row">
+                <div>
+                  <h2>Cloudflare Tunnel Global Credentials</h2>
+                  <p class="muted xs">Configure the shared Cloudflare API Token, Account ID, and Tunnel ID used by all workspaces and proxies.</p>
+                </div>
+                <span id="global-cf-token-badge" class="badge badge-slate">Token not set</span>
+              </div>
+              <form id="global-cf-form" class="form-stack" autocomplete="off">
+                <div class="field">
+                  <div class="btn-row-between">
+                    <span>Cloudflare API Token</span>
+                  </div>
+                  <div class="input-action">
+                    <input name="api_token" type="password" autocomplete="off" placeholder="Paste scoped Cloudflare API Token">
+                    <button id="global-cf-btn-clear-token" type="button" class="btn btn-danger-soft" hidden>Clear Token</button>
+                  </div>
+                  <span class="muted xs">Use a custom least-privilege API Token (see scope guide on the right). Tokens are validated before saving and stored AEAD-encrypted.</span>
+                </div>
+
+                <div class="form-row">
+                  <label class="field">
+                    <span>Account ID</span>
+                    <input name="account_id" placeholder="Cloudflare Account ID">
+                  </label>
+                  <label class="field">
+                    <span>Tunnel ID</span>
+                    <input name="tunnel_id" placeholder="Cloudflare Tunnel UUID">
+                  </label>
+                </div>
+
+                <div class="form-actions">
+                  <button type="submit" class="btn btn-primary">Save Cloudflare Settings</button>
+                  <button id="global-cf-btn-verify" type="button" class="btn btn-secondary">Re-verify Token &amp; Tunnel</button>
+                </div>
+                <p id="global-cf-msg" class="cf-remote-msg xs" role="status" aria-live="polite" hidden></p>
+              </form>
+
+              <hr class="divider">
+
+              <div class="probe-box">
+                <div class="probe-head">
+                  <strong class="xs">Token &amp; Tunnel Diagnostics</strong>
+                  <span id="global-cf-verify-badge" class="badge badge-slate">Unchecked</span>
+                </div>
+                <div class="probe-rows">
+                  <div class="probe-row">
+                    <span class="muted">Token Active</span>
+                    <span id="global-cf-chk-active" class="badge badge-slate">-</span>
+                  </div>
+                  <div class="probe-row">
+                    <span class="muted">Least-Privilege Scope</span>
+                    <span id="global-cf-chk-priv" class="badge badge-slate">-</span>
+                  </div>
+                  <div class="probe-row">
+                    <span class="muted">Tunnel Config Access</span>
+                    <span id="global-cf-chk-tunnel" class="badge badge-slate">-</span>
+                  </div>
+                </div>
+                <p id="global-cf-verify-reason" class="cf-remote-msg xs"></p>
+              </div>
+
+              <div class="form-stack">
+                <div class="card-head">
+                  <h3>Sync Status Across Workspaces &amp; Proxies</h3>
+                  <p class="muted xs">Latest Cloudflare ingress &amp; DNS sync result for each configured service.</p>
+                </div>
+                <ul id="global-cf-sync-list" class="item-list"></ul>
+              </div>
+            </article>
+
+            <article class="card">
+              <div class="card-head">
+                <h2>API Token Scope Policy</h2>
+                <p class="muted xs">Create a Custom Token in Cloudflare Dashboard (My Profile &rarr; API Tokens) using the permissions below.</p>
+              </div>
+
+              <div class="probe-box">
+                <div class="probe-head">
+                  <strong>Allowed (Required Permissions)</strong>
+                  <span class="badge badge-emerald">Allowed</span>
+                </div>
+                <ul class="scope-note-list">
+                  <li><strong>Cloudflare One / Zero Trust</strong> &rarr; <code>Cloudflare Tunnel</code> / <code>Cloudflare One Connector: cloudflared</code> &rarr; <strong>Edit</strong></li>
+                  <li><strong>DNS &amp; Zones</strong> &rarr; <code>Zone</code> &rarr; <strong>Read</strong></li>
+                  <li><strong>DNS &amp; Zones</strong> &rarr; <code>DNS</code> &rarr; <strong>Edit</strong></li>
+                </ul>
+              </div>
+
+              <div class="probe-box">
+                <div class="probe-head">
+                  <strong>Restricted (Rejected &amp; Never Stored)</strong>
+                  <span class="badge badge-rose">Restricted</span>
+                </div>
+                <ul class="scope-note-list">
+                  <li><code>User</code> &rarr; <code>API Tokens</code> (Read / Edit)</li>
+                  <li><code>Account</code> &rarr; <code>Members / IAM</code> (Read / Edit)</li>
+                  <li><code>Account</code> &rarr; <code>Workers Scripts</code> (Read / Edit)</li>
+                  <li>Global API Key (<code>X-Auth-Key</code>) or super-admin tokens</li>
+                </ul>
+              </div>
+
+              <div class="probe-box">
+                <div class="probe-head">
+                  <strong>Not Recommended (Semi-Allowed / Broad)</strong>
+                  <span class="badge badge-amber">Not Recommended</span>
+                </div>
+                <ul class="scope-note-list">
+                  <li>Granting <strong>All zones</strong> instead of <em>Include &rarr; Specific zone</em></li>
+                  <li>Extra unrelated permissions (e.g. <code>SSL/TLS</code>, <code>Cache Purge</code>, <code>Firewall</code>, <code>R2</code>)</li>
+                  <li>Tokens with no expiration date (TTL)</li>
+                </ul>
+              </div>
+            </article>
+          </div>
+        </div>
+
+        <!-- SETTINGS TAB 3: AGENT SUPPORT BOT (GITHUB APP) -->
+        <div id="settings-tab-agent-support" class="tab-panel" hidden>
+          <div class="panel-grid">
+            <article class="card">
+              <div class="card-head-row">
+                <div>
+                  <h2>Agent Support Bot (GitHub App)</h2>
+                  <p class="muted xs">Allow connected MCP agents to open GitHub issues under your bot identity (<code>&lt;app-slug&gt;[bot]</code>) via <code>agent_support.create_issue</code> without using personal tokens.</p>
+                </div>
+                <span id="agent-support-key-badge" class="badge badge-slate">Key not set</span>
+              </div>
+
+              <form id="agent-support-form" class="form-stack" autocomplete="off">
+                <label class="check-field">
+                  <input type="checkbox" name="enabled">
+                  <span>Enable <code>agent_support.create_issue</code> MCP tool</span>
+                </label>
+
+                <div class="form-row">
+                  <label class="field">
+                    <span>App ID</span>
+                    <input name="app_id" placeholder="e.g. 123456" autocomplete="off" spellcheck="false">
+                  </label>
+                  <label class="field">
+                    <span>Installation ID</span>
+                    <input name="installation_id" inputmode="numeric" placeholder="e.g. 98765432" autocomplete="off" spellcheck="false">
+                  </label>
+                </div>
+
+                <div class="field">
+                  <div class="btn-row-between">
+                    <span>Private Key (.pem)</span>
+                    <span id="agent-support-key-masked" class="muted xs mono"></span>
+                  </div>
+                  <textarea name="private_key" class="mono" rows="4" spellcheck="false" autocomplete="off" placeholder="-----BEGIN PRIVATE KEY-----&#10;...&#10;-----END PRIVATE KEY-----"></textarea>
+                  <div class="form-actions">
+                    <button id="agent-support-btn-clear-key" type="button" class="btn btn-danger-soft btn-sm" hidden>Clear Stored Key</button>
+                    <span class="muted xs">Write-only RSA private key encrypted at rest (XChaCha20-Poly1305) and never returned in plaintext. Leave blank to keep the existing key.</span>
+                  </div>
+                </div>
+
+                <label class="field">
+                  <span>Allowed Repositories (<code>owner/repo</code>)</span>
+                  <textarea name="allowed_repos" class="mono" rows="3" spellcheck="false" autocomplete="off" placeholder="five-zombie/mcp-stio"></textarea>
+                  <span class="muted xs">One <code>owner/repo</code> per line (or comma-separated). Issues targeting repositories outside this allowlist are strictly rejected.</span>
+                </label>
+
+                <label class="field">
+                  <span>Default Labels</span>
+                  <input name="default_labels" placeholder="agent-support, triage" autocomplete="off" spellcheck="false">
+                  <span class="muted xs">Comma-separated labels automatically merged with per-call <code>labels</code> (max 20 total).</span>
+                </label>
+
+                <div class="form-actions">
+                  <button type="submit" class="btn btn-primary">Save Agent Support</button>
+                  <button id="agent-support-btn-test" type="button" class="btn btn-secondary">Test Connection</button>
+                </div>
+                <p id="agent-support-msg" class="cf-remote-msg xs" role="status" aria-live="polite" hidden></p>
+              </form>
+
+              <hr class="divider">
+
+              <div class="probe-box">
+                <div class="probe-head">
+                  <strong class="xs">GitHub App Connection Diagnostics</strong>
+                  <span id="agent-support-test-badge" class="badge badge-slate">Untested</span>
+                </div>
+                <div class="probe-rows">
+                  <div class="probe-row">
+                    <span class="muted">Bot Identity</span>
+                    <span id="agent-support-chk-bot" class="badge badge-slate">-</span>
+                  </div>
+                  <div class="probe-row">
+                    <span class="muted">Installation Account</span>
+                    <span id="agent-support-chk-account" class="badge badge-slate">-</span>
+                  </div>
+                  <div class="probe-row">
+                    <span class="muted">Repository Selection &amp; Permissions</span>
+                    <span id="agent-support-chk-perms" class="badge badge-slate">-</span>
+                  </div>
+                  <div class="probe-row">
+                    <span class="muted">Installation Token Expiry</span>
+                    <span id="agent-support-chk-expiry" class="badge badge-slate">-</span>
+                  </div>
+                </div>
+                <p id="agent-support-test-reason" class="cf-remote-msg xs"></p>
+              </div>
+            </article>
+
+            <article class="card">
+              <div class="card-head">
+                <h2>GitHub App Setup &amp; Guardrails</h2>
+                <p class="muted xs">Configure a dedicated least-privilege GitHub App installation for automated agent issue reporting.</p>
+              </div>
+
+              <div class="probe-box">
+                <div class="probe-head">
+                  <strong>Quick Setup Checklist</strong>
+                  <span class="badge badge-emerald">Least-Privilege</span>
+                </div>
+                <ol class="scope-note-list">
+                  <li>Open GitHub <strong>Settings &rarr; Developer settings &rarr; GitHub Apps &rarr; New GitHub App</strong>.</li>
+                  <li>Set <strong>Repository permissions</strong> to <code>Issues: Read &amp; write</code> (<code>Metadata: Read-only</code> is included automatically); disable webhooks if unused.</li>
+                  <li>Generate and download a <strong>Private key (.pem)</strong> and note the numeric <strong>App ID</strong>.</li>
+                  <li>Click <strong>Install App</strong> on your target organization/repositories and copy the <strong>Installation ID</strong> from the URL (<code>/installations/&lt;id&gt;</code>).</li>
+                  <li>Enter credentials on the left, list allowed <code>owner/repo</code> slugs, save, and click <strong>Test Connection</strong>.</li>
+                </ol>
+              </div>
+
+              <div class="probe-box">
+                <div class="probe-head">
+                  <strong>Security &amp; Attribution Boundaries</strong>
+                  <span class="badge badge-indigo">Enforced</span>
+                </div>
+                <ul class="scope-note-list">
+                  <li><strong>Scope Gate:</strong> Callers must hold the <code>gh:write</code> MCP token or OAuth scope.</li>
+                  <li><strong>Allowlist Lock:</strong> Both explicit <code>repo</code> arguments and inferred <code>git remote get-url origin</code> slugs must match <code>Allowed Repositories</code>.</li>
+                  <li><strong>Rate &amp; Size Limits:</strong> Capped at 10 issues per 5 minutes per workspace; 32 KiB max body; single-line control-character checks on title/agent fields.</li>
+                  <li><strong>Auto-Attribution:</strong> Appends <code>Agent Name</code>, <code>Agent Model</code>, <code>Workspace</code>, and UTC timestamp to each issue and records secret-free audit logs.</li>
+                </ul>
+              </div>
+
+              <div class="form-actions">
+                <button id="agent-support-btn-open-docs" type="button" class="btn btn-secondary btn-sm">Read Agent Support Guide &rarr;</button>
+              </div>
+            </article>
+          </div>
+        </div>
+
+        <!-- SETTINGS TAB 4: INSTANCE & RUNTIME INFO -->
+        <div id="settings-tab-instance" class="tab-panel" hidden>
+          <article class="card">
+            <div class="card-head">
+              <h2>Instance Info</h2>
+              <p class="muted xs">Global runtime configuration (read-only).</p>
+            </div>
+            <dl id="settings" class="kv-list"></dl>
+          </article>
+        </div>
+      </section>
+

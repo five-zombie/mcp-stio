@@ -1,0 +1,727 @@
+      <!-- =================== PAGE: PROXY INSTANCE DETAIL =============== -->
+      <section id="page-proxy-detail" class="page" hidden>
+        <div class="breadcrumb-row">
+          <button id="btn-back-proxy" type="button" class="btn btn-ghost btn-sm">
+            <span class="ico" data-icon="arrow-left"></span>
+            <span>MCP Proxy</span>
+          </button>
+          <span class="muted xs">/</span>
+          <span id="px-crumb-name" class="xs"></span>
+          <div class="breadcrumb-right">
+            <a id="px-open-new-tab" class="btn btn-ghost btn-sm" target="_blank" rel="noopener">
+              <span class="ico" data-icon="external"></span>
+              <span>New Tab</span>
+            </a>
+          </div>
+        </div>
+
+        <header class="ws-hero">
+          <div class="ws-hero-info">
+            <div class="ws-hero-title-row">
+              <span id="px-detail-dot" class="dot dot-idle"></span>
+              <h1 id="px-detail-title">Proxy</h1>
+              <span id="px-detail-status-badge" class="badge badge-slate">stopped</span>
+            </div>
+            <div class="ws-hero-meta">
+              <button id="px-copy-id" type="button" class="meta-chip" title="Copy Proxy ID">
+                <span class="muted">ID:</span>
+                <code id="px-detail-id">-</code>
+                <span class="ico" data-icon="copy"></span>
+              </button>
+              <span class="meta-item"><span class="ico" data-icon="terminal"></span><code id="px-detail-endpoint">-</code></span>
+              <span class="meta-item"><span class="ico" data-icon="plug"></span><code id="px-detail-target">(target not set)</code></span>
+              <span id="px-detail-pub-wrap" class="meta-item" hidden><span class="ico" data-icon="globe"></span><code id="px-detail-pub"></code></span>
+            </div>
+          </div>
+          <div class="ws-hero-actions">
+            <button id="px-btn-connect-client" type="button" class="btn btn-secondary">
+              <span class="ico" data-icon="plug"></span>
+              <span>Connect Client</span>
+            </button>
+            <button id="px-btn-start" type="button" class="btn btn-emerald">
+              <span class="ico" data-icon="play"></span>
+              <span>Listen</span>
+            </button>
+            <button id="px-btn-restart" type="button" class="btn btn-secondary">
+              <span class="ico" data-icon="refresh"></span>
+              <span>Restart</span>
+            </button>
+            <button id="px-btn-stop" type="button" class="btn btn-danger-soft">
+              <span class="ico" data-icon="stop"></span>
+              <span>Stop</span>
+            </button>
+          </div>
+        </header>
+
+        <div class="tabs" role="tablist">
+          <button type="button" class="tab is-active" data-proxy-tab="listener"><span class="ico" data-icon="sliders"></span><span>Proxy &amp; Target</span></button>
+          <button type="button" class="tab" data-proxy-tab="network"><span class="ico" data-icon="globe"></span><span>Tunnel &amp; CORS</span></button>
+          <button type="button" class="tab" data-proxy-tab="auth"><span class="ico" data-icon="key"></span><span>Security &amp; Headers</span></button>
+          <button type="button" class="tab tab-danger" data-proxy-tab="logs"><span class="ico" data-icon="terminal"></span><span>Logs &amp; Danger</span></button>
+        </div>
+
+        <!-- PROXY TAB 1: PROXY LISTENER & UPSTREAM TARGET -->
+        <div id="px-tab-listener" class="tab-panel">
+          <div class="panel-grid panel-grid-stretch">
+            <article class="card">
+              <div class="card-head">
+                <h2>Listener</h2>
+                <p class="muted xs">Local address and port where clients connect to this proxy.</p>
+              </div>
+              <form id="px-listener-form" class="form-stack">
+                <div class="form-row">
+                  <label class="field">
+                    <span>Proxy Name</span>
+                    <input name="title" required>
+                  </label>
+                  <label class="field">
+                    <span>Description (optional)</span>
+                    <input name="description" placeholder="Short note">
+                  </label>
+                </div>
+                <div class="form-row-3">
+                  <label class="field">
+                    <span>Bind Host</span>
+                    <input name="host" required placeholder="127.0.0.1">
+                  </label>
+                  <label class="field">
+                    <span>Port (blank = auto)</span>
+                    <div class="input-action">
+                      <input name="preferred_port" type="number" min="1024" max="65535" placeholder="auto">
+                      <button id="px-btn-reset-port" type="button" class="btn btn-secondary">Reset</button>
+                    </div>
+                  </label>
+                  <div class="field">
+                    <span>Local Endpoint</span>
+                    <code id="px-listener-endpoint-box" class="endpoint-pill">-</code>
+                  </div>
+                </div>
+                <div class="checkbox-grid">
+                  <label class="checkbox-row">
+                    <input type="checkbox" name="auto_start">
+                    <span>Auto-start on boot</span>
+                  </label>
+                  <label class="checkbox-row">
+                    <input type="checkbox" name="enabled">
+                    <span>Enabled</span>
+                  </label>
+                </div>
+                <div class="form-actions">
+                  <button type="submit" class="btn btn-primary">Save Listener</button>
+                </div>
+              </form>
+            </article>
+
+            <article class="card">
+              <div class="card-head">
+                <h2>Upstream Target</h2>
+                <p class="muted xs">Enter <code>host:port</code> (e.g. <code>127.0.0.1:8000</code>). Client paths like <code>/mcp</code> or <code>/sse</code> flow through automatically without rewriting.</p>
+              </div>
+              <form id="px-target-form" class="form-stack">
+                <div class="form-row">
+                  <label class="field">
+                    <span>Target Address (<code>host:port</code> or URL)</span>
+                    <input name="target_url" placeholder="127.0.0.1:8000" autocomplete="off" spellcheck="false">
+                  </label>
+                  <label class="field">
+                    <span>Timeout (ms)</span>
+                    <input name="timeout_ms" type="number" min="1000" max="300000" value="30000">
+                  </label>
+                </div>
+                <div class="form-row">
+                  <label class="field">
+                    <span>MCP Mode</span>
+                    <select name="mcp_mode">
+                      <option value="transparent">Transparent (Forward Only — Default)</option>
+                      <option value="coordinated">Coordinated MCP (Drive + Agent Support)</option>
+                    </select>
+                  </label>
+                </div>
+                <p id="px-mcp-mode-hint" class="muted xs">Forward Only: passes all HTTP/SSE and JSON-RPC traffic directly to the upstream target without MCP inspection.</p>
+                <div class="checkbox-grid">
+                  <label class="checkbox-row">
+                    <input type="checkbox" name="allow_localhost_target" checked>
+                    <span>Allow localhost / private target</span>
+                  </label>
+                </div>
+                <div class="form-actions">
+                  <button type="submit" class="btn btn-primary">Save Target</button>
+                  <button id="px-btn-test-target" type="button" class="btn btn-secondary">
+                    <span class="ico" data-icon="activity"></span>
+                    <span>Test Target</span>
+                  </button>
+                </div>
+              </form>
+              <div id="px-test-path-wrap" class="form-row" hidden>
+                <label class="field">
+                  <span>Target Path (default <code>/mcp</code> failed — type actual path to test)</span>
+                  <input id="px-test-path-input" name="test_path" placeholder="/sse or /api/mcp" autocomplete="off" spellcheck="false">
+                </label>
+                <div class="form-actions">
+                  <button id="px-btn-retest-path" type="button" class="btn btn-secondary">
+                    <span class="ico" data-icon="refresh"></span>
+                    <span>Test Path</span>
+                  </button>
+                </div>
+              </div>
+              <p id="px-test-result" class="muted xs"></p>
+            </article>
+          </div>
+        </div>
+
+        <!-- PROXY TAB 2: HOSTNAME, TUNNEL & CORS -->
+        <div id="px-tab-network" class="tab-panel" hidden>
+          <article id="px-cf-remote-card" class="card" hidden>
+            <div class="card-head-row">
+              <div>
+                <h2>Cloudflare Remote Tunnel API (Domain, Localhost &amp; Timeouts)</h2>
+                <p id="px-cf-sync-summary" class="muted xs">Push public domain DNS CNAME, localhost listener port, TTL, and originRequest timeouts directly via Cloudflare API v4.</p>
+              </div>
+              <span id="px-cf-sync-badge" class="badge badge-slate">Not synced</span>
+            </div>
+            <form id="px-cf-remote-form" class="form-stack" autocomplete="off">
+              <div class="probe-box">
+                <div class="probe-head">
+                  <span class="muted xs">Global Cloudflare Credentials (shared across workspaces &amp; proxies)</span>
+                  <div class="btn-row">
+                    <span id="px-cf-global-token-badge" class="badge badge-slate">Token not set</span>
+                    <button id="px-cf-btn-open-global" type="button" class="btn btn-secondary btn-sm">Global Settings</button>
+                  </div>
+                </div>
+                <div class="probe-rows">
+                  <div class="probe-row">
+                    <span class="muted">Account ID</span>
+                    <code id="px-cf-global-account">-</code>
+                  </div>
+                  <div class="probe-row">
+                    <span class="muted">Tunnel ID</span>
+                    <code id="px-cf-global-tunnel">-</code>
+                  </div>
+                  <div class="probe-row">
+                    <span class="muted">DNS Record Type</span>
+                    <span class="badge badge-slate">CNAME (locked)</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="cf-host-row">
+                <label class="field">
+                  <span>Subdomain</span>
+                  <input name="subdomain" placeholder="mcp" autocomplete="off" spellcheck="false" maxlength="63">
+                </label>
+                <span class="cf-host-dot" aria-hidden="true">.</span>
+                <label class="field">
+                  <span>Domain</span>
+                  <select name="zone_id">
+                    <option value="">Load domains first</option>
+                  </select>
+                </label>
+                <button id="px-cf-btn-load-zones" type="button" class="btn btn-secondary">Load Domains</button>
+              </div>
+              <p class="muted xs">Single label only. Root (@), wildcards, dots, and reserved names (www, mail, smtp, ns1, ...) are blocked. Hostnames already used by external projects outside MCP Studio are marked <strong>External</strong> and rejected on selection.</p>
+              <p id="px-cf-external-warn" class="cf-remote-msg is-error xs" role="alert" hidden></p>
+              <div id="px-cf-routes-box" class="probe-box" hidden>
+                <div class="probe-head">
+                  <strong class="xs">Existing Tunnel &amp; Zone Hostnames</strong>
+                  <div class="btn-row">
+                    <select id="px-cf-routes-filter" class="select-sm" aria-label="Filter routes">
+                      <option value="all">All routes</option>
+                      <option value="managed">Managed only</option>
+                    </select>
+                    <span id="px-cf-routes-count" class="badge badge-slate">0</span>
+                  </div>
+                </div>
+                <ul id="px-cf-routes-list" class="item-list cf-routes-scroll"></ul>
+              </div>
+
+              <div class="form-row-3">
+                <label class="field">
+                  <span>Local Origin Scheme</span>
+                  <select name="origin_scheme">
+                    <option value="http">http</option>
+                    <option value="https">https</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Local Origin Host (loopback only)</span>
+                  <select name="origin_host">
+                    <option value="127.0.0.1">127.0.0.1</option>
+                    <option value="localhost">localhost</option>
+                    <option value="::1">::1</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Port Override (optional)</span>
+                  <input name="origin_port_override" type="number" min="1" max="65535" placeholder="Auto (active listener port)">
+                </label>
+              </div>
+
+              <div class="probe-box">
+                <div class="probe-rows">
+                  <div class="probe-row">
+                    <span class="muted">Effective Local Origin</span>
+                    <code id="px-cf-effective-origin">-</code>
+                  </div>
+                  <div class="probe-row">
+                    <span class="muted">Target Public Hostname</span>
+                    <code id="px-cf-effective-hostname">-</code>
+                  </div>
+                </div>
+              </div>
+
+              <div class="checkbox-grid">
+                <label class="checkbox-row">
+                  <input type="checkbox" name="auto_sync_port" checked>
+                  <span>Auto-sync active listener port to Cloudflare on Start / Restart / Fallback</span>
+                </label>
+                <label class="checkbox-row">
+                  <input type="checkbox" name="manage_dns" checked>
+                  <span>Auto-create / update Cloudflare DNS CNAME (&lt;tunnel_id&gt;.cfargotunnel.com)</span>
+                </label>
+              </div>
+
+              <div id="px-cf-dns-fields" class="probe-box">
+                <div class="probe-rows">
+                  <div class="probe-row">
+                    <span class="muted">DNS Proxy Mode</span>
+                    <span class="badge badge-emerald">Proxied (Orange Cloud)</span>
+                  </div>
+                  <div class="probe-row">
+                    <span class="muted">DNS TTL</span>
+                    <code>1 (Automatic)</code>
+                  </div>
+                </div>
+              </div>
+
+              <details class="advanced-fold">
+                <summary>Origin Timeouts &amp; Keep-Alive (connectTimeout, tlsTimeout, keepAliveTimeout)</summary>
+                <div class="form-stack">
+                  <div class="form-row-3">
+                    <label class="field">
+                      <span>Connect Timeout (sec)</span>
+                      <input name="connect_timeout_secs" type="number" min="1" max="300" value="30">
+                    </label>
+                    <label class="field">
+                      <span>TLS Handshake Timeout (sec)</span>
+                      <input name="tls_timeout_secs" type="number" min="1" max="300" value="10">
+                    </label>
+                    <label class="field">
+                      <span>TCP Keep-Alive Interval (sec)</span>
+                      <input name="tcp_keep_alive_secs" type="number" min="5" max="600" value="30">
+                    </label>
+                  </div>
+                  <div class="form-row-3">
+                    <label class="field">
+                      <span>Keep-Alive Idle Timeout (sec)</span>
+                      <input name="keep_alive_timeout_secs" type="number" min="5" max="3600" value="90">
+                    </label>
+                    <label class="field">
+                      <span>Max Keep-Alive Connections</span>
+                      <input name="keep_alive_connections" type="number" min="1" max="1000" value="100">
+                    </label>
+                    <label class="field">
+                      <span>HTTP Host Header (optional)</span>
+                      <input name="http_host_header" placeholder="Optional Host header">
+                    </label>
+                  </div>
+                  <div class="checkbox-grid">
+                    <label class="checkbox-row">
+                      <input type="checkbox" name="no_tls_verify">
+                      <span>Skip local TLS certificate verification (noTLSVerify)</span>
+                    </label>
+                    <label class="checkbox-row">
+                      <input type="checkbox" name="no_happy_eyeballs">
+                      <span>Disable IPv4/IPv6 Happy Eyeballs (noHappyEyeballs)</span>
+                    </label>
+                  </div>
+                </div>
+              </details>
+
+              <div class="form-actions">
+                <button type="submit" class="btn btn-secondary">Save Remote Settings</button>
+                <button id="px-cf-btn-sync" type="button" class="btn btn-primary">Sync to Cloudflare Now</button>
+              </div>
+              <p id="px-cf-msg" class="cf-remote-msg xs" role="status" aria-live="polite" hidden></p>
+            </form>
+          </article>
+
+          <div class="panel-grid panel-grid-stretch">
+            <article class="card">
+              <div class="card-head">
+                <h2>Hostname &amp; Tunnel</h2>
+                <p class="muted xs">Expose this proxy publicly via Cloudflare Tunnel or Custom Routing (Nginx/Caddy).</p>
+              </div>
+              <div id="px-tunnel-guard-warn" class="modal-warn-box" hidden>
+                Public tunnel with <strong>passthrough</strong> access requires confirming that the upstream server handles its own authentication, or enable OAuth / Bearer Token in <strong>Security &amp; Headers</strong>.
+              </div>
+              <form id="px-tunnel-form" class="form-stack">
+                <div class="form-row">
+                  <label class="field">
+                    <span>Tunnel Provider</span>
+                    <select name="provider">
+                      <option value="none">None (Local only)</option>
+                      <option value="cloudflare">Cloudflare Tunnel</option>
+                      <option value="external">Custom Routing (Nginx / Caddy)</option>
+                    </select>
+                  </label>
+                  <label id="px-tunnel-hostname-field" class="field" hidden>
+                    <span>Public Hostname</span>
+                    <input name="hostname" placeholder="proxy.example.com">
+                  </label>
+                </div>
+
+                <div id="px-cf-probe-box" class="probe-box" hidden>
+                  <div class="probe-head">
+                    <strong class="xs">Local cloudflared Detection</strong>
+                    <button id="px-btn-probe-cf" type="button" class="btn btn-ghost btn-sm">
+                      <span class="ico" data-icon="refresh"></span>
+                      <span>Recheck</span>
+                    </button>
+                  </div>
+                  <div class="probe-rows">
+                    <div class="probe-row">
+                      <span class="muted">Binary cloudflared</span>
+                      <span id="px-cf-probe-bin" class="badge badge-slate">Checking...</span>
+                    </div>
+                    <div class="probe-row">
+                      <span class="muted">Process &amp; Listener</span>
+                      <span id="px-cf-probe-proc" class="badge badge-slate">Checking...</span>
+                    </div>
+                    <div class="probe-row">
+                      <span class="muted">Startup Supervision (On Boot)</span>
+                      <span id="px-cf-probe-svc" class="badge badge-slate">Checking...</span>
+                    </div>
+                    <div class="probe-row">
+                      <span class="muted">DNS Resolution</span>
+                      <span id="px-cf-probe-dns" class="badge badge-slate">Not checked yet</span>
+                    </div>
+                    <div class="probe-row">
+                      <span class="muted">Healthcheck (<code>/health</code>)</span>
+                      <span id="px-cf-probe-health" class="badge badge-slate">Not checked yet</span>
+                    </div>
+                  </div>
+                  <p id="px-cf-probe-note" class="muted xs"></p>
+                  <p id="px-cf-health-note" class="muted xs"></p>
+                </div>
+
+                <div id="px-custom-routing-box" class="probe-box" hidden>
+                  <div class="probe-head">
+                    <strong class="xs">External Routing / Custom Reverse Proxy</strong>
+                    <button id="px-btn-probe-custom" type="button" class="btn btn-ghost btn-sm">
+                      <span class="ico" data-icon="refresh"></span>
+                      <span>Check DNS &amp; Health</span>
+                    </button>
+                  </div>
+                  <div class="probe-rows">
+                    <div class="probe-row">
+                      <span class="muted">Local Origin Target</span>
+                      <code id="px-custom-origin-target">-</code>
+                    </div>
+                    <div class="probe-row">
+                      <span class="muted">DNS Resolution</span>
+                      <span id="px-custom-probe-dns" class="badge badge-slate">Not checked yet</span>
+                    </div>
+                    <div class="probe-row">
+                      <span class="muted">Healthcheck (<code>/health</code>)</span>
+                      <span id="px-custom-probe-health" class="badge badge-slate">Not checked yet</span>
+                    </div>
+                  </div>
+                  <p id="px-custom-probe-note" class="muted xs">Configure Nginx, Caddy, or Traefik to forward your public hostname to the local origin above. Routing is validated via DNS resolution &amp; healthcheck.</p>
+                </div>
+
+                <div id="px-tunnel-cf-credentials-wrap" class="form-stack" hidden>
+                  <div class="form-row">
+                    <label class="field">
+                      <span>Tunnel ID (optional)</span>
+                      <input name="tunnel_id" placeholder="Cloudflare tunnel UUID">
+                    </label>
+                    <label class="field">
+                      <span>Cloudflare Tunnel Token (AEAD encrypted)</span>
+                      <input name="tunnel_token" type="password" placeholder="Leave blank to keep existing" autocomplete="off">
+                    </label>
+                  </div>
+                  <div class="checkbox-grid">
+                    <label class="checkbox-row">
+                      <input type="checkbox" name="clear_tunnel_token">
+                      <span>Clear stored tunnel token</span>
+                    </label>
+                  </div>
+                </div>
+
+                <div id="px-tunnel-confirm-auth-wrap" class="checkbox-grid" hidden>
+                  <label class="checkbox-row">
+                    <input type="checkbox" name="confirm_target_handles_auth">
+                    <span>Upstream target handles its own auth (required for public passthrough)</span>
+                  </label>
+                </div>
+
+                <div class="form-actions">
+                  <button type="submit" class="btn btn-primary">Save Tunnel</button>
+                  <button id="px-btn-tunnel-start" type="button" class="btn btn-emerald" hidden>Start Tunnel</button>
+                  <button id="px-btn-tunnel-stop" type="button" class="btn btn-danger-soft" hidden>Stop Tunnel</button>
+                  <button id="px-btn-tunnel-verify" type="button" class="btn btn-secondary" hidden>Verify DNS &amp; Health</button>
+                </div>
+              </form>
+              <p id="px-tunnel-status-line" class="muted xs"></p>
+            </article>
+
+            <article class="card">
+              <div class="card-head">
+                <h2>CORS Policy</h2>
+                <p class="muted xs">Automatically allows the active public hostname in <code>auto</code> mode.</p>
+              </div>
+              <form id="px-cors-form" class="form-stack">
+                <label class="field">
+                  <span>CORS Mode</span>
+                  <select name="mode">
+                    <option value="auto">auto (allow active tunnel origin)</option>
+                    <option value="allow_all">allow_all (*)</option>
+                    <option value="allowlist">allowlist (explicit origins)</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Allowed Origins (one per line, for allowlist mode)</span>
+                  <textarea name="origins" rows="4" placeholder="One origin per line"></textarea>
+                </label>
+                <div class="form-actions">
+                  <button type="submit" class="btn btn-primary">Save CORS</button>
+                </div>
+              </form>
+            </article>
+          </div>
+        </div>
+
+        <!-- PROXY TAB 3: SECURITY & HEADERS -->
+        <div id="px-tab-auth" class="tab-panel" hidden>
+          <article class="card">
+            <div class="card-head">
+              <h2>Edge Security (Multi-Auth)</h2>
+              <p class="muted xs">Combine edge auth methods (e.g. <strong>Passthrough</strong> locally + <strong>OAuth 2.1</strong> or <strong>Bearer Token</strong> on public tunnel). Edge auth verifies the caller and strips the client <code>Authorization</code> header before forwarding — tool scopes remain strictly the upstream MCP server's job.</p>
+            </div>
+            <ul id="px-auth-methods-list" class="item-list"></ul>
+            <form id="px-auth-add-form" class="form-row-3">
+              <label class="field">
+                <span>Auth Method</span>
+                <select name="method">
+                  <option value="passthrough">passthrough (Forward client auth to upstream)</option>
+                  <option value="oauth">oauth (Built-in OAuth 2.1 + DCR / External OIDC)</option>
+                  <option value="bearer">bearer (Proxy API Tokens mcs_*)</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Applies To</span>
+                <select name="applies_to">
+                  <option value="all">All (Local + Public)</option>
+                  <option value="public_only">Public Only (Tunnel)</option>
+                  <option value="local_only">Local Only</option>
+                </select>
+              </label>
+              <div class="form-actions">
+                <button type="submit" class="btn btn-secondary">
+                  <span class="ico" data-icon="plus"></span>
+                  <span>Add Method</span>
+                </button>
+                <button id="px-btn-save-auth" type="button" class="btn btn-primary">Save Auth Policy</button>
+              </div>
+            </form>
+            <p id="px-auth-oauth-hint" class="muted xs" hidden>Configure a dedicated public hostname in <strong>Tunnel &amp; CORS</strong> before enabling <code>oauth</code>.</p>
+          </article>
+
+          <article id="px-sec-panel-oauth" class="card" hidden>
+            <div class="card-head-row">
+              <div>
+                <h2>OAuth 2.1 Edge Gatekeeper (Zero-Config)</h2>
+                <p class="muted xs">Automatically resolves from your proxy's Public Hostname with built-in OAuth 2.1 + Dynamic Client Registration (RFC 7591) for Gemini, Claude, and ChatGPT connectors. No MCP scopes are enforced.</p>
+              </div>
+              <span id="px-oauth-mode-badge" class="badge badge-emerald">Built-in OAuth 2.1</span>
+            </div>
+
+            <div id="px-oauth-missing-host-box" class="modal-warn-box" hidden>
+              <span>Public Hostname is not set yet. Set it once in <strong>Tunnel &amp; CORS</strong> and the OAuth Issuer &amp; Discovery URLs will auto-resolve immediately.</span>
+              <div class="btn-row mt-3">
+                <button id="px-btn-goto-tunnel" type="button" class="btn btn-secondary btn-sm">Set Public Hostname →</button>
+              </div>
+            </div>
+
+            <div id="px-oauth-resolved-box" class="probe-box">
+              <div class="probe-rows">
+                <div class="probe-row">
+                  <span class="muted">Resolved Issuer URL</span>
+                  <div class="d-flex items-center gap-2">
+                    <code id="px-oauth-resolved-issuer">-</code>
+                    <button id="px-btn-copy-oauth-issuer" type="button" class="btn btn-ghost btn-sm">Copy</button>
+                  </div>
+                </div>
+                <div class="probe-row">
+                  <span class="muted">Authorization Server Metadata</span>
+                  <code id="px-oauth-resolved-as">-</code>
+                </div>
+                <div class="probe-row">
+                  <span class="muted">Protected Resource Metadata</span>
+                  <code id="px-oauth-resolved-prm">-</code>
+                </div>
+              </div>
+            </div>
+
+            <details class="advanced-fold">
+              <summary>Advanced: External OIDC IdP / Custom Overrides (optional)</summary>
+              <form id="px-oauth-form" class="form-stack">
+                <div class="form-row">
+                  <label class="field">
+                    <span>Custom Issuer URL (blank = auto-resolved proxy hostname)</span>
+                    <input name="issuer" placeholder="Auto-resolved from Public Hostname" autocomplete="off" spellcheck="false">
+                  </label>
+                  <label class="field">
+                    <span>Static Client ID (optional, blank = RFC 7591 DCR)</span>
+                    <input name="client_id" placeholder="Dynamic Client Registration (DCR)" autocomplete="off" spellcheck="false">
+                  </label>
+                </div>
+                <div class="form-row">
+                  <label class="field">
+                    <span>Audience (optional)</span>
+                    <input name="audience" placeholder="auto (proxy origin)" autocomplete="off" spellcheck="false">
+                  </label>
+                  <label class="field">
+                    <span>Resource Override (optional)</span>
+                    <input name="resource" placeholder="auto (request path)" autocomplete="off" spellcheck="false">
+                  </label>
+                </div>
+                <div class="form-row">
+                  <label class="field">
+                    <span>Access Token Expiry (days, blank = 365 days)</span>
+                    <input name="access_token_ttl_days" type="number" min="1" max="3650" placeholder="365 (1 year default)">
+                  </label>
+                  <label class="field">
+                    <span>Coordinated Scopes (optional)</span>
+                    <input name="scopes" placeholder="gh:write, agent_support:write" autocomplete="off" spellcheck="false">
+                  </label>
+                </div>
+                <div class="btn-row">
+                  <button id="px-btn-save-oauth" type="submit" class="btn btn-primary">Save Custom Overrides</button>
+                  <button id="px-btn-delete-oauth" type="button" class="btn btn-danger-soft">Use Built-in Default</button>
+                </div>
+              </form>
+            </details>
+            <div class="form-stack">
+              <strong class="xs">Registered OAuth DCR Clients</strong>
+              <ul id="px-oauth-client-list" class="item-list"></ul>
+            </div>
+            <div class="form-stack">
+              <strong class="xs">Active OAuth Refresh Tokens</strong>
+              <ul id="px-oauth-rt-list" class="item-list"></ul>
+            </div>
+          </article>
+
+          <article id="px-sec-panel-bearer" class="card" hidden>
+            <div class="card-head">
+              <h2>Proxy Bearer Tokens (<code>mcs_*</code>)</h2>
+              <p class="muted xs">Clients send <code>Authorization: Bearer mcs_...</code> to the proxy; the proxy verifies it and strips it before forwarding to upstream.</p>
+            </div>
+            <pre id="px-token-once" class="code-box code-emerald" hidden></pre>
+            <ul id="px-tokens-list" class="item-list"></ul>
+            <form id="px-token-create-form" class="form-stack">
+              <div class="form-row">
+                <label class="field">
+                  <span>Expiry (days, blank = 365 days)</span>
+                  <input name="expires_in_days" type="number" min="1" max="3650" placeholder="365 (1 year)">
+                </label>
+                <div class="form-actions">
+                  <button type="submit" class="btn btn-primary">
+                    <span class="ico" data-icon="key"></span>
+                    <span>Generate Token</span>
+                  </button>
+                </div>
+              </div>
+              <div class="checkbox-grid">
+                <label id="px-token-scope-agent-support-wrap" class="checkbox-row">
+                  <input type="checkbox" name="grant_agent_support">
+                  <span>Allow <code>agent_support.create_issue</code> in Coordinated MCP mode (<code>gh:write</code>)</span>
+                </label>
+              </div>
+            </form>
+          </article>
+
+          <div class="panel-grid panel-grid-stretch">
+            <article class="card">
+              <div class="card-head">
+                <h2>Forwarded Headers (Plain)</h2>
+                <p class="muted xs">Injected into every request forwarded to the upstream target.</p>
+              </div>
+              <ul id="px-plain-headers-list" class="item-list"></ul>
+              <form id="px-plain-header-form" class="form-stack">
+                <div class="form-row">
+                  <label class="field">
+                    <span>Header Name</span>
+                    <input name="name" placeholder="X-Client-Name" required>
+                  </label>
+                  <label class="field">
+                    <span>Value</span>
+                    <input name="value" placeholder="mcp-studio" required>
+                  </label>
+                </div>
+                <div class="form-actions">
+                  <button type="submit" class="btn btn-secondary">Add / Update Header</button>
+                </div>
+              </form>
+            </article>
+
+            <article class="card">
+              <div class="card-head">
+                <h2>Encrypted Secret Headers (AEAD)</h2>
+                <p class="muted xs">Stored encrypted in SQLite; values are masked and never returned by the API.</p>
+              </div>
+              <ul id="px-secret-headers-list" class="item-list"></ul>
+              <form id="px-secret-header-form" class="form-stack">
+                <div class="form-row">
+                  <label class="field">
+                    <span>Secret Header Name</span>
+                    <input name="name" placeholder="Authorization or X-API-Key" required>
+                  </label>
+                  <label class="field">
+                    <span>Secret Value</span>
+                    <input name="value" type="password" placeholder="••••••••" autocomplete="off" required>
+                  </label>
+                </div>
+                <div class="form-actions">
+                  <button type="submit" class="btn btn-primary">Store Encrypted Header</button>
+                </div>
+              </form>
+            </article>
+          </div>
+        </div>
+
+        <!-- PROXY TAB 4: LOGS & DANGER -->
+        <div id="px-tab-logs" class="tab-panel" hidden>
+          <article class="card">
+            <div class="card-head">
+              <h2>Request Trace Inspector</h2>
+              <p class="muted xs">Recent HTTP requests forwarded through this proxy (sensitive headers are masked).</p>
+            </div>
+            <div class="form-actions">
+              <button id="px-btn-refresh-traces" type="button" class="btn btn-secondary">Refresh Traces</button>
+              <button id="px-btn-clear-traces" type="button" class="btn btn-ghost">Clear Traces</button>
+            </div>
+            <ul id="px-traces-list" class="item-list"></ul>
+          </article>
+
+          <article class="card card-danger">
+            <div class="card-head">
+              <h2>Danger Zone — Delete Proxy</h2>
+              <p class="muted xs">Stops listener and tunnel, clears traces, and permanently deletes this proxy and its AEAD secrets.</p>
+            </div>
+            <form id="px-delete-form" class="form-row">
+              <label class="field">
+                <span>Type proxy slug to confirm</span>
+                <input name="confirm_slug" placeholder="proxy-slug" autocomplete="off" required>
+              </label>
+              <div class="form-actions">
+                <button type="submit" class="btn btn-danger">
+                  <span class="ico" data-icon="trash"></span>
+                  <span>Delete Proxy</span>
+                </button>
+              </div>
+            </form>
+          </article>
+        </div>
+      </section>
+

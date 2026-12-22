@@ -1,0 +1,457 @@
+        <div id="tab-tickets" class="tab-panel" hidden>
+          <article class="card">
+            <div class="card-head-row">
+              <div>
+                <h2>Plans &amp; Milestones</h2>
+                <p class="muted xs">Review multi-ticket sprint/milestone plans before agents promote them to the Task Board.</p>
+              </div>
+              <div class="btn-row">
+                <label class="checkbox-inline xs">
+                  <input id="ws-require-plan-approval" type="checkbox">
+                  <span>Require operator approval before <code>plan.promote</code></span>
+                </label>
+                <button id="btn-refresh-plans" type="button" class="btn btn-ghost btn-sm">
+                  <span class="ico" data-icon="refresh"></span>
+                  <span>Refresh</span>
+                </button>
+              </div>
+            </div>
+            <ul id="plan-list" class="item-list"></ul>
+          </article>
+
+          <div class="tickets-layout">
+            <article class="card">
+              <div class="card-head-row">
+                <div>
+                  <h2>Task Board Tickets</h2>
+                  <p class="muted xs">Monitor active AI tickets, scope locks, and pending operator notes.</p>
+                </div>
+                <button id="btn-refresh-tickets" type="button" class="btn btn-ghost btn-sm">
+                  <span class="ico" data-icon="refresh"></span>
+                  <span>Refresh</span>
+                </button>
+              </div>
+              <div class="form-row">
+                <label class="field">
+                  <span>Filter Status</span>
+                  <select id="ticket-filter-state">
+                    <option value="all">All</option>
+                    <option value="requested">Requested</option>
+                    <option value="emergency">Emergency</option>
+                    <option value="open">Open</option>
+                    <option value="claimed">Claimed</option>
+                    <option value="in_progress">In Progress</option>
+                    <option value="review">Review</option>
+                    <option value="blocked">Blocked</option>
+                    <option value="pending">Pending</option>
+                    <option value="unfinished">Unfinished</option>
+                    <option value="done">Done</option>
+                    <option value="cancelled">Cancelled</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Filter Plan</span>
+                  <select id="ticket-filter-plan">
+                    <option value="all">All Plans</option>
+                  </select>
+                </label>
+              </div>
+              <ul id="ticket-list" class="item-list"></ul>
+            </article>
+
+            <article class="card">
+              <div id="ticket-detail-empty" class="empty-state">
+                <p class="muted">Select a ticket on the left to inspect its contracts, <code>.knowledges/</code> references, operator notes, or delete with sync.</p>
+              </div>
+              <div id="ticket-detail-body" class="form-stack" hidden>
+                <div class="card-head-row">
+                  <div>
+                    <h2 id="td-title">Ticket</h2>
+                    <div class="meta-row xs muted">
+                      <code id="td-id">-</code>
+                      <span id="td-type" class="badge badge-slate" hidden></span>
+                      <span id="td-milestone" class="badge badge-sky" hidden></span>
+                      <span id="td-state" class="badge badge-slate">open</span>
+                      <span id="td-effort" class="badge badge-slate" hidden></span>
+                      <span id="td-policy" class="badge badge-indigo" hidden></span>
+                      <span id="td-capability" class="badge badge-slate" hidden></span>
+                      <span id="td-pending-reason" class="badge badge-amber" hidden></span>
+                      <span id="td-owner">Unassigned</span>
+                      <span id="td-session-alias" class="badge badge-emerald" hidden></span>
+                      <code id="td-session-id" hidden></code>
+                      <span id="td-plan-ver">v1</span>
+                    </div>
+                  </div>
+                </div>
+                <p id="td-desc" class="muted xs"></p>
+
+                <div id="td-request-panel" class="detail-group" hidden>
+                  <div class="meta-row xs">
+                    <strong class="xs">Worker Bug Request &amp; Ownership</strong>
+                    <span id="td-req-urgency" class="badge badge-slate">normal</span>
+                    <span id="td-req-countdown" class="badge badge-amber" hidden></span>
+                  </div>
+                  <div class="meta-row xs muted">
+                    <span id="td-req-creator"></span>
+                    <span id="td-req-blocked" hidden></span>
+                  </div>
+                  <p id="td-req-reason" class="xs"></p>
+                  <pre id="td-req-evidence" class="code-box xs" hidden></pre>
+                  <div id="td-req-actions" class="btn-row">
+                    <button id="btn-td-approve-creator" type="button" class="btn btn-primary btn-sm" hidden>Approve (Creator Only)</button>
+                    <button id="btn-td-approve-open" type="button" class="btn btn-ghost btn-sm" hidden>Approve (Open to Others)</button>
+                    <button id="btn-td-reject-request" type="button" class="btn btn-danger btn-sm" hidden>Reject Request</button>
+                    <button id="btn-td-release-ownership" type="button" class="btn btn-ghost btn-sm" hidden>Release Ownership</button>
+                  </div>
+                </div>
+
+                <div class="detail-group">
+                  <strong class="xs">Target Files Manifest</strong>
+                  <div id="td-scope" class="chip-group"></div>
+                </div>
+
+                <div class="detail-group">
+                  <strong class="xs">Referenced <code>.knowledges/</code> Docs</strong>
+                  <div id="td-krefs" class="chip-group"></div>
+                </div>
+
+                <div class="detail-group">
+                  <strong class="xs">Active Locks (<code>ticket_locks</code>)</strong>
+                  <div id="td-locks" class="chip-group"></div>
+                </div>
+
+                <div class="detail-group">
+                  <strong class="xs">Symbol Contracts</strong>
+                  <ul id="td-contracts" class="item-list"></ul>
+                </div>
+
+                <div id="td-verification-panel" class="detail-group" hidden>
+                  <div class="meta-row xs">
+                    <strong class="xs">Verification Gate Checklist</strong>
+                    <span id="td-verification-summary" class="badge badge-slate">0 / 0 passed</span>
+                    <span id="td-verification-overridden" class="badge badge-amber" hidden>Overridden</span>
+                  </div>
+                  <p class="muted xs">Required workspace commands must exit <code>0</code> against the current file tree before this ticket can transition to <code>done</code>.</p>
+                  <ul id="td-verification-gates" class="item-list"></ul>
+                  <form id="ticket-override-form" class="form-stack" hidden>
+                    <label class="field">
+                      <span>Operator Override Reason (audited in <code>audit_log</code>)</span>
+                      <input name="reason" maxlength="512" placeholder="Explain why required verification gates are bypassed..." autocomplete="off">
+                    </label>
+                    <label class="check-field">
+                      <input name="mark_done" type="checkbox" checked>
+                      <span>Transition ticket directly to <code>done</code> upon override</span>
+                    </label>
+                    <div class="form-actions">
+                      <button type="submit" class="btn btn-secondary btn-sm">Override Gate &amp; Complete</button>
+                    </div>
+                  </form>
+                </div>
+
+                <hr class="divider">
+
+                <div id="td-diff-panel" class="detail-group">
+                  <div class="card-head-row">
+                    <div class="meta-row xs">
+                      <strong class="xs">Unified Diff Inspector</strong>
+                      <span id="td-diff-summary" class="badge badge-slate">0 files</span>
+                      <span id="td-diff-redacted" class="badge badge-amber" hidden>Redacted</span>
+                      <span id="td-diff-truncated" class="badge badge-amber" hidden>Truncated</span>
+                    </div>
+                    <button id="btn-td-refresh-diff" type="button" class="btn btn-secondary btn-sm">Refresh Diff</button>
+                  </div>
+                  <p class="muted xs">Read-only unified diff across active virtual buffers and committed provenance for this ticket. Use <strong>Flag in Note</strong> to pre-fill an early-action note.</p>
+                  <div id="td-diff-files" class="form-stack"></div>
+                </div>
+
+                <hr class="divider">
+
+                <div class="detail-group">
+                  <h3>Operator Early-Action Notes</h3>
+                  <p class="muted xs">Notes are piggybacked on the agent's next <code>tools/call</code> response and automatically acknowledged when the AI calls <code>ticket.read</code>.</p>
+                  <ul id="td-notes" class="item-list"></ul>
+                  <form id="ticket-note-form" class="form-stack">
+                    <div class="form-row">
+                      <label class="field">
+                        <span>Category</span>
+                        <select name="category">
+                          <option value="early_action">Early Action</option>
+                          <option value="scope_wrong">Wrong Scope</option>
+                          <option value="rule_wrong">Rule Violation</option>
+                          <option value="general">General Note</option>
+                        </select>
+                      </label>
+                    </div>
+                    <label class="field">
+                      <span>Correction / Guidance Message</span>
+                      <textarea name="note" rows="3" required placeholder="Describe the adjustment the AI should apply before its next edit or commit..."></textarea>
+                    </label>
+                    <div class="form-actions">
+                      <button type="submit" class="btn btn-primary">Send Note to AI</button>
+                    </div>
+                  </form>
+                </div>
+
+                <hr class="divider">
+
+                <div class="card card-compact card-danger bg-rose-soft">
+                  <h3>Delete Ticket &amp; Sync <code>.knowledges/</code></h3>
+                  <p class="muted xs">Deleting a ticket appends its final status, actor, and reason to the referenced <code>.knowledges/</code> files and <code>.knowledges/ticket-history.md</code> before removing it from SQLite.</p>
+                  <div id="td-delete-preview" class="chip-group"></div>
+                  <form id="ticket-delete-form" class="form-stack">
+                    <label class="field">
+                      <span>Deletion Reason (required)</span>
+                      <input name="reason" required placeholder="e.g. Completed in commit abc123 or superseded by another ticket">
+                    </label>
+                    <div class="form-actions">
+                      <button type="submit" class="btn btn-danger-soft">
+                        <span class="ico" data-icon="trash"></span>
+                        <span>Delete Ticket</span>
+                      </button>
+                    </div>
+                  </form>
+                </div>
+              </div>
+            </article>
+          </div>
+
+          <article id="ws-contract-watchers-card" class="card mt-3">
+            <div class="card-head-row">
+              <div>
+                <h2>Cross-Workspace Contract Watchers</h2>
+                <p class="muted xs">Subscribe this workspace to public symbol signatures or contract files in another workspace. Read-only cross-workspace detection (D21): never grants cross-workspace write access.</p>
+              </div>
+              <button id="btn-refresh-contract-watchers" type="button" class="btn btn-secondary btn-sm">Refresh</button>
+            </div>
+            <form id="ws-contract-watcher-form" class="form-stack">
+              <div class="form-row">
+                <label class="field">
+                  <span>Provider Workspace</span>
+                  <select id="cw-provider-select" name="provider_workspace_id" required>
+                    <option value="">Select provider workspace...</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Watch Kind</span>
+                  <select id="cw-watch-kind" name="watch_kind">
+                    <option value="symbol">Public Symbol Signature (AST)</option>
+                    <option value="file">Contract File (SHA-256)</option>
+                  </select>
+                </label>
+              </div>
+              <div class="form-row">
+                <label class="field">
+                  <span>Target Path (relative in provider)</span>
+                  <input name="target_path" required placeholder="e.g. src/api.rs or api/openapi.yaml" autocomplete="off" spellcheck="false">
+                </label>
+                <label class="field">
+                  <span>Target Symbol (for AST symbol watch)</span>
+                  <input id="cw-target-symbol" name="target_symbol" placeholder="e.g. create_order" autocomplete="off" spellcheck="false">
+                </label>
+              </div>
+              <div class="form-row">
+                <label class="check">
+                  <input type="checkbox" name="auto_request_ticket">
+                  <span>Auto-create <code>requested</code> ticket in this workspace when contract changes</span>
+                </label>
+                <div class="form-actions">
+                  <button type="submit" class="btn btn-primary btn-sm">Add Contract Watcher</button>
+                </div>
+              </div>
+            </form>
+            <hr class="divider">
+            <div class="detail-group">
+              <h3>Active Subscriptions</h3>
+              <ul id="ws-contract-watchers-list" class="item-list"></ul>
+            </div>
+            <div class="detail-group mt-2">
+              <h3>Recent Upstream Contract Changes</h3>
+              <ul id="ws-contract-events-list" class="item-list"></ul>
+            </div>
+          </article>
+
+          <article id="ws-disputes-card" class="card mt-3">
+            <div class="card-head-row">
+              <div>
+                <h2>Multi-Lead Governance &amp; Disputes</h2>
+                <p class="muted xs">Evidence-weighted dispute resolution (RFC #3 / F39). Opening a dispute freezes only the affected ticket via <code>claim_hold_at</code>. Vote weights (lead 2x, worker 1x, F38 reputation multiplier, author excluded, bare opinion weight 0) are computed strictly server-side.</p>
+              </div>
+              <div class="btn-row">
+                <select id="dispute-filter-state" aria-label="Filter disputes by state">
+                  <option value="all">All states</option>
+                  <option value="voting">Voting</option>
+                  <option value="open">Open</option>
+                  <option value="escalated">Escalated</option>
+                  <option value="resolved">Resolved</option>
+                </select>
+                <button id="btn-refresh-disputes" type="button" class="btn btn-secondary btn-sm">Refresh Disputes</button>
+              </div>
+            </div>
+            <ul id="ws-disputes-list" class="item-list"></ul>
+          </article>
+
+          <article id="ws-capability-policy-card" class="card mt-3">
+            <div class="card-head-row">
+              <div>
+                <h2>Capability, Reputation &amp; Dispute Policy</h2>
+                <p class="muted xs">Operator-only workspace rules (<code>T-37.1</code> / <code>T-39.1</code>). Controls server-side <code>verified_on_prem</code> allowlists, effort claim windows, empirical reputation decay, and dispute quorum/caps. Agents cannot alter these values.</p>
+              </div>
+              <div class="btn-row">
+                <button id="btn-reset-cap-policy" type="button" class="btn btn-secondary btn-sm">Reset to Defaults</button>
+                <button id="btn-refresh-cap-policy" type="button" class="btn btn-secondary btn-sm">Refresh Policy</button>
+              </div>
+            </div>
+            <form id="ws-capability-policy-form" class="form-stack" autocomplete="off">
+              <div class="detail-group">
+                <h3>On-Prem Verification Allowlist</h3>
+                <p class="muted xs">One entry per line (or comma-separated). Only matching models receive <code>verified_on_prem = true</code>.</p>
+                <div class="form-row-3">
+                  <label class="field">
+                    <span>Allowed Providers</span>
+                    <textarea name="on_prem_providers" rows="2" placeholder="local-vllm&#10;ollama" spellcheck="false"></textarea>
+                  </label>
+                  <label class="field">
+                    <span>Endpoint Prefixes (http/https)</span>
+                    <textarea name="on_prem_endpoint_prefixes" rows="2" placeholder="https://vllm.internal" spellcheck="false"></textarea>
+                  </label>
+                  <label class="field">
+                    <span>Credential Tags</span>
+                    <textarea name="on_prem_credential_tags" rows="2" placeholder="corp-vllm" spellcheck="false"></textarea>
+                  </label>
+                </div>
+              </div>
+              <hr class="divider">
+              <div class="detail-group">
+                <h3>Effort Claim Windows</h3>
+                <div class="form-row">
+                  <label class="field">
+                    <span>XS Window (ms)</span>
+                    <input type="number" name="xs_claim_window_ms" min="1" max="86400000" step="1000" required>
+                  </label>
+                  <label class="field">
+                    <span>S Window (ms, auto-extend)</span>
+                    <input type="number" name="s_claim_window_ms" min="1" max="86400000" step="1000" required>
+                  </label>
+                  <label class="field">
+                    <span>M Segment Window (ms)</span>
+                    <input type="number" name="m_claim_window_ms" min="1" max="86400000" step="1000" required>
+                  </label>
+                  <label class="field">
+                    <span>M Max Extends</span>
+                    <input type="number" name="m_max_claim_extends" min="0" max="100" step="1" required>
+                  </label>
+                </div>
+                <label class="checkbox-row">
+                  <input type="checkbox" name="allow_self_claim_effort_l">
+                  <span>Allow worker self-claim on <code>effort = l</code> tickets (default: planner-assigned only)</span>
+                </label>
+              </div>
+              <hr class="divider">
+              <div class="detail-group">
+                <h3>Empirical Reputation &amp; Dispute Governance</h3>
+                <div class="form-row-3">
+                  <label class="field">
+                    <span>Reputation Decay (days)</span>
+                    <input type="number" name="reputation_decay_days" min="1" max="3650" step="1" required>
+                  </label>
+                  <label class="field">
+                    <span>Cold-Start Rate (0.0–1.0)</span>
+                    <input type="number" name="reputation_cold_start_rate" min="0" max="1" step="0.01" required>
+                  </label>
+                  <label class="field">
+                    <span>Min Samples Before Full Weight</span>
+                    <input type="number" name="reputation_min_samples" min="0" max="1000" step="1" required>
+                  </label>
+                  <label class="field">
+                    <span>Dispute Voting Window (ms)</span>
+                    <input type="number" name="dispute_voting_window_ms" min="1" max="2592000000" step="1000" required>
+                  </label>
+                  <label class="field">
+                    <span>Quorum Min Voters</span>
+                    <input type="number" name="dispute_quorum_min_voters" min="1" max="100" step="1" required>
+                  </label>
+                  <label class="field">
+                    <span>Disputes Per Wave Cap</span>
+                    <input type="number" name="disputes_per_wave_cap" min="1" max="100" step="1" required>
+                  </label>
+                </div>
+              </div>
+              <div class="form-actions">
+                <button type="submit" class="btn btn-primary btn-sm">Save Policy</button>
+              </div>
+            </form>
+          </article>
+
+          <article id="ws-capability-probes-card" class="card mt-3">
+            <div class="card-head-row">
+              <div>
+                <h2>Capability Probes</h2>
+                <p class="muted xs">Bounded verification probes bound to registered Workspace Commands (<code>T-40.2</code>). Agents may only invoke <code>session.run_probe</code> for probes registered here — raw shell strings are rejected.</p>
+              </div>
+              <button id="btn-refresh-cap-probes" type="button" class="btn btn-secondary btn-sm">Refresh Probes</button>
+            </div>
+            <form id="ws-capability-probe-form" class="form-stack" autocomplete="off">
+              <h3 id="ws-cap-probe-form-title">Add Capability Probe</h3>
+              <div class="form-row-3">
+                <label class="field">
+                  <span>Probe Key</span>
+                  <input name="probe_key" required maxlength="64" placeholder="e.g. rust-check" spellcheck="false">
+                </label>
+                <label class="field">
+                  <span>Workspace Command</span>
+                  <select id="cap-probe-command-select" name="command_id" required>
+                    <option value="">Select command...</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Min Reasoning</span>
+                  <select name="min_reasoning">
+                    <option value="low">low</option>
+                    <option value="medium">medium</option>
+                    <option value="high">high</option>
+                    <option value="xhigh">xhigh</option>
+                  </select>
+                </label>
+              </div>
+              <div class="form-row-3">
+                <label class="field">
+                  <span>Bypass Rate (0.0–1.0)</span>
+                  <input type="number" name="reputation_bypass_rate" min="0" max="1" step="0.01" value="0.80" required>
+                </label>
+                <label class="field">
+                  <span>Bypass Min Samples</span>
+                  <input type="number" name="reputation_bypass_min_samples" min="0" max="1000" step="1" value="5" required>
+                </label>
+                <label class="field">
+                  <span>Result TTL (ms)</span>
+                  <input type="number" name="ttl_ms" min="1" max="7776000000" step="1000" value="604800000" required>
+                </label>
+              </div>
+              <label class="field">
+                <span>Description</span>
+                <input name="description" maxlength="512" placeholder="Optional note explaining what capability this probe checks">
+              </label>
+              <div class="form-row">
+                <label class="checkbox-row">
+                  <input type="checkbox" name="enabled" checked>
+                  <span>Enabled (sessions may execute via <code>session.run_probe</code>)</span>
+                </label>
+                <div class="form-actions">
+                  <button id="ws-cap-probe-cancel-edit" type="button" class="btn btn-secondary btn-sm" hidden>Cancel Edit</button>
+                  <button id="ws-cap-probe-submit" type="submit" class="btn btn-primary btn-sm">Add Probe</button>
+                </div>
+              </div>
+            </form>
+            <hr class="divider">
+            <div class="detail-group">
+              <h3>Registered Probes</h3>
+              <ul id="ws-capability-probes-list" class="item-list"></ul>
+            </div>
+            <div class="detail-group mt-2">
+              <h3>Recent Probe Results</h3>
+              <ul id="ws-capability-probe-results-list" class="item-list"></ul>
+            </div>
+          </article>
+        </div>
+
+        <!-- TAB ACCESS & NETWORK: CLOUDFLARE API, TUNNEL, CORS, HEADERS & AUTHENTICATION -->

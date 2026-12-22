@@ -1,0 +1,459 @@
+  <!-- =========================================== MODAL: FOLDER PICKER -->
+  <div id="modal-folder" class="modal-backdrop" hidden>
+    <div class="modal-card modal-lg" role="dialog" aria-modal="true" aria-labelledby="modal-folder-title">
+      <div class="modal-head">
+        <div>
+          <h2 id="modal-folder-title">Choose Project Folder</h2>
+          <p id="folder-current" class="muted xs mono">Loading...</p>
+        </div>
+        <button id="btn-close-folder" type="button" class="btn btn-ghost btn-icon" title="Close">
+          <span class="ico" data-icon="x"></span>
+        </button>
+      </div>
+      <div class="folder-toolbar">
+        <button id="folder-up" type="button" class="btn btn-secondary btn-sm">
+          <span class="ico" data-icon="arrow-left"></span>
+          <span>Go Up 1 Level</span>
+        </button>
+        <span id="folder-scope-badge" class="badge badge-slate"></span>
+      </div>
+      <form id="folder-create-form" class="folder-create-bar" autocomplete="off" hidden>
+        <div class="folder-create-row">
+          <div class="input-prefix-group folder-create-group">
+            <span id="folder-create-root-tag" class="input-prefix-tag"></span>
+            <input
+              id="folder-create-name"
+              name="name"
+              maxlength="80"
+              placeholder="new-project-name"
+              aria-label="New project folder name in trusted root"
+            >
+          </div>
+          <button id="btn-create-folder" type="submit" class="btn btn-secondary">
+            <span class="ico" data-icon="plus"></span>
+            <span id="btn-create-folder-label">Create Project Dir</span>
+          </button>
+        </div>
+        <p id="folder-create-msg" class="folder-create-msg xs" role="status" aria-live="polite" hidden></p>
+      </form>
+      <div id="folder-stack-box" class="probe-box folder-stack-box" hidden>
+        <div class="probe-head">
+          <strong id="folder-stack-title" class="xs">Project Stack &amp; Bootstrap</strong>
+          <div id="folder-stack-badges" class="meta-row xs"></div>
+        </div>
+        <p id="folder-stack-summary" class="muted xs"></p>
+        <label id="folder-stack-apply-row" class="check-field xs" hidden>
+          <input id="folder-apply-stack-defaults" type="checkbox">
+          <span id="folder-apply-stack-label">Apply recommended ignored paths &amp; symbol source on Choose</span>
+        </label>
+        <div id="folder-bootstrap-row" class="btn-row" hidden>
+          <button id="btn-bootstrap-folder" type="button" class="btn btn-secondary btn-sm">
+            <span class="ico" data-icon="plus"></span>
+            <span id="btn-bootstrap-folder-label">Bootstrap Greenfield (.git + .knowledges)</span>
+          </button>
+        </div>
+      </div>
+      <ul id="folder-list" class="folder-list"></ul>
+      <div class="modal-foot">
+        <button id="btn-cancel-folder" type="button" class="btn btn-ghost">Cancel</button>
+        <button id="btn-select-folder" type="button" class="btn btn-primary">
+          <span class="ico" data-icon="check"></span>
+          <span>Choose This Folder</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ======================================== MODAL: RESTART WORKSPACE -->
+  <div id="modal-restart" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-restart-title">
+      <div class="modal-head">
+        <div>
+          <h2 id="modal-restart-title">Restart Listener Workspace</h2>
+          <p id="restart-ws-label" class="muted xs mono">-</p>
+        </div>
+        <button id="btn-close-restart" type="button" class="btn btn-ghost btn-icon" title="Close">
+          <span class="ico" data-icon="x"></span>
+        </button>
+      </div>
+
+      <div id="restart-port-summary" class="modal-warn-box"></div>
+
+      <form id="restart-form" class="form-stack" autocomplete="off">
+        <div class="radio-list">
+          <label class="radio-card">
+            <input type="radio" name="port_policy" value="keep" checked>
+            <div class="radio-card-body">
+              <strong id="restart-opt-keep-title">Keep the current port</strong>
+              <span id="restart-opt-keep-desc" class="muted xs">Rebind to the same port so client connections and the tunnel stay unchanged.</span>
+            </div>
+          </label>
+          <label class="radio-card">
+            <input type="radio" name="port_policy" value="preferred">
+            <div class="radio-card-body">
+              <strong id="restart-opt-pref-title">Follow the Preferred Port setting</strong>
+              <span id="restart-opt-pref-desc" class="muted xs">Use the port from the Listener &amp; Path tab (or auto-assign if empty).</span>
+            </div>
+          </label>
+          <label class="radio-card">
+            <input type="radio" name="port_policy" value="new">
+            <div class="radio-card-body">
+              <strong>Reset Port (switch to a new port)</strong>
+              <span class="muted xs">The only option that resets the saved port and locks a new free port.</span>
+            </div>
+          </label>
+        </div>
+
+        <label class="check-field">
+          <input name="port_fallback" type="checkbox" checked>
+          <span>Automatically fall back to a free port if the target port is in use</span>
+        </label>
+
+        <label class="field">
+          <span>Manual verification — type <code class="mono">SURE!</code> (no copy-paste)</span>
+          <input
+            id="restart-confirm-input"
+            name="confirm_sure"
+            type="text"
+            autocomplete="off"
+            autocorrect="off"
+            autocapitalize="off"
+            spellcheck="false"
+            data-lpignore="true"
+            data-1p-ignore="true"
+            data-form-type="other"
+            placeholder="Type SURE!"
+            required
+          >
+        </label>
+
+        <div class="modal-foot">
+          <button id="btn-cancel-restart" type="button" class="btn btn-ghost">Cancel</button>
+          <button id="btn-confirm-restart" type="submit" class="btn btn-primary" disabled>
+            <span class="ico" data-icon="refresh"></span>
+            <span>Restart Listener</span>
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ======================================= MODAL: CONNECT MCP CLIENT -->
+  <div id="modal-connect-client" class="modal-backdrop" hidden>
+    <div class="modal-card modal-lg" role="dialog" aria-modal="true" aria-labelledby="modal-connect-client-title">
+      <div class="modal-head">
+        <div>
+          <h2 id="modal-connect-client-title">Connect MCP Client</h2>
+          <p id="connect-client-subtitle" class="muted xs">Copy ready-to-use client configuration for local loopback or public tunnel access.</p>
+        </div>
+        <button id="btn-close-connect-client" type="button" class="btn btn-ghost btn-icon" aria-label="Close">
+          <span class="ico" data-icon="x"></span>
+        </button>
+      </div>
+
+      <div id="connect-client-badges" class="meta-row xs"></div>
+
+      <div class="form-row-3">
+        <label class="field">
+          <span>Client Target</span>
+          <select id="connect-client-target">
+            <option value="mcp-servers">mcpServers JSON (agy / Cursor / Claude Desktop)</option>
+            <option value="opencode">OpenCode (opencode.json)</option>
+            <option value="claude-cli">Claude CLI (claude mcp add)</option>
+            <option value="http-headers">Raw HTTP URL &amp; Headers</option>
+            <option value="oauth-web">Gemini Web / OAuth 2.1 URL</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Route / Path</span>
+          <select id="connect-client-route">
+            <option value="local">Local Loopback</option>
+            <option value="public">Public Tunnel</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Transport</span>
+          <select id="connect-client-transport">
+            <option value="streamable">Streamable HTTP (/mcp)</option>
+            <option value="sse">HTTP + SSE (/sse)</option>
+          </select>
+        </label>
+      </div>
+
+      <p id="connect-client-route-note" class="muted xs"></p>
+
+      <div class="docs-code-block connect-client-code-wrap">
+        <div class="docs-code-head">
+          <span id="connect-client-lang-tag" class="docs-code-lang">JSON</span>
+          <button id="btn-copy-client-snippet" type="button" class="btn btn-primary btn-xs">
+            <span class="ico" data-icon="copy"></span>
+            <span id="btn-copy-client-snippet-label">Copy Config</span>
+          </button>
+        </div>
+        <pre><code id="connect-client-snippet"></code></pre>
+      </div>
+
+      <div id="connect-client-mint-box" class="probe-box">
+        <div class="probe-head">
+          <div>
+            <strong class="xs">Optional: Mint New Show-Once Bearer Token (<code>mcs_*</code>)</strong>
+            <p class="muted xs">Existing tokens remain write-only. Generate a fresh token here to inject it into the snippet above for this session.</p>
+          </div>
+        </div>
+        <div class="form-row">
+          <label id="connect-client-scope-wrap" class="field">
+            <span>Scope Preset</span>
+            <select id="connect-client-scope-preset">
+              <option value="standard">Standard Coding (tools:read, virtual:write, tickets:read/write)</option>
+              <option value="readonly">Read-Only Inspection (tools:read, tickets:read, knowledges:read)</option>
+              <option value="fulldev">Full Dev + Jobs &amp; Git (includes knowledges:write, tools:job, git:read/write)</option>
+            </select>
+          </label>
+          <div class="form-actions">
+            <button id="btn-connect-client-mint" type="button" class="btn btn-secondary">
+              <span class="ico" data-icon="key"></span>
+              <span>Generate &amp; Fill Token</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="modal-foot">
+        <button id="btn-done-connect-client" type="button" class="btn btn-ghost">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Create New Standalone Proxy (progressive disclosure) -->
+  <div id="modal-new-proxy" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-new-proxy-title">
+      <div class="modal-head">
+        <div>
+          <h2 id="modal-new-proxy-title">New Standalone Proxy</h2>
+          <p class="muted xs">Give your proxy a name to create it, then configure listener, target, tunnel, and auth inside.</p>
+        </div>
+        <button id="btn-close-new-proxy" type="button" class="btn btn-ghost btn-icon" aria-label="Close">
+          <span class="ico" data-icon="x"></span>
+        </button>
+      </div>
+      <form id="proxy-create-form" class="form-stack">
+        <label class="field">
+          <span>Proxy Name</span>
+          <input name="title" required placeholder="e.g. Serena Local, Tessel MCP" autocomplete="off">
+        </label>
+        <label class="field">
+          <span>Target Address (<code>host:port</code> or URL, optional)</span>
+          <input name="target_url" placeholder="127.0.0.1:8000" autocomplete="off" spellcheck="false">
+        </label>
+        <div class="modal-foot">
+          <button id="btn-cancel-new-proxy" type="button" class="btn btn-ghost">Cancel</button>
+          <button type="submit" class="btn btn-primary">
+            <span class="ico" data-icon="plus"></span>
+            <span>Create Proxy</span>
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Non-Dot Knowledge Directory Warning -->
+  <div id="modal-kdir-warn" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-kdir-warn-title">
+      <div class="modal-head">
+        <div>
+          <h2 id="modal-kdir-warn-title">Non-Dot Knowledge Directory Warning</h2>
+          <p class="muted xs">Recommended default is <code>.knowledges</code> (or another dot-prefixed folder like <code>.specs</code>).</p>
+        </div>
+        <button id="btn-close-kdir-warn" type="button" class="btn btn-ghost btn-icon" aria-label="Close">
+          <span class="ico" data-icon="x"></span>
+        </button>
+      </div>
+      <div id="kdir-warn-modal-body" class="modal-warn-box"></div>
+      <p class="muted xs">AI coding tools (<code>virtual:write</code>) are strictly blocked from editing files inside the configured knowledge directory — only <code>knowledge.*</code> tools can write there.</p>
+      <div class="modal-foot">
+        <button id="btn-kdir-use-default" type="button" class="btn btn-secondary">Use .knowledges Instead</button>
+        <button id="btn-cancel-kdir-warn" type="button" class="btn btn-ghost">Cancel</button>
+        <button id="btn-confirm-kdir-warn" type="button" class="btn btn-primary">Continue Anyway</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Add / Edit Standalone Tunnel Host -->
+  <div id="modal-tunnel-host" class="modal-backdrop" hidden>
+    <div class="modal-card modal-lg" role="dialog" aria-modal="true" aria-labelledby="th-modal-title">
+      <div class="modal-head">
+        <div>
+          <h2 id="th-modal-title">Add Tunnel Host</h2>
+          <p class="muted xs">Publishes a loopback service via Cloudflare Remote Tunnel tagged with <code>managed-by:mcp-studio:tunnel_host:&lt;id&gt;</code>.</p>
+        </div>
+        <button id="btn-close-th-modal" type="button" class="btn btn-ghost btn-icon" aria-label="Close">
+          <span class="ico" data-icon="x"></span>
+        </button>
+      </div>
+      <form id="th-form" class="form-stack" autocomplete="off">
+        <div class="form-row">
+          <label class="field">
+            <span>Label</span>
+            <input name="label" required maxlength="120" placeholder="e.g. Local Grafana UI" autocomplete="off">
+          </label>
+          <label class="field">
+            <span>Slug (optional)</span>
+            <input name="slug" maxlength="64" placeholder="Auto-derived from label" autocomplete="off" spellcheck="false">
+          </label>
+        </div>
+        <label class="field">
+          <span>Description (optional)</span>
+          <input name="description" maxlength="500" placeholder="Short note about this local service" autocomplete="off">
+        </label>
+        <label class="checkbox-row">
+          <input type="checkbox" name="enabled" checked>
+          <span>Enabled (allow syncing to Cloudflare Tunnel API)</span>
+        </label>
+
+        <div class="cf-host-row">
+          <label class="field">
+            <span>Subdomain</span>
+            <input name="subdomain" placeholder="grafana" autocomplete="off" spellcheck="false" maxlength="63">
+          </label>
+          <span class="cf-host-dot" aria-hidden="true">.</span>
+          <label class="field">
+            <span>Domain</span>
+            <select name="zone_id">
+              <option value="">Load domains first</option>
+            </select>
+          </label>
+          <button id="th-btn-load-zones" type="button" class="btn btn-secondary">Load Domains</button>
+        </div>
+        <p class="muted xs">Single label only. Root (@), wildcards, dots, and reserved labels are blocked. Conflicting routes owned by external apps or other MCP Studio services are rejected.</p>
+        <p id="th-conflict-warn" class="cf-remote-msg is-error xs" role="alert" hidden></p>
+
+        <div class="form-row-3">
+          <label class="field">
+            <span>Origin Scheme</span>
+            <select name="origin_scheme">
+              <option value="http">http</option>
+              <option value="https">https</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Origin Host (loopback only)</span>
+            <select name="origin_host">
+              <option value="127.0.0.1">127.0.0.1</option>
+              <option value="localhost">localhost</option>
+              <option value="::1">::1</option>
+              <option value="[::1]">[::1]</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Origin Port (required)</span>
+            <input name="origin_port" type="number" required min="1" max="65535" placeholder="3000">
+          </label>
+        </div>
+
+        <div class="probe-box">
+          <div class="probe-rows">
+            <div class="probe-row">
+              <span class="muted">Effective Origin</span>
+              <code id="th-effective-origin">-</code>
+            </div>
+            <div class="probe-row">
+              <span class="muted">Target Hostname</span>
+              <code id="th-effective-hostname">-</code>
+            </div>
+            <div class="probe-row">
+              <span class="muted">DNS Comment Tag</span>
+              <code id="th-dns-comment">managed-by:mcp-studio:tunnel_host:(assigned on create)</code>
+            </div>
+          </div>
+        </div>
+
+        <label class="checkbox-row">
+          <input type="checkbox" name="manage_dns" checked>
+          <span>Auto-create / update Cloudflare DNS CNAME (&lt;tunnel_id&gt;.cfargotunnel.com)</span>
+        </label>
+
+        <div class="probe-box">
+          <div class="probe-rows">
+            <div class="probe-row">
+              <span class="muted">DNS Proxy Mode</span>
+              <span class="badge badge-emerald">Proxied (Orange Cloud)</span>
+            </div>
+            <div class="probe-row">
+              <span class="muted">DNS TTL</span>
+              <code>1 (Automatic)</code>
+            </div>
+          </div>
+        </div>
+
+        <details class="advanced-fold">
+          <summary>Origin Timeouts &amp; Keep-Alive (connectTimeout, tlsTimeout, keepAliveTimeout)</summary>
+          <div class="form-stack">
+            <div class="form-row-3">
+              <label class="field">
+                <span>Connect Timeout (sec)</span>
+                <input name="connect_timeout_secs" type="number" min="1" max="300" value="30">
+              </label>
+              <label class="field">
+                <span>TLS Handshake Timeout (sec)</span>
+                <input name="tls_timeout_secs" type="number" min="1" max="300" value="10">
+              </label>
+              <label class="field">
+                <span>TCP Keep-Alive Interval (sec)</span>
+                <input name="tcp_keep_alive_secs" type="number" min="5" max="600" value="30">
+              </label>
+            </div>
+            <div class="form-row-3">
+              <label class="field">
+                <span>Keep-Alive Idle Timeout (sec)</span>
+                <input name="keep_alive_timeout_secs" type="number" min="5" max="3600" value="90">
+              </label>
+              <label class="field">
+                <span>Max Keep-Alive Connections</span>
+                <input name="keep_alive_connections" type="number" min="1" max="1000" value="100">
+              </label>
+              <label class="field">
+                <span>HTTP Host Header (optional)</span>
+                <input name="http_host_header" placeholder="Optional Host header">
+              </label>
+            </div>
+            <div class="checkbox-grid">
+              <label class="checkbox-row">
+                <input type="checkbox" name="no_tls_verify">
+                <span>Skip local TLS certificate verification (noTLSVerify)</span>
+              </label>
+              <label class="checkbox-row">
+                <input type="checkbox" name="no_happy_eyeballs">
+                <span>Disable IPv4/IPv6 Happy Eyeballs (noHappyEyeballs)</span>
+              </label>
+            </div>
+          </div>
+        </details>
+
+        <p id="th-form-msg" class="cf-remote-msg xs" role="status" aria-live="polite" hidden></p>
+        <div class="modal-foot">
+          <button id="btn-cancel-th-modal" type="button" class="btn btn-ghost">Cancel</button>
+          <button id="th-btn-save" type="submit" class="btn btn-primary">Create Tunnel Host</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Confirm Delete Tunnel Host -->
+  <div id="modal-tunnel-host-delete" class="modal-backdrop" hidden>
+    <div class="modal-card modal-sm" role="dialog" aria-modal="true" aria-labelledby="th-delete-title">
+      <div class="modal-head">
+        <div>
+          <h2 id="th-delete-title">Delete Tunnel Host</h2>
+        </div>
+        <button id="btn-close-th-delete" type="button" class="btn btn-ghost btn-icon" aria-label="Close">
+          <span class="ico" data-icon="x"></span>
+        </button>
+      </div>
+      <p id="th-delete-desc" class="muted xs"></p>
+      <div class="modal-foot">
+        <button id="btn-cancel-th-delete" type="button" class="btn btn-ghost">Cancel</button>
+        <button id="btn-confirm-th-delete" type="button" class="btn btn-danger">Delete</button>
+      </div>
+    </div>
+  </div>
+
