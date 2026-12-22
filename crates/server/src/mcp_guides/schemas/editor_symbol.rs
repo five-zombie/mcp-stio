@@ -224,7 +224,7 @@ pub(super) fn schema_for(tool: &str, session_prop: Value) -> Option<Value> {
                 (
                     "format",
                     b(
-                        "When true, runs in-memory language formatting (rustfmt, gofmt, prettier, ruff) before atomic publish.",
+                        "When true, formats via LSP textDocument/formatting when delegated/available and falls back to in-memory CLI formatters (rustfmt, gofmt, prettier, ruff) before atomic publish.",
                     ),
                 ),
                 (
@@ -426,7 +426,7 @@ pub(super) fn schema_for(tool: &str, session_prop: Value) -> Option<Value> {
                 (
                     "preview",
                     b(
-                        "When true, inspects cross-file impact across the workspace index and reports out_of_manifest_files without mutating buffers.",
+                        "When true, inspects cross-file impact (via LSP rename when delegated/active or workspace symbol_index) and reports out_of_manifest_files without mutating buffers.",
                     ),
                 ),
                 ("branch", s("Optional CoW branch name.")),

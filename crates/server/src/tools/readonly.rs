@@ -815,6 +815,116 @@ impl ToolRuntime {
                     .map_err(|e| ToolFailure::new("scope_denied", e.to_string()))?;
             }
 
+            let mode =
+                mcp_studio_ast_engine::SymbolSourceMode::parse(&mode_str).unwrap_or_default();
+            let lsp_allowed = self.effective_lsp_allowed(workspace_id, session_id, mode, now)?;
+            let is_lsp_strict = matches!(mode, mcp_studio_ast_engine::SymbolSourceMode::Lsp);
+            if is_lsp_strict && !lsp_allowed {
+                return Err(ToolFailure::new(
+                    "lsp_not_delegated",
+                    "session is not delegated for lsp_exec (D44)",
+                ));
+            }
+
+            if lsp_allowed && tool == "symbol.find" {
+                let target_rel = if let Some(p) = rel_path_opt {
+                    Some(p)
+                } else if proj_dir.join("Cargo.toml").exists() {
+                    Some("Cargo.toml")
+                } else if proj_dir.join("go.mod").exists() {
+                    Some("go.mod")
+                } else if proj_dir.join("package.json").exists() {
+                    Some("package.json")
+                } else if proj_dir.join("project.godot").exists() {
+                    Some("project.godot")
+                } else {
+                    None
+                };
+                if let Some(trel) = target_rel
+                    && let Some(lang) =
+                        mcp_studio_ast_engine::AstLanguage::from_path(trel).or(match trel {
+                            "Cargo.toml" => Some(mcp_studio_ast_engine::AstLanguage::Rust),
+                            "go.mod" => Some(mcp_studio_ast_engine::AstLanguage::Go),
+                            "package.json" => Some(mcp_studio_ast_engine::AstLanguage::TypeScript),
+                            "project.godot" => Some(mcp_studio_ast_engine::AstLanguage::GdScript),
+                            _ => None,
+                        })
+                    && let Some(lsp_bin) =
+                        mcp_studio_ast_engine::detect_lsp_in_path_for_project(lang, &proj_dir)
+                {
+                    let lsp = mcp_studio_ast_engine::LspSidecarSource::new(&proj_dir)
+                        .with_language(lang)
+                        .with_file_path(trel)
+                        .with_binary(lsp_bin);
+                    if is_lsp_strict || lsp.is_session_warm() {
+                        match lsp.workspace_symbols(name) {
+                            Ok(hits) => {
+                                let suffix = format!("::{name}");
+                                let matched: Vec<_> = hits
+                                    .into_iter()
+                                    .filter(|h| h.name == name || h.name.ends_with(&suffix))
+                                    .filter(|h| {
+                                        rel_path_opt.is_none_or(|p| {
+                                            h.location.path == p.trim_start_matches("./")
+                                        })
+                                    })
+                                    .collect();
+                                if !matched.is_empty() || is_lsp_strict {
+                                    let total = matched.len();
+                                    let mut items = Vec::new();
+                                    let mut used_bytes = 128usize;
+                                    let mut truncated = false;
+                                    for h in matched {
+                                        let start_line =
+                                            h.location.span.as_ref().map(|s| s.start.row + 1);
+                                        let end_line =
+                                            h.location.span.as_ref().map(|s| s.end.row + 1);
+                                        let entry = json!({
+                                            "path": h.location.path,
+                                            "language": mcp_studio_ast_engine::AstLanguage::from_path(&h.location.path).map(|l| l.as_str()),
+                                            "name": h.name,
+                                            "kind": h.kind.as_str(),
+                                            "container_name": h.container_name,
+                                            "start_line": start_line,
+                                            "end_line": end_line,
+                                        });
+                                        let item_len = entry.to_string().len() + 1;
+                                        if !items.is_empty()
+                                            && used_bytes.saturating_add(item_len) > budget
+                                        {
+                                            truncated = true;
+                                            break;
+                                        }
+                                        used_bytes = used_bytes.saturating_add(item_len);
+                                        items.push(entry);
+                                    }
+                                    let omitted = total.saturating_sub(items.len());
+                                    return Ok(json!({
+                                        "found": total > 0,
+                                        "scope": "workspace",
+                                        "backend": "lsp",
+                                        "name": name,
+                                        "definitions": items,
+                                        "total": total,
+                                        "truncated": truncated,
+                                        "omitted_count": omitted,
+                                        "symbol_info_budget": budget,
+                                    }));
+                                }
+                            }
+                            Err(e) => {
+                                if is_lsp_strict {
+                                    return Err(ToolFailure::new("ast_error", e.to_string()));
+                                }
+                                eprintln!(
+                                    "mcp-studio: LSP workspace symbol.find failed for '{name}', falling back to symbol_index: {e}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
             let sync_stats =
                 self.sync_workspace_index_nonblocking(workspace_id, &proj_dir, &ignored, now)?;
             let (sync_stats, defs, refs) = {
@@ -839,6 +949,99 @@ impl ToolRuntime {
                 };
                 (sync_stats, defs, refs)
             };
+
+            if lsp_allowed && tool == "symbol.references" {
+                let anchor_rel = rel_path_opt.or_else(|| defs.first().map(|d| d.path.as_str()));
+                if let Some(trel) = anchor_rel
+                    && let Some(lang) = mcp_studio_ast_engine::AstLanguage::from_path(trel)
+                    && let Some(lsp_bin) =
+                        mcp_studio_ast_engine::detect_lsp_in_path_for_project(lang, &proj_dir)
+                {
+                    let lsp = mcp_studio_ast_engine::LspSidecarSource::new(&proj_dir)
+                        .with_language(lang)
+                        .with_file_path(trel)
+                        .with_binary(lsp_bin);
+                    if (is_lsp_strict || lsp.is_session_warm())
+                        && let Ok(abs) = mcp_studio_core::policy::resolve_safe_path(
+                            &proj_dir,
+                            trel,
+                            &ignored,
+                            false,
+                            &[],
+                        )
+                        && let Ok(src) = std::fs::read_to_string(&abs)
+                    {
+                        match lsp.find_references_cross_file(&src, name) {
+                            Ok(cross_refs) => {
+                                let mut affected_set: std::collections::BTreeSet<String> =
+                                    std::collections::BTreeSet::new();
+                                let defs_json: Vec<Value> = defs
+                                    .iter()
+                                    .map(|d| {
+                                        affected_set.insert(d.path.clone());
+                                        json!({
+                                            "path": d.path,
+                                            "language": d.language,
+                                            "name": d.name,
+                                            "kind": d.kind,
+                                            "public": d.is_public,
+                                            "start_line": d.start_line,
+                                            "end_line": d.end_line,
+                                        })
+                                    })
+                                    .collect();
+                                let total = cross_refs.len();
+                                let mut items = Vec::new();
+                                let mut used_bytes = 128usize;
+                                let mut truncated = false;
+                                for r in &cross_refs {
+                                    affected_set.insert(r.path.clone());
+                                    let entry = json!({
+                                        "path": r.path,
+                                        "name": r.name,
+                                        "start_byte": r.span.byte_range.map(|(s, _)| s),
+                                        "end_byte": r.span.byte_range.map(|(_, end)| end),
+                                        "line": r.span.start.row + 1,
+                                        "column": r.span.start.column + 1,
+                                    });
+                                    let item_len = entry.to_string().len() + 1;
+                                    if !items.is_empty()
+                                        && used_bytes.saturating_add(item_len) > budget
+                                    {
+                                        truncated = true;
+                                        break;
+                                    }
+                                    used_bytes = used_bytes.saturating_add(item_len);
+                                    items.push(entry);
+                                }
+                                let omitted = total.saturating_sub(items.len());
+                                let affected_files: Vec<String> =
+                                    affected_set.into_iter().collect();
+                                return Ok(json!({
+                                    "scope": "workspace",
+                                    "backend": "lsp",
+                                    "name": name,
+                                    "definitions": defs_json,
+                                    "references": items,
+                                    "affected_files": affected_files,
+                                    "total": total,
+                                    "truncated": truncated,
+                                    "omitted_count": omitted,
+                                    "symbol_info_budget": budget,
+                                }));
+                            }
+                            Err(e) => {
+                                if is_lsp_strict {
+                                    return Err(ToolFailure::new("ast_error", e.to_string()));
+                                }
+                                eprintln!(
+                                    "mcp-studio: LSP cross-file references failed for '{name}', falling back to symbol_index: {e}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
 
             let index_stats_json = json!({
                 "indexed_files": sync_stats.indexed_files,
@@ -883,6 +1086,7 @@ impl ToolRuntime {
                 return Ok(json!({
                     "found": total > 0,
                     "scope": "workspace",
+                    "backend": "symbol_index",
                     "name": name,
                     "definitions": items,
                     "total": total,
@@ -935,6 +1139,7 @@ impl ToolRuntime {
                 let affected_files: Vec<String> = affected_set.into_iter().collect();
                 return Ok(json!({
                     "scope": "workspace",
+                    "backend": "symbol_index",
                     "name": name,
                     "definitions": defs_json,
                     "references": items,

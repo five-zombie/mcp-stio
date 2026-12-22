@@ -1276,6 +1276,8 @@ impl SymbolSource for LspSidecarSource {
                 self.lang.as_str()
             )));
         }
+        // Intentional delegation: LSP has no byte-level syntax-node-boundary RPC
+        // (`documentSymbol` covers semantic declarations, not arbitrary syntax blocks).
         TreeSitterSource::for_language(self.lang).ast_boundaries(source)
     }
 }

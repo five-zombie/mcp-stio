@@ -112,9 +112,17 @@ impl ToolRuntime {
             .get("skip_syntax_preflight")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let mode = mcp_studio_ast_engine::SymbolSourceMode::parse(&symbol_source_mode)
+            .unwrap_or(mcp_studio_ast_engine::SymbolSourceMode::Auto);
+        let format_lsp_allowed = if auto_format
+            && !matches!(mode, mcp_studio_ast_engine::SymbolSourceMode::TreeSitter)
+        {
+            self.effective_lsp_allowed(workspace_id, session_id, mode, now)?
+        } else {
+            false
+        };
+        let format_lsp_strict = matches!(mode, mcp_studio_ast_engine::SymbolSourceMode::Lsp);
         let diag_resolver = if run_diag_gate {
-            let mode = mcp_studio_ast_engine::SymbolSourceMode::parse(&symbol_source_mode)
-                .unwrap_or(mcp_studio_ast_engine::SymbolSourceMode::Auto);
             let lsp_allowed = self.effective_lsp_allowed(workspace_id, session_id, mode, now)?;
             Some(
                 mcp_studio_ast_engine::CompositeSymbolSource::new(mode, &proj_dir)
@@ -125,15 +133,17 @@ impl ToolRuntime {
         };
 
         let manifest = repo::parse_ticket_files(&ticket.files_json);
-        let committed_entries = {
+        let (committed_entries, format_backend) = {
             let mut ve = mcp_studio_core::lock(&self.virtual_editor);
-            ve.commit_ticket(
+            ve.commit_ticket_detailed(
                 workspace_id,
                 &proj_dir,
                 tid,
                 &manifest,
                 crate::virtual_editor::CommitOptions {
                     auto_format,
+                    format_lsp_allowed,
+                    format_lsp_strict,
                     skip_syntax_preflight,
                     diagnostic_resolver: diag_resolver.as_ref(),
                 },
@@ -389,7 +399,7 @@ impl ToolRuntime {
             now,
         );
 
-        Ok(json!({
+        let mut resp = json!({
             "committed": true,
             "ticket_id": tid,
             "path": first_path,
@@ -398,7 +408,11 @@ impl ToolRuntime {
             "committed_files": committed_files,
             "excluded_pending": excluded_pending,
             "contract_watcher_events": contract_watcher_events.len(),
-        }))
+        });
+        if let (Some(fb), Some(obj)) = (format_backend, resp.as_object_mut()) {
+            obj.insert("format_backend".to_string(), json!(fb));
+        }
+        Ok(resp)
     }
 
     pub(in crate::tools) fn handle_virtual_merge(

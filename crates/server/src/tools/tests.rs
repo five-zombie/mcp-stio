@@ -8392,3 +8392,206 @@ async fn t_sh_15_hover_and_workspace_symbols_require_lsp_exec_delegation() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn t_sh_15_rename_refs_and_format_lsp_gate_and_fallback() {
+    let now = now_ms();
+    let rt = runtime();
+    let ws_id = DEFAULT_WORKSPACE.to_string();
+    let dir = std::env::temp_dir().join(format!(
+        "mcp-studio-t-sh-15-wire-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(dir.join(".knowledges/docs")).unwrap();
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    seed_test_project_profile(&dir);
+    std::fs::write(dir.join(".knowledges/docs/spec.md"), "# Spec\n").unwrap();
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/lib.rs"),
+        "pub fn greet() -> i32 { 42 }\npub fn caller() -> i32 { greet() }\n",
+    )
+    .unwrap();
+
+    let sid = delegate_test_ticket_session(&rt, &ws_id);
+    {
+        let db = mcp_studio_core::lock(&rt.db);
+        mcp_studio_storage::workspaces::update(
+            db.conn(),
+            &ws_id,
+            &mcp_studio_storage::workspaces::WorkspacePatch {
+                project_dir: Some(dir.to_string_lossy().into_owned()),
+                symbol_source: Some("auto".to_string()),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+    }
+
+    // In `auto` mode without a warm/delegated LSP session, cross-file find, references,
+    // and rename preview fall back cleanly to `symbol_index`.
+    let find_ws = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "agent-sh15",
+            Some(&sid),
+            &json!({
+                "name": "symbol.find",
+                "arguments": { "name": "greet", "scope": "workspace" }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(find_ws["backend"], "symbol_index");
+    assert_eq!(find_ws["found"], true);
+
+    let refs_ws = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "agent-sh15",
+            Some(&sid),
+            &json!({
+                "name": "symbol.references",
+                "arguments": { "name": "greet", "scope": "workspace" }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(refs_ws["backend"], "symbol_index");
+
+    let rename_prev = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "agent-sh15",
+            Some(&sid),
+            &json!({
+                "name": "symbol.rename",
+                "arguments": { "old_name": "greet", "new_name": "hello", "preview": true }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rename_prev["backend"], "symbol_index");
+    assert_eq!(rename_prev["preview"], true);
+
+    // Single-file rename and formatted commit in `auto` (cold/undelegated) use tree_sitter/cli.
+    let created = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "agent-sh15",
+            Some(&sid),
+            &json!({
+                "name": "ticket.create",
+                "arguments": {
+                    "title": "Rename greet",
+                    "knowledge_refs": [".knowledges/docs/spec.md"],
+                    "files": [{ "op": "update", "path": "src/lib.rs" }]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    let tid = created["ticket_id"].as_str().unwrap().to_string();
+    rt.call_in_workspace_with_session(
+        &ws_id,
+        "agent-sh15",
+        Some(&sid),
+        &json!({ "name": "ticket.claim", "arguments": { "ticket_id": tid } }),
+    )
+    .await
+    .unwrap();
+    rt.call_in_workspace_with_session(
+        &ws_id,
+        "agent-sh15",
+        Some(&sid),
+        &json!({
+            "name": "buffer.open",
+            "arguments": { "ticket_id": tid, "path": "src/lib.rs" }
+        }),
+    )
+    .await
+    .unwrap();
+    let renamed = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "agent-sh15",
+            Some(&sid),
+            &json!({
+                "name": "symbol.rename",
+                "arguments": {
+                    "ticket_id": tid,
+                    "path": "src/lib.rs",
+                    "old_name": "greet",
+                    "new_name": "hello"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(renamed["backend"], "tree_sitter");
+    let committed = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "agent-sh15",
+            Some(&sid),
+            &json!({
+                "name": "buffer.commit",
+                "arguments": { "ticket_id": tid, "format": true }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(committed["committed"], true);
+    assert_eq!(committed["format_backend"], "cli");
+
+    // Strict `symbol_source = "lsp"` rejects undelegated rename preview, cross-file find, and refs.
+    {
+        let db = mcp_studio_core::lock(&rt.db);
+        mcp_studio_storage::workspaces::update(
+            db.conn(),
+            &ws_id,
+            &mcp_studio_storage::workspaces::WorkspacePatch {
+                symbol_source: Some("lsp".to_string()),
+                ..Default::default()
+            },
+            now + 1,
+        )
+        .unwrap();
+    }
+    for (name, args) in [
+        (
+            "symbol.find",
+            json!({ "name": "hello", "scope": "workspace" }),
+        ),
+        (
+            "symbol.references",
+            json!({ "name": "hello", "scope": "workspace" }),
+        ),
+        (
+            "symbol.rename",
+            json!({ "old_name": "hello", "new_name": "hi", "preview": true }),
+        ),
+    ] {
+        let err = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "agent-sh15",
+                Some(&sid),
+                &json!({ "name": name, "arguments": args }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "lsp_not_delegated", "tool={name}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

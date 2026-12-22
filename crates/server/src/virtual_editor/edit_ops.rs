@@ -571,6 +571,190 @@ impl VirtualEditorManager {
         })
     }
 
+    /// Snapshot the current UTF-8 buffer and SHA-256 digest for `symbol.rename` after validating
+    /// frozen state, staged deletion, and ticket manifest bounds (lets callers invoke LSP rename
+    /// outside the `virtual_editor` mutex).
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_symbol_rename_buffer(
+        &mut self,
+        workspace_id: &str,
+        ticket_id: &str,
+        branch: Option<&str>,
+        rel_path: &str,
+        old_name: &str,
+        now_ms: i64,
+    ) -> Result<(String, String), String> {
+        let branch_name = match branch {
+            Some(b) if !b.trim().is_empty() => Some(validate_branch_name(b)?),
+            _ => None,
+        };
+        let ws = self
+            .workspaces
+            .get_mut(workspace_id)
+            .ok_or_else(|| "no open buffer for this workspace".to_string())?;
+        let (store_id, sess) = match &branch_name {
+            Some(b) => (
+                branch_store_id(ticket_id, rel_path, b),
+                ws.branches
+                    .get_mut(&(ticket_id.to_string(), rel_path.to_string(), b.clone()))
+                    .ok_or_else(|| {
+                        format!("branch '{b}' not found for ticket '{ticket_id}' on '{rel_path}'")
+                    })?,
+            ),
+            None => (
+                session_store_id(ticket_id, rel_path),
+                ws.sessions
+                    .get_mut(&(ticket_id.to_string(), rel_path.to_string()))
+                    .ok_or_else(|| {
+                        format!("no open buffer for ticket '{ticket_id}' on '{rel_path}'")
+                    })?,
+            ),
+        };
+        if sess.frozen {
+            return Err("buffer is frozen because ticket is pending".to_string());
+        }
+        if sess.staged_delete {
+            return Err(format!(
+                "file '{rel_path}' is marked for whole-file deletion and cannot accept symbol edits"
+            ));
+        }
+        let whole_file = sess.has_whole_file_write();
+        let allowed_syms = sess.allowed_update_symbols();
+        if !whole_file && !allowed_syms.contains(&old_name) {
+            return Err(format!(
+                "symbol '{old_name}' on '{rel_path}' is outside ticket manifest update targets ({allowed_syms:?})"
+            ));
+        }
+        ws.store.tick(now_ms);
+        ensure_materialized_in(
+            &mut ws.store,
+            &ws.project_dir,
+            &store_id,
+            rel_path,
+            &sess.base_trunk,
+        )?;
+        let before_bytes = ws
+            .store
+            .preview(&store_id, rel_path)
+            .map_err(|e| format!("buffer read failed: {e}"))?;
+        let before_hash = mcp_studio_core::editor::diff::sha256_bytes(&before_bytes);
+        let before_str = String::from_utf8(before_bytes)
+            .map_err(|_| "file is not valid UTF-8 for AST symbol editing".to_string())?;
+        Ok((before_str, before_hash))
+    }
+
+    /// Apply externally computed `symbol.rename` edits (e.g. from LSP `textDocument/rename`),
+    /// verifying `expected_hash` so concurrent buffer mutations fail closed without corrupting
+    /// byte offsets.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_symbol_rename_edits(
+        &mut self,
+        workspace_id: &str,
+        ticket_id: &str,
+        branch: Option<&str>,
+        rel_path: &str,
+        old_name: &str,
+        expected_hash: &str,
+        planned: Vec<BlockEdit>,
+        now_ms: i64,
+    ) -> Result<PatchBufferOutput, String> {
+        let branch_name = match branch {
+            Some(b) if !b.trim().is_empty() => Some(validate_branch_name(b)?),
+            _ => None,
+        };
+        let ws = self
+            .workspaces
+            .get_mut(workspace_id)
+            .ok_or_else(|| "no open buffer for this workspace".to_string())?;
+        let (store_id, sess) = match &branch_name {
+            Some(b) => (
+                branch_store_id(ticket_id, rel_path, b),
+                ws.branches
+                    .get_mut(&(ticket_id.to_string(), rel_path.to_string(), b.clone()))
+                    .ok_or_else(|| {
+                        format!("branch '{b}' not found for ticket '{ticket_id}' on '{rel_path}'")
+                    })?,
+            ),
+            None => (
+                session_store_id(ticket_id, rel_path),
+                ws.sessions
+                    .get_mut(&(ticket_id.to_string(), rel_path.to_string()))
+                    .ok_or_else(|| {
+                        format!("no open buffer for ticket '{ticket_id}' on '{rel_path}'")
+                    })?,
+            ),
+        };
+        if sess.frozen {
+            return Err("buffer is frozen because ticket is pending".to_string());
+        }
+        if sess.staged_delete {
+            return Err(format!(
+                "file '{rel_path}' is marked for whole-file deletion and cannot accept symbol edits"
+            ));
+        }
+        let whole_file = sess.has_whole_file_write();
+        let allowed_syms = sess.allowed_update_symbols();
+        if !whole_file && !allowed_syms.contains(&old_name) {
+            return Err(format!(
+                "symbol '{old_name}' on '{rel_path}' is outside ticket manifest update targets ({allowed_syms:?})"
+            ));
+        }
+        ws.store.tick(now_ms);
+        ensure_materialized_in(
+            &mut ws.store,
+            &ws.project_dir,
+            &store_id,
+            rel_path,
+            &sess.base_trunk,
+        )?;
+        let before_bytes = ws
+            .store
+            .preview(&store_id, rel_path)
+            .map_err(|e| format!("buffer read failed: {e}"))?;
+        let current_hash = mcp_studio_core::editor::diff::sha256_bytes(&before_bytes);
+        if current_hash != expected_hash {
+            return Err("buffer changed concurrently while awaiting LSP rename edits".to_string());
+        }
+        let before_str = String::from_utf8(before_bytes)
+            .map_err(|_| "file is not valid UTF-8 for AST symbol editing".to_string())?;
+        let mut sorted = planned;
+        sorted.sort_by_key(|a| std::cmp::Reverse(a.start));
+        let mut next_edits = sess.edits.clone();
+        for e in &sorted {
+            next_edits = compose_live_edit(
+                &sess.base_trunk,
+                &next_edits,
+                e.start,
+                e.end,
+                &e.replacement,
+                ticket_id,
+                &e.block,
+            )
+            .map_err(|err| format!("buffer patch failed: {err}"))?;
+        }
+        let mut patch_bytes = 0usize;
+        for e in &sorted {
+            patch_bytes = patch_bytes.saturating_add(e.replacement.len());
+            ws.store
+                .patch(&store_id, rel_path, e.start, e.end, &e.replacement)
+                .map_err(|err| format!("buffer patch failed: {err}"))?;
+        }
+        let after_bytes = ws
+            .store
+            .preview(&store_id, rel_path)
+            .map_err(|e| format!("buffer read failed: {e}"))?;
+        let after_str = String::from_utf8_lossy(&after_bytes).into_owned();
+        let diff = build_unified_diff(rel_path, &before_str, &after_str, 3);
+        let target_bytes = sess.base_trunk.len();
+        sess.edits = next_edits;
+        Ok(PatchBufferOutput {
+            edit_count: sess.edits.len(),
+            patch_bytes,
+            target_bytes,
+            diff,
+        })
+    }
+
     /// Apply a declarative tree-sitter AST query transform (`symbol.transform`, `AUD-16`)
     /// directly onto an open virtual buffer or CoW branch, enforcing `D31` manifest bounds.
     #[allow(clippy::too_many_arguments)]

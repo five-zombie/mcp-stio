@@ -227,8 +227,7 @@ impl CommitPipeline {
         &mut self.gate
     }
 
-    /// Run a commit. `preflight` receives the stitched contents and may
-    /// reject them (e.g. syntax/compile check).
+    /// Run a commit using the built-in CLI formatter when `auto_format` is enabled.
     pub fn commit<F>(
         &mut self,
         store: &mut BufferStore,
@@ -238,6 +237,28 @@ impl CommitPipeline {
     ) -> Result<CommitOutcome, CommitError>
     where
         F: FnOnce(&[u8]) -> Result<(), String>,
+    {
+        self.commit_with_formatter(
+            store,
+            req,
+            preflight,
+            |bytes, lang, path| format_bytes_in_memory_for_path(bytes, lang, Some(path)),
+            now_ms,
+        )
+    }
+
+    /// Run a commit with a custom in-memory formatter invoked when `auto_format` is enabled.
+    pub fn commit_with_formatter<F, G>(
+        &mut self,
+        store: &mut BufferStore,
+        req: &CommitRequest<'_>,
+        preflight: F,
+        format_fn: G,
+        now_ms: i64,
+    ) -> Result<CommitOutcome, CommitError>
+    where
+        F: FnOnce(&[u8]) -> Result<(), String>,
+        G: FnOnce(&[u8], Option<mcp_studio_ast_engine::AstLanguage>, &str) -> Vec<u8>,
     {
         match self.gate.begin(req.path, req.ticket_id, now_ms) {
             Begin::Deferred => return Ok(CommitOutcome::Deferred),
@@ -268,7 +289,7 @@ impl CommitPipeline {
             )?;
             preflight(&stitched).map_err(CommitError::Preflight)?;
             let formatted = if auto_format {
-                format_bytes_in_memory_for_path(&stitched, detected_lang, Some(req.path))
+                format_fn(&stitched, detected_lang, req.path)
             } else {
                 stitched
             };

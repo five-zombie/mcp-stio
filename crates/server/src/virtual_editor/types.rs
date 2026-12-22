@@ -84,10 +84,12 @@ pub enum SymbolOp {
     },
 }
 
-/// Execution flags for [`VirtualEditorManager::commit_ticket`] (`I2-B.2`).
+/// Execution flags for [`VirtualEditorManager::commit_ticket`] (`I2-B.2`, `T-SH.15`).
 #[derive(Default)]
 pub struct CommitOptions<'a> {
     pub auto_format: bool,
+    pub format_lsp_allowed: bool,
+    pub format_lsp_strict: bool,
     pub skip_syntax_preflight: bool,
     pub diagnostic_resolver: Option<&'a CompositeSymbolSource>,
 }

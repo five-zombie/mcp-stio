@@ -6,7 +6,9 @@ use std::time::Duration;
 use mcp_studio_ast_engine::AstLanguage;
 use mcp_studio_core::editor::buffer::safe_relative;
 use mcp_studio_core::editor::commit::{CommitOutcome, CommitRequest};
-use mcp_studio_core::editor::diff::{build_unified_diff, sha256_bytes};
+use mcp_studio_core::editor::diff::{
+    build_unified_diff, format_bytes_in_memory_for_path, sha256_bytes,
+};
 use mcp_studio_core::editor::preflight::syntax_preflight_in;
 use mcp_studio_core::editor::stitcher::BlockEdit;
 use mcp_studio_core::tickets::{FileOp, FileTarget};
@@ -29,6 +31,29 @@ impl VirtualEditorManager {
         options: CommitOptions<'_>,
         now_ms: i64,
     ) -> Result<Vec<CommittedFileEntry>, String> {
+        self.commit_ticket_detailed(
+            workspace_id,
+            project_dir,
+            ticket_id,
+            manifest,
+            options,
+            now_ms,
+        )
+        .map(|(entries, _)| entries)
+    }
+
+    /// Variant of [`Self::commit_ticket`] that also reports which formatter backend ran
+    /// (`Some("lsp")`, `Some("cli")`, or `None` when `auto_format` is false).
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_ticket_detailed(
+        &mut self,
+        workspace_id: &str,
+        project_dir: &Path,
+        ticket_id: &str,
+        manifest: &[FileTarget],
+        options: CommitOptions<'_>,
+        now_ms: i64,
+    ) -> Result<(Vec<CommittedFileEntry>, Option<&'static str>), String> {
         let ws = self.ensure_workspace(workspace_id, project_dir)?;
 
         let mut ticket_paths: Vec<String> = ws
@@ -162,6 +187,7 @@ impl VirtualEditorManager {
         }
 
         let mut committed_entries = Vec::new();
+        let mut format_backend: Option<&'static str> = None;
 
         // Phase 2: Execute non-delete open sessions (create / update) through CommitPipeline.
         for (path, sess, committed_since_base, expected_stitched) in prevalidated {
@@ -190,7 +216,8 @@ impl VirtualEditorManager {
             let before_content = String::from_utf8_lossy(&before_disk_bytes).into_owned();
 
             ws.pipeline.set_auto_format(options.auto_format);
-            let commit_res = ws.pipeline.commit(
+            let mut file_format_backend: Option<&'static str> = None;
+            let commit_res = ws.pipeline.commit_with_formatter(
                 &mut ws.store,
                 &req,
                 |bytes| {
@@ -200,9 +227,47 @@ impl VirtualEditorManager {
                     }
                     Ok(())
                 },
+                |bytes, lang, rel_path| {
+                    if options.format_lsp_allowed
+                        && let Some(ast_lang) = lang
+                        && let Ok(text) = std::str::from_utf8(bytes)
+                        && let Some(bin) =
+                            mcp_studio_ast_engine::detect_lsp_in_path_for_project(ast_lang, project_dir)
+                    {
+                        let lsp = mcp_studio_ast_engine::LspSidecarSource::new(project_dir)
+                            .with_language(ast_lang)
+                            .with_file_path(rel_path)
+                            .with_binary(bin);
+                        if options.format_lsp_strict || lsp.is_session_warm() {
+                            let opts =
+                                mcp_studio_ast_engine::LspFormattingOptions::for_language(ast_lang);
+                            match lsp.format_document(text, &opts) {
+                                Ok(Some(formatted)) => {
+                                    file_format_backend = Some("lsp");
+                                    return formatted.into_bytes();
+                                }
+                                Ok(None) => {}
+                                Err(e) => {
+                                    eprintln!(
+                                        "mcp-studio: LSP formatting failed for '{rel_path}', falling back to CLI formatter: {e}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    file_format_backend = Some("cli");
+                    format_bytes_in_memory_for_path(bytes, lang, Some(rel_path))
+                },
                 now_ms,
             );
             ws.pipeline.set_auto_format(false);
+            if let Some(fb) = file_format_backend {
+                format_backend = Some(match format_backend {
+                    Some("lsp") if fb == "lsp" => "lsp",
+                    Some(_) => "cli",
+                    None => fb,
+                });
+            }
             let outcome = match commit_res {
                 Ok(out) => out,
                 Err(e) => {
@@ -298,7 +363,7 @@ impl VirtualEditorManager {
         }
         prune_orphan_committed_logs(ws);
 
-        Ok(committed_entries)
+        Ok((committed_entries, format_backend))
     }
 
     /// Stream-copy a reference asset from `<knowledge_dir>/raw-assets/` into the workspace source

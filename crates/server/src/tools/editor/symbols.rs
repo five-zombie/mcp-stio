@@ -26,6 +26,7 @@ impl ToolRuntime {
     fn preview_workspace_symbol_rename(
         &self,
         workspace_id: &str,
+        session_id: Option<&str>,
         args: &Value,
         now: i64,
     ) -> Result<Value, ToolFailure> {
@@ -53,8 +54,13 @@ impl ToolRuntime {
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let rel_path_opt = args
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
 
-        let (proj_dir, ignored) = {
+        let (proj_dir, ignored, symbol_source_mode) = {
             let conn = mcp_studio_core::lock(&self.db);
             let ws = mcp_studio_storage::workspaces::get(conn.conn(), workspace_id)
                 .map_err(|e| ToolFailure::new("db_error", e.to_string()))?
@@ -66,8 +72,22 @@ impl ToolRuntime {
                 ));
             }
             let ignored = self.parse_workspace_ignored_paths(&ws.ignored_paths_json)?;
-            (PathBuf::from(&ws.project_dir), ignored)
+            (PathBuf::from(&ws.project_dir), ignored, ws.symbol_source)
         };
+        if let Some(p) = rel_path_opt {
+            mcp_studio_core::policy::resolve_safe_path(&proj_dir, p, &ignored, false, &[])
+                .map_err(|e| ToolFailure::new("scope_denied", e.to_string()))?;
+        }
+        let mode =
+            mcp_studio_ast_engine::SymbolSourceMode::parse(&symbol_source_mode).unwrap_or_default();
+        let lsp_allowed = self.effective_lsp_allowed(workspace_id, session_id, mode, now)?;
+        if matches!(mode, mcp_studio_ast_engine::SymbolSourceMode::Lsp) && !lsp_allowed {
+            return Err(ToolFailure::new(
+                "lsp_not_delegated",
+                "session is not delegated for lsp_exec (D44)",
+            ));
+        }
+
         self.sync_workspace_index_nonblocking(workspace_id, &proj_dir, &ignored, now)?;
 
         let (defs, refs, manifest_paths) = {
@@ -98,6 +118,113 @@ impl ToolRuntime {
             }
             (defs, refs, mpaths)
         };
+
+        // Optional LSP rename preview path (never executes `workspace/applyEdit`).
+        let lsp_anchor = rel_path_opt.or_else(|| defs.first().map(|d| d.path.as_str()));
+        if lsp_allowed
+            && let Some(anchor_rel) = lsp_anchor
+            && let Some(lang) = mcp_studio_ast_engine::AstLanguage::from_path(anchor_rel)
+            && let Some(lsp_bin) =
+                mcp_studio_ast_engine::detect_lsp_in_path_for_project(lang, &proj_dir)
+        {
+            let lsp = mcp_studio_ast_engine::LspSidecarSource::new(&proj_dir)
+                .with_language(lang)
+                .with_file_path(anchor_rel)
+                .with_binary(lsp_bin);
+            let is_strict = matches!(mode, mcp_studio_ast_engine::SymbolSourceMode::Lsp);
+            if (is_strict || lsp.is_session_warm())
+                && let Ok(anchor_abs) = mcp_studio_core::policy::resolve_safe_path(
+                    &proj_dir,
+                    anchor_rel,
+                    &ignored,
+                    false,
+                    &[],
+                )
+                && let Ok(anchor_src) = std::fs::read_to_string(&anchor_abs)
+            {
+                let prepare_res = lsp.prepare_rename_symbol(&anchor_src, old_name);
+                let rename_res = match prepare_res {
+                    Ok(_) => lsp.rename_symbol(&anchor_src, old_name, new_name),
+                    Err(e) => Err(e),
+                };
+                match rename_res {
+                    Ok(Some(ws_edit)) => {
+                        let affected_files: Vec<String> = {
+                            let set: std::collections::BTreeSet<String> =
+                                ws_edit.documents.iter().map(|d| d.path.clone()).collect();
+                            set.into_iter().collect()
+                        };
+                        let mut in_manifest_files = Vec::new();
+                        let mut out_of_manifest_files = Vec::new();
+                        for p in &affected_files {
+                            if manifest_paths.contains(p) {
+                                in_manifest_files.push(p.clone());
+                            } else {
+                                out_of_manifest_files.push(p.clone());
+                            }
+                        }
+                        let suggested_manifest_targets: Vec<Value> = out_of_manifest_files
+                            .iter()
+                            .map(|p| json!({ "op": "update", "path": p }))
+                            .collect();
+                        let edits_json: Vec<Value> = ws_edit
+                            .documents
+                            .iter()
+                            .map(|doc| {
+                                let doc_edits: Vec<Value> = doc
+                                    .edits
+                                    .iter()
+                                    .map(|e| {
+                                        json!({
+                                            "start_byte": e.span.byte_range.map(|(s, _)| s),
+                                            "end_byte": e.span.byte_range.map(|(_, end)| end),
+                                            "start_line": e.span.start.row + 1,
+                                            "start_column": e.span.start.column + 1,
+                                            "end_line": e.span.end.row + 1,
+                                            "end_column": e.span.end.column + 1,
+                                            "new_text": e.new_text,
+                                        })
+                                    })
+                                    .collect();
+                                json!({
+                                    "path": doc.path,
+                                    "version": doc.version,
+                                    "in_manifest": manifest_paths.contains(&doc.path),
+                                    "edits": doc_edits,
+                                })
+                            })
+                            .collect();
+                        let total_edits = ws_edit.total_edits();
+                        let safe_single_file =
+                            out_of_manifest_files.is_empty() && affected_files.len() <= 1;
+                        return Ok(json!({
+                            "preview": true,
+                            "backend": "lsp",
+                            "old_name": old_name,
+                            "new_name": new_name,
+                            "ticket_id": ticket_id_opt,
+                            "edits": edits_json,
+                            "total_edits": total_edits,
+                            "total_occurrences": total_edits,
+                            "affected_files": affected_files,
+                            "in_manifest_files": in_manifest_files,
+                            "out_of_manifest_files": out_of_manifest_files,
+                            "suggested_manifest_targets": suggested_manifest_targets,
+                            "safe_single_file": safe_single_file,
+                        }));
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        if is_strict {
+                            return Err(ToolFailure::new("ast_error", e.to_string()));
+                        }
+                        eprintln!(
+                            "mcp-studio: LSP rename preview failed for '{old_name}', falling back to symbol_index: {e}"
+                        );
+                    }
+                }
+            }
+        }
 
         let mut affected_set: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
@@ -158,6 +285,7 @@ impl ToolRuntime {
 
         Ok(json!({
             "preview": true,
+            "backend": "symbol_index",
             "old_name": old_name,
             "new_name": new_name,
             "ticket_id": ticket_id_opt,
@@ -187,7 +315,7 @@ impl ToolRuntime {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false)
         {
-            return self.preview_workspace_symbol_rename(workspace_id, args, now);
+            return self.preview_workspace_symbol_rename(workspace_id, session_id, args, now);
         }
 
         let tid = args
@@ -300,10 +428,147 @@ impl ToolRuntime {
             now,
         )?;
 
-        let out = {
-            let mut ve = mcp_studio_core::lock(&self.virtual_editor);
-            ve.apply_symbol_op(workspace_id, tid, branch, rel_path, op, now)
-                .map_err(|e| ToolFailure::new("symbol_edit_error", e))?
+        let mut symbol_backend = "tree_sitter";
+        let mut lsp_other_files: Vec<String> = Vec::new();
+        let lsp_rename_out = if let crate::virtual_editor::SymbolOp::Rename {
+            ref old_name,
+            ref new_name,
+        } = op
+        {
+            let ws_meta = {
+                let conn = mcp_studio_core::lock(&self.db);
+                mcp_studio_storage::workspaces::get(conn.conn(), workspace_id)
+                    .map_err(|e| ToolFailure::new("db_error", e.to_string()))?
+                    .filter(|ws| !ws.project_dir.trim().is_empty())
+                    .map(|ws| (PathBuf::from(&ws.project_dir), ws.symbol_source))
+            };
+            if let Some((proj_dir, mode_str)) = ws_meta {
+                let mode =
+                    mcp_studio_ast_engine::SymbolSourceMode::parse(&mode_str).unwrap_or_default();
+                let lsp_allowed =
+                    self.effective_lsp_allowed(workspace_id, session_id, mode, now)?;
+                let is_strict = matches!(mode, mcp_studio_ast_engine::SymbolSourceMode::Lsp);
+                if is_strict && !lsp_allowed {
+                    return Err(ToolFailure::new(
+                        "lsp_not_delegated",
+                        "session is not delegated for lsp_exec (D44)",
+                    ));
+                }
+                if lsp_allowed
+                    && let Some(lang) = mcp_studio_ast_engine::AstLanguage::from_path(rel_path)
+                    && let Some(lsp_bin) =
+                        mcp_studio_ast_engine::detect_lsp_in_path_for_project(lang, &proj_dir)
+                {
+                    let lsp = mcp_studio_ast_engine::LspSidecarSource::new(&proj_dir)
+                        .with_language(lang)
+                        .with_file_path(rel_path)
+                        .with_binary(lsp_bin);
+                    if is_strict || lsp.is_session_warm() {
+                        let (before_str, before_hash) = {
+                            let mut ve = mcp_studio_core::lock(&self.virtual_editor);
+                            ve.read_symbol_rename_buffer(
+                                workspace_id,
+                                tid,
+                                branch,
+                                rel_path,
+                                old_name,
+                                now,
+                            )
+                            .map_err(|e| ToolFailure::new("symbol_edit_error", e))?
+                        };
+                        let prepare_res = lsp.prepare_rename_symbol(&before_str, old_name);
+                        let rename_res = match prepare_res {
+                            Ok(_) => lsp.rename_symbol(&before_str, old_name, new_name),
+                            Err(e) => Err(e),
+                        };
+                        match rename_res {
+                            Ok(Some(ws_edit)) => {
+                                let norm_target = rel_path.trim().trim_start_matches("./");
+                                let mut planned = Vec::new();
+                                let mut incomplete_span = false;
+                                for doc in &ws_edit.documents {
+                                    if doc.path.trim_start_matches("./") == norm_target {
+                                        for e in &doc.edits {
+                                            if let Some((start, end)) = e.span.byte_range
+                                                && start <= end
+                                                && end <= before_str.len()
+                                            {
+                                                planned.push(
+                                                    mcp_studio_core::editor::stitcher::BlockEdit {
+                                                        start,
+                                                        end,
+                                                        replacement: e.new_text.clone(),
+                                                        ticket_id: tid.to_string(),
+                                                        block: old_name.to_string(),
+                                                    },
+                                                );
+                                            } else {
+                                                incomplete_span = true;
+                                            }
+                                        }
+                                    } else {
+                                        lsp_other_files.push(doc.path.clone());
+                                    }
+                                }
+                                if incomplete_span {
+                                    if is_strict {
+                                        return Err(ToolFailure::new(
+                                            "ast_error",
+                                            "LSP rename edit returned invalid or missing byte range",
+                                        ));
+                                    }
+                                    None
+                                } else if !planned.is_empty() {
+                                    symbol_backend = "lsp";
+                                    let mut ve = mcp_studio_core::lock(&self.virtual_editor);
+                                    Some(
+                                        ve.apply_symbol_rename_edits(
+                                            workspace_id,
+                                            tid,
+                                            branch,
+                                            rel_path,
+                                            old_name,
+                                            &before_hash,
+                                            planned,
+                                            now,
+                                        )
+                                        .map_err(|e| ToolFailure::new("symbol_edit_error", e))?,
+                                    )
+                                } else {
+                                    None
+                                }
+                            }
+                            Ok(None) => None,
+                            Err(e) => {
+                                if is_strict {
+                                    return Err(ToolFailure::new("ast_error", e.to_string()));
+                                }
+                                eprintln!(
+                                    "mcp-studio: LSP symbol.rename failed for '{old_name}', falling back to tree-sitter: {e}"
+                                );
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let out = match lsp_rename_out {
+            Some(out) => out,
+            None => {
+                let mut ve = mcp_studio_core::lock(&self.virtual_editor);
+                ve.apply_symbol_op(workspace_id, tid, branch, rel_path, op, now)
+                    .map_err(|e| ToolFailure::new("symbol_edit_error", e))?
+            }
         };
         {
             let conn = mcp_studio_core::lock(&self.db);
@@ -328,6 +593,7 @@ impl ToolRuntime {
             "ticket_id": tid,
             "path": rel_path,
             "symbol": lock_sym,
+            "backend": symbol_backend,
             "edit_count": out.edit_count,
             "patch_bytes": out.patch_bytes,
             "buffer_hash": out.diff.after_hash,
@@ -384,6 +650,11 @@ impl ToolRuntime {
                         .collect();
                 let mut out_of_manifest: std::collections::BTreeSet<String> =
                     std::collections::BTreeSet::new();
+                for p in &lsp_other_files {
+                    if p != rel_path && !manifest_paths.contains(p) {
+                        out_of_manifest.insert(p.clone());
+                    }
+                }
                 if let Ok(refs) = mcp_studio_storage::symbol_index::find_references(
                     conn.conn(),
                     workspace_id,
