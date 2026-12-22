@@ -63,7 +63,10 @@ const JS_PROXY_HUB: &str = include_str!("../assets/js/proxy-hub.js");
 const JS_TUNNEL_HOSTS: &str = include_str!("../assets/js/tunnel-hosts.js");
 const JS_WORKSPACE: &str = include_str!("../assets/js/workspace.js");
 const JS_COMMANDS: &str = include_str!("../assets/js/commands.js");
+const JS_TICKETS_LOGS: &str = include_str!("../assets/js/tickets-logs.js");
 const JS_TICKETS: &str = include_str!("../assets/js/tickets.js");
+const JS_TICKETS_GOVERNANCE: &str = include_str!("../assets/js/tickets-governance.js");
+const JS_TICKETS_LIVE: &str = include_str!("../assets/js/tickets-live.js");
 const JS_RAW_ASSETS: &str = include_str!("../assets/js/raw-assets.js");
 const JS_DOCS_EN: &str = include_str!("../assets/js/docs-en.js");
 const JS_DOCS_ID: &str = include_str!("../assets/js/docs-id.js");
@@ -376,7 +379,13 @@ pub fn router(state: SharedState) -> Router {
         .route("/assets/js/tunnel-hosts.js", get(asset_js_tunnel_hosts))
         .route("/assets/js/workspace.js", get(asset_js_workspace))
         .route("/assets/js/commands.js", get(asset_js_commands))
+        .route("/assets/js/tickets-logs.js", get(asset_js_tickets_logs))
         .route("/assets/js/tickets.js", get(asset_js_tickets))
+        .route(
+            "/assets/js/tickets-governance.js",
+            get(asset_js_tickets_governance),
+        )
+        .route("/assets/js/tickets-live.js", get(asset_js_tickets_live))
         .route("/assets/js/raw-assets.js", get(asset_js_raw_assets))
         .route("/assets/js/docs-en.js", get(asset_js_docs_en))
         .route("/assets/js/docs-id.js", get(asset_js_docs_id))
@@ -1382,8 +1391,20 @@ async fn asset_js_commands() -> impl IntoResponse {
     js_asset(JS_COMMANDS)
 }
 
+async fn asset_js_tickets_logs() -> impl IntoResponse {
+    js_asset(JS_TICKETS_LOGS)
+}
+
 async fn asset_js_tickets() -> impl IntoResponse {
     js_asset(JS_TICKETS)
+}
+
+async fn asset_js_tickets_governance() -> impl IntoResponse {
+    js_asset(JS_TICKETS_GOVERNANCE)
+}
+
+async fn asset_js_tickets_live() -> impl IntoResponse {
+    js_asset(JS_TICKETS_LIVE)
 }
 
 async fn asset_js_raw_assets() -> impl IntoResponse {
