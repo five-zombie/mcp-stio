@@ -1,0 +1,36 @@
+@media (max-width: 900px) {
+  .cf-host-row, .ra-summary-grid, .ra-upload-controls { grid-template-columns: 1fr; }
+  .cf-host-dot { display: none; }
+  .tickets-layout, .inspector-layout, .docs-layout, .docs-pager-grid, .docs-recs-grid { grid-template-columns: 1fr; }
+  .docs-sidebar-col { position: static; max-height: none; }
+  .docs-blog-card { padding: 18px 16px; }
+  .kv-headers { grid-template-columns: 1fr; gap: 2px; }
+  .app-shell,
+  .app-shell.is-sidebar-collapsed { grid-template-columns: 1fr; }
+  #sidebar-toggle { display: none; }
+  .sidebar { position: static; height: auto; border-right: 0; border-bottom: 1px solid var(--border); }
+  .main-area { padding: 18px 16px 48px; }
+  .ws-row { grid-template-columns: 1fr; gap: 8px; }
+  .ws-row-actions { justify-content: flex-start; }
+  .panel-grid,
+  .card-grid-2,
+  .card-grid-3,
+  .card-grid-4,
+  .grid-cols-2,
+  .grid-cols-3,
+  .grid-cols-4 { grid-template-columns: 1fr; }
+}
+
+@media (max-width: 480px) {
+  #consent-details { grid-template-columns: 1fr; gap: 4px; }
+  #consent-details dt:not(:first-child) { margin-top: 6px; }
+  .consent-actions { grid-template-columns: 1fr; }
+  .folder-create-row .btn,
+  #modal-folder .modal-foot .btn {
+    min-height: 44px;
+    flex: 1 1 auto;
+  }
+  #modal-folder .folder-item {
+    min-height: 44px;
+  }
+}

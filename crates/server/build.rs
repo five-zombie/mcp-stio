@@ -1,24 +1,47 @@
-//! Compile-time assembler for dashboard HTML partials.
+//! Compile-time assembler for dashboard HTML and CSS partials.
 //!
 //! Expands `<!-- @include partials/<name>.html -->` markers in
-//! `src/assets/index.html` into `$OUT_DIR/index.html` so the embedded
-//! `INDEX_HTML` constant remains a single static string with zero runtime cost.
+//! `src/assets/index.html` into `$OUT_DIR/index.html` and
+//! `/* @include styles/<name>.css */` markers in `src/assets/app.css` into
+//! `$OUT_DIR/app.css` so the embedded `INDEX_HTML` and `APP_CSS` constants
+//! remain single static strings with zero runtime cost.
 
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 
-const INCLUDE_PREFIX: &str = "<!-- @include ";
-const INCLUDE_SUFFIX: &str = " -->";
+struct IncludeSpec {
+    entry: &'static str,
+    prefix: &'static str,
+    suffix: &'static str,
+    allowed_dir: &'static str,
+    ext: &'static str,
+}
+
+const HTML_SPEC: IncludeSpec = IncludeSpec {
+    entry: "index.html",
+    prefix: "<!-- @include ",
+    suffix: " -->",
+    allowed_dir: "partials/",
+    ext: ".html",
+};
+
+const CSS_SPEC: IncludeSpec = IncludeSpec {
+    entry: "app.css",
+    prefix: "/* @include ",
+    suffix: " */",
+    allowed_dir: "styles/",
+    ext: ".css",
+};
 
 fn fail(msg: &str) -> ! {
     eprintln!("build.rs error: {msg}");
     process::exit(1);
 }
 
-fn validate_partial_rel(rel: &str) -> &str {
-    if !rel.starts_with("partials/") || !rel.ends_with(".html") {
+fn validate_partial_rel<'a>(rel: &'a str, spec: &IncludeSpec) -> &'a str {
+    if !rel.starts_with(spec.allowed_dir) || !rel.ends_with(spec.ext) {
         fail(&format!("disallowed include path: {rel}"));
     }
     if rel.contains("..") || rel.contains('\\') {
@@ -27,22 +50,22 @@ fn validate_partial_rel(rel: &str) -> &str {
     rel
 }
 
-fn expand_index_html(assets_dir: &Path) -> String {
-    let index_path = assets_dir.join("index.html");
-    println!("cargo:rerun-if-changed={}", index_path.display());
+fn expand_asset(assets_dir: &Path, spec: &IncludeSpec) -> String {
+    let entry_path = assets_dir.join(spec.entry);
+    println!("cargo:rerun-if-changed={}", entry_path.display());
 
-    let source = match fs::read_to_string(&index_path) {
+    let source = match fs::read_to_string(&entry_path) {
         Ok(s) => s,
-        Err(e) => fail(&format!("failed to read {}: {e}", index_path.display())),
+        Err(e) => fail(&format!("failed to read {}: {e}", entry_path.display())),
     };
 
     let mut out = String::with_capacity(source.len().saturating_mul(4));
     for chunk in source.split_inclusive('\n') {
         let trimmed = chunk.trim();
-        if let Some(rest) = trimmed.strip_prefix(INCLUDE_PREFIX)
-            && let Some(raw_rel) = rest.strip_suffix(INCLUDE_SUFFIX)
+        if let Some(rest) = trimmed.strip_prefix(spec.prefix)
+            && let Some(raw_rel) = rest.strip_suffix(spec.suffix)
         {
-            let rel = validate_partial_rel(raw_rel.trim());
+            let rel = validate_partial_rel(raw_rel.trim(), spec);
             let partial_path = assets_dir.join(rel);
             println!("cargo:rerun-if-changed={}", partial_path.display());
             let partial = match fs::read_to_string(&partial_path) {
@@ -57,6 +80,14 @@ fn expand_index_html(assets_dir: &Path) -> String {
     out
 }
 
+fn write_assembled_asset(assets_dir: &Path, out_dir: &Path, spec: &IncludeSpec) {
+    let assembled = expand_asset(assets_dir, spec);
+    let dest_path = out_dir.join(spec.entry);
+    if let Err(e) = fs::write(&dest_path, assembled) {
+        fail(&format!("failed to write {}: {e}", dest_path.display()));
+    }
+}
+
 fn main() {
     let manifest_dir = match env::var("CARGO_MANIFEST_DIR") {
         Ok(v) => PathBuf::from(v),
@@ -68,10 +99,6 @@ fn main() {
     };
 
     let assets_dir = manifest_dir.join("src").join("assets");
-    let assembled = expand_index_html(&assets_dir);
-
-    let dest_path = out_dir.join("index.html");
-    if let Err(e) = fs::write(&dest_path, assembled) {
-        fail(&format!("failed to write {}: {e}", dest_path.display()));
-    }
+    write_assembled_asset(&assets_dir, &out_dir, &HTML_SPEC);
+    write_assembled_asset(&assets_dir, &out_dir, &CSS_SPEC);
 }
