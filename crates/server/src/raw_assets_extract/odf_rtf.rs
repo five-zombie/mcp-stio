@@ -131,6 +131,16 @@ pub(super) fn extract_odp(
     ))
 }
 
+pub(super) fn parse_ods_col_repeat(tag_raw: &str) -> usize {
+    match extract_xml_attr(tag_raw, "table:number-columns-repeated") {
+        Some(raw_val) => match raw_val.trim().parse::<usize>() {
+            Ok(n) if n >= 1 => n,
+            Ok(_) | Err(_) => 1,
+        },
+        None => 1,
+    }
+}
+
 fn parse_ods_table_tsv(table_xml: &str) -> String {
     let mut out = String::new();
     let mut row_cells: Vec<String> = Vec::new();
@@ -174,19 +184,14 @@ fn parse_ods_table_tsv(table_xml: &str) -> String {
                             cell_val.clear();
                             cell_repeat = 1;
                         } else if self_closing {
-                            let reps = extract_xml_attr(raw, "table:number-columns-repeated")
-                                .and_then(|s| s.parse::<usize>().ok())
-                                .unwrap_or(1)
-                                .clamp(1, MAX_ODS_COL_REPEAT);
+                            let reps = parse_ods_col_repeat(raw).clamp(1, MAX_ODS_COL_REPEAT);
                             for _ in 0..reps {
                                 row_cells.push(String::new());
                             }
                         } else {
                             in_cell = true;
                             cell_val.clear();
-                            cell_repeat = extract_xml_attr(raw, "table:number-columns-repeated")
-                                .and_then(|s| s.parse::<usize>().ok())
-                                .unwrap_or(1);
+                            cell_repeat = parse_ods_col_repeat(raw);
                         }
                     }
                     "text:p" | "text:h" if in_cell => {

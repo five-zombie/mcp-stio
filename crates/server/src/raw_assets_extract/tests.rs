@@ -555,3 +555,38 @@ fn t42_3_real_host_ffprobe_and_ffmpeg_frame_if_installed() {
 
     mcp_studio_core::remove_temp_dir(&dir);
 }
+
+#[test]
+fn parse_ods_col_repeat_handles_missing_invalid_and_valid_values() {
+    assert_eq!(odf_rtf::parse_ods_col_repeat("table:table-cell"), 1);
+    assert_eq!(
+        odf_rtf::parse_ods_col_repeat(r#"table:table-cell table:number-columns-repeated="3""#),
+        3
+    );
+    assert_eq!(
+        odf_rtf::parse_ods_col_repeat(r#"table:table-cell table:number-columns-repeated=" 7 ""#),
+        7
+    );
+    assert_eq!(
+        odf_rtf::parse_ods_col_repeat(r#"table:table-cell table:number-columns-repeated="0""#),
+        1
+    );
+    assert_eq!(
+        odf_rtf::parse_ods_col_repeat(r#"table:table-cell table:number-columns-repeated="-2""#),
+        1
+    );
+    assert_eq!(
+        odf_rtf::parse_ods_col_repeat(r#"table:table-cell table:number-columns-repeated="abc""#),
+        1
+    );
+    assert_eq!(
+        odf_rtf::parse_ods_col_repeat(
+            r#"table:table-cell table:number-columns-repeated="99999999999999999999999999""#
+        ),
+        1
+    );
+    assert_eq!(
+        odf_rtf::parse_ods_col_repeat(r#"table:table-cell table:number-columns-repeated="100""#),
+        100
+    );
+}

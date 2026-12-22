@@ -6600,3 +6600,27 @@ async fn t_sh_11_profile_resource_identity_and_upstream_gate_fail_closed() {
         1
     );
 }
+
+#[test]
+fn header_str_for_log_handles_absent_utf8_and_non_utf8() {
+    let mut headers = HeaderMap::new();
+    assert_eq!(mcp_post::header_str_for_log(&headers, "origin"), "");
+
+    headers.insert(
+        "origin",
+        axum::http::HeaderValue::from_static("https://example.com"),
+    );
+    assert_eq!(
+        mcp_post::header_str_for_log(&headers, "origin"),
+        "https://example.com"
+    );
+
+    headers.insert(
+        "content-type",
+        axum::http::HeaderValue::from_bytes(b"\xff\xfe").unwrap(),
+    );
+    assert_eq!(
+        mcp_post::header_str_for_log(&headers, "content-type"),
+        "<non-utf8>"
+    );
+}

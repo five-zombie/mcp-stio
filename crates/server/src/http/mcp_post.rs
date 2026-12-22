@@ -3,6 +3,16 @@
 
 use super::*;
 
+pub(super) fn header_str_for_log<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
+    match headers.get(name) {
+        None => "",
+        Some(v) => match v.to_str() {
+            Ok(s) => s,
+            Err(_) => "<non-utf8>",
+        },
+    }
+}
+
 pub(super) async fn mcp_post_for(
     State(state): State<SharedState>,
     workspace_id: String,
@@ -28,10 +38,7 @@ pub(super) async fn mcp_post_for(
         }
     };
     if headers.contains_key("origin") && !cors_decision.allowed {
-        let origin = headers
-            .get("origin")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
+        let origin = header_str_for_log(&headers, "origin");
         log_mcp_route(
             &state,
             &workspace_id,
@@ -63,10 +70,7 @@ pub(super) async fn mcp_post_for(
         );
     }
     if let Err(e) = mcp::check_content_type(&headers) {
-        let ct = headers
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
+        let ct = header_str_for_log(&headers, "content-type");
         log_mcp_route(
             &state,
             &workspace_id,

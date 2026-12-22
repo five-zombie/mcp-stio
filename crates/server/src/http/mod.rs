@@ -278,10 +278,7 @@ pub fn mcp_router_for_workspace(workspace_id: String, max_body: usize) -> Router
                 move |State(state): State<SharedState>, headers: HeaderMap| {
                     let ws = ws_get_mcp.clone();
                     async move {
-                        let accept = headers
-                            .get("accept")
-                            .and_then(|v| v.to_str().ok())
-                            .unwrap_or("");
+                        let accept = mcp_post::header_str_for_log(&headers, "accept");
                         let has_auth = headers.contains_key("authorization");
                         let resp = mcp_method_not_allowed_empty();
                         log_mcp_route(
