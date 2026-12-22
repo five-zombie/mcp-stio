@@ -368,7 +368,12 @@ pub fn sync_ticket_delete_to_knowledges_in(
         ticket.id, safe_title
     );
 
-    let refs: Vec<String> = serde_json::from_str(&ticket.knowledge_refs_json).unwrap_or_default();
+    let refs: Vec<String> = serde_json::from_str(&ticket.knowledge_refs_json).map_err(|e| {
+        format!(
+            "failed to parse knowledge_refs_json for ticket '{}': {e}",
+            ticket.id
+        )
+    })?;
     let mut updated = Vec::new();
 
     for r in &refs {
@@ -483,9 +488,12 @@ const TIER1_RECOMMENDED_REL: &[&str] = &["docs/data-model.md", "docs/decisions.m
 const TIER3_RECOMMENDED_REL: &[&str] = &["roadmap.md"];
 
 /// Inspect `<knowledge_dir>/` directory and classify documents by Tier 0 / Tier 1 / Tier 2 / Tier 3.
-pub fn inspect_knowledge_tiers_in(project_dir: &Path, knowledge_dir: &str) -> KnowledgeTierReport {
+pub fn inspect_knowledge_tiers_in(
+    project_dir: &Path,
+    knowledge_dir: &str,
+) -> Result<KnowledgeTierReport, String> {
     let kdir = effective_knowledge_dir(knowledge_dir);
-    let files = list_knowledge_files_in(project_dir, &kdir).unwrap_or_default();
+    let files = list_knowledge_files_in(project_dir, &kdir)?;
     let has = |p: &str| files.iter().any(|f| f == p);
     let docs_prefix = format!("{kdir}/docs/");
     let feat_prefix = format!("{kdir}/features/");
@@ -543,7 +551,7 @@ pub fn inspect_knowledge_tiers_in(project_dir: &Path, knowledge_dir: &str) -> Kn
         missing_recommended.insert(0, profile_path);
     }
 
-    KnowledgeTierReport {
+    Ok(KnowledgeTierReport {
         project_profile_ready,
         tier1_ready: !docs_files.is_empty() || !tier2_features.is_empty(),
         tier1_present,
@@ -551,7 +559,7 @@ pub fn inspect_knowledge_tiers_in(project_dir: &Path, knowledge_dir: &str) -> Kn
         tier2_features,
         tier3_roadmap,
         missing_recommended,
-    }
+    })
 }
 
 /// Detect whether `project_dir` is an existing (brownfield) codebase while ignoring `knowledge_dir`.
@@ -652,9 +660,26 @@ pub fn read_project_profile_in(
 ) -> Result<Option<mcp_studio_core::profile::ProjectProfile>, String> {
     let kdir = effective_knowledge_dir(knowledge_dir);
     let profile_path = format!("{kdir}/project-profile.md");
-    let Ok((_, abs)) = resolve_knowledge_path_in(project_dir, &kdir, &profile_path, true) else {
-        return Ok(None);
-    };
+    let canon_project =
+        fs::canonicalize(project_dir).map_err(|e| format!("project_dir is not accessible: {e}"))?;
+    let knl_dir = canon_project.join(&kdir);
+    match fs::symlink_metadata(&knl_dir) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("failed to inspect {kdir}/ directory: {e}")),
+    }
+    let canon_knl =
+        fs::canonicalize(&knl_dir).map_err(|e| format!("failed to canonicalize {kdir}/: {e}"))?;
+    if !canon_knl.starts_with(&canon_project) || !canon_knl.is_dir() {
+        return Err(format!("{kdir}/ escapes project_dir boundary"));
+    }
+    let candidate = canon_knl.join("project-profile.md");
+    match fs::symlink_metadata(&candidate) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("failed to inspect {profile_path}: {e}")),
+    }
+    let (_, abs) = resolve_knowledge_path_in(project_dir, &kdir, &profile_path, true)?;
     let raw =
         fs::read_to_string(&abs).map_err(|e| format!("failed to read project-profile.md: {e}"))?;
     mcp_studio_core::profile::parse_project_profile_markdown(&raw).map(Some)
@@ -733,28 +758,21 @@ pub fn write_project_profile_in(
         }
     };
 
-    atomic_write(&abs, rendered.as_bytes())?;
-
-    // Sync `<knowledge_dir>/map.json`
-    if let Some((map_path, map_val)) = map_sync {
-        match serde_json::to_string_pretty(&map_val) {
-            Ok(pretty) => {
-                if let Err(e) = atomic_write(&map_path, format!("{pretty}\n").as_bytes()) {
-                    warnings.push(format!("failed to sync {map_rel}: {e}"));
-                }
-            }
-            Err(e) => warnings.push(format!("failed to serialize {map_rel}: {e}")),
-        }
-    }
-
-    // Sync `<knowledge_dir>/README.md`
+    // Load and validate existing `<knowledge_dir>/README.md` before writing `project-profile.md`
+    // so an unreadable README fails closed instead of being silently overwritten.
     let readme_rel = format!("{kdir}/README.md");
-    match resolve_knowledge_path_in(project_dir, &kdir, &readme_rel, false) {
+    let readme_sync = match resolve_knowledge_path_in(project_dir, &kdir, &readme_rel, false) {
         Ok((_, readme_path)) => {
             let entry_line =
                 "- `project-profile.md` — Tier 0 Project Profile & Principles Constitution.";
-            let updated_readme = if readme_path.exists() {
-                let existing = fs::read_to_string(&readme_path).unwrap_or_default();
+            let readme_exists = match fs::symlink_metadata(&readme_path) {
+                Ok(_) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => return Err(format!("failed to inspect {readme_rel}: {e}")),
+            };
+            let updated_readme = if readme_exists {
+                let existing = fs::read_to_string(&readme_path)
+                    .map_err(|e| format!("failed to read {readme_rel}: {e}"))?;
                 if existing.contains("project-profile.md") {
                     None
                 } else {
@@ -771,13 +789,33 @@ pub fn write_project_profile_in(
                     "# Knowledge Base\n\n## Reading Map\n\n{entry_line}\n"
                 ))
             };
-            if let Some(body) = updated_readme
-                && let Err(e) = atomic_write(&readme_path, body.as_bytes())
-            {
-                warnings.push(format!("failed to sync {readme_rel}: {e}"));
-            }
+            updated_readme.map(|body| (readme_path, body))
         }
-        Err(e) => warnings.push(format!("failed to resolve {readme_rel}: {e}")),
+        Err(e) => {
+            warnings.push(format!("failed to resolve {readme_rel}: {e}"));
+            None
+        }
+    };
+
+    atomic_write(&abs, rendered.as_bytes())?;
+
+    // Sync `<knowledge_dir>/map.json`
+    if let Some((map_path, map_val)) = map_sync {
+        match serde_json::to_string_pretty(&map_val) {
+            Ok(pretty) => {
+                if let Err(e) = atomic_write(&map_path, format!("{pretty}\n").as_bytes()) {
+                    warnings.push(format!("failed to sync {map_rel}: {e}"));
+                }
+            }
+            Err(e) => warnings.push(format!("failed to serialize {map_rel}: {e}")),
+        }
+    }
+
+    // Sync `<knowledge_dir>/README.md`
+    if let Some((readme_path, body)) = readme_sync
+        && let Err(e) = atomic_write(&readme_path, body.as_bytes())
+    {
+        warnings.push(format!("failed to sync {readme_rel}: {e}"));
     }
 
     Ok((norm, recalibration_hint, warnings))
@@ -1021,7 +1059,7 @@ pub fn scaffold_knowledge_in(
                     },
                     "roadmap": "roadmap.md"
                 }))
-                .unwrap_or_else(|_| "{}".to_string())
+                .map_err(|e| format!("failed to serialize {kdir}/map.json: {e}"))?
                     + "\n",
             ));
         }
@@ -1051,6 +1089,67 @@ pub fn scaffold_knowledge_in(
         }
     }
 
+    // For `feature` preset, validate and prepare `<knowledge_dir>/map.json` before writing
+    // template files so corrupt or unreadable metadata fails closed without partial writes.
+    let map_rel = format!("{kdir}/map.json");
+    let feature_map_sync = if preset_norm == "feature" {
+        let raw_slug = feature_slug
+            .ok_or_else(|| "feature_slug is required when preset is 'feature'".to_string())?;
+        let slug = validate_kebab_slug(raw_slug)?;
+        let (_, map_path) = resolve_knowledge_path_in(project_dir, &kdir, &map_rel, false)?;
+        let map_exists = match fs::symlink_metadata(&map_path) {
+            Ok(_) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(format!("failed to inspect {map_rel}: {e}")),
+        };
+        if map_exists {
+            let mut map_val = load_json_object_or_default(&map_path, &map_rel, json!({}))?;
+            let root_obj = map_val
+                .as_object_mut()
+                .ok_or_else(|| format!("invalid {map_rel}: expected a JSON object"))?;
+            let sections = root_obj.entry("sections").or_insert_with(|| json!({}));
+            let sec_obj = sections
+                .as_object_mut()
+                .ok_or_else(|| format!("invalid {map_rel}: 'sections' must be a JSON object"))?;
+            let features = sec_obj
+                .entry("features")
+                .or_insert_with(|| json!({ "title": "Features", "order": 3, "docs": {} }));
+            let features_obj = features.as_object_mut().ok_or_else(|| {
+                format!("invalid {map_rel}: 'sections.features' must be a JSON object")
+            })?;
+            let features_docs = features_obj
+                .entry("docs")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .ok_or_else(|| {
+                    format!("invalid {map_rel}: 'sections.features.docs' must be a JSON object")
+                })?;
+            let mut changed = false;
+            for (suffix, label) in [("_prd.md", "PRD"), ("_plan.md", "Plan")] {
+                let fname = format!("{slug}{suffix}");
+                if !features_docs.contains_key(&fname) {
+                    let next_order = features_docs.len() + 1;
+                    features_docs.insert(
+                        fname,
+                        json!({ "title": format!("{} ({label})", title_from_slug(&slug)), "order": next_order }),
+                    );
+                    changed = true;
+                }
+            }
+            if changed {
+                let pretty = serde_json::to_string_pretty(&map_val)
+                    .map_err(|e| format!("failed to serialize {map_rel}: {e}"))?;
+                Some((map_path, format!("{pretty}\n")))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let mut created = Vec::new();
     let mut skipped = Vec::new();
     for (rel, body) in templates {
@@ -1063,42 +1162,8 @@ pub fn scaffold_knowledge_in(
         created.push(norm);
     }
 
-    // For `feature` preset, register the new feature doc in `map.json` if `map.json` exists.
-    let map_rel = format!("{kdir}/map.json");
-    if preset_norm == "feature"
-        && let Some(raw_slug) = feature_slug
-        && let Ok(slug) = validate_kebab_slug(raw_slug)
-        && let Ok((_, map_path)) = resolve_knowledge_path_in(project_dir, &kdir, &map_rel, true)
-        && let Ok(raw_map) = fs::read_to_string(&map_path)
-        && let Ok(mut map_val) = serde_json::from_str::<Value>(&raw_map)
-        && let Some(root_obj) = map_val.as_object_mut()
-    {
-        let sections = root_obj.entry("sections").or_insert_with(|| json!({}));
-        if let Some(sec_obj) = sections.as_object_mut() {
-            let features = sec_obj
-                .entry("features")
-                .or_insert_with(|| json!({ "title": "Features", "order": 3, "docs": {} }));
-            if let Some(features_docs) = features
-                .as_object_mut()
-                .and_then(|f| f.entry("docs").or_insert_with(|| json!({})).as_object_mut())
-            {
-                let mut changed = false;
-                for (suffix, label) in [("_prd.md", "PRD"), ("_plan.md", "Plan")] {
-                    let fname = format!("{slug}{suffix}");
-                    if !features_docs.contains_key(&fname) {
-                        let next_order = features_docs.len() + 1;
-                        features_docs.insert(
-                            fname,
-                            json!({ "title": format!("{} ({label})", title_from_slug(&slug)), "order": next_order }),
-                        );
-                        changed = true;
-                    }
-                }
-                if changed && let Ok(pretty) = serde_json::to_string_pretty(&map_val) {
-                    atomic_write(&map_path, format!("{pretty}\n").as_bytes())?;
-                }
-            }
-        }
+    if let Some((map_path, content)) = feature_map_sync {
+        atomic_write(&map_path, content.as_bytes())?;
     }
 
     let knl_view = is_knl_view_installed();
@@ -1420,6 +1485,319 @@ mod tests {
             "unexpected result: {res}"
         );
         assert!(lock_path.is_dir());
+
+        fs::remove_dir_all(&proj).ok();
+    }
+
+    fn make_test_ticket(id: &str, knowledge_refs_json: &str) -> Ticket {
+        Ticket {
+            id: id.into(),
+            workspace_id: "ws-1".into(),
+            plan_id: None,
+            milestone: String::new(),
+            effort_estimate: "xs".into(),
+            min_context: 0,
+            min_reasoning: "low".into(),
+            provider_policy: "any".into(),
+            expertise_refs_json: "[]".into(),
+            env_requirements_json: "[]".into(),
+            completion_proof: String::new(),
+            min_track_record: 0.0,
+            selected_model_key: None,
+            require_probe: false,
+            probe_id: None,
+            active_dispute_id: None,
+            claimed_at: None,
+            completed_at: None,
+            actual_duration_ms: None,
+            title: "Fail-closed test ticket".into(),
+            description: String::new(),
+            ticket_type: None,
+            state: "in_progress".into(),
+            pending_reason: String::new(),
+            owner_agent: Some("agent-a".into()),
+            mcp_session_id: Some("sess-a".into()),
+            created_by_session_id: None,
+            request_urgency: "normal".into(),
+            request_reason: String::new(),
+            request_evidence: String::new(),
+            blocked_ticket_id: None,
+            emergency_at: None,
+            escalation_paused_remaining_ms: None,
+            files_json: "[]".into(),
+            knowledge_refs_json: knowledge_refs_json.into(),
+            claim_expires_at: None,
+            claim_hold_at: None,
+            claim_extended_count: 0,
+            claim_paused_at: None,
+            priority_session_id: None,
+            expires_at: None,
+            plan_version: 1,
+            contract_mutations: 0,
+            plan_frozen: false,
+            plan_frozen_reason: String::new(),
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn sync_ticket_delete_fails_closed_on_corrupt_knowledge_refs_json() {
+        let proj = temp_proj("sync-corrupt-refs");
+        let hist_path = proj.join(".knowledges/ticket-history.md");
+
+        for bad_refs in ["{broken", "{}", "[123]"] {
+            let ticket = make_test_ticket("t_bad", bad_refs);
+            let err = sync_ticket_delete_to_knowledges(
+                &proj,
+                &ticket,
+                "AI (agent:agent-a)",
+                "deleted",
+                "cleanup",
+                1_764_920_000_000,
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("failed to parse knowledge_refs_json for ticket 't_bad'"),
+                "unexpected error for {bad_refs:?}: {err}"
+            );
+            assert!(
+                !hist_path.exists(),
+                "ticket-history.md must not be written for corrupt refs {bad_refs:?}"
+            );
+        }
+
+        fs::remove_dir_all(&proj).ok();
+    }
+
+    #[test]
+    fn inspect_knowledge_tiers_propagates_errors() {
+        let proj = temp_proj("inspect-tiers-err");
+        fs::write(proj.join(".knowledges/docs/arch.md"), "# Arch\n").unwrap();
+
+        let report = inspect_knowledge_tiers_in(&proj, KNOWLEDGES_DIR).unwrap();
+        assert!(report.tier1_ready);
+        assert!(
+            report
+                .tier1_present
+                .contains(&".knowledges/docs/arch.md".to_string())
+        );
+
+        // Non-existent project_dir must propagate error instead of returning an empty report.
+        let missing = proj.join("does-not-exist");
+        let err = inspect_knowledge_tiers_in(&missing, KNOWLEDGES_DIR).unwrap_err();
+        assert!(
+            err.contains("project_dir is not accessible"),
+            "unexpected error: {err}"
+        );
+
+        // Non-directory knowledge_dir must fail closed.
+        let bad_proj = temp_proj("inspect-tiers-file-kdir");
+        fs::remove_dir_all(bad_proj.join(".knowledges")).unwrap();
+        fs::write(bad_proj.join(".knowledges"), "not a dir").unwrap();
+        let err = inspect_knowledge_tiers_in(&bad_proj, KNOWLEDGES_DIR).unwrap_err();
+        assert!(
+            err.contains("escapes project_dir boundary"),
+            "unexpected error: {err}"
+        );
+
+        fs::remove_dir_all(&proj).ok();
+        fs::remove_dir_all(&bad_proj).ok();
+    }
+
+    #[test]
+    fn read_project_profile_distinguishes_missing_from_errors() {
+        // 1. Missing `.knowledges/` directory returns Ok(None).
+        let bare = std::env::temp_dir().join(format!(
+            "mcp-studio-knl-bare-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&bare).unwrap();
+        assert!(
+            read_project_profile_in(&bare, KNOWLEDGES_DIR)
+                .unwrap()
+                .is_none()
+        );
+
+        // 2. Existing `.knowledges/` without `project-profile.md` returns Ok(None).
+        let proj = temp_proj("read-profile-err");
+        assert!(
+            read_project_profile_in(&proj, KNOWLEDGES_DIR)
+                .unwrap()
+                .is_none()
+        );
+
+        // 3. Missing project_dir propagates error.
+        let err = read_project_profile_in(&bare.join("missing"), KNOWLEDGES_DIR).unwrap_err();
+        assert!(
+            err.contains("project_dir is not accessible"),
+            "unexpected error: {err}"
+        );
+
+        // 4. Regular file at `.knowledges` fails closed.
+        fs::write(bare.join(".knowledges"), "not a dir").unwrap();
+        let err = read_project_profile_in(&bare, KNOWLEDGES_DIR).unwrap_err();
+        assert!(
+            err.contains("escapes project_dir boundary"),
+            "unexpected error: {err}"
+        );
+
+        // 5. Directory at `project-profile.md` fails closed instead of returning Ok(None).
+        let profile_path = proj.join(".knowledges/project-profile.md");
+        fs::create_dir(&profile_path).unwrap();
+        let err = read_project_profile_in(&proj, KNOWLEDGES_DIR).unwrap_err();
+        assert!(
+            err.contains("not a regular file"),
+            "unexpected error: {err}"
+        );
+        fs::remove_dir(&profile_path).unwrap();
+
+        // 6. Symlink escaping `.knowledges/` or broken symlink fails closed.
+        #[cfg(unix)]
+        {
+            let outside = bare.join("outside.md");
+            fs::write(&outside, "secret").unwrap();
+            std::os::unix::fs::symlink(&outside, &profile_path).unwrap();
+            let err = read_project_profile_in(&proj, KNOWLEDGES_DIR).unwrap_err();
+            assert!(
+                err.contains("symlink escaping"),
+                "unexpected escape symlink error: {err}"
+            );
+            fs::remove_file(&profile_path).unwrap();
+
+            std::os::unix::fs::symlink(bare.join("dangling.md"), &profile_path).unwrap();
+            let err = read_project_profile_in(&proj, KNOWLEDGES_DIR).unwrap_err();
+            assert!(
+                err.contains("symlink escaping"),
+                "unexpected dangling symlink error: {err}"
+            );
+            fs::remove_file(&profile_path).unwrap();
+        }
+
+        fs::remove_dir_all(&bare).ok();
+        fs::remove_dir_all(&proj).ok();
+    }
+
+    #[test]
+    fn write_project_profile_fails_closed_on_unreadable_readme() {
+        let proj = temp_proj("fail-closed-readme");
+        let profile = mcp_studio_core::profile::ProjectProfile::default();
+        assert!(write_project_profile(&proj, &profile, 1_764_920_000_000).is_ok());
+
+        let profile_path = proj.join(".knowledges/project-profile.md");
+        let original_profile = fs::read_to_string(&profile_path).unwrap();
+        let readme_path = proj.join(".knowledges/README.md");
+
+        fs::remove_file(&readme_path).unwrap();
+        fs::create_dir(&readme_path).unwrap();
+
+        let mut updated = profile.clone();
+        updated.vision = "should not be persisted".to_string();
+        let err = write_project_profile(&proj, &updated, 1_764_920_000_001).unwrap_err();
+        assert!(
+            err.contains("failed to read .knowledges/README.md"),
+            "unexpected error: {err}"
+        );
+        assert!(readme_path.is_dir());
+        assert_eq!(fs::read_to_string(&profile_path).unwrap(), original_profile);
+
+        fs::remove_dir_all(&proj).ok();
+    }
+
+    #[test]
+    fn scaffold_knowledge_feature_fails_closed_on_corrupt_map_json() {
+        let proj = temp_proj("scaffold-corrupt-map");
+        let map_path = proj.join(".knowledges/map.json");
+
+        // 1. Missing map.json succeeds without creating map.json.
+        let ok_no_map = scaffold_knowledge_in(
+            &proj,
+            KNOWLEDGES_DIR,
+            "feature",
+            Some("no-map"),
+            Some("Demo"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(ok_no_map["preset"], "feature");
+        assert!(proj.join(".knowledges/features/no-map_prd.md").is_file());
+        assert!(proj.join(".knowledges/features/no-map_plan.md").is_file());
+        assert!(!map_path.exists());
+
+        // 2. Corrupt or structurally invalid map.json fails before writing any feature docs.
+        for (raw, expected_err) in [
+            ("{broken", "failed to parse"),
+            ("[]", "expected a JSON object"),
+            (r#"{"sections":"bad"}"#, "'sections' must be a JSON object"),
+            (
+                r#"{"sections":{"features":[]}}"#,
+                "'sections.features' must be a JSON object",
+            ),
+            (
+                r#"{"sections":{"features":{"docs":"bad"}}}"#,
+                "'sections.features.docs' must be a JSON object",
+            ),
+        ] {
+            fs::write(&map_path, raw).unwrap();
+            let err = scaffold_knowledge_in(
+                &proj,
+                KNOWLEDGES_DIR,
+                "feature",
+                Some("bad-feat"),
+                Some("Demo"),
+                false,
+            )
+            .unwrap_err();
+            assert!(
+                err.contains(expected_err),
+                "for {raw}: expected {expected_err:?}, got {err:?}"
+            );
+            assert_eq!(fs::read_to_string(&map_path).unwrap(), raw);
+            assert!(!proj.join(".knowledges/features/bad-feat_prd.md").exists());
+            assert!(!proj.join(".knowledges/features/bad-feat_plan.md").exists());
+        }
+
+        // 3. Directory at map.json fails closed without writing feature docs.
+        fs::remove_file(&map_path).unwrap();
+        fs::create_dir(&map_path).unwrap();
+        let err = scaffold_knowledge_in(
+            &proj,
+            KNOWLEDGES_DIR,
+            "feature",
+            Some("bad-dir"),
+            Some("Demo"),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("failed to read"), "unexpected error: {err}");
+        assert!(map_path.is_dir());
+        assert!(!proj.join(".knowledges/features/bad-dir_prd.md").exists());
+        assert!(!proj.join(".knowledges/features/bad-dir_plan.md").exists());
+        fs::remove_dir(&map_path).unwrap();
+
+        // 4. Valid map.json succeeds and registers both PRD and Plan entries.
+        fs::write(&map_path, r#"{"sections":{"features":{"docs":{}}}}"#).unwrap();
+        scaffold_knowledge_in(
+            &proj,
+            KNOWLEDGES_DIR,
+            "feature",
+            Some("good-feat"),
+            Some("Demo"),
+            false,
+        )
+        .unwrap();
+        assert!(proj.join(".knowledges/features/good-feat_prd.md").is_file());
+        assert!(
+            proj.join(".knowledges/features/good-feat_plan.md")
+                .is_file()
+        );
+        let parsed: Value = serde_json::from_str(&fs::read_to_string(&map_path).unwrap()).unwrap();
+        assert!(parsed["sections"]["features"]["docs"]["good-feat_prd.md"].is_object());
+        assert!(parsed["sections"]["features"]["docs"]["good-feat_plan.md"].is_object());
 
         fs::remove_dir_all(&proj).ok();
     }

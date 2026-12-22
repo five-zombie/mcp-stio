@@ -386,9 +386,20 @@ impl ToolRuntime {
             "worker"
         };
 
-        let tier_report = proj_dir
-            .as_deref()
-            .map(|d| crate::knowledges::inspect_knowledge_tiers_in(d, &knowledge_dir));
+        let tier_report = match proj_dir.as_deref() {
+            Some(d) => Some(
+                crate::knowledges::inspect_knowledge_tiers_in(d, &knowledge_dir).map_err(|e| {
+                    self.metrics
+                        .persist_errors
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    ToolFailure::new(
+                        "knowledge_error",
+                        format!("failed to inspect knowledge tiers: {e}"),
+                    )
+                })?,
+            ),
+            None => None,
+        };
         let tier1_ready = tier_report.as_ref().is_some_and(|r| r.tier1_ready);
         let project_profile = match proj_dir.as_deref() {
             Some(d) => {

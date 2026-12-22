@@ -583,8 +583,22 @@ pub(super) async fn ws_knowledges_list(
         .into_response());
     }
     let dir = std::path::Path::new(&ws.project_dir);
-    let files = crate::knowledges::list_knowledge_files_in(dir, &kdir).unwrap_or_default();
-    let tiers = crate::knowledges::inspect_knowledge_tiers_in(dir, &kdir);
+    let files = crate::knowledges::list_knowledge_files_in(dir, &kdir).map_err(|e| {
+        profile_lookup_err(
+            &state,
+            "knowledge_error",
+            "failed to list knowledge files",
+            e,
+        )
+    })?;
+    let tiers = crate::knowledges::inspect_knowledge_tiers_in(dir, &kdir).map_err(|e| {
+        profile_lookup_err(
+            &state,
+            "knowledge_error",
+            "failed to inspect knowledge tiers",
+            e,
+        )
+    })?;
     let is_brownfield = crate::knowledges::is_brownfield_project_in(dir, &kdir);
     let project_profile_ready = crate::knowledges::read_project_profile_in(dir, &kdir)
         .map_err(|e| {
