@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""Unit tests for scripts/check_fail_closed.py (zero external dependencies)."""
+
+from __future__ import annotations
+
+import io
+import os
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+
+import check_fail_closed as gate
+
+
+class CheckFailClosedTests(unittest.TestCase):
+    def test_detects_ok_flatten_and_ignores_comments_and_strings(self) -> None:
+        src = """
+        // foo().ok().flatten()
+        /* outer /* inner .ok().flatten() */ still comment */
+        pub fn sample() -> Option<i32> {
+            let _s = "bar().ok().flatten()";
+            let _r = r#"baz().ok().flatten()"#;
+            let _v = qux().ok().flatten();
+            _v
+        }
+        """
+        hits = gate.scan_source("crates/demo/src/lib.rs", src)
+        self.assertEqual(hits, [(".ok().flatten()", 7, "crates/demo/src/lib.rs")])
+
+    def test_detects_single_and_multiline_ok_unwrap_or_variants(self) -> None:
+        src = """
+        pub fn f() {
+            let _a = read_one().ok().unwrap_or(1);
+            let _b = read_two()
+                .ok()
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .unwrap_or_else(|| json!({}));
+            let _c = read_three()
+                .ok()
+                .map::<Option<Vec<u8>>, _>(|x| Some(x))
+                .unwrap_or_default();
+        }
+        """
+        hits = gate.scan_source("crates/demo/src/lib.rs", src)
+        self.assertEqual(
+            hits,
+            [
+                (".ok()...unwrap_or*", 3, "crates/demo/src/lib.rs"),
+                (".ok()...unwrap_or*", 5, "crates/demo/src/lib.rs"),
+                (".ok()...unwrap_or*", 9, "crates/demo/src/lib.rs"),
+            ],
+        )
+
+    def test_detects_nested_combinator_ok_unwrap_or(self) -> None:
+        src = """
+        pub fn f(raw: Option<String>, primary: Option<String>) {
+            let _kv = raw
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(1);
+            let _id = primary
+                .or_else(|| {
+                    std::env::var("HOSTNAME")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .unwrap_or_else(|| "local".to_string());
+            let _xs = items()
+                .filter_map(|v| v.parse::<i32>().ok())
+                .unwrap_or_default();
+        }
+        """
+        hits = gate.scan_source("crates/demo/src/lib.rs", src)
+        self.assertEqual(
+            hits,
+            [
+                (".and_then(... .ok() ...)...unwrap_or*", 4, "crates/demo/src/lib.rs"),
+                (".or_else(... .ok() ...)...unwrap_or*", 7, "crates/demo/src/lib.rs"),
+                (".filter_map(... .ok() ...)...unwrap_or*", 14, "crates/demo/src/lib.rs"),
+            ],
+        )
+
+    def test_deduplicates_nested_ok_chains_sharing_terminal_unwrap_or(self) -> None:
+        src = """
+        pub fn mtime(path: &std::path::Path) -> i64 {
+            std::fs::metadata(path)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0)
+        }
+        """
+        hits = gate.scan_source("crates/demo/src/lib.rs", src)
+        self.assertEqual(hits, [(".ok()...unwrap_or*", 4, "crates/demo/src/lib.rs")])
+
+    def test_ignores_safe_patterns_and_unrelated_statements(self) -> None:
+        src = """
+        pub fn safe<'a>(s: &'a str, ch: char) -> Result<i32, &'static str> {
+            let _q = ch == '\'';
+            let _ok_flag = parse(s).is_ok();
+            let _opt = parse(s).ok();
+            let _after_semi = other_opt().unwrap_or(0);
+            let _raw_ident = r#type;
+            let _msg = "x.ok().unwrap_or(0)";
+            let _fallback = parse(s).ok_or("bad")?;
+            Ok(_fallback + _after_semi)
+        }
+        """
+        self.assertEqual(gate.scan_source("crates/demo/src/lib.rs", src), [])
+
+    def test_masks_cfg_test_with_braces_in_strings_and_extra_attrs(self) -> None:
+        src = """
+        #[cfg(test)]
+        #[allow(dead_code)]
+        mod tests {
+            fn t() {
+                let _s = "}";
+                let _x = foo().ok().unwrap_or(1);
+            }
+        }
+
+        pub fn prod() {
+            let _y = bar().ok().unwrap_or(2);
+        }
+        """
+        hits = gate.scan_source("crates/demo/src/lib.rs", src)
+        self.assertEqual(hits, [(".ok()...unwrap_or*", 12, "crates/demo/src/lib.rs")])
+
+    def test_cfg_test_mod_declaration_does_not_mask_following_code(self) -> None:
+        src = """
+        #[cfg(test)]
+        mod tests;
+
+        pub fn prod() {
+            let _x = bar().ok().unwrap_or(2);
+        }
+        """
+        hits = gate.scan_source("crates/demo/src/lib.rs", src)
+        self.assertEqual(hits, [(".ok()...unwrap_or*", 6, "crates/demo/src/lib.rs")])
+
+    def test_critical_call_pattern_preserved(self) -> None:
+        src = """
+        pub fn auth() -> bool {
+            has_write_delegate(conn, ws).unwrap_or(false)
+        }
+        """
+        hits = gate.scan_source("crates/demo/src/lib.rs", src)
+        self.assertEqual(
+            hits, [("has_*_delegate + unwrap_or*", 3, "crates/demo/src/lib.rs")]
+        )
+
+    def test_main_exit_codes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src_dir = os.path.join(tmp, "crates", "demo", "src")
+            os.makedirs(src_dir)
+            target = os.path.join(src_dir, "lib.rs")
+
+            with open(target, "w", encoding="utf-8") as fh:
+                fh.write("pub fn clean() -> i32 { 1 }\n")
+            buf_out = io.StringIO()
+            with redirect_stdout(buf_out):
+                self.assertEqual(gate.main([tmp]), 0)
+            self.assertIn("0 violations", buf_out.getvalue())
+
+            with open(target, "w", encoding="utf-8") as fh:
+                fh.write("pub fn bad() { let _ = f()\n.ok()\n.unwrap_or(1); }\n")
+            buf_err = io.StringIO()
+            with redirect_stderr(buf_err):
+                self.assertEqual(gate.main([tmp]), 1)
+            self.assertIn("lib.rs:2: .ok()...unwrap_or*", buf_err.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()
