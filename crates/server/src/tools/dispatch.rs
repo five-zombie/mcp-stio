@@ -625,6 +625,9 @@ impl ToolRuntime {
             "ticket.check" => {
                 return self.handle_ticket_check_sync(workspace_id, agent_id, session_id, args);
             }
+            "ticket.claim" => {
+                return self.handle_ticket_claim(workspace_id, agent_id, session_id, args, now);
+            }
             "ticket.update" => {
                 return self.handle_ticket_update(workspace_id, agent_id, session_id, args, now);
             }
@@ -792,7 +795,6 @@ impl ToolRuntime {
         };
         match tool {
             "ticket.create"
-            | "ticket.claim"
             | "ticket.request"
             | "ticket.review_request"
             | "ticket.approve_request"

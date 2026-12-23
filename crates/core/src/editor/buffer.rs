@@ -12,7 +12,7 @@
 //! trunk + journal. A `pin`ned buffer (quiesce, F2c) is never evicted.
 //! After a successful commit, the caller `discard`s to drop the buffer + journal.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -851,6 +851,23 @@ impl BufferStore {
         Ok(purged)
     }
 
+    /// Return sorted buffer keys and on-disk `.journal` stems matching `prefix` (`AUD-D40-02`).
+    pub fn journal_keys_with_prefix(&self, prefix: &str) -> Result<Vec<String>, BufferError> {
+        if !safe_component(prefix) {
+            return Err(BufferError::InvalidTicket(prefix.to_string()));
+        }
+        let mut keys: BTreeSet<String> = self
+            .buffers
+            .keys()
+            .filter(|k| k.starts_with(prefix))
+            .cloned()
+            .collect();
+        for stem in scan_journal_stems(&self.dir, prefix)? {
+            keys.insert(stem);
+        }
+        Ok(keys.into_iter().collect())
+    }
+
     /// Create a copy-on-write branch from buffer `src` to `dst` (T-2.5).
     /// RAM contents are shared (`Arc`) until the first patch on the branch; the
     /// journal is copied so a branch reload is equivalent. `dst` must not exist.
@@ -891,6 +908,49 @@ impl BufferStore {
         );
         Ok(())
     }
+}
+
+/// Return sorted on-disk `.journal` stems matching `prefix` for `workspace` without creating
+/// the workspace journal directory (`AUD-D40-02`, post-restart check).
+pub fn list_journal_keys_with_prefix(
+    root: impl AsRef<Path>,
+    workspace: &str,
+    prefix: &str,
+) -> Result<Vec<String>, BufferError> {
+    if !safe_component(workspace) {
+        return Err(BufferError::InvalidTicket(workspace.to_string()));
+    }
+    if !safe_component(prefix) {
+        return Err(BufferError::InvalidTicket(prefix.to_string()));
+    }
+    let dir = root.as_ref().join(workspace);
+    let mut keys = scan_journal_stems(&dir, prefix)?;
+    keys.sort();
+    keys.dedup();
+    Ok(keys)
+}
+
+fn scan_journal_stems(dir: &Path, prefix: &str) -> Result<Vec<String>, BufferError> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(io_err(e)),
+    };
+    let mut stems = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(io_err)?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(stem) = name_str.strip_suffix(".journal") else {
+            continue;
+        };
+        if stem.starts_with(prefix) {
+            stems.push(stem.to_string());
+        }
+    }
+    Ok(stems)
 }
 
 fn safe_component(s: &str) -> bool {
@@ -1171,6 +1231,41 @@ mod tests {
         assert!(!dst_journal.exists());
         assert!(src_journal.exists(), "source journal untouched");
         assert_eq!(s.preview("src", "src/a.rs").unwrap(), b"HELLO world");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn t_d40_2_journal_keys_with_prefix_handles_missing_matches_and_errors() {
+        let root = temp_root("journal-prefix");
+        assert!(
+            list_journal_keys_with_prefix(&root, "ws", "t1__f__")
+                .unwrap()
+                .is_empty()
+        );
+
+        let mut s = store(&root, BufferConfig::default());
+        let trunk = MapTrunk::new();
+        s.open("t1__f__aa", &trunk).unwrap();
+        s.open("t1__f__bb", &trunk).unwrap();
+        s.begin_file("t1__f__bb", "src/b.rs", b"b").unwrap();
+        s.open("t2__f__cc", &trunk).unwrap();
+        s.begin_file("t2__f__cc", "src/c.rs", b"c").unwrap();
+        std::fs::write(root.join("ws").join("t1__f__dd.journal"), b"").unwrap();
+
+        let keys = s.journal_keys_with_prefix("t1__f__").unwrap();
+        assert_eq!(keys, vec!["t1__f__aa", "t1__f__bb", "t1__f__dd"]);
+
+        let disk_keys = list_journal_keys_with_prefix(&root, "ws", "t1__f__").unwrap();
+        assert_eq!(disk_keys, vec!["t1__f__bb", "t1__f__dd"]);
+
+        assert!(list_journal_keys_with_prefix(&root, "../bad", "t1__f__").is_err());
+        assert!(s.journal_keys_with_prefix("bad/prefix").is_err());
+
+        // Non-directory path triggers a fail-closed I/O error rather than empty list.
+        let file_root = root.join("not-a-dir");
+        std::fs::write(&file_root, b"x").unwrap();
+        assert!(list_journal_keys_with_prefix(&file_root, "ws", "t1__f__").is_err());
+
         let _ = std::fs::remove_dir_all(&root);
     }
 

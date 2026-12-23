@@ -19,8 +19,8 @@ use mcp_studio_core::tickets::{
     Actor, CLAIM_HOLD_GRACE_MS, CurrentContract, EMERGENCY_REVIEW_WINDOW_MS, FileTarget,
     MAX_ACTIVE_EMERGENCY_PER_SESSION, MAX_CLAIM_EXTEND_COUNT, MAX_CLAIM_EXTEND_MS,
     MAX_VIRTUAL_SESSION_TTL_MS, MutationEvent, NoteCategory, NoticeKind, PropagationAction,
-    ReadRow, RefRow, RequestUrgency, TicketCategory, TicketState, can_transition, plan_propagation,
-    stale_refs,
+    ReadRow, RefRow, RequestUrgency, TicketCategory, TicketState, can_transition,
+    is_paused_for_blocker, paused_for_blocker_reason, plan_propagation, stale_refs,
 };
 
 mod contracts;
@@ -636,7 +636,7 @@ pub(crate) fn list_tickets_by_plan(
 }
 
 /// Explicit ticket deletion with a permanent record in `audit_log` (D27),
-/// restoring any `blocked_ticket_id` paused for this bugfix ticket (D40).
+/// restoring any `blocked_ticket_id` paused for this bugfix/refactor ticket (D40 / `AUD-D40-02`).
 pub fn delete_ticket_with_audit(
     conn: &Connection,
     ws: &str,
@@ -686,15 +686,14 @@ pub fn delete_ticket_with_audit(
 fn restore_paused_blocked_ticket(
     conn: &Connection,
     ws: &str,
-    bugfix_ticket_id: &str,
+    blocker_ticket_id: &str,
     blocked_id: &str,
     now: i64,
 ) -> Result<(), TicketError> {
     let Some(bt) = get_ticket(conn, ws, blocked_id)? else {
         return Ok(());
     };
-    if bt.state != "blocked" || bt.pending_reason != format!("paused for bugfix {bugfix_ticket_id}")
-    {
+    if bt.state != "blocked" || !is_paused_for_blocker(&bt.pending_reason, blocker_ticket_id) {
         return Ok(());
     }
     let mut next_state = "open";
@@ -744,7 +743,7 @@ fn restore_paused_blocked_ticket(
         Some("ticket"),
         Some(blocked_id),
         &serde_json::json!({
-            "resolved_bugfix_ticket": bugfix_ticket_id,
+            "resolved_bugfix_ticket": blocker_ticket_id,
             "restored_state": next_state,
         })
         .to_string(),
@@ -1242,24 +1241,21 @@ pub fn try_claim_with_capability(
             }
         }
 
-        // D40 anti-self-locking: if this bugfix ticket specifies `blocked_ticket_id` currently
-        // held by the same session, pause that ticket and release its locks before acquiring locks.
+        // D40 anti-self-locking: if this bugfix/refactor ticket specifies `blocked_ticket_id`
+        // currently held by the same session, pause that ticket and release its locks before
+        // acquiring locks.
         if let Some(ref blocked_id) = t.blocked_ticket_id
             && let Some(bt) = get_ticket(conn, ws, blocked_id)?
             && matches!(bt.state.as_str(), "claimed" | "in_progress")
             && mcp_session_id.is_some()
             && bt.mcp_session_id.as_deref() == mcp_session_id
         {
+            let pause_reason = paused_for_blocker_reason(t.ticket_type.as_deref(), ticket_id);
             release_ticket_locks(conn, ws, blocked_id)?;
             conn.execute(
                 "UPDATE tickets SET state = 'blocked', pending_reason = ?1, updated_at = ?2
                  WHERE workspace_id = ?3 AND id = ?4",
-                params![
-                    format!("paused for bugfix {ticket_id}"),
-                    now,
-                    ws,
-                    blocked_id
-                ],
+                params![&pause_reason, now, ws, blocked_id],
             )
             .map_err(|e| from_db(db_err(e)))?;
             audit(
@@ -1272,6 +1268,8 @@ pub fn try_claim_with_capability(
                 Some(blocked_id),
                 &serde_json::json!({
                     "bugfix_ticket_id": ticket_id,
+                    "blocker_ticket_type": t.ticket_type,
+                    "pending_reason": pause_reason,
                     "mcp_session_id": mcp_session_id,
                 })
                 .to_string(),

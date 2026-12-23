@@ -8831,3 +8831,310 @@ async fn estimate_workspace_file_bytes_handles_sizes_missing_and_non_file() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn t_d40_2_ticket_claim_rejects_dirty_blocked_buffer_and_allows_disjoint_or_discarded() {
+    let rt = runtime();
+    let proj = std::env::temp_dir().join(format!(
+        "mcp-d40-2-claim-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&proj);
+    std::fs::create_dir_all(proj.join(".knowledges")).unwrap();
+    std::fs::create_dir_all(proj.join("src")).unwrap();
+    std::fs::write(
+        proj.join(".knowledges/plan.md"),
+        "# Plan
+",
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("src/shared.rs"),
+        "pub fn shared() -> i32 { 1 }
+",
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("src/other.rs"),
+        "pub fn other() -> i32 { 2 }
+",
+    )
+    .unwrap();
+    seed_test_project_profile(&proj);
+
+    let ts_now = now_ms();
+    let ws_id = {
+        let db = mcp_studio_core::lock(&rt.db);
+        let ws = mcp_studio_storage::workspaces::create(
+            db.conn(),
+            &mcp_studio_storage::workspaces::NewWorkspace {
+                slug: format!("ws-d40-2-{}", std::process::id()),
+                title: "D40-2 WS".into(),
+                description: String::new(),
+                project_dir: proj.to_string_lossy().into_owned(),
+                host: "127.0.0.1".into(),
+                preferred_port: None,
+                mcp_name: "mcp-d40-2".into(),
+                mcp_version: "0.1.0".into(),
+                mcp_instructions: String::new(),
+                auth_mode: "none".into(),
+                auto_start: false,
+                symbol_source: "treesitter".into(),
+                ignored_paths_json: "[]".into(),
+            },
+            ts_now,
+        )
+        .unwrap();
+        mcp_studio_storage::profile::set_workspace_profiling_skipped(
+            db.conn(),
+            &ws.id,
+            true,
+            ts_now,
+        )
+        .unwrap();
+        mcp_studio_storage::profile::set_user_profile_skipped(db.conn(), true, ts_now).unwrap();
+        ws.id
+    };
+
+    let lead_sid = delegate_test_ticket_session(&rt, &ws_id);
+    let worker_sid = "sess-d40-2-worker".to_string();
+    {
+        let db = mcp_studio_core::lock(&rt.db);
+        mcp_studio_storage::mcp_sessions::upsert_session(
+            db.conn(),
+            &ws_id,
+            &worker_sid,
+            mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID,
+            Some("worker-d40-2"),
+            "2025-06-18",
+            3_600_000,
+            ts_now,
+        )
+        .unwrap();
+    }
+
+    // Lead creates a feature ticket on src/shared.rs; worker claims and opens/patches a buffer.
+    let feat = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "lead",
+            Some(&lead_sid),
+            &json!({
+                "name": "ticket.create",
+                "arguments": {
+                    "title": "Feature on shared",
+                    "ticket_type": "feature",
+                    "knowledge_refs": [".knowledges/plan.md"],
+                    "files": [{ "op": "update", "path": "src/shared.rs", "symbol": "shared" }]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    let feat_id = feat["ticket_id"].as_str().unwrap().to_string();
+
+    rt.call_in_workspace_with_session(
+        &ws_id,
+        "worker",
+        Some(&worker_sid),
+        &json!({ "name": "ticket.claim", "arguments": { "ticket_id": feat_id } }),
+    )
+    .await
+    .unwrap();
+    rt.call_in_workspace_with_session(
+        &ws_id,
+        "worker",
+        Some(&worker_sid),
+        &json!({
+            "name": "buffer.open",
+            "arguments": { "ticket_id": feat_id, "path": "src/shared.rs", "expires_in_ms": 180_000 }
+        }),
+    )
+    .await
+    .unwrap();
+    rt.call_in_workspace_with_session(
+        &ws_id,
+        "worker",
+        Some(&worker_sid),
+        &json!({
+            "name": "buffer.patch",
+            "arguments": {
+                "ticket_id": feat_id,
+                "path": "src/shared.rs",
+                "symbol": "shared",
+                "target": "pub fn shared() -> i32 { 1 }",
+                "replacement": "pub fn shared() -> i32 { 10 }"
+            }
+        }),
+    )
+    .await
+    .unwrap();
+
+    // 1. Disjoint target (`src/other.rs`) is allowed even while `src/shared.rs` buffer is open.
+    let disjoint_req = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&worker_sid),
+            &json!({
+                "name": "ticket.request",
+                "arguments": {
+                    "title": "Bug on disjoint file",
+                    "reason": "other returns wrong value",
+                    "urgency": "normal",
+                    "blocked_ticket_id": feat_id,
+                    "knowledge_refs": [".knowledges/plan.md"],
+                    "files": [{ "op": "update", "path": "src/other.rs", "symbol": "other" }]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    let disjoint_id = disjoint_req["ticket_id"].as_str().unwrap().to_string();
+    rt.call_in_workspace_with_session(
+        &ws_id,
+        "lead",
+        Some(&lead_sid),
+        &json!({
+            "name": "ticket.approve_request",
+            "arguments": { "ticket_id": disjoint_id }
+        }),
+    )
+    .await
+    .unwrap();
+    rt.call_in_workspace_with_session(
+        &ws_id,
+        "worker",
+        Some(&worker_sid),
+        &json!({ "name": "ticket.claim", "arguments": { "ticket_id": disjoint_id } }),
+    )
+    .await
+    .unwrap();
+
+    // Completing the disjoint bugfix restores the feature ticket back to claimed.
+    for next_state in ["in_progress", "review", "done"] {
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&worker_sid),
+            &json!({
+                "name": "ticket.update",
+                "arguments": { "ticket_id": disjoint_id, "state": next_state, "reason": "resolved" }
+            }),
+        )
+        .await
+        .unwrap();
+    }
+    let feat_restored = {
+        let db = mcp_studio_core::lock(&rt.db);
+        mcp_studio_storage::tickets::get_ticket(db.conn(), &ws_id, &feat_id)
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(feat_restored.state, "claimed");
+
+    // 2. Overlapping target (`src/shared.rs`) MUST fail closed with `dirty_blocked_ticket_buffer`.
+    let overlap_req = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&worker_sid),
+            &json!({
+                "name": "ticket.request",
+                "arguments": {
+                    "title": "Bug on shared file",
+                    "reason": "shared returns wrong value",
+                    "urgency": "normal",
+                    "blocked_ticket_id": feat_id,
+                    "knowledge_refs": [".knowledges/plan.md"],
+                    "files": [{ "op": "update", "path": "src/shared.rs", "symbol": "shared" }]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    let overlap_id = overlap_req["ticket_id"].as_str().unwrap().to_string();
+    rt.call_in_workspace_with_session(
+        &ws_id,
+        "lead",
+        Some(&lead_sid),
+        &json!({
+            "name": "ticket.approve_request",
+            "arguments": { "ticket_id": overlap_id }
+        }),
+    )
+    .await
+    .unwrap();
+
+    let claim_err = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&worker_sid),
+            &json!({ "name": "ticket.claim", "arguments": { "ticket_id": overlap_id } }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(claim_err.code, "dirty_blocked_ticket_buffer");
+    let err_data = claim_err.data.expect("error must include dirty_paths data");
+    assert_eq!(err_data["blocked_ticket_id"], feat_id);
+    assert_eq!(err_data["ticket_id"], overlap_id);
+    assert_eq!(err_data["dirty_paths"], json!(["src/shared.rs"]));
+
+    // State remains unmutated after fail-closed rejection.
+    {
+        let db = mcp_studio_core::lock(&rt.db);
+        assert_eq!(
+            mcp_studio_storage::tickets::get_ticket(db.conn(), &ws_id, &feat_id)
+                .unwrap()
+                .unwrap()
+                .state,
+            "claimed"
+        );
+        assert_eq!(
+            mcp_studio_storage::tickets::get_ticket(db.conn(), &ws_id, &overlap_id)
+                .unwrap()
+                .unwrap()
+                .state,
+            "open"
+        );
+    }
+
+    // 3. Discarding the dirty buffer allows claiming the overlapping bugfix and pausing feature.
+    rt.call_in_workspace_with_session(
+        &ws_id,
+        "worker",
+        Some(&worker_sid),
+        &json!({
+            "name": "buffer.discard",
+            "arguments": { "ticket_id": feat_id, "path": "src/shared.rs" }
+        }),
+    )
+    .await
+    .unwrap();
+    rt.call_in_workspace_with_session(
+        &ws_id,
+        "worker",
+        Some(&worker_sid),
+        &json!({ "name": "ticket.claim", "arguments": { "ticket_id": overlap_id } }),
+    )
+    .await
+    .unwrap();
+    let feat_paused = {
+        let db = mcp_studio_core::lock(&rt.db);
+        mcp_studio_storage::tickets::get_ticket(db.conn(), &ws_id, &feat_id)
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(feat_paused.state, "blocked");
+    assert_eq!(
+        feat_paused.pending_reason,
+        format!("paused for bugfix {overlap_id}")
+    );
+
+    let _ = std::fs::remove_dir_all(&proj);
+}

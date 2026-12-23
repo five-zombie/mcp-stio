@@ -959,3 +959,133 @@ fn aud_ci_02_symlink_and_canonical_project_dir_preserve_sessions_and_gate() {
 
     std::fs::remove_dir_all(&base).ok();
 }
+
+#[test]
+fn t_d40_2_open_target_buffers_for_ticket_covers_sessions_branches_restart_and_errors() {
+    let (base, proj) = temp_workspace("d40-2-dirty-guard");
+    let journals = base.join("journals");
+    std::fs::write(
+        proj.join("src/a.rs"),
+        "pub fn a() -> i32 { 1 }
+",
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("src/cold.rs"),
+        "pub fn cold() -> i32 { 2 }
+",
+    )
+    .unwrap();
+
+    let mut mgr = VirtualEditorManager::new(journals.clone());
+    let targets_a = update_target("src/a.rs");
+    mgr.open_buffer(
+        "ws1", &proj, "t1", "agent-a", "src/a.rs", &targets_a, None, 1_000,
+    )
+    .unwrap();
+
+    // Open session detected with relative path normalization; disjoint path returns empty.
+    assert_eq!(
+        mgr.open_target_buffers_for_ticket(
+            "ws1",
+            "t1",
+            &["./src/a.rs".to_string(), "src/other.rs".to_string()],
+        )
+        .unwrap(),
+        vec!["src/a.rs".to_string()]
+    );
+    assert!(
+        mgr.open_target_buffers_for_ticket("ws1", "t1", &["src/other.rs".to_string()])
+            .unwrap()
+            .is_empty()
+    );
+
+    // Create a CoW branch so branch-only dirty detection can be checked after removing the primary session.
+    mgr.create_branch("ws1", "t1", Some("src/a.rs"), "exp", 1_100)
+        .unwrap();
+    assert_eq!(
+        mgr.open_target_buffers_for_ticket("ws1", "t1", &["src/a.rs".to_string()])
+            .unwrap(),
+        vec!["src/a.rs".to_string()]
+    );
+
+    // Removing only the primary entry from sessions verifies branch-only detection.
+    {
+        let ws = mgr.workspaces.get_mut("ws1").unwrap();
+        ws.sessions
+            .remove(&("t1".to_string(), "src/a.rs".to_string()));
+        let sid = session_store_id("t1", "src/a.rs");
+        ws.store.discard(&sid).unwrap();
+    }
+    assert_eq!(
+        mgr.open_target_buffers_for_ticket("ws1", "t1", &["src/a.rs".to_string()])
+            .unwrap(),
+        vec!["src/a.rs".to_string()]
+    );
+
+    // Discard cleans both session and branch state cleanly.
+    mgr.discard_buffer("ws1", "t1").unwrap();
+    assert!(
+        mgr.open_target_buffers_for_ticket("ws1", "t1", &["src/a.rs".to_string()])
+            .unwrap()
+            .is_empty()
+    );
+
+    // Simulate post-restart cold manager: on-disk journal is still detected even before workspace load.
+    let targets_cold = update_target("src/cold.rs");
+    mgr.open_buffer(
+        "ws1",
+        &proj,
+        "t_cold",
+        "agent-a",
+        "src/cold.rs",
+        &targets_cold,
+        None,
+        1_200,
+    )
+    .unwrap();
+    mgr.patch_buffer_snippet(
+        "ws1",
+        "t_cold",
+        None,
+        "src/cold.rs",
+        "cold",
+        "{ 2 }",
+        "{ 22 }",
+        None,
+        1_300,
+    )
+    .unwrap();
+    let restarted = VirtualEditorManager::new(journals.clone());
+    assert_eq!(
+        restarted
+            .open_target_buffers_for_ticket("ws1", "t_cold", &["src/cold.rs".to_string()])
+            .unwrap(),
+        vec!["src/cold.rs".to_string()]
+    );
+    assert!(
+        restarted
+            .open_target_buffers_for_ticket("ws1", "t_cold", &["src/other.rs".to_string()])
+            .unwrap()
+            .is_empty()
+    );
+
+    // Corrupt hex and non-UTF-8 journal stems fail closed.
+    let ws_journal_dir = journals.join("ws1");
+    std::fs::write(ws_journal_dir.join("t_bad__f__nothex.journal"), b"").unwrap();
+    let bad_err = restarted
+        .open_target_buffers_for_ticket("ws1", "t_bad", &["src/a.rs".to_string()])
+        .unwrap_err();
+    assert!(bad_err.contains("corrupt buffer journal key"), "{bad_err}");
+
+    std::fs::write(ws_journal_dir.join("t_utf8__f__ff.journal"), b"").unwrap();
+    let utf8_err = restarted
+        .open_target_buffers_for_ticket("ws1", "t_utf8", &["src/a.rs".to_string()])
+        .unwrap_err();
+    assert!(
+        utf8_err.contains("non-UTF-8 buffer journal path"),
+        "{utf8_err}"
+    );
+
+    std::fs::remove_dir_all(&base).ok();
+}

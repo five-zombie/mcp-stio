@@ -559,6 +559,29 @@ impl TicketCategory {
     }
 }
 
+/// Format the `pending_reason` stored on a `blocked_ticket_id` parked while a blocking
+/// `bugfix` or `refactor` ticket runs (`D40` / `AUD-D40-02`).
+/// Legacy untyped tickets default to `"bugfix"`.
+pub fn paused_for_blocker_reason(
+    blocker_ticket_type: Option<&str>,
+    blocker_ticket_id: &str,
+) -> String {
+    let kind = match blocker_ticket_type.and_then(TicketCategory::parse) {
+        Some(TicketCategory::Refactor) => TicketCategory::Refactor.as_str(),
+        _ => TicketCategory::Bugfix.as_str(),
+    };
+    format!("paused for {kind} {blocker_ticket_id}")
+}
+
+/// Returns `true` when `pending_reason` marks a ticket parked for `blocker_ticket_id`
+/// under either `"bugfix"` or `"refactor"` (`D40` / `AUD-D40-02`).
+pub fn is_paused_for_blocker(pending_reason: &str, blocker_ticket_id: &str) -> bool {
+    pending_reason
+        == paused_for_blocker_reason(Some(TicketCategory::Bugfix.as_str()), blocker_ticket_id)
+        || pending_reason
+            == paused_for_blocker_reason(Some(TicketCategory::Refactor.as_str()), blocker_ticket_id)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FileOp {
@@ -1432,5 +1455,27 @@ mod tests {
                 ..
             }) if ticket_id == "t_req"
         ));
+    }
+
+    #[test]
+    fn t_d40_2_paused_for_blocker_reason_supports_bugfix_and_refactor() {
+        assert_eq!(
+            paused_for_blocker_reason(Some("bugfix"), "t_1"),
+            "paused for bugfix t_1"
+        );
+        assert_eq!(
+            paused_for_blocker_reason(Some("Refactor"), "t_1"),
+            "paused for refactor t_1"
+        );
+        assert_eq!(
+            paused_for_blocker_reason(None, "t_1"),
+            "paused for bugfix t_1"
+        );
+
+        assert!(is_paused_for_blocker("paused for bugfix t_1", "t_1"));
+        assert!(is_paused_for_blocker("paused for refactor t_1", "t_1"));
+        assert!(!is_paused_for_blocker("paused for bugfix t_12", "t_1"));
+        assert!(!is_paused_for_blocker("paused for refactor t_12", "t_1"));
+        assert!(!is_paused_for_blocker("manual block", "t_1"));
     }
 }

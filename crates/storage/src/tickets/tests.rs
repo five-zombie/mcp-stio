@@ -2742,3 +2742,191 @@ fn t_d40_1_janitor_protects_referenced_blocked_tickets_from_expiry() {
         assert_eq!(restored_audit, 1);
     });
 }
+
+#[test]
+fn t_d40_2_pause_and_restore_supports_refactor_bugfix_and_exact_id_match() {
+    let (_dir, db, now) = setup();
+    let sess = "sess-d40-2-storage";
+
+    let (feature_id, refactor_id, legacy_id, prefix_guard_id) = with_conn(&db, |c| {
+        let feature_t = create_ticket_with_manifest(
+            c,
+            DEFAULT_WORKSPACE,
+            "Feature work",
+            "",
+            Some(TicketCategory::Feature),
+            r#"[{"op":"update","path":"src/shared.rs","symbol":"shared_fn"}]"#,
+            r#"[".knowledges/plan.md"]"#,
+            None,
+            now,
+        )
+        .unwrap();
+        try_claim_with_session(
+            c,
+            DEFAULT_WORKSPACE,
+            &feature_t.id,
+            "agent-1",
+            Some(sess),
+            now + 1,
+            30_000,
+        )
+        .unwrap()
+        .unwrap();
+
+        let refactor_t = create_ticket_with_manifest(
+            c,
+            DEFAULT_WORKSPACE,
+            "Refactor split",
+            "",
+            Some(TicketCategory::Refactor),
+            r#"[{"op":"update","path":"src/shared.rs","symbol":"shared_fn"}]"#,
+            r#"[".knowledges/plan.md"]"#,
+            None,
+            now + 2,
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE tickets SET blocked_ticket_id = ?1 WHERE workspace_id = ?2 AND id = ?3",
+            params![feature_t.id, DEFAULT_WORKSPACE, refactor_t.id],
+        )
+        .unwrap();
+
+        // Claiming the refactor ticket pauses the feature ticket with a refactor-specific reason.
+        try_claim_with_session(
+            c,
+            DEFAULT_WORKSPACE,
+            &refactor_t.id,
+            "agent-1",
+            Some(sess),
+            now + 3,
+            30_000,
+        )
+        .unwrap()
+        .unwrap();
+
+        let paused = get_ticket(c, DEFAULT_WORKSPACE, &feature_t.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(paused.state, "blocked");
+        assert_eq!(
+            paused.pending_reason,
+            format!("paused for refactor {}", refactor_t.id)
+        );
+
+        let pause_meta: String = c
+            .query_row(
+                "SELECT metadata_json FROM audit_log
+                 WHERE workspace_id = ?1 AND target_id = ?2 AND action = 'ticket.paused_for_bugfix'
+                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                params![DEFAULT_WORKSPACE, feature_t.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let meta: serde_json::Value = serde_json::from_str(&pause_meta).unwrap();
+        assert_eq!(meta["blocker_ticket_type"], "refactor");
+        assert_eq!(
+            meta["pending_reason"],
+            format!("paused for refactor {}", refactor_t.id)
+        );
+
+        // Legacy ticket paused with "paused for bugfix <id>" still restores cleanly.
+        let legacy_t = create_ticket(
+            c,
+            DEFAULT_WORKSPACE,
+            "Legacy paused ticket",
+            "",
+            "[]",
+            None,
+            now + 4,
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE tickets SET state = 'blocked', pending_reason = ?1 WHERE workspace_id = ?2 AND id = ?3",
+            params![
+                format!("paused for bugfix {}", refactor_t.id),
+                DEFAULT_WORKSPACE,
+                legacy_t.id
+            ],
+        )
+        .unwrap();
+        restore_paused_blocked_ticket(c, DEFAULT_WORKSPACE, &refactor_t.id, &legacy_t.id, now + 5)
+            .unwrap();
+        let legacy_after = get_ticket(c, DEFAULT_WORKSPACE, &legacy_t.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(legacy_after.state, "open");
+        assert!(legacy_after.pending_reason.is_empty());
+
+        // Prefix collision (`<id>9`) must NOT be mistakenly restored when `<id>` finishes.
+        let prefix_t = create_ticket(
+            c,
+            DEFAULT_WORKSPACE,
+            "Prefix collision guard",
+            "",
+            "[]",
+            None,
+            now + 6,
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE tickets SET state = 'blocked', pending_reason = ?1 WHERE workspace_id = ?2 AND id = ?3",
+            params![
+                format!("paused for refactor {}9", refactor_t.id),
+                DEFAULT_WORKSPACE,
+                prefix_t.id
+            ],
+        )
+        .unwrap();
+        restore_paused_blocked_ticket(c, DEFAULT_WORKSPACE, &refactor_t.id, &prefix_t.id, now + 7)
+            .unwrap();
+        let prefix_after = get_ticket(c, DEFAULT_WORKSPACE, &prefix_t.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(prefix_after.state, "blocked");
+
+        (feature_t.id, refactor_t.id, legacy_t.id, prefix_t.id)
+    });
+
+    // Completing the refactor ticket restores the paused feature ticket back to claimed.
+    with_conn(&db, |c| {
+        for (idx, next) in [
+            TicketState::InProgress,
+            TicketState::Review,
+            TicketState::Done,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            transition(
+                c,
+                DEFAULT_WORKSPACE,
+                &refactor_id,
+                next,
+                Actor::Agent,
+                Some("agent-1"),
+                "step",
+                now + 10 + idx as i64,
+            )
+            .unwrap();
+        }
+        let resumed = get_ticket(c, DEFAULT_WORKSPACE, &feature_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(resumed.state, "claimed");
+        assert!(resumed.pending_reason.is_empty());
+        assert_eq!(
+            get_ticket(c, DEFAULT_WORKSPACE, &legacy_id)
+                .unwrap()
+                .unwrap()
+                .state,
+            "open"
+        );
+        assert_eq!(
+            get_ticket(c, DEFAULT_WORKSPACE, &prefix_guard_id)
+                .unwrap()
+                .unwrap()
+                .state,
+            "blocked"
+        );
+    });
+}

@@ -394,95 +394,6 @@ impl ToolRuntime {
                     "probe_id": t.probe_id,
                 }))
             }
-            "ticket.claim" => {
-                let tid = arg("ticket_id")
-                    .ok_or_else(|| ToolFailure::new("invalid_params", "ticket_id is required"))?;
-                let model_override = arg("model_override")
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
-
-                // Planning-first gate (D22 / T-9.2): when another agent already holds an active
-                // ticket in this workspace (parallel multi-agent claim), require `.knowledges`
-                // planning artifacts on disk if the workspace has a project_dir.
-                if let Some(ref dir) =
-                    workspace_project_dir(conn, workspace_id).inspect_err(|_| {
-                        self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
-                    })?
-                {
-                    let ws_kdir =
-                        workspace_knowledge_dir(conn, workspace_id).inspect_err(|_| {
-                            self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
-                        })?;
-                    let other_active = repo::list_tickets(conn, workspace_id, None)
-                        .unwrap_or_default()
-                        .into_iter()
-                        .any(|t| {
-                            matches!(t.state.as_str(), "claimed" | "in_progress")
-                                && !ticket_owned_by(&t, agent_id, session_id)
-                        });
-                    if other_active && !crate::knowledges::has_planning_artifacts_in(dir, &ws_kdir)
-                    {
-                        return Err(ToolFailure::new(
-                            "planning_gate_blocked",
-                            format!(
-                                "parallel multi-agent claim requires planning artifacts in {ws_kdir}/ (D22)"
-                            ),
-                        ));
-                    }
-                }
-
-                match repo::try_claim_with_capability(
-                    conn,
-                    workspace_id,
-                    &tid,
-                    agent_id,
-                    session_id,
-                    model_override.as_deref(),
-                    now,
-                    None,
-                )
-                .map_err(|e| match e {
-                    TicketError::Duplicate(msg) => ToolFailure::new("lock_conflict", msg),
-                    other @ TicketError::CapabilityRejected { .. } => {
-                        self.record_ws_metric(workspace_id, |m| {
-                            m.claim_capability_rejections += 1;
-                        });
-                        fail(other)
-                    }
-                    other => fail(other),
-                })? {
-                    Some(outcome) => {
-                        let t = outcome.ticket;
-                        let aliases =
-                            mcp_studio_storage::mcp_sessions::alias_map(conn, workspace_id);
-                        let alias = t
-                            .mcp_session_id
-                            .as_ref()
-                            .and_then(|s| aliases.get(s))
-                            .cloned();
-                        let files = repo::parse_ticket_files(&t.files_json);
-                        Ok(json!({
-                            "ticket_id": t.id,
-                            "ticket_type": t.ticket_type,
-                            "state": t.state,
-                            "owner": t.owner_agent,
-                            "mcp_session_id": t.mcp_session_id,
-                            "session_alias": alias,
-                            "claim_expires_at": t.claim_expires_at,
-                            "effort_estimate": t.effort_estimate,
-                            "provider_policy": t.provider_policy,
-                            "selected_model_key": outcome.selected_model_key,
-                            "window_behavior": outcome.window_behavior,
-                            "derived_tier": outcome.derived_tier.as_str(),
-                            "files": files,
-                        }))
-                    }
-                    None => Err(ToolFailure::new(
-                        "claim_conflict",
-                        "ticket is already claimed by another session or agent",
-                    )),
-                }
-            }
             "ticket.request" => {
                 let creator_sid = session_id.ok_or_else(|| {
                     ToolFailure::new(
@@ -1377,6 +1288,164 @@ impl ToolRuntime {
             other => Err(ToolFailure::new(
                 "tool_not_found",
                 format!("tool '{other}' is not registered"),
+            )),
+        }
+    }
+
+    /// Handle `ticket.claim` outside a persistent `self.db` lock so the `AUD-D40-02`
+    /// `dirty_blocked_ticket_buffer` check never nests `self.db` and `self.virtual_editor` locks.
+    pub(super) fn handle_ticket_claim(
+        &self,
+        workspace_id: &str,
+        agent_id: &str,
+        session_id: Option<&str>,
+        args: &Value,
+        now: i64,
+    ) -> Result<Value, ToolFailure> {
+        let arg = |k: &str| args.get(k).and_then(|v| v.as_str()).map(String::from);
+        let tid = arg("ticket_id")
+            .ok_or_else(|| ToolFailure::new("invalid_params", "ticket_id is required"))?;
+        let model_override = arg("model_override")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        // Phase 1: check D22 planning-first gate and capture any `blocked_ticket_id` target paths
+        // that would be paused for this session, then release `self.db` before touching VE.
+        let blocked_check: Option<(String, Vec<String>)> = {
+            let conn_guard = mcp_studio_core::lock(&self.db);
+            let conn = conn_guard.conn();
+
+            // Planning-first gate (D22 / T-9.2): when another agent already holds an active
+            // ticket in this workspace (parallel multi-agent claim), require `.knowledges`
+            // planning artifacts on disk if the workspace has a project_dir.
+            if let Some(ref dir) = workspace_project_dir(conn, workspace_id).inspect_err(|_| {
+                self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+            })? {
+                let ws_kdir = workspace_knowledge_dir(conn, workspace_id).inspect_err(|_| {
+                    self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                })?;
+                let other_active = repo::list_tickets(conn, workspace_id, None)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .any(|t| {
+                        matches!(t.state.as_str(), "claimed" | "in_progress")
+                            && !ticket_owned_by(&t, agent_id, session_id)
+                    });
+                if other_active && !crate::knowledges::has_planning_artifacts_in(dir, &ws_kdir) {
+                    return Err(ToolFailure::new(
+                        "planning_gate_blocked",
+                        format!(
+                            "parallel multi-agent claim requires planning artifacts in {ws_kdir}/ (D22)"
+                        ),
+                    ));
+                }
+            }
+
+            if let Some(t) = repo::get_ticket(conn, workspace_id, &tid).map_err(fail)?
+                && matches!(t.state.as_str(), "open" | "emergency" | "unfinished")
+                && t.active_dispute_id.is_none()
+                && t.created_by_session_id
+                    .as_deref()
+                    .is_none_or(|creator_sid| session_id == Some(creator_sid))
+                && t.priority_session_id
+                    .as_deref()
+                    .is_none_or(|prio_sid| session_id == Some(prio_sid))
+                && let Some(blocked_id) = t.blocked_ticket_id
+                && let Some(bt) = repo::get_ticket(conn, workspace_id, &blocked_id).map_err(fail)?
+                && matches!(bt.state.as_str(), "claimed" | "in_progress")
+                && session_id.is_some()
+                && bt.mcp_session_id.as_deref() == session_id
+            {
+                let targets = repo::parse_ticket_files_strict(&t.files_json).map_err(fail)?;
+                let paths = targets.into_iter().map(|ft| ft.path).collect();
+                Some((blocked_id, paths))
+            } else {
+                None
+            }
+        };
+
+        // Phase 2: fail closed if the blocked ticket still holds an open virtual buffer, CoW
+        // branch, or on-disk journal on any target file of the ticket being claimed (`AUD-D40-02`).
+        if let Some((blocked_id, target_paths)) = blocked_check {
+            let dirty_paths = {
+                let ve = mcp_studio_core::lock(&self.virtual_editor);
+                ve.open_target_buffers_for_ticket(workspace_id, &blocked_id, &target_paths)
+                    .map_err(|e| {
+                        ToolFailure::new(
+                            "dirty_blocked_ticket_buffer",
+                            format!(
+                                "cannot verify virtual buffer state for blocked ticket '{blocked_id}': {e}"
+                            ),
+                        )
+                    })?
+            };
+            if !dirty_paths.is_empty() {
+                return Err(ToolFailure::new(
+                    "dirty_blocked_ticket_buffer",
+                    format!(
+                        "blocked ticket '{blocked_id}' still holds open virtual buffer/journal on target path(s) [{}]; commit or buffer.discard them before claiming '{tid}'",
+                        dirty_paths.join(", ")
+                    ),
+                )
+                .with_data(json!({
+                    "blocked_ticket_id": blocked_id,
+                    "ticket_id": tid,
+                    "dirty_paths": dirty_paths,
+                })));
+            }
+        }
+
+        // Phase 3: execute atomic claim under `self.db` lock.
+        let conn_guard = mcp_studio_core::lock(&self.db);
+        let conn = conn_guard.conn();
+        match repo::try_claim_with_capability(
+            conn,
+            workspace_id,
+            &tid,
+            agent_id,
+            session_id,
+            model_override.as_deref(),
+            now,
+            None,
+        )
+        .map_err(|e| match e {
+            TicketError::Duplicate(msg) => ToolFailure::new("lock_conflict", msg),
+            other @ TicketError::CapabilityRejected { .. } => {
+                self.record_ws_metric(workspace_id, |m| {
+                    m.claim_capability_rejections += 1;
+                });
+                fail(other)
+            }
+            other => fail(other),
+        })? {
+            Some(outcome) => {
+                let t = outcome.ticket;
+                let aliases = mcp_studio_storage::mcp_sessions::alias_map(conn, workspace_id);
+                let alias = t
+                    .mcp_session_id
+                    .as_ref()
+                    .and_then(|s| aliases.get(s))
+                    .cloned();
+                let files = repo::parse_ticket_files(&t.files_json);
+                Ok(json!({
+                    "ticket_id": t.id,
+                    "ticket_type": t.ticket_type,
+                    "state": t.state,
+                    "owner": t.owner_agent,
+                    "mcp_session_id": t.mcp_session_id,
+                    "session_alias": alias,
+                    "claim_expires_at": t.claim_expires_at,
+                    "effort_estimate": t.effort_estimate,
+                    "provider_policy": t.provider_policy,
+                    "selected_model_key": outcome.selected_model_key,
+                    "window_behavior": outcome.window_behavior,
+                    "derived_tier": outcome.derived_tier.as_str(),
+                    "files": files,
+                }))
+            }
+            None => Err(ToolFailure::new(
+                "claim_conflict",
+                "ticket is already claimed by another session or agent",
             )),
         }
     }

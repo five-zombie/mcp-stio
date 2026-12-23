@@ -13,6 +13,15 @@ use super::VirtualEditorManager;
 use super::helpers::*;
 use super::types::*;
 
+fn normalize_buffer_rel_path(raw: &str) -> String {
+    let replaced = raw.trim().replace('\\', "/");
+    let mut s = replaced.as_str();
+    while let Some(stripped) = s.strip_prefix("./") {
+        s = stripped;
+    }
+    s.trim_start_matches('/').to_string()
+}
+
 impl VirtualEditorManager {
     /// Open (or reopen) a virtual buffer for `(ticket_id, rel_path)` governed by `targets` (`D31`).
     #[allow(clippy::too_many_arguments)] // mirrors virtual session open parameters directly
@@ -570,6 +579,78 @@ impl VirtualEditorManager {
         }
         parts.sort();
         parts.join("|")
+    }
+
+    /// Return sorted normalized target paths where `ticket_id` still holds an open virtual
+    /// buffer session, CoW branch, or on-disk `.journal` file (`AUD-D40-02`).
+    ///
+    /// Scans on-disk journals even when `workspace_id` is not loaded in memory yet
+    /// (e.g., immediately after a server restart). Fails closed on journal scan or decode errors.
+    pub fn open_target_buffers_for_ticket(
+        &self,
+        workspace_id: &str,
+        ticket_id: &str,
+        target_paths: &[String],
+    ) -> Result<Vec<String>, String> {
+        let target_set: BTreeSet<String> = target_paths
+            .iter()
+            .map(|p| normalize_buffer_rel_path(p))
+            .filter(|p| !p.is_empty())
+            .collect();
+        if target_set.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut dirty: BTreeSet<String> = BTreeSet::new();
+        let prefix = format!("{ticket_id}__f__");
+        let journal_stems = if let Some(ws) = self.workspaces.get(workspace_id) {
+            for (tid, path) in ws.sessions.keys() {
+                if tid == ticket_id {
+                    let norm = normalize_buffer_rel_path(path);
+                    if target_set.contains(&norm) {
+                        dirty.insert(norm);
+                    }
+                }
+            }
+            for (tid, path, _) in ws.branches.keys() {
+                if tid == ticket_id {
+                    let norm = normalize_buffer_rel_path(path);
+                    if target_set.contains(&norm) {
+                        dirty.insert(norm);
+                    }
+                }
+            }
+            ws.store
+                .journal_keys_with_prefix(&prefix)
+                .map_err(|e| format!("failed inspecting buffer journals: {e}"))?
+        } else {
+            mcp_studio_core::editor::buffer::list_journal_keys_with_prefix(
+                &self.journal_root,
+                workspace_id,
+                &prefix,
+            )
+            .map_err(|e| format!("failed inspecting buffer journals: {e}"))?
+        };
+
+        for stem in journal_stems {
+            let Some(rest) = stem.strip_prefix(&prefix) else {
+                continue;
+            };
+            // Hex-encoded relative paths contain only [0-9a-f], so `__br__` unambiguously marks a branch.
+            let encoded_path = rest.split("__br__").next().unwrap_or(rest);
+            let bytes = hex::decode(encoded_path).map_err(|e| {
+                format!("corrupt buffer journal key '{stem}' for ticket '{ticket_id}': {e}")
+            })?;
+            let raw_path = String::from_utf8(bytes).map_err(|e| {
+                format!("non-UTF-8 buffer journal path in '{stem}' for ticket '{ticket_id}': {e}")
+            })?;
+            let norm = normalize_buffer_rel_path(&raw_path);
+            if target_set.contains(&norm) {
+                dirty.insert(norm);
+            }
+        }
+
+        Ok(dirty.into_iter().collect())
     }
 
     pub fn freeze_ticket(&mut self, workspace_id: &str, ticket_id: &str) {
