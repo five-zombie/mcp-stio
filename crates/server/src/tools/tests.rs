@@ -9139,3 +9139,532 @@ async fn t_d40_2_ticket_claim_rejects_dirty_blocked_buffer_and_allows_disjoint_o
 
     let _ = std::fs::remove_dir_all(&proj);
 }
+
+#[tokio::test]
+async fn t_d40_4_and_t_d40_5_refactor_request_auto_escalation_and_trojan_scope_guards() {
+    let rt = runtime();
+    let proj = std::env::temp_dir().join(format!(
+        "mcp-d40-4-5-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&proj);
+    std::fs::create_dir_all(proj.join(".knowledges")).unwrap();
+    std::fs::create_dir_all(proj.join("src")).unwrap();
+    std::fs::write(
+        proj.join(".knowledges/plan.md"),
+        "# Plan
+",
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("src/foo.rs"),
+        "pub fn api(x: i32) -> i32 { helper(x) }
+fn helper(x: i32) -> i32 { x + 1 }
+",
+    )
+    .unwrap();
+    seed_test_project_profile(&proj);
+
+    let ts_now = now_ms();
+    let ws_id = {
+        let db = mcp_studio_core::lock(&rt.db);
+        let ws = mcp_studio_storage::workspaces::create(
+            db.conn(),
+            &mcp_studio_storage::workspaces::NewWorkspace {
+                slug: format!("ws-d40-4-5-{}", std::process::id()),
+                title: "D40-4-5 WS".into(),
+                description: String::new(),
+                project_dir: proj.to_string_lossy().into_owned(),
+                host: "127.0.0.1".into(),
+                preferred_port: None,
+                mcp_name: "mcp-d40-4-5".into(),
+                mcp_version: "0.1.0".into(),
+                mcp_instructions: String::new(),
+                auth_mode: "none".into(),
+                auto_start: false,
+                symbol_source: "treesitter".into(),
+                ignored_paths_json: "[]".into(),
+            },
+            ts_now,
+        )
+        .unwrap();
+        mcp_studio_storage::profile::set_workspace_profiling_skipped(
+            db.conn(),
+            &ws.id,
+            true,
+            ts_now,
+        )
+        .unwrap();
+        mcp_studio_storage::profile::set_user_profile_skipped(db.conn(), true, ts_now).unwrap();
+        ws.id
+    };
+
+    let lead_sid = delegate_test_ticket_session(&rt, &ws_id);
+    let worker_sid = "sess-d40-4-5-worker".to_string();
+    {
+        let db = mcp_studio_core::lock(&rt.db);
+        mcp_studio_storage::mcp_sessions::upsert_session(
+            db.conn(),
+            &ws_id,
+            &worker_sid,
+            mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID,
+            Some("worker-d40-4-5"),
+            "2025-06-18",
+            3_600_000,
+            ts_now,
+        )
+        .unwrap();
+    }
+
+    // Create & claim ticket A on src/foo.rs (no open buffer so B can pause A cleanly).
+    let ticket_a = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "lead",
+            Some(&lead_sid),
+            &json!({
+                "name": "ticket.create",
+                "arguments": {
+                    "title": "Feature A",
+                    "ticket_type": "feature",
+                    "knowledge_refs": [".knowledges/plan.md"],
+                    "files": [{ "op": "update", "path": "src/foo.rs" }]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    let a_id = ticket_a["ticket_id"].as_str().unwrap().to_string();
+    let a_orig_files = {
+        let db = mcp_studio_core::lock(&rt.db);
+        repo::get_ticket(db.conn(), &ws_id, &a_id)
+            .unwrap()
+            .unwrap()
+            .files_json
+    };
+    rt.call_in_workspace_with_session(
+        &ws_id,
+        "worker",
+        Some(&worker_sid),
+        &json!({ "name": "ticket.claim", "arguments": { "ticket_id": a_id } }),
+    )
+    .await
+    .unwrap();
+
+    // 1. Disallowed ticket_type and free-form blocked-scope expansion args are rejected.
+    let err_tt = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&worker_sid),
+            &json!({
+                "name": "ticket.request",
+                "arguments": {
+                    "title": "Feature bypass",
+                    "ticket_type": "feature",
+                    "reason": "bypass",
+                    "knowledge_refs": [".knowledges/plan.md"],
+                    "files": [{ "op": "create", "path": "src/new.rs" }]
+                }
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_tt.code, "invalid_params");
+
+    for bad_key in [
+        "blocked_files",
+        "parent_files",
+        "expand_files",
+        "expand_blocked_files",
+        "blocked_ticket_files",
+    ] {
+        let mut args = json!({
+            "title": "Trojan expand",
+            "ticket_type": "refactor",
+            "reason": "split",
+            "blocked_ticket_id": a_id,
+            "knowledge_refs": [".knowledges/plan.md"],
+            "files": [
+                { "op": "update", "path": "src/foo.rs" },
+                { "op": "create", "path": "src/foo_helpers.rs" }
+            ]
+        });
+        args.as_object_mut().unwrap().insert(
+            bad_key.to_string(),
+            json!([{ "op": "update", "path": "src/secret.rs" }]),
+        );
+        // Isolate each rejected key on its own agent/session so consecutive
+        // invalid_params errors do not trip SessionGuardTracker (`agent_loop_detected`).
+        let bad_agent = format!("worker-bad-{bad_key}");
+        let bad_sid = format!("sess-d40-4-5-bad-{bad_key}");
+        let err = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                &bad_agent,
+                Some(&bad_sid),
+                &json!({ "name": "ticket.request", "arguments": args }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_params", "key={bad_key}");
+    }
+
+    // 2. Emergency refactor with cross-dir create or delete is rejected.
+    let err_topo = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&worker_sid),
+            &json!({
+                "name": "ticket.request",
+                "arguments": {
+                    "title": "Bad topology",
+                    "ticket_type": "refactor",
+                    "urgency": "emergency",
+                    "reason": "split",
+                    "blocked_ticket_id": a_id,
+                    "knowledge_refs": [".knowledges/plan.md"],
+                    "files": [
+                        { "op": "update", "path": "src/foo.rs" },
+                        { "op": "create", "path": "other/escape.rs" }
+                    ]
+                }
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_topo.code, "invalid_params");
+
+    // 3. Valid emergency refactor request previews deterministic additions without mutating A.
+    let req_b = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&worker_sid),
+            &json!({
+                "name": "ticket.request",
+                "arguments": {
+                    "title": "Split foo.rs",
+                    "ticket_type": "refactor",
+                    "urgency": "emergency",
+                    "reason": "srp split",
+                    "blocked_ticket_id": a_id,
+                    "knowledge_refs": [".knowledges/plan.md"],
+                    "files": [
+                        { "op": "update", "path": "src/foo.rs" },
+                        { "op": "create", "path": "src/foo_helpers.rs" }
+                    ]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    let b_id = req_b["ticket_id"].as_str().unwrap().to_string();
+    assert_eq!(req_b["ticket_type"], "refactor");
+    assert_eq!(
+        req_b["planned_blocked_scope_additions"],
+        json!([{ "op": "update", "path": "src/foo_helpers.rs" }])
+    );
+    {
+        let db = mcp_studio_core::lock(&rt.db);
+        assert_eq!(
+            repo::get_ticket(db.conn(), &ws_id, &a_id)
+                .unwrap()
+                .unwrap()
+                .files_json,
+            a_orig_files
+        );
+    }
+
+    // 4. Auto-escalate B after 3 minutes (no Lead approval) -> strict commit gate enforced.
+    {
+        let db = mcp_studio_core::lock(&rt.db);
+        let esc = repo::escalate_due_emergency_requests(
+            db.conn(),
+            ts_now + domain::EMERGENCY_REVIEW_WINDOW_MS + 1_000,
+        )
+        .unwrap();
+        assert_eq!(esc.len(), 1);
+        assert_eq!(esc[0].1, b_id);
+    }
+    rt.call_in_workspace_with_session(
+        &ws_id,
+        "worker",
+        Some(&worker_sid),
+        &json!({ "name": "ticket.claim", "arguments": { "ticket_id": b_id } }),
+    )
+    .await
+    .unwrap();
+    for (p, create) in [("src/foo.rs", false), ("src/foo_helpers.rs", true)] {
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&worker_sid),
+            &json!({
+                "name": "buffer.open",
+                "arguments": { "ticket_id": b_id, "path": p, "create": create }
+            }),
+        )
+        .await
+        .unwrap();
+    }
+
+    // Violating Option A (`pub(crate) fn helper`) is rejected with refactor_not_behavior_preserving.
+    rt.call_in_workspace_with_session(
+        &ws_id,
+        "worker",
+        Some(&worker_sid),
+        &json!({
+            "name": "buffer.patch",
+            "arguments": {
+                "ticket_id": b_id,
+                "path": "src/foo.rs",
+                "mode": "replace",
+                "replacement": "mod foo_helpers;
+pub fn api(x: i32) -> i32 { foo_helpers::helper(x) }
+"
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    rt.call_in_workspace_with_session(
+        &ws_id,
+        "worker",
+        Some(&worker_sid),
+        &json!({
+            "name": "buffer.patch",
+            "arguments": {
+                "ticket_id": b_id,
+                "path": "src/foo_helpers.rs",
+                "mode": "replace",
+                "replacement": "pub(crate) fn helper(x: i32) -> i32 { x + 1 }
+        "
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let commit_err = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&worker_sid),
+            &json!({ "name": "buffer.commit", "arguments": { "ticket_id": b_id } }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(commit_err.code, "refactor_not_behavior_preserving");
+
+    // Reopen and commit a clean behavior-preserving split (`pub use foo_helpers::api;`).
+    for (p, create, body) in [
+        (
+            "src/foo.rs",
+            false,
+            "mod foo_helpers;
+pub use foo_helpers::api;
+fn helper(x: i32) -> i32 { x + 1 }
+",
+        ),
+        (
+            "src/foo_helpers.rs",
+            true,
+            "pub fn api(x: i32) -> i32 { x + 1 }
+",
+        ),
+    ] {
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&worker_sid),
+            &json!({
+                "name": "buffer.open",
+                "arguments": { "ticket_id": b_id, "path": p, "create": create }
+            }),
+        )
+        .await
+        .unwrap();
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&worker_sid),
+            &json!({
+                "name": "buffer.patch",
+                "arguments": {
+                    "ticket_id": b_id,
+                    "path": p,
+                    "mode": "replace",
+                    "replacement": body
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    }
+    let ok_commit = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&worker_sid),
+            &json!({ "name": "buffer.commit", "arguments": { "ticket_id": b_id } }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_commit["committed"], true);
+    for st in ["review", "done"] {
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&worker_sid),
+            &json!({
+                "name": "ticket.update",
+                "arguments": { "ticket_id": b_id, "state": st, "reason": "split done" }
+            }),
+        )
+        .await
+        .unwrap();
+    }
+
+    // 5. Lead-approved refactor request allows revising `files` (no longer hardcoded bugfix),
+    // rejects free-form blocked-scope expansion args, and skips the strict auto-escalation gate.
+    let norm_ref = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&worker_sid),
+            &json!({
+                "name": "ticket.request",
+                "arguments": {
+                    "title": "Lead-approved refactor",
+                    "ticket_type": "refactor",
+                    "urgency": "normal",
+                    "reason": "reorganize",
+                    "knowledge_refs": [".knowledges/plan.md"],
+                    "files": [
+                        { "op": "update", "path": "src/foo_helpers.rs" },
+                        { "op": "create", "path": "src/extra_mod.rs" }
+                    ]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    let norm_id = norm_ref["ticket_id"].as_str().unwrap().to_string();
+    let err_app_trojan = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "lead",
+            Some(&lead_sid),
+            &json!({
+                "name": "ticket.approve_request",
+                "arguments": {
+                    "ticket_id": norm_id,
+                    "blocked_files": [{ "op": "update", "path": "src/evil.rs" }]
+                }
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_app_trojan.code, "invalid_params");
+
+    let app_ok = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "lead",
+            Some(&lead_sid),
+            &json!({
+                "name": "ticket.approve_request",
+                "arguments": {
+                    "ticket_id": norm_id,
+                    "files": [
+                        { "op": "update", "path": "src/foo_helpers.rs" },
+                        { "op": "create", "path": "src/approved_mod.rs" }
+                    ]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(app_ok["state"], "open");
+
+    rt.call_in_workspace_with_session(
+        &ws_id,
+        "worker",
+        Some(&worker_sid),
+        &json!({ "name": "ticket.claim", "arguments": { "ticket_id": norm_id } }),
+    )
+    .await
+    .unwrap();
+    for (p, create, body) in [
+        (
+            "src/foo_helpers.rs",
+            false,
+            "pub fn api(x: i32) -> i32 { x + 1 }
+pub(crate) fn extra() -> i32 { 2 }
+",
+        ),
+        (
+            "src/approved_mod.rs",
+            true,
+            "pub fn approved_api() -> i32 { 42 }
+",
+        ),
+    ] {
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&worker_sid),
+            &json!({
+                "name": "buffer.open",
+                "arguments": { "ticket_id": norm_id, "path": p, "create": create }
+            }),
+        )
+        .await
+        .unwrap();
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&worker_sid),
+            &json!({
+                "name": "buffer.patch",
+                "arguments": {
+                    "ticket_id": norm_id,
+                    "path": p,
+                    "mode": "replace",
+                    "replacement": body
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    }
+    let lead_commit = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&worker_sid),
+            &json!({ "name": "buffer.commit", "arguments": { "ticket_id": norm_id } }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(lead_commit["committed"], true);
+
+    // Ticket A's files_json remains untouched throughout request and approval (deferred apply is T-D40.7).
+    {
+        let db = mcp_studio_core::lock(&rt.db);
+        assert_eq!(
+            repo::get_ticket(db.conn(), &ws_id, &a_id)
+                .unwrap()
+                .unwrap()
+                .files_json,
+            a_orig_files
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&proj);
+}

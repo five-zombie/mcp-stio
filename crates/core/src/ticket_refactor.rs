@@ -1,6 +1,11 @@
-//! Pure topology rules for emergency refactor split tickets (`AUD-D40-03`, `FR-18.10`).
+//! Pure topology and deterministic scope-expansion rules for refactor split tickets
+//! (`AUD-D40-03`, `AUD-D40-04`, `FR-18.10`).
 
-use crate::tickets::{FileOp, FileTarget, ManifestError, normalize_manifest_path};
+use std::collections::HashSet;
+
+use crate::tickets::{
+    FileOp, FileTarget, ManifestError, normalize_manifest_path, validate_file_targets,
+};
 
 fn split_parent_and_stem(path: &str) -> (&str, &str) {
     let (parent, filename) = match path.rsplit_once('/') {
@@ -100,6 +105,54 @@ pub fn validate_emergency_refactor_topology(targets: &[FileTarget]) -> Result<()
     Ok(())
 }
 
+/// Deterministically derive the scope additions for a blocked ticket `A` solely from `op: "create"`
+/// entries of refactor split ticket `B` (`AUD-D40-04`). Returns `(additions, merged_targets)`.
+pub fn derive_blocked_ticket_scope_expansion(
+    blocked_targets: &[FileTarget],
+    split_targets: &[FileTarget],
+) -> Result<(Vec<FileTarget>, Vec<FileTarget>), ManifestError> {
+    let mut additions: Vec<FileTarget> = Vec::new();
+    let mut seen_added = HashSet::new();
+    for target in split_targets {
+        if target.op != FileOp::Create {
+            continue;
+        }
+        let path = normalize_manifest_path(&target.path)?;
+        if target.symbol.is_some() {
+            return Err(ManifestError::InvalidSymbol(format!(
+                "op 'create' on '{path}' must not specify a symbol"
+            )));
+        }
+        if !seen_added.insert(path.clone()) {
+            continue;
+        }
+        let mut already_covered = false;
+        for bt in blocked_targets {
+            if normalize_manifest_path(&bt.path)? == path
+                && matches!(bt.op, FileOp::Update | FileOp::Create)
+                && bt.symbol.is_none()
+            {
+                already_covered = true;
+                break;
+            }
+        }
+        if !already_covered {
+            additions.push(FileTarget {
+                op: FileOp::Update,
+                path,
+                symbol: None,
+            });
+        }
+    }
+    if additions.is_empty() {
+        return Ok((Vec::new(), blocked_targets.to_vec()));
+    }
+    let mut merged = blocked_targets.to_vec();
+    merged.extend(additions.iter().cloned());
+    let validated = validate_file_targets(merged)?;
+    Ok((additions, validated))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,5 +239,50 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn t_d40_5_derive_blocked_ticket_scope_expansion_is_deterministic() {
+        let mk = |op, path: &str, sym: Option<&str>| FileTarget {
+            op,
+            path: path.to_string(),
+            symbol: sym.map(str::to_string),
+        };
+        let blocked = vec![mk(FileOp::Update, "src/foo.rs", Some("run"))];
+        let split = vec![
+            mk(FileOp::Update, "src/foo.rs", None),
+            mk(FileOp::Create, "./src/foo_helpers.rs", None),
+            mk(FileOp::Create, "src/foo_helpers.rs", None), // dup normalized
+            mk(FileOp::Create, "src/foo/sub.rs", None),
+            mk(FileOp::Update, "src/unrelated.rs", None), // ignored: not Create
+        ];
+        let (additions, merged) = derive_blocked_ticket_scope_expansion(&blocked, &split).unwrap();
+        assert_eq!(
+            additions,
+            vec![
+                mk(FileOp::Update, "src/foo_helpers.rs", None),
+                mk(FileOp::Update, "src/foo/sub.rs", None),
+            ]
+        );
+        assert_eq!(merged.len(), 3);
+
+        // Already-covered whole-file target is not duplicated.
+        let (add2, merged2) = derive_blocked_ticket_scope_expansion(&merged, &split).unwrap();
+        assert!(add2.is_empty());
+        assert_eq!(merged2.len(), 3);
+
+        // Symbol-bearing `Create` target is rejected.
+        let bad = derive_blocked_ticket_scope_expansion(
+            &blocked,
+            &[mk(FileOp::Create, "src/x.rs", Some("sym"))],
+        );
+        assert!(bad.is_err());
+
+        // Symbol conflict against an existing blocked entry is rejected by validate_file_targets.
+        let conflict = derive_blocked_ticket_scope_expansion(
+            &blocked,
+            &[mk(FileOp::Create, "src/foo.rs", None)],
+        );
+        assert!(conflict.is_err());
     }
 }

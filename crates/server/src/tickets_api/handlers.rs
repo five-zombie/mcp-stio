@@ -715,8 +715,27 @@ pub async fn ticket_approve_request(
     let proj_dir = ws.project_dir.trim();
     let proj_path = (!proj_dir.is_empty()).then(|| std::path::Path::new(proj_dir));
     let updated_files_json = if let Some(fv) = body.files.as_ref().filter(|v| !v.is_null()) {
+        let req_type = {
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            let existing = repo::get_ticket(conn.conn(), &ws.id, &ticket_id)
+                .map_err(|_| {
+                    ApiError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "db_error",
+                        "database error",
+                    )
+                })?
+                .ok_or_else(|| {
+                    ApiError::new(
+                        StatusCode::NOT_FOUND,
+                        "ticket_not_found",
+                        "ticket not found",
+                    )
+                })?;
+            existing.ticket_type.unwrap_or_else(|| "bugfix".to_string())
+        };
         let (_, targets) =
-            mcp_studio_core::tickets::parse_and_normalize_manifest(Some("bugfix"), Some(fv), None)
+            mcp_studio_core::tickets::parse_and_normalize_manifest(Some(&req_type), Some(fv), None)
                 .map_err(|_| {
                     ApiError::new(
                         StatusCode::UNPROCESSABLE_ENTITY,

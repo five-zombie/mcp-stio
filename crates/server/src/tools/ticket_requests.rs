@@ -18,6 +18,28 @@ use super::{
     normalize_ticket_knowledge_refs, validate_bugfix_manifest_targets, workspace_knowledge_dir,
 };
 
+const FORBIDDEN_BLOCKED_SCOPE_ARGS: &[&str] = &[
+    "blocked_files",
+    "parent_files",
+    "expand_files",
+    "expand_blocked_files",
+    "blocked_ticket_files",
+];
+
+fn reject_free_form_blocked_scope_args(args: &Value, tool_label: &str) -> Result<(), ToolFailure> {
+    for key in FORBIDDEN_BLOCKED_SCOPE_ARGS {
+        if args.get(*key).is_some_and(|v| !v.is_null()) {
+            return Err(ToolFailure::new(
+                "invalid_params",
+                format!(
+                    "{tool_label} forbids free-form '{key}'; blocked ticket scope expansion is derived strictly from op 'create' targets of the refactor split (AUD-D40-04)"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn collect_non_empty_refs(arr: &[Value]) -> Vec<String> {
     arr.iter()
         .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
@@ -170,6 +192,7 @@ impl ToolRuntime {
             })?;
         let desc = arg("description").unwrap_or_default();
         let evidence = arg("evidence").unwrap_or_default();
+        reject_free_form_blocked_scope_args(args, "ticket.request")?;
         let blocked_ticket_id = arg("blocked_ticket_id").filter(|s| !s.trim().is_empty());
 
         // ticket.request accepts `bugfix` (default) or `refactor` (SRP split, FR-18.10).
@@ -226,6 +249,7 @@ impl ToolRuntime {
             ));
         }
 
+        let mut planned_blocked_scope_additions: Option<Vec<domain::FileTarget>> = None;
         if let Some(ref btid) = blocked_ticket_id {
             let bt = repo::get_ticket(conn, workspace_id, btid)
                 .map_err(fail)?
@@ -240,6 +264,15 @@ impl ToolRuntime {
                     "ticket_not_owned",
                     format!("blocked_ticket_id '{btid}' is not owned by your current session"),
                 ));
+            }
+            // AUD-D40-04: preview deterministic scope additions for ticket A without
+            // mutating A.files_json (deferred apply belongs to T-D40.7 on B -> Done).
+            if req_ticket_type == domain::TicketCategory::Refactor {
+                let bt_targets = repo::parse_ticket_files_strict(&bt.files_json).map_err(fail)?;
+                let (additions, _) =
+                    ticket_refactor::derive_blocked_ticket_scope_expansion(&bt_targets, &targets)
+                        .map_err(|e| ToolFailure::new("invalid_params", e.to_string()))?;
+                planned_blocked_scope_additions = Some(additions);
             }
         }
 
@@ -273,7 +306,7 @@ impl ToolRuntime {
         )
         .map_err(fail)?;
 
-        Ok(json!({
+        let mut resp = json!({
             "ticket_id": t.id,
             "ticket_type": t.ticket_type,
             "state": t.state,
@@ -286,7 +319,16 @@ impl ToolRuntime {
             "review_window_ms": if urgency == domain::RequestUrgency::Emergency { Some(domain::EMERGENCY_REVIEW_WINDOW_MS) } else { None },
             "files": targets,
             "knowledge_refs": normalized_refs,
-        }))
+        });
+        if let (Some(additions), Some(obj)) =
+            (planned_blocked_scope_additions, resp.as_object_mut())
+        {
+            obj.insert(
+                "planned_blocked_scope_additions".to_string(),
+                json!(additions),
+            );
+        }
+        Ok(resp)
     }
 
     fn handle_ticket_review_request(
@@ -342,6 +384,7 @@ impl ToolRuntime {
             now,
             ..
         } = *ctx;
+        reject_free_form_blocked_scope_args(args, "ticket.approve_request")?;
         let tid = args
             .get("ticket_id")
             .and_then(|v| v.as_str())
@@ -353,7 +396,11 @@ impl ToolRuntime {
         let ws_ctx = self.load_request_workspace_context(conn, workspace_id, None)?;
 
         let updated_files_json = if let Some(fv) = args.get("files").filter(|v| !v.is_null()) {
-            let (_, targets) = domain::parse_and_normalize_manifest(Some("bugfix"), Some(fv), None)
+            let existing = repo::get_ticket(conn, workspace_id, tid)
+                .map_err(fail)?
+                .ok_or_else(|| ToolFailure::new("not_found", "ticket not found"))?;
+            let req_type = existing.ticket_type.as_deref().unwrap_or("bugfix");
+            let (_, targets) = domain::parse_and_normalize_manifest(Some(req_type), Some(fv), None)
                 .map_err(|e| ToolFailure::new("invalid_params", e.to_string()))?;
             self.validate_request_targets(conn, ctx, &ws_ctx, &targets, "ticket.approve_request")?;
             Some(serde_json::to_string(&targets).unwrap_or_else(|_| "[]".to_string()))
