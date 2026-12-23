@@ -2930,3 +2930,458 @@ fn t_d40_2_pause_and_restore_supports_refactor_bugfix_and_exact_id_match() {
         );
     });
 }
+
+#[test]
+fn t_d40_3_cross_type_overlap_and_same_type_duplicate_resolved() {
+    let (_dir, db, now) = setup();
+    let sess1 = "sess-d40-3-s1";
+    let sess2 = "sess-d40-3-s2";
+
+    // 1. Active `refactor` ticket blocks overlapping `bugfix` request on create & approve,
+    // while allowing disjoint symbols; an active `feature` ticket does NOT block `bugfix`.
+    let active_refactor_id = with_conn(&db, |c| {
+        let feat = create_ticket_with_manifest(
+            c,
+            DEFAULT_WORKSPACE,
+            "Active feature on feat.rs",
+            "",
+            Some(TicketCategory::Feature),
+            r#"[{"op":"update","path":"src/feat.rs","symbol":"f"}]"#,
+            r#"[".knowledges/plan.md"]"#,
+            None,
+            now,
+        )
+        .unwrap();
+        try_claim_with_session(
+            c,
+            DEFAULT_WORKSPACE,
+            &feat.id,
+            "a1",
+            Some(sess1),
+            now + 1,
+            60_000,
+        )
+        .unwrap();
+
+        let ref_t = create_ticket_with_manifest(
+            c,
+            DEFAULT_WORKSPACE,
+            "Active refactor on overlap.rs",
+            "",
+            Some(TicketCategory::Refactor),
+            r#"[{"op":"update","path":"src/overlap.rs","symbol":"sym_a"}]"#,
+            r#"[".knowledges/plan.md"]"#,
+            None,
+            now + 2,
+        )
+        .unwrap();
+        try_claim_with_session(
+            c,
+            DEFAULT_WORKSPACE,
+            &ref_t.id,
+            "a1",
+            Some(sess1),
+            now + 3,
+            60_000,
+        )
+        .unwrap();
+
+        // Overlapping symbol and whole-file request are both rejected against active refactor.
+        for bad_files in [
+            r#"[{"op":"update","path":"src/overlap.rs","symbol":"sym_a"}]"#,
+            r#"[{"op":"update","path":"src/overlap.rs"}]"#,
+        ] {
+            let err = create_ticket_request(
+                c,
+                DEFAULT_WORKSPACE,
+                &TicketRequestInput {
+                    title: "Overlapping bugfix",
+                    description: "",
+                    reason: "hits active refactor",
+                    evidence: "",
+                    urgency: RequestUrgency::Normal,
+                    creator_session_id: sess2,
+                    blocked_ticket_id: None,
+                    files_json: bad_files,
+                    knowledge_refs_json: r#"[".knowledges/plan.md"]"#,
+                },
+                now + 4,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, TicketError::DuplicateActiveBugfix { ref existing_ticket_id, .. } if existing_ticket_id == &ref_t.id),
+                "unexpected error: {err:?}"
+            );
+        }
+
+        // Disjoint symbol in same file and request overlapping only an active `feature` succeed.
+        let disjoint = create_ticket_request(
+            c,
+            DEFAULT_WORKSPACE,
+            &TicketRequestInput {
+                title: "Disjoint bugfix",
+                description: "",
+                reason: "sym_b is separate",
+                evidence: "",
+                urgency: RequestUrgency::Normal,
+                creator_session_id: sess2,
+                blocked_ticket_id: None,
+                files_json: r#"[{"op":"update","path":"src/overlap.rs","symbol":"sym_b"}]"#,
+                knowledge_refs_json: r#"[".knowledges/plan.md"]"#,
+            },
+            now + 5,
+        )
+        .unwrap();
+        assert_eq!(disjoint.state, "requested");
+
+        // Revising files at approve time to overlap active refactor MUST fail closed.
+        let app_err = approve_ticket_request(
+            c,
+            DEFAULT_WORKSPACE,
+            &disjoint.id,
+            false,
+            Some(r#"[{"op":"update","path":"src/overlap.rs","symbol":"sym_a"}]"#),
+            None,
+            "user",
+            Some("lead"),
+            now + 6,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(app_err, TicketError::DuplicateActiveBugfix { ref existing_ticket_id, .. } if existing_ticket_id == &ref_t.id),
+            "unexpected approve error: {app_err:?}"
+        );
+
+        let on_feat = create_ticket_request(
+            c,
+            DEFAULT_WORKSPACE,
+            &TicketRequestInput {
+                title: "Bugfix on feature file",
+                description: "",
+                reason: "feature must not block bugfix",
+                evidence: "",
+                urgency: RequestUrgency::Normal,
+                creator_session_id: sess2,
+                blocked_ticket_id: None,
+                files_json: r#"[{"op":"update","path":"src/feat.rs","symbol":"f"}]"#,
+                knowledge_refs_json: r#"[".knowledges/plan.md"]"#,
+            },
+            now + 7,
+        )
+        .unwrap();
+        assert_eq!(on_feat.state, "requested");
+
+        ref_t.id
+    });
+
+    // 2. Completing a `bugfix` closes only overlapping `bugfix` requests (NOT `refactor`),
+    //    and completing a `refactor` closes only overlapping `refactor` requests (NOT `bugfix`).
+    with_conn(&db, |c| {
+        // Move active refactor to done after cleaning up its overlap conflict first:
+        transition(
+            c,
+            DEFAULT_WORKSPACE,
+            &active_refactor_id,
+            TicketState::Open,
+            Actor::Agent,
+            Some("a1"),
+            "release",
+            now + 8,
+        )
+        .unwrap();
+        transition(
+            c,
+            DEFAULT_WORKSPACE,
+            &active_refactor_id,
+            TicketState::Cancelled,
+            Actor::User,
+            Some("lead"),
+            "cleanup",
+            now + 9,
+        )
+        .unwrap();
+
+        let make_requested = |id: &str, ttype: &str, path: &str| {
+            c.execute(
+                "INSERT INTO tickets (id, workspace_id, title, description, state, pending_reason,
+                     created_by_session_id, request_urgency, ticket_type, files_json,
+                     knowledge_refs_json, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, '', 'requested', '', ?4, 'normal', ?5, ?6, '[\".knowledges/plan.md\"]', ?7, ?7)",
+                params![
+                    id,
+                    DEFAULT_WORKSPACE,
+                    format!("Req {id}"),
+                    sess2,
+                    ttype,
+                    format!(r#"[{{"op":"update","path":"{path}"}}]"#),
+                    now + 10
+                ],
+            )
+            .unwrap();
+        };
+
+        // Case A: completed `feature` closes neither.
+        make_requested("req_feat_bug", "bugfix", "src/feat_done.rs");
+        make_requested("req_feat_ref", "refactor", "src/feat_done.rs");
+        let feat_done = create_ticket_with_manifest(
+            c,
+            DEFAULT_WORKSPACE,
+            "Feature done",
+            "",
+            Some(TicketCategory::Feature),
+            r#"[{"op":"update","path":"src/feat_done.rs"}]"#,
+            r#"[".knowledges/plan.md"]"#,
+            None,
+            now + 11,
+        )
+        .unwrap();
+        try_claim_with_session(
+            c,
+            DEFAULT_WORKSPACE,
+            &feat_done.id,
+            "a1",
+            Some(sess1),
+            now + 12,
+            60_000,
+        )
+        .unwrap();
+        crate::edit_provenance::record_entry(
+            c,
+            DEFAULT_WORKSPACE,
+            &feat_done.id,
+            "a1",
+            "src/feat_done.rs",
+            "published",
+            "h0",
+            "h1",
+            "old",
+            "@@ -1 +1 @@",
+            now + 13,
+        )
+        .unwrap();
+        for (i, st) in [
+            TicketState::InProgress,
+            TicketState::Review,
+            TicketState::Done,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            transition(
+                c,
+                DEFAULT_WORKSPACE,
+                &feat_done.id,
+                st,
+                Actor::Agent,
+                Some("a1"),
+                "step",
+                now + 14 + i as i64,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            get_ticket(c, DEFAULT_WORKSPACE, "req_feat_bug")
+                .unwrap()
+                .unwrap()
+                .state,
+            "requested"
+        );
+        assert_eq!(
+            get_ticket(c, DEFAULT_WORKSPACE, "req_feat_ref")
+                .unwrap()
+                .unwrap()
+                .state,
+            "requested"
+        );
+
+        // Case B: completed `bugfix` closes `req_b_bug` only; `req_b_ref` stays `requested`.
+        make_requested("req_b_bug", "bugfix", "src/iso_bug.rs");
+        make_requested("req_b_ref", "refactor", "src/iso_bug.rs");
+        let bug_done = create_ticket_with_manifest(
+            c,
+            DEFAULT_WORKSPACE,
+            "Bugfix done",
+            "",
+            Some(TicketCategory::Bugfix),
+            r#"[{"op":"update","path":"src/iso_bug.rs"}]"#,
+            r#"[".knowledges/plan.md"]"#,
+            None,
+            now + 20,
+        )
+        .unwrap();
+        try_claim_with_session(
+            c,
+            DEFAULT_WORKSPACE,
+            &bug_done.id,
+            "a1",
+            Some(sess1),
+            now + 21,
+            60_000,
+        )
+        .unwrap();
+        crate::edit_provenance::record_entry(
+            c,
+            DEFAULT_WORKSPACE,
+            &bug_done.id,
+            "a1",
+            "src/iso_bug.rs",
+            "published",
+            "h0",
+            "h1",
+            "old",
+            "@@ -1 +1 @@",
+            now + 22,
+        )
+        .unwrap();
+        for (i, st) in [
+            TicketState::InProgress,
+            TicketState::Review,
+            TicketState::Done,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            transition(
+                c,
+                DEFAULT_WORKSPACE,
+                &bug_done.id,
+                st,
+                Actor::Agent,
+                Some("a1"),
+                "step",
+                now + 23 + i as i64,
+            )
+            .unwrap();
+        }
+        let b_bug = get_ticket(c, DEFAULT_WORKSPACE, "req_b_bug")
+            .unwrap()
+            .unwrap();
+        assert_eq!(b_bug.state, "cancelled");
+        assert_eq!(b_bug.pending_reason, "duplicate_resolved");
+        assert_eq!(
+            get_ticket(c, DEFAULT_WORKSPACE, "req_b_ref")
+                .unwrap()
+                .unwrap()
+                .state,
+            "requested"
+        );
+        let b_notice: String = c
+            .query_row(
+                "SELECT message FROM ticket_notices WHERE workspace_id = ?1 AND ticket_id = 'req_b_bug' ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                params![DEFAULT_WORKSPACE],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            b_notice,
+            format!(
+                "duplicate_resolved: covered by completed bugfix ticket {}",
+                bug_done.id
+            )
+        );
+        let b_audit: String = c
+            .query_row(
+                "SELECT metadata_json FROM audit_log WHERE workspace_id = ?1 AND target_id = 'req_b_bug' AND action = 'ticket.duplicate_resolved' ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                params![DEFAULT_WORKSPACE],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let b_meta: serde_json::Value = serde_json::from_str(&b_audit).unwrap();
+        assert_eq!(b_meta["ticket_type"], "bugfix");
+
+        // Case C: completed `refactor` closes `req_r_ref` only; `req_r_bug` stays `requested`.
+        make_requested("req_r_bug", "bugfix", "src/iso_ref.rs");
+        make_requested("req_r_ref", "refactor", "src/iso_ref.rs");
+        let ref_done = create_ticket_with_manifest(
+            c,
+            DEFAULT_WORKSPACE,
+            "Refactor done",
+            "",
+            Some(TicketCategory::Refactor),
+            r#"[{"op":"update","path":"src/iso_ref.rs"}]"#,
+            r#"[".knowledges/plan.md"]"#,
+            None,
+            now + 30,
+        )
+        .unwrap();
+        try_claim_with_session(
+            c,
+            DEFAULT_WORKSPACE,
+            &ref_done.id,
+            "a1",
+            Some(sess1),
+            now + 31,
+            60_000,
+        )
+        .unwrap();
+        crate::edit_provenance::record_entry(
+            c,
+            DEFAULT_WORKSPACE,
+            &ref_done.id,
+            "a1",
+            "src/iso_ref.rs",
+            "published",
+            "h0",
+            "h1",
+            "old",
+            "@@ -1 +1 @@",
+            now + 32,
+        )
+        .unwrap();
+        for (i, st) in [
+            TicketState::InProgress,
+            TicketState::Review,
+            TicketState::Done,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            transition(
+                c,
+                DEFAULT_WORKSPACE,
+                &ref_done.id,
+                st,
+                Actor::Agent,
+                Some("a1"),
+                "step",
+                now + 33 + i as i64,
+            )
+            .unwrap();
+        }
+        let r_ref = get_ticket(c, DEFAULT_WORKSPACE, "req_r_ref")
+            .unwrap()
+            .unwrap();
+        assert_eq!(r_ref.state, "cancelled");
+        assert_eq!(r_ref.pending_reason, "duplicate_resolved");
+        assert_eq!(
+            get_ticket(c, DEFAULT_WORKSPACE, "req_r_bug")
+                .unwrap()
+                .unwrap()
+                .state,
+            "requested"
+        );
+        let r_notice: String = c
+            .query_row(
+                "SELECT message FROM ticket_notices WHERE workspace_id = ?1 AND ticket_id = 'req_r_ref' ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                params![DEFAULT_WORKSPACE],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            r_notice,
+            format!(
+                "duplicate_resolved: covered by completed refactor ticket {}",
+                ref_done.id
+            )
+        );
+        let r_audit: String = c
+            .query_row(
+                "SELECT metadata_json FROM audit_log WHERE workspace_id = ?1 AND target_id = 'req_r_ref' AND action = 'ticket.duplicate_resolved' ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                params![DEFAULT_WORKSPACE],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let r_meta: serde_json::Value = serde_json::from_str(&r_audit).unwrap();
+        assert_eq!(r_meta["ticket_type"], "refactor");
+    });
+}

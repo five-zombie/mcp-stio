@@ -810,7 +810,7 @@ pub async fn ticket_approve_request(
             repo::TicketError::DuplicateActiveBugfix { .. } => ApiError::new(
                 StatusCode::CONFLICT,
                 "duplicate_active_bugfix",
-                "revised files overlap an existing active bugfix ticket",
+                "revised files overlap an existing active bugfix/refactor ticket",
             ),
             _ => ApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,

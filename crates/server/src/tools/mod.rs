@@ -186,7 +186,7 @@ fn fail(e: TicketError) -> ToolFailure {
         } => ToolFailure::new(
             "duplicate_active_bugfix",
             format!(
-                "duplicate active bugfix ticket '{existing_ticket_id}' (state='{state}') already covers the same target"
+                "duplicate active bugfix/refactor ticket '{existing_ticket_id}' (state='{state}') already covers the same target"
             ),
         ),
         TicketError::ClaimHoldActive { ticket_id } => ToolFailure::new(

@@ -56,23 +56,24 @@ fn ensure_no_overlapping_active_bugfix(
     exclude_ticket_id: Option<&str>,
     req_targets: &[FileTarget],
 ) -> Result<(), TicketError> {
+    // AUD-D40-08: prevent overlapping active `bugfix` and `refactor` tickets on the same target.
     let mut stmt = conn
         .prepare(
             "SELECT id, state, files_json FROM tickets
              WHERE workspace_id = ?1
-               AND ticket_type = 'bugfix'
+               AND ticket_type IN ('bugfix','refactor')
                AND (?2 IS NULL OR id <> ?2)
                AND state IN ('requested','under_review','emergency','open','claimed','in_progress')",
         )
         .map_err(|e| from_db(db_err(e)))?;
-    let active_bugs: Vec<(String, String, String)> = stmt
+    let active_tickets: Vec<(String, String, String)> = stmt
         .query_map(params![ws, exclude_ticket_id], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })
         .map_err(|e| from_db(db_err(e)))?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| from_db(db_err(e)))?;
-    for (eid, estate, efiles) in active_bugs {
+    for (eid, estate, efiles) in active_tickets {
         let existing_targets = parse_ticket_files(&efiles);
         if targets_overlap(req_targets, &existing_targets) {
             return Err(TicketError::DuplicateActiveBugfix {
@@ -85,7 +86,7 @@ fn ensure_no_overlapping_active_bugfix(
 }
 
 /// Create a worker bugfix request (`state = 'requested'`, `ticket_type = 'bugfix'`, D40).
-/// - Deduplicates against any active `bugfix` ticket targeting the same `(path, symbol)`.
+/// - Deduplicates against any active `bugfix` or `refactor` ticket targeting the same `(path, symbol)`.
 /// - Enforces max 5 active `emergency` tickets per `created_by_session_id`; `normal` is unlimited.
 /// - Sets `emergency_at = now + 180_000` (3 minutes) for `urgency = emergency`, else `NULL`.
 pub fn create_ticket_request(
@@ -98,7 +99,7 @@ pub fn create_ticket_request(
         .map_err(|e| from_db(db_err(e)))?;
     let result = (|| {
         let req_targets = parse_ticket_files(input.files_json);
-        // 1. Deduplication check against active bugfix tickets targeting the same (path, symbol).
+        // 1. Deduplication check against active bugfix/refactor tickets targeting the same (path, symbol).
         ensure_no_overlapping_active_bugfix(conn, ws, None, &req_targets)?;
 
         // 2. Per-session quota for `emergency` urgency (5x max; `normal` is unlimited).

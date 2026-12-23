@@ -253,7 +253,7 @@ impl std::fmt::Display for TicketError {
                 state,
             } => write!(
                 f,
-                "duplicate active bugfix ticket '{existing_ticket_id}' (state='{state}') already covers the same target"
+                "duplicate active bugfix/refactor ticket '{existing_ticket_id}' (state='{state}') already covers the same target"
             ),
             TicketError::ClaimHoldActive { ticket_id } => write!(
                 f,
@@ -967,10 +967,15 @@ fn transition_inner(
     if to == TicketState::Done {
         // Count of restored children is not needed by transition_inner; errors propagate via `?`.
         let _restored = restore_unblocked_pending_children(conn, ws, ticket_id, now)?;
-        // D40 / I2-C.2: close overlapping `requested`/`under_review`/`emergency` bugfix requests as
-        // `duplicate_resolved` ONLY when the completed bugfix ticket has verified applied edits
-        // (active non-no-op `edit_provenance` and disk file presence when project_dir exists).
-        if t.ticket_type.as_deref() == Some("bugfix") {
+        // D40 / I2-C.2 / AUD-D40-08: close overlapping `requested`/`under_review`/`emergency`
+        // requests of the same `ticket_type` (`bugfix` or `refactor`) as `duplicate_resolved`
+        // ONLY when the completed ticket has verified applied edits (active non-no-op
+        // `edit_provenance` and disk file presence when project_dir exists).
+        if let Some(done_type) = t
+            .ticket_type
+            .as_deref()
+            .filter(|tt| matches!(*tt, "bugfix" | "refactor"))
+        {
             let done_targets = parse_ticket_files(&t.files_json);
             if !done_targets.is_empty() {
                 let mut dup_stmt = conn
@@ -978,12 +983,14 @@ fn transition_inner(
                         "SELECT id, files_json FROM tickets
                          WHERE workspace_id = ?1
                            AND id <> ?2
-                           AND ticket_type = 'bugfix'
+                           AND ticket_type = ?3
                            AND state IN ('requested','under_review','emergency')",
                     )
                     .map_err(|e| from_db(db_err(e)))?;
                 let candidates: Vec<(String, String)> = dup_stmt
-                    .query_map(params![ws, ticket_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .query_map(params![ws, ticket_id, done_type], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })
                     .map_err(|e| from_db(db_err(e)))?
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|e| from_db(db_err(e)))?;
@@ -1015,7 +1022,7 @@ fn transition_inner(
                             "",
                             NoticeKind::TicketRequestRejected.as_str(),
                             &format!(
-                                "duplicate_resolved: covered by completed bugfix ticket {ticket_id}"
+                                "duplicate_resolved: covered by completed {done_type} ticket {ticket_id}"
                             ),
                             now,
                         )?;
@@ -1029,6 +1036,7 @@ fn transition_inner(
                             Some(&dup_id),
                             &serde_json::json!({
                                 "resolved_by_ticket_id": ticket_id,
+                                "ticket_type": done_type,
                                 "reason": "duplicate_resolved",
                             })
                             .to_string(),
