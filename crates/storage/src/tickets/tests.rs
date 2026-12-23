@@ -2490,3 +2490,255 @@ fn t_sh_12b_parse_ticket_files_strict_and_acquire_manifest_locks_fail_closed() {
     .unwrap_err();
     assert!(matches!(err, TicketError::Db(DbError::Sql(_))));
 }
+
+#[test]
+fn t_d40_1_janitor_protects_referenced_blocked_tickets_from_expiry() {
+    let (_dir, db, now) = setup();
+    let expired_at = now - 10;
+
+    let (pinned_id, active_blocker_id, unref_id, self_ref_id, cross_ws_target_id) = with_conn(
+        &db,
+        |c| {
+            c.execute(
+                "INSERT INTO workspaces (id, slug, title, project_dir, mcp_name, mcp_version, auth_mode, created_at, updated_at)
+                 VALUES ('ws-other', 'other', 'Other', '', 'm', '0', 'none', ?1, ?1)",
+                params![now],
+            )
+            .unwrap();
+
+            let pinned = create_ticket(
+                c,
+                DEFAULT_WORKSPACE,
+                "Pinned blocked ticket",
+                "",
+                "[]",
+                Some(expired_at),
+                now,
+            )
+            .unwrap();
+            let blocker =
+                create_ticket(c, DEFAULT_WORKSPACE, "Active blocker", "", "[]", None, now).unwrap();
+            c.execute(
+                "UPDATE tickets SET state = 'blocked', pending_reason = ?1 WHERE workspace_id = ?2 AND id = ?3",
+                params![format!("paused for bugfix {}", blocker.id), DEFAULT_WORKSPACE, pinned.id],
+            )
+            .unwrap();
+            c.execute(
+                "UPDATE tickets SET state = 'claimed', owner_agent = 'agent-1', blocked_ticket_id = ?1 WHERE workspace_id = ?2 AND id = ?3",
+                params![pinned.id, DEFAULT_WORKSPACE, blocker.id],
+            )
+            .unwrap();
+
+            let unref = create_ticket(
+                c,
+                DEFAULT_WORKSPACE,
+                "Unreferenced blocked ticket",
+                "",
+                "[]",
+                Some(expired_at),
+                now,
+            )
+            .unwrap();
+            c.execute(
+                "UPDATE tickets SET state = 'blocked' WHERE workspace_id = ?1 AND id = ?2",
+                params![DEFAULT_WORKSPACE, unref.id],
+            )
+            .unwrap();
+
+            let self_ref = create_ticket(
+                c,
+                DEFAULT_WORKSPACE,
+                "Self-referencing blocked ticket",
+                "",
+                "[]",
+                Some(expired_at),
+                now,
+            )
+            .unwrap();
+            c.execute(
+                "UPDATE tickets SET state = 'blocked', blocked_ticket_id = ?1 WHERE workspace_id = ?2 AND id = ?1",
+                params![self_ref.id, DEFAULT_WORKSPACE],
+            )
+            .unwrap();
+
+            // Active ticket in another workspace must not pin a blocked ticket in DEFAULT_WORKSPACE.
+            let cross_ws_target = create_ticket(
+                c,
+                DEFAULT_WORKSPACE,
+                "Cross-workspace target",
+                "",
+                "[]",
+                Some(expired_at),
+                now,
+            )
+            .unwrap();
+            c.execute(
+                "UPDATE tickets SET state = 'blocked' WHERE workspace_id = ?1 AND id = ?2",
+                params![DEFAULT_WORKSPACE, cross_ws_target.id],
+            )
+            .unwrap();
+            let other_ws_ref =
+                create_ticket(c, "ws-other", "Other workspace ticket", "", "[]", None, now)
+                    .unwrap();
+            c.execute(
+                "UPDATE tickets SET state = 'claimed', blocked_ticket_id = ?1 WHERE workspace_id = 'ws-other' AND id = ?2",
+                params![cross_ws_target.id, other_ws_ref.id],
+            )
+            .unwrap();
+
+            (
+                pinned.id,
+                blocker.id,
+                unref.id,
+                self_ref.id,
+                cross_ws_target.id,
+            )
+        },
+    );
+
+    // Only unreferenced, self-referencing, and cross-workspace-referenced expired blocked tickets are deleted.
+    let (released, deleted) = with_conn(&db, |c| janitor_run(c, now)).unwrap();
+    assert_eq!(released, 0);
+    assert_eq!(deleted, 3);
+
+    with_conn(&db, |c| {
+        let pinned = get_ticket(c, DEFAULT_WORKSPACE, &pinned_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pinned.state, "blocked");
+        assert!(
+            get_ticket(c, DEFAULT_WORKSPACE, &unref_id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            get_ticket(c, DEFAULT_WORKSPACE, &self_ref_id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            get_ticket(c, DEFAULT_WORKSPACE, &cross_ws_target_id)
+                .unwrap()
+                .is_none()
+        );
+        let pinned_audit: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM audit_log
+                 WHERE workspace_id = ?1 AND target_id = ?2 AND action = 'ticket.expired_deleted'",
+                params![DEFAULT_WORKSPACE, pinned_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pinned_audit, 0);
+    });
+
+    // Terminal blocker (`done` or `cancelled`) no longer pins an orphaned blocked ticket.
+    with_conn(&db, |c| {
+        c.execute(
+            "UPDATE tickets SET state = 'done' WHERE workspace_id = ?1 AND id = ?2",
+            params![DEFAULT_WORKSPACE, active_blocker_id],
+        )
+        .unwrap();
+    });
+    let (_, deleted_after_done) = with_conn(&db, |c| janitor_run(c, now + 1)).unwrap();
+    assert_eq!(deleted_after_done, 1);
+    with_conn(&db, |c| {
+        assert!(
+            get_ticket(c, DEFAULT_WORKSPACE, &pinned_id)
+                .unwrap()
+                .is_none()
+        );
+        let pinned_audit: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM audit_log
+                 WHERE workspace_id = ?1 AND target_id = ?2 AND action = 'ticket.expired_deleted'",
+                params![DEFAULT_WORKSPACE, pinned_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pinned_audit, 1);
+    });
+
+    // If an expired `open` blocker restores a paused expired `blocked` ticket to `open`,
+    // the restored ticket is NOT silently deleted without audit on the same janitor tick.
+    let (restored_id, expired_blocker_id) = with_conn(&db, |c| {
+        let paused = create_ticket(
+            c,
+            DEFAULT_WORKSPACE,
+            "Paused expired ticket",
+            "",
+            "[]",
+            Some(expired_at),
+            now,
+        )
+        .unwrap();
+        let exp_blocker = create_ticket(
+            c,
+            DEFAULT_WORKSPACE,
+            "Expired open blocker",
+            "",
+            "[]",
+            Some(expired_at),
+            now,
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE tickets SET state = 'blocked', pending_reason = ?1 WHERE workspace_id = ?2 AND id = ?3",
+            params![
+                format!("paused for bugfix {}", exp_blocker.id),
+                DEFAULT_WORKSPACE,
+                paused.id
+            ],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE tickets SET blocked_ticket_id = ?1 WHERE workspace_id = ?2 AND id = ?3",
+            params![paused.id, DEFAULT_WORKSPACE, exp_blocker.id],
+        )
+        .unwrap();
+        (paused.id, exp_blocker.id)
+    });
+
+    let (_, del_tick_1) = with_conn(&db, |c| janitor_run(c, now + 2)).unwrap();
+    assert_eq!(del_tick_1, 1);
+    with_conn(&db, |c| {
+        assert!(
+            get_ticket(c, DEFAULT_WORKSPACE, &expired_blocker_id)
+                .unwrap()
+                .is_none()
+        );
+        let restored = get_ticket(c, DEFAULT_WORKSPACE, &restored_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.state, "open");
+        let restored_audit: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM audit_log
+                 WHERE workspace_id = ?1 AND target_id = ?2 AND action = 'ticket.expired_deleted'",
+                params![DEFAULT_WORKSPACE, restored_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(restored_audit, 0);
+    });
+
+    // Next tick cleanly audits and deletes the now-unreferenced expired `open` ticket.
+    let (_, del_tick_2) = with_conn(&db, |c| janitor_run(c, now + 3)).unwrap();
+    assert_eq!(del_tick_2, 1);
+    with_conn(&db, |c| {
+        assert!(
+            get_ticket(c, DEFAULT_WORKSPACE, &restored_id)
+                .unwrap()
+                .is_none()
+        );
+        let restored_audit: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM audit_log
+                 WHERE workspace_id = ?1 AND target_id = ?2 AND action = 'ticket.expired_deleted'",
+                params![DEFAULT_WORKSPACE, restored_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(restored_audit, 1);
+    });
+}

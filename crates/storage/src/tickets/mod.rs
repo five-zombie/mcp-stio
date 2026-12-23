@@ -2019,7 +2019,9 @@ fn restore_unblocked_pending_children(
 ///    can extend once (max 10 minutes) and continue its held work.
 /// 3. Expired held/already-extended virtual sessions (`ticket_locks`) move to `pending` (`expired`) + cascade.
 /// 4. Expired held/already-extended regular claims release back to `open`.
-/// 5. Expired tickets in `open`/`blocked`/`cancelled` state are deleted with audit.
+/// 5. Expired tickets in `open`/`blocked`/`cancelled` state are deleted with audit,
+///    excluding `blocked` tickets still referenced as `blocked_ticket_id` by an active ticket
+///    (`state NOT IN ('done','cancelled')`) in the same workspace (`AUD-D40-01`).
 pub fn janitor_run_with_events(
     conn: &Connection,
     now: i64,
@@ -2231,11 +2233,24 @@ pub fn janitor_run_with_events(
 
         let mut expired_tickets: Vec<(String, String, Option<String>)> = Vec::new();
         {
+            // AUD-D40-01: keep `blocked` tickets alive while another active ticket in the same
+            // workspace still references them via `blocked_ticket_id`. Exclude self-references so
+            // a malformed row cannot pin itself indefinitely.
             let mut stmt = conn
                 .prepare(
                     "SELECT workspace_id, id, blocked_ticket_id FROM tickets
                      WHERE expires_at IS NOT NULL AND expires_at < ?1
-                       AND state IN ('open','blocked','cancelled')",
+                       AND state IN ('open','blocked','cancelled')
+                       AND NOT (
+                           state = 'blocked'
+                           AND EXISTS (
+                               SELECT 1 FROM tickets active
+                               WHERE active.workspace_id = tickets.workspace_id
+                                 AND active.id <> tickets.id
+                                 AND active.blocked_ticket_id = tickets.id
+                                 AND active.state NOT IN ('done','cancelled')
+                           )
+                       )",
                 )
                 .map_err(|e| from_db(db_err(e)))?;
             let rows = stmt
@@ -2245,30 +2260,34 @@ pub fn janitor_run_with_events(
                 expired_tickets.push(r.map_err(|e| from_db(db_err(e)))?);
             }
         }
-        for (ws_id, tid, blocked_id) in &expired_tickets {
-            if let Some(bid) = blocked_id {
-                restore_paused_blocked_ticket(conn, ws_id, tid, bid, now)?;
+        let mut deleted = 0usize;
+        if !expired_tickets.is_empty() {
+            // Delete strictly the audited `expired_tickets` set (inside `BEGIN IMMEDIATE`) so a
+            // paused `blocked_ticket_id` just restored to `open` is never deleted without audit
+            // on the same tick.
+            let mut del_stmt = conn
+                .prepare("DELETE FROM tickets WHERE workspace_id = ?1 AND id = ?2")
+                .map_err(|e| from_db(db_err(e)))?;
+            for (ws_id, tid, blocked_id) in &expired_tickets {
+                if let Some(bid) = blocked_id {
+                    restore_paused_blocked_ticket(conn, ws_id, tid, bid, now)?;
+                }
+                audit(
+                    conn,
+                    "system",
+                    None,
+                    "ticket.expired_deleted",
+                    Some(ws_id),
+                    Some("ticket"),
+                    Some(tid),
+                    r#"{"reason":"expires_at_elapsed"}"#,
+                    now,
+                )?;
+                deleted += del_stmt
+                    .execute(params![ws_id, tid])
+                    .map_err(|e| from_db(db_err(e)))?;
             }
-            audit(
-                conn,
-                "system",
-                None,
-                "ticket.expired_deleted",
-                Some(ws_id),
-                Some("ticket"),
-                Some(tid),
-                r#"{"reason":"expires_at_elapsed"}"#,
-                now,
-            )?;
         }
-        let deleted = conn
-            .execute(
-                "DELETE FROM tickets
-                 WHERE expires_at IS NOT NULL AND expires_at < ?1
-                   AND state IN ('open','blocked','cancelled')",
-                params![now],
-            )
-            .map_err(|e| from_db(db_err(e)))?;
         Ok((released, deleted))
     })();
     let (released, deleted) = commit_or_rollback(conn, tx_res)?;
