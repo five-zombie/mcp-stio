@@ -139,7 +139,7 @@ Coding starts ONLY after `ticket.claim` succeeds for your `session_id`:\n\
 2. **When to WAIT:**\n\
    - If `session_role.my_active_tickets` is empty AND `tickets.ready_to_claim` is empty:\n\
      - **Wait** (do NOT call `ticket.create`, `ticket.delete`, `ticket.freeze`, or `plan.*` — those require Dashboard delegation and will return `403 ticket_create_not_delegated`).\n\
-     - If you encounter a concrete bug blocking work outside your active ticket scope, submit `ticket.request` (`reason`, `knowledge_refs`, `files`, `urgency: \"normal\" | \"emergency\"`; `emergency` max 5 active/session with 1-minute Lead review timeout).\n\
+     - If you encounter a concrete bug or SRP split blocker outside your active ticket scope, submit `ticket.request` (`ticket_type: \"bugfix\" | \"refactor\"`, `reason`, `knowledge_refs`, `files`, `urgency: \"normal\" | \"emergency\"`; `emergency` max 5 active/session with 3-minute Lead review timeout).\n\
      - Poll `workflow.status` (or `ticket.list`) every ~15 seconds until tickets appear in `tickets.ready_to_claim` or `tickets.my_priority`.\n\
      - If no planner session is active, inform the user/operator that your `session_id` needs **Delegate ticket.create** enabled in Dashboard -> Workspace -> **Connected Sessions**.\n\
 3. **When to START:**\n\

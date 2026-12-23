@@ -770,7 +770,13 @@ pub async fn ticket_approve_request(
                 "invalid bugfix files manifest target",
             )
         })?;
-        Some(serde_json::to_string(&targets).unwrap_or_else(|_| "[]".to_string()))
+        Some(serde_json::to_string(&targets).map_err(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "failed to serialize files manifest",
+            )
+        })?)
     } else {
         None
     };
@@ -796,7 +802,13 @@ pub async fn ticket_approve_request(
                     "invalid knowledge_refs path",
                 )
             })?;
-        Some(serde_json::to_string(&normalized).unwrap_or_else(|_| "[]".to_string()))
+        Some(serde_json::to_string(&normalized).map_err(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "failed to serialize knowledge_refs",
+            )
+        })?)
     } else {
         None
     };

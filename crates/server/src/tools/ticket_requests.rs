@@ -40,6 +40,18 @@ fn reject_free_form_blocked_scope_args(args: &Value, tool_label: &str) -> Result
     Ok(())
 }
 
+fn serialize_json_field<T: serde::Serialize>(
+    value: &T,
+    field: &str,
+) -> Result<String, ToolFailure> {
+    serde_json::to_string(value).map_err(|e| {
+        ToolFailure::new(
+            "internal_error",
+            format!("failed to serialize {field}: {e}"),
+        )
+    })
+}
+
 fn collect_non_empty_refs(arr: &[Value]) -> Vec<String> {
     arr.iter()
         .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
@@ -284,8 +296,8 @@ impl ToolRuntime {
         )?;
         self.validate_request_targets(conn, ctx, &ws_ctx, &targets, "ticket.request")?;
 
-        let knl_json = serde_json::to_string(&normalized_refs).unwrap_or_else(|_| "[]".to_string());
-        let files_json = serde_json::to_string(&targets).unwrap_or_else(|_| "[]".to_string());
+        let knl_json = serialize_json_field(&normalized_refs, "knowledge_refs")?;
+        let files_json = serialize_json_field(&targets, "files")?;
 
         let t = repo::create_ticket_request(
             conn,
@@ -403,7 +415,7 @@ impl ToolRuntime {
             let (_, targets) = domain::parse_and_normalize_manifest(Some(req_type), Some(fv), None)
                 .map_err(|e| ToolFailure::new("invalid_params", e.to_string()))?;
             self.validate_request_targets(conn, ctx, &ws_ctx, &targets, "ticket.approve_request")?;
-            Some(serde_json::to_string(&targets).unwrap_or_else(|_| "[]".to_string()))
+            Some(serialize_json_field(&targets, "files")?)
         } else {
             None
         };
@@ -434,7 +446,7 @@ impl ToolRuntime {
                     &ws_ctx.knowledge_dir,
                     &raw_refs,
                 )?;
-                Some(serde_json::to_string(&normalized).unwrap_or_else(|_| "[]".to_string()))
+                Some(serialize_json_field(&normalized, "knowledge_refs")?)
             }
             None => None,
         };
@@ -498,7 +510,10 @@ impl ToolRuntime {
                             &dt.id,
                             &req_targets,
                         )
-                        .unwrap_or(false)
+                        .inspect_err(|_| {
+                            self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                        })
+                        .map_err(fail)?
                     {
                         any_verified = true;
                         break;

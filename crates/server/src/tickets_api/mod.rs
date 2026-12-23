@@ -91,6 +91,7 @@ pub struct RenameSessionAliasBody {
 }
 
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct ApproveRequestBody {
     #[serde(default)]
     pub open_to_others: bool,

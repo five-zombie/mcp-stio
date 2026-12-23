@@ -836,6 +836,37 @@ async fn f22_control_plane_request_review_ownership_and_sse() {
         "panic at line 12"
     );
 
+    // 1b. Approve rejects unknown free-form blocked-scope fields (`AUD-D40-04` parity with MCP).
+    for forbidden_key in ["blocked_files", "parent_files"] {
+        let rej_unknown = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!(
+                        "/api/v1/workspaces/{}/tickets/{}/approve-request",
+                        ws.id, t_approve.id
+                    ))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("{SESSION_COOKIE}={cookie}"))
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::from(
+                        json!({
+                            "open_to_others": false,
+                            forbidden_key: [{ "op": "update", "path": "src/unrelated.rs" }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rej_unknown.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let rej_body = read_json(rej_unknown).await;
+        assert_eq!(rej_body["error"]["code"], "invalid_json");
+    }
+
     // 2. Approve keeping creator ownership (`open_to_others: false`) -> SSE `ticket.updated`
     let app_res = app
         .clone()
