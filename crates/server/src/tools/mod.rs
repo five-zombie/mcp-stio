@@ -49,6 +49,7 @@ mod sessions;
 mod tests;
 mod ticket_check;
 mod ticket_lifecycle;
+mod ticket_requests;
 mod workflow;
 
 pub type EscalatedEmergency = mcp_studio_storage::tickets::EscalatedEmergency;

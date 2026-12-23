@@ -922,41 +922,36 @@ pub async fn ticket_reject_request(
         .into_response())
 }
 
-/// `POST /api/v1/workspaces/{id}/tickets/{ticket_id}/release-ownership` (D40)
-pub async fn ticket_release_ownership(
-    State(state): State<SharedState>,
-    Path((id, ticket_id)): Path<(String, String)>,
-    headers: HeaderMap,
-    ApiJson(body): ApiJson<ReleaseOwnershipBody>,
-) -> Result<Response, ApiError> {
+fn execute_ticket_lifecycle_action(
+    state: &SharedState,
+    headers: &HeaderMap,
+    workspace_id: &str,
+    ticket_id: &str,
+    invalid_state_msg: &'static str,
+    op: impl FnOnce(
+        &rusqlite::Connection,
+        &str,
+        &str,
+        &str,
+        i64,
+    ) -> Result<repo::Ticket, repo::TicketError>,
+) -> Result<(mcp_studio_storage::workspaces::Workspace, repo::Ticket), ApiError> {
     let now = now_ms();
-    let (_, auth) = session_from(&state, &headers, now)?;
-    require_csrf(&headers, &auth)?;
-    let ws = ensure_workspace(&state, &id)?;
-
+    let (_, auth) = session_from(state, headers, now)?;
+    require_csrf(headers, &auth)?;
+    let ws = ensure_workspace(state, workspace_id)?;
     let ticket = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
-        let username = resolve_actor_username(&state, conn.conn(), auth.user_id)?;
-        repo::release_ticket_ownership(
-            conn.conn(),
-            &ws.id,
-            &ticket_id,
-            body.reason.trim(),
-            "user",
-            Some(&username),
-            now,
-        )
-        .map_err(|e| match e {
+        let username = resolve_actor_username(state, conn.conn(), auth.user_id)?;
+        op(conn.conn(), &ws.id, ticket_id, &username, now).map_err(|e| match e {
             repo::TicketError::NotFound => ApiError::new(
                 StatusCode::NOT_FOUND,
                 "ticket_not_found",
                 "ticket not found",
             ),
-            repo::TicketError::InvalidTransition { .. } => ApiError::new(
-                StatusCode::CONFLICT,
-                "invalid_state",
-                "cannot release ownership on a completed or cancelled ticket",
-            ),
+            repo::TicketError::InvalidTransition { .. } => {
+                ApiError::new(StatusCode::CONFLICT, "invalid_state", invalid_state_msg)
+            }
             _ => ApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "db_error",
@@ -964,6 +959,34 @@ pub async fn ticket_release_ownership(
             ),
         })?
     };
+    Ok((ws, ticket))
+}
+
+/// `POST /api/v1/workspaces/{id}/tickets/{ticket_id}/release-ownership` (D40)
+pub async fn ticket_release_ownership(
+    State(state): State<SharedState>,
+    Path((id, ticket_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<ReleaseOwnershipBody>,
+) -> Result<Response, ApiError> {
+    let (ws, ticket) = execute_ticket_lifecycle_action(
+        &state,
+        &headers,
+        &id,
+        &ticket_id,
+        "cannot release ownership on a completed or cancelled ticket",
+        |conn, ws_id, tid, actor, now| {
+            repo::release_ticket_ownership(
+                conn,
+                ws_id,
+                tid,
+                body.reason.trim(),
+                "user",
+                Some(actor),
+                now,
+            )
+        },
+    )?;
 
     state.control.publish_event(
         "ticket.updated",
@@ -1152,41 +1175,24 @@ pub async fn ticket_set_priority(
     headers: HeaderMap,
     ApiJson(body): ApiJson<SetPriorityBody>,
 ) -> Result<Response, ApiError> {
-    let now = now_ms();
-    let (_, auth) = session_from(&state, &headers, now)?;
-    require_csrf(&headers, &auth)?;
-    let ws = ensure_workspace(&state, &id)?;
-
-    let ticket = {
-        let conn = mcp_studio_core::lock(&state.runtime.db);
-        let username = resolve_actor_username(&state, conn.conn(), auth.user_id)?;
-        repo::set_ticket_priority_session(
-            conn.conn(),
-            &ws.id,
-            &ticket_id,
-            body.priority_session_id.as_deref(),
-            "user",
-            Some(&username),
-            now,
-        )
-        .map_err(|e| match e {
-            repo::TicketError::NotFound => ApiError::new(
-                StatusCode::NOT_FOUND,
-                "ticket_not_found",
-                "ticket not found",
-            ),
-            repo::TicketError::InvalidTransition { .. } => ApiError::new(
-                StatusCode::CONFLICT,
-                "invalid_state",
-                "cannot set priority on ticket in current state",
-            ),
-            _ => ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "db_error",
-                "database error",
-            ),
-        })?
-    };
+    let (ws, ticket) = execute_ticket_lifecycle_action(
+        &state,
+        &headers,
+        &id,
+        &ticket_id,
+        "cannot set priority on ticket in current state",
+        |conn, ws_id, tid, actor, now| {
+            repo::set_ticket_priority_session(
+                conn,
+                ws_id,
+                tid,
+                body.priority_session_id.as_deref(),
+                "user",
+                Some(actor),
+                now,
+            )
+        },
+    )?;
 
     state.control.publish_event(
         "ticket.updated",

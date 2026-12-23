@@ -24,12 +24,14 @@ use mcp_studio_core::tickets::{
 };
 
 mod contracts;
+mod escalation;
 mod notices_notes;
 mod requests;
 #[cfg(test)]
 mod tests;
 
 pub use contracts::*;
+pub use escalation::*;
 use notices_notes::insert_notice;
 pub use notices_notes::*;
 use requests::targets_overlap;

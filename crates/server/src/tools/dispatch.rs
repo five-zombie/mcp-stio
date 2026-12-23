@@ -794,12 +794,12 @@ impl ToolRuntime {
             now,
         };
         match tool {
-            "ticket.create"
-            | "ticket.request"
+            "ticket.request"
             | "ticket.review_request"
             | "ticket.approve_request"
             | "ticket.reject_request"
-            | "ticket.release_ownership"
+            | "ticket.release_ownership" => self.dispatch_ticket_request_tool(conn, tool, &ctx),
+            "ticket.create"
             | "ticket.extend_claim"
             | "ticket.set_priority"
             | "ticket.release"
