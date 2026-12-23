@@ -1,4 +1,4 @@
-[![M8ven Score](https://m8ven.ai/badge/mcp/five-zombie-mcp-stio-f3cdzk?v=9b691267b7f5fe79d23a2a697e10af51)](https://m8ven.ai/mcp/five-zombie-mcp-stio-f3cdzk?s=readme)
+[![M8ven Score](https://m8ven.ai/badge/mcp/five-zombie/mcp-stio)](https://m8ven.ai/mcp/five-zombie/mcp-stio?s=readme)
 
 
 # MCP Studio
