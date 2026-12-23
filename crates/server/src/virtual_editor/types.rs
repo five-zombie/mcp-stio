@@ -91,6 +91,7 @@ pub struct CommitOptions<'a> {
     pub format_lsp_allowed: bool,
     pub format_lsp_strict: bool,
     pub skip_syntax_preflight: bool,
+    pub strict_behavior_preserving_refactor: bool,
     pub diagnostic_resolver: Option<&'a CompositeSymbolSource>,
 }
 

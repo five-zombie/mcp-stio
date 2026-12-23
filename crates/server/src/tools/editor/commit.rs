@@ -31,7 +31,7 @@ impl ToolRuntime {
 
         let excluded_pending = self.collect_pending_tickets_json(workspace_id);
 
-        let (ticket, proj_dir, symbol_source_mode) = {
+        let (ticket, proj_dir, symbol_source_mode, strict_behavior_preserving_refactor) = {
             let conn = mcp_studio_core::lock(&self.db);
             let t = repo::get_ticket(conn.conn(), workspace_id, tid)
                 .map_err(fail)?
@@ -45,7 +45,21 @@ impl ToolRuntime {
                     "workspace project_dir is not configured",
                 ));
             }
-            (t, PathBuf::from(&ws.project_dir), ws.symbol_source)
+            let strict_refactor = if t.ticket_type.as_deref() == Some("refactor") {
+                repo::is_auto_escalated_without_lead_approval(conn.conn(), workspace_id, tid)
+                    .inspect_err(|_| {
+                        self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                    })
+                    .map_err(fail)?
+            } else {
+                false
+            };
+            (
+                t,
+                PathBuf::from(&ws.project_dir),
+                ws.symbol_source,
+                strict_refactor,
+            )
         };
         if ticket.claim_hold_at.is_some() {
             return Err(ToolFailure::new(
@@ -145,11 +159,18 @@ impl ToolRuntime {
                     format_lsp_allowed,
                     format_lsp_strict,
                     skip_syntax_preflight,
+                    strict_behavior_preserving_refactor,
                     diagnostic_resolver: diag_resolver.as_ref(),
                 },
                 now,
             )
-            .map_err(|e| ToolFailure::new("commit_failed", e))?
+            .map_err(|e| {
+                if e.starts_with("refactor_not_behavior_preserving: ") {
+                    ToolFailure::new("refactor_not_behavior_preserving", e)
+                } else {
+                    ToolFailure::new("commit_failed", e)
+                }
+            })?
         };
 
         let mut provenance_ids: Vec<i64> = Vec::with_capacity(committed_entries.len());

@@ -19,6 +19,7 @@ pub mod queue;
 pub mod reputation;
 pub mod resources;
 pub mod sessions;
+pub mod ticket_refactor;
 pub mod tickets;
 
 use std::sync::{Mutex, MutexGuard};

@@ -200,6 +200,7 @@ fn fail(e: TicketError) -> ToolFailure {
             "claim_extend_exhausted",
             "claim time extension limit reached: a ticket claim can only be extended once",
         ),
+        TicketError::InvalidRequest(msg) => ToolFailure::new("invalid_params", msg),
         TicketError::DuplicateNotApplied { reason } => ToolFailure::new(
             "duplicate_not_applied",
             format!("cannot close request as duplicate_resolved: {reason}"),

@@ -15,6 +15,7 @@ use mcp_studio_core::capability::{
     TicketRequirements, match_session_to_ticket_with_probe,
 };
 use mcp_studio_core::reputation::ReputationOutcome;
+use mcp_studio_core::ticket_refactor::validate_emergency_refactor_topology;
 use mcp_studio_core::tickets::{
     Actor, CLAIM_HOLD_GRACE_MS, CurrentContract, EMERGENCY_REVIEW_WINDOW_MS, FileTarget,
     MAX_ACTIVE_EMERGENCY_PER_SESSION, MAX_CLAIM_EXTEND_COUNT, MAX_CLAIM_EXTEND_MS,
@@ -210,6 +211,7 @@ pub enum TicketError {
         ticket_id: String,
     },
     ClaimExtendExhausted,
+    InvalidRequest(String),
     DuplicateNotApplied {
         reason: String,
     },
@@ -265,6 +267,7 @@ impl std::fmt::Display for TicketError {
                 f,
                 "claim time extension limit reached: a ticket claim can only be extended once"
             ),
+            TicketError::InvalidRequest(msg) => write!(f, "{msg}"),
             TicketError::DuplicateNotApplied { reason } => {
                 write!(f, "cannot close request as duplicate_resolved: {reason}")
             }

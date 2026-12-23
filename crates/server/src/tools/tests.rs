@@ -7038,6 +7038,7 @@ async fn t_debt_2_ticket_and_plan_tools_fail_closed_on_corrupt_ignored_paths() {
             &repo::TicketRequestInput {
                 title: "Existing bugfix request",
                 description: "",
+                ticket_type: domain::TicketCategory::Bugfix,
                 reason: "edge case",
                 evidence: "repro",
                 urgency: domain::RequestUrgency::Normal,

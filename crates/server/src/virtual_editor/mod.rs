@@ -15,6 +15,7 @@ mod buffer_ops;
 mod commit;
 mod edit_ops;
 mod helpers;
+mod refactor_guard;
 mod types;
 
 #[cfg(test)]

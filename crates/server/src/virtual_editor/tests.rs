@@ -1089,3 +1089,201 @@ fn t_d40_2_open_target_buffers_for_ticket_covers_sessions_branches_restart_and_e
 
     std::fs::remove_dir_all(&base).ok();
 }
+
+#[test]
+fn t_d40_4_strict_behavior_preserving_refactor_checks_moves_and_option_a_pub_surface() {
+    let (base, proj) = temp_workspace("d40-4-strict-refactor");
+    let orig = concat!(
+        "pub fn api(x: i32) -> i32 { helper(x) }
+",
+        "fn helper(x: i32) -> i32 { x + 1 }
+",
+    );
+    std::fs::write(proj.join("src/foo.rs"), orig).unwrap();
+
+    let manifest = vec![
+        FileTarget {
+            op: FileOp::Update,
+            path: "src/foo.rs".to_string(),
+            symbol: None,
+        },
+        FileTarget {
+            op: FileOp::Create,
+            path: "src/foo_helpers.rs".to_string(),
+            symbol: None,
+        },
+    ];
+    let strict_opts = || CommitOptions {
+        strict_behavior_preserving_refactor: true,
+        ..CommitOptions::default()
+    };
+
+    let mut mgr = VirtualEditorManager::new(base.join("journals"));
+
+    // 1. Partial commit (missing created file) is rejected.
+    mgr.open_buffer(
+        "ws1",
+        &proj,
+        "t_part",
+        "a",
+        "src/foo.rs",
+        &manifest[..1],
+        None,
+        1_000,
+    )
+    .unwrap();
+    mgr.replace_buffer(
+        "ws1",
+        "t_part",
+        None,
+        "src/foo.rs",
+        "pub fn api(x: i32) -> i32 { x + 1 }
+",
+        None,
+        1_001,
+    )
+    .unwrap();
+    let err = mgr
+        .commit_ticket("ws1", &proj, "t_part", &manifest, strict_opts(), 1_002)
+        .unwrap_err();
+    assert!(
+        err.starts_with("refactor_not_behavior_preserving:"),
+        "{err}"
+    );
+    assert!(err.contains("partial commit"), "{err}");
+
+    let open_both = |mgr: &mut VirtualEditorManager, tid: &str, foo_src: &str, helper_src: &str| {
+        mgr.open_buffer(
+            "ws1",
+            &proj,
+            tid,
+            "a",
+            "src/foo.rs",
+            &manifest[..1],
+            None,
+            2_000,
+        )
+        .unwrap();
+        mgr.open_buffer(
+            "ws1",
+            &proj,
+            tid,
+            "a",
+            "src/foo_helpers.rs",
+            &manifest[1..],
+            Some(true),
+            2_000,
+        )
+        .unwrap();
+        mgr.replace_buffer("ws1", tid, None, "src/foo.rs", foo_src, None, 2_001)
+            .unwrap();
+        mgr.replace_buffer(
+            "ws1",
+            tid,
+            None,
+            "src/foo_helpers.rs",
+            helper_src,
+            None,
+            2_001,
+        )
+        .unwrap();
+    };
+
+    // 2. Duplicating symbol without removing from source is rejected.
+    open_both(
+        &mut mgr,
+        "t_dup",
+        orig,
+        "fn helper(x: i32) -> i32 { x + 1 }
+",
+    );
+    let err = mgr
+        .commit_ticket("ws1", &proj, "t_dup", &manifest, strict_opts(), 2_002)
+        .unwrap_err();
+    assert!(
+        err.starts_with("refactor_not_behavior_preserving:"),
+        "{err}"
+    );
+
+    // 3. Option A strict: promoting private helper to pub(crate) or pub is rejected.
+    open_both(
+        &mut mgr,
+        "t_pubcrate",
+        "mod foo_helpers;
+pub fn api(x: i32) -> i32 { foo_helpers::helper(x) }
+",
+        "pub(crate) fn helper(x: i32) -> i32 { x + 1 }
+",
+    );
+    let err = mgr
+        .commit_ticket("ws1", &proj, "t_pubcrate", &manifest, strict_opts(), 2_003)
+        .unwrap_err();
+    assert!(
+        err.starts_with("refactor_not_behavior_preserving:"),
+        "{err}"
+    );
+    assert!(err.contains("visibility surface changed"), "{err}");
+
+    // 4. Adding a new public API symbol in the created file is rejected.
+    open_both(
+        &mut mgr,
+        "t_newapi",
+        "mod foo_helpers;
+pub use foo_helpers::api;
+fn helper(x: i32) -> i32 { x + 1 }
+",
+        "pub fn api(x: i32) -> i32 { x + 1 }
+pub fn bonus() -> i32 { 9 }
+",
+    );
+    let err = mgr
+        .commit_ticket("ws1", &proj, "t_newapi", &manifest, strict_opts(), 2_004)
+        .unwrap_err();
+    assert!(
+        err.starts_with("refactor_not_behavior_preserving:"),
+        "{err}"
+    );
+    assert!(err.contains("bonus"), "{err}");
+
+    // 5. Changing signature of moved public API is rejected.
+    open_both(
+        &mut mgr,
+        "t_sig",
+        "mod foo_helpers;
+pub use foo_helpers::api;
+fn helper(x: i32) -> i32 { x + 1 }
+",
+        "pub fn api(x: i64) -> i64 { x + 1 }
+",
+    );
+    let err = mgr
+        .commit_ticket("ws1", &proj, "t_sig", &manifest, strict_opts(), 2_005)
+        .unwrap_err();
+    assert!(
+        err.starts_with("refactor_not_behavior_preserving:"),
+        "{err}"
+    );
+
+    // 6. Clean move preserving exact public surface (via `pub use`) passes and writes disk.
+    let new_foo = "mod foo_helpers;
+pub use foo_helpers::api;
+fn helper(x: i32) -> i32 { x + 1 }
+";
+    let new_helpers = "pub fn api(x: i32) -> i32 { x + 1 }
+";
+    open_both(&mut mgr, "t_ok", new_foo, new_helpers);
+    let committed = mgr
+        .commit_ticket("ws1", &proj, "t_ok", &manifest, strict_opts(), 2_006)
+        .unwrap();
+    assert_eq!(committed.len(), 2);
+    assert_eq!(
+        std::fs::read_to_string(proj.join("src/foo.rs")).unwrap(),
+        new_foo
+    );
+    assert_eq!(
+        std::fs::read_to_string(proj.join("src/foo_helpers.rs")).unwrap(),
+        new_helpers
+    );
+
+    std::fs::remove_dir_all(&base).ok();
+}

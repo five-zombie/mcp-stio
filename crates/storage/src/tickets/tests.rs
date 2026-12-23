@@ -1384,6 +1384,7 @@ fn f22_bug_request_quota_escalation_ownership_and_anti_self_lock() {
                 &TicketRequestInput {
                     title: &format!("Normal bug {i}"),
                     description: "",
+                    ticket_type: TicketCategory::Bugfix,
                     reason: "normal bug report",
                     evidence: "unit fail",
                     urgency: RequestUrgency::Normal,
@@ -1409,6 +1410,7 @@ fn f22_bug_request_quota_escalation_ownership_and_anti_self_lock() {
             &TicketRequestInput {
                 title: "Dup bug",
                 description: "",
+                ticket_type: TicketCategory::Bugfix,
                 reason: "duplicate target",
                 evidence: "",
                 urgency: RequestUrgency::Normal,
@@ -1434,6 +1436,7 @@ fn f22_bug_request_quota_escalation_ownership_and_anti_self_lock() {
                 &TicketRequestInput {
                     title: &format!("Emergency bug {i}"),
                     description: "",
+                    ticket_type: TicketCategory::Bugfix,
                     reason: "critical panic",
                     evidence: "stacktrace",
                     urgency: RequestUrgency::Emergency,
@@ -1457,6 +1460,7 @@ fn f22_bug_request_quota_escalation_ownership_and_anti_self_lock() {
             &TicketRequestInput {
                 title: "Emergency 6",
                 description: "",
+                ticket_type: TicketCategory::Bugfix,
                 reason: "too many",
                 evidence: "",
                 urgency: RequestUrgency::Emergency,
@@ -1482,6 +1486,7 @@ fn f22_bug_request_quota_escalation_ownership_and_anti_self_lock() {
             &TicketRequestInput {
                 title: "Sess2 Emergency",
                 description: "",
+                ticket_type: TicketCategory::Bugfix,
                 reason: "isolated quota",
                 evidence: "",
                 urgency: RequestUrgency::Emergency,
@@ -1621,6 +1626,7 @@ fn f22_bug_request_quota_escalation_ownership_and_anti_self_lock() {
             &TicketRequestInput {
                 title: "Bug blocking feature",
                 description: "",
+                ticket_type: TicketCategory::Bugfix,
                 reason: "shared_fn has bug",
                 evidence: "",
                 urgency: RequestUrgency::Normal,
@@ -1721,6 +1727,7 @@ fn f22_bug_request_quota_escalation_ownership_and_anti_self_lock() {
             &TicketRequestInput {
                 title: "Reject me",
                 description: "",
+                ticket_type: TicketCategory::Bugfix,
                 reason: "not needed",
                 evidence: "",
                 urgency: RequestUrgency::Normal,
@@ -1781,6 +1788,7 @@ fn f22_bug_request_quota_escalation_ownership_and_anti_self_lock() {
             &TicketRequestInput {
                 title: "Delete me while blocking feature",
                 description: "",
+                ticket_type: TicketCategory::Bugfix,
                 reason: "duplicate of upstream",
                 evidence: "",
                 urgency: RequestUrgency::Normal,
@@ -1969,6 +1977,7 @@ fn plan_c_emergency_approval_duplicate_guard_hold_extend_and_under_review() {
             &TicketRequestInput {
                 title: "Under review panic",
                 description: "",
+                ticket_type: TicketCategory::Bugfix,
                 reason: "needs careful lead check",
                 evidence: "line 42",
                 urgency: RequestUrgency::Emergency,
@@ -2020,6 +2029,7 @@ fn plan_c_emergency_approval_duplicate_guard_hold_extend_and_under_review() {
             &TicketRequestInput {
                 title: "Auto escalated emergency",
                 description: "",
+                ticket_type: TicketCategory::Bugfix,
                 reason: "panic in emg",
                 evidence: "trace",
                 urgency: RequestUrgency::Emergency,
@@ -2997,6 +3007,7 @@ fn t_d40_3_cross_type_overlap_and_same_type_duplicate_resolved() {
                 &TicketRequestInput {
                     title: "Overlapping bugfix",
                     description: "",
+                    ticket_type: TicketCategory::Bugfix,
                     reason: "hits active refactor",
                     evidence: "",
                     urgency: RequestUrgency::Normal,
@@ -3021,6 +3032,7 @@ fn t_d40_3_cross_type_overlap_and_same_type_duplicate_resolved() {
             &TicketRequestInput {
                 title: "Disjoint bugfix",
                 description: "",
+                ticket_type: TicketCategory::Bugfix,
                 reason: "sym_b is separate",
                 evidence: "",
                 urgency: RequestUrgency::Normal,
@@ -3058,6 +3070,7 @@ fn t_d40_3_cross_type_overlap_and_same_type_duplicate_resolved() {
             &TicketRequestInput {
                 title: "Bugfix on feature file",
                 description: "",
+                ticket_type: TicketCategory::Bugfix,
                 reason: "feature must not block bugfix",
                 evidence: "",
                 urgency: RequestUrgency::Normal,
@@ -3383,5 +3396,182 @@ fn t_d40_3_cross_type_overlap_and_same_type_duplicate_resolved() {
             .unwrap();
         let r_meta: serde_json::Value = serde_json::from_str(&r_audit).unwrap();
         assert_eq!(r_meta["ticket_type"], "refactor");
+    });
+}
+
+#[test]
+fn t_d40_4_refactor_request_topology_escalation_guard_and_lead_approval_check() {
+    let (_dir, db, now) = setup();
+    let sess = "sess-d40-4-s1";
+
+    with_conn(&db, |c| {
+        // Feature type is rejected.
+        let feat_err = create_ticket_request(
+            c,
+            DEFAULT_WORKSPACE,
+            &TicketRequestInput {
+                title: "Not allowed",
+                description: "",
+                ticket_type: TicketCategory::Feature,
+                reason: "bypass",
+                evidence: "",
+                urgency: RequestUrgency::Normal,
+                creator_session_id: sess,
+                blocked_ticket_id: None,
+                files_json: r#"[{"op":"create","path":"src/new.rs"}]"#,
+                knowledge_refs_json: r#"[".knowledges/plan.md"]"#,
+            },
+            now,
+        )
+        .unwrap_err();
+        assert!(matches!(feat_err, TicketError::InvalidRequest(_)));
+
+        // Emergency refactor rejects cross-crate create and delete.
+        for bad_files in [
+            r#"[{"op":"update","path":"crates/a/src/foo.rs"},{"op":"create","path":"crates/b/src/bar.rs"}]"#,
+            r#"[{"op":"update","path":"src/foo.rs"},{"op":"create","path":"src/foo_h.rs"},{"op":"delete","path":"src/old.rs"}]"#,
+        ] {
+            let err = create_ticket_request(
+                c,
+                DEFAULT_WORKSPACE,
+                &TicketRequestInput {
+                    title: "Bad emergency refactor",
+                    description: "",
+                    ticket_type: TicketCategory::Refactor,
+                    reason: "split",
+                    evidence: "",
+                    urgency: RequestUrgency::Emergency,
+                    creator_session_id: sess,
+                    blocked_ticket_id: None,
+                    files_json: bad_files,
+                    knowledge_refs_json: r#"[".knowledges/plan.md"]"#,
+                },
+                now + 1,
+            )
+            .unwrap_err();
+            assert!(matches!(err, TicketError::InvalidRequest(_)));
+        }
+
+        // Normal refactor allows broader structure (awaits Lead review).
+        let normal_ref = create_ticket_request(
+            c,
+            DEFAULT_WORKSPACE,
+            &TicketRequestInput {
+                title: "Broad normal refactor",
+                description: "",
+                ticket_type: TicketCategory::Refactor,
+                reason: "reorg",
+                evidence: "",
+                urgency: RequestUrgency::Normal,
+                creator_session_id: sess,
+                blocked_ticket_id: None,
+                files_json: r#"[{"op":"update","path":"crates/a/src/foo.rs"},{"op":"create","path":"crates/b/src/bar.rs"}]"#,
+                knowledge_refs_json: r#"[".knowledges/plan.md"]"#,
+            },
+            now + 2,
+        )
+        .unwrap();
+        assert_eq!(normal_ref.ticket_type.as_deref(), Some("refactor"));
+        assert_eq!(normal_ref.emergency_at, None);
+
+        // Valid emergency refactor request passes and stores refactor metadata.
+        let emg_ok = create_ticket_request(
+            c,
+            DEFAULT_WORKSPACE,
+            &TicketRequestInput {
+                title: "Valid emergency refactor",
+                description: "",
+                ticket_type: TicketCategory::Refactor,
+                reason: "split god file",
+                evidence: "srp_file_size_advisory",
+                urgency: RequestUrgency::Emergency,
+                creator_session_id: sess,
+                blocked_ticket_id: None,
+                files_json: r#"[{"op":"update","path":"src/foo.rs"},{"op":"create","path":"src/foo_helpers.rs"}]"#,
+                knowledge_refs_json: r#"[".knowledges/plan.md"]"#,
+            },
+            now + 3,
+        )
+        .unwrap();
+        assert_eq!(emg_ok.ticket_type.as_deref(), Some("refactor"));
+        assert!(
+            !is_auto_escalated_without_lead_approval(c, DEFAULT_WORKSPACE, &emg_ok.id).unwrap()
+        );
+
+        // Defense-in-depth: row tampered in DB with cross-crate target is NOT auto-escalated.
+        let emg_tampered = create_ticket_request(
+            c,
+            DEFAULT_WORKSPACE,
+            &TicketRequestInput {
+                title: "Tampered refactor",
+                description: "",
+                ticket_type: TicketCategory::Refactor,
+                reason: "split",
+                evidence: "",
+                urgency: RequestUrgency::Emergency,
+                creator_session_id: sess,
+                blocked_ticket_id: None,
+                files_json: r#"[{"op":"update","path":"src/bar.rs"},{"op":"create","path":"src/bar_helpers.rs"}]"#,
+                knowledge_refs_json: r#"[".knowledges/plan.md"]"#,
+            },
+            now + 4,
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE tickets SET files_json = ?1 WHERE workspace_id = ?2 AND id = ?3",
+            params![
+                r#"[{"op":"update","path":"crates/a/src/bar.rs"},{"op":"create","path":"crates/b/src/bar.rs"}]"#,
+                DEFAULT_WORKSPACE,
+                emg_tampered.id
+            ],
+        )
+        .unwrap();
+
+        let esc = escalate_due_emergency_requests(c, now + 4 + EMERGENCY_REVIEW_WINDOW_MS).unwrap();
+        assert_eq!(esc.len(), 1);
+        assert_eq!(esc[0].1, emg_ok.id);
+
+        let t_ok = get_ticket(c, DEFAULT_WORKSPACE, &emg_ok.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(t_ok.state, "emergency");
+        assert!(is_auto_escalated_without_lead_approval(c, DEFAULT_WORKSPACE, &emg_ok.id).unwrap());
+
+        let t_tamp = get_ticket(c, DEFAULT_WORKSPACE, &emg_tampered.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(t_tamp.state, "requested");
+        assert_eq!(t_tamp.emergency_at, None);
+        assert!(
+            !is_auto_escalated_without_lead_approval(c, DEFAULT_WORKSPACE, &emg_tampered.id)
+                .unwrap()
+        );
+
+        let blocked_audit: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM audit_log
+                 WHERE workspace_id = ?1 AND target_id = ?2 AND action = 'ticket.emergency_escalation_blocked'",
+                params![DEFAULT_WORKSPACE, emg_tampered.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(blocked_audit, 1);
+
+        // Explicit Lead approval after auto-escalation clears the strict flag.
+        approve_ticket_request(
+            c,
+            DEFAULT_WORKSPACE,
+            &emg_ok.id,
+            false,
+            None,
+            None,
+            "user",
+            Some("lead"),
+            now + 5 + EMERGENCY_REVIEW_WINDOW_MS,
+        )
+        .unwrap();
+        assert!(
+            !is_auto_escalated_without_lead_approval(c, DEFAULT_WORKSPACE, &emg_ok.id).unwrap()
+        );
     });
 }

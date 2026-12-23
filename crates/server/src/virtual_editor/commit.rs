@@ -186,6 +186,21 @@ impl VirtualEditorManager {
             prevalidated.push((path.clone(), sess, committed_since_base, stitched));
         }
 
+        // AUD-D40-03 (Option A strict): auto-escalated `refactor` splits without Lead approval
+        // must commit atomically with all manifest update+create files, move at least one symbol
+        // from a source `update` file into a new `create` file (removing the source definition),
+        // and preserve every public `(name, contract_hash)` identically (no new `pub*` items).
+        if options.strict_behavior_preserving_refactor
+            && let Err(e) = super::refactor_guard::verify_behavior_preserving_refactor(
+                manifest,
+                &whole_file_deletes,
+                &prevalidated,
+            )
+        {
+            purge_failed_commit_state(ws, ticket_id, &ticket_paths, now_ms);
+            return Err(format!("refactor_not_behavior_preserving: {e}"));
+        }
+
         let mut committed_entries = Vec::new();
         let mut format_backend: Option<&'static str> = None;
 

@@ -729,6 +729,7 @@ async fn f22_control_plane_request_review_ownership_and_sse() {
         &repo::TicketRequestInput {
             title: "Approve via UI",
             description: "",
+            ticket_type: mcp_studio_core::tickets::TicketCategory::Bugfix,
             reason: "null ptr check",
             evidence: "panic at line 12",
             urgency: mcp_studio_core::tickets::RequestUrgency::Emergency,
@@ -746,6 +747,7 @@ async fn f22_control_plane_request_review_ownership_and_sse() {
         &repo::TicketRequestInput {
             title: "Reject via UI",
             description: "",
+            ticket_type: mcp_studio_core::tickets::TicketCategory::Bugfix,
             reason: "out of scope",
             evidence: "",
             urgency: mcp_studio_core::tickets::RequestUrgency::Normal,
@@ -3699,6 +3701,7 @@ async fn t_debt_2_ticket_diff_and_approve_request_fail_closed_on_corrupt_ignored
             &repo::TicketRequestInput {
                 title: "Bugfix request",
                 description: "",
+                ticket_type: mcp_studio_core::tickets::TicketCategory::Bugfix,
                 reason: "edge case",
                 evidence: "repro",
                 urgency: mcp_studio_core::tickets::RequestUrgency::Normal,

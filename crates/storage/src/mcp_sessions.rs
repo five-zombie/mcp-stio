@@ -1690,6 +1690,7 @@ mod tests {
             &TicketRequestInput {
                 title: "Creator idle bug",
                 description: "",
+                ticket_type: mcp_studio_core::tickets::TicketCategory::Bugfix,
                 reason: "panic on empty input",
                 evidence: "",
                 urgency: RequestUrgency::Emergency,

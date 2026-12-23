@@ -684,6 +684,7 @@ pub fn evaluate_provider_commit(
                     &mcp_studio_storage::tickets::TicketRequestInput {
                         title: &title,
                         description: &description,
+                        ticket_type: mcp_studio_core::tickets::TicketCategory::Bugfix,
                         reason: "cross_workspace_contract_changed",
                         evidence: &evidence,
                         urgency: mcp_studio_core::tickets::RequestUrgency::Normal,

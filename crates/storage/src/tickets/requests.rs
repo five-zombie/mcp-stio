@@ -1,12 +1,13 @@
-//! Worker bugfix requests, Lead approval/rejection, ownership release, and
-//! emergency escalation (`F22`, `D40`).
+//! Worker bugfix/refactor requests, Lead approval/rejection, ownership release, and
+//! emergency escalation (`F22`, `D40`, `FR-18.10`).
 
 use super::*;
 
-/// Parameters for creating a worker bugfix request (`ticket.request`, D40).
+/// Parameters for creating a worker `bugfix` or `refactor` request (`ticket.request`, D40, FR-18.10).
 pub struct TicketRequestInput<'a> {
     pub title: &'a str,
     pub description: &'a str,
+    pub ticket_type: TicketCategory,
     pub reason: &'a str,
     pub evidence: &'a str,
     pub urgency: RequestUrgency,
@@ -85,8 +86,9 @@ fn ensure_no_overlapping_active_bugfix(
     Ok(())
 }
 
-/// Create a worker bugfix request (`state = 'requested'`, `ticket_type = 'bugfix'`, D40).
+/// Create a worker `bugfix` or `refactor` request (`state = 'requested'`, D40, FR-18.10).
 /// - Deduplicates against any active `bugfix` or `refactor` ticket targeting the same `(path, symbol)`.
+/// - Enforces sibling/submodule topology and forbids `delete` for `emergency` `refactor` requests.
 /// - Enforces max 5 active `emergency` tickets per `created_by_session_id`; `normal` is unlimited.
 /// - Sets `emergency_at = now + 180_000` (3 minutes) for `urgency = emergency`, else `NULL`.
 pub fn create_ticket_request(
@@ -95,10 +97,23 @@ pub fn create_ticket_request(
     input: &TicketRequestInput<'_>,
     now: i64,
 ) -> Result<Ticket, TicketError> {
+    if !matches!(
+        input.ticket_type,
+        TicketCategory::Bugfix | TicketCategory::Refactor
+    ) {
+        return Err(TicketError::InvalidRequest(
+            "ticket.request is restricted to ticket_type 'bugfix' or 'refactor'".into(),
+        ));
+    }
+    let req_targets = parse_ticket_files_strict(input.files_json)?;
+    if input.ticket_type == TicketCategory::Refactor && input.urgency == RequestUrgency::Emergency {
+        validate_emergency_refactor_topology(&req_targets)
+            .map_err(|e| TicketError::InvalidRequest(e.to_string()))?;
+    }
+
     conn.execute_batch("BEGIN IMMEDIATE;")
         .map_err(|e| from_db(db_err(e)))?;
     let result = (|| {
-        let req_targets = parse_ticket_files(input.files_json);
         // 1. Deduplication check against active bugfix/refactor tickets targeting the same (path, symbol).
         ensure_no_overlapping_active_bugfix(conn, ws, None, &req_targets)?;
 
@@ -117,6 +132,7 @@ pub fn create_ticket_request(
         };
 
         let id = new_id("t");
+        let ticket_type_str = input.ticket_type.as_str();
         conn.execute(
             "INSERT INTO tickets (
                 id, workspace_id, plan_id, milestone, title, description, ticket_type,
@@ -124,16 +140,17 @@ pub fn create_ticket_request(
                 request_evidence, blocked_ticket_id, emergency_at, files_json, knowledge_refs_json,
                 created_at, updated_at
              ) VALUES (
-                ?1, ?2, NULL, '', ?3, ?4, 'bugfix',
-                'requested', '', ?5, ?6, ?7,
-                ?8, ?9, ?10, ?11, ?12,
-                ?13, ?13
+                ?1, ?2, NULL, '', ?3, ?4, ?5,
+                'requested', '', ?6, ?7, ?8,
+                ?9, ?10, ?11, ?12, ?13,
+                ?14, ?14
              )",
             params![
                 id,
                 ws,
                 input.title,
                 input.description,
+                ticket_type_str,
                 input.creator_session_id,
                 input.urgency.as_str(),
                 input.reason,
@@ -155,7 +172,7 @@ pub fn create_ticket_request(
             "",
             NoticeKind::TicketRequested.as_str(),
             &format!(
-                "bugfix request '{}' (urgency={}) submitted by session {}: {}",
+                "{ticket_type_str} request '{}' (urgency={}) submitted by session {}: {}",
                 input.title,
                 input.urgency.as_str(),
                 input.creator_session_id,
@@ -174,6 +191,7 @@ pub fn create_ticket_request(
             Some(&id),
             &serde_json::json!({
                 "title": input.title,
+                "ticket_type": ticket_type_str,
                 "urgency": input.urgency.as_str(),
                 "reason": input.reason,
                 "blocked_ticket_id": input.blocked_ticket_id,

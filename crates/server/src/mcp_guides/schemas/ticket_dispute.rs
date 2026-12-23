@@ -115,11 +115,11 @@ pub(super) fn schema_for(tool: &str, session_prop: Value) -> Option<Value> {
                 ),
                 (
                     "ticket_type",
-                    json!({ "type": "string", "enum": ["bugfix"], "default": "bugfix", "description": "Optional; strictly locked to 'bugfix'." }),
+                    json!({ "type": "string", "enum": ["bugfix", "refactor"], "default": "bugfix", "description": "Request type: 'bugfix' (default) or 'refactor' (SRP split; emergency auto-escalation requires sibling/submodule create targets, no delete, and strict behavior-preserving commit)." }),
                 ),
                 (
                     "urgency",
-                    json!({ "type": "string", "enum": ["normal", "emergency"], "default": "normal", "description": "'normal' (unlimited, waits for Lead review) or 'emergency' (max 5 active per session, auto-escalates after 1 minute if unreviewed)." }),
+                    json!({ "type": "string", "enum": ["normal", "emergency"], "default": "normal", "description": "'normal' (unlimited, waits for Lead review) or 'emergency' (max 5 active per session, auto-escalates after 3 minutes if unreviewed)." }),
                 ),
                 (
                     "files",
