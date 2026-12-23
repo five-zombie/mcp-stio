@@ -1,3 +1,6 @@
+[![M8ven Score](https://m8ven.ai/badge/mcp/five-zombie-mcp-stio-f3cdzk?v=9b691267b7f5fe79d23a2a697e10af51)](https://m8ven.ai/mcp/five-zombie-mcp-stio-f3cdzk?s=readme)
+
+
 # MCP Studio
 
 MCP Studio is a native **Rust** MCP server (single binary, no Node.js runtime, no CDN, with bundled SQLite) for multi-agent AI collaboration on one or more projects:
