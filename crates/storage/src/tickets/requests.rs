@@ -51,6 +51,27 @@ pub fn count_active_emergency_for_session(
     Ok(n as u32)
 }
 
+/// Count active emergency `refactor` requests/tickets owned by `creator_session_id` in `ws`
+/// (`AUD-D40-08` / `T-D40.9`, max `MAX_ACTIVE_EMERGENCY_REFACTOR_PER_SESSION = 2`).
+pub fn count_active_emergency_refactor_for_session(
+    conn: &Connection,
+    ws: &str,
+    creator_session_id: &str,
+) -> Result<u32, TicketError> {
+    let n: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM tickets
+             WHERE workspace_id = ?1
+               AND created_by_session_id = ?2
+               AND ticket_type = 'refactor'
+               AND ((state IN ('requested','under_review') AND request_urgency = 'emergency') OR state = 'emergency')",
+            params![ws, creator_session_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| from_db(db_err(e)))?;
+    Ok(n as u32)
+}
+
 fn ensure_no_overlapping_active_bugfix(
     conn: &Connection,
     ws: &str,
@@ -138,7 +159,8 @@ pub fn create_ticket_request(
         // 2. Deduplication check against active bugfix/refactor tickets targeting the same (path, symbol).
         ensure_no_overlapping_active_bugfix(conn, ws, None, &req_targets)?;
 
-        // 3. Per-session quota for `emergency` urgency (5x max; `normal` is unlimited).
+        // 3. Per-session quota for `emergency` urgency (5x max; `normal` is unlimited),
+        // plus the stricter sub-quota of 2 active emergency `refactor` tickets (`T-D40.9`).
         let emergency_at = if input.urgency == RequestUrgency::Emergency {
             let active = count_active_emergency_for_session(conn, ws, input.creator_session_id)?;
             if active >= MAX_ACTIVE_EMERGENCY_PER_SESSION {
@@ -146,6 +168,19 @@ pub fn create_ticket_request(
                     active,
                     max: MAX_ACTIVE_EMERGENCY_PER_SESSION,
                 });
+            }
+            if input.ticket_type == TicketCategory::Refactor {
+                let active_refactors = count_active_emergency_refactor_for_session(
+                    conn,
+                    ws,
+                    input.creator_session_id,
+                )?;
+                if active_refactors >= MAX_ACTIVE_EMERGENCY_REFACTOR_PER_SESSION {
+                    return Err(TicketError::EmergencyRefactorQuotaExceeded {
+                        active: active_refactors,
+                        max: MAX_ACTIVE_EMERGENCY_REFACTOR_PER_SESSION,
+                    });
+                }
             }
             Some(now.saturating_add(EMERGENCY_REVIEW_WINDOW_MS))
         } else {

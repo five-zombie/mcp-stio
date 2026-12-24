@@ -147,6 +147,19 @@ impl ToolRuntime {
         };
 
         let manifest = repo::parse_ticket_files(&ticket.files_json);
+        let required_public_symbols: Vec<crate::virtual_editor::RequiredPublicSymbol> = {
+            let conn = mcp_studio_core::lock(&self.db);
+            repo::active_parallel_contract_symbols(conn.conn(), workspace_id, tid)
+                .map_err(fail)?
+                .into_iter()
+                .map(|s| crate::virtual_editor::RequiredPublicSymbol {
+                    owner_ticket_id: s.owner_ticket_id,
+                    symbol: s.symbol,
+                    public_hash: s.public_hash.unwrap_or_default(),
+                    origin_paths: s.origin_paths,
+                })
+                .collect()
+        };
         let (committed_entries, format_backend) = {
             let mut ve = mcp_studio_core::lock(&self.virtual_editor);
             ve.commit_ticket_detailed(
@@ -161,12 +174,17 @@ impl ToolRuntime {
                     skip_syntax_preflight,
                     strict_behavior_preserving_refactor,
                     diagnostic_resolver: diag_resolver.as_ref(),
+                    required_public_symbols: &required_public_symbols,
                 },
                 now,
             )
             .map_err(|e| {
                 if e.starts_with("refactor_not_behavior_preserving: ") {
                     ToolFailure::new("refactor_not_behavior_preserving", e)
+                } else if e.starts_with("public_contract_violation: ") {
+                    ToolFailure::new("public_contract_violation", e)
+                } else if e.starts_with("dangling_module_reference: ") {
+                    ToolFailure::new("dangling_module_reference", e)
                 } else {
                     ToolFailure::new("commit_failed", e)
                 }

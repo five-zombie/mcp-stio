@@ -9713,3 +9713,306 @@ pub(crate) fn extra() -> i32 { 2 }
 
     let _ = std::fs::remove_dir_all(&proj);
 }
+
+#[tokio::test]
+async fn t_d40_9_buffer_commit_enforces_active_parallel_contracts_and_refs() {
+    let rt = runtime();
+    let proj = std::env::temp_dir().join(format!(
+        "mcp-d40-9-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&proj);
+    std::fs::create_dir_all(proj.join(".knowledges")).unwrap();
+    std::fs::create_dir_all(proj.join("src")).unwrap();
+    std::fs::write(proj.join(".knowledges/plan.md"), "# Plan\n").unwrap();
+    let orig = concat!(
+        "pub fn api(x: i32) -> i32 { helper(x) }\n",
+        "pub fn api2(x: i32) -> i32 { x + 2 }\n",
+        "fn helper(x: i32) -> i32 { x + 1 }\n",
+    );
+    std::fs::write(proj.join("src/foo.rs"), orig).unwrap();
+    seed_test_project_profile(&proj);
+
+    let ts_now = now_ms();
+    let ws_id = {
+        let db = mcp_studio_core::lock(&rt.db);
+        let ws = mcp_studio_storage::workspaces::create(
+            db.conn(),
+            &mcp_studio_storage::workspaces::NewWorkspace {
+                slug: format!("ws-d40-9-{}", std::process::id()),
+                title: "D40-9 WS".into(),
+                description: String::new(),
+                project_dir: proj.to_string_lossy().into_owned(),
+                host: "127.0.0.1".into(),
+                preferred_port: None,
+                mcp_name: "mcp-d40-9".into(),
+                mcp_version: "0.1.0".into(),
+                mcp_instructions: String::new(),
+                auth_mode: "none".into(),
+                auto_start: false,
+                symbol_source: "treesitter".into(),
+                ignored_paths_json: "[]".into(),
+            },
+            ts_now,
+        )
+        .unwrap();
+        mcp_studio_storage::profile::set_workspace_profiling_skipped(
+            db.conn(),
+            &ws.id,
+            true,
+            ts_now,
+        )
+        .unwrap();
+        mcp_studio_storage::profile::set_user_profile_skipped(db.conn(), true, ts_now).unwrap();
+        ws.id
+    };
+
+    let worker_sid = "sess-d40-9-worker".to_string();
+    {
+        let db = mcp_studio_core::lock(&rt.db);
+        mcp_studio_storage::mcp_sessions::upsert_session(
+            db.conn(),
+            &ws_id,
+            &worker_sid,
+            mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID,
+            Some("worker-d40-9"),
+            "2025-06-18",
+            3_600_000,
+            ts_now,
+        )
+        .unwrap();
+    }
+
+    let (a_id, b_id) = {
+        let db = mcp_studio_core::lock(&rt.db);
+        let conn = db.conn();
+        let refs = r#"[".knowledges/plan.md"]"#;
+        // Active parallel ticket A owns a public contract on `api`.
+        let a = mcp_studio_storage::tickets::create_ticket_with_manifest(
+            conn,
+            &ws_id,
+            "Feature A",
+            "",
+            Some(mcp_studio_core::tickets::TicketCategory::Feature),
+            r#"[{"op":"update","path":"src/foo.rs"}]"#,
+            refs,
+            None,
+            ts_now,
+        )
+        .unwrap();
+        let api_hash = mcp_studio_ast_engine::public_contract_hash_in(
+            orig,
+            "api",
+            mcp_studio_ast_engine::AstLanguage::Rust,
+        )
+        .unwrap()
+        .unwrap();
+        mcp_studio_storage::tickets::upsert_contract_hashed(
+            conn,
+            &ws_id,
+            &a.id,
+            &mcp_studio_storage::tickets::ContractWrite {
+                symbol: "api",
+                kind: "function",
+                signature_json: "{}",
+                public_hash: &api_hash,
+            },
+            ts_now,
+        )
+        .unwrap();
+
+        // Active parallel ticket C references A's public `api2` via `ticket_refs`.
+        let c = mcp_studio_storage::tickets::create_ticket_with_manifest(
+            conn,
+            &ws_id,
+            "Consumer C",
+            "",
+            Some(mcp_studio_core::tickets::TicketCategory::Feature),
+            r#"[{"op":"update","path":"src/consumer.rs"}]"#,
+            refs,
+            None,
+            ts_now,
+        )
+        .unwrap();
+        mcp_studio_storage::tickets::add_ref(conn, &ws_id, &c.id, &a.id, "api2", "", ts_now)
+            .unwrap();
+
+        // Cancelled ticket D must be ignored by the active-parallel contract check.
+        let d = mcp_studio_storage::tickets::create_ticket_with_manifest(
+            conn,
+            &ws_id,
+            "Cancelled D",
+            "",
+            Some(mcp_studio_core::tickets::TicketCategory::Feature),
+            r#"[{"op":"update","path":"src/foo.rs"}]"#,
+            refs,
+            None,
+            ts_now,
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE tickets SET state = 'cancelled' WHERE workspace_id = ?1 AND id = ?2",
+            rusqlite::params![ws_id, d.id],
+        )
+        .unwrap();
+        mcp_studio_storage::tickets::upsert_contract_hashed(
+            conn,
+            &ws_id,
+            &d.id,
+            &mcp_studio_storage::tickets::ContractWrite {
+                symbol: "removed_api",
+                kind: "function",
+                signature_json: "{}",
+                public_hash: "stale-hash",
+            },
+            ts_now,
+        )
+        .unwrap();
+
+        // Ticket B is the refactor split commit under test.
+        let b = mcp_studio_storage::tickets::create_ticket_with_manifest(
+            conn,
+            &ws_id,
+            "Refactor B",
+            "",
+            Some(mcp_studio_core::tickets::TicketCategory::Refactor),
+            r#"[{"op":"update","path":"src/foo.rs"},{"op":"create","path":"src/foo_helpers.rs"}]"#,
+            refs,
+            None,
+            ts_now + 1,
+        )
+        .unwrap();
+        mcp_studio_storage::tickets::try_claim_with_session(
+            conn,
+            &ws_id,
+            &b.id,
+            "worker",
+            Some(&worker_sid),
+            ts_now + 2,
+            3_600_000,
+        )
+        .unwrap()
+        .unwrap();
+        (a.id, b.id)
+    };
+
+    let reopen_buffers = |rt: &Arc<ToolRuntime>, foo_src: &str, helper_src: &str| {
+        let rt = rt.clone();
+        let ws_id = ws_id.clone();
+        let b_id = b_id.clone();
+        let worker_sid = worker_sid.clone();
+        let foo_src = foo_src.to_string();
+        let helper_src = helper_src.to_string();
+        async move {
+            for (p, create) in [("src/foo.rs", false), ("src/foo_helpers.rs", true)] {
+                rt.call_in_workspace_with_session(
+                    &ws_id,
+                    "worker",
+                    Some(&worker_sid),
+                    &json!({
+                        "name": "buffer.open",
+                        "arguments": { "ticket_id": b_id, "path": p, "create": create }
+                    }),
+                )
+                .await
+                .unwrap();
+            }
+            for (p, body) in [("src/foo.rs", foo_src), ("src/foo_helpers.rs", helper_src)] {
+                rt.call_in_workspace_with_session(
+                    &ws_id,
+                    "worker",
+                    Some(&worker_sid),
+                    &json!({
+                        "name": "buffer.patch",
+                        "arguments": {
+                            "ticket_id": b_id,
+                            "path": p,
+                            "mode": "replace",
+                            "replacement": body
+                        }
+                    }),
+                )
+                .await
+                .unwrap();
+            }
+        }
+    };
+
+    // 1. Moving `api2` (referenced only via ticket_refs) without a re-export fails closed.
+    reopen_buffers(
+        &rt,
+        "mod foo_helpers;\npub use foo_helpers::api;\nfn helper(x: i32) -> i32 { x + 1 }\n",
+        "pub fn api(x: i32) -> i32 { x + 1 }\npub fn api2(x: i32) -> i32 { x + 2 }\n",
+    )
+    .await;
+    let err = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&worker_sid),
+            &json!({ "name": "buffer.commit", "arguments": { "ticket_id": b_id } }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "public_contract_violation");
+    assert!(err.message.contains("api2"), "{}", err.message);
+    assert!(err.message.contains(&a_id), "{}", err.message);
+    assert_eq!(
+        std::fs::read_to_string(proj.join("src/foo.rs")).unwrap(),
+        orig
+    );
+
+    // 2. Valid re-exports plus a dangling `mod ghost_module;` fails closed.
+    reopen_buffers(
+        &rt,
+        "mod ghost_module;\nmod foo_helpers;\npub use foo_helpers::{api, api2};\nfn helper(x: i32) -> i32 { x + 1 }\n",
+        "pub fn api(x: i32) -> i32 { x + 1 }\npub fn api2(x: i32) -> i32 { x + 2 }\n",
+    )
+    .await;
+    let err = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&worker_sid),
+            &json!({ "name": "buffer.commit", "arguments": { "ticket_id": b_id } }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "dangling_module_reference");
+    assert!(err.message.contains("ghost_module"), "{}", err.message);
+    assert_eq!(
+        std::fs::read_to_string(proj.join("src/foo.rs")).unwrap(),
+        orig
+    );
+
+    // 3. Preserving both public symbols via `pub use` (and ignoring cancelled ticket D) succeeds.
+    let clean_foo =
+        "mod foo_helpers;\npub use foo_helpers::{api, api2};\nfn helper(x: i32) -> i32 { x + 1 }\n";
+    let clean_helpers =
+        "pub fn api(x: i32) -> i32 { x + 1 }\npub fn api2(x: i32) -> i32 { x + 2 }\n";
+    reopen_buffers(&rt, clean_foo, clean_helpers).await;
+    let ok = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&worker_sid),
+            &json!({ "name": "buffer.commit", "arguments": { "ticket_id": b_id } }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok["committed"], true);
+    assert_eq!(
+        std::fs::read_to_string(proj.join("src/foo.rs")).unwrap(),
+        clean_foo
+    );
+    assert_eq!(
+        std::fs::read_to_string(proj.join("src/foo_helpers.rs")).unwrap(),
+        clean_helpers
+    );
+
+    std::fs::remove_dir_all(&proj).ok();
+}

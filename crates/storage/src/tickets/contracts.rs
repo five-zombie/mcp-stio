@@ -365,6 +365,135 @@ pub fn list_contracts(
         .map_err(|e| from_db(db_err(e)))
 }
 
+/// Public symbol referenced by an active parallel ticket's contract or ref
+/// (`AUD-D40-09` / `T-D40.9`), including its origin file candidates from the owner manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveParallelContractSymbol {
+    pub owner_ticket_id: String,
+    pub symbol: String,
+    pub public_hash: Option<String>,
+    pub origin_paths: Vec<String>,
+}
+
+fn origin_paths_for_symbol(files_json: &str, symbol: &str) -> Result<Vec<String>, TicketError> {
+    let targets = parse_ticket_files_strict(files_json)?;
+    let mut specific = Vec::new();
+    let mut all = Vec::new();
+    for target in &targets {
+        if target.op == mcp_studio_core::tickets::FileOp::Delete {
+            continue;
+        }
+        all.push(target.path.clone());
+        if target.symbol.as_deref() == Some(symbol) {
+            specific.push(target.path.clone());
+        }
+    }
+    let mut paths = if specific.is_empty() { all } else { specific };
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
+}
+
+/// Collect public symbols referenced by `ticket_contracts` / `ticket_refs` of active tickets
+/// parallel to `exclude_ticket_id` in `ws` (`AUD-D40-09` / `T-D40.9`).
+pub fn active_parallel_contract_symbols(
+    conn: &Connection,
+    ws: &str,
+    exclude_ticket_id: &str,
+) -> Result<Vec<ActiveParallelContractSymbol>, TicketError> {
+    let mut merged: std::collections::BTreeMap<(String, String), ActiveParallelContractSymbol> =
+        std::collections::BTreeMap::new();
+    let mut insert = |owner_ticket_id: String,
+                      symbol: String,
+                      public_hash: Option<String>,
+                      files_json: &str|
+     -> Result<(), TicketError> {
+        let origin_paths = origin_paths_for_symbol(files_json, &symbol)?;
+        let parsed_hash = public_hash.filter(|h| !h.is_empty());
+        let key = (owner_ticket_id.clone(), symbol.clone());
+        match merged.get_mut(&key) {
+            Some(existing) => {
+                if existing.public_hash.is_none() && parsed_hash.is_some() {
+                    existing.public_hash = parsed_hash;
+                }
+                for path in origin_paths {
+                    if !existing.origin_paths.contains(&path) {
+                        existing.origin_paths.push(path);
+                    }
+                }
+                existing.origin_paths.sort();
+            }
+            None => {
+                merged.insert(
+                    key,
+                    ActiveParallelContractSymbol {
+                        owner_ticket_id,
+                        symbol,
+                        public_hash: parsed_hash,
+                        origin_paths,
+                    },
+                );
+            }
+        }
+        Ok(())
+    };
+
+    let mut contract_stmt = conn
+        .prepare(
+            "SELECT c.ticket_id, c.symbol, c.public_hash, t.files_json
+             FROM ticket_contracts c
+             JOIN tickets t
+               ON t.workspace_id = c.workspace_id AND t.id = c.ticket_id
+             WHERE c.workspace_id = ?1
+               AND c.ticket_id <> ?2
+               AND t.state NOT IN ('done','cancelled')
+             ORDER BY c.ticket_id, c.symbol",
+        )
+        .map_err(|e| from_db(db_err(e)))?;
+    let contract_rows: Vec<(String, String, String, String)> = contract_stmt
+        .query_map(params![ws, exclude_ticket_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .map_err(|e| from_db(db_err(e)))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| from_db(db_err(e)))?;
+    for (owner_ticket_id, symbol, public_hash, files_json) in contract_rows {
+        insert(owner_ticket_id, symbol, Some(public_hash), &files_json)?;
+    }
+
+    let mut ref_stmt = conn
+        .prepare(
+            "SELECT r.ref_ticket_id, r.symbol, c.public_hash, t_ref.files_json
+             FROM ticket_refs r
+             JOIN tickets t_consumer
+               ON t_consumer.workspace_id = r.workspace_id AND t_consumer.id = r.ticket_id
+             JOIN tickets t_ref
+               ON t_ref.workspace_id = r.workspace_id AND t_ref.id = r.ref_ticket_id
+             LEFT JOIN ticket_contracts c
+               ON c.workspace_id = r.workspace_id
+              AND c.ticket_id = r.ref_ticket_id
+              AND c.symbol = r.symbol
+             WHERE r.workspace_id = ?1
+               AND r.ticket_id <> ?2
+               AND t_consumer.state NOT IN ('done','cancelled')
+               AND t_ref.state NOT IN ('done','cancelled')
+             ORDER BY r.ref_ticket_id, r.symbol",
+        )
+        .map_err(|e| from_db(db_err(e)))?;
+    let ref_rows: Vec<(String, String, Option<String>, String)> = ref_stmt
+        .query_map(params![ws, exclude_ticket_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .map_err(|e| from_db(db_err(e)))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| from_db(db_err(e)))?;
+    for (owner_ticket_id, symbol, public_hash, files_json) in ref_rows {
+        insert(owner_ticket_id, symbol, public_hash, &files_json)?;
+    }
+
+    Ok(merged.into_values().collect())
+}
+
 /// CURRENT contract version for all refs owned by the ticket — used
 /// `base_versions` stale check (D24).
 pub fn current_contract_versions_for_refs(

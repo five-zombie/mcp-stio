@@ -4529,3 +4529,213 @@ fn t_d40_8_split_file_locks_foreign_lock_guard_and_priority_handoff() {
         assert!(reclaimed.priority_session_id.is_none());
     });
 }
+
+#[test]
+fn t_d40_9_emergency_refactor_sub_quota_stays_within_global_ceiling() {
+    let (_dir, db, now) = setup();
+    let owner = "sess-d40-9-owner";
+    let other = "sess-d40-9-other";
+    let refs = r#"[".knowledges/plan.md"]"#;
+
+    with_conn(&db, |c| {
+        let create_split = |c: &Connection,
+                            title: &str,
+                            sess: &str,
+                            urgency: RequestUrgency,
+                            idx: u32,
+                            ts: i64| {
+            let files = format!(
+                r#"[{{"op":"update","path":"src/split_{idx}.rs"}},{{"op":"create","path":"src/split_{idx}_helpers.rs"}}]"#
+            );
+            create_ticket_request(
+                c,
+                DEFAULT_WORKSPACE,
+                &TicketRequestInput {
+                    title,
+                    description: "",
+                    ticket_type: TicketCategory::Refactor,
+                    reason: "split",
+                    evidence: "",
+                    urgency,
+                    creator_session_id: sess,
+                    blocked_ticket_id: None,
+                    files_json: &files,
+                    knowledge_refs_json: refs,
+                },
+                ts,
+            )
+        };
+        let create_bug = |c: &Connection, idx: u32, ts: i64| {
+            let files = format!(r#"[{{"op":"update","path":"src/bug_{idx}.rs"}}]"#);
+            create_ticket_request(
+                c,
+                DEFAULT_WORKSPACE,
+                &TicketRequestInput {
+                    title: &format!("Emergency bug {idx}"),
+                    description: "",
+                    ticket_type: TicketCategory::Bugfix,
+                    reason: "hotfix",
+                    evidence: "",
+                    urgency: RequestUrgency::Emergency,
+                    creator_session_id: owner,
+                    blocked_ticket_id: None,
+                    files_json: &files,
+                    knowledge_refs_json: refs,
+                },
+                ts,
+            )
+        };
+
+        // 1. Two active emergency refactor requests per session are allowed; the 3rd is rejected
+        //    by the refactor sub-quota even though the global ceiling (5) is not reached.
+        let mut refactor_ids = Vec::new();
+        for i in 0..2u32 {
+            let t = create_split(
+                c,
+                &format!("Emergency split {i}"),
+                owner,
+                RequestUrgency::Emergency,
+                i,
+                now + i as i64,
+            )
+            .unwrap();
+            refactor_ids.push(t.id);
+        }
+        assert_eq!(
+            count_active_emergency_refactor_for_session(c, DEFAULT_WORKSPACE, owner).unwrap(),
+            MAX_ACTIVE_EMERGENCY_REFACTOR_PER_SESSION
+        );
+        let sub_err = create_split(
+            c,
+            "Emergency split 2",
+            owner,
+            RequestUrgency::Emergency,
+            2,
+            now + 3,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                sub_err,
+                TicketError::EmergencyRefactorQuotaExceeded { active: 2, max: 2 }
+            ),
+            "unexpected error: {sub_err:?}"
+        );
+
+        // 2. Normal-urgency refactor requests stay unlimited and do not consume the sub-quota.
+        let normal =
+            create_split(c, "Normal split", owner, RequestUrgency::Normal, 9, now + 4).unwrap();
+        assert_eq!(normal.state, "requested");
+        assert_eq!(
+            count_active_emergency_refactor_for_session(c, DEFAULT_WORKSPACE, owner).unwrap(),
+            2
+        );
+
+        // 3. Global emergency ceiling 5 still governs mixed types: 2 refactor + 3 bugfix = 5.
+        let mut bugfix_ids = Vec::new();
+        for i in 0..3u32 {
+            let t = create_bug(c, i, now + 5 + i as i64).unwrap();
+            bugfix_ids.push(t.id);
+        }
+        assert_eq!(
+            count_active_emergency_for_session(c, DEFAULT_WORKSPACE, owner).unwrap(),
+            5
+        );
+        let global_err = create_bug(c, 3, now + 10).unwrap_err();
+        assert!(
+            matches!(
+                global_err,
+                TicketError::EmergencyQuotaExceeded { active: 5, max: 5 }
+            ),
+            "unexpected error: {global_err:?}"
+        );
+
+        // 4. Sub-quota is per creator session.
+        for i in 0..2u32 {
+            create_split(
+                c,
+                &format!("Other session split {i}"),
+                other,
+                RequestUrgency::Emergency,
+                20 + i,
+                now + 11 + i as i64,
+            )
+            .unwrap();
+        }
+        let other_err = create_split(
+            c,
+            "Other session split 3",
+            other,
+            RequestUrgency::Emergency,
+            22,
+            now + 14,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            other_err,
+            TicketError::EmergencyRefactorQuotaExceeded { active: 2, max: 2 }
+        ));
+
+        // 5. Approving a refactor releases its active emergency slot; once global slack exists the
+        //    sub-quota is enforced again at 2.
+        approve_ticket_request(
+            c,
+            DEFAULT_WORKSPACE,
+            &refactor_ids[0],
+            false,
+            None,
+            None,
+            "user",
+            Some("lead"),
+            now + 15,
+        )
+        .unwrap();
+        assert_eq!(
+            count_active_emergency_refactor_for_session(c, DEFAULT_WORKSPACE, owner).unwrap(),
+            1
+        );
+        let replacement = create_split(
+            c,
+            "Emergency split replacement",
+            owner,
+            RequestUrgency::Emergency,
+            2,
+            now + 16,
+        )
+        .unwrap();
+        assert_eq!(replacement.state, "requested");
+        assert_eq!(
+            count_active_emergency_refactor_for_session(c, DEFAULT_WORKSPACE, owner).unwrap(),
+            2
+        );
+        approve_ticket_request(
+            c,
+            DEFAULT_WORKSPACE,
+            &bugfix_ids[0],
+            false,
+            None,
+            None,
+            "user",
+            Some("lead"),
+            now + 17,
+        )
+        .unwrap();
+        assert_eq!(
+            count_active_emergency_for_session(c, DEFAULT_WORKSPACE, owner).unwrap(),
+            4
+        );
+        let again_err = create_split(
+            c,
+            "Emergency split over limit",
+            owner,
+            RequestUrgency::Emergency,
+            4,
+            now + 18,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            again_err,
+            TicketError::EmergencyRefactorQuotaExceeded { active: 2, max: 2 }
+        ));
+    });
+}

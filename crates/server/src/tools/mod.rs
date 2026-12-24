@@ -171,6 +171,12 @@ fn fail(e: TicketError) -> ToolFailure {
                 "emergency quota exceeded: session already has {active}/{max} active emergency tickets"
             ),
         ),
+        TicketError::EmergencyRefactorQuotaExceeded { active, max } => ToolFailure::new(
+            "emergency_refactor_quota_exceeded",
+            format!(
+                "emergency refactor quota exceeded: session already has {active}/{max} active emergency refactor tickets"
+            ),
+        ),
         TicketError::RequestReviewPending { emergency_at } => ToolFailure::new(
             "request_review_pending",
             match emergency_at {

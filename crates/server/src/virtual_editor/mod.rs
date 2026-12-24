@@ -13,6 +13,7 @@
 
 mod buffer_ops;
 mod commit;
+mod contract_guard;
 mod edit_ops;
 mod helpers;
 mod refactor_guard;
@@ -44,8 +45,8 @@ pub use self::helpers::{
 };
 pub(super) use self::types::*;
 pub use self::types::{
-    AssetCopyOutcome, CommitOptions, CommittedFileEntry, PatchBufferOutput, SymbolOp,
-    TicketBufferInspection, VirtualEditorReclaimStats, VirtualSessionInfo,
+    AssetCopyOutcome, CommitOptions, CommittedFileEntry, PatchBufferOutput, RequiredPublicSymbol,
+    SymbolOp, TicketBufferInspection, VirtualEditorReclaimStats, VirtualSessionInfo,
 };
 
 pub struct VirtualEditorManager {

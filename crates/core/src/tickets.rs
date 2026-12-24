@@ -28,6 +28,10 @@ pub const MAX_CLAIM_EXTEND_COUNT: i64 = 1;
 /// Maximum active `emergency` tickets (pending escalation or escalated) per creator session (D40).
 pub const MAX_ACTIVE_EMERGENCY_PER_SESSION: u32 = 5;
 
+/// Maximum active `emergency` `refactor` tickets per creator session within the global ceiling
+/// (`AUD-D40-08` / `T-D40.9`).
+pub const MAX_ACTIVE_EMERGENCY_REFACTOR_PER_SESSION: u32 = 2;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RequestUrgency {

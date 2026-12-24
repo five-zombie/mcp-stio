@@ -1287,3 +1287,279 @@ fn helper(x: i32) -> i32 { x + 1 }
 
     std::fs::remove_dir_all(&base).ok();
 }
+
+#[test]
+fn t_d40_9_public_symbol_reexport_and_dangling_module_commit_guard() {
+    let (base, proj) = temp_workspace("d40-9-contract-guard");
+    let orig = concat!(
+        "pub fn api(x: i32) -> i32 { helper(x) }\n",
+        "fn helper(x: i32) -> i32 { x + 1 }\n",
+    );
+    std::fs::write(proj.join("src/foo.rs"), orig).unwrap();
+    let expected_hash = mcp_studio_ast_engine::public_contract_hash_in(
+        orig,
+        "api",
+        mcp_studio_ast_engine::AstLanguage::Rust,
+    )
+    .unwrap()
+    .unwrap();
+    let required = vec![RequiredPublicSymbol {
+        owner_ticket_id: "t_parallel".to_string(),
+        symbol: "api".to_string(),
+        public_hash: expected_hash,
+        origin_paths: vec!["src/foo.rs".to_string()],
+    }];
+    let opts = || CommitOptions {
+        required_public_symbols: &required,
+        ..CommitOptions::default()
+    };
+    let manifest = vec![
+        FileTarget {
+            op: FileOp::Update,
+            path: "src/foo.rs".to_string(),
+            symbol: None,
+        },
+        FileTarget {
+            op: FileOp::Create,
+            path: "src/foo_helpers.rs".to_string(),
+            symbol: None,
+        },
+    ];
+    let open_both = |mgr: &mut VirtualEditorManager, tid: &str, foo_src: &str, helper_src: &str| {
+        mgr.open_buffer(
+            "ws1",
+            &proj,
+            tid,
+            "a",
+            "src/foo.rs",
+            &manifest[..1],
+            None,
+            1_000,
+        )
+        .unwrap();
+        mgr.open_buffer(
+            "ws1",
+            &proj,
+            tid,
+            "a",
+            "src/foo_helpers.rs",
+            &manifest[1..],
+            Some(true),
+            1_000,
+        )
+        .unwrap();
+        mgr.replace_buffer("ws1", tid, None, "src/foo.rs", foo_src, None, 1_001)
+            .unwrap();
+        mgr.replace_buffer(
+            "ws1",
+            tid,
+            None,
+            "src/foo_helpers.rs",
+            helper_src,
+            None,
+            1_001,
+        )
+        .unwrap();
+    };
+    let mut mgr = VirtualEditorManager::new(base.join("journals"));
+
+    // 1. Moving `api` without keeping a public definition/re-export is rejected before disk write.
+    open_both(
+        &mut mgr,
+        "t_missing",
+        "mod foo_helpers;\nfn helper(x: i32) -> i32 { x + 1 }\n",
+        "pub fn api(x: i32) -> i32 { x + 1 }\n",
+    );
+    let err = mgr
+        .commit_ticket("ws1", &proj, "t_missing", &manifest, opts(), 1_002)
+        .unwrap_err();
+    assert!(err.starts_with("public_contract_violation:"), "{err}");
+    assert!(err.contains("api") && err.contains("t_parallel"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(proj.join("src/foo.rs")).unwrap(),
+        orig
+    );
+    assert!(!proj.join("src/foo_helpers.rs").exists());
+
+    // 2. Changing the public signature/hash is rejected.
+    open_both(
+        &mut mgr,
+        "t_hash",
+        "pub fn api(x: i64) -> i64 { x + 1 }\n",
+        "pub fn api(x: i32) -> i32 { x + 1 }\n",
+    );
+    let err = mgr
+        .commit_ticket("ws1", &proj, "t_hash", &manifest, opts(), 1_003)
+        .unwrap_err();
+    assert!(err.starts_with("public_contract_violation:"), "{err}");
+    assert!(err.contains("hash"), "{err}");
+
+    // 3. Valid `pub use` re-export keeps the contract compatible, but a dangling module
+    //    declaration in the same commit fails closed.
+    open_both(
+        &mut mgr,
+        "t_dangle",
+        "mod ghost_module;\nmod foo_helpers;\npub use foo_helpers::api;\nfn helper(x: i32) -> i32 { x + 1 }\n",
+        "pub fn api(x: i32) -> i32 { x + 1 }\n",
+    );
+    let err = mgr
+        .commit_ticket("ws1", &proj, "t_dangle", &manifest, opts(), 1_004)
+        .unwrap_err();
+    assert!(err.starts_with("dangling_module_reference:"), "{err}");
+    assert!(err.contains("ghost_module"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(proj.join("src/foo.rs")).unwrap(),
+        orig
+    );
+
+    // 4. Valid `pub use` re-export passes and persists both files.
+    let clean_foo =
+        "mod foo_helpers;\npub use foo_helpers::api;\nfn helper(x: i32) -> i32 { x + 1 }\n";
+    let clean_helpers = "pub fn api(x: i32) -> i32 { x + 1 }\n";
+    open_both(&mut mgr, "t_ok", clean_foo, clean_helpers);
+    let committed = mgr
+        .commit_ticket("ws1", &proj, "t_ok", &manifest, opts(), 1_005)
+        .unwrap();
+    assert_eq!(committed.len(), 2);
+    assert_eq!(
+        std::fs::read_to_string(proj.join("src/foo.rs")).unwrap(),
+        clean_foo
+    );
+    assert_eq!(
+        std::fs::read_to_string(proj.join("src/foo_helpers.rs")).unwrap(),
+        clean_helpers
+    );
+
+    // 5. TypeScript `export { ... } from` re-export is accepted for active parallel contracts.
+    let ts_orig = "export function widget(x: number): number { return x; }\n";
+    std::fs::write(proj.join("src/ui.ts"), ts_orig).unwrap();
+    let ts_hash = mcp_studio_ast_engine::public_contract_hash_in(
+        ts_orig,
+        "widget",
+        mcp_studio_ast_engine::AstLanguage::TypeScript,
+    )
+    .unwrap()
+    .unwrap();
+    let ts_required = vec![RequiredPublicSymbol {
+        owner_ticket_id: "t_parallel_ts".to_string(),
+        symbol: "widget".to_string(),
+        public_hash: ts_hash,
+        origin_paths: vec!["src/ui.ts".to_string()],
+    }];
+    let ts_opts = || CommitOptions {
+        required_public_symbols: &ts_required,
+        ..CommitOptions::default()
+    };
+    let ts_manifest = vec![
+        FileTarget {
+            op: FileOp::Update,
+            path: "src/ui.ts".to_string(),
+            symbol: None,
+        },
+        FileTarget {
+            op: FileOp::Create,
+            path: "src/ui_helpers.ts".to_string(),
+            symbol: None,
+        },
+    ];
+    mgr.open_buffer(
+        "ws1",
+        &proj,
+        "t_ts_missing",
+        "a",
+        "src/ui.ts",
+        &ts_manifest[..1],
+        None,
+        2_000,
+    )
+    .unwrap();
+    mgr.open_buffer(
+        "ws1",
+        &proj,
+        "t_ts_missing",
+        "a",
+        "src/ui_helpers.ts",
+        &ts_manifest[1..],
+        Some(true),
+        2_000,
+    )
+    .unwrap();
+    mgr.replace_buffer(
+        "ws1",
+        "t_ts_missing",
+        None,
+        "src/ui.ts",
+        "export const other = 1;\n",
+        None,
+        2_001,
+    )
+    .unwrap();
+    mgr.replace_buffer(
+        "ws1",
+        "t_ts_missing",
+        None,
+        "src/ui_helpers.ts",
+        ts_orig,
+        None,
+        2_001,
+    )
+    .unwrap();
+    let err = mgr
+        .commit_ticket("ws1", &proj, "t_ts_missing", &ts_manifest, ts_opts(), 2_002)
+        .unwrap_err();
+    assert!(err.starts_with("public_contract_violation:"), "{err}");
+    assert!(err.contains("widget"), "{err}");
+
+    mgr.open_buffer(
+        "ws1",
+        &proj,
+        "t_ts_ok",
+        "a",
+        "src/ui.ts",
+        &ts_manifest[..1],
+        None,
+        2_003,
+    )
+    .unwrap();
+    mgr.open_buffer(
+        "ws1",
+        &proj,
+        "t_ts_ok",
+        "a",
+        "src/ui_helpers.ts",
+        &ts_manifest[1..],
+        Some(true),
+        2_003,
+    )
+    .unwrap();
+    mgr.replace_buffer(
+        "ws1",
+        "t_ts_ok",
+        None,
+        "src/ui.ts",
+        "export { widget } from './ui_helpers';\n",
+        None,
+        2_004,
+    )
+    .unwrap();
+    mgr.replace_buffer(
+        "ws1",
+        "t_ts_ok",
+        None,
+        "src/ui_helpers.ts",
+        ts_orig,
+        None,
+        2_004,
+    )
+    .unwrap();
+    let committed = mgr
+        .commit_ticket("ws1", &proj, "t_ts_ok", &ts_manifest, ts_opts(), 2_005)
+        .unwrap();
+    assert_eq!(committed.len(), 2);
+    assert_eq!(
+        std::fs::read_to_string(proj.join("src/ui.ts")).unwrap(),
+        "export { widget } from './ui_helpers';\n"
+    );
+
+    std::fs::remove_dir_all(&base).ok();
+}

@@ -20,10 +20,11 @@ use mcp_studio_core::ticket_refactor::{
 };
 use mcp_studio_core::tickets::{
     Actor, CLAIM_HOLD_GRACE_MS, CurrentContract, EMERGENCY_REVIEW_WINDOW_MS, FileTarget,
-    MAX_ACTIVE_EMERGENCY_PER_SESSION, MAX_CLAIM_EXTEND_COUNT, MAX_CLAIM_EXTEND_MS,
-    MAX_VIRTUAL_SESSION_TTL_MS, MutationEvent, NoteCategory, NoticeKind, PropagationAction,
-    ReadRow, RefRow, RequestUrgency, TicketCategory, TicketState, can_transition,
-    is_paused_for_blocker, paused_for_blocker_reason, plan_propagation, stale_refs,
+    MAX_ACTIVE_EMERGENCY_PER_SESSION, MAX_ACTIVE_EMERGENCY_REFACTOR_PER_SESSION,
+    MAX_CLAIM_EXTEND_COUNT, MAX_CLAIM_EXTEND_MS, MAX_VIRTUAL_SESSION_TTL_MS, MutationEvent,
+    NoteCategory, NoticeKind, PropagationAction, ReadRow, RefRow, RequestUrgency, TicketCategory,
+    TicketState, can_transition, is_paused_for_blocker, paused_for_blocker_reason,
+    plan_propagation, stale_refs,
 };
 
 mod contracts;
@@ -203,6 +204,10 @@ pub enum TicketError {
         active: u32,
         max: u32,
     },
+    EmergencyRefactorQuotaExceeded {
+        active: u32,
+        max: u32,
+    },
     RequestReviewPending {
         emergency_at: Option<i64>,
     },
@@ -247,6 +252,10 @@ impl std::fmt::Display for TicketError {
             TicketError::EmergencyQuotaExceeded { active, max } => write!(
                 f,
                 "emergency quota exceeded: session already has {active}/{max} active emergency tickets"
+            ),
+            TicketError::EmergencyRefactorQuotaExceeded { active, max } => write!(
+                f,
+                "emergency refactor quota exceeded: session already has {active}/{max} active emergency refactor tickets"
             ),
             TicketError::RequestReviewPending { emergency_at } => match emergency_at {
                 Some(ts) => write!(

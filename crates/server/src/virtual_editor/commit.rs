@@ -186,6 +186,27 @@ impl VirtualEditorManager {
             prevalidated.push((path.clone(), sess, committed_since_base, stitched));
         }
 
+        // AUD-D40-09 / FR-18.10 #9: public symbols referenced by active parallel tickets'
+        // contracts/refs must stay compatible (origin file or valid re-export), and the staged
+        // commit must leave no dangling Rust module/import references.
+        if let Err(e) = super::contract_guard::verify_required_public_symbols(
+            project_dir,
+            &prevalidated,
+            &whole_file_deletes,
+            options.required_public_symbols,
+        ) {
+            purge_failed_commit_state(ws, ticket_id, &ticket_paths, now_ms);
+            return Err(format!("public_contract_violation: {e}"));
+        }
+        if let Err(e) = super::contract_guard::verify_dangling_module_refs(
+            project_dir,
+            &prevalidated,
+            &whole_file_deletes,
+        ) {
+            purge_failed_commit_state(ws, ticket_id, &ticket_paths, now_ms);
+            return Err(format!("dangling_module_reference: {e}"));
+        }
+
         // AUD-D40-03 (Option A strict): auto-escalated `refactor` splits without Lead approval
         // must commit atomically with all manifest update+create files, move at least one symbol
         // from a source `update` file into a new `create` file (removing the source definition),

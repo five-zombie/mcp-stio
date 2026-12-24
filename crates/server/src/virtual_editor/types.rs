@@ -84,6 +84,16 @@ pub enum SymbolOp {
     },
 }
 
+/// Public contract symbol referenced by an active parallel ticket that must remain available
+/// at commit time (`AUD-D40-09` / `T-D40.9`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequiredPublicSymbol {
+    pub owner_ticket_id: String,
+    pub symbol: String,
+    pub public_hash: String,
+    pub origin_paths: Vec<String>,
+}
+
 /// Execution flags for [`VirtualEditorManager::commit_ticket`] (`I2-B.2`, `T-SH.15`).
 #[derive(Default)]
 pub struct CommitOptions<'a> {
@@ -93,6 +103,7 @@ pub struct CommitOptions<'a> {
     pub skip_syntax_preflight: bool,
     pub strict_behavior_preserving_refactor: bool,
     pub diagnostic_resolver: Option<&'a CompositeSymbolSource>,
+    pub required_public_symbols: &'a [RequiredPublicSymbol],
 }
 
 /// Summary of memory reclaimed during a [`VirtualEditorManager::reclaim`] pass (`D48`).
