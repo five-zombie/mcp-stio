@@ -114,10 +114,26 @@ pub fn create_ticket_request(
     conn.execute_batch("BEGIN IMMEDIATE;")
         .map_err(|e| from_db(db_err(e)))?;
     let result = (|| {
-        // 1. Deduplication check against active bugfix/refactor tickets targeting the same (path, symbol).
+        // 1. AUD-D40-05: lock refactor split depth to 1 (forbid nested splits) before overlap checks.
+        if input.ticket_type == TicketCategory::Refactor
+            && let Some(btid) = input.blocked_ticket_id
+        {
+            let bt = get_ticket(conn, ws, btid)?.ok_or_else(|| {
+                TicketError::InvalidRequest(format!(
+                    "blocked_ticket_id '{btid}' not found in workspace"
+                ))
+            })?;
+            if bt.ticket_type.as_deref() == Some("refactor") || bt.blocked_ticket_id.is_some() {
+                return Err(TicketError::InvalidRequest(format!(
+                    "nested refactor split is forbidden: blocked_ticket_id '{btid}' is already a refactor or child split ticket"
+                )));
+            }
+        }
+
+        // 2. Deduplication check against active bugfix/refactor tickets targeting the same (path, symbol).
         ensure_no_overlapping_active_bugfix(conn, ws, None, &req_targets)?;
 
-        // 2. Per-session quota for `emergency` urgency (5x max; `normal` is unlimited).
+        // 3. Per-session quota for `emergency` urgency (5x max; `normal` is unlimited).
         let emergency_at = if input.urgency == RequestUrgency::Emergency {
             let active = count_active_emergency_for_session(conn, ws, input.creator_session_id)?;
             if active >= MAX_ACTIVE_EMERGENCY_PER_SESSION {

@@ -3575,3 +3575,137 @@ fn t_d40_4_refactor_request_topology_escalation_guard_and_lead_approval_check() 
         );
     });
 }
+
+#[test]
+fn t_d40_6_forbids_nested_refactor_split() {
+    let (_dir, db, now) = setup();
+    let sess = "sess-d40-6";
+
+    with_conn(&db, |c| {
+        let feat = create_ticket_with_manifest(
+            c,
+            DEFAULT_WORKSPACE,
+            "Top-level feature",
+            "",
+            Some(TicketCategory::Feature),
+            r#"[{"op":"update","path":"src/main_feat.rs"}]"#,
+            r#"[".knowledges/plan.md"]"#,
+            None,
+            now,
+        )
+        .unwrap();
+
+        let ref_parent = create_ticket_request(
+            c,
+            DEFAULT_WORKSPACE,
+            &TicketRequestInput {
+                title: "Depth-1 refactor",
+                description: "",
+                ticket_type: TicketCategory::Refactor,
+                reason: "split oversized file",
+                evidence: "",
+                urgency: RequestUrgency::Normal,
+                creator_session_id: sess,
+                blocked_ticket_id: Some(&feat.id),
+                files_json: r#"[{"op":"update","path":"src/main_feat.rs"},{"op":"create","path":"src/main_feat_sub.rs"}]"#,
+                knowledge_refs_json: r#"[".knowledges/plan.md"]"#,
+            },
+            now + 1,
+        )
+        .unwrap();
+
+        let bug_child = create_ticket_request(
+            c,
+            DEFAULT_WORKSPACE,
+            &TicketRequestInput {
+                title: "Child bugfix",
+                description: "",
+                ticket_type: TicketCategory::Bugfix,
+                reason: "edge bug",
+                evidence: "",
+                urgency: RequestUrgency::Normal,
+                creator_session_id: sess,
+                blocked_ticket_id: Some(&feat.id),
+                files_json: r#"[{"op":"update","path":"src/other_bug.rs"}]"#,
+                knowledge_refs_json: r#"[".knowledges/plan.md"]"#,
+            },
+            now + 2,
+        )
+        .unwrap();
+
+        let ref_standalone = create_ticket_with_manifest(
+            c,
+            DEFAULT_WORKSPACE,
+            "Standalone refactor",
+            "",
+            Some(TicketCategory::Refactor),
+            r#"[{"op":"update","path":"src/legacy.rs"}]"#,
+            r#"[".knowledges/plan.md"]"#,
+            None,
+            now + 3,
+        )
+        .unwrap();
+
+        // Missing blocked_ticket_id is rejected explicitly.
+        let missing_err = create_ticket_request(
+            c,
+            DEFAULT_WORKSPACE,
+            &TicketRequestInput {
+                title: "Missing parent",
+                description: "",
+                ticket_type: TicketCategory::Refactor,
+                reason: "split",
+                evidence: "",
+                urgency: RequestUrgency::Normal,
+                creator_session_id: sess,
+                blocked_ticket_id: Some("t_missing"),
+                files_json: r#"[{"op":"update","path":"src/a.rs"},{"op":"create","path":"src/a_sub.rs"}]"#,
+                knowledge_refs_json: r#"[".knowledges/plan.md"]"#,
+            },
+            now + 4,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(missing_err, TicketError::InvalidRequest(ref m) if m.contains("not found"))
+        );
+
+        // Nested refactor on another refactor (with or without blocked_ticket_id) or on a child ticket is forbidden.
+        for (parent_id, target_json) in [
+            (
+                ref_parent.id.as_str(),
+                r#"[{"op":"update","path":"src/main_feat_sub.rs"},{"op":"create","path":"src/main_feat_sub2.rs"}]"#,
+            ),
+            (
+                ref_standalone.id.as_str(),
+                r#"[{"op":"update","path":"src/legacy.rs"},{"op":"create","path":"src/legacy_sub.rs"}]"#,
+            ),
+            (
+                bug_child.id.as_str(),
+                r#"[{"op":"update","path":"src/other_bug.rs"},{"op":"create","path":"src/other_bug_sub.rs"}]"#,
+            ),
+        ] {
+            let err = create_ticket_request(
+                c,
+                DEFAULT_WORKSPACE,
+                &TicketRequestInput {
+                    title: "Nested split",
+                    description: "",
+                    ticket_type: TicketCategory::Refactor,
+                    reason: "split again",
+                    evidence: "",
+                    urgency: RequestUrgency::Emergency,
+                    creator_session_id: sess,
+                    blocked_ticket_id: Some(parent_id),
+                    files_json: target_json,
+                    knowledge_refs_json: r#"[".knowledges/plan.md"]"#,
+                },
+                now + 5,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, TicketError::InvalidRequest(ref m) if m.contains("nested refactor split is forbidden")),
+                "expected nested refactor rejection for parent {parent_id}, got {err:?}"
+            );
+        }
+    });
+}
