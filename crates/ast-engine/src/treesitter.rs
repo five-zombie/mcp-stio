@@ -81,7 +81,7 @@ fn ts_language(lang: AstLanguage) -> Language {
     }
 }
 
-fn parse_in(source: &str, lang: AstLanguage) -> Result<Tree, AstError> {
+pub(crate) fn parse_in(source: &str, lang: AstLanguage) -> Result<Tree, AstError> {
     let mut parser = Parser::new();
     parser
         .set_language(&ts_language(lang))
@@ -89,11 +89,11 @@ fn parse_in(source: &str, lang: AstLanguage) -> Result<Tree, AstError> {
     parser.parse(source, None).ok_or(AstError::ParseFailed)
 }
 
-fn node_text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
+pub(crate) fn node_text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
     source.get(node.byte_range()).unwrap_or("")
 }
 
-fn range_of(node: Node<'_>) -> Range {
+pub(crate) fn range_of(node: Node<'_>) -> Range {
     let start = node.start_position();
     let end = node.end_position();
     Range {
@@ -110,7 +110,7 @@ fn range_of(node: Node<'_>) -> Range {
     }
 }
 
-fn rust_has_visibility(node: Node<'_>) -> bool {
+pub(crate) fn rust_has_visibility(node: Node<'_>) -> bool {
     let mut cursor = node.walk();
     node.children(&mut cursor)
         .any(|c| c.kind() == "visibility_modifier")
@@ -174,7 +174,7 @@ fn collect_rust_symbols(root: Node<'_>, source: &str) -> Vec<Symbol> {
 
 // ------------------------------------------------ TypeScript / TSX / JavaScript
 
-fn ts_member_is_private(node: Node<'_>, source: &str) -> bool {
+pub(crate) fn ts_member_is_private(node: Node<'_>, source: &str) -> bool {
     let name = node_text_opt(node, source, "name").unwrap_or_default();
     if name.starts_with('#') {
         return true;
@@ -388,11 +388,11 @@ fn collect_py_symbols(root: Node<'_>, source: &str) -> Vec<Symbol> {
 
 // -------------------------------------------------------------------------- Go
 
-fn go_is_exported(name: &str) -> bool {
+pub(crate) fn go_is_exported(name: &str) -> bool {
     name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
 }
 
-fn go_receiver_type(method_node: Node<'_>, source: &str) -> Option<String> {
+pub(crate) fn go_receiver_type(method_node: Node<'_>, source: &str) -> Option<String> {
     let recv = method_node.child_by_field_name("receiver")?;
     let mut cursor = recv.walk();
     for param in recv.named_children(&mut cursor) {
@@ -1015,7 +1015,7 @@ fn item_is_public_in(node: Node<'_>, source: &str, lang: AstLanguage) -> bool {
     }
 }
 
-fn node_text_opt(node: Node<'_>, source: &str, field: &str) -> Option<String> {
+pub(crate) fn node_text_opt(node: Node<'_>, source: &str, field: &str) -> Option<String> {
     node.child_by_field_name(field)
         .map(|n| node_text(n, source).to_string())
 }

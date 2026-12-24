@@ -9,6 +9,7 @@ pub mod contract;
 pub mod knlview;
 pub mod lsp;
 pub mod source;
+pub mod srp;
 pub mod symbol;
 pub mod treesitter;
 
@@ -26,6 +27,11 @@ pub use lsp::{
     parse_tcp_endpoint, reap_lsp_sessions,
 };
 pub use source::SymbolSource;
+pub use srp::{
+    DEFAULT_MIN_MEANINGFUL_TOKENS, DEFAULT_MIN_STATEMENT_COUNT, DEFAULT_SHINGLE_NGRAM_SIZE,
+    FileSrpProfile, SrpAnalyzeOptions, SymbolSrpProfile, analyze_file_srp, analyze_file_srp_in,
+    analyze_tree_srp, analyze_tree_srp_with_options, is_test_file_path, shingle_similarity,
+};
 pub use symbol::{
     AstError, AstLanguage, ContractHash, CrossFileReference, FileLocation, Position, Range,
     Reference, Symbol, SymbolKind, SyntaxError, TextSpan, WorkspaceSymbolHit,
