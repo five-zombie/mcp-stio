@@ -10016,3 +10016,137 @@ async fn t_d40_9_buffer_commit_enforces_active_parallel_contracts_and_refs() {
 
     std::fs::remove_dir_all(&proj).ok();
 }
+
+#[tokio::test]
+async fn t_d40_8_mcp_ticket_request_downgrades_emergency_on_foreign_lock() {
+    let rt = runtime();
+    let proj = std::env::temp_dir().join(format!(
+        "mcp-d40-8-downgrade-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&proj);
+    std::fs::create_dir_all(proj.join(".knowledges")).unwrap();
+    std::fs::create_dir_all(proj.join("src")).unwrap();
+    std::fs::write(proj.join(".knowledges/plan.md"), "# Plan\n").unwrap();
+    std::fs::write(proj.join("src/target.rs"), "pub fn run() {}\n").unwrap();
+    seed_test_project_profile(&proj);
+
+    let ts_now = now_ms();
+    let ws_id = {
+        let db = mcp_studio_core::lock(&rt.db);
+        let ws = mcp_studio_storage::workspaces::create(
+            db.conn(),
+            &mcp_studio_storage::workspaces::NewWorkspace {
+                slug: format!("ws-d40-8-dg-{}", std::process::id()),
+                title: "D40-8 Downgrade WS".into(),
+                description: String::new(),
+                project_dir: proj.to_string_lossy().into_owned(),
+                host: "127.0.0.1".into(),
+                preferred_port: None,
+                mcp_name: "mcp-d40-8".into(),
+                mcp_version: "0.1.0".into(),
+                mcp_instructions: String::new(),
+                auth_mode: "none".into(),
+                auto_start: false,
+                symbol_source: "treesitter".into(),
+                ignored_paths_json: "[]".into(),
+            },
+            ts_now,
+        )
+        .unwrap();
+        mcp_studio_storage::profile::set_workspace_profiling_skipped(
+            db.conn(),
+            &ws.id,
+            true,
+            ts_now,
+        )
+        .unwrap();
+        mcp_studio_storage::profile::set_user_profile_skipped(db.conn(), true, ts_now).unwrap();
+        ws.id
+    };
+
+    let holder_sid = "sess-d40-8-holder";
+    let requester_sid = "sess-d40-8-requester";
+    let holder_ticket_id = {
+        let db = mcp_studio_core::lock(&rt.db);
+        let conn = db.conn();
+        for (sid, name) in [(holder_sid, "holder"), (requester_sid, "requester")] {
+            mcp_studio_storage::mcp_sessions::upsert_session(
+                conn,
+                &ws_id,
+                sid,
+                mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID,
+                Some(name),
+                "2025-06-18",
+                3_600_000,
+                ts_now,
+            )
+            .unwrap();
+        }
+        let holder = mcp_studio_storage::tickets::create_ticket_with_manifest(
+            conn,
+            &ws_id,
+            "Holder task",
+            "",
+            Some(mcp_studio_core::tickets::TicketCategory::Feature),
+            r#"[{"op":"update","path":"src/target.rs"}]"#,
+            r#"[".knowledges/plan.md"]"#,
+            None,
+            ts_now,
+        )
+        .unwrap();
+        mcp_studio_storage::tickets::try_claim_with_session(
+            conn,
+            &ws_id,
+            &holder.id,
+            "holder",
+            Some(holder_sid),
+            ts_now + 1,
+            3_600_000,
+        )
+        .unwrap()
+        .unwrap();
+        holder.id
+    };
+
+    let resp = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "requester",
+            Some(requester_sid),
+            &json!({
+                "name": "ticket.request",
+                "arguments": {
+                    "title": "Split target",
+                    "ticket_type": "refactor",
+                    "urgency": "emergency",
+                    "reason": "extract helper module",
+                    "knowledge_refs": [".knowledges/plan.md"],
+                    "files": [
+                        { "op": "update", "path": "src/target.rs" },
+                        { "op": "create", "path": "src/target_helpers.rs" }
+                    ]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp["urgency"], "normal");
+    assert_eq!(resp["requested_urgency"], "emergency");
+    assert_eq!(resp["downgraded_from_urgency"], "emergency");
+    assert!(resp["emergency_at"].is_null());
+    assert!(resp["review_window_ms"].is_null());
+    assert!(
+        resp["downgrade_reason"]
+            .as_str()
+            .unwrap()
+            .contains(&holder_ticket_id),
+        "{resp}"
+    );
+
+    std::fs::remove_dir_all(&proj).ok();
+}

@@ -319,6 +319,32 @@ impl ToolRuntime {
         )
         .map_err(fail)?;
 
+        let effective_emergency = t.request_urgency == domain::RequestUrgency::Emergency.as_str();
+        let downgraded = urgency == domain::RequestUrgency::Emergency && !effective_emergency;
+        let downgrade_reason = if downgraded {
+            match conn.query_row(
+                "SELECT json_extract(metadata_json, '$.reason')
+                 FROM audit_log
+                 WHERE workspace_id = ?1 AND target_id = ?2
+                   AND action = 'ticket.emergency_downgraded_foreign_lock'
+                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                rusqlite::params![workspace_id, t.id],
+                |r| r.get::<_, Option<String>>(0),
+            ) {
+                Ok(reason) => reason,
+                Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                Err(e) => {
+                    self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                    return Err(ToolFailure::new(
+                        "db_error",
+                        format!("failed to read downgrade audit: {e}"),
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+
         let mut resp = json!({
             "ticket_id": t.id,
             "ticket_type": t.ticket_type,
@@ -329,10 +355,20 @@ impl ToolRuntime {
             "created_by_session_id": t.created_by_session_id,
             "blocked_ticket_id": t.blocked_ticket_id,
             "emergency_at": t.emergency_at,
-            "review_window_ms": if urgency == domain::RequestUrgency::Emergency { Some(domain::EMERGENCY_REVIEW_WINDOW_MS) } else { None },
+            "review_window_ms": if effective_emergency { Some(domain::EMERGENCY_REVIEW_WINDOW_MS) } else { None },
             "files": targets,
             "knowledge_refs": normalized_refs,
         });
+        if downgraded && let Some(obj) = resp.as_object_mut() {
+            obj.insert("requested_urgency".to_string(), json!(urgency.as_str()));
+            obj.insert(
+                "downgraded_from_urgency".to_string(),
+                json!(urgency.as_str()),
+            );
+            if let Some(reason) = downgrade_reason {
+                obj.insert("downgrade_reason".to_string(), json!(reason));
+            }
+        }
         if let (Some(additions), Some(obj)) =
             (planned_blocked_scope_additions, resp.as_object_mut())
         {

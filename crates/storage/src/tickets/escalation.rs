@@ -70,15 +70,16 @@ fn foreign_lock_violation(
         Ok(targets) => targets,
         Err(e) => return Ok(Some(e.to_string())),
     };
-    Ok(find_foreign_target_lock(conn, &req.ws, &targets, req.creator_sid.as_deref())?
-        .map(|lock| {
-            format!(
-                "target '{}' is locked by ticket '{}' owned by session '{}'; waiting for that session to release it",
-                lock.path,
-                lock.holder_ticket_id,
-                lock.holder_session_id.as_deref().unwrap_or("unknown")
-            )
-        }))
+    Ok(
+        find_foreign_target_lock(conn, &req.ws, &targets, req.creator_sid.as_deref())?.map(
+            |lock| {
+                format!(
+                    "{}; waiting for that session to release it",
+                    lock.format_reason()
+                )
+            },
+        ),
+    )
 }
 
 fn block_refactor_auto_escalation(

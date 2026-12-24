@@ -4118,6 +4118,22 @@ fn t_d40_8_split_file_locks_foreign_lock_guard_and_priority_handoff() {
         assert!(
             matches!(err_approve, TicketError::InvalidRequest(ref m) if m.contains("file-level lock"))
         );
+        let err_corrupt = approve_ticket_request(
+            c,
+            DEFAULT_WORKSPACE,
+            &split.id,
+            false,
+            Some("{not-valid-json"),
+            None,
+            "user",
+            Some("lead"),
+            now + 2,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_corrupt, TicketError::Db(DbError::Sql(ref m)) if m.contains("corrupt files_json")),
+            "unexpected error: {err_corrupt:?}"
+        );
         assert_eq!(
             get_ticket(c, DEFAULT_WORKSPACE, &split.id)
                 .unwrap()
@@ -4189,7 +4205,8 @@ fn t_d40_8_split_file_locks_foreign_lock_guard_and_priority_handoff() {
             "claimed"
         );
 
-        // 3. Auto-escalation is blocked while another session holds a lock on a split target ...
+        // 3a. Submitting an emergency refactor split while another session ALREADY holds a lock
+        //     force-downgrades urgency to `normal` without consuming the emergency quota.
         let holder = create_ticket_with_manifest(
             c,
             DEFAULT_WORKSPACE,
@@ -4213,7 +4230,7 @@ fn t_d40_8_split_file_locks_foreign_lock_guard_and_priority_handoff() {
         )
         .unwrap()
         .unwrap();
-        let emg = create_ticket_request(
+        let downgraded = create_ticket_request(
             c,
             DEFAULT_WORKSPACE,
             &TicketRequestInput {
@@ -4231,8 +4248,80 @@ fn t_d40_8_split_file_locks_foreign_lock_guard_and_priority_handoff() {
             now + 12,
         )
         .unwrap();
+        assert_eq!(downgraded.request_urgency, "normal");
+        assert_eq!(downgraded.emergency_at, None);
+        assert_eq!(
+            count_active_emergency_for_session(c, DEFAULT_WORKSPACE, owner).unwrap(),
+            0
+        );
+        assert_eq!(
+            count_active_emergency_refactor_for_session(c, DEFAULT_WORKSPACE, owner).unwrap(),
+            0
+        );
+        let downgrade_meta: String = c
+            .query_row(
+                "SELECT metadata_json FROM audit_log
+                 WHERE workspace_id = ?1 AND target_id = ?2 AND action = 'ticket.emergency_downgraded_foreign_lock'",
+                params![DEFAULT_WORKSPACE, downgraded.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let d_meta: serde_json::Value = serde_json::from_str(&downgrade_meta).unwrap();
+        assert!(
+            d_meta["reason"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("locked by ticket '{}'", holder.id)),
+            "unexpected downgrade reason: {d_meta}"
+        );
+
+        // 3b. If another session grabs a lock AFTER request submission during the review window,
+        //     auto-escalation is still blocked as defense-in-depth.
+        let emg = create_ticket_request(
+            c,
+            DEFAULT_WORKSPACE,
+            &TicketRequestInput {
+                title: "Emergency split baz",
+                description: "",
+                ticket_type: TicketCategory::Refactor,
+                reason: "split",
+                evidence: "",
+                urgency: RequestUrgency::Emergency,
+                creator_session_id: owner,
+                blocked_ticket_id: None,
+                files_json: r#"[{"op":"update","path":"src/baz.rs"},{"op":"create","path":"src/baz_helpers.rs"}]"#,
+                knowledge_refs_json: refs,
+            },
+            now + 13,
+        )
+        .unwrap();
+        assert_eq!(emg.request_urgency, "emergency");
+        assert!(emg.emergency_at.is_some());
+        let holder_baz = create_ticket_with_manifest(
+            c,
+            DEFAULT_WORKSPACE,
+            "Other session grabs baz",
+            "",
+            Some(TicketCategory::Feature),
+            r#"[{"op":"update","path":"src/baz.rs"}]"#,
+            refs,
+            None,
+            now + 14,
+        )
+        .unwrap();
+        try_claim_with_session(
+            c,
+            DEFAULT_WORKSPACE,
+            &holder_baz.id,
+            "agent-2",
+            Some(other),
+            now + 15,
+            60_000,
+        )
+        .unwrap()
+        .unwrap();
         let escalated =
-            escalate_due_emergency_requests(c, now + 12 + EMERGENCY_REVIEW_WINDOW_MS).unwrap();
+            escalate_due_emergency_requests(c, now + 13 + EMERGENCY_REVIEW_WINDOW_MS).unwrap();
         assert!(escalated.is_empty());
         let emg_after = get_ticket(c, DEFAULT_WORKSPACE, &emg.id).unwrap().unwrap();
         assert_eq!(emg_after.state, "requested");
@@ -4250,9 +4339,29 @@ fn t_d40_8_split_file_locks_foreign_lock_guard_and_priority_handoff() {
             meta["reason"]
                 .as_str()
                 .unwrap()
-                .contains(&format!("locked by ticket '{}'", holder.id)),
+                .contains(&format!("locked by ticket '{}'", holder_baz.id)),
             "unexpected reason: {meta}"
         );
+        for (idx, next) in [
+            TicketState::InProgress,
+            TicketState::Review,
+            TicketState::Done,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            transition(
+                c,
+                DEFAULT_WORKSPACE,
+                &holder_baz.id,
+                next,
+                Actor::Agent,
+                Some("agent-2"),
+                "step",
+                now + 16 + idx as i64,
+            )
+            .unwrap();
+        }
 
         // ... but locks held by the requester's own session are not foreign (D40 self-pause handles them).
         for (idx, next) in [

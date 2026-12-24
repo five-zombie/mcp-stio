@@ -1,6 +1,7 @@
 //! Worker bugfix/refactor requests, Lead approval/rejection, ownership release, and
 //! emergency escalation (`F22`, `D40`, `FR-18.10`).
 
+use super::refactor_split::find_foreign_target_lock;
 use super::*;
 
 /// Parameters for creating a worker `bugfix` or `refactor` request (`ticket.request`, D40, FR-18.10).
@@ -110,8 +111,9 @@ fn ensure_no_overlapping_active_bugfix(
 /// Create a worker `bugfix` or `refactor` request (`state = 'requested'`, D40, FR-18.10).
 /// - Deduplicates against any active `bugfix` or `refactor` ticket targeting the same `(path, symbol)`.
 /// - Enforces sibling/submodule topology and forbids `delete` for `emergency` `refactor` requests.
-/// - Enforces max 5 active `emergency` tickets per `created_by_session_id`; `normal` is unlimited.
-/// - Sets `emergency_at = now + 180_000` (3 minutes) for `urgency = emergency`, else `NULL`.
+/// - Downgrades `emergency` refactor requests to `normal` when another session holds a lock on a target (`AUD-D40-07`).
+/// - Enforces max 5 active `emergency` tickets per `created_by_session_id` (and max 2 emergency `refactor`); `normal` is unlimited.
+/// - Sets `emergency_at = now + 180_000` (3 minutes) for effective `urgency = emergency`, else `NULL`.
 pub fn create_ticket_request(
     conn: &Connection,
     ws: &str,
@@ -159,9 +161,25 @@ pub fn create_ticket_request(
         // 2. Deduplication check against active bugfix/refactor tickets targeting the same (path, symbol).
         ensure_no_overlapping_active_bugfix(conn, ws, None, &req_targets)?;
 
-        // 3. Per-session quota for `emergency` urgency (5x max; `normal` is unlimited),
+        // 3. AUD-D40-07 / FR-18.10 #7: if another session already holds a lock on any refactor
+        // split target, force-downgrade `emergency` to `normal` before checking emergency quotas.
+        let mut effective_urgency = input.urgency;
+        let mut downgrade_reason: Option<String> = None;
+        if input.ticket_type == TicketCategory::Refactor
+            && input.urgency == RequestUrgency::Emergency
+            && let Some(lock) =
+                find_foreign_target_lock(conn, ws, &req_targets, Some(input.creator_session_id))?
+        {
+            effective_urgency = RequestUrgency::Normal;
+            downgrade_reason = Some(format!(
+                "{}; downgraded urgency from emergency to normal",
+                lock.format_reason()
+            ));
+        }
+
+        // 4. Per-session quota for effective `emergency` urgency (5x max; `normal` is unlimited),
         // plus the stricter sub-quota of 2 active emergency `refactor` tickets (`T-D40.9`).
-        let emergency_at = if input.urgency == RequestUrgency::Emergency {
+        let emergency_at = if effective_urgency == RequestUrgency::Emergency {
             let active = count_active_emergency_for_session(conn, ws, input.creator_session_id)?;
             if active >= MAX_ACTIVE_EMERGENCY_PER_SESSION {
                 return Err(TicketError::EmergencyQuotaExceeded {
@@ -208,7 +226,7 @@ pub fn create_ticket_request(
                 input.description,
                 ticket_type_str,
                 input.creator_session_id,
-                input.urgency.as_str(),
+                effective_urgency.as_str(),
                 input.reason,
                 input.evidence,
                 input.blocked_ticket_id,
@@ -220,6 +238,22 @@ pub fn create_ticket_request(
         )
         .map_err(|e| from_db(db_err(e)))?;
 
+        let notice_msg = match downgrade_reason {
+            Some(ref reason) => format!(
+                "{ticket_type_str} request '{}' (urgency={}, {reason}) submitted by session {}: {}",
+                input.title,
+                effective_urgency.as_str(),
+                input.creator_session_id,
+                input.reason
+            ),
+            None => format!(
+                "{ticket_type_str} request '{}' (urgency={}) submitted by session {}: {}",
+                input.title,
+                effective_urgency.as_str(),
+                input.creator_session_id,
+                input.reason
+            ),
+        };
         insert_notice(
             conn,
             ws,
@@ -227,13 +261,7 @@ pub fn create_ticket_request(
             input.creator_session_id,
             "",
             NoticeKind::TicketRequested.as_str(),
-            &format!(
-                "{ticket_type_str} request '{}' (urgency={}) submitted by session {}: {}",
-                input.title,
-                input.urgency.as_str(),
-                input.creator_session_id,
-                input.reason
-            ),
+            &notice_msg,
             now,
         )?;
 
@@ -248,7 +276,9 @@ pub fn create_ticket_request(
             &serde_json::json!({
                 "title": input.title,
                 "ticket_type": ticket_type_str,
-                "urgency": input.urgency.as_str(),
+                "urgency": effective_urgency.as_str(),
+                "requested_urgency": input.urgency.as_str(),
+                "downgrade_reason": downgrade_reason,
                 "reason": input.reason,
                 "blocked_ticket_id": input.blocked_ticket_id,
                 "emergency_at": emergency_at,
@@ -256,6 +286,25 @@ pub fn create_ticket_request(
             .to_string(),
             now,
         )?;
+        if let Some(ref reason) = downgrade_reason {
+            audit(
+                conn,
+                "system",
+                None,
+                "ticket.emergency_downgraded_foreign_lock",
+                Some(ws),
+                Some("ticket"),
+                Some(&id),
+                &serde_json::json!({
+                    "created_by_session_id": input.creator_session_id,
+                    "requested_urgency": input.urgency.as_str(),
+                    "effective_urgency": effective_urgency.as_str(),
+                    "reason": reason,
+                })
+                .to_string(),
+                now,
+            )?;
+        }
         get_ticket(conn, ws, &id)?.ok_or(TicketError::NotFound)
     })();
     commit_or_rollback(conn, result)
@@ -402,7 +451,7 @@ pub fn approve_ticket_request(
             release_ticket_locks(conn, ws, ticket_id)?;
         }
         let next_files = updated_files_json.unwrap_or(&t.files_json);
-        let effective_targets = parse_ticket_files(next_files);
+        let effective_targets = parse_ticket_files_strict(next_files)?;
         if t.ticket_type.as_deref() == Some("refactor") {
             // AUD-D40-07: Lead-revised split manifests must keep file-level locks on source files.
             validate_split_source_file_locks(&effective_targets)

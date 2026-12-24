@@ -14,6 +14,17 @@ pub(super) struct ForeignTargetLock {
     pub path: String,
 }
 
+impl ForeignTargetLock {
+    pub(super) fn format_reason(&self) -> String {
+        format!(
+            "target '{}' is locked by ticket '{}' owned by session '{}'",
+            self.path,
+            self.holder_ticket_id,
+            self.holder_session_id.as_deref().unwrap_or("unknown")
+        )
+    }
+}
+
 /// Locate the first lock on any of `targets` held by a ticket that is not owned by `owner_sid`
 /// (`AUD-D40-07`). Locks held by the requester's own tickets are not foreign: the D40
 /// anti-self-locking pause releases them when the split is claimed.
