@@ -18,9 +18,20 @@ Transport: **HTTP/streamable and HTTP+SSE** (`stdio` is not supported).
 
 ---
 
-## When to Use MCP Studio vs. a Solo Agent
+## Who MCP Studio Is Built For
 
-MCP Studio is built for **structured, specification-driven execution**. It expects a clear PRD, documented architecture, and a well-decomposed plan (`plan.create` → `plan.validate` → `plan.promote`) before code is written. When requirements and file/symbol boundaries are well-defined up front, multiple agents can execute in parallel with high precision and zero edit collisions.
+MCP Studio is designed for **software engineers who use specification-driven, multi-agent execution**. It expects a clear PRD, documented architecture, and a well-decomposed plan (`plan.create` → `plan.validate` → `plan.promote`) before code is written. It also assumes that the operator can:
+
+- **Write and refine a PRD** — define the problem, scope, constraints, and acceptance criteria clearly enough to guide implementation.
+- **Build and validate a plan** — decompose the PRD into scoped tickets and promote them through `plan.create` → `plan.validate` → `plan.promote`.
+- **Define the Definition of Done (DoD)** — decide which build, test, review, and contract checks are mandatory before a ticket can be marked done.
+- **Own delegated decisions** — review or reject AI escalations, resolve appeals and disputes, and make the final call on product, architecture, scope, or risk decisions that remain the operator's responsibility, including issues the AI cannot or must not resolve autonomously.
+
+Non-technical users are **not the primary audience**. Using MCP Studio safely and effectively generally requires understanding code, repository boundaries, and software delivery workflows; without that background, using the workflow would require substantial adaptation—potentially including learning to understand code itself.
+
+When requirements and file/symbol boundaries are well-defined up front, multiple agents can execute in parallel with high precision and zero edit collisions.
+
+## When to Use MCP Studio vs. a Solo Agent
 
 ### The Core Trade-Off (and MCP Studio's Biggest Pitfall)
 
