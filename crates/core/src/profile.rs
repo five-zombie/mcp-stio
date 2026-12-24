@@ -6,6 +6,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::srp::{SrpGateConfig, SrpGateMode};
+
 pub const DEFAULT_AUDIT_SKILLS_REPO: &str = "https://github.com/rachmanzz/skills";
 pub const PROJECT_PROFILE_REL_PATH: &str = "project-profile.md";
 
@@ -253,6 +255,16 @@ pub struct ProjectProfile {
     pub hard_constraints: Vec<String>,
     pub non_goals: Vec<String>,
     pub project_constraints: Vec<String>,
+    #[serde(default)]
+    pub srp_gate_mode: SrpGateMode,
+    #[serde(default)]
+    pub srp_file_soft_warn_lines: Option<usize>,
+    #[serde(default)]
+    pub srp_file_hard_warn_lines: Option<usize>,
+    #[serde(default)]
+    pub srp_file_legacy_ratchet_delta_lines: Option<usize>,
+    #[serde(default)]
+    pub srp_file_size_exempt_globs: Vec<String>,
     pub updated_at: i64,
 }
 
@@ -275,6 +287,11 @@ impl Default for ProjectProfile {
             hard_constraints: Vec::new(),
             non_goals: Vec::new(),
             project_constraints: Vec::new(),
+            srp_gate_mode: SrpGateMode::default(),
+            srp_file_soft_warn_lines: None,
+            srp_file_hard_warn_lines: None,
+            srp_file_legacy_ratchet_delta_lines: None,
+            srp_file_size_exempt_globs: Vec::new(),
             updated_at: 0,
         }
     }
@@ -300,7 +317,28 @@ impl ProjectProfile {
         if self.dod_items.len() > 24 {
             return Err("dod_items may contain at most 24 items".to_string());
         }
+        self.effective_srp_config().validate()?;
         Ok(())
+    }
+
+    /// Resolve effective SRP gate configuration by overlaying optional profile overrides
+    /// onto [`SrpGateConfig::default()`].
+    pub fn effective_srp_config(&self) -> SrpGateConfig {
+        let defaults = SrpGateConfig::default();
+        SrpGateConfig {
+            mode: self.srp_gate_mode,
+            file_soft_warn_lines: self
+                .srp_file_soft_warn_lines
+                .unwrap_or(defaults.file_soft_warn_lines),
+            file_hard_warn_lines: self
+                .srp_file_hard_warn_lines
+                .unwrap_or(defaults.file_hard_warn_lines),
+            file_legacy_ratchet_delta_lines: self
+                .srp_file_legacy_ratchet_delta_lines
+                .unwrap_or(defaults.file_legacy_ratchet_delta_lines),
+            file_size_exempt_globs: self.srp_file_size_exempt_globs.clone(),
+            ..defaults
+        }
     }
 }
 
@@ -445,6 +483,25 @@ pub fn render_project_profile_markdown(p: &ProjectProfile) -> String {
         "project_constraints: {}\n",
         json_vec(&p.project_constraints)
     ));
+    out.push_str(&format!(
+        "srp_gate_mode: {}\n",
+        json_str(p.srp_gate_mode.as_str())
+    ));
+    if let Some(soft) = p.srp_file_soft_warn_lines {
+        out.push_str(&format!("srp_file_soft_warn_lines: {soft}\n"));
+    }
+    if let Some(hard) = p.srp_file_hard_warn_lines {
+        out.push_str(&format!("srp_file_hard_warn_lines: {hard}\n"));
+    }
+    if let Some(delta) = p.srp_file_legacy_ratchet_delta_lines {
+        out.push_str(&format!("srp_file_legacy_ratchet_delta_lines: {delta}\n"));
+    }
+    if !p.srp_file_size_exempt_globs.is_empty() {
+        out.push_str(&format!(
+            "srp_file_size_exempt_globs: {}\n",
+            json_vec(&p.srp_file_size_exempt_globs)
+        ));
+    }
     out.push_str(&format!("updated_at: {}\n", p.updated_at));
     out.push_str("---\n\n");
 
@@ -525,6 +582,10 @@ pub fn render_project_profile_markdown(p: &ProjectProfile) -> String {
             p.audit_skills.join(", ")
         ));
     }
+    out.push_str(&format!(
+        "- **SRP Gate Mode:** `{}`\n",
+        p.srp_gate_mode.as_str()
+    ));
     out.push_str(&format!("- **DoD Preset:** `{}`\n", p.dod_preset.as_str()));
     for item in &p.dod_items {
         out.push_str(&format!("  - [ ] {item}\n"));
@@ -583,6 +644,30 @@ pub fn parse_project_profile_markdown(raw: &str) -> Result<ProjectProfile, Strin
             "hard_constraints" => profile.hard_constraints = parse_yaml_string_list(val)?,
             "non_goals" => profile.non_goals = parse_yaml_string_list(val)?,
             "project_constraints" => profile.project_constraints = parse_yaml_string_list(val)?,
+            "srp_gate_mode" => {
+                profile.srp_gate_mode = SrpGateMode::parse(&parse_yaml_string(val))?;
+            }
+            "srp_file_soft_warn_lines" => {
+                profile.srp_file_soft_warn_lines = Some(
+                    val.parse::<usize>()
+                        .map_err(|_| format!("invalid srp_file_soft_warn_lines: {val}"))?,
+                );
+            }
+            "srp_file_hard_warn_lines" => {
+                profile.srp_file_hard_warn_lines = Some(
+                    val.parse::<usize>()
+                        .map_err(|_| format!("invalid srp_file_hard_warn_lines: {val}"))?,
+                );
+            }
+            "srp_file_legacy_ratchet_delta_lines" => {
+                profile.srp_file_legacy_ratchet_delta_lines =
+                    Some(val.parse::<usize>().map_err(|_| {
+                        format!("invalid srp_file_legacy_ratchet_delta_lines: {val}")
+                    })?);
+            }
+            "srp_file_size_exempt_globs" => {
+                profile.srp_file_size_exempt_globs = parse_yaml_string_list(val)?;
+            }
             "updated_at" => {
                 profile.updated_at = val
                     .parse::<i64>()
@@ -659,11 +744,12 @@ pub fn build_compact_constitution_digest(
     }
     if let Some(p) = project {
         let mut line = format!(
-            "Project: type={}, phase={}, stack_familiarity={}, dod={}",
+            "Project: type={}, phase={}, stack_familiarity={}, dod={}, srp={}",
             p.project_type,
             p.phase.as_str(),
             p.stack_familiarity,
-            p.dod_preset.as_str()
+            p.dod_preset.as_str(),
+            p.srp_gate_mode.as_str()
         );
         if !p.principles.is_empty() {
             line.push_str(&format!(", principles=[{}]", p.principles.join(">")));
@@ -726,6 +812,11 @@ mod tests {
             hard_constraints: vec!["Single binary".into(), "Zero CDN".into()],
             non_goals: vec!["Cloud SaaS billing".into()],
             project_constraints: vec!["No unwrap in production".into()],
+            srp_gate_mode: SrpGateMode::Strict,
+            srp_file_soft_warn_lines: Some(550),
+            srp_file_hard_warn_lines: Some(900),
+            srp_file_legacy_ratchet_delta_lines: Some(40),
+            srp_file_size_exempt_globs: vec!["**/schemas/*.rs".into()],
             updated_at: 1_700_000_000_000,
         };
         let md = render_project_profile_markdown(&profile);
@@ -760,6 +851,7 @@ mod tests {
         assert!(digest.contains("role=solo_dev"));
         assert!(digest.contains("autonomy=execute_first"));
         assert!(digest.contains("principles=[KISS>YAGNI>SRP]"));
+        assert!(digest.contains("srp=balanced"));
         assert!(digest.contains("status=DUE NOW"));
         assert!(digest.len() < 800);
     }
