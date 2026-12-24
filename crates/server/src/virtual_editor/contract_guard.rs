@@ -10,6 +10,10 @@ use mcp_studio_ast_engine::{
 };
 use mcp_studio_core::editor::stitcher::BlockEdit;
 
+use super::helpers::{
+    collect_rust_files, find_dangling_module_ref_in_text, is_rust_ident, is_rust_module_root,
+    parse_mod_decl_line,
+};
 use super::types::{RequiredPublicSymbol, TicketBufferSession};
 
 type Prevalidated<'a> = &'a [(String, TicketBufferSession, Vec<BlockEdit>, Vec<u8>)];
@@ -54,16 +58,6 @@ fn parent_dir(rel_path: &str) -> String {
 fn file_stem(rel_path: &str) -> &str {
     let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
     name.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(name)
-}
-
-fn is_rust_module_root(stem: &str) -> bool {
-    matches!(stem, "lib" | "main" | "mod" | "build")
-}
-
-fn is_ident(name: &str) -> bool {
-    !name.is_empty()
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        && !name.chars().next().is_some_and(|c| c.is_ascii_digit())
 }
 
 struct StagedView<'a> {
@@ -130,42 +124,11 @@ impl<'a> StagedView<'a> {
         }
     }
 
-    fn all_rust_files(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        let mut stack = vec![self.project_dir.to_path_buf()];
-        while let Some(dir) = stack.pop() {
-            let Ok(entries) = fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let Ok(ft) = entry.file_type() else {
-                    continue;
-                };
-                if ft.is_symlink() {
-                    continue;
-                }
-                let name = entry.file_name();
-                let name_str = name.to_string_lossy();
-                if ft.is_dir() {
-                    if name_str.starts_with('.')
-                        || matches!(name_str.as_ref(), "target" | "node_modules")
-                    {
-                        continue;
-                    }
-                    stack.push(path);
-                    continue;
-                }
-                if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-                    continue;
-                }
-                if let Ok(rel) = path.strip_prefix(self.project_dir)
-                    && let Some(norm) = normalize_rel_path(&rel.to_string_lossy())
-                {
-                    out.push(norm);
-                }
-            }
-        }
+    fn all_rust_files(&self) -> Result<Vec<String>, String> {
+        let mut out: Vec<String> = collect_rust_files(self.project_dir)?
+            .into_iter()
+            .filter_map(|p| normalize_rel_path(&p))
+            .collect();
         for path in self.staged.keys() {
             if path.ends_with(".rs")
                 && !self.deleted.contains(path)
@@ -176,51 +139,15 @@ impl<'a> StagedView<'a> {
         }
         out.sort();
         out.dedup();
-        out
+        Ok(out)
     }
-}
 
-fn dangling_delete_reference(content: &str, stem: &str) -> Option<(usize, String)> {
-    let mod_decl = format!("mod {stem};");
-    let pub_mod_decl = format!("pub mod {stem};");
-    let crate_use = format!("crate::{stem}");
-    let nested_use = format!("::{stem}::");
-    let nested_use_end = format!("::{stem};");
-    for (idx, line) in content.lines().enumerate() {
-        let code = line.split("//").next().unwrap_or("").trim();
-        if code.is_empty() {
-            continue;
-        }
-        if code.contains(&mod_decl)
-            || code.contains(&pub_mod_decl)
-            || code.contains(&crate_use)
-            || code.contains(&nested_use)
-            || code.contains(&nested_use_end)
-        {
-            return Some((idx + 1, code.to_string()));
-        }
-    }
-    None
-}
-
-fn parse_mod_decl_line(line: &str) -> Option<String> {
-    let code = line.split("//").next().unwrap_or("").trim();
-    if code.is_empty() || code.contains('{') || !code.ends_with(';') {
-        return None;
-    }
-    let mut rest = code;
-    if let Some(stripped) = rest.strip_prefix("pub(") {
-        let close = stripped.find(')')?;
-        rest = stripped[close + 1..].trim_start();
-    } else if let Some(stripped) = rest.strip_prefix("pub ") {
-        rest = stripped.trim_start();
-    }
-    let rest = rest.strip_prefix("mod ")?;
-    let name = rest.trim_end_matches(';').trim();
-    if is_ident(name) {
-        Some(name.to_string())
-    } else {
-        None
+    fn touched_paths(&self) -> BTreeSet<String> {
+        self.staged
+            .keys()
+            .chain(self.deleted.iter())
+            .cloned()
+            .collect()
     }
 }
 
@@ -271,7 +198,11 @@ fn crate_module_file_exists(view: &StagedView<'_>, origin_rel: &str, first: &str
     false
 }
 
-fn crate_root_declares_inline(view: &StagedView<'_>, origin_rel: &str, first: &str) -> bool {
+fn crate_root_declares_inline(
+    view: &StagedView<'_>,
+    origin_rel: &str,
+    first: &str,
+) -> Result<bool, String> {
     let needles = [
         format!("mod {first} {{"),
         format!("mod {first}{{"),
@@ -288,22 +219,22 @@ fn crate_root_declares_inline(view: &StagedView<'_>, origin_rel: &str, first: &s
     }
     candidates.push(origin_rel.to_string());
     for root in candidates {
-        let Ok(Some(text)) = view.read_text(&root) else {
+        let Some(text) = view.read_text(&root)? else {
             continue;
         };
         for line in text.lines() {
             let code = line.split("//").next().unwrap_or("").trim();
             if code.contains('{') && needles.iter().any(|n| code.contains(n)) {
-                return true;
+                return Ok(true);
             }
             if code.contains("pub use ")
                 && (code.contains(&format!("::{first}")) || code.contains(&format!(" {first}")))
             {
-                return true;
+                return Ok(true);
             }
         }
     }
-    false
+    Ok(false)
 }
 
 /// Verify that committed/created Rust files do not leave dangling module declarations or
@@ -320,7 +251,7 @@ pub(super) fn verify_dangling_module_refs(
         .collect();
 
     // 1. Deleted Rust modules must not still be referenced anywhere (including staged edits).
-    let all_rs = view.all_rust_files();
+    let all_rs = view.all_rust_files()?;
     for del in whole_file_deletes {
         let Some(del_norm) = normalize_rel_path(del) else {
             continue;
@@ -337,10 +268,10 @@ pub(super) fn verify_dangling_module_refs(
             if deleted_norm.contains(rel) || rel == &del_norm {
                 continue;
             }
-            let Ok(Some(content)) = view.read_text(rel) else {
+            let Some(content) = view.read_text(rel)? else {
                 continue;
             };
-            if let Some((line, _)) = dangling_delete_reference(&content, stem) {
+            if let Some(line) = find_dangling_module_ref_in_text(&content, stem) {
                 hits.push(format!("{rel}:{line}"));
                 if hits.len() >= 10 {
                     break;
@@ -385,9 +316,9 @@ pub(super) fn verify_dangling_module_refs(
                 let trimmed = item.trim();
                 if let Some(rest) = trimmed.strip_prefix("crate::") {
                     let first = rest.split("::").next().unwrap_or("").trim();
-                    if is_ident(first)
+                    if is_rust_ident(first)
                         && !crate_module_file_exists(&view, &rel, first)
-                        && !crate_root_declares_inline(&view, &rel, first)
+                        && !crate_root_declares_inline(&view, &rel, first)?
                     {
                         return Err(format!(
                             "dangling crate import in '{rel}': '{trimmed}' references missing module '{first}'"
@@ -542,6 +473,91 @@ fn js_wildcard_reexport_module(raw: &str) -> Option<String> {
     }
 }
 
+fn reexport_edges(
+    origin_rel: &str,
+    lang: AstLanguage,
+    content: &str,
+    symbol: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let imports = list_imports_in(content, lang)
+        .map_err(|e| format!("failed to parse imports in '{origin_rel}': {e}"))?;
+    let mut edges = Vec::new();
+    for decl in &imports {
+        if decl.kind != ImportDeclKind::ReExport {
+            continue;
+        }
+        if let Some(module) = js_wildcard_reexport_module(&decl.raw) {
+            for target in module_candidates(origin_rel, lang, &module) {
+                edges.push((target, symbol.to_string()));
+            }
+        }
+        for item in &decl.items {
+            let trimmed = item.trim();
+            if let Some(module) = trimmed.strip_suffix("::*") {
+                for target in module_candidates(origin_rel, lang, module) {
+                    edges.push((target, symbol.to_string()));
+                }
+                continue;
+            }
+            let Some((module, source_symbol, exported)) = parse_reexport_item(trimmed, lang) else {
+                continue;
+            };
+            if exported != symbol {
+                continue;
+            }
+            for target in module_candidates(origin_rel, lang, &module) {
+                edges.push((target, source_symbol.clone()));
+            }
+        }
+    }
+    Ok(edges)
+}
+
+fn origin_chain_touches_staged(
+    view: &StagedView<'_>,
+    rel_path: &str,
+    symbol: &str,
+    touched: &BTreeSet<String>,
+    depth: usize,
+    visited: &mut BTreeSet<String>,
+) -> Result<bool, String> {
+    if depth > 6 {
+        return Ok(false);
+    }
+    let Some(norm) = normalize_rel_path(rel_path) else {
+        return Ok(false);
+    };
+    if touched.contains(&norm) {
+        return Ok(true);
+    }
+    if !visited.insert(norm.clone()) {
+        return Ok(false);
+    }
+    let result = (|| -> Result<bool, String> {
+        let Some(content) = view.read_text(&norm)? else {
+            return Ok(false);
+        };
+        let Some(lang) = AstLanguage::from_path(&norm) else {
+            return Ok(false);
+        };
+        for (target, source_symbol) in reexport_edges(&norm, lang, &content, symbol)? {
+            if origin_chain_touches_staged(
+                view,
+                &target,
+                &source_symbol,
+                touched,
+                depth + 1,
+                visited,
+            )? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })();
+    visited.remove(&norm);
+    result
+}
+
 fn check_public_symbol_in_file(
     view: &StagedView<'_>,
     rel_path: &str,
@@ -583,62 +599,16 @@ fn check_public_symbol_in_file(
             ContractHash::NotFound => {}
         }
 
-        let imports = list_imports_in(&content, lang)
-            .map_err(|e| format!("failed to parse imports in '{norm}': {e}"))?;
-        for decl in &imports {
-            if decl.kind != ImportDeclKind::ReExport {
-                continue;
-            }
-            if let Some(module) = js_wildcard_reexport_module(&decl.raw) {
-                for target in module_candidates(&norm, lang, &module) {
-                    if check_public_symbol_in_file(
-                        view,
-                        &target,
-                        symbol,
-                        expected_hash,
-                        depth + 1,
-                        visited,
-                    )? {
-                        return Ok(true);
-                    }
-                }
-            }
-            for item in &decl.items {
-                let trimmed = item.trim();
-                if let Some(module) = trimmed.strip_suffix("::*") {
-                    for target in module_candidates(&norm, lang, module) {
-                        if check_public_symbol_in_file(
-                            view,
-                            &target,
-                            symbol,
-                            expected_hash,
-                            depth + 1,
-                            visited,
-                        )? {
-                            return Ok(true);
-                        }
-                    }
-                    continue;
-                }
-                let Some((module, source_symbol, exported)) = parse_reexport_item(trimmed, lang)
-                else {
-                    continue;
-                };
-                if exported != symbol {
-                    continue;
-                }
-                for target in module_candidates(&norm, lang, &module) {
-                    if check_public_symbol_in_file(
-                        view,
-                        &target,
-                        &source_symbol,
-                        expected_hash,
-                        depth + 1,
-                        visited,
-                    )? {
-                        return Ok(true);
-                    }
-                }
+        for (target, source_symbol) in reexport_edges(&norm, lang, &content, symbol)? {
+            if check_public_symbol_in_file(
+                view,
+                &target,
+                &source_symbol,
+                expected_hash,
+                depth + 1,
+                visited,
+            )? {
+                return Ok(true);
             }
         }
         Ok(false)
@@ -647,9 +617,9 @@ fn check_public_symbol_in_file(
     result
 }
 
-/// Verify every public symbol referenced by an active parallel ticket remains publicly
-/// available in its origin file or through a valid `pub use` / `export { ... } from`
-/// re-export, with an unchanged public contract hash (`AUD-D40-09` / `T-D40.9`).
+/// Verify public symbols referenced by active parallel tickets whose origin file or re-export
+/// chain is touched by this commit remain publicly available with an unchanged contract hash
+/// (`AUD-D40-09` / `T-D40.9`). Unrelated commits do not fail on pending contracts in other files.
 pub(super) fn verify_required_public_symbols(
     project_dir: &Path,
     prevalidated: Prevalidated<'_>,
@@ -660,7 +630,22 @@ pub(super) fn verify_required_public_symbols(
         return Ok(());
     }
     let view = StagedView::new(project_dir, prevalidated, whole_file_deletes);
+    let touched = view.touched_paths();
+    if touched.is_empty() {
+        return Ok(());
+    }
     for req in required {
+        let mut affected = false;
+        for origin in &req.origin_paths {
+            let mut visited = BTreeSet::new();
+            if origin_chain_touches_staged(&view, origin, &req.symbol, &touched, 0, &mut visited)? {
+                affected = true;
+                break;
+            }
+        }
+        if !affected {
+            continue;
+        }
         let mut found = false;
         let mut first_error: Option<String> = None;
         for origin in &req.origin_paths {

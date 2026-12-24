@@ -1563,3 +1563,130 @@ fn t_d40_9_public_symbol_reexport_and_dangling_module_commit_guard() {
 
     std::fs::remove_dir_all(&base).ok();
 }
+
+#[test]
+fn t_d40_9_contract_guard_scopes_to_touched_chains_and_checks_dangling_boundaries() {
+    let (base, proj) = temp_workspace("d40-9-scope-boundary");
+    let facade_src = "mod facade_impl;\npub use facade_impl::api;\n";
+    let impl_src = "pub fn api(x: i32) -> i32 { x + 1 }\n";
+    std::fs::write(proj.join("src/facade.rs"), facade_src).unwrap();
+    std::fs::write(proj.join("src/facade_impl.rs"), impl_src).unwrap();
+    std::fs::write(
+        proj.join("src/unrelated.rs"),
+        "pub fn solo() -> i32 { 1 }\n",
+    )
+    .unwrap();
+    std::fs::write(proj.join("src/foo.rs"), "pub fn f() {}\n").unwrap();
+    std::fs::write(proj.join("src/caller_prefix.rs"), "use crate::foobar::x;\n").unwrap();
+
+    let api_hash = mcp_studio_ast_engine::public_contract_hash_in(
+        impl_src,
+        "api",
+        mcp_studio_ast_engine::AstLanguage::Rust,
+    )
+    .unwrap()
+    .unwrap();
+    let required = vec![
+        RequiredPublicSymbol {
+            owner_ticket_id: "t_pending_other".to_string(),
+            symbol: "not_yet_written".to_string(),
+            public_hash: "abc".to_string(),
+            origin_paths: vec!["src/other_pending.rs".to_string()],
+        },
+        RequiredPublicSymbol {
+            owner_ticket_id: "t_facade".to_string(),
+            symbol: "api".to_string(),
+            public_hash: api_hash,
+            origin_paths: vec!["src/facade.rs".to_string()],
+        },
+    ];
+    let opts = CommitOptions {
+        required_public_symbols: &required,
+        ..CommitOptions::default()
+    };
+    let mut mgr = VirtualEditorManager::new(base.join("journals"));
+
+    // 1. Unrelated commit succeeds even when another active ticket's pending contract is missing.
+    let unrel_manifest = vec![FileTarget {
+        op: FileOp::Update,
+        path: "src/unrelated.rs".to_string(),
+        symbol: None,
+    }];
+    mgr.open_buffer(
+        "ws1",
+        &proj,
+        "t_unrel",
+        "a",
+        "src/unrelated.rs",
+        &unrel_manifest,
+        None,
+        1_000,
+    )
+    .unwrap();
+    mgr.replace_buffer(
+        "ws1",
+        "t_unrel",
+        None,
+        "src/unrelated.rs",
+        "pub fn solo() -> i32 { 2 }\n",
+        None,
+        1_001,
+    )
+    .unwrap();
+    assert_eq!(
+        mgr.commit_ticket("ws1", &proj, "t_unrel", &unrel_manifest, opts, 1_002)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 2. Transitive re-export target edits are still enforced even when `src/facade.rs` is untouched.
+    let impl_manifest = vec![FileTarget {
+        op: FileOp::Update,
+        path: "src/facade_impl.rs".to_string(),
+        symbol: None,
+    }];
+    mgr.open_buffer(
+        "ws1",
+        &proj,
+        "t_break_impl",
+        "a",
+        "src/facade_impl.rs",
+        &impl_manifest,
+        None,
+        1_010,
+    )
+    .unwrap();
+    mgr.replace_buffer(
+        "ws1",
+        "t_break_impl",
+        None,
+        "src/facade_impl.rs",
+        "pub fn api(x: i64) -> i64 { x + 1 }\n",
+        None,
+        1_011,
+    )
+    .unwrap();
+    let opts2 = CommitOptions {
+        required_public_symbols: &required,
+        ..CommitOptions::default()
+    };
+    let err = mgr
+        .commit_ticket("ws1", &proj, "t_break_impl", &impl_manifest, opts2, 1_012)
+        .unwrap_err();
+    assert!(err.starts_with("public_contract_violation:"), "{err}");
+    assert!(err.contains("api") && err.contains("t_facade"), "{err}");
+
+    // 3. Dangling module matcher respects identifier boundaries (`crate::foobar` is not `foo`)
+    //    and still catches `mod foo;` inside inline module blocks.
+    assert!(find_dangling_rust_module_refs(&proj, "src/foo.rs", &[]).is_empty());
+    std::fs::write(
+        proj.join("src/caller_real.rs"),
+        "pub mod parent { pub(crate) mod foo; }\n",
+    )
+    .unwrap();
+    let hits = find_dangling_rust_module_refs(&proj, "src/foo.rs", &[]);
+    assert_eq!(hits, vec!["src/caller_real.rs:1".to_string()]);
+
+    std::fs::remove_dir_all(&base).ok();
+}

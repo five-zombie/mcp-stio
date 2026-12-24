@@ -205,6 +205,147 @@ pub fn is_knowledges_path_in(rel_path: &str, knowledge_dir: &str) -> bool {
     false
 }
 
+fn is_ident_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+pub(super) fn is_rust_ident(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().all(is_ident_char)
+        && !name.chars().next().is_some_and(|c| c.is_ascii_digit())
+}
+
+pub(super) fn is_rust_module_root(stem: &str) -> bool {
+    matches!(stem, "lib" | "main" | "mod" | "build")
+}
+
+/// Extract the module name from a single `mod <name>;` (including `pub` / `pub(...)`) line.
+pub(super) fn parse_mod_decl_line(line: &str) -> Option<String> {
+    let code = line.split("//").next().unwrap_or("").trim();
+    if code.is_empty() || code.contains('{') || !code.ends_with(';') {
+        return None;
+    }
+    let mut rest = code;
+    if let Some(stripped) = rest.strip_prefix("pub(") {
+        let close = stripped.find(')')?;
+        rest = stripped[close + 1..].trim_start();
+    } else if let Some(stripped) = rest.strip_prefix("pub ") {
+        rest = stripped.trim_start();
+    }
+    let rest = rest.strip_prefix("mod ")?;
+    let name = rest.trim_end_matches(';').trim();
+    if is_rust_ident(name) {
+        Some(name.to_string())
+    } else {
+        None
+    }
+}
+
+fn contains_bounded_crate_path(code: &str, needle: &str) -> bool {
+    for (idx, _) in code.match_indices(needle) {
+        if code[..idx].chars().next_back().is_some_and(is_ident_char) {
+            continue;
+        }
+        let after = code[idx + needle.len()..].chars().next();
+        if matches!(after, Some(':' | ';' | ',' | '}' | ' ' | '\t') | None) {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_bounded_mod_decl(code: &str, stem: &str) -> bool {
+    for (idx, _) in code.match_indices("mod") {
+        if code[..idx].chars().next_back().is_some_and(is_ident_char) {
+            continue;
+        }
+        let after_kw = &code[idx + "mod".len()..];
+        if !after_kw.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let Some(after_stem) = after_kw.trim_start().strip_prefix(stem) else {
+            continue;
+        };
+        if after_stem.trim_start().starts_with(';') {
+            return true;
+        }
+    }
+    false
+}
+
+/// Return the 1-based line number of the first dangling Rust module declaration or import
+/// referencing `stem` in `content`, using identifier boundaries so `crate::foo` never matches
+/// `crate::foobar` and still catching inline blocks like `pub mod parent { pub mod foo; }`.
+pub(super) fn find_dangling_module_ref_in_text(content: &str, stem: &str) -> Option<usize> {
+    let crate_use = format!("crate::{stem}");
+    let nested_use = format!("::{stem}::");
+    let nested_use_end = format!("::{stem};");
+    for (idx, line) in content.lines().enumerate() {
+        let code = line.split("//").next().unwrap_or("").trim();
+        if code.is_empty() {
+            continue;
+        }
+        if contains_bounded_mod_decl(code, stem)
+            || contains_bounded_crate_path(code, &crate_use)
+            || code.contains(&nested_use)
+            || code.contains(&nested_use_end)
+        {
+            return Some(idx + 1);
+        }
+    }
+    None
+}
+
+/// Collect relative paths to non-hidden, non-symlink `.rs` files under `project_dir`, skipping
+/// `target` and `node_modules`. Propagates filesystem errors instead of silently skipping dirs.
+pub(super) fn collect_rust_files(project_dir: &Path) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    if !project_dir.exists() {
+        return Ok(out);
+    }
+    let mut stack = vec![project_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = std::fs::read_dir(&dir)
+            .map_err(|e| format!("failed reading directory '{}': {e}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| {
+                format!("failed reading directory entry in '{}': {e}", dir.display())
+            })?;
+            let path = entry.path();
+            let ft = entry
+                .file_type()
+                .map_err(|e| format!("failed reading file type for '{}': {e}", path.display()))?;
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if ft.is_dir() {
+                if name_str.starts_with('.')
+                    || matches!(name_str.as_ref(), "target" | "node_modules")
+                {
+                    continue;
+                }
+                stack.push(path);
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let rel = path.strip_prefix(project_dir).map_err(|e| {
+                format!(
+                    "failed computing relative path for '{}': {e}",
+                    path.display()
+                )
+            })?;
+            out.push(rel.to_string_lossy().replace('\\', "/"));
+        }
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
 /// Check if deleting `rel_path` (e.g. `src/legacy/old_auth.rs`) would leave dangling
 /// `mod <stem>;` or `use crate::...<stem>` references in other `.rs` files under `project_dir`
 /// that are not part of `excluded_rel_paths` (files already being updated/deleted in the same ticket).
@@ -220,62 +361,50 @@ pub fn find_dangling_rust_module_refs(
     let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
         return Vec::new();
     };
-    if matches!(stem, "mod" | "lib" | "main" | "build") {
+    if is_rust_module_root(stem) {
         return Vec::new();
     }
-
-    let mod_decl = format!("mod {stem};");
-    let pub_mod_decl = format!("pub mod {stem};");
-    let crate_use = format!("crate::{stem}");
-    let nested_use = format!("::{stem}::");
-    let nested_use_end = format!("::{stem};");
+    let files = match collect_rust_files(project_dir) {
+        Ok(files) => files,
+        Err(e) => {
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "level": "warn",
+                    "msg": "failed walking Rust files for dangling-module check",
+                    "error": e,
+                })
+            );
+            return Vec::new();
+        }
+    };
 
     let mut hits = Vec::new();
-    let mut stack = vec![project_dir.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+    for rel_str in files {
+        if rel_str == rel_path || excluded_rel_paths.iter().any(|x| x == &rel_str) {
             continue;
+        }
+        let abs = project_dir.join(&rel_str);
+        let content = match std::fs::read_to_string(&abs) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "level": "warn",
+                        "msg": "failed reading Rust file during dangling-module check",
+                        "path": rel_str,
+                        "error": e.to_string(),
+                    })
+                );
+                continue;
+            }
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            if name_str.starts_with('.') || name_str == "target" || name_str == "node_modules" {
-                continue;
-            }
-            if path.is_dir() {
-                stack.push(path);
-                continue;
-            }
-            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-                continue;
-            }
-            let Ok(rel) = path.strip_prefix(project_dir) else {
-                continue;
-            };
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
-            if rel_str == rel_path || excluded_rel_paths.iter().any(|x| x == &rel_str) {
-                continue;
-            }
-            let Ok(content) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            for (idx, line) in content.lines().enumerate() {
-                let code = line.split("//").next().unwrap_or("").trim();
-                if code.is_empty() {
-                    continue;
-                }
-                if code.contains(&mod_decl)
-                    || code.contains(&pub_mod_decl)
-                    || code.contains(&crate_use)
-                    || code.contains(&nested_use)
-                    || code.contains(&nested_use_end)
-                {
-                    hits.push(format!("{rel_str}:{}", idx + 1));
-                    if hits.len() >= 10 {
-                        return hits;
-                    }
-                }
+        if let Some(line) = find_dangling_module_ref_in_text(&content, stem) {
+            hits.push(format!("{rel_str}:{line}"));
+            if hits.len() >= 10 {
+                return hits;
             }
         }
     }
