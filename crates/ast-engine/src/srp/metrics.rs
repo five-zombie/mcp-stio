@@ -532,8 +532,42 @@ pub(super) fn detect_pass_through_wrapper(
     if !is_pure_callee_chain(func, lang) {
         return false;
     }
+    if is_zero_arg_default_or_conversion(func, source, lang, params) {
+        return false;
+    }
     let args_node = expr
         .child_by_field_name("arguments")
         .or_else(|| expr.child_by_field_name("args"));
     check_call_args(args_node, source, params, is_method)
+}
+
+fn is_zero_arg_default_or_conversion(
+    func: Node<'_>,
+    source: &str,
+    lang: AstLanguage,
+    params: &HashSet<String>,
+) -> bool {
+    if !params.is_empty() || lang != AstLanguage::Rust {
+        return false;
+    }
+    if func.kind() == "scoped_identifier" {
+        let compact: String = node_text(func, source)
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        return compact == "Self::default";
+    }
+    if func.kind() == "field_expression" {
+        let is_conv = func.child_by_field_name("field").is_some_and(|f| {
+            matches!(
+                node_text(f, source).trim(),
+                "into" | "to_string" | "to_owned"
+            )
+        });
+        let is_const_or_path = func
+            .child_by_field_name("value")
+            .is_some_and(|v| matches!(v.kind(), "identifier" | "scoped_identifier"));
+        return is_conv && is_const_or_path;
+    }
+    false
 }

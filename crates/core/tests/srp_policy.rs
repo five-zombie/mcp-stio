@@ -316,11 +316,15 @@ fn same_name_and_near_duplicate_detection() {
     assert!(dup.message.contains("src/a.rs"));
     assert!(!dup.message.contains("src/c_test.rs"));
 
-    // Allowlisted name and methods are exempt.
-    let allowed = mk_sym("parse", 2, 1, 1, 0);
-    assert!(
-        evaluate_same_name_duplicate(&allowed, "src/b.rs", &["src/a.rs".into()], &cfg).is_none()
-    );
+    // Allowlisted names (including repository CRUD conventions) and methods are exempt.
+    for name in ["parse", "get", "list", "create", "update", "delete"] {
+        let allowed = mk_sym(name, 2, 1, 1, 0);
+        assert!(
+            evaluate_same_name_duplicate(&allowed, "src/b.rs", &["src/a.rs".into()], &cfg)
+                .is_none(),
+            "expected '{name}' to be allowlisted"
+        );
+    }
     let mut method = mk_sym("normalize_key", 2, 1, 1, 0);
     method.is_method = true;
     assert!(

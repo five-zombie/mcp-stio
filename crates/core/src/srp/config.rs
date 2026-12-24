@@ -41,7 +41,7 @@ pub const DEFAULT_GRAB_BAG_BASENAMES: &[&str] = &[
 /// Default non-method symbol names exempt from `srp_same_name_duplicate` (`FR-18.4`).
 pub const DEFAULT_SAME_NAME_ALLOWLIST: &[&str] = &[
     "main", "new", "default", "run", "parse", "handle", "close", "render", "validate", "init",
-    "toString", "equals", "hashCode",
+    "get", "list", "create", "update", "delete", "toString", "equals", "hashCode",
 ];
 
 /// Workspace enforcement level for the SRP gate (`FR-18` §3).

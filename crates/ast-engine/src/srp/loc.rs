@@ -15,10 +15,34 @@ const GENERATED_MARKERS: &[&str] = &[
 ];
 
 pub(super) fn has_generated_header(source: &str) -> bool {
-    source.lines().take(GENERATED_HEADER_LINES).any(|line| {
-        let lower = line.to_ascii_lowercase();
-        GENERATED_MARKERS.iter().any(|m| lower.contains(m))
-    })
+    let mut in_block_comment = false;
+    for line in source.lines().take(GENERATED_HEADER_LINES) {
+        let trimmed = line.trim();
+        let comment_text = if in_block_comment {
+            if let Some((before, _)) = trimmed.split_once("*/") {
+                in_block_comment = false;
+                before
+            } else {
+                trimmed
+            }
+        } else if trimmed.starts_with("//") || trimmed.starts_with('#') {
+            trimmed
+        } else if let Some(after) = trimmed.strip_prefix("/*") {
+            if let Some((inside, _)) = after.split_once("*/") {
+                inside
+            } else {
+                in_block_comment = true;
+                after
+            }
+        } else {
+            continue;
+        };
+        let lower = comment_text.to_ascii_lowercase();
+        if GENERATED_MARKERS.iter().any(|m| lower.contains(m)) {
+            return true;
+        }
+    }
+    false
 }
 
 pub(super) fn is_comment_kind(kind: &str) -> bool {
