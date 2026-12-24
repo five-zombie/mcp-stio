@@ -27,6 +27,7 @@ use mcp_studio_core::tickets::{
 mod contracts;
 mod escalation;
 mod notices_notes;
+mod refactor_split;
 mod requests;
 #[cfg(test)]
 mod tests;
@@ -35,6 +36,7 @@ pub use contracts::*;
 pub use escalation::*;
 use notices_notes::insert_notice;
 pub use notices_notes::*;
+use refactor_split::apply_deferred_blocked_scope_expansion;
 use requests::targets_overlap;
 pub use requests::*;
 
@@ -964,6 +966,11 @@ fn transition_inner(
         .map_err(|e| TicketError::Db(DbError::Sql(e.to_string())))?;
     }
     if matches!(to, TicketState::Done | TicketState::Cancelled) {
+        // AUD-D40-06: widen the blocked ticket's manifest from the split's `op: "create"` targets
+        // only now (verified applied edits, same transaction) so a cancelled split leaves it intact.
+        if to == TicketState::Done && t.ticket_type.as_deref() == Some("refactor") {
+            apply_deferred_blocked_scope_expansion(conn, ws, &t, now)?;
+        }
         // D40: restore any paused `blocked_ticket_id` owned by the creator after bugfix completes or cancels.
         if let Some(ref blocked_id) = t.blocked_ticket_id {
             restore_paused_blocked_ticket(conn, ws, ticket_id, blocked_id, now)?;

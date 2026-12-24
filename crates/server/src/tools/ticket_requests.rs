@@ -278,7 +278,8 @@ impl ToolRuntime {
                 ));
             }
             // AUD-D40-04: preview deterministic scope additions for ticket A without
-            // mutating A.files_json (deferred apply belongs to T-D40.7 on B -> Done).
+            // mutating A.files_json here; the storage layer applies them atomically when the
+            // split transitions to `done` with verified applied edits (AUD-D40-06).
             if req_ticket_type == domain::TicketCategory::Refactor {
                 let bt_targets = repo::parse_ticket_files_strict(&bt.files_json).map_err(fail)?;
                 let (additions, _) =

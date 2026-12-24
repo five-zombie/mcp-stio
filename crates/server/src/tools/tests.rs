@@ -9167,6 +9167,11 @@ fn helper(x: i32) -> i32 { x + 1 }
 ",
     )
     .unwrap();
+    std::fs::write(
+        proj.join("src/lead_src.rs"),
+        "pub fn lead_api() -> i32 { 1 }\n",
+    )
+    .unwrap();
     seed_test_project_profile(&proj);
 
     let ts_now = now_ms();
@@ -9530,8 +9535,46 @@ fn helper(x: i32) -> i32 { x + 1 }
         .unwrap();
     }
 
+    // AUD-D40-06 / AUD-D40.07: the verified split widens ticket A's manifest atomically on
+    // `B -> Done`, and the lock handoff restores A's claim over the widened scope.
+    let a_expanded_files = {
+        let db = mcp_studio_core::lock(&rt.db);
+        let a = repo::get_ticket(db.conn(), &ws_id, &a_id).unwrap().unwrap();
+        assert_eq!(a.state, "claimed");
+        assert_eq!(a.mcp_session_id.as_deref(), Some(worker_sid.as_str()));
+        let mut paths: Vec<String> = repo::parse_ticket_files_strict(&a.files_json)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.path)
+            .collect();
+        paths.sort();
+        assert_eq!(paths, vec!["src/foo.rs", "src/foo_helpers.rs"]);
+        let mut locked: Vec<String> = db
+            .conn()
+            .prepare("SELECT path FROM ticket_locks WHERE workspace_id = ?1 AND ticket_id = ?2 ORDER BY path")
+            .unwrap()
+            .query_map(rusqlite::params![ws_id, a_id], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        locked.sort();
+        assert_eq!(locked, vec!["src/foo.rs", "src/foo_helpers.rs"]);
+        let expanded: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM audit_log
+                 WHERE workspace_id = ?1 AND target_id = ?2 AND action = 'ticket.blocked_scope_expanded'",
+                rusqlite::params![ws_id, a_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(expanded, 1);
+        a.files_json
+    };
+
     // 5. Lead-approved refactor request allows revising `files` (no longer hardcoded bugfix),
     // rejects free-form blocked-scope expansion args, and skips the strict auto-escalation gate.
+    // (It targets a disjoint source file so it does not collide with A's widened locks.)
     let norm_ref = rt
         .call_in_workspace_with_session(
             &ws_id,
@@ -9546,7 +9589,7 @@ fn helper(x: i32) -> i32 { x + 1 }
                     "reason": "reorganize",
                     "knowledge_refs": [".knowledges/plan.md"],
                     "files": [
-                        { "op": "update", "path": "src/foo_helpers.rs" },
+                        { "op": "update", "path": "src/lead_src.rs" },
                         { "op": "create", "path": "src/extra_mod.rs" }
                     ]
                 }
@@ -9582,7 +9625,7 @@ fn helper(x: i32) -> i32 { x + 1 }
                 "arguments": {
                     "ticket_id": norm_id,
                     "files": [
-                        { "op": "update", "path": "src/foo_helpers.rs" },
+                        { "op": "update", "path": "src/lead_src.rs" },
                         { "op": "create", "path": "src/approved_mod.rs" }
                     ]
                 }
@@ -9602,9 +9645,9 @@ fn helper(x: i32) -> i32 { x + 1 }
     .unwrap();
     for (p, create, body) in [
         (
-            "src/foo_helpers.rs",
+            "src/lead_src.rs",
             false,
-            "pub fn api(x: i32) -> i32 { x + 1 }
+            "pub fn lead_api() -> i32 { 1 }
 pub(crate) fn extra() -> i32 { 2 }
 ",
         ),
@@ -9654,15 +9697,17 @@ pub(crate) fn extra() -> i32 { 2 }
         .unwrap();
     assert_eq!(lead_commit["committed"], true);
 
-    // Ticket A's files_json remains untouched throughout request and approval (deferred apply is T-D40.7).
+    // Ticket A's manifest was widened exactly once by the verified `B -> Done`; the later
+    // request and approval of the unrelated lead-approved split leave it untouched.
     {
         let db = mcp_studio_core::lock(&rt.db);
+        assert_ne!(a_expanded_files, a_orig_files);
         assert_eq!(
             repo::get_ticket(db.conn(), &ws_id, &a_id)
                 .unwrap()
                 .unwrap()
                 .files_json,
-            a_orig_files
+            a_expanded_files
         );
     }
 

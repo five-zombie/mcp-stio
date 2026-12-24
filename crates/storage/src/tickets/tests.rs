@@ -3709,3 +3709,344 @@ fn t_d40_6_forbids_nested_refactor_split() {
         }
     });
 }
+
+#[test]
+fn t_d40_7_deferred_scope_apply_only_on_verified_split_done() {
+    let (_dir, db, now) = setup();
+    let sess = "sess-d40-7";
+    let refs = r#"[".knowledges/plan.md"]"#;
+
+    with_conn(&db, |c| {
+        let count_audit = |tid: &str, action: &str| -> i64 {
+            c.query_row(
+                "SELECT COUNT(*) FROM audit_log
+                 WHERE workspace_id = ?1 AND target_id = ?2 AND action = ?3",
+                params![DEFAULT_WORKSPACE, tid, action],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let files_of = |tid: &str| {
+            get_ticket(c, DEFAULT_WORKSPACE, tid)
+                .unwrap()
+                .unwrap()
+                .files_json
+        };
+        let request_split = |title: &str, blocked: &str, src: &str, created: &str, at: i64| {
+            create_ticket_request(
+                c,
+                DEFAULT_WORKSPACE,
+                &TicketRequestInput {
+                    title,
+                    description: "",
+                    ticket_type: TicketCategory::Refactor,
+                    reason: "split oversized file",
+                    evidence: "",
+                    urgency: RequestUrgency::Normal,
+                    creator_session_id: sess,
+                    blocked_ticket_id: Some(blocked),
+                    files_json: &format!(
+                        r#"[{{"op":"update","path":"{src}"}},{{"op":"create","path":"{created}"}}]"#
+                    ),
+                    knowledge_refs_json: refs,
+                },
+                at,
+            )
+            .unwrap()
+        };
+        let approve = |tid: &str, at: i64| {
+            approve_ticket_request(
+                c,
+                DEFAULT_WORKSPACE,
+                tid,
+                false,
+                None,
+                None,
+                "user",
+                Some("lead"),
+                at,
+            )
+            .unwrap();
+        };
+
+        // 1. Cancelled split: request, approval, claim, and cancellation never touch A.files_json.
+        let a1 = create_ticket_with_manifest(
+            c,
+            DEFAULT_WORKSPACE,
+            "Feature A1",
+            "",
+            Some(TicketCategory::Feature),
+            r#"[{"op":"update","path":"src/foo.rs"}]"#,
+            refs,
+            None,
+            now,
+        )
+        .unwrap();
+        try_claim_with_session(
+            c,
+            DEFAULT_WORKSPACE,
+            &a1.id,
+            "agent-1",
+            Some(sess),
+            now + 1,
+            60_000,
+        )
+        .unwrap()
+        .unwrap();
+        let a1_files = files_of(&a1.id);
+        let b1 = request_split(
+            "Split foo",
+            &a1.id,
+            "src/foo.rs",
+            "src/foo_helpers.rs",
+            now + 2,
+        );
+        assert_eq!(files_of(&a1.id), a1_files);
+        approve(&b1.id, now + 3);
+        assert_eq!(files_of(&a1.id), a1_files);
+        try_claim_with_session(
+            c,
+            DEFAULT_WORKSPACE,
+            &b1.id,
+            "agent-1",
+            Some(sess),
+            now + 4,
+            60_000,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            get_ticket(c, DEFAULT_WORKSPACE, &a1.id)
+                .unwrap()
+                .unwrap()
+                .state,
+            "blocked"
+        );
+        transition(
+            c,
+            DEFAULT_WORKSPACE,
+            &b1.id,
+            TicketState::Cancelled,
+            Actor::Agent,
+            Some("agent-1"),
+            "abort split",
+            now + 5,
+        )
+        .unwrap();
+        let a1_after = get_ticket(c, DEFAULT_WORKSPACE, &a1.id).unwrap().unwrap();
+        assert_eq!(a1_after.files_json, a1_files);
+        assert_eq!(a1_after.state, "claimed");
+        assert_eq!(count_audit(&a1.id, "ticket.blocked_scope_expanded"), 0);
+        assert_eq!(
+            count_audit(&a1.id, "ticket.blocked_scope_expansion_skipped"),
+            0
+        );
+
+        // 2. Split completed without verified applied edits: A.files_json stays intact (skipped + audited).
+        let a2 = create_ticket_with_manifest(
+            c,
+            DEFAULT_WORKSPACE,
+            "Feature A2",
+            "",
+            Some(TicketCategory::Feature),
+            r#"[{"op":"update","path":"src/bar.rs"}]"#,
+            refs,
+            None,
+            now + 10,
+        )
+        .unwrap();
+        try_claim_with_session(
+            c,
+            DEFAULT_WORKSPACE,
+            &a2.id,
+            "agent-1",
+            Some(sess),
+            now + 11,
+            60_000,
+        )
+        .unwrap()
+        .unwrap();
+        let a2_files = files_of(&a2.id);
+        let b2 = request_split(
+            "Split bar",
+            &a2.id,
+            "src/bar.rs",
+            "src/bar_helpers.rs",
+            now + 12,
+        );
+        approve(&b2.id, now + 13);
+        try_claim_with_session(
+            c,
+            DEFAULT_WORKSPACE,
+            &b2.id,
+            "agent-1",
+            Some(sess),
+            now + 14,
+            60_000,
+        )
+        .unwrap()
+        .unwrap();
+        for (idx, next) in [
+            TicketState::InProgress,
+            TicketState::Review,
+            TicketState::Done,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            transition(
+                c,
+                DEFAULT_WORKSPACE,
+                &b2.id,
+                next,
+                Actor::Agent,
+                Some("agent-1"),
+                "step",
+                now + 15 + idx as i64,
+            )
+            .unwrap();
+        }
+        let a2_after = get_ticket(c, DEFAULT_WORKSPACE, &a2.id).unwrap().unwrap();
+        assert_eq!(a2_after.files_json, a2_files);
+        assert_eq!(a2_after.state, "claimed");
+        assert_eq!(count_audit(&a2.id, "ticket.blocked_scope_expanded"), 0);
+        assert_eq!(
+            count_audit(&a2.id, "ticket.blocked_scope_expansion_skipped"),
+            1
+        );
+
+        // 3. Split completed with verified applied edits: A.files_json is widened atomically on
+        //    `B -> Done` and the restored claim holds locks on the widened manifest.
+        let a3 = create_ticket_with_manifest(
+            c,
+            DEFAULT_WORKSPACE,
+            "Feature A3",
+            "",
+            Some(TicketCategory::Feature),
+            r#"[{"op":"update","path":"src/baz.rs"}]"#,
+            refs,
+            None,
+            now + 20,
+        )
+        .unwrap();
+        try_claim_with_session(
+            c,
+            DEFAULT_WORKSPACE,
+            &a3.id,
+            "agent-1",
+            Some(sess),
+            now + 21,
+            60_000,
+        )
+        .unwrap()
+        .unwrap();
+        let b3 = request_split(
+            "Split baz",
+            &a3.id,
+            "src/baz.rs",
+            "src/baz_helpers.rs",
+            now + 22,
+        );
+        approve(&b3.id, now + 23);
+        try_claim_with_session(
+            c,
+            DEFAULT_WORKSPACE,
+            &b3.id,
+            "agent-1",
+            Some(sess),
+            now + 24,
+            60_000,
+        )
+        .unwrap()
+        .unwrap();
+        crate::edit_provenance::record_entry(
+            c,
+            DEFAULT_WORKSPACE,
+            &b3.id,
+            "agent-1",
+            "src/baz_helpers.rs",
+            "published",
+            "",
+            "h1",
+            "",
+            "@@ -0,0 +1,1 @@",
+            now + 25,
+        )
+        .unwrap();
+        for (idx, next) in [
+            TicketState::InProgress,
+            TicketState::Review,
+            TicketState::Done,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            transition(
+                c,
+                DEFAULT_WORKSPACE,
+                &b3.id,
+                next,
+                Actor::Agent,
+                Some("agent-1"),
+                "step",
+                now + 26 + idx as i64,
+            )
+            .unwrap();
+        }
+        let a3_after = get_ticket(c, DEFAULT_WORKSPACE, &a3.id).unwrap().unwrap();
+        assert_eq!(a3_after.state, "claimed");
+        assert_eq!(
+            parse_ticket_files_strict(&a3_after.files_json).unwrap(),
+            vec![
+                FileTarget {
+                    op: mcp_studio_core::tickets::FileOp::Update,
+                    path: "src/baz.rs".into(),
+                    symbol: None
+                },
+                FileTarget {
+                    op: mcp_studio_core::tickets::FileOp::Update,
+                    path: "src/baz_helpers.rs".into(),
+                    symbol: None
+                },
+            ]
+        );
+        let a3_locks: Vec<String> = c
+            .prepare("SELECT path FROM ticket_locks WHERE workspace_id = ?1 AND ticket_id = ?2 ORDER BY path")
+            .unwrap()
+            .query_map(params![DEFAULT_WORKSPACE, a3.id], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(a3_locks, vec!["src/baz.rs", "src/baz_helpers.rs"]);
+        let b3_locks: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM ticket_locks WHERE workspace_id = ?1 AND ticket_id = ?2",
+                params![DEFAULT_WORKSPACE, b3.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            b3_locks, 0,
+            "completed split releases its locks in the handoff"
+        );
+        assert_eq!(count_audit(&a3.id, "ticket.blocked_scope_expanded"), 1);
+        assert_eq!(
+            count_audit(&a3.id, "ticket.blocked_scope_expansion_skipped"),
+            0
+        );
+        let expand_meta: String = c
+            .query_row(
+                "SELECT metadata_json FROM audit_log
+                 WHERE workspace_id = ?1 AND target_id = ?2 AND action = 'ticket.blocked_scope_expanded'",
+                params![DEFAULT_WORKSPACE, a3.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let meta: serde_json::Value = serde_json::from_str(&expand_meta).unwrap();
+        assert_eq!(meta["split_ticket_id"], b3.id);
+        assert_eq!(
+            meta["additions"],
+            serde_json::json!([{ "op": "update", "path": "src/baz_helpers.rs" }])
+        );
+    });
+}
