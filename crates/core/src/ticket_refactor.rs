@@ -1,5 +1,5 @@
-//! Pure topology and deterministic scope-expansion rules for refactor split tickets
-//! (`AUD-D40-03`, `AUD-D40-04`, `FR-18.10`).
+//! Pure topology, lock-granularity, and deterministic scope-expansion rules for refactor split
+//! tickets (`AUD-D40-03`, `AUD-D40-04`, `AUD-D40-07`, `FR-18.10`).
 
 use std::collections::HashSet;
 
@@ -101,6 +101,22 @@ pub fn validate_emergency_refactor_topology(targets: &[FileTarget]) -> Result<()
                 "emergency refactor op 'create' target '{created}' must be a sibling or submodule of an op 'update' source file"
             )));
         }
+    }
+    Ok(())
+}
+
+/// Require file-level locks (`symbol: None`) on every existing-file source entry of a refactor
+/// split ticket (`AUD-D40-07`): moving symbols between files touches imports and `mod`
+/// declarations across the whole source file, so a symbol-scoped lock is too narrow.
+pub fn validate_split_source_file_locks(targets: &[FileTarget]) -> Result<(), ManifestError> {
+    for target in targets {
+        if target.op == FileOp::Create || target.symbol.is_none() {
+            continue;
+        }
+        let path = normalize_manifest_path(&target.path)?;
+        return Err(ManifestError::InvalidSymbol(format!(
+            "refactor split source file '{path}' must use a file-level lock (symbol must be null)"
+        )));
     }
     Ok(())
 }
@@ -284,5 +300,39 @@ mod tests {
             &[mk(FileOp::Create, "src/foo.rs", None)],
         );
         assert!(conflict.is_err());
+    }
+
+    #[test]
+    fn t_d40_8_split_source_entries_require_file_level_locks() {
+        let mk = |op, path: &str, sym: Option<&str>| FileTarget {
+            op,
+            path: path.to_string(),
+            symbol: sym.map(str::to_string),
+        };
+
+        // Whole-file source entries pass; `create` never carries a symbol anyway.
+        assert!(
+            validate_split_source_file_locks(&[
+                mk(FileOp::Update, "src/foo.rs", None),
+                mk(FileOp::Create, "src/foo_helpers.rs", None),
+            ])
+            .is_ok()
+        );
+
+        // Symbol-scoped `update` or `delete` source entries are rejected.
+        for bad in [
+            mk(FileOp::Update, "src/foo.rs", Some("run")),
+            mk(FileOp::Delete, "src/old.rs", Some("legacy")),
+        ] {
+            let err = validate_split_source_file_locks(&[
+                bad.clone(),
+                mk(FileOp::Create, "src/x.rs", None),
+            ])
+            .unwrap_err();
+            assert!(
+                matches!(err, ManifestError::InvalidSymbol(ref m) if m.contains("file-level lock")),
+                "unexpected error: {err:?}"
+            );
+        }
     }
 }

@@ -15,7 +15,9 @@ use mcp_studio_core::capability::{
     TicketRequirements, match_session_to_ticket_with_probe,
 };
 use mcp_studio_core::reputation::ReputationOutcome;
-use mcp_studio_core::ticket_refactor::validate_emergency_refactor_topology;
+use mcp_studio_core::ticket_refactor::{
+    validate_emergency_refactor_topology, validate_split_source_file_locks,
+};
 use mcp_studio_core::tickets::{
     Actor, CLAIM_HOLD_GRACE_MS, CurrentContract, EMERGENCY_REVIEW_WINDOW_MS, FileTarget,
     MAX_ACTIVE_EMERGENCY_PER_SESSION, MAX_CLAIM_EXTEND_COUNT, MAX_CLAIM_EXTEND_MS,
@@ -707,6 +709,9 @@ fn restore_paused_blocked_ticket(
     let mut restored_owner = bt.owner_agent.clone();
     let mut restored_session = bt.mcp_session_id.clone();
     let mut restored_lease = bt.claim_expires_at;
+    // AUD-D40-07: when the paused owner loses a target lock to another session, steer the
+    // fallback `open` ticket back to that session so nobody else can claim its work.
+    let mut fallback_priority_session = None;
     if bt.mcp_session_id.is_some() || bt.owner_agent.is_some() {
         match acquire_manifest_locks(conn, ws, blocked_id, &bt.files_json) {
             Ok(()) => {
@@ -719,8 +724,8 @@ fn restore_paused_blocked_ticket(
                 // locks from this manifest and fall back to open.
                 release_ticket_locks(conn, ws, blocked_id)?;
                 restored_owner = None;
-                restored_session = None;
                 restored_lease = None;
+                fallback_priority_session = restored_session.take();
             }
             Err(e) => return Err(e),
         }
@@ -728,13 +733,14 @@ fn restore_paused_blocked_ticket(
     conn.execute(
         "UPDATE tickets
          SET state = ?1, pending_reason = '', owner_agent = ?2, mcp_session_id = ?3,
-             claim_expires_at = ?4, updated_at = ?5
-         WHERE workspace_id = ?6 AND id = ?7",
+             claim_expires_at = ?4, priority_session_id = ?5, updated_at = ?6
+         WHERE workspace_id = ?7 AND id = ?8",
         params![
             next_state,
             restored_owner,
             restored_session,
             restored_lease,
+            fallback_priority_session,
             now,
             ws,
             blocked_id
@@ -752,6 +758,7 @@ fn restore_paused_blocked_ticket(
         &serde_json::json!({
             "resolved_bugfix_ticket": blocker_ticket_id,
             "restored_state": next_state,
+            "priority_session_id": fallback_priority_session,
         })
         .to_string(),
         now,
@@ -1259,6 +1266,14 @@ pub fn try_claim_with_capability(
                     dependency: dep_id.clone(),
                 });
             }
+        }
+
+        // AUD-D40-07: a refactor split must lock its source files at file level (defense-in-depth
+        // behind `create_ticket_request` / `approve_ticket_request` validation), before any
+        // blocked ticket is paused for it.
+        if t.ticket_type.as_deref() == Some("refactor") && t.blocked_ticket_id.is_some() {
+            validate_split_source_file_locks(&parse_ticket_files_strict(&t.files_json)?)
+                .map_err(|e| TicketError::InvalidRequest(e.to_string()))?;
         }
 
         // D40 anti-self-locking: if this bugfix/refactor ticket specifies `blocked_ticket_id`

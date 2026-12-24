@@ -2783,13 +2783,14 @@ fn t_d40_2_pause_and_restore_supports_refactor_bugfix_and_exact_id_match() {
         .unwrap()
         .unwrap();
 
+        // Refactor splits lock their source file at file level (AUD-D40-07).
         let refactor_t = create_ticket_with_manifest(
             c,
             DEFAULT_WORKSPACE,
             "Refactor split",
             "",
             Some(TicketCategory::Refactor),
-            r#"[{"op":"update","path":"src/shared.rs","symbol":"shared_fn"}]"#,
+            r#"[{"op":"update","path":"src/shared.rs"}]"#,
             r#"[".knowledges/plan.md"]"#,
             None,
             now + 2,
@@ -4048,5 +4049,483 @@ fn t_d40_7_deferred_scope_apply_only_on_verified_split_done() {
             meta["additions"],
             serde_json::json!([{ "op": "update", "path": "src/baz_helpers.rs" }])
         );
+    });
+}
+
+#[test]
+fn t_d40_8_split_file_locks_foreign_lock_guard_and_priority_handoff() {
+    let (_dir, db, now) = setup();
+    let owner = "sess-d40-8-owner";
+    let other = "sess-d40-8-other";
+    let refs = r#"[".knowledges/plan.md"]"#;
+
+    with_conn(&db, |c| {
+        // 1. Symbol-scoped split source files are rejected at request time and on Lead revision.
+        let symbol_sources = r#"[{"op":"update","path":"src/foo.rs","symbol":"run"},{"op":"create","path":"src/foo_helpers.rs"}]"#;
+        let err_create = create_ticket_request(
+            c,
+            DEFAULT_WORKSPACE,
+            &TicketRequestInput {
+                title: "Symbol-locked split",
+                description: "",
+                ticket_type: TicketCategory::Refactor,
+                reason: "split",
+                evidence: "",
+                urgency: RequestUrgency::Normal,
+                creator_session_id: owner,
+                blocked_ticket_id: None,
+                files_json: symbol_sources,
+                knowledge_refs_json: refs,
+            },
+            now,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_create, TicketError::InvalidRequest(ref m) if m.contains("file-level lock")),
+            "unexpected error: {err_create:?}"
+        );
+
+        let split = create_ticket_request(
+            c,
+            DEFAULT_WORKSPACE,
+            &TicketRequestInput {
+                title: "File-locked split",
+                description: "",
+                ticket_type: TicketCategory::Refactor,
+                reason: "split",
+                evidence: "",
+                urgency: RequestUrgency::Normal,
+                creator_session_id: owner,
+                blocked_ticket_id: None,
+                files_json: r#"[{"op":"update","path":"src/foo.rs"},{"op":"create","path":"src/foo_helpers.rs"}]"#,
+                knowledge_refs_json: refs,
+            },
+            now + 1,
+        )
+        .unwrap();
+        let err_approve = approve_ticket_request(
+            c,
+            DEFAULT_WORKSPACE,
+            &split.id,
+            false,
+            Some(symbol_sources),
+            None,
+            "user",
+            Some("lead"),
+            now + 2,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_approve, TicketError::InvalidRequest(ref m) if m.contains("file-level lock"))
+        );
+        assert_eq!(
+            get_ticket(c, DEFAULT_WORKSPACE, &split.id)
+                .unwrap()
+                .unwrap()
+                .state,
+            "requested"
+        );
+
+        // 2. Claim-time defense-in-depth: a tampered split manifest with a symbol lock is rejected
+        //    before the blocked ticket is paused.
+        let blocked = create_ticket_with_manifest(
+            c,
+            DEFAULT_WORKSPACE,
+            "Blocked feature",
+            "",
+            Some(TicketCategory::Feature),
+            r#"[{"op":"update","path":"src/foo.rs"}]"#,
+            refs,
+            None,
+            now + 3,
+        )
+        .unwrap();
+        try_claim_with_session(
+            c,
+            DEFAULT_WORKSPACE,
+            &blocked.id,
+            "agent-1",
+            Some(owner),
+            now + 4,
+            60_000,
+        )
+        .unwrap()
+        .unwrap();
+        approve_ticket_request(
+            c,
+            DEFAULT_WORKSPACE,
+            &split.id,
+            false,
+            None,
+            None,
+            "user",
+            Some("lead"),
+            now + 5,
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE tickets SET blocked_ticket_id = ?1, files_json = ?2 WHERE workspace_id = ?3 AND id = ?4",
+            params![blocked.id, symbol_sources, DEFAULT_WORKSPACE, split.id],
+        )
+        .unwrap();
+        let err_claim = try_claim_with_session(
+            c,
+            DEFAULT_WORKSPACE,
+            &split.id,
+            "agent-1",
+            Some(owner),
+            now + 6,
+            60_000,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_claim, TicketError::InvalidRequest(ref m) if m.contains("file-level lock"))
+        );
+        assert_eq!(
+            get_ticket(c, DEFAULT_WORKSPACE, &blocked.id)
+                .unwrap()
+                .unwrap()
+                .state,
+            "claimed"
+        );
+
+        // 3. Auto-escalation is blocked while another session holds a lock on a split target ...
+        let holder = create_ticket_with_manifest(
+            c,
+            DEFAULT_WORKSPACE,
+            "Other session work",
+            "",
+            Some(TicketCategory::Feature),
+            r#"[{"op":"update","path":"src/bar.rs"}]"#,
+            refs,
+            None,
+            now + 10,
+        )
+        .unwrap();
+        try_claim_with_session(
+            c,
+            DEFAULT_WORKSPACE,
+            &holder.id,
+            "agent-2",
+            Some(other),
+            now + 11,
+            60_000,
+        )
+        .unwrap()
+        .unwrap();
+        let emg = create_ticket_request(
+            c,
+            DEFAULT_WORKSPACE,
+            &TicketRequestInput {
+                title: "Emergency split bar",
+                description: "",
+                ticket_type: TicketCategory::Refactor,
+                reason: "split",
+                evidence: "",
+                urgency: RequestUrgency::Emergency,
+                creator_session_id: owner,
+                blocked_ticket_id: None,
+                files_json: r#"[{"op":"update","path":"src/bar.rs"},{"op":"create","path":"src/bar_helpers.rs"}]"#,
+                knowledge_refs_json: refs,
+            },
+            now + 12,
+        )
+        .unwrap();
+        let escalated =
+            escalate_due_emergency_requests(c, now + 12 + EMERGENCY_REVIEW_WINDOW_MS).unwrap();
+        assert!(escalated.is_empty());
+        let emg_after = get_ticket(c, DEFAULT_WORKSPACE, &emg.id).unwrap().unwrap();
+        assert_eq!(emg_after.state, "requested");
+        assert_eq!(emg_after.emergency_at, None);
+        let block_meta: String = c
+            .query_row(
+                "SELECT metadata_json FROM audit_log
+                 WHERE workspace_id = ?1 AND target_id = ?2 AND action = 'ticket.emergency_escalation_blocked'",
+                params![DEFAULT_WORKSPACE, emg.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let meta: serde_json::Value = serde_json::from_str(&block_meta).unwrap();
+        assert!(
+            meta["reason"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("locked by ticket '{}'", holder.id)),
+            "unexpected reason: {meta}"
+        );
+
+        // ... but locks held by the requester's own session are not foreign (D40 self-pause handles them).
+        for (idx, next) in [
+            TicketState::InProgress,
+            TicketState::Review,
+            TicketState::Done,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            transition(
+                c,
+                DEFAULT_WORKSPACE,
+                &holder.id,
+                next,
+                Actor::Agent,
+                Some("agent-2"),
+                "step",
+                now + 20 + idx as i64,
+            )
+            .unwrap();
+        }
+        let own_holder = create_ticket_with_manifest(
+            c,
+            DEFAULT_WORKSPACE,
+            "Owner session work",
+            "",
+            Some(TicketCategory::Feature),
+            r#"[{"op":"update","path":"src/qux.rs"}]"#,
+            refs,
+            None,
+            now + 30,
+        )
+        .unwrap();
+        try_claim_with_session(
+            c,
+            DEFAULT_WORKSPACE,
+            &own_holder.id,
+            "agent-1",
+            Some(owner),
+            now + 31,
+            60_000,
+        )
+        .unwrap()
+        .unwrap();
+        let emg_own = create_ticket_request(
+            c,
+            DEFAULT_WORKSPACE,
+            &TicketRequestInput {
+                title: "Emergency split qux (own lock)",
+                description: "",
+                ticket_type: TicketCategory::Refactor,
+                reason: "split",
+                evidence: "",
+                urgency: RequestUrgency::Emergency,
+                creator_session_id: owner,
+                blocked_ticket_id: None,
+                files_json: r#"[{"op":"update","path":"src/qux.rs"},{"op":"create","path":"src/qux_helpers.rs"}]"#,
+                knowledge_refs_json: refs,
+            },
+            now + 32,
+        )
+        .unwrap();
+        let escalated_own =
+            escalate_due_emergency_requests(c, now + 32 + EMERGENCY_REVIEW_WINDOW_MS).unwrap();
+        assert_eq!(escalated_own.len(), 1);
+        assert_eq!(escalated_own[0].1, emg_own.id);
+
+        // 4. Lock handoff fallback: the paused owner loses one target lock to another session, so the
+        //    restored ticket falls back to `open` steered to the owner via `priority_session_id`.
+        let a4 = create_ticket_with_manifest(
+            c,
+            DEFAULT_WORKSPACE,
+            "Feature with two files",
+            "",
+            Some(TicketCategory::Feature),
+            r#"[{"op":"update","path":"src/alpha.rs"},{"op":"update","path":"src/delta.rs"}]"#,
+            refs,
+            None,
+            now + 40,
+        )
+        .unwrap();
+        try_claim_with_session(
+            c,
+            DEFAULT_WORKSPACE,
+            &a4.id,
+            "agent-1",
+            Some(owner),
+            now + 41,
+            60_000,
+        )
+        .unwrap()
+        .unwrap();
+        let b4 = create_ticket_request(
+            c,
+            DEFAULT_WORKSPACE,
+            &TicketRequestInput {
+                title: "Split alpha",
+                description: "",
+                ticket_type: TicketCategory::Refactor,
+                reason: "split",
+                evidence: "",
+                urgency: RequestUrgency::Normal,
+                creator_session_id: owner,
+                blocked_ticket_id: Some(&a4.id),
+                files_json: r#"[{"op":"update","path":"src/alpha.rs"},{"op":"create","path":"src/alpha_helpers.rs"}]"#,
+                knowledge_refs_json: refs,
+            },
+            now + 42,
+        )
+        .unwrap();
+        approve_ticket_request(
+            c,
+            DEFAULT_WORKSPACE,
+            &b4.id,
+            false,
+            None,
+            None,
+            "user",
+            Some("lead"),
+            now + 43,
+        )
+        .unwrap();
+        try_claim_with_session(
+            c,
+            DEFAULT_WORKSPACE,
+            &b4.id,
+            "agent-1",
+            Some(owner),
+            now + 44,
+            60_000,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            get_ticket(c, DEFAULT_WORKSPACE, &a4.id)
+                .unwrap()
+                .unwrap()
+                .state,
+            "blocked"
+        );
+        let thief = create_ticket_with_manifest(
+            c,
+            DEFAULT_WORKSPACE,
+            "Other session grabs delta",
+            "",
+            Some(TicketCategory::Feature),
+            r#"[{"op":"update","path":"src/delta.rs"}]"#,
+            refs,
+            None,
+            now + 45,
+        )
+        .unwrap();
+        try_claim_with_session(
+            c,
+            DEFAULT_WORKSPACE,
+            &thief.id,
+            "agent-2",
+            Some(other),
+            now + 46,
+            60_000,
+        )
+        .unwrap()
+        .unwrap();
+        crate::edit_provenance::record_entry(
+            c,
+            DEFAULT_WORKSPACE,
+            &b4.id,
+            "agent-1",
+            "src/alpha_helpers.rs",
+            "published",
+            "",
+            "h1",
+            "",
+            "@@ -0,0 +1,1 @@",
+            now + 47,
+        )
+        .unwrap();
+        for (idx, next) in [
+            TicketState::InProgress,
+            TicketState::Review,
+            TicketState::Done,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            transition(
+                c,
+                DEFAULT_WORKSPACE,
+                &b4.id,
+                next,
+                Actor::Agent,
+                Some("agent-1"),
+                "step",
+                now + 48 + idx as i64,
+            )
+            .unwrap();
+        }
+        let a4_after = get_ticket(c, DEFAULT_WORKSPACE, &a4.id).unwrap().unwrap();
+        assert_eq!(a4_after.state, "open");
+        assert!(a4_after.owner_agent.is_none());
+        assert!(a4_after.mcp_session_id.is_none());
+        assert_eq!(a4_after.priority_session_id.as_deref(), Some(owner));
+        assert_eq!(
+            parse_ticket_files_strict(&a4_after.files_json)
+                .unwrap()
+                .len(),
+            3,
+            "widened manifest still applies when the lock handoff falls back to open"
+        );
+        let a4_locks: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM ticket_locks WHERE workspace_id = ?1 AND ticket_id = ?2",
+                params![DEFAULT_WORKSPACE, a4.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(a4_locks, 0, "partial locks are released on fallback");
+        let err_theft = try_claim_with_session(
+            c,
+            DEFAULT_WORKSPACE,
+            &a4.id,
+            "agent-2",
+            Some(other),
+            now + 60,
+            60_000,
+        )
+        .unwrap_err();
+        assert!(matches!(err_theft, TicketError::CreatorOwnershipLocked(_)));
+        // The steering only reserves the ticket; the stolen lock still applies until released.
+        let err_locked = try_claim_with_session(
+            c,
+            DEFAULT_WORKSPACE,
+            &a4.id,
+            "agent-1",
+            Some(owner),
+            now + 60,
+            60_000,
+        )
+        .unwrap_err();
+        assert!(matches!(err_locked, TicketError::Duplicate(_)));
+        for (idx, next) in [
+            TicketState::InProgress,
+            TicketState::Review,
+            TicketState::Done,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            transition(
+                c,
+                DEFAULT_WORKSPACE,
+                &thief.id,
+                next,
+                Actor::Agent,
+                Some("agent-2"),
+                "step",
+                now + 62 + idx as i64,
+            )
+            .unwrap();
+        }
+        let reclaimed = try_claim_with_session(
+            c,
+            DEFAULT_WORKSPACE,
+            &a4.id,
+            "agent-1",
+            Some(owner),
+            now + 70,
+            60_000,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(reclaimed.state, "claimed");
+        assert!(reclaimed.priority_session_id.is_none());
     });
 }

@@ -1,6 +1,7 @@
 //! Automated emergency request escalation and Lead-approval provenance checks
-//! (`F22`, `D40`, `AUD-D40-03`).
+//! (`F22`, `D40`, `AUD-D40-03`, `AUD-D40-07`).
 
+use super::refactor_split::find_foreign_target_lock;
 use super::*;
 
 struct DueEmergencyRequest {
@@ -55,6 +56,29 @@ fn refactor_topology_violation(req: &DueEmergencyRequest) -> Option<String> {
             validate_emergency_refactor_topology(&targets).map_err(|e| e.to_string())
         })
         .err()
+}
+
+/// AUD-D40-07: describe the first split target lock held by another session, if any.
+fn foreign_lock_violation(
+    conn: &Connection,
+    req: &DueEmergencyRequest,
+) -> Result<Option<String>, TicketError> {
+    if req.ticket_type.as_deref() != Some("refactor") {
+        return Ok(None);
+    }
+    let targets = match parse_ticket_files_strict(&req.files_json) {
+        Ok(targets) => targets,
+        Err(e) => return Ok(Some(e.to_string())),
+    };
+    Ok(find_foreign_target_lock(conn, &req.ws, &targets, req.creator_sid.as_deref())?
+        .map(|lock| {
+            format!(
+                "target '{}' is locked by ticket '{}' owned by session '{}'; waiting for that session to release it",
+                lock.path,
+                lock.holder_ticket_id,
+                lock.holder_session_id.as_deref().unwrap_or("unknown")
+            )
+        }))
 }
 
 fn block_refactor_auto_escalation(
@@ -169,6 +193,11 @@ pub fn escalate_due_emergency_requests(
             // AUD-D40-03 defense-in-depth: never auto-escalate a `refactor` split whose manifest
             // violates strict sibling/submodule topology or includes `op: "delete"`.
             if let Some(reason) = refactor_topology_violation(&req) {
+                block_refactor_auto_escalation(conn, &req, &reason, now)?;
+                continue;
+            }
+            // AUD-D40-07: never auto-escalate a split whose targets are locked by another session.
+            if let Some(reason) = foreign_lock_violation(conn, &req)? {
                 block_refactor_auto_escalation(conn, &req, &reason, now)?;
                 continue;
             }

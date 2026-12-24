@@ -1,8 +1,54 @@
-//! Deferred blocked-ticket scope apply for completed refactor splits (`AUD-D40-06`, `FR-18.10`).
+//! Refactor split lifecycle guards (`AUD-D40-06`, `AUD-D40-07`, `FR-18.10`): the deferred
+//! blocked-ticket scope apply when the split completes, and the foreign-lock lookup that
+//! gates automatic emergency escalation.
 
 use mcp_studio_core::ticket_refactor::derive_blocked_ticket_scope_expansion;
 
 use super::*;
+
+/// A `ticket_locks` row on a split target path held by a ticket owned by a session other than
+/// the requester's.
+pub(super) struct ForeignTargetLock {
+    pub holder_ticket_id: String,
+    pub holder_session_id: Option<String>,
+    pub path: String,
+}
+
+/// Locate the first lock on any of `targets` held by a ticket that is not owned by `owner_sid`
+/// (`AUD-D40-07`). Locks held by the requester's own tickets are not foreign: the D40
+/// anti-self-locking pause releases them when the split is claimed.
+pub(super) fn find_foreign_target_lock(
+    conn: &Connection,
+    ws: &str,
+    targets: &[FileTarget],
+    owner_sid: Option<&str>,
+) -> Result<Option<ForeignTargetLock>, TicketError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT l.ticket_id, l.path, t.mcp_session_id
+             FROM ticket_locks l
+             JOIN tickets t ON t.workspace_id = l.workspace_id AND t.id = l.ticket_id
+             WHERE l.workspace_id = ?1 AND l.path = ?2 AND t.mcp_session_id IS NOT ?3
+             LIMIT 1",
+        )
+        .map_err(|e| from_db(db_err(e)))?;
+    for target in targets {
+        let holder: Option<(String, String, Option<String>)> = stmt
+            .query_row(params![ws, target.path, owner_sid], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()
+            .map_err(|e| from_db(db_err(e)))?;
+        if let Some((holder_ticket_id, path, holder_session_id)) = holder {
+            return Ok(Some(ForeignTargetLock {
+                holder_ticket_id,
+                holder_session_id,
+                path,
+            }));
+        }
+    }
+    Ok(None)
+}
 
 /// Widen the blocked ticket `A`'s `files_json` with the `op: "create"` targets of the completed
 /// refactor split `B` (`split`) inside the `B -> Done` transaction (`AUD-D40-06`).

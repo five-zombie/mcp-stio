@@ -106,9 +106,14 @@ pub fn create_ticket_request(
         ));
     }
     let req_targets = parse_ticket_files_strict(input.files_json)?;
-    if input.ticket_type == TicketCategory::Refactor && input.urgency == RequestUrgency::Emergency {
-        validate_emergency_refactor_topology(&req_targets)
+    if input.ticket_type == TicketCategory::Refactor {
+        // AUD-D40-07: split source files must be locked at file level.
+        validate_split_source_file_locks(&req_targets)
             .map_err(|e| TicketError::InvalidRequest(e.to_string()))?;
+        if input.urgency == RequestUrgency::Emergency {
+            validate_emergency_refactor_topology(&req_targets)
+                .map_err(|e| TicketError::InvalidRequest(e.to_string()))?;
+        }
     }
 
     conn.execute_batch("BEGIN IMMEDIATE;")
@@ -363,6 +368,11 @@ pub fn approve_ticket_request(
         }
         let next_files = updated_files_json.unwrap_or(&t.files_json);
         let effective_targets = parse_ticket_files(next_files);
+        if t.ticket_type.as_deref() == Some("refactor") {
+            // AUD-D40-07: Lead-revised split manifests must keep file-level locks on source files.
+            validate_split_source_file_locks(&effective_targets)
+                .map_err(|e| TicketError::InvalidRequest(e.to_string()))?;
+        }
         ensure_no_overlapping_active_bugfix(conn, ws, Some(ticket_id), &effective_targets)?;
         let next_refs = updated_knowledge_refs_json.unwrap_or(&t.knowledge_refs_json);
         conn.execute(
