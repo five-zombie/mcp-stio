@@ -268,14 +268,6 @@ pub fn extract_video_frame_cached(
 }
 
 #[cfg(test)]
-pub(super) fn clear_caches_for_test() {
-    mcp_studio_core::lock(extract_cache()).map.clear();
-    mcp_studio_core::lock(extract_cache()).used_bytes = 0;
-    mcp_studio_core::lock(frame_cache()).map.clear();
-    mcp_studio_core::lock(frame_cache()).used_bytes = 0;
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -300,7 +292,6 @@ mod tests {
     fn f42b_extract_cache_isolates_workspaces_and_invalidates_on_sha_change() {
         use std::time::{SystemTime, UNIX_EPOCH};
 
-        clear_caches_for_test();
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
