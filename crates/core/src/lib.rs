@@ -6,6 +6,7 @@
 
 pub mod capability;
 pub mod commands;
+pub mod commit_parity;
 pub mod cors;
 pub mod disputes;
 pub mod editor;
