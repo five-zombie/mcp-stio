@@ -352,6 +352,28 @@ impl ToolRuntime {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
+        // Guard against discarding staged buffers while the ticket is frozen awaiting human
+        // commit parity review (`F44` / `T-44.4`).
+        {
+            let conn = mcp_studio_core::lock(&self.db);
+            if let Some(t) = repo::get_ticket(conn.conn(), workspace_id, tid).map_err(fail)?
+                && domain::is_pending_parity_review(&t.state, &t.pending_reason)
+            {
+                return Err(ToolFailure::new(
+                    "pending_human_review",
+                    format!(
+                        "ticket '{tid}' is frozen awaiting human commit parity review; wait for operator decision in the Dashboard before discarding buffers"
+                    ),
+                )
+                .with_data(json!({
+                    "ticket_id": tid,
+                    "state": t.state,
+                    "pending_reason": t.pending_reason,
+                    "human_review_required": true,
+                })));
+            }
+        }
+
         if let Some(b) = branch {
             let mut ve = mcp_studio_core::lock(&self.virtual_editor);
             ve.drop_branch(workspace_id, tid, norm_path.as_deref(), b)

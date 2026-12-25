@@ -134,6 +134,14 @@ pub fn build_state(
                 payload_str,
             );
         }));
+    let weak_ctrl_ev = Arc::downgrade(&state);
+    state
+        .runtime
+        .set_control_event_hook(Arc::new(move |event, payload| {
+            if let Some(st) = weak_ctrl_ev.upgrade() {
+                st.control.publish_event(event, payload.to_string());
+            }
+        }));
     let weak = Arc::downgrade(&state);
     logger.set_workspace_log_hook(Arc::new(move |ws_id, entry| {
         if let Some(st) = weak.upgrade()

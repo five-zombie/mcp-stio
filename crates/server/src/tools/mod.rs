@@ -56,6 +56,7 @@ pub type EscalatedEmergency = mcp_studio_storage::tickets::EscalatedEmergency;
 pub type ControlReclaimHook =
     Arc<dyn Fn(mcp_studio_core::resources::PressureLevel, i64, bool) -> u64 + Send + Sync>;
 pub type ContractEventHook = Arc<dyn Fn(&str, Value) + Send + Sync>;
+pub type ControlEventHook = Arc<dyn Fn(&str, Value) + Send + Sync>;
 pub type JanitorTickEvents = (u32, u32, Vec<EscalatedEmergency>);
 pub type JanitorFullTick = (
     u32,
@@ -147,6 +148,8 @@ pub struct ToolRuntime {
     control_reclaim_hook: Mutex<Option<ControlReclaimHook>>,
     /// Optional callback registered by `http::build_state` to publish cross-workspace contract change events (F35).
     contract_event_hook: Mutex<Option<ContractEventHook>>,
+    /// Optional callback registered by `http::build_state` to publish control-plane SSE events (F44 / T-44.4).
+    control_event_hook: Mutex<Option<ControlEventHook>>,
     /// Maximum byte budget for symbol query payloads (`T-10.4`).
     pub symbol_info_budget: AtomicUsize,
     /// Maximum character budget for MCP tool text responses (`T-10.4`).

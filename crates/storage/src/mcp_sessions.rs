@@ -601,17 +601,25 @@ pub fn expire_idle_sessions(
             if !session_key.is_empty() {
                 let mut tids: Vec<(String, String)> = Vec::new();
                 {
+                    // F44 / T-44.4: keep tickets frozen awaiting human commit parity review intact
+                    // so idle session timeouts never reopen them or discard staged virtual buffers.
                     let mut stmt = conn
                         .prepare(
                             "SELECT id, state FROM tickets
                              WHERE workspace_id = ?1 AND mcp_session_id = ?2
-                               AND state IN ('claimed','in_progress','pending','blocked','unfinished','review')",
+                               AND state IN ('claimed','in_progress','pending','blocked','unfinished','review')
+                               AND NOT (state = 'pending' AND pending_reason = ?3)",
                         )
                         .map_err(|e| TicketError::Db(db_err(e)))?;
                     let rows = stmt
-                        .query_map(params![&ws_id, &session_key], |r| {
-                            Ok((r.get(0)?, r.get(1)?))
-                        })
+                        .query_map(
+                            params![
+                                &ws_id,
+                                &session_key,
+                                mcp_studio_core::tickets::PENDING_REASON_PARITY_REVIEW
+                            ],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
                         .map_err(|e| TicketError::Db(db_err(e)))?;
                     for r in rows {
                         tids.push(r.map_err(|e| TicketError::Db(db_err(e)))?);

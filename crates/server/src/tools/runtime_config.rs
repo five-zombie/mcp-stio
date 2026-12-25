@@ -12,8 +12,8 @@ use mcp_studio_core::queue::{Job, Queue, QueueConfig, ToolFailure};
 #[cfg(test)]
 use super::DEV_PEPPER;
 use super::{
-    ContractEventHook, ControlReclaimHook, Metrics, QuotaCheckError, ToolRuntime, now_ms,
-    workspace_project_dir,
+    ContractEventHook, ControlEventHook, ControlReclaimHook, Metrics, QuotaCheckError, ToolRuntime,
+    now_ms, workspace_project_dir,
 };
 
 impl ToolRuntime {
@@ -90,6 +90,7 @@ impl ToolRuntime {
             governor,
             control_reclaim_hook: Mutex::new(None),
             contract_event_hook: Mutex::new(None),
+            control_event_hook: Mutex::new(None),
             symbol_info_budget: AtomicUsize::new(32_768),
             default_max_tool_answer_chars: AtomicUsize::new(32_768),
             ssrf_policy: Mutex::new(mcp_studio_core::proxy::SsrfPolicy::default()),
@@ -130,6 +131,18 @@ impl ToolRuntime {
         let hook = mcp_studio_core::lock(&self.contract_event_hook).clone();
         if let Some(cb) = hook {
             cb(consumer_workspace_id, payload);
+        }
+    }
+
+    pub fn set_control_event_hook(&self, hook: ControlEventHook) {
+        let mut slot = mcp_studio_core::lock(&self.control_event_hook);
+        *slot = Some(hook);
+    }
+
+    pub fn emit_control_event(&self, event: &str, payload: Value) {
+        let hook = mcp_studio_core::lock(&self.control_event_hook).clone();
+        if let Some(cb) = hook {
+            cb(event, payload);
         }
     }
 

@@ -22,9 +22,9 @@ use mcp_studio_core::tickets::{
     Actor, CLAIM_HOLD_GRACE_MS, CurrentContract, EMERGENCY_REVIEW_WINDOW_MS, FileTarget,
     MAX_ACTIVE_EMERGENCY_PER_SESSION, MAX_ACTIVE_EMERGENCY_REFACTOR_PER_SESSION,
     MAX_CLAIM_EXTEND_COUNT, MAX_CLAIM_EXTEND_MS, MAX_VIRTUAL_SESSION_TTL_MS, MutationEvent,
-    NoteCategory, NoticeKind, PropagationAction, ReadRow, RefRow, RequestUrgency, TicketCategory,
-    TicketState, can_transition, is_paused_for_blocker, paused_for_blocker_reason,
-    plan_propagation, stale_refs,
+    NoteCategory, NoticeKind, PENDING_REASON_PARITY_REVIEW, PropagationAction, ReadRow, RefRow,
+    RequestUrgency, TicketCategory, TicketState, can_transition, is_paused_for_blocker,
+    is_pending_parity_review, paused_for_blocker_reason, plan_propagation, stale_refs,
 };
 
 mod contracts;
@@ -54,6 +54,9 @@ pub fn new_id(prefix: &str) -> String {
 }
 
 pub const DEFAULT_WORKSPACE: &str = "ws-dev-0001";
+
+/// Author marker stored on `ticket_notes` rows written by Commit Parity Gate escalation (`T-44.4`).
+pub const PARITY_REVIEW_NOTE_AUTHOR: &str = "system:commit_parity";
 
 #[derive(Debug, Clone)]
 pub struct Ticket {
@@ -813,6 +816,14 @@ fn transition_inner(
     {
         return Err(TicketError::Frozen(format!(
             "ticket '{ticket_id}' is frozen by active dispute '{did}'"
+        )));
+    }
+    if is_pending_parity_review(&t.state, &t.pending_reason)
+        && actor != Actor::User
+        && to != TicketState::Cancelled
+    {
+        return Err(TicketError::Frozen(format!(
+            "ticket '{ticket_id}' is frozen awaiting human commit parity review in the Dashboard"
         )));
     }
     let from = TicketState::parse(&t.state).ok_or(TicketError::NotFound)?;
@@ -1939,6 +1950,11 @@ pub fn resume_pending_ticket_with_session(
                 to: "claimed".into(),
             });
         }
+        if is_pending_parity_review(&t.state, &t.pending_reason) {
+            return Err(TicketError::Frozen(format!(
+                "ticket '{ticket_id}' is frozen awaiting human commit parity review in the Dashboard"
+            )));
+        }
         acquire_manifest_locks(conn, ws, ticket_id, &t.files_json)?;
         conn.execute(
             "UPDATE tickets SET state = 'claimed', pending_reason = '', owner_agent = ?1,
@@ -2053,7 +2069,87 @@ fn restore_unblocked_pending_children(
     Ok(restored)
 }
 
-/// Janitor (D16, D28, D40, I2-C.3, I2-C.4):
+/// Freeze a ticket into `pending` (`PENDING_REASON_PARITY_REVIEW`) when Commit Parity Gate
+/// escalates a public contract or capability reduction to human review (`F44` / `T-44.4`).
+///
+/// Keeps `owner_agent`, `mcp_session_id`, `selected_model_key`, and `ticket_locks` intact so
+/// staged virtual buffers cannot collide with another worker while waiting for the operator.
+/// Persists the structured review payload in both `ticket_notes` (pre-acked system record so it
+/// does not spam `_operator_notes`) and `audit_log` (`commit_parity.review_requested`, zero DB
+/// migration). Returns `(updated_ticket, note_id, audit_id)`.
+pub fn freeze_ticket_for_parity_review(
+    conn: &Connection,
+    ws: &str,
+    ticket_id: &str,
+    agent_id: &str,
+    review_payload_json: &str,
+    now: i64,
+) -> Result<(Ticket, String, String), TicketError> {
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|e| from_db(db_err(e)))?;
+    let result = (|| {
+        let t = get_ticket(conn, ws, ticket_id)?.ok_or(TicketError::NotFound)?;
+        let from = TicketState::parse(&t.state).ok_or(TicketError::NotFound)?;
+        let already_frozen = is_pending_parity_review(&t.state, &t.pending_reason);
+        if !already_frozen
+            && !matches!(
+                from,
+                TicketState::Claimed | TicketState::InProgress | TicketState::Unfinished
+            )
+        {
+            return Err(TicketError::InvalidTransition {
+                from: t.state,
+                to: TicketState::Pending.as_str().to_string(),
+            });
+        }
+        conn.execute(
+            "UPDATE tickets
+             SET state = 'pending',
+                 pending_reason = ?1,
+                 claim_expires_at = NULL,
+                 claim_hold_at = NULL,
+                 claim_paused_at = NULL,
+                 updated_at = ?2
+             WHERE workspace_id = ?3 AND id = ?4",
+            params![PENDING_REASON_PARITY_REVIEW, now, ws, ticket_id],
+        )
+        .map_err(|e| from_db(db_err(e)))?;
+
+        let note_id = new_id("tn");
+        conn.execute(
+            "INSERT INTO ticket_notes (
+                 id, workspace_id, ticket_id, author, category, note,
+                 acked_by_agent, acked_at, created_at
+             ) VALUES (?1, ?2, ?3, ?4, 'general', ?5, 'system', ?6, ?6)",
+            params![
+                note_id,
+                ws,
+                ticket_id,
+                PARITY_REVIEW_NOTE_AUTHOR,
+                review_payload_json,
+                now
+            ],
+        )
+        .map_err(|e| from_db(db_err(e)))?;
+
+        let audit_id = audit_returning_id(
+            conn,
+            "system",
+            Some(agent_id),
+            "commit_parity.review_requested",
+            Some(ws),
+            Some("ticket"),
+            Some(ticket_id),
+            review_payload_json,
+            now,
+        )?;
+        let updated = get_ticket(conn, ws, ticket_id)?.ok_or(TicketError::NotFound)?;
+        Ok((updated, note_id, audit_id))
+    })();
+    commit_or_rollback(conn, result)
+}
+
+/// Janitor (D16, D28, D40, I2-C.3, I2-C.4, F44/T-44.4):
 /// 1. Escalates due `emergency`-urgency `requested` tickets (> 3 min without Lead review) to `emergency`
 ///    (skipping `under_review` where escalation timer is paused).
 /// 2. First expiry of a non-paused claim puts the ticket into grace hold (`claim_hold_at = now`,
@@ -2275,14 +2371,15 @@ pub fn janitor_run_with_events(
 
         let mut expired_tickets: Vec<(String, String, Option<String>)> = Vec::new();
         {
-            // AUD-D40-01: keep `blocked` tickets alive while another active ticket in the same
-            // workspace still references them via `blocked_ticket_id`. Exclude self-references so
-            // a malformed row cannot pin itself indefinitely.
+            // AUD-D40-01 & F44/T-44.4: keep `blocked` tickets alive while another active ticket in
+            // the same workspace still references them via `blocked_ticket_id`, and explicitly
+            // protect `pending` tickets awaiting human commit parity review from `expires_at` cleanup.
             let mut stmt = conn
                 .prepare(
                     "SELECT workspace_id, id, blocked_ticket_id FROM tickets
                      WHERE expires_at IS NOT NULL AND expires_at < ?1
                        AND state IN ('open','blocked','cancelled')
+                       AND NOT (state = 'pending' AND pending_reason = ?2)
                        AND NOT (
                            state = 'blocked'
                            AND EXISTS (
@@ -2296,7 +2393,9 @@ pub fn janitor_run_with_events(
                 )
                 .map_err(|e| from_db(db_err(e)))?;
             let rows = stmt
-                .query_map(params![now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .query_map(params![now, PENDING_REASON_PARITY_REVIEW], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
                 .map_err(|e| from_db(db_err(e)))?;
             for r in rows {
                 expired_tickets.push(r.map_err(|e| from_db(db_err(e)))?);
@@ -2348,6 +2447,30 @@ pub fn janitor_run(conn: &Connection, now: i64) -> Result<(u32, u32), TicketErro
 // ---------------------------------------------------------------- audit
 
 #[allow(clippy::too_many_arguments)] // maps 1:1 to SQL columns / audit fields; struct adds boilerplate
+pub fn audit_returning_id(
+    conn: &Connection,
+    actor_type: &str,
+    actor_id: Option<&str>,
+    action: &str,
+    workspace_id: Option<&str>,
+    target_type: Option<&str>,
+    target_id: Option<&str>,
+    metadata_json: &str,
+    now: i64,
+) -> Result<String, DbError> {
+    let id = new_id("a");
+    conn.execute(
+        "INSERT INTO audit_log (id, actor_type, actor_id, action, workspace_id, target_type, target_id, ip, metadata_json, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9)",
+        params![id, actor_type, actor_id, action, workspace_id, target_type, target_id, metadata_json, now],
+    )
+    .map(|_| id)
+    // Append-only audit trail (T10): a write failure MUST NOT be swallowed —
+    // the caller propagates it as part of the running operation.
+    .map_err(|e| crate::db::map_sql_err(e, "audit_log"))
+}
+
+#[allow(clippy::too_many_arguments)] // maps 1:1 to SQL columns / audit fields; struct adds boilerplate
 pub fn audit(
     conn: &Connection,
     actor_type: &str,
@@ -2359,16 +2482,18 @@ pub fn audit(
     metadata_json: &str,
     now: i64,
 ) -> Result<(), DbError> {
-    let id = new_id("a");
-    conn.execute(
-        "INSERT INTO audit_log (id, actor_type, actor_id, action, workspace_id, target_type, target_id, ip, metadata_json, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9)",
-        params![id, actor_type, actor_id, action, workspace_id, target_type, target_id, metadata_json, now],
+    audit_returning_id(
+        conn,
+        actor_type,
+        actor_id,
+        action,
+        workspace_id,
+        target_type,
+        target_id,
+        metadata_json,
+        now,
     )
     .map(|_| ())
-    // Append-only audit trail (T10): a write failure MUST NOT be swallowed —
-    // the caller propagates it as part of the running operation.
-    .map_err(|e| crate::db::map_sql_err(e, "audit_log"))
 }
 
 /// Audited SRP waiver row loaded from `audit_log` (`action = 'srp.waiver_applied'`, `FR-18.8`).

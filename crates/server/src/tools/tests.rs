@@ -11663,3 +11663,278 @@ async fn t_44_3_commit_parity_gate_comments_splits_explanations_and_session_guar
 
     mcp_studio_core::remove_temp_dir(&proj);
 }
+
+#[tokio::test]
+async fn t_44_4_parity_escalation_freezes_pending_protects_janitor_and_emits_sse() {
+    let rt = runtime();
+    rt.start_queue();
+
+    let proj = std::env::temp_dir().join(format!(
+        "mcp_studio_t44_4_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(proj.join(".knowledges")).unwrap();
+    std::fs::create_dir_all(proj.join("src")).unwrap();
+    std::fs::write(proj.join(".knowledges/plan.md"), "# T44.4 Plan\n").unwrap();
+    let orig_src = "pub fn public_api(v: i32) -> i32 { v + 1 }\n";
+    std::fs::write(proj.join("src/api.rs"), orig_src).unwrap();
+    seed_test_project_profile(&proj);
+
+    let ws_id = {
+        let db = mcp_studio_core::lock(&rt.db);
+        let ws = mcp_studio_storage::workspaces::create(
+            db.conn(),
+            &mcp_studio_storage::workspaces::NewWorkspace {
+                slug: format!("ws-t44-4-{}", std::process::id()),
+                title: "T44.4 Freeze WS".into(),
+                description: String::new(),
+                project_dir: proj.to_string_lossy().into_owned(),
+                host: "127.0.0.1".into(),
+                preferred_port: None,
+                mcp_name: "mcp-t44-4".into(),
+                mcp_version: "0.1.0".into(),
+                mcp_instructions: String::new(),
+                auth_mode: "none".into(),
+                auto_start: false,
+                symbol_source: "treesitter".into(),
+                ignored_paths_json: "[]".into(),
+            },
+            100,
+        )
+        .unwrap();
+        mcp_studio_storage::profile::set_workspace_profiling_skipped(db.conn(), &ws.id, true, 100)
+            .unwrap();
+        mcp_studio_storage::profile::set_user_profile_skipped(db.conn(), true, 100).unwrap();
+        ws.id
+    };
+
+    // Wire full AppState via `build_state` so SSE live subscribers receive `ticket.parity_review_requested`.
+    let state = crate::http::build_state(
+        &crate::config::Config::default(),
+        &proj.to_string_lossy(),
+        rt.clone(),
+        None,
+        std::sync::Arc::new(crate::logging::Logger::new(crate::config::Level::Error)),
+    );
+    let mut sse_rx = state.control.subscribe_events();
+
+    let sid = delegate_test_ticket_session(&rt, &ws_id);
+    let past_expiry = now_ms() - 60_000;
+    let tid = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&sid),
+            &json!({
+                "name": "ticket.create",
+                "arguments": {
+                    "title": "Narrow public_api export visibility",
+                    "knowledge_refs": [".knowledges/plan.md"],
+                    "files": [{ "op": "update", "path": "src/api.rs" }],
+                    "expires_at_ms": past_expiry
+                }
+            }),
+        )
+        .await
+        .unwrap()["ticket_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    rt.call_in_workspace_with_session(
+        &ws_id,
+        "worker",
+        Some(&sid),
+        &json!({ "name": "ticket.claim", "arguments": { "ticket_id": tid } }),
+    )
+    .await
+    .unwrap();
+    rt.call_in_workspace_with_session(
+        &ws_id,
+        "worker",
+        Some(&sid),
+        &json!({ "name": "buffer.open", "arguments": { "ticket_id": tid, "path": "src/api.rs" } }),
+    )
+    .await
+    .unwrap();
+    rt.call_in_workspace_with_session(
+        &ws_id,
+        "worker",
+        Some(&sid),
+        &json!({
+            "name": "buffer.patch",
+            "arguments": {
+                "ticket_id": tid,
+                "path": "src/api.rs",
+                "mode": "replace",
+                "replacement": "pub(crate) fn public_api(v: i32) -> i32 { v + 1 }\n"
+            }
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Commit triggers Layer-2 -> EscalateHuman: freezes ticket & buffer to `pending`, writes
+    // structured payload to `ticket_notes` + `audit_log`, and emits SSE `ticket.parity_review_requested`.
+    let esc = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&sid),
+            &json!({
+                "name": "buffer.commit",
+                "arguments": {
+                    "ticket_id": tid,
+                    "comment": "Restrict public_api visibility to crate-internal after facade migration",
+                    "parity_explanations": [{
+                        "symbol": "public_api",
+                        "path": "src/api.rs",
+                        "reason": "Restricting public_api export so external callers migrate to v2 facade",
+                        "impact": "External crates calling public_api directly must switch to facade",
+                        "replacement": "none"
+                    }]
+                }
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(esc.code, "pending_human_review");
+    let esc_data = esc.data.as_ref().unwrap();
+    assert_eq!(esc_data["state"], "pending");
+    assert_eq!(
+        esc_data["pending_reason"],
+        domain::PENDING_REASON_PARITY_REVIEW
+    );
+    let expected_sha = esc_data["bundle_sha256"].as_str().unwrap().to_string();
+    assert_eq!(expected_sha.len(), 64);
+    assert!(esc_data["missing"].as_array().unwrap().len() == 1);
+    assert!(esc_data["split_map"].is_array());
+    assert!(esc_data["parity_explanations"].as_array().unwrap().len() == 1);
+
+    // Disk must remain untouched.
+    assert_eq!(
+        std::fs::read_to_string(proj.join("src/api.rs")).unwrap(),
+        orig_src
+    );
+
+    // SQLite state, `ticket_notes`, and `audit_log` verified.
+    {
+        let conn = mcp_studio_core::lock(&rt.db);
+        let t = repo::get_ticket(conn.conn(), &ws_id, &tid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(t.state, "pending");
+        assert_eq!(t.pending_reason, domain::PENDING_REASON_PARITY_REVIEW);
+
+        let notes = repo::list_ticket_notes(conn.conn(), &ws_id, &tid).unwrap();
+        let parity_note = notes
+            .iter()
+            .find(|n| n.author == repo::PARITY_REVIEW_NOTE_AUTHOR)
+            .expect("parity review note must be saved");
+        let parsed: Value = serde_json::from_str(&parity_note.note).unwrap();
+        assert_eq!(parsed["bundle_sha256"], expected_sha);
+        assert_eq!(
+            parsed["comment"],
+            "Restrict public_api visibility to crate-internal after facade migration"
+        );
+        assert_eq!(parsed["missing"].as_array().unwrap().len(), 1);
+        assert!(parsed["split_map"].is_array());
+        assert_eq!(parsed["parity_explanations"].as_array().unwrap().len(), 1);
+    }
+
+    // Virtual buffer is frozen & still inspectable (not discarded).
+    {
+        let mut ve = mcp_studio_core::lock(&rt.virtual_editor);
+        let buffers = ve.inspect_ticket_buffers(&ws_id, &tid).unwrap();
+        assert_eq!(buffers.len(), 1);
+        assert!(
+            buffers[0].frozen,
+            "staged buffer must be frozen while pending"
+        );
+    }
+
+    // SSE `ticket.parity_review_requested` emitted with durable `event_id`.
+    let mut saw_parity_sse = false;
+    while let Ok((ev_name, raw_data)) = sse_rx.try_recv() {
+        if ev_name == "ticket.parity_review_requested" {
+            let v: Value = serde_json::from_str(&raw_data).unwrap();
+            assert_eq!(v["workspace_id"], ws_id);
+            assert_eq!(v["ticket_id"], tid);
+            assert_eq!(v["bundle_sha256"], expected_sha);
+            assert!(v["event_id"].as_str().unwrap().starts_with("a_"));
+            saw_parity_sse = true;
+        }
+    }
+    assert!(
+        saw_parity_sse,
+        "expected ticket.parity_review_requested SSE event"
+    );
+
+    // AI cannot self-thaw via `buffer.open`, cannot patch, cannot discard, and retry of commit returns `pending_human_review`.
+    let open_err = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&sid),
+            &json!({ "name": "buffer.open", "arguments": { "ticket_id": tid, "path": "src/api.rs" } }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(open_err.code, "ERR_CONTRACT_FROZEN");
+
+    let discard_err = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&sid),
+            &json!({ "name": "buffer.discard", "arguments": { "ticket_id": tid } }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(discard_err.code, "pending_human_review");
+
+    let retry_err = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&sid),
+            &json!({
+                "name": "buffer.commit",
+                "arguments": {
+                    "ticket_id": tid,
+                    "comment": "Retry commit while awaiting human review in dashboard"
+                }
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(retry_err.code, "pending_human_review");
+
+    // Janitor run far in the future (past `expires_at` AND past idle session TTL) preserves ticket & buffer.
+    let far_future = now_ms() + 86_400_000;
+    let (_rel, deleted) = rt.run_janitor_tick(far_future).unwrap();
+    assert_eq!(deleted, 0);
+    {
+        let conn = mcp_studio_core::lock(&rt.db);
+        let t = repo::get_ticket(conn.conn(), &ws_id, &tid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(t.state, "pending");
+        assert_eq!(t.pending_reason, domain::PENDING_REASON_PARITY_REVIEW);
+    }
+    {
+        let mut ve = mcp_studio_core::lock(&rt.virtual_editor);
+        let buffers = ve.inspect_ticket_buffers(&ws_id, &tid).unwrap();
+        assert_eq!(
+            buffers.len(),
+            1,
+            "janitor must not discard frozen parity-review buffer"
+        );
+        assert!(buffers[0].frozen);
+    }
+
+    mcp_studio_core::remove_temp_dir(&proj);
+}

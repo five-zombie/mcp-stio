@@ -4848,3 +4848,156 @@ fn t_d40_9_emergency_refactor_sub_quota_stays_within_global_ceiling() {
         ));
     });
 }
+
+#[test]
+fn t_44_4_freeze_parity_review_protects_janitor_and_blocks_ai_self_resume() {
+    let (_dir, db, now) = setup();
+    with_conn(&db, |c| {
+        let sid = "11111111-2222-4333-8444-555555555555";
+        crate::mcp_sessions::upsert_session(
+            c,
+            DEFAULT_WORKSPACE,
+            sid,
+            crate::mcp_sessions::SOURCE_BODY_UUID,
+            Some("worker"),
+            "2025-03-26",
+            1_000,
+            now,
+        )
+        .unwrap();
+
+        // Ticket with a short `expires_at` so janitor would purge it if unprotected.
+        let t = create_ticket_with_manifest(
+            c,
+            DEFAULT_WORKSPACE,
+            "Narrow public function visibility",
+            "Test parity pending freeze",
+            Some(TicketCategory::Refactor),
+            r#"[{"op":"update","path":"src/lib.rs"}]"#,
+            r#"[".knowledges/plan.md"]"#,
+            Some(now + 500),
+            now,
+        )
+        .unwrap();
+        try_claim_with_session(
+            c,
+            DEFAULT_WORKSPACE,
+            &t.id,
+            "worker",
+            Some(sid),
+            now,
+            60_000,
+        )
+        .unwrap()
+        .expect("claim succeeds");
+
+        let payload = serde_json::json!({
+            "kind": "commit_parity_review_request",
+            "bundle_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "comment": "Narrow public function visibility after moving entrypoint to facade",
+            "missing": [{"symbol": "alpha", "path": "src/lib.rs"}],
+            "split_map": [],
+            "parity_explanations": [{"symbol": "alpha", "reason": "moved behind facade"}],
+        })
+        .to_string();
+
+        let (frozen, note_id, audit_id) = freeze_ticket_for_parity_review(
+            c,
+            DEFAULT_WORKSPACE,
+            &t.id,
+            "worker",
+            &payload,
+            now + 10,
+        )
+        .unwrap();
+        assert_eq!(frozen.state, "pending");
+        assert_eq!(
+            frozen.pending_reason,
+            mcp_studio_core::tickets::PENDING_REASON_PARITY_REVIEW
+        );
+        assert!(frozen.claim_expires_at.is_none());
+        assert_eq!(frozen.owner_agent.as_deref(), Some("worker"));
+        assert_eq!(frozen.mcp_session_id.as_deref(), Some(sid));
+        assert!(note_id.starts_with("tn_"));
+        assert!(audit_id.starts_with("a_"));
+
+        // Structured payload persisted in `ticket_notes` (pre-acked so `_operator_notes` stays clean)
+        // and in `audit_log` (`commit_parity.review_requested`).
+        let notes = list_ticket_notes(c, DEFAULT_WORKSPACE, &t.id).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].author, PARITY_REVIEW_NOTE_AUTHOR);
+        assert!(notes[0].acked_at.is_some());
+        let parsed_note: serde_json::Value = serde_json::from_str(&notes[0].note).unwrap();
+        assert_eq!(
+            parsed_note["bundle_sha256"],
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+        let pending_notes =
+            pending_ticket_notes(c, DEFAULT_WORKSPACE, std::slice::from_ref(&t.id)).unwrap();
+        assert!(
+            pending_notes.is_empty(),
+            "system parity request note must not spam _operator_notes"
+        );
+
+        // AI cannot self-resume via `resume_pending_ticket_with_session` or `transition`.
+        let resume_err = resume_pending_ticket_with_session(
+            c,
+            DEFAULT_WORKSPACE,
+            &t.id,
+            "worker",
+            Some(sid),
+            60_000,
+            now + 20,
+        )
+        .unwrap_err();
+        assert!(matches!(resume_err, TicketError::Frozen(_)));
+
+        let trans_err = transition(
+            c,
+            DEFAULT_WORKSPACE,
+            &t.id,
+            TicketState::Claimed,
+            Actor::Agent,
+            Some("worker"),
+            "try bypass",
+            now + 25,
+        )
+        .unwrap_err();
+        assert!(matches!(trans_err, TicketError::Frozen(_)));
+
+        // Advance past BOTH ticket `expires_at` (now + 500) AND idle session TTL (now + 1_000).
+        let later = now + 5_000;
+        let (_exp_sess, reopened) = crate::mcp_sessions::expire_idle_sessions(c, later).unwrap();
+        assert!(
+            !reopened.iter().any(|(_, tid)| tid == &t.id),
+            "idle session expiry must not reopen parity-review pending ticket"
+        );
+        let (_rel, deleted) = janitor_run(c, later).unwrap();
+        assert_eq!(
+            deleted, 0,
+            "janitor expires_at must not purge parity-review pending ticket"
+        );
+
+        let still = get_ticket(c, DEFAULT_WORKSPACE, &t.id).unwrap().unwrap();
+        assert_eq!(still.state, "pending");
+        assert_eq!(
+            still.pending_reason,
+            mcp_studio_core::tickets::PENDING_REASON_PARITY_REVIEW
+        );
+        // Governance catch-up replay sees `ticket.parity_review_requested` with matching `audit_id`.
+        let gov_events = crate::disputes::list_governance_events(
+            c,
+            Some(DEFAULT_WORKSPACE),
+            Some(now),
+            None,
+            20,
+        )
+        .unwrap();
+        assert!(
+            gov_events
+                .iter()
+                .any(|e| e.id == audit_id && e.event == "ticket.parity_review_requested"),
+            "governance events must include ticket.parity_review_requested"
+        );
+    });
+}

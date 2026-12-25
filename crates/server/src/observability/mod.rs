@@ -1685,6 +1685,7 @@ fn extract_governance_sse_id(ev_name: &str, data: &str) -> Option<String> {
         ev_name,
         "claim.rejected"
             | "ticket.emergency"
+            | "ticket.parity_review_requested"
             | "dispute.opened"
             | "dispute.resolved"
             | "dispute.escalated"

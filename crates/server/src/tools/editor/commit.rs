@@ -81,6 +81,21 @@ impl ToolRuntime {
         if ticket.state == "pending" {
             let mut ve = mcp_studio_core::lock(&self.virtual_editor);
             ve.freeze_ticket(workspace_id, tid);
+            drop(ve);
+            if domain::is_pending_parity_review(&ticket.state, &ticket.pending_reason) {
+                return Err(ToolFailure::new(
+                    "pending_human_review",
+                    format!(
+                        "ticket '{tid}' is frozen awaiting human commit parity review in the Dashboard"
+                    ),
+                )
+                .with_data(json!({
+                    "ticket_id": tid,
+                    "state": ticket.state,
+                    "pending_reason": ticket.pending_reason,
+                    "human_review_required": true,
+                })));
+            }
             return Ok(json!({
                 "committed": false,
                 "ticket_id": tid,
@@ -198,12 +213,9 @@ impl ToolRuntime {
             explanations: &parity_explanations,
             external_callers: &external_callers,
         };
-        let crate::virtual_editor::CommitTicketOutput {
-            entries: committed_entries,
-            format_backend,
-            srp_report,
-            parity_summary,
-        } = {
+        // Execute Phase 1 + Phase 2 under `self.virtual_editor`, then release the lock BEFORE
+        // handling any rejection/escalation that writes to `self.db` (zero nested locks).
+        let commit_result = {
             let mut ve = mcp_studio_core::lock(&self.virtual_editor);
             ve.commit_ticket_detailed_with_gates(
                 workspace_id,
@@ -223,50 +235,55 @@ impl ToolRuntime {
                 },
                 now,
             )
-            .map_err(|e| {
-                if let Some(raw_payload) = e.strip_prefix("srp_gate_rejected: ") {
-                    let mode = prepared_srp
-                        .as_ref()
-                        .map(|p| p.cfg.mode)
-                        .unwrap_or(mcp_studio_core::srp::SrpGateMode::Balanced);
-                    self.handle_srp_commit_rejection(
-                        workspace_id,
-                        tid,
-                        agent_id,
-                        ticket.selected_model_key.as_deref(),
-                        mode,
-                        raw_payload,
-                        now,
-                    )
-                } else if let Some(raw_payload) = e.strip_prefix("commit_parity_rejected: ") {
-                    self.handle_commit_parity_rejection(
-                        workspace_id,
-                        tid,
-                        agent_id,
-                        &commit_comment,
-                        raw_payload,
-                        now,
-                    )
-                } else if let Some(raw_payload) = e.strip_prefix("commit_parity_escalate_human: ") {
-                    self.handle_commit_parity_escalation(
-                        workspace_id,
-                        tid,
-                        agent_id,
-                        &commit_comment,
-                        raw_payload,
-                        now,
-                    )
-                } else if e.starts_with("refactor_not_behavior_preserving: ") {
-                    ToolFailure::new("refactor_not_behavior_preserving", e)
-                } else if e.starts_with("public_contract_violation: ") {
-                    ToolFailure::new("public_contract_violation", e)
-                } else if e.starts_with("dangling_module_reference: ") {
-                    ToolFailure::new("dangling_module_reference", e)
-                } else {
-                    ToolFailure::new("commit_failed", e)
-                }
-            })?
         };
+        let crate::virtual_editor::CommitTicketOutput {
+            entries: committed_entries,
+            format_backend,
+            srp_report,
+            parity_summary,
+        } = commit_result.map_err(|e| {
+            if let Some(raw_payload) = e.strip_prefix("srp_gate_rejected: ") {
+                let mode = prepared_srp
+                    .as_ref()
+                    .map(|p| p.cfg.mode)
+                    .unwrap_or(mcp_studio_core::srp::SrpGateMode::Balanced);
+                self.handle_srp_commit_rejection(
+                    workspace_id,
+                    tid,
+                    agent_id,
+                    ticket.selected_model_key.as_deref(),
+                    mode,
+                    raw_payload,
+                    now,
+                )
+            } else if let Some(raw_payload) = e.strip_prefix("commit_parity_rejected: ") {
+                self.handle_commit_parity_rejection(
+                    workspace_id,
+                    tid,
+                    agent_id,
+                    &commit_comment,
+                    raw_payload,
+                    now,
+                )
+            } else if let Some(raw_payload) = e.strip_prefix("commit_parity_escalate_human: ") {
+                self.handle_commit_parity_escalation(
+                    workspace_id,
+                    tid,
+                    agent_id,
+                    &commit_comment,
+                    raw_payload,
+                    now,
+                )
+            } else if e.starts_with("refactor_not_behavior_preserving: ") {
+                ToolFailure::new("refactor_not_behavior_preserving", e)
+            } else if e.starts_with("public_contract_violation: ") {
+                ToolFailure::new("public_contract_violation", e)
+            } else if e.starts_with("dangling_module_reference: ") {
+                ToolFailure::new("dangling_module_reference", e)
+            } else {
+                ToolFailure::new("commit_failed", e)
+            }
+        })?;
 
         let mut provenance_ids: Vec<i64> = Vec::with_capacity(committed_entries.len());
         {

@@ -32,6 +32,16 @@ pub const MAX_ACTIVE_EMERGENCY_PER_SESSION: u32 = 5;
 /// (`AUD-D40-08` / `T-D40.9`).
 pub const MAX_ACTIVE_EMERGENCY_REFACTOR_PER_SESSION: u32 = 2;
 
+/// Canonical `pending_reason` when a ticket and its virtual buffers are frozen awaiting
+/// human commit parity review in the Control Plane Dashboard (`F44` / `T-44.4`).
+pub const PENDING_REASON_PARITY_REVIEW: &str = "awaiting human commit parity review";
+
+/// Returns `true` when `(state, pending_reason)` represents a ticket frozen specifically
+/// for human commit parity review (`T-44.4`).
+pub fn is_pending_parity_review(state: &str, pending_reason: &str) -> bool {
+    state == TicketState::Pending.as_str() && pending_reason == PENDING_REASON_PARITY_REVIEW
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RequestUrgency {
@@ -162,10 +172,13 @@ pub fn can_transition(from: TicketState, to: TicketState, actor: Actor) -> bool 
         | (Emergency, Cancelled) => true,
         // Automatic promotion to `emergency` by system janitor after 3-minute review window (never from `under_review`).
         (Requested, Emergency) => actor == Actor::System,
-        // Automatic `pending` when a virtual session expires or on reference cascade (D28).
-        (Open, Pending) | (Claimed, Pending) | (InProgress, Pending) | (Blocked, Pending) => {
-            actor == Actor::System
-        }
+        // Automatic `pending` when a virtual session expires, on reference cascade (D28),
+        // or when Commit Parity Gate escalates to human review (`F44` / `T-44.4`).
+        (Open, Pending)
+        | (Claimed, Pending)
+        | (InProgress, Pending)
+        | (Unfinished, Pending)
+        | (Blocked, Pending) => actor == Actor::System,
         // Operator verification-gate override may complete an active ticket directly (T-32.2).
         (InProgress, Done) | (Claimed, Done) | (Unfinished, Done) => actor == Actor::User,
         // `unfinished` only by the system, and only from an already-committed ticket (D23).

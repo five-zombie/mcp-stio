@@ -337,8 +337,11 @@ impl ToolRuntime {
         ToolFailure::new(&parsed.code, parsed.reason).with_data(data)
     }
 
-    /// Record a Layer-3 human-review escalation in `audit_log` and return a structured
-    /// `pending_human_review` response without modifying disk or tripping `SessionGuardTracker`.
+    /// Freeze the ticket and its virtual buffers to `pending` (`PENDING_REASON_PARITY_REVIEW`),
+    /// persist the structured review payload in `ticket_notes` and `audit_log`
+    /// (`commit_parity.review_requested`), emit SSE `ticket.parity_review_requested`, and return
+    /// a structured `pending_human_review` response without modifying disk or tripping
+    /// `SessionGuardTracker` (`F44` / `T-44.4`).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn handle_commit_parity_escalation(
         &self,
@@ -359,36 +362,95 @@ impl ToolRuntime {
             }
         };
 
-        let meta = json!({
-            "comment": comment,
+        let review_payload = json!({
+            "kind": "commit_parity_review_request",
             "bundle_sha256": parsed.bundle_sha256,
-            "losses_count": parsed.report.losses.len(),
+            "comment": comment,
+            "missing": parsed.report.losses,
+            "split_map": parsed.report.split_matches,
+            "parity_explanations": parsed.explanations,
             "escalation_reasons": parsed.escalation_reasons,
-            "explanations": parsed.explanations,
+            "reduction_pct": parsed.report.reduction_pct,
+            "losses_count": parsed.report.losses.len(),
         });
-        let meta_str = serde_json::to_string(&meta).unwrap_or_else(|_| "{}".to_string());
-        {
+        let payload_str = match serde_json::to_string(&review_payload) {
+            Ok(s) => s,
+            Err(e) => {
+                self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                return ToolFailure::new(
+                    "internal_error",
+                    format!("failed to serialize commit parity review payload: {e}"),
+                );
+            }
+        };
+
+        // Step 1: Atomically freeze ticket in SQLite (`pending`) + persist `ticket_notes` & `audit_log`.
+        let freeze_res = {
             let conn = mcp_studio_core::lock(&self.db);
-            if repo::audit(
+            repo::freeze_ticket_for_parity_review(
                 conn.conn(),
-                "system",
-                Some(agent_id),
-                "commit_parity.review_requested",
-                Some(workspace_id),
-                Some("ticket"),
-                Some(ticket_id),
-                &meta_str,
+                workspace_id,
+                ticket_id,
+                agent_id,
+                &payload_str,
                 now,
             )
-            .is_err()
-            {
+        };
+        let (frozen_ticket, note_id, audit_id) = match freeze_res {
+            Ok(res) => res,
+            Err(e) => {
                 self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                return ToolFailure::new(
+                    "db_error",
+                    format!("failed to freeze ticket '{ticket_id}' for human parity review: {e}"),
+                );
             }
+        };
+
+        // Step 2: Freeze virtual buffers for this ticket (outside `self.db` lock; `QuiesceGate`
+        // was already released in Phase-1 cleanup before escalation returned).
+        {
+            let mut ve = mcp_studio_core::lock(&self.virtual_editor);
+            ve.freeze_ticket(workspace_id, ticket_id);
         }
 
-        let data = json!({
+        // Step 3: Emit live SSE `ticket.parity_review_requested` (+ `ticket.updated`) outside all locks.
+        let sse_payload = json!({
+            "event": "ticket.parity_review_requested",
+            "event_id": audit_id,
+            "workspace_id": workspace_id,
+            "ticket_id": ticket_id,
+            "state": frozen_ticket.state,
+            "pending_reason": frozen_ticket.pending_reason,
             "bundle_sha256": parsed.bundle_sha256,
             "comment": comment,
+            "losses_count": parsed.report.losses.len(),
+            "note_id": note_id,
+            "created_at": now,
+        });
+        self.emit_control_event("ticket.parity_review_requested", sse_payload);
+        self.emit_control_event(
+            "ticket.updated",
+            json!({
+                "workspace_id": workspace_id,
+                "ticket_id": ticket_id,
+                "state": frozen_ticket.state,
+                "pending_reason": frozen_ticket.pending_reason,
+                "action": "parity_review_requested",
+            }),
+        );
+
+        let data = json!({
+            "ticket_id": ticket_id,
+            "state": frozen_ticket.state,
+            "pending_reason": frozen_ticket.pending_reason,
+            "note_id": note_id,
+            "audit_id": audit_id,
+            "bundle_sha256": parsed.bundle_sha256,
+            "comment": comment,
+            "missing": parsed.report.losses,
+            "split_map": parsed.report.split_matches,
+            "parity_explanations": parsed.explanations,
             "report": parsed.report,
             "explanations": parsed.explanations,
             "escalation_reasons": parsed.escalation_reasons,
@@ -397,7 +459,7 @@ impl ToolRuntime {
         ToolFailure::new(
             "pending_human_review",
             format!(
-                "commit for ticket '{ticket_id}' involves public contract or capability reduction and requires human parity review in the Dashboard"
+                "commit for ticket '{ticket_id}' involves public contract or capability reduction; ticket and virtual buffers are frozen pending human parity review in the Dashboard"
             ),
         )
         .with_data(data)

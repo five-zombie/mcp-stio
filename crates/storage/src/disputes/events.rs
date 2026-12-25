@@ -21,6 +21,7 @@ fn map_audit_action_to_event(action: &str) -> &'static str {
     match action {
         "ticket.claim_rejected" => "claim.rejected",
         "ticket.emergency_escalated" => "ticket.emergency",
+        "commit_parity.review_requested" => "ticket.parity_review_requested",
         "dispute.opened" => "dispute.opened",
         "dispute.escalated" => "dispute.escalated",
         "dispute.resolved" | "dispute.disagree_and_commit" => "dispute.resolved",
@@ -39,6 +40,7 @@ pub fn latest_governance_event_id(
     let actions_sql = match event {
         "claim.rejected" => "('ticket.claim_rejected')",
         "ticket.emergency" => "('ticket.emergency_escalated')",
+        "ticket.parity_review_requested" => "('commit_parity.review_requested')",
         "dispute.opened" => "('dispute.opened')",
         "dispute.escalated" => "('dispute.escalated')",
         "dispute.resolved" => "('dispute.resolved','dispute.disagree_and_commit')",
@@ -87,7 +89,7 @@ pub fn list_governance_events(
     };
 
     let mut out = Vec::new();
-    let base_actions = "('ticket.claim_rejected','ticket.emergency_escalated','dispute.opened','dispute.resolved','dispute.escalated','dispute.disagree_and_commit')";
+    let base_actions = "('ticket.claim_rejected','ticket.emergency_escalated','commit_parity.review_requested','dispute.opened','dispute.resolved','dispute.escalated','dispute.disagree_and_commit')";
     let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<GovernanceEvent> {
         let action: String = r.get(2)?;
         Ok(GovernanceEvent {
