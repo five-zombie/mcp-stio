@@ -218,7 +218,7 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "buffer.commit",
-        description: "Atomically commit an active ticket buffer after syntax preflight (overridable via skip_syntax_preflight) and optional LSP check_diagnostics; reports excluded pending tickets.",
+        description: "Atomically commit an active ticket buffer with mandatory concrete comment after syntax preflight, optional LSP check_diagnostics, SRP gate, and split-aware Commit Parity Gate; reports excluded pending tickets.",
     },
     ToolDef {
         name: "buffer.discard",
@@ -242,7 +242,7 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "virtual.merge",
-        description: "Merge all ready active ticket buffers while excluding pending tickets (reported in excluded_pending, D28).",
+        description: "Merge ready active ticket buffers with mandatory commit comment(s) and Commit Parity Gate while excluding pending tickets (reported in excluded_pending, D28).",
     },
     ToolDef {
         name: "symbol.list",

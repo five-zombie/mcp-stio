@@ -839,3 +839,98 @@ fn t_debt_1_parse_ignored_paths_json_handles_empty_valid_and_corrupt() {
     assert!(parse_ignored_paths_json("{not-valid-json").is_err());
     assert!(parse_ignored_paths_json(r#"{"pattern":".env"}"#).is_err());
 }
+
+#[test]
+fn t44_3_session_guard_exempts_bounded_commit_parity_retries_and_human_review() {
+    let mut guard = SessionGuardTracker::new(SessionGuardConfig {
+        enabled: true,
+        max_identical_calls: 2,
+        max_consecutive_errors: 2,
+        max_calls_per_minute: 20,
+        window_ms: 60_000,
+        cooldown_ms: 10_000,
+        max_tracked_sessions: 16,
+    });
+
+    // Up to 3 guided `commit_parity_rejected` responses per ticket must NOT trip consecutive errors.
+    for retry in 1..=DEFAULT_MAX_PARITY_EXEMPT_RETRIES {
+        assert!(
+            guard
+                .check_admission(
+                    "ws-1",
+                    "sess-p",
+                    "buffer.commit",
+                    retry,
+                    (retry as i64) * 100
+                )
+                .is_ok()
+        );
+        let trip = guard.record_outcome_with_code(
+            "ws-1",
+            "sess-p",
+            "buffer.commit",
+            retry,
+            Some("commit_parity_rejected"),
+            Some(retry),
+            (retry as i64) * 100 + 10,
+        );
+        assert!(trip.is_none(), "retry {retry} should remain exempt");
+    }
+
+    // `pending_human_review` must NEVER trip consecutive errors or identical-call loop.
+    for n in 0..4 {
+        assert!(
+            guard
+                .check_admission("ws-1", "sess-p", "buffer.commit", 999, 1_000 + n * 100)
+                .is_ok()
+        );
+        let trip = guard.record_outcome_with_code(
+            "ws-1",
+            "sess-p",
+            "buffer.commit",
+            999,
+            Some("pending_human_review"),
+            None,
+            1_000 + n * 100 + 10,
+        );
+        assert!(trip.is_none(), "pending_human_review must never trip");
+    }
+
+    // Rejections past the 3-retry cap DO count toward `ConsecutiveErrors` and trip breaker.
+    assert!(
+        guard
+            .check_admission("ws-1", "sess-p", "buffer.commit", 40, 2_000)
+            .is_ok()
+    );
+    assert!(
+        guard
+            .record_outcome_with_code(
+                "ws-1",
+                "sess-p",
+                "buffer.commit",
+                40,
+                Some("commit_parity_rejected"),
+                Some(4),
+                2_010,
+            )
+            .is_none()
+    );
+    assert!(
+        guard
+            .check_admission("ws-1", "sess-p", "buffer.commit", 41, 2_100)
+            .is_ok()
+    );
+    let tripped = guard
+        .record_outcome_with_code(
+            "ws-1",
+            "sess-p",
+            "buffer.commit",
+            41,
+            Some("commit_parity_rejected"),
+            Some(5),
+            2_110,
+        )
+        .expect("exceeding exempt retries should trip consecutive error breaker");
+    assert_eq!(tripped.code, "agent_loop_detected");
+    assert_eq!(tripped.reason, SessionGuardReason::ConsecutiveErrors);
+}

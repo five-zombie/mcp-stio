@@ -86,6 +86,30 @@ impl VirtualEditorManager {
         ),
         String,
     > {
+        self.commit_ticket_detailed_with_gates(
+            workspace_id,
+            project_dir,
+            ticket_id,
+            manifest,
+            options,
+            now_ms,
+        )
+        .map(|out| (out.entries, out.format_backend, out.srp_report))
+    }
+
+    /// Full Phase-1 gated commit variant evaluating syntax preflight, LSP overlay diagnostics,
+    /// parallel public contract & dangling-module guards, strict behavior-preserving refactor
+    /// checks, SRP gate (`F43`), and Commit Parity Gate (`F44` / `T-44.3`) before atomic publish.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_ticket_detailed_with_gates(
+        &mut self,
+        workspace_id: &str,
+        project_dir: &Path,
+        ticket_id: &str,
+        manifest: &[FileTarget],
+        options: CommitOptions<'_>,
+        now_ms: i64,
+    ) -> Result<CommitTicketOutput, String> {
         let ws = self.ensure_workspace(workspace_id, project_dir)?;
 
         let mut ticket_paths: Vec<String> = ws
@@ -225,6 +249,29 @@ impl VirtualEditorManager {
             prevalidated_trees.push(parsed_tree);
         }
 
+        // Fail fast on partial split commits (declared manifest `op: "create"` split targets not
+        // yet staged alongside source `op: "update"`) before dangling-module checks emit noisier
+        // errors for the unstaged module file (`F44` / `T-44.3`).
+        if let Some(parity_in) = options.parity_gate
+            && super::parity_guard::is_partial_split_staged(manifest, &prevalidated)
+        {
+            match super::parity_guard::prepare_phase1_parity(
+                project_dir,
+                &prevalidated,
+                &prevalidated_trees,
+                &whole_file_deletes,
+            )
+            .and_then(|prepared| {
+                super::parity_guard::evaluate_phase1_commit_parity(manifest, &prepared, parity_in)
+            }) {
+                Ok(_) => {}
+                Err(e) => {
+                    purge_failed_commit_state(ws, ticket_id, &ticket_paths, now_ms);
+                    return Err(e);
+                }
+            }
+        }
+
         // AUD-D40-09 / FR-18.10 #9: public symbols referenced by active parallel tickets'
         // contracts/refs must stay compatible (origin file or valid re-export), and the staged
         // commit must leave no dangling Rust module/import references.
@@ -246,19 +293,45 @@ impl VirtualEditorManager {
             return Err(format!("dangling_module_reference: {e}"));
         }
 
+        // Prepare Phase-1 AST/JSON parity surfaces once (reusing preflight AST trees) so
+        // `refactor_guard` and `CommitParityGate` never duplicate tree-sitter parsing (`T-44.3`).
+        let prepared_parity =
+            if options.strict_behavior_preserving_refactor || options.parity_gate.is_some() {
+                match super::parity_guard::prepare_phase1_parity(
+                    project_dir,
+                    &prevalidated,
+                    &prevalidated_trees,
+                    &whole_file_deletes,
+                ) {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        purge_failed_commit_state(ws, ticket_id, &ticket_paths, now_ms);
+                        return Err(format!("commit failed: {e}"));
+                    }
+                }
+            } else {
+                None
+            };
+
         // AUD-D40-03 (Option A strict): auto-escalated `refactor` splits without Lead approval
         // must commit atomically with all manifest update+create files, move at least one symbol
         // from a source `update` file into a new `create` file (removing the source definition),
         // and preserve every public `(name, contract_hash)` identically (no new `pub*` items).
-        if options.strict_behavior_preserving_refactor
-            && let Err(e) = super::refactor_guard::verify_behavior_preserving_refactor(
+        if options.strict_behavior_preserving_refactor {
+            let empty_surfaces = std::collections::BTreeMap::new();
+            let cached_surfaces = prepared_parity
+                .as_ref()
+                .map(|p| &p.cached_surfaces)
+                .unwrap_or(&empty_surfaces);
+            if let Err(e) = super::refactor_guard::verify_behavior_preserving_refactor(
                 manifest,
                 &whole_file_deletes,
                 &prevalidated,
-            )
-        {
-            purge_failed_commit_state(ws, ticket_id, &ticket_paths, now_ms);
-            return Err(format!("refactor_not_behavior_preserving: {e}"));
+                cached_surfaces,
+            ) {
+                purge_failed_commit_state(ws, ticket_id, &ticket_paths, now_ms);
+                return Err(format!("refactor_not_behavior_preserving: {e}"));
+            }
         }
 
         // Phase 1 SRP Gate (FR-18 / T-43.5): reuse preflight AST trees before any disk write.
@@ -299,6 +372,24 @@ impl VirtualEditorManager {
             SrpEvaluationReport::default()
         };
         drop(prevalidated_trees);
+
+        // Phase 1 Commit Parity Gate (F44 / T-44.3): runs after SRP gate, before formatter/publish.
+        let parity_summary = if let Some(parity_in) = options.parity_gate {
+            let Some(ref prepared) = prepared_parity else {
+                purge_failed_commit_state(ws, ticket_id, &ticket_paths, now_ms);
+                return Err("commit parity surfaces unavailable".to_string());
+            };
+            match super::parity_guard::evaluate_phase1_commit_parity(manifest, prepared, parity_in)
+            {
+                Ok(summary) => summary,
+                Err(e) => {
+                    purge_failed_commit_state(ws, ticket_id, &ticket_paths, now_ms);
+                    return Err(e);
+                }
+            }
+        } else {
+            CommitParityAuditSummary::default()
+        };
 
         let mut committed_entries = Vec::new();
         let mut format_backend: Option<&'static str> = None;
@@ -477,7 +568,12 @@ impl VirtualEditorManager {
         }
         prune_orphan_committed_logs(ws);
 
-        Ok((committed_entries, format_backend, srp_report))
+        Ok(CommitTicketOutput {
+            entries: committed_entries,
+            format_backend,
+            srp_report,
+            parity_summary,
+        })
     }
 
     /// Stream-copy a reference asset from `<knowledge_dir>/raw-assets/` into the workspace source

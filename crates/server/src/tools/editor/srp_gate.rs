@@ -24,9 +24,6 @@ use crate::virtual_editor::{
 use super::super::{ToolRuntime, can_ticket_create_conn, load_effective_srp_config};
 
 const MAX_TRACKED_REJECT_TICKETS: usize = 1_024;
-/// Guided SRP rejections (`1..=3`) stay exempt from `SessionGuardTracker` consecutive-error
-/// circuit breaking so agents can fix, split (`FR-18.10`), or escalate (`NFR-4`).
-pub(in crate::tools) const SRP_GUARD_EXEMPT_REJECT_LIMIT: u64 = 3;
 const SRP_ESCALATION_HINT_THRESHOLD: u32 = 2;
 
 #[derive(Debug, Deserialize)]

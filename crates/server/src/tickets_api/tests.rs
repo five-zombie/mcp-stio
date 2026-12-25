@@ -1255,7 +1255,13 @@ async fn g32_automated_ticket_verification_gates_and_operator_override() {
     rt.call_in_workspace(
         &ws.id,
         "agent-1",
-        &json!({ "name": "buffer.commit", "arguments": { "ticket_id": t1.id } }),
+        &json!({
+            "name": "buffer.commit",
+            "arguments": {
+                "ticket_id": t1.id,
+                "comment": "Update lib.rs version helper return value for verification gate test"
+            }
+        }),
     )
     .await
     .unwrap();
@@ -1769,13 +1775,23 @@ async fn g33_ticket_unified_diff_inspector_redaction_and_memory_guard() {
         },
         40_000,
     );
+    rt.bypass_commit_parity_for_test
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     rt.call_in_workspace(
         &ws.id,
         "agent-1",
-        &json!({ "name": "buffer.commit", "arguments": { "ticket_id": t1.id } }),
+        &json!({
+            "name": "buffer.commit",
+            "arguments": {
+                "ticket_id": t1.id,
+                "comment": "Commit virtual buffer changes for unified diff inspector verification"
+            }
+        }),
     )
     .await
     .unwrap();
+    rt.bypass_commit_parity_for_test
+        .store(false, std::sync::atomic::Ordering::Relaxed);
 
     let committed_res = app
         .oneshot(
@@ -2811,7 +2827,10 @@ async fn g38_empirical_reputation_decay_and_min_track_record() {
             Some(&sess_a),
             &json!({
                 "name": "buffer.commit",
-                "arguments": { "ticket_id": t_work.id }
+                "arguments": {
+                    "ticket_id": t_work.id,
+                    "comment": "Implement compute function returning 42 for empirical reputation tracking"
+                }
             }),
         )
         .await

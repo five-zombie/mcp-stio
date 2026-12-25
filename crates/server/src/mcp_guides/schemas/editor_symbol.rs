@@ -218,6 +218,47 @@ pub(super) fn schema_for(tool: &str, session_prop: Value) -> Option<Value> {
                     ),
                 ),
                 (
+                    "comment",
+                    s(
+                        "Mandatory concrete technical commit message describing what changed and why (>= 15 chars, >= 3 distinct non-generic tokens). Audited in audit_log.",
+                    ),
+                ),
+                (
+                    "parity_explanations",
+                    json!({
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "symbol": s("Missing/changed symbol name (or JSON path like '$.properties.mode.enum')."),
+                                "path": s("Optional relative file path disambiguating the symbol."),
+                                "reason": s("Concrete technical cause (>= 15 chars, >= 3 non-generic tokens)."),
+                                "impact": s("Concrete caller or user-visible impact (>= 10 chars, >= 2 non-generic tokens; generic 'no impact' rejected)."),
+                                "replacement": s("Existing replacement symbol/path in staged buffers, or 'none' if intentionally retired.")
+                            },
+                            "required": ["symbol", "reason", "impact", "replacement"]
+                        },
+                        "description": "Optional per-symbol explanations for intentional capability/schema reductions evaluated by the Commit Parity Gate."
+                    }),
+                ),
+                (
+                    "split_mappings",
+                    json!({
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "from_path": s("Original relative file path."),
+                                "from_symbol": s("Original symbol name in from_path."),
+                                "to_path": s("Destination split file path in the same ticket."),
+                                "to_symbol": s("Destination symbol name (e.g. 'Worker::run_job') in to_path.")
+                            },
+                            "required": ["from_path", "from_symbol", "to_path", "to_symbol"]
+                        },
+                        "description": "Optional explicit cross-file symbol split/rename mappings verified against staged buffers."
+                    }),
+                ),
+                (
                     "base_versions",
                     json!({ "type": "object", "additionalProperties": { "type": "integer" }, "description": "Optional {ticket_id: version} map for optimistic contract locking." }),
                 ),
@@ -256,7 +297,7 @@ pub(super) fn schema_for(tool: &str, session_prop: Value) -> Option<Value> {
                     }),
                 ),
             ],
-            &["ticket_id"],
+            &["ticket_id", "comment"],
         ),
         "buffer.provenance" => schema_with(
             session_prop,
@@ -299,12 +340,63 @@ pub(super) fn schema_for(tool: &str, session_prop: Value) -> Option<Value> {
         ),
         "virtual.merge" => schema_with(
             session_prop,
-            vec![(
-                "ticket_ids",
-                str_arr(
-                    "Optional list of specific ticket IDs to merge (defaults to all ready active ticket buffers).",
+            vec![
+                (
+                    "ticket_ids",
+                    str_arr(
+                        "Optional list of specific ticket IDs to merge (defaults to all ready active ticket buffers).",
+                    ),
                 ),
-            )],
+                (
+                    "comment",
+                    s(
+                        "Default concrete technical commit comment applied to merged tickets unless overridden in ticket_comments (>= 15 chars, >= 3 distinct non-generic tokens).",
+                    ),
+                ),
+                (
+                    "ticket_comments",
+                    json!({
+                        "type": "object",
+                        "additionalProperties": { "type": "string" },
+                        "description": "Optional per-ticket {ticket_id: comment} map overriding the default comment."
+                    }),
+                ),
+                (
+                    "parity_explanations",
+                    json!({
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "symbol": s("Missing/changed symbol name or JSON path."),
+                                "path": s("Optional relative file path."),
+                                "reason": s("Concrete technical cause (>= 15 chars, >= 3 non-generic tokens)."),
+                                "impact": s("Concrete caller or user-visible impact."),
+                                "replacement": s("Existing replacement symbol/path in staged buffers, or 'none'.")
+                            },
+                            "required": ["symbol", "reason", "impact", "replacement"]
+                        },
+                        "description": "Optional per-symbol explanations for Commit Parity Gate evaluation."
+                    }),
+                ),
+                (
+                    "split_mappings",
+                    json!({
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "from_path": s("Original relative file path."),
+                                "from_symbol": s("Original symbol name."),
+                                "to_path": s("Destination split file path."),
+                                "to_symbol": s("Destination symbol name.")
+                            },
+                            "required": ["from_path", "from_symbol", "to_path", "to_symbol"]
+                        },
+                        "description": "Optional explicit cross-file symbol split/rename mappings."
+                    }),
+                ),
+            ],
             &[],
         ),
         "symbol.list" => schema_with(

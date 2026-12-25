@@ -86,6 +86,7 @@ impl ToolRuntime {
             )),
             srp_cache: Mutex::new(crate::virtual_editor::SrpFingerprintCache::default()),
             srp_reject_counts: Mutex::new(HashMap::new()),
+            parity_reject_counts: Mutex::new(HashMap::new()),
             governor,
             control_reclaim_hook: Mutex::new(None),
             contract_event_hook: Mutex::new(None),
@@ -98,6 +99,8 @@ impl ToolRuntime {
             ),
             #[cfg(test)]
             github_api_test_endpoint: Mutex::new(None),
+            #[cfg(test)]
+            bypass_commit_parity_for_test: std::sync::atomic::AtomicBool::new(false),
             replay_policy: Mutex::new(mcp_studio_core::queue::ReplayPolicy::None),
             boot_replay: Mutex::new(None),
             queue: OnceLock::new(),

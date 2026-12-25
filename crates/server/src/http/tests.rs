@@ -4585,7 +4585,10 @@ async fn g35_cross_workspace_contract_watchers_and_d21_isolation() {
             "agent-provider",
             &serde_json::json!({
                 "name": "buffer.commit",
-                "arguments": { "ticket_id": provider_tid }
+                "arguments": {
+                    "ticket_id": provider_tid,
+                    "comment": "Adjust create_order internal arithmetic without changing public signature"
+                }
             }),
         )
         .await
@@ -4656,6 +4659,10 @@ async fn g35_cross_workspace_contract_watchers_and_d21_isolation() {
         )
         .await
         .unwrap();
+    state
+        .runtime
+        .bypass_commit_parity_for_test
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     let commit_breaking = state
         .runtime
         .call_in_workspace(
@@ -4663,11 +4670,18 @@ async fn g35_cross_workspace_contract_watchers_and_d21_isolation() {
             "agent-provider",
             &serde_json::json!({
                 "name": "buffer.commit",
-                "arguments": { "ticket_id": provider_tid }
+                "arguments": {
+                    "ticket_id": provider_tid,
+                    "comment": "Update create_order currency parameter and bump OpenAPI version to 2.0.0"
+                }
             }),
         )
         .await
         .unwrap();
+    state
+        .runtime
+        .bypass_commit_parity_for_test
+        .store(false, std::sync::atomic::Ordering::Relaxed);
     assert_eq!(commit_breaking["committed"], true);
     assert_eq!(commit_breaking["contract_watcher_events"], 2);
 

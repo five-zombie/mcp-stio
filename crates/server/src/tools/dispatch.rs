@@ -475,23 +475,25 @@ impl ToolRuntime {
         let res = rx
             .await
             .unwrap_or_else(|_| Err(ToolFailure::new("cancelled", "worker is gone")));
-        let counts_as_guard_error = match &res {
-            Ok(_) => false,
-            Err(f) if f.code == "srp_gate_rejected" => f
-                .data
-                .as_ref()
-                .and_then(|d| d.get("srp_reject_count"))
-                .and_then(|v| v.as_u64())
-                .is_some_and(|c| c > super::editor::SRP_GUARD_EXEMPT_REJECT_LIMIT),
-            Err(_) => true,
+        let (error_code, ticket_reject_count) = match &res {
+            Ok(_) => (None, None),
+            Err(f) => {
+                let reject_count = f.data.as_ref().and_then(|d| {
+                    d.get("parity_reject_count")
+                        .or_else(|| d.get("srp_reject_count"))
+                        .and_then(|v| v.as_u64())
+                });
+                (Some(f.code.as_str()), reject_count)
+            }
         };
         if let Some(sid) = session_id
-            && let Some(err) = self.record_session_guard_outcome(
+            && let Some(err) = self.record_session_guard_outcome_with_code(
                 workspace_id,
                 sid,
                 &tool_for_guard,
                 args_hash,
-                counts_as_guard_error,
+                error_code,
+                ticket_reject_count,
                 now_ms(),
             )
         {
@@ -542,6 +544,40 @@ impl ToolRuntime {
             return Err(Self::session_guard_violation_to_failure(v));
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_session_guard_outcome_with_code(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        tool_name: &str,
+        args_hash: u64,
+        error_code: Option<&str>,
+        ticket_reject_count: Option<u64>,
+        now: i64,
+    ) -> Option<ToolFailure> {
+        let tripped = {
+            let mut guard = mcp_studio_core::lock(&self.session_guard);
+            guard.record_outcome_with_code(
+                workspace_id,
+                session_id,
+                tool_name,
+                args_hash,
+                error_code,
+                ticket_reject_count,
+                now,
+            )
+        };
+        if let Some(v) = tripped {
+            if v.newly_tripped {
+                self.record_ws_metric(workspace_id, |m| {
+                    m.circuit_trips += 1;
+                });
+            }
+            return Some(Self::session_guard_violation_to_failure(v));
+        }
+        None
     }
 
     pub fn record_session_guard_outcome(

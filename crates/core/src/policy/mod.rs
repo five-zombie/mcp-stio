@@ -19,6 +19,7 @@ mod stack_detect;
 #[cfg(test)]
 mod tests;
 
+pub use crate::commit_parity::DEFAULT_MAX_PARITY_EXEMPT_RETRIES;
 pub use dsl::{
     MAX_POLICY_DSL_RULES, MAX_POLICY_PATTERN_LEN, PolicyConditions, PolicyContext, PolicyDecision,
     PolicyDslError, PolicyEffect, PolicyEvalMode, PolicyRule, PolicyRuleSet, UtcTimeWindow,
@@ -33,6 +34,7 @@ pub use session_guard::{
     DEFAULT_SESSION_GUARD_COOLDOWN_MS, DEFAULT_SESSION_GUARD_WINDOW_MS,
     DEFAULT_SESSION_MAX_CALLS_PER_MINUTE, SessionBreakerStatus, SessionGuardConfig,
     SessionGuardReason, SessionGuardTracker, SessionGuardViolation, fingerprint_tool_args,
+    is_guided_rejection_exempt,
 };
 pub use stack_detect::{DetectedStack, detect_project_stack};
 

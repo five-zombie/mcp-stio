@@ -1,10 +1,11 @@
 //! Public and internal data types for the Virtual Editor runtime.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 
 use mcp_studio_ast_engine::CompositeSymbolSource;
+use mcp_studio_core::commit_parity::{ParityExplanation, SplitMapping, SymbolCallerRef};
 use mcp_studio_core::editor::buffer::{BufferStore, DirTrunk, TrunkSource};
 use mcp_studio_core::editor::commit::CommitPipeline;
 use mcp_studio_core::editor::diff::CompactDiff;
@@ -94,7 +95,32 @@ pub struct RequiredPublicSymbol {
     pub origin_paths: Vec<String>,
 }
 
-/// Execution flags for [`VirtualEditorManager::commit_ticket`] (`I2-B.2`, `T-SH.15`, `T-43.5`).
+/// Pre-loaded Commit Parity Gate inputs prepared outside `VirtualEditorManager` lock (`T-44.3`).
+pub struct CommitParityGateInput<'a> {
+    pub split_mappings: &'a [SplitMapping],
+    pub explanations: &'a [ParityExplanation],
+    pub external_callers: &'a BTreeMap<String, Vec<SymbolCallerRef>>,
+}
+
+/// Summary of Phase-1 Commit Parity Gate execution returned on successful publish (`T-44.3`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommitParityAuditSummary {
+    pub bundle_sha256: String,
+    pub auto_approved: bool,
+    pub verified_notes: Vec<String>,
+    pub split_matches_count: usize,
+}
+
+/// Full output returned by [`super::VirtualEditorManager::commit_ticket_detailed_with_gates`].
+#[derive(Debug, Clone)]
+pub struct CommitTicketOutput {
+    pub entries: Vec<CommittedFileEntry>,
+    pub format_backend: Option<&'static str>,
+    pub srp_report: super::srp_cache::SrpEvaluationReport,
+    pub parity_summary: CommitParityAuditSummary,
+}
+
+/// Execution flags for [`VirtualEditorManager::commit_ticket`] (`I2-B.2`, `T-SH.15`, `T-43.5`, `T-44.3`).
 #[derive(Default)]
 pub struct CommitOptions<'a> {
     pub auto_format: bool,
@@ -105,6 +131,7 @@ pub struct CommitOptions<'a> {
     pub diagnostic_resolver: Option<&'a CompositeSymbolSource>,
     pub required_public_symbols: &'a [RequiredPublicSymbol],
     pub srp_gate: Option<&'a super::srp_cache::SrpCommitGateInput<'a>>,
+    pub parity_gate: Option<&'a CommitParityGateInput<'a>>,
 }
 
 /// Summary of memory reclaimed during a [`VirtualEditorManager::reclaim`] pass (`D48`).

@@ -933,7 +933,12 @@ async fn f9_knowledges_virtual_editor_locks_pending_merge_and_delete_sync() {
         .call_in_workspace(
             &ws_id,
             "agent-1",
-            &json!({ "name": "virtual.merge", "arguments": {} }),
+            &json!({
+                "name": "virtual.merge",
+                "arguments": {
+                    "comment": "Merge ready virtual buffer changes for alpha while excluding pending tickets"
+                }
+            }),
         )
         .await
         .unwrap();
@@ -1067,7 +1072,13 @@ async fn f9_knowledges_virtual_editor_locks_pending_merge_and_delete_sync() {
     rt.call_in_workspace(
         &ws_id,
         "agent-1",
-        &json!({ "name": "buffer.commit", "arguments": { "ticket_id": t_new } }),
+        &json!({
+            "name": "buffer.commit",
+            "arguments": {
+                "ticket_id": t_new,
+                "comment": "Create new nested module src/new_mod/created.rs with created_hello"
+            }
+        }),
     )
     .await
     .unwrap();
@@ -1238,7 +1249,13 @@ pub fn caller() -> i32 { compute(5) }
         .call_in_workspace(
             &ws_id,
             "agent-1",
-            &json!({ "name": "buffer.commit", "arguments": { "ticket_id": tid } }),
+            &json!({
+                "name": "buffer.commit",
+                "arguments": {
+                    "ticket_id": tid,
+                    "comment": "Normalize CRLF line endings in src/lib.rs and record delta efficiency metrics"
+                }
+            }),
         )
         .await
         .unwrap();
@@ -1665,7 +1682,27 @@ async fn f11_intent_manifest_eager_locking_multifile_and_atomic_delete() {
         .call_in_workspace(
             &ws_id,
             "agent-1",
-            &json!({ "name": "buffer.commit", "arguments": { "ticket_id": tid_main } }),
+            &json!({
+                "name": "buffer.commit",
+                "arguments": {
+                    "ticket_id": tid_main,
+                    "comment": "Replace legacy old_auth module with auth::jwt verification and update router",
+                    "split_mappings": [
+                        {
+                            "from_path": "src/legacy/old_auth.rs",
+                            "from_symbol": "legacy_check",
+                            "to_path": "src/auth/jwt.rs",
+                            "to_symbol": "verify_jwt"
+                        },
+                        {
+                            "from_path": "src/lib.rs",
+                            "from_symbol": "legacy",
+                            "to_path": "src/lib.rs",
+                            "to_symbol": "auth"
+                        }
+                    ]
+                }
+            }),
         )
         .await
         .unwrap();
@@ -1711,7 +1748,13 @@ async fn f11_intent_manifest_eager_locking_multifile_and_atomic_delete() {
     rt.call_in_workspace(
         &ws_id,
         "agent-2",
-        &json!({ "name": "buffer.commit", "arguments": { "ticket_id": tid_parallel } }),
+        &json!({
+            "name": "buffer.commit",
+            "arguments": {
+                "ticket_id": tid_parallel,
+                "comment": "Toggle router health check boolean return value in parallel ticket"
+            }
+        }),
     )
     .await
     .unwrap();
@@ -2709,14 +2752,24 @@ func heal(amount: int) -> int:
         json!(["src/checkout.ts"])
     );
 
+    rt.bypass_commit_parity_for_test
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     rt.call_in_workspace_with_session(
         &ws_id,
         "agent-1",
         Some(sid),
-        &json!({ "name": "buffer.commit", "arguments": { "ticket_id": tid } }),
+        &json!({
+            "name": "buffer.commit",
+            "arguments": {
+                "ticket_id": tid,
+                "comment": "Rename computeDiscount to calcDiscount in pricing module for incremental index test"
+            }
+        }),
     )
     .await
     .unwrap();
+    rt.bypass_commit_parity_for_test
+        .store(false, std::sync::atomic::Ordering::Relaxed);
 
     rt.call_in_workspace_with_session(
         &ws_id,
@@ -2756,7 +2809,13 @@ export function computeTax(amount: number): number {
         &ws_id,
         "agent-1",
         Some(sid),
-        &json!({ "name": "buffer.commit", "arguments": { "ticket_id": tid } }),
+        &json!({
+            "name": "buffer.commit",
+            "arguments": {
+                "ticket_id": tid,
+                "comment": "Insert computeTax helper into pricing.ts for workspace symbol index sync"
+            }
+        }),
     )
     .await
     .unwrap();
@@ -3436,7 +3495,13 @@ pub fn api_pong() -> i32 { 3 }
             &ws_id,
             "agent-1",
             Some(&sid),
-            &json!({ "name": "buffer.commit", "arguments": { "ticket_id": tid } }),
+            &json!({
+                "name": "buffer.commit",
+                "arguments": {
+                    "ticket_id": tid,
+                    "comment": "Annotate api_ping and api_pong functions with inline attribute via AST transform"
+                }
+            }),
         )
         .await
         .unwrap();
@@ -3807,7 +3872,13 @@ async fn skeleton_preview_self_healing_patch_and_provenance_revert() {
             &ws_id,
             "agent-1",
             Some(&sid),
-            &json!({ "name": "buffer.commit", "arguments": { "ticket_id": tid } }),
+            &json!({
+                "name": "buffer.commit",
+                "arguments": {
+                    "ticket_id": tid,
+                    "comment": "Update compute multiplier in src/math.rs and record provenance diff"
+                }
+            }),
         )
         .await
         .unwrap();
@@ -5166,7 +5237,10 @@ async fn t29_4_claim_reclaim_retry_80_pct_cap_and_l3_release_priority() {
             Some(sid),
             &json!({
                 "name": "buffer.commit",
-                "arguments": { "ticket_id": tid }
+                "arguments": {
+                    "ticket_id": tid,
+                    "comment": "Commit ping response under L3 critical survival floor release priority"
+                }
             }),
         )
         .await
@@ -5509,7 +5583,10 @@ async fn plan_c_mcp_hold_extend_under_review_and_priority_steering() {
             Some(&worker2_sid),
             &json!({
                 "name": "buffer.commit",
-                "arguments": { "ticket_id": req_id }
+                "arguments": {
+                    "ticket_id": req_id,
+                    "comment": "Update beta return value after claim hold extension and priority steering"
+                }
             }),
         )
         .await
@@ -5652,7 +5729,13 @@ async fn i2_plan_a_unified_stitch_replace_guard_and_discard_recovery() {
             &ws_id,
             "agent-1",
             Some(&sid),
-            &json!({ "name": "buffer.commit", "arguments": { "ticket_id": t_multi } }),
+            &json!({
+                "name": "buffer.commit",
+                "arguments": {
+                    "ticket_id": t_multi,
+                    "comment": "Verify multi-patch stitch parity across length-shifting edits in src/multi.rs"
+                }
+            }),
         )
         .await
         .unwrap();
@@ -5786,7 +5869,19 @@ async fn i2_plan_a_unified_stitch_replace_guard_and_discard_recovery() {
         &ws_id,
         "agent-1",
         Some(&sid),
-        &json!({ "name": "buffer.commit", "arguments": { "ticket_id": t_rep } }),
+        &json!({
+            "name": "buffer.commit",
+            "arguments": {
+                "ticket_id": t_rep,
+                "comment": "Replace target.rs implementation with fresh_v2 after prepend guard check",
+                "split_mappings": [{
+                    "from_path": "src/target.rs",
+                    "from_symbol": "orig",
+                    "to_path": "src/target.rs",
+                    "to_symbol": "fresh_v2"
+                }]
+            }
+        }),
     )
     .await
     .unwrap();
@@ -5851,7 +5946,13 @@ async fn i2_plan_a_unified_stitch_replace_guard_and_discard_recovery() {
             &ws_id,
             "agent-1",
             Some(&sid),
-            &json!({ "name": "buffer.commit", "arguments": { "ticket_id": t_rec } }),
+            &json!({
+                "name": "buffer.commit",
+                "arguments": {
+                    "ticket_id": t_rec,
+                    "comment": "Attempt committing broken syntax to verify preflight rollback recovery"
+                }
+            }),
         )
         .await
         .unwrap_err();
@@ -5894,7 +5995,13 @@ async fn i2_plan_a_unified_stitch_replace_guard_and_discard_recovery() {
             &ws_id,
             "agent-1",
             Some(&sid),
-            &json!({ "name": "buffer.commit", "arguments": { "ticket_id": t_rec } }),
+            &json!({
+                "name": "buffer.commit",
+                "arguments": {
+                    "ticket_id": t_rec,
+                    "comment": "Commit valid recovered function after discarding failed preflight buffer"
+                }
+            }),
         )
         .await
         .unwrap();
@@ -6031,6 +6138,7 @@ async fn i2_b_go_preflight_skip_flag_and_go_checker_with_import_cycle_and_tests(
                 "name": "buffer.commit",
                 "arguments": {
                     "ticket_id": tid,
+                    "comment": "Verify tree-sitter-go and gofmt syntax preflight rejection on pkg/broken.go",
                     "check_diagnostics": false
                 }
             }),
@@ -6060,6 +6168,7 @@ async fn i2_b_go_preflight_skip_flag_and_go_checker_with_import_cycle_and_tests(
                 "name": "buffer.commit",
                 "arguments": {
                     "ticket_id": tid,
+                    "comment": "Verify skip_syntax_preflight override writes pkg/broken.go independently",
                     "check_diagnostics": false,
                     "skip_syntax_preflight": true
                 }
@@ -8546,7 +8655,17 @@ async fn t_sh_15_rename_refs_and_format_lsp_gate_and_fallback() {
             Some(&sid),
             &json!({
                 "name": "buffer.commit",
-                "arguments": { "ticket_id": tid, "format": true }
+                "arguments": {
+                    "ticket_id": tid,
+                    "comment": "Rename greet function to hello in src/lib.rs with CLI formatter fallback",
+                    "format": true,
+                    "split_mappings": [{
+                        "from_path": "src/lib.rs",
+                        "from_symbol": "greet",
+                        "to_path": "src/lib.rs",
+                        "to_symbol": "hello"
+                    }]
+                }
             }),
         )
         .await
@@ -9460,7 +9579,13 @@ pub fn api(x: i32) -> i32 { foo_helpers::helper(x) }
             &ws_id,
             "worker",
             Some(&worker_sid),
-            &json!({ "name": "buffer.commit", "arguments": { "ticket_id": b_id } }),
+            &json!({
+                "name": "buffer.commit",
+                "arguments": {
+                    "ticket_id": b_id,
+                    "comment": "Verify strict behavior-preserving refactor rejects visibility change"
+                }
+            }),
         )
         .await
         .unwrap_err();
@@ -9516,7 +9641,13 @@ fn helper(x: i32) -> i32 { x + 1 }
             &ws_id,
             "worker",
             Some(&worker_sid),
-            &json!({ "name": "buffer.commit", "arguments": { "ticket_id": b_id } }),
+            &json!({
+                "name": "buffer.commit",
+                "arguments": {
+                    "ticket_id": b_id,
+                    "comment": "Extract api symbol into src/foo_helpers.rs and re-export from src/foo.rs"
+                }
+            }),
         )
         .await
         .unwrap();
@@ -9691,7 +9822,13 @@ pub(crate) fn extra() -> i32 { 2 }
             &ws_id,
             "worker",
             Some(&worker_sid),
-            &json!({ "name": "buffer.commit", "arguments": { "ticket_id": norm_id } }),
+            &json!({
+                "name": "buffer.commit",
+                "arguments": {
+                    "ticket_id": norm_id,
+                    "comment": "Split lead-approved module targets while preserving existing ticket scopes"
+                }
+            }),
         )
         .await
         .unwrap();
@@ -9954,7 +10091,13 @@ async fn t_d40_9_buffer_commit_enforces_active_parallel_contracts_and_refs() {
             &ws_id,
             "worker",
             Some(&worker_sid),
-            &json!({ "name": "buffer.commit", "arguments": { "ticket_id": b_id } }),
+            &json!({
+                "name": "buffer.commit",
+                "arguments": {
+                    "ticket_id": b_id,
+                    "comment": "Verify active parallel contract guard rejects missing api2 re-export"
+                }
+            }),
         )
         .await
         .unwrap_err();
@@ -9978,7 +10121,13 @@ async fn t_d40_9_buffer_commit_enforces_active_parallel_contracts_and_refs() {
             &ws_id,
             "worker",
             Some(&worker_sid),
-            &json!({ "name": "buffer.commit", "arguments": { "ticket_id": b_id } }),
+            &json!({
+                "name": "buffer.commit",
+                "arguments": {
+                    "ticket_id": b_id,
+                    "comment": "Verify dangling module declaration ghost_module fails closed on commit"
+                }
+            }),
         )
         .await
         .unwrap_err();
@@ -10000,7 +10149,13 @@ async fn t_d40_9_buffer_commit_enforces_active_parallel_contracts_and_refs() {
             &ws_id,
             "worker",
             Some(&worker_sid),
-            &json!({ "name": "buffer.commit", "arguments": { "ticket_id": b_id } }),
+            &json!({
+                "name": "buffer.commit",
+                "arguments": {
+                    "ticket_id": b_id,
+                    "comment": "Preserve api and api2 via pub use re-export from src/foo_helpers.rs"
+                }
+            }),
         )
         .await
         .unwrap();
@@ -10699,7 +10854,11 @@ async fn t_43_5_srp_hints_commit_gate_waivers_audit_and_anti_livelock() {
                 Some(&worker_sid),
                 &json!({
                     "name": "buffer.commit",
-                    "arguments": { "ticket_id": tid, "format": false }
+                    "arguments": {
+                        "ticket_id": tid,
+                        "comment": "Attempt committing duplicate calculate_order_sum helper to verify SRP gate",
+                        "format": false
+                    }
                 }),
             )
             .await
@@ -10742,6 +10901,7 @@ async fn t_43_5_srp_hints_commit_gate_waivers_audit_and_anti_livelock() {
                 "name": "buffer.commit",
                 "arguments": {
                     "ticket_id": tid,
+                    "comment": "Submit SRP waiver for calculate_order_sum in one_off module",
                     "srp_waivers": [{
                         "rule": "srp_exact_duplicate",
                         "target_symbol": "calculate_order_sum",
@@ -10763,6 +10923,7 @@ async fn t_43_5_srp_hints_commit_gate_waivers_audit_and_anti_livelock() {
                 "name": "buffer.commit",
                 "arguments": {
                     "ticket_id": tid,
+                    "comment": "Attempt global skip_srp_gate flag on one_off billing helper",
                     "skip_srp_gate": true
                 }
             }),
@@ -10786,6 +10947,7 @@ async fn t_43_5_srp_hints_commit_gate_waivers_audit_and_anti_livelock() {
                 "name": "buffer.commit",
                 "arguments": {
                     "ticket_id": tid,
+                    "comment": "Request strict-mode SRP waiver for calculate_order_sum currency pipeline",
                     "srp_waivers": [{
                         "rule": "srp_exact_duplicate",
                         "target_symbol": "calculate_order_sum",
@@ -10806,6 +10968,8 @@ async fn t_43_5_srp_hints_commit_gate_waivers_audit_and_anti_livelock() {
     });
     std::fs::write(proj.join(".knowledges/project-profile.md"), balanced_md).unwrap();
 
+    rt.bypass_commit_parity_for_test
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     let committed = rt
         .call_in_workspace_with_session(
             &ws_id,
@@ -10815,6 +10979,7 @@ async fn t_43_5_srp_hints_commit_gate_waivers_audit_and_anti_livelock() {
                 "name": "buffer.commit",
                 "arguments": {
                     "ticket_id": tid,
+                    "comment": "Commit one_off billing helper with scoped audited SRP waiver",
                     "srp_waivers": [{
                         "rule": "srp_exact_duplicate",
                         "target_symbol": "calculate_order_sum",
@@ -10825,6 +10990,8 @@ async fn t_43_5_srp_hints_commit_gate_waivers_audit_and_anti_livelock() {
         )
         .await
         .unwrap();
+    rt.bypass_commit_parity_for_test
+        .store(false, std::sync::atomic::Ordering::Relaxed);
     assert_eq!(committed["committed"], true);
     assert_eq!(
         committed["srp_waivers_applied"].as_array().unwrap().len(),
@@ -11005,7 +11172,13 @@ async fn t_43_5_srp_cache_workspace_isolation_and_governor_reclaim() {
             &ws_a,
             "lead",
             Some(&lead_a),
-            &json!({ "name": "buffer.commit", "arguments": { "ticket_id": tid_a } }),
+            &json!({
+                "name": "buffer.commit",
+                "arguments": {
+                    "ticket_id": tid_a,
+                    "comment": "Update tax_a calculation logic to verify SRP cache workspace isolation"
+                }
+            }),
         )
         .await
         .unwrap();
@@ -11021,4 +11194,472 @@ async fn t_43_5_srp_cache_workspace_isolation_and_governor_reclaim() {
 
     mcp_studio_core::remove_temp_dir(&proj_a);
     mcp_studio_core::remove_temp_dir(&proj_b);
+}
+
+#[tokio::test]
+async fn t_44_3_commit_parity_gate_comments_splits_explanations_and_session_guard() {
+    let rt = runtime();
+    rt.start_queue();
+
+    let proj = std::env::temp_dir().join(format!(
+        "mcp_studio_t44_3_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(proj.join(".knowledges")).unwrap();
+    std::fs::create_dir_all(proj.join("src")).unwrap();
+    std::fs::write(proj.join(".knowledges/plan.md"), "# Commit Parity Gate\n").unwrap();
+    let orig_editor = concat!(
+        "pub fn alpha(x: i32) -> i32 { helper(x) }\n",
+        "pub fn beta(y: i32) -> i32 { y * 2 }\n",
+        "fn helper(x: i32) -> i32 { x + 1 }\n",
+    );
+    std::fs::write(proj.join("src/editor.rs"), orig_editor).unwrap();
+    seed_test_project_profile(&proj);
+
+    let ws_id = {
+        let db = mcp_studio_core::lock(&rt.db);
+        let ws = mcp_studio_storage::workspaces::create(
+            db.conn(),
+            &mcp_studio_storage::workspaces::NewWorkspace {
+                slug: format!("ws-t44-3-{}", std::process::id()),
+                title: "T44.3 Parity WS".into(),
+                description: String::new(),
+                project_dir: proj.to_string_lossy().into_owned(),
+                host: "127.0.0.1".into(),
+                preferred_port: None,
+                mcp_name: "mcp-t44-3".into(),
+                mcp_version: "0.1.0".into(),
+                mcp_instructions: String::new(),
+                auth_mode: "none".into(),
+                auto_start: false,
+                symbol_source: "treesitter".into(),
+                ignored_paths_json: "[]".into(),
+            },
+            100,
+        )
+        .unwrap();
+        mcp_studio_storage::profile::set_workspace_profiling_skipped(db.conn(), &ws.id, true, 100)
+            .unwrap();
+        mcp_studio_storage::profile::set_user_profile_skipped(db.conn(), true, 100).unwrap();
+        ws.id
+    };
+    let sid = delegate_test_ticket_session(&rt, &ws_id);
+
+    // Configure a tight session guard so we can verify 3 exempt parity retries vs 4th+ tripping.
+    {
+        let mut guard = mcp_studio_core::lock(&rt.session_guard);
+        guard.set_config(mcp_studio_core::policy::SessionGuardConfig {
+            enabled: true,
+            max_identical_calls: 6,
+            max_consecutive_errors: 2,
+            max_calls_per_minute: 100,
+            window_ms: 60_000,
+            cooldown_ms: 10_000,
+            max_tracked_sessions: 16,
+        });
+    }
+
+    // 1. Split ticket with manifest update + create
+    let tid_split = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&sid),
+            &json!({
+                "name": "ticket.create",
+                "arguments": {
+                    "title": "Split editor module into submodule",
+                    "knowledge_refs": [".knowledges/plan.md"],
+                    "files": [
+                        { "op": "update", "path": "src/editor.rs" },
+                        { "op": "create", "path": "src/editor_sub.rs" }
+                    ]
+                }
+            }),
+        )
+        .await
+        .unwrap()["ticket_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    rt.call_in_workspace_with_session(
+        &ws_id,
+        "worker",
+        Some(&sid),
+        &json!({ "name": "ticket.claim", "arguments": { "ticket_id": tid_split } }),
+    )
+    .await
+    .unwrap();
+    rt.call_in_workspace_with_session(
+        &ws_id,
+        "worker",
+        Some(&sid),
+        &json!({ "name": "buffer.open", "arguments": { "ticket_id": tid_split, "path": "src/editor.rs" } }),
+    )
+    .await
+    .unwrap();
+    rt.call_in_workspace_with_session(
+        &ws_id,
+        "worker",
+        Some(&sid),
+        &json!({
+            "name": "buffer.patch",
+            "arguments": {
+                "ticket_id": tid_split,
+                "path": "src/editor.rs",
+                "mode": "replace",
+                "replacement": "mod editor_sub;\npub use editor_sub::beta;\npub fn alpha(x: i32) -> i32 { helper(x) }\nfn helper(x: i32) -> i32 { x + 1 }\n"
+            }
+        }),
+    )
+    .await
+    .unwrap();
+
+    // 1a. Missing / vague comments rejected before touching disk
+    for bad in ["", "done", "fix bug", "rapikan kode"] {
+        rt.reset_session_breaker(&ws_id, &sid);
+        let err = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "worker",
+                Some(&sid),
+                &json!({
+                    "name": "buffer.commit",
+                    "arguments": { "ticket_id": tid_split, "comment": bad }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code, "invalid_params",
+            "expected invalid_params for '{bad}'"
+        );
+    }
+    rt.reset_session_breaker(&ws_id, &sid);
+
+    // 1b. Partial split commit (src/editor_sub.rs not staged) rejected with `partial_split_commit`
+    let partial = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&sid),
+            &json!({
+                "name": "buffer.commit",
+                "arguments": {
+                    "ticket_id": tid_split,
+                    "comment": "Split beta handler out of src/editor.rs into src/editor_sub.rs"
+                }
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(partial.code, "partial_split_commit");
+    assert_eq!(
+        std::fs::read_to_string(proj.join("src/editor.rs")).unwrap(),
+        orig_editor
+    );
+
+    // 1c. Stage src/editor_sub.rs and commit -> clean split passes with 0% loss & audit record
+    rt.call_in_workspace_with_session(
+        &ws_id,
+        "worker",
+        Some(&sid),
+        &json!({ "name": "buffer.open", "arguments": { "ticket_id": tid_split, "path": "src/editor_sub.rs", "create": true } }),
+    )
+    .await
+    .unwrap();
+    rt.call_in_workspace_with_session(
+        &ws_id,
+        "worker",
+        Some(&sid),
+        &json!({
+            "name": "buffer.patch",
+            "arguments": {
+                "ticket_id": tid_split,
+                "path": "src/editor_sub.rs",
+                "replacement": "pub fn beta(y: i32) -> i32 { y * 2 }\n"
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let split_ok = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&sid),
+            &json!({
+                "name": "buffer.commit",
+                "arguments": {
+                    "ticket_id": tid_split,
+                    "comment": "Extract beta function from src/editor.rs into src/editor_sub.rs with pub use"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(split_ok["committed"], true);
+    assert_eq!(split_ok["split_matches_count"], 1);
+    assert_eq!(split_ok["parity_auto_approved"], false);
+    assert!(split_ok["bundle_sha256"].as_str().unwrap().len() == 64);
+
+    // Verify comment is persisted in `audit_log`
+    {
+        let conn = mcp_studio_core::lock(&rt.db);
+        let meta: String = conn
+            .conn()
+            .query_row(
+                "SELECT metadata_json FROM audit_log WHERE workspace_id = ?1 AND action = 'buffer.commit' AND target_id = ?2 ORDER BY id DESC LIMIT 1",
+                params![ws_id, tid_split],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(meta.contains("Extract beta function from src/editor.rs"));
+    }
+
+    // 2. Private symbol removal: rejected up to 3x without tripping SessionGuard, then auto-approved with valid explanation
+    let tid_priv = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&sid),
+            &json!({
+                "name": "ticket.create",
+                "arguments": {
+                    "title": "Inline private arithmetic helper in editor.rs",
+                    "knowledge_refs": [".knowledges/plan.md"],
+                    "files": [{ "op": "update", "path": "src/editor.rs" }]
+                }
+            }),
+        )
+        .await
+        .unwrap()["ticket_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    rt.call_in_workspace_with_session(
+        &ws_id,
+        "worker",
+        Some(&sid),
+        &json!({ "name": "ticket.claim", "arguments": { "ticket_id": tid_priv } }),
+    )
+    .await
+    .unwrap();
+    rt.call_in_workspace_with_session(
+        &ws_id,
+        "worker",
+        Some(&sid),
+        &json!({ "name": "buffer.open", "arguments": { "ticket_id": tid_priv, "path": "src/editor.rs" } }),
+    )
+    .await
+    .unwrap();
+    rt.call_in_workspace_with_session(
+        &ws_id,
+        "worker",
+        Some(&sid),
+        &json!({
+            "name": "buffer.patch",
+            "arguments": {
+                "ticket_id": tid_priv,
+                "path": "src/editor.rs",
+                "mode": "replace",
+                "replacement": "mod editor_sub;\npub use editor_sub::beta;\npub fn alpha(x: i32) -> i32 { x + 1 }\n"
+            }
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Retries 1..=3 (unexplained, vague, fictitious replacement) remain exempt from SessionGuard tripping
+    let rej1 = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&sid),
+            &json!({
+                "name": "buffer.commit",
+                "arguments": {
+                    "ticket_id": tid_priv,
+                    "comment": "Inline private increment helper directly inside alpha arithmetic expression"
+                }
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(rej1.code, "commit_parity_rejected");
+    assert_eq!(rej1.data.as_ref().unwrap()["parity_reject_count"], 1);
+
+    let rej2 = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&sid),
+            &json!({
+                "name": "buffer.commit",
+                "arguments": {
+                    "ticket_id": tid_priv,
+                    "comment": "Inline private increment helper directly inside alpha arithmetic expression",
+                    "parity_explanations": [{
+                        "symbol": "helper",
+                        "reason": "refactor biar lebih rapi",
+                        "impact": "tidak ada dampak",
+                        "replacement": "none"
+                    }]
+                }
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(rej2.code, "commit_parity_rejected");
+    assert_eq!(rej2.data.as_ref().unwrap()["parity_reject_count"], 2);
+
+    let rej3 = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&sid),
+            &json!({
+                "name": "buffer.commit",
+                "arguments": {
+                    "ticket_id": tid_priv,
+                    "comment": "Inline private increment helper directly inside alpha arithmetic expression",
+                    "parity_explanations": [{
+                        "symbol": "helper",
+                        "reason": "Inlined private increment arithmetic directly into alpha expression",
+                        "impact": "Internal helper removed while alpha keeps identical integer output",
+                        "replacement": "nonexistent_ghost_helper"
+                    }]
+                }
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(rej3.code, "commit_parity_rejected");
+    assert_eq!(rej3.data.as_ref().unwrap()["parity_reject_count"], 3);
+    assert!(
+        !rt.inspect_session_breaker(&ws_id, &sid, now_ms()).tripped,
+        "retries 1..=3 must not trip SessionGuardTracker"
+    );
+
+    // Concrete explanation for private symbol -> AutoApproveVerified + `commit_parity.auto_approved` audit
+    let priv_ok = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&sid),
+            &json!({
+                "name": "buffer.commit",
+                "arguments": {
+                    "ticket_id": tid_priv,
+                    "comment": "Inline private increment helper directly inside alpha arithmetic expression",
+                    "parity_explanations": [{
+                        "symbol": "helper",
+                        "path": "src/editor.rs",
+                        "reason": "Inlined private increment arithmetic directly into alpha expression",
+                        "impact": "Internal helper removed while alpha keeps identical integer output",
+                        "replacement": "none"
+                    }]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(priv_ok["committed"], true);
+    assert_eq!(priv_ok["parity_auto_approved"], true);
+
+    // 3. Public visibility narrowing (`pub fn alpha` -> `pub(crate) fn alpha`) escalates to `pending_human_review`
+    let tid_pub = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&sid),
+            &json!({
+                "name": "ticket.create",
+                "arguments": {
+                    "title": "Narrow alpha visibility to crate internal",
+                    "knowledge_refs": [".knowledges/plan.md"],
+                    "files": [{ "op": "update", "path": "src/editor.rs" }]
+                }
+            }),
+        )
+        .await
+        .unwrap()["ticket_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    rt.call_in_workspace_with_session(
+        &ws_id,
+        "worker",
+        Some(&sid),
+        &json!({ "name": "ticket.claim", "arguments": { "ticket_id": tid_pub } }),
+    )
+    .await
+    .unwrap();
+    rt.call_in_workspace_with_session(
+        &ws_id,
+        "worker",
+        Some(&sid),
+        &json!({ "name": "buffer.open", "arguments": { "ticket_id": tid_pub, "path": "src/editor.rs" } }),
+    )
+    .await
+    .unwrap();
+    rt.call_in_workspace_with_session(
+        &ws_id,
+        "worker",
+        Some(&sid),
+        &json!({
+            "name": "buffer.patch",
+            "arguments": {
+                "ticket_id": tid_pub,
+                "path": "src/editor.rs",
+                "mode": "replace",
+                "replacement": "mod editor_sub;\npub use editor_sub::beta;\npub(crate) fn alpha(x: i32) -> i32 { x + 1 }\n"
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let escalated = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&sid),
+            &json!({
+                "name": "buffer.commit",
+                "arguments": {
+                    "ticket_id": tid_pub,
+                    "comment": "Restrict alpha visibility from public export to crate-internal scope",
+                    "parity_explanations": [{
+                        "symbol": "alpha",
+                        "path": "src/editor.rs",
+                        "reason": "Restricting alpha visibility so downstream crates use facade endpoint",
+                        "impact": "External crates can no longer invoke alpha directly after release",
+                        "replacement": "none"
+                    }]
+                }
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(escalated.code, "pending_human_review");
+    assert_eq!(
+        escalated.data.as_ref().unwrap()["human_review_required"],
+        true
+    );
+    assert!(
+        std::fs::read_to_string(proj.join("src/editor.rs"))
+            .unwrap()
+            .contains("pub fn alpha"),
+        "escalated commit must leave disk untouched"
+    );
+    assert!(
+        !rt.inspect_session_breaker(&ws_id, &sid, now_ms()).tripped,
+        "pending_human_review must never trip SessionGuardTracker"
+    );
+
+    mcp_studio_core::remove_temp_dir(&proj);
 }

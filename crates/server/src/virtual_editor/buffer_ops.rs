@@ -716,6 +716,26 @@ impl VirtualEditorManager {
         Ok(dirty.into_iter().collect())
     }
 
+    /// Return cheap `Arc` snapshots of `(path, base_trunk)` for all open non-delete virtual
+    /// sessions owned by `ticket_id`, allowing callers to inspect baseline symbols outside locks.
+    pub fn ticket_open_base_trunks(
+        &self,
+        workspace_id: &str,
+        ticket_id: &str,
+    ) -> Vec<(String, Arc<[u8]>)> {
+        let Some(ws) = self.workspaces.get(workspace_id) else {
+            return Vec::new();
+        };
+        let mut out: Vec<(String, Arc<[u8]>)> = ws
+            .sessions
+            .iter()
+            .filter(|((tid, _), _)| tid == ticket_id)
+            .map(|((_, path), sess)| (path.clone(), Arc::clone(&sess.base_trunk)))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
     pub fn freeze_ticket(&mut self, workspace_id: &str, ticket_id: &str) {
         if let Some(ws) = self.workspaces.get_mut(workspace_id) {
             for ((tid, _), sess) in ws.sessions.iter_mut() {

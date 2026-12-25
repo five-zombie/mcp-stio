@@ -17,11 +17,10 @@ use super::{
 
 mod buffer_ops;
 mod commit;
+mod parity_gate;
 mod provenance;
 mod srp_gate;
 mod symbols;
-
-pub(super) use srp_gate::SRP_GUARD_EXEMPT_REJECT_LIMIT;
 
 impl ToolRuntime {
     pub(in crate::tools) fn handle_buffer_open(

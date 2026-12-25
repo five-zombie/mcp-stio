@@ -139,6 +139,8 @@ pub struct ToolRuntime {
     pub srp_cache: Mutex<crate::virtual_editor::SrpFingerprintCache>,
     /// Per-(workspace_id, ticket_id) SRP commit rejection counts for anti-livelock escalation (`NFR-4`).
     pub srp_reject_counts: Mutex<HashMap<(String, String), HashMap<String, u32>>>,
+    /// Per-(workspace_id, ticket_id) Commit Parity rejection counts for bounded SessionGuard exemption (`T-44.3`).
+    pub parity_reject_counts: Mutex<HashMap<(String, String), u64>>,
     /// Adaptive resource governor enforcing 75%-80% RAM ceilings & cooperative reclaim (F29 / D48).
     pub governor: Arc<mcp_studio_core::resources::ResourceGovernor>,
     /// Optional callback registered by `http::build_state` to reclaim ControlState non-critical caches (`L1`).
@@ -158,6 +160,8 @@ pub struct ToolRuntime {
     #[cfg(test)]
     pub(crate) github_api_test_endpoint:
         Mutex<Option<(String, mcp_studio_core::proxy::SsrfPolicy)>>,
+    #[cfg(test)]
+    pub(crate) bypass_commit_parity_for_test: std::sync::atomic::AtomicBool,
     /// Boot-time durable queue recovery policy & summary (F20: T-20.1).
     replay_policy: Mutex<mcp_studio_core::queue::ReplayPolicy>,
     boot_replay: Mutex<Option<BootReplaySummary>>,

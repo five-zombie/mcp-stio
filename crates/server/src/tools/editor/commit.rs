@@ -10,6 +10,9 @@ use mcp_studio_core::tickets as domain;
 use mcp_studio_storage::tickets as repo;
 
 use super::super::{ClaimPauseGuard, ToolRuntime, fail, ticket_owned_by, workspace_project_dir};
+use super::parity_gate::{
+    parse_commit_comment, parse_merge_comments, parse_parity_explanations, parse_split_mappings,
+};
 
 impl ToolRuntime {
     pub(in crate::tools) fn handle_buffer_commit(
@@ -24,6 +27,11 @@ impl ToolRuntime {
             .get("ticket_id")
             .and_then(|v| v.as_str())
             .ok_or_else(|| ToolFailure::new("ticket_required", "ticket_id is required"))?;
+
+        // Step [0]: Validate mandatory commit comment and optional parity inputs before touching disk.
+        let commit_comment = parse_commit_comment(args)?;
+        let parity_explanations = parse_parity_explanations(args)?;
+        let split_mappings = parse_split_mappings(args)?;
 
         // Run janitor tick first so expired virtual sessions move to hold or `pending`.
         self.run_janitor_tick(now)
@@ -179,9 +187,25 @@ impl ToolRuntime {
                 })
                 .collect()
         };
-        let (committed_entries, format_backend, srp_report) = {
+        let external_callers =
+            self.collect_external_callers_for_ticket(workspace_id, tid, &proj_dir, &manifest)?;
+        #[cfg(test)]
+        let run_parity_gate = !self.bypass_commit_parity_for_test.load(Ordering::Relaxed);
+        #[cfg(not(test))]
+        let run_parity_gate = true;
+        let parity_gate_input = crate::virtual_editor::CommitParityGateInput {
+            split_mappings: &split_mappings,
+            explanations: &parity_explanations,
+            external_callers: &external_callers,
+        };
+        let crate::virtual_editor::CommitTicketOutput {
+            entries: committed_entries,
+            format_backend,
+            srp_report,
+            parity_summary,
+        } = {
             let mut ve = mcp_studio_core::lock(&self.virtual_editor);
-            ve.commit_ticket_detailed_with_srp(
+            ve.commit_ticket_detailed_with_gates(
                 workspace_id,
                 &proj_dir,
                 tid,
@@ -195,6 +219,7 @@ impl ToolRuntime {
                     diagnostic_resolver: diag_resolver.as_ref(),
                     required_public_symbols: &required_public_symbols,
                     srp_gate: srp_gate_input.as_ref(),
+                    parity_gate: run_parity_gate.then_some(&parity_gate_input),
                 },
                 now,
             )
@@ -210,6 +235,24 @@ impl ToolRuntime {
                         agent_id,
                         ticket.selected_model_key.as_deref(),
                         mode,
+                        raw_payload,
+                        now,
+                    )
+                } else if let Some(raw_payload) = e.strip_prefix("commit_parity_rejected: ") {
+                    self.handle_commit_parity_rejection(
+                        workspace_id,
+                        tid,
+                        agent_id,
+                        &commit_comment,
+                        raw_payload,
+                        now,
+                    )
+                } else if let Some(raw_payload) = e.strip_prefix("commit_parity_escalate_human: ") {
+                    self.handle_commit_parity_escalation(
+                        workspace_id,
+                        tid,
+                        agent_id,
+                        &commit_comment,
                         raw_payload,
                         now,
                     )
@@ -483,9 +526,31 @@ impl ToolRuntime {
             now,
         );
 
+        let committed_paths: Vec<String> = committed_entries
+            .iter()
+            .map(|e| match e {
+                crate::virtual_editor::CommittedFileEntry::Published { path, .. }
+                | crate::virtual_editor::CommittedFileEntry::Deleted { path, .. } => path.clone(),
+            })
+            .collect();
+        self.record_commit_parity_audit(
+            workspace_id,
+            tid,
+            agent_id,
+            &commit_comment,
+            &provenance_ids,
+            &committed_paths,
+            &parity_summary,
+            now,
+        );
+
         let mut resp = json!({
             "committed": true,
             "ticket_id": tid,
+            "comment": commit_comment,
+            "bundle_sha256": parity_summary.bundle_sha256,
+            "parity_auto_approved": parity_summary.auto_approved,
+            "split_matches_count": parity_summary.split_matches_count,
             "path": first_path,
             "bytes": first_bytes,
             "syntax_preflight_skipped": skip_syntax_preflight,
@@ -504,10 +569,14 @@ impl ToolRuntime {
     pub(in crate::tools) fn handle_virtual_merge(
         &self,
         workspace_id: &str,
-        _agent_id: &str,
+        agent_id: &str,
         args: &Value,
         now: i64,
     ) -> Result<Value, ToolFailure> {
+        let (default_comment, per_ticket_comments) = parse_merge_comments(args)?;
+        let parity_explanations = parse_parity_explanations(args)?;
+        let split_mappings = parse_split_mappings(args)?;
+
         // Expire overdue virtual sessions to `pending` and freeze them before merging (D28).
         self.run_janitor_tick(now)
             .map_err(|e| ToolFailure::new("db_error", format!("janitor tick failed: {e}")))?;
@@ -571,156 +640,245 @@ impl ToolRuntime {
                 continue;
             }
 
+            let Some(ticket_comment) = per_ticket_comments
+                .get(&tid)
+                .or(default_comment.as_ref())
+                .cloned()
+            else {
+                return Err(ToolFailure::new(
+                    "invalid_params",
+                    format!(
+                        "commit comment is required for ticket '{tid}' in virtual.merge (supply 'comment' or 'ticket_comments[\"{tid}\"]')"
+                    ),
+                ));
+            };
+
             let manifest = repo::parse_ticket_files(&t.files_json);
+            let external_callers =
+                self.collect_external_callers_for_ticket(workspace_id, &tid, &proj_dir, &manifest)?;
+            let parity_gate_input = crate::virtual_editor::CommitParityGateInput {
+                split_mappings: &split_mappings,
+                explanations: &parity_explanations,
+                external_callers: &external_callers,
+            };
             let commit_res = {
                 let mut ve = mcp_studio_core::lock(&self.virtual_editor);
-                ve.commit_ticket(
+                ve.commit_ticket_detailed_with_gates(
                     workspace_id,
                     &proj_dir,
                     &tid,
                     &manifest,
-                    crate::virtual_editor::CommitOptions::default(),
+                    crate::virtual_editor::CommitOptions {
+                        parity_gate: Some(&parity_gate_input),
+                        ..crate::virtual_editor::CommitOptions::default()
+                    },
                     now,
                 )
             };
             match commit_res {
-                Ok(entries) => {
-                    let conn = mcp_studio_core::lock(&self.db);
-                    mcp_studio_storage::commands::invalidate_ticket_verifications(
-                        conn.conn(),
-                        workspace_id,
-                        &tid,
-                    )
-                    .map_err(|e| {
-                        self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
-                        ToolFailure::new("db_error", e.to_string())
-                    })?;
-                    if let Err(e) = repo::release_ticket_locks(conn.conn(), workspace_id, &tid) {
-                        self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
-                        eprintln!(
-                            "{}",
-                            json!({
-                                "level": "warn",
-                                "msg": "failed to release ticket locks after buffer.merge_pending",
-                                "workspace_id": workspace_id,
-                                "ticket_id": tid,
-                                "error": e.to_string(),
-                            })
-                        );
-                    }
-                    for entry in entries {
-                        match entry {
-                            crate::virtual_editor::CommittedFileEntry::Published {
-                                path,
-                                bytes,
-                                before_hash,
-                                after_hash,
-                                before_content,
-                                unified_diff,
-                            } => {
-                                let prov_id =
-                                    match mcp_studio_storage::edit_provenance::record_entry_with_session(
-                                        conn.conn(),
-                                        workspace_id,
-                                        &tid,
-                                        t.owner_agent.as_deref().unwrap_or(""),
-                                        t.mcp_session_id.as_deref(),
-                                        t.selected_model_key.as_deref(),
-                                        &path,
-                                        "published",
-                                        &before_hash,
-                                        &after_hash,
-                                        &before_content,
-                                        &unified_diff,
-                                        now,
-                                    ) {
-                                        Ok(id) => Some(id),
-                                        Err(e) => {
-                                            self.metrics
-                                                .persist_errors
-                                                .fetch_add(1, Ordering::Relaxed);
-                                            eprintln!(
-                                                "{}",
-                                                json!({
-                                                    "level": "warn",
-                                                    "msg": "failed to record edit_provenance on buffer.merge_pending",
-                                                    "workspace_id": workspace_id,
-                                                    "ticket_id": tid,
-                                                    "path": path,
-                                                    "error": e.to_string(),
-                                                })
-                                            );
-                                            None
-                                        }
-                                    };
-                                merged.push(json!({
+                Ok(crate::virtual_editor::CommitTicketOutput {
+                    entries,
+                    parity_summary,
+                    ..
+                }) => {
+                    let mut merge_prov_ids: Vec<i64> = Vec::with_capacity(entries.len());
+                    let mut merge_paths: Vec<String> = Vec::with_capacity(entries.len());
+                    {
+                        let conn = mcp_studio_core::lock(&self.db);
+                        mcp_studio_storage::commands::invalidate_ticket_verifications(
+                            conn.conn(),
+                            workspace_id,
+                            &tid,
+                        )
+                        .map_err(|e| {
+                            self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                            ToolFailure::new("db_error", e.to_string())
+                        })?;
+                        if let Err(e) = repo::release_ticket_locks(conn.conn(), workspace_id, &tid)
+                        {
+                            self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                            eprintln!(
+                                "{}",
+                                json!({
+                                    "level": "warn",
+                                    "msg": "failed to release ticket locks after buffer.merge_pending",
+                                    "workspace_id": workspace_id,
                                     "ticket_id": tid,
-                                    "op": "published",
-                                    "path": path,
-                                    "bytes": bytes,
-                                    "provenance_id": prov_id,
-                                    "unified_diff": unified_diff,
-                                }));
-                            }
-                            crate::virtual_editor::CommittedFileEntry::Deleted {
-                                path,
-                                before_hash,
-                                before_content,
-                                unified_diff,
-                            } => {
-                                let empty_hash = mcp_studio_core::editor::diff::sha256_bytes(&[]);
-                                let prov_id =
-                                    match mcp_studio_storage::edit_provenance::record_entry_with_session(
-                                        conn.conn(),
-                                        workspace_id,
-                                        &tid,
-                                        t.owner_agent.as_deref().unwrap_or(""),
-                                        t.mcp_session_id.as_deref(),
-                                        t.selected_model_key.as_deref(),
-                                        &path,
-                                        "deleted",
-                                        &before_hash,
-                                        &empty_hash,
-                                        &before_content,
-                                        &unified_diff,
-                                        now,
-                                    ) {
-                                        Ok(id) => Some(id),
-                                        Err(e) => {
-                                            self.metrics
-                                                .persist_errors
-                                                .fetch_add(1, Ordering::Relaxed);
-                                            eprintln!(
-                                                "{}",
-                                                json!({
-                                                    "level": "warn",
-                                                    "msg": "failed to record delete edit_provenance on buffer.merge_pending",
-                                                    "workspace_id": workspace_id,
-                                                    "ticket_id": tid,
-                                                    "path": path,
-                                                    "error": e.to_string(),
-                                                })
-                                            );
-                                            None
-                                        }
-                                    };
-                                deleted_paths_to_close.push(path.clone());
-                                merged.push(json!({
-                                    "ticket_id": tid,
-                                    "op": "deleted",
-                                    "path": path,
-                                    "provenance_id": prov_id,
-                                    "unified_diff": unified_diff,
-                                }));
+                                    "error": e.to_string(),
+                                })
+                            );
+                        }
+                        for entry in entries {
+                            match entry {
+                                crate::virtual_editor::CommittedFileEntry::Published {
+                                    path,
+                                    bytes,
+                                    before_hash,
+                                    after_hash,
+                                    before_content,
+                                    unified_diff,
+                                } => {
+                                    let prov_id =
+                                        match mcp_studio_storage::edit_provenance::record_entry_with_session(
+                                            conn.conn(),
+                                            workspace_id,
+                                            &tid,
+                                            t.owner_agent.as_deref().unwrap_or(""),
+                                            t.mcp_session_id.as_deref(),
+                                            t.selected_model_key.as_deref(),
+                                            &path,
+                                            "published",
+                                            &before_hash,
+                                            &after_hash,
+                                            &before_content,
+                                            &unified_diff,
+                                            now,
+                                        ) {
+                                            Ok(id) => {
+                                                merge_prov_ids.push(id);
+                                                Some(id)
+                                            }
+                                            Err(e) => {
+                                                self.metrics
+                                                    .persist_errors
+                                                    .fetch_add(1, Ordering::Relaxed);
+                                                eprintln!(
+                                                    "{}",
+                                                    json!({
+                                                        "level": "warn",
+                                                        "msg": "failed to record edit_provenance on buffer.merge_pending",
+                                                        "workspace_id": workspace_id,
+                                                        "ticket_id": tid,
+                                                        "path": path,
+                                                        "error": e.to_string(),
+                                                    })
+                                                );
+                                                None
+                                            }
+                                        };
+                                    merge_paths.push(path.clone());
+                                    merged.push(json!({
+                                        "ticket_id": tid,
+                                        "comment": ticket_comment,
+                                        "bundle_sha256": parity_summary.bundle_sha256,
+                                        "op": "published",
+                                        "path": path,
+                                        "bytes": bytes,
+                                        "provenance_id": prov_id,
+                                        "unified_diff": unified_diff,
+                                    }));
+                                }
+                                crate::virtual_editor::CommittedFileEntry::Deleted {
+                                    path,
+                                    before_hash,
+                                    before_content,
+                                    unified_diff,
+                                } => {
+                                    let empty_hash =
+                                        mcp_studio_core::editor::diff::sha256_bytes(&[]);
+                                    let prov_id =
+                                        match mcp_studio_storage::edit_provenance::record_entry_with_session(
+                                            conn.conn(),
+                                            workspace_id,
+                                            &tid,
+                                            t.owner_agent.as_deref().unwrap_or(""),
+                                            t.mcp_session_id.as_deref(),
+                                            t.selected_model_key.as_deref(),
+                                            &path,
+                                            "deleted",
+                                            &before_hash,
+                                            &empty_hash,
+                                            &before_content,
+                                            &unified_diff,
+                                            now,
+                                        ) {
+                                            Ok(id) => {
+                                                merge_prov_ids.push(id);
+                                                Some(id)
+                                            }
+                                            Err(e) => {
+                                                self.metrics
+                                                    .persist_errors
+                                                    .fetch_add(1, Ordering::Relaxed);
+                                                eprintln!(
+                                                    "{}",
+                                                    json!({
+                                                        "level": "warn",
+                                                        "msg": "failed to record delete edit_provenance on buffer.merge_pending",
+                                                        "workspace_id": workspace_id,
+                                                        "ticket_id": tid,
+                                                        "path": path,
+                                                        "error": e.to_string(),
+                                                    })
+                                                );
+                                                None
+                                            }
+                                        };
+                                    deleted_paths_to_close.push(path.clone());
+                                    merge_paths.push(path.clone());
+                                    merged.push(json!({
+                                        "ticket_id": tid,
+                                        "comment": ticket_comment,
+                                        "bundle_sha256": parity_summary.bundle_sha256,
+                                        "op": "deleted",
+                                        "path": path,
+                                        "provenance_id": prov_id,
+                                        "unified_diff": unified_diff,
+                                    }));
+                                }
                             }
                         }
                     }
+                    self.record_commit_parity_audit(
+                        workspace_id,
+                        &tid,
+                        agent_id,
+                        &ticket_comment,
+                        &merge_prov_ids,
+                        &merge_paths,
+                        &parity_summary,
+                        now,
+                    );
                 }
                 Err(e) => {
-                    errors.push(json!({
-                        "ticket_id": tid,
-                        "error": e,
-                    }));
+                    if let Some(raw_payload) = e.strip_prefix("commit_parity_rejected: ") {
+                        let rej = self.handle_commit_parity_rejection(
+                            workspace_id,
+                            &tid,
+                            agent_id,
+                            &ticket_comment,
+                            raw_payload,
+                            now,
+                        );
+                        errors.push(json!({
+                            "ticket_id": tid,
+                            "code": rej.code,
+                            "error": rej.message,
+                            "data": rej.data,
+                        }));
+                    } else if let Some(raw_payload) =
+                        e.strip_prefix("commit_parity_escalate_human: ")
+                    {
+                        let esc = self.handle_commit_parity_escalation(
+                            workspace_id,
+                            &tid,
+                            agent_id,
+                            &ticket_comment,
+                            raw_payload,
+                            now,
+                        );
+                        errors.push(json!({
+                            "ticket_id": tid,
+                            "code": esc.code,
+                            "error": esc.message,
+                            "data": esc.data,
+                        }));
+                    } else {
+                        errors.push(json!({
+                            "ticket_id": tid,
+                            "error": e,
+                        }));
+                    }
                 }
             }
         }

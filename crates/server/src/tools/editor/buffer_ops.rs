@@ -380,6 +380,7 @@ impl ToolRuntime {
         };
         let released = if release_locks {
             self.clear_ticket_srp_reject_count(workspace_id, tid);
+            self.clear_ticket_parity_reject_count(workspace_id, tid);
             let conn = mcp_studio_core::lock(&self.db);
             repo::release_ticket_locks(conn.conn(), workspace_id, tid).map_err(fail)?
         } else {

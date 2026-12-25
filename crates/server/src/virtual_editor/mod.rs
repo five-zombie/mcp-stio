@@ -16,6 +16,7 @@ mod commit;
 mod contract_guard;
 mod edit_ops;
 mod helpers;
+mod parity_guard;
 mod refactor_guard;
 mod srp_cache;
 mod types;
@@ -51,8 +52,9 @@ pub use self::srp_cache::{
 };
 pub(super) use self::types::*;
 pub use self::types::{
-    AssetCopyOutcome, CommitOptions, CommittedFileEntry, PatchBufferOutput, RequiredPublicSymbol,
-    SymbolOp, TicketBufferInspection, VirtualEditorReclaimStats, VirtualSessionInfo,
+    AssetCopyOutcome, CommitOptions, CommitParityAuditSummary, CommitParityGateInput,
+    CommitTicketOutput, CommittedFileEntry, PatchBufferOutput, RequiredPublicSymbol, SymbolOp,
+    TicketBufferInspection, VirtualEditorReclaimStats, VirtualSessionInfo,
 };
 
 pub struct VirtualEditorManager {

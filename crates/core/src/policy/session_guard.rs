@@ -1,6 +1,7 @@
 //! Per-session call fingerprinting and circuit breaker guard.
 
 use super::quota::MINUTE_MS;
+use crate::commit_parity::DEFAULT_MAX_PARITY_EXEMPT_RETRIES;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 
@@ -300,6 +301,21 @@ impl SessionGuardState {
         }
     }
 
+    fn pop_newest_matching_recent(&mut self, sig: (u64, u64)) {
+        if let Some(back) = self.recent_calls.back()
+            && back.sig == sig
+        {
+            self.recent_calls.pop_back();
+            if let Some(cnt) = self.recent_sig_counts.get_mut(&sig) {
+                if *cnt <= 1 {
+                    self.recent_sig_counts.remove(&sig);
+                } else {
+                    *cnt -= 1;
+                }
+            }
+        }
+    }
+
     fn push_recent(&mut self, ts_ms: i64, sig: (u64, u64)) {
         while self.recent_calls.len() >= DEFAULT_RECENT_RING_CAPACITY {
             self.pop_oldest_recent();
@@ -344,6 +360,23 @@ impl SessionGuardState {
                 trip_count: self.trip_count,
             }
         }
+    }
+}
+
+/// Returns `true` when a guided gate rejection (`commit_parity_rejected`,
+/// `partial_split_commit`, `srp_gate_rejected`, or `pending_human_review`)
+/// should not increment the consecutive-error circuit breaker (`T-43.5`, `T-44.3`).
+pub fn is_guided_rejection_exempt(
+    error_code: &str,
+    ticket_reject_count: Option<u64>,
+    max_exempt_retries: u64,
+) -> bool {
+    match error_code {
+        "pending_human_review" => true,
+        "commit_parity_rejected" | "partial_split_commit" | "srp_gate_rejected" => {
+            ticket_reject_count.unwrap_or(1) <= max_exempt_retries
+        }
+        _ => false,
     }
 }
 
@@ -532,6 +565,50 @@ impl SessionGuardTracker {
         st.call_timestamps_ms.push_back(now_ms);
         st.push_recent(now_ms, sig);
         Ok(())
+    }
+
+    /// Record tool execution outcome with an optional structured error code and
+    /// per-ticket guided retry count (`T-44.3`).
+    ///
+    /// Guided commit-parity / SRP rejections within the configured exempt retry limit
+    /// (`<= 3` per ticket) and `pending_human_review` responses do not trip
+    /// `agent_loop_detected`. Exceeding the retry limit counts as a normal error.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_outcome_with_code(
+        &mut self,
+        workspace_id: &str,
+        session_id: &str,
+        tool_name: &str,
+        args_hash: u64,
+        error_code: Option<&str>,
+        ticket_reject_count: Option<u64>,
+        now_ms: i64,
+    ) -> Option<SessionGuardViolation> {
+        let Some(code) = error_code else {
+            return self.record_outcome(
+                workspace_id,
+                session_id,
+                tool_name,
+                args_hash,
+                false,
+                now_ms,
+            );
+        };
+        if is_guided_rejection_exempt(code, ticket_reject_count, DEFAULT_MAX_PARITY_EXEMPT_RETRIES)
+        {
+            if !self.config.enabled || session_id.trim().is_empty() {
+                return None;
+            }
+            let window_ms = self.config.window_ms;
+            let st = self.get_or_insert_state(workspace_id, session_id, now_ms);
+            st.prune(now_ms, window_ms);
+            if code == "pending_human_review" {
+                let sig = (fnv1a_str(tool_name), args_hash);
+                st.pop_newest_matching_recent(sig);
+            }
+            return None;
+        }
+        self.record_outcome(workspace_id, session_id, tool_name, args_hash, true, now_ms)
     }
 
     /// Record tool execution outcome (`is_error`).
