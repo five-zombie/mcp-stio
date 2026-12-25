@@ -116,6 +116,9 @@ pub async fn workspace_metrics(
         active_sessions,
         quotas,
         token_analytics,
+        persisted_srp_violations,
+        persisted_srp_waivers,
+        persisted_srp_by_model,
     ) = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
         let c = conn.conn();
@@ -190,6 +193,57 @@ pub async fn workspace_metrics(
             workspaces::get_token_analytics(c, &ws.id, &today_bucket).map_err(|e| {
                 metrics_db_err("failed to read token analytics for metrics", e.to_string())
             })?;
+        let mut srp_v_db = 0u64;
+        let mut srp_w_db = 0u64;
+        let mut srp_models_db: std::collections::BTreeMap<String, (u64, u64)> =
+            std::collections::BTreeMap::new();
+        let mut srp_stmt = c
+            .prepare(
+                "SELECT action, metadata_json FROM audit_log
+                 WHERE workspace_id = ?1 AND action IN ('srp.violation', 'srp.waiver_applied')",
+            )
+            .map_err(|e| metrics_db_err("failed to query SRP audit metrics", e.to_string()))?;
+        let srp_rows = srp_stmt
+            .query_map(params![ws.id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| metrics_db_err("failed to iterate SRP audit metrics", e.to_string()))?;
+        for row in srp_rows {
+            let (action, meta_raw) =
+                row.map_err(|e| metrics_db_err("failed to read SRP audit row", e.to_string()))?;
+            let model_key = match serde_json::from_str::<Value>(&meta_raw) {
+                Ok(v) => v
+                    .get("model_key")
+                    .and_then(|mk| mk.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| "unknown".to_string()),
+                Err(e) => {
+                    state
+                        .runtime
+                        .metrics
+                        .persist_errors
+                        .fetch_add(1, Ordering::Relaxed);
+                    state.control.logger.warn(
+                        "corrupt SRP audit metadata_json while aggregating metrics",
+                        &[
+                            crate::logging::field("workspace_id", &ws.id),
+                            crate::logging::field("error", &e.to_string()),
+                        ],
+                    );
+                    "unknown".to_string()
+                }
+            };
+            let entry = srp_models_db.entry(model_key).or_insert((0, 0));
+            if action == "srp.violation" {
+                srp_v_db = srp_v_db.saturating_add(1);
+                entry.0 = entry.0.saturating_add(1);
+            } else if action == "srp.waiver_applied" {
+                srp_w_db = srp_w_db.saturating_add(1);
+                entry.1 = entry.1.saturating_add(1);
+            }
+        }
         (
             rt,
             total_db,
@@ -199,8 +253,30 @@ pub async fn workspace_metrics(
             sessions_n,
             quotas,
             token_analytics,
+            srp_v_db,
+            srp_w_db,
+            srp_models_db,
         )
     };
+
+    let (srp_mode, _) =
+        crate::workspaces_api::read_workspace_srp_gate_mode(&ws.project_dir, &ws.knowledge_dir);
+    let mut merged_models: std::collections::BTreeMap<String, (u64, u64)> = persisted_srp_by_model;
+    for (mk, sm) in &m.srp_by_model {
+        let entry = merged_models.entry(mk.clone()).or_insert((0, 0));
+        entry.0 = entry.0.max(sm.violations);
+        entry.1 = entry.1.max(sm.waivers);
+    }
+    let srp_by_model: Vec<Value> = merged_models
+        .into_iter()
+        .map(|(model_key, (violations, waivers))| {
+            json!({
+                "model_key": model_key,
+                "violations": violations,
+                "waivers": waivers,
+            })
+        })
+        .collect();
 
     Ok(Json(json!({
         "data": {
@@ -253,6 +329,16 @@ pub async fn workspace_metrics(
             },
             "quotas": quotas,
             "token_analytics": token_analytics,
+            "srp": {
+                "mode": srp_mode.as_str(),
+                "violations": m.srp_violations.max(persisted_srp_violations),
+                "waivers": m.srp_waivers.max(persisted_srp_waivers),
+                "runtime_violations": m.srp_violations,
+                "runtime_waivers": m.srp_waivers,
+                "persisted_violations": persisted_srp_violations,
+                "persisted_waivers": persisted_srp_waivers,
+                "by_model": srp_by_model,
+            },
             "proxy": state.control.proxy.workspace_metrics_json(&state, &ws.id),
         }
     }))
@@ -465,6 +551,14 @@ pub async fn prometheus_metrics(
     out.push_str("# HELP mcp_studio_claim_capability_rejections_total Ticket claim rejections caused by capability, manifest, expertise, environment, or track-record rules per workspace.\n");
     out.push_str("# TYPE mcp_studio_claim_capability_rejections_total counter\n");
     out.push_str(
+        "# HELP mcp_studio_workspace_srp_violations_total SRP gate rejections recorded per workspace.\n",
+    );
+    out.push_str("# TYPE mcp_studio_workspace_srp_violations_total counter\n");
+    out.push_str(
+        "# HELP mcp_studio_workspace_srp_waivers_total Scoped SRP waivers applied per workspace.\n",
+    );
+    out.push_str("# TYPE mcp_studio_workspace_srp_waivers_total counter\n");
+    out.push_str(
         "# HELP mcp_studio_workspace_tokens_total Estimated input+output tokens per workspace.\n",
     );
     out.push_str("# TYPE mcp_studio_workspace_tokens_total counter\n");
@@ -487,6 +581,14 @@ pub async fn prometheus_metrics(
         out.push_str(&format!(
             "mcp_studio_workspace_policy_denied_total{{workspace=\"{lbl}\"}} {}\n",
             m.policy_denied
+        ));
+        out.push_str(&format!(
+            "mcp_studio_workspace_srp_violations_total{{workspace=\"{lbl}\"}} {}\n",
+            m.srp_violations
+        ));
+        out.push_str(&format!(
+            "mcp_studio_workspace_srp_waivers_total{{workspace=\"{lbl}\"}} {}\n",
+            m.srp_waivers
         ));
         out.push_str(&format!(
             "mcp_studio_workspace_quota_exceeded_total{{workspace=\"{lbl}\"}} {}\n",

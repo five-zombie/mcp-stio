@@ -2367,3 +2367,188 @@ async fn t_debt_2_workspace_detail_surfaces_corrupt_ignored_paths_and_export_fai
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[tokio::test]
+async fn t_43_7_workspace_srp_gate_mode_csrf_audit_and_config_sync() {
+    let (dir, state, cookie, csrf) = setup_state();
+    let proj = dir.join("proj");
+    std::fs::create_dir_all(proj.join(".knowledges")).unwrap();
+    let app = control::router(state.clone());
+
+    let create_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/workspaces")
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "title": "SRP Gate Workspace",
+                        "project_dir": proj.to_string_lossy(),
+                        "host": "127.0.0.1",
+                        "auth_mode": "none"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_res.status(), StatusCode::CREATED);
+    let created_j = read_json(create_res).await;
+    let ws_id = created_j["data"]["id"].as_str().unwrap().to_string();
+    assert_eq!(created_j["data"]["srp_gate_mode"], "balanced");
+    assert_eq!(created_j["data"]["gates"]["srp_gate"], "balanced");
+
+    // Missing CSRF token is rejected fail-closed.
+    let no_csrf = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/workspaces/{ws_id}"))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "srp_gate_mode": "strict" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+
+    // Conflicting srp_gate_mode vs gates.srp_gate is rejected 422.
+    let conflict = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/workspaces/{ws_id}"))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "srp_gate_mode": "strict", "gates": { "srp_gate": "warn" } })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Valid CSRF PATCH updates project-profile.md and writes `workspace.gates_updated` audit row.
+    let patched = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/workspaces/{ws_id}"))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "gates": { "srp_gate": "strict" } }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patched.status(), StatusCode::OK);
+    let patched_j = read_json(patched).await;
+    assert_eq!(patched_j["data"]["srp_gate_mode"], "strict");
+    assert_eq!(patched_j["data"]["gates"]["srp_gate"], "strict");
+
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let audit_meta: String = conn
+            .conn()
+            .query_row(
+                "SELECT metadata_json FROM audit_log WHERE workspace_id = ?1 AND action = 'workspace.gates_updated' ORDER BY created_at DESC LIMIT 1",
+                rusqlite::params![&ws_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let meta_v: Value = serde_json::from_str(&audit_meta).unwrap();
+        assert_eq!(meta_v["field"], "srp_gate");
+        assert_eq!(meta_v["before"], "balanced");
+        assert_eq!(meta_v["after"], "strict");
+    }
+
+    // Config-as-Code export -> mutate gates.srp_gate to "warn" -> diff -> apply roundtrip.
+    let exp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/workspaces/{ws_id}/config-sync/export"))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(exp.status(), StatusCode::OK);
+    let exp_j = read_json(exp).await;
+    assert_eq!(exp_j["data"]["config"]["gates"]["srp_gate"], "strict");
+
+    let cfg_path = proj.join(WORKSPACE_CONFIG_FILENAME);
+    let mut disk_cfg: Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    disk_cfg["gates"]["srp_gate"] = json!("warn");
+    std::fs::write(&cfg_path, serde_json::to_string_pretty(&disk_cfg).unwrap()).unwrap();
+
+    let diff = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/v1/workspaces/{ws_id}/config-sync/diff"))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(diff.status(), StatusCode::OK);
+    let diff_j = read_json(diff).await;
+    assert!(
+        diff_j["data"]["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["field"] == "gates"
+                && c["current"]["srp_gate"] == "strict"
+                && c["incoming"]["srp_gate"] == "warn"),
+        "{diff_j}"
+    );
+
+    let applied = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/workspaces/{ws_id}/config-sync/apply"))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(applied.status(), StatusCode::OK);
+    let applied_j = read_json(applied).await;
+    assert_eq!(applied_j["data"]["workspace"]["srp_gate_mode"], "warn");
+    assert_eq!(applied_j["data"]["workspace"]["gates"]["srp_gate"], "warn");
+
+    std::fs::remove_dir_all(&dir).ok();
+}

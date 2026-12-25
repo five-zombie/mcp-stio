@@ -336,7 +336,15 @@ impl ProjectProfile {
             file_legacy_ratchet_delta_lines: self
                 .srp_file_legacy_ratchet_delta_lines
                 .unwrap_or(defaults.file_legacy_ratchet_delta_lines),
-            file_size_exempt_globs: self.srp_file_size_exempt_globs.clone(),
+            file_size_exempt_globs: {
+                let mut merged = defaults.file_size_exempt_globs;
+                for g in &self.srp_file_size_exempt_globs {
+                    if !merged.contains(g) {
+                        merged.push(g.clone());
+                    }
+                }
+                merged
+            },
             ..defaults
         }
     }

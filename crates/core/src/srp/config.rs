@@ -38,6 +38,9 @@ pub const DEFAULT_GRAB_BAG_BASENAMES: &[&str] = &[
     "utils", "util", "helpers", "helper", "misc", "common", "shared",
 ];
 
+/// Default declarative/schema path globs exempt from `srp_file_size_advisory` (`T-43.3` / `T-43.7`).
+pub const DEFAULT_FILE_SIZE_EXEMPT_GLOBS: &[&str] = &["**/mcp_guides/schemas/*.rs"];
+
 /// Default non-method symbol names exempt from `srp_same_name_duplicate` (`FR-18.4`).
 pub const DEFAULT_SAME_NAME_ALLOWLIST: &[&str] = &[
     "main", "new", "default", "run", "parse", "handle", "close", "render", "validate", "init",
@@ -186,7 +189,10 @@ impl Default for SrpGateConfig {
             file_soft_warn_lines: DEFAULT_FILE_SOFT_WARN_LINES,
             file_hard_warn_lines: DEFAULT_FILE_HARD_WARN_LINES,
             file_legacy_ratchet_delta_lines: DEFAULT_FILE_LEGACY_RATCHET_DELTA_LINES,
-            file_size_exempt_globs: Vec::new(),
+            file_size_exempt_globs: DEFAULT_FILE_SIZE_EXEMPT_GLOBS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
             max_waivers_per_ticket: DEFAULT_MAX_WAIVERS_PER_TICKET,
             near_duplicate_threshold_bps: DEFAULT_NEAR_DUPLICATE_THRESHOLD_BPS,
             same_name_allowlist: DEFAULT_SAME_NAME_ALLOWLIST

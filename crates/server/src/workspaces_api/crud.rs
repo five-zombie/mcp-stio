@@ -358,6 +358,12 @@ pub async fn workspaces_get(
     Ok(Json(json!({ "data": detail })).into_response())
 }
 
+/// Unified workspace gates patch aligned with `workspace.gates.srp_gate` (`T-43.7` / `T-44.8`).
+#[derive(Deserialize, Default)]
+pub struct WorkspaceGatesPatch {
+    pub srp_gate: Option<String>,
+}
+
 #[derive(Deserialize)]
 pub struct PatchWorkspaceBody {
     pub title: Option<String>,
@@ -376,6 +382,8 @@ pub struct PatchWorkspaceBody {
     pub require_plan_approval: Option<bool>,
     pub knowledge_dir: Option<String>,
     pub tool_list_mode: Option<String>,
+    pub srp_gate_mode: Option<String>,
+    pub gates: Option<WorkspaceGatesPatch>,
 }
 
 /// `PATCH /api/v1/workspaces/{id}` — change the safe workspace config.
@@ -388,6 +396,32 @@ pub async fn workspaces_patch(
     let now = now_ms();
     let (_, auth) = session_from(&state, &headers, now)?;
     require_csrf(&headers, &auth)?;
+
+    let parsed_top_srp = body
+        .srp_gate_mode
+        .as_deref()
+        .map(mcp_studio_core::srp::SrpGateMode::parse)
+        .transpose()
+        .map_err(|e| ApiError::owned(StatusCode::UNPROCESSABLE_ENTITY, "invalid_config", e))?;
+    let parsed_nested_srp = body
+        .gates
+        .as_ref()
+        .and_then(|g| g.srp_gate.as_deref())
+        .map(mcp_studio_core::srp::SrpGateMode::parse)
+        .transpose()
+        .map_err(|e| ApiError::owned(StatusCode::UNPROCESSABLE_ENTITY, "invalid_config", e))?;
+    let requested_srp_mode = match (parsed_top_srp, parsed_nested_srp) {
+        (Some(a), Some(b)) if a != b => {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_config",
+                "srp_gate_mode and gates.srp_gate conflict",
+            ));
+        }
+        (Some(a), _) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
 
     let resolved_dir = match &body.project_dir {
         Some(raw) => Some(resolve_project_dir(&state, raw)?),
@@ -415,12 +449,12 @@ pub async fn workspaces_patch(
         tool_list_mode: body.tool_list_mode,
     };
 
+    let uid = auth.user_id.to_string();
     let (ws, rt) = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
         let ws = workspaces::update(conn.conn(), &id, &patch, now).map_err(map_ws_err)?;
         let rt = workspaces::get_runtime(conn.conn(), &ws.id)
             .map_err(|e| map_ws_err(workspaces::WorkspaceError::Db(e.to_string())))?;
-        let uid = auth.user_id.to_string();
         audit_conn_target(
             &state.control.logger,
             conn.conn(),
@@ -433,6 +467,44 @@ pub async fn workspaces_patch(
         );
         (ws, rt)
     };
+
+    if let Some(next_mode) = requested_srp_mode {
+        let prev_mode = super::persist_workspace_srp_gate_mode(
+            &ws.project_dir,
+            &ws.knowledge_dir,
+            next_mode,
+            now,
+        )?;
+        let meta = json!({
+            "actor_user_id": auth.user_id,
+            "field": "srp_gate",
+            "before": prev_mode.as_str(),
+            "after": next_mode.as_str(),
+        })
+        .to_string();
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        if let Err(e) = mcp_studio_storage::tickets::audit(
+            conn.conn(),
+            "user",
+            Some(&uid),
+            "workspace.gates_updated",
+            Some(&ws.id),
+            Some("workspace"),
+            Some(&ws.id),
+            &meta,
+            now,
+        ) {
+            state
+                .runtime
+                .metrics
+                .persist_errors
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            state.control.logger.warn(
+                "failed to write workspace.gates_updated audit row",
+                &[crate::logging::field("error", &e.to_string())],
+            );
+        }
+    }
 
     Ok(Json(json!({ "data": workspace_detail_json(&state, &ws, rt.as_ref()) })).into_response())
 }

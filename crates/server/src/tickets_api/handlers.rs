@@ -17,8 +17,8 @@ use mcp_studio_storage::tickets as repo;
 use super::{
     AddNoteBody, ApproveRequestBody, DeleteTicketBody, ExtendClaimBody, OverrideVerificationBody,
     RejectRequestBody, ReleaseOwnershipBody, ReviewRequestBody, SetPriorityBody, TicketDiffQuery,
-    TicketsQuery, ensure_workspace, note_json, resolve_actor_username, ticket_summary_json,
-    verification_gate_json,
+    TicketsQuery, ensure_workspace, list_ticket_srp_waivers_json, note_json,
+    resolve_actor_username, ticket_srp_split_json, ticket_summary_json, verification_gate_json,
 };
 
 use super::diff_redact::{
@@ -208,8 +208,13 @@ pub async fn ticket_get(
             .iter()
             .any(|row| row["action"].as_str() == Some("ticket.verification_override"));
 
+        let srp_waivers = list_ticket_srp_waivers_json(conn.conn(), &ws.id, &t.id)?;
+        let srp_split = ticket_srp_split_json(&t);
+
         json!({
             "ticket": ticket_summary_json(&t, session_alias, created_by_alias, contracts.len(), pending),
+            "srp_split": srp_split,
+            "srp_waivers": srp_waivers,
             "contracts": contracts.iter().map(|c| json!({
                 "symbol": c.symbol,
                 "kind": c.kind,
@@ -479,6 +484,12 @@ pub async fn ticket_diff(
         }));
     }
 
+    let srp_waivers = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        list_ticket_srp_waivers_json(conn.conn(), &ws.id, &ticket.id)?
+    };
+    let srp_split = ticket_srp_split_json(&ticket);
+
     Ok((
         StatusCode::OK,
         Json(json!({
@@ -486,6 +497,8 @@ pub async fn ticket_diff(
                 "workspace_id": ws.id,
                 "ticket_id": ticket.id,
                 "ticket_state": ticket.state,
+                "srp_split": srp_split,
+                "srp_waivers": srp_waivers,
                 "files": files_out,
                 "summary": {
                     "file_count": files_out.len(),
@@ -494,6 +507,7 @@ pub async fn ticket_diff(
                     "truncated": any_truncated,
                     "redacted": any_redacted,
                     "excluded_ignored": excluded_ignored,
+                    "waiver_count": srp_waivers.len(),
                 }
             }
         })),

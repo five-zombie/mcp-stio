@@ -332,6 +332,18 @@ impl ToolRuntime {
             (total, max_rule, clean_counts)
         };
 
+        let violation_count = parsed.blocking.len() as u64;
+        let model_label = model_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown")
+            .to_string();
+        self.record_ws_metric(workspace_id, |m| {
+            m.srp_violations = m.srp_violations.saturating_add(violation_count);
+            let entry = m.srp_by_model.entry(model_label).or_default();
+            entry.violations = entry.violations.saturating_add(violation_count);
+        });
+
         {
             let conn = mcp_studio_core::lock(&self.db);
             for pf in &parsed.blocking {
@@ -527,6 +539,20 @@ impl ToolRuntime {
                 self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
             }
             waivers_applied_json.push(meta);
+        }
+
+        if !report.applied_waivers.is_empty() {
+            let applied_count = report.applied_waivers.len() as u64;
+            let model_label = model_key
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unknown")
+                .to_string();
+            self.record_ws_metric(workspace_id, |m| {
+                m.srp_waivers = m.srp_waivers.saturating_add(applied_count);
+                let entry = m.srp_by_model.entry(model_label).or_default();
+                entry.waivers = entry.waivers.saturating_add(applied_count);
+            });
         }
 
         (warnings_json, waivers_applied_json)

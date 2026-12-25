@@ -547,4 +547,21 @@ fn project_profile_srp_fields_backward_compat_and_digest() {
     );
     assert!(digest.contains("srp=strict"), "{digest}");
     assert!(digest.len() < 800, "digest too long: {}", digest.len());
+
+    // T-43.7: default file_size_exempt_globs includes `**/mcp_guides/schemas/*.rs`.
+    let defaults = SrpGateConfig::default();
+    assert!(
+        defaults.is_path_size_exempt("crates/server/src/mcp_guides/schemas/editor_symbol.rs"),
+        "default exempt globs must cover mcp_guides/schemas/*.rs"
+    );
+    assert!(
+        ProjectProfile::default()
+            .effective_srp_config()
+            .is_path_size_exempt("crates/server/src/mcp_guides/schemas/ticket_dispute.rs")
+    );
+    assert!(
+        reparsed
+            .effective_srp_config()
+            .is_path_size_exempt("crates/server/src/mcp_guides/schemas/editor_symbol.rs")
+    );
 }

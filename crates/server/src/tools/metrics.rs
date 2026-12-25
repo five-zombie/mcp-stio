@@ -38,7 +38,14 @@ pub struct ToolStat {
     pub max_latency_ms: u64,
 }
 
-/// Metrics isolated per workspace (T-3.9, T-4.10).
+/// Per-model SRP violation and waiver counts (`T-43.7`).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SrpModelMetrics {
+    pub violations: u64,
+    pub waivers: u64,
+}
+
+/// Metrics isolated per workspace (T-3.9, T-4.10, T-43.7).
 #[derive(Debug, Default, Clone)]
 pub struct WorkspaceMetrics {
     pub tools_total: u64,
@@ -51,6 +58,9 @@ pub struct WorkspaceMetrics {
     pub quota_exceeded: u64,
     pub circuit_trips: u64,
     pub claim_capability_rejections: u64,
+    pub srp_violations: u64,
+    pub srp_waivers: u64,
+    pub srp_by_model: HashMap<String, SrpModelMetrics>,
     pub total_latency_ms: u64,
     pub max_latency_ms: u64,
     pub patch_ops: u64,

@@ -632,6 +632,23 @@ function updateToolListModeSummary(mode, counts) {
   }
 }
 
+function updateSrpGateSummary(mode, profileWarning) {
+  const warnBox = $("ws-srp-gate-warn");
+  if (!warnBox) return;
+  const normalized = String(mode || "balanced").toLowerCase();
+  if (profileWarning) {
+    warnBox.hidden = false;
+    warnBox.textContent = `Project profile warning: ${profileWarning}`;
+  } else if (normalized === "off") {
+    warnBox.hidden = false;
+    warnBox.textContent =
+      "SRP Enforcement Gate is OFF for this workspace. Grab-bag files, AST duplicate detection, god-function ratchets, and reuse candidates are disabled until re-enabled.";
+  } else {
+    warnBox.hidden = true;
+    warnBox.textContent = "";
+  }
+}
+
 function fillGeneralForm(d) {
   const f = $("ws-edit-form");
   f.title.value = d.title || "";
@@ -643,6 +660,13 @@ function fillGeneralForm(d) {
   if (f.tool_list_mode) {
     f.tool_list_mode.value = d.tool_list_mode === "flat" ? "flat" : "grouped";
     updateToolListModeSummary(f.tool_list_mode.value, d.tool_list_counts);
+  }
+  if (f.srp_gate_mode) {
+    const srpMode = (d.gates && d.gates.srp_gate) || d.srp_gate_mode || "balanced";
+    f.srp_gate_mode.value = ["off", "warn", "balanced", "strict"].includes(srpMode)
+      ? srpMode
+      : "balanced";
+    updateSrpGateSummary(f.srp_gate_mode.value, d.srp_gate_warning || "");
   }
   if (f.knowledge_dir) {
     f.knowledge_dir.value = d.knowledge_dir || ".knowledges";

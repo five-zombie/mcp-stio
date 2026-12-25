@@ -1040,6 +1040,25 @@ window.MCP_STUDIO_DOCS_I18N.en = {
           ],
         },
         {
+          id: "srp-by-default-gate",
+          heading: "SRP-by-Default Enforcement Gate (FR-18)",
+          blocks: [
+            {
+              type: "p",
+              text: "MCP Studio enforces Single Responsibility Principle (SRP) and reuse-first discipline natively in Rust via tree-sitter AST analysis across 6 languages (Rust, TypeScript/TSX, JavaScript, Python, Go, GDScript) with zero SQLite migrations. Configure `workspace.gates.srp_gate` (`srp_gate_mode`) per workspace in **Workspace Settings** or `mcp-studio.workspace.json` (`balanced` default, `strict`, `warn`, `off`).",
+            },
+            {
+              type: "ul",
+              items: [
+                "**Upstream (`ticket.create`):** Blocks generic grab-bag files (`utils.*`, `helpers.*`, `misc.*`, `common.*`, `shared.*`), evaluates blast-radius vs `effort_estimate` and multi-verb scope, and proactively returns `reuse_candidates` from `workspace_symbols`.",
+                "**Midstream (`buffer.patch` / `symbol.insert` / `symbol.replace`):** Piggybacks non-blocking `srp_hints` including AST duplicate warnings, flag-parameter growth, and non-test production `srp_file_size_advisory` (`soft_warn = 600`, `hard_warn = 1,000`, legacy ratchet `+50`).",
+                "**Downstream (`buffer.commit`):** Reuses syntax-preflight AST trees and a workspace-isolated, `ResourceGovernor`-aware bounded LRU fingerprint cache to enforce `srp_exact_duplicate`, `srp_same_name_duplicate`, and diff-only ratchet `srp_god_function`. Scoped `srp_waivers` require concrete technical reasons (`>= 20` chars, `>= 3` technical tokens), are audited in `audit_log` (`srp.waiver_applied`), and appear as badges in the Ticket Diff Inspector.",
+                "**Emergency SRP Split (`FR-18.10`):** Workers without `ticket.create` can request `ticket.request(ticket_type=\"refactor\")` linked to `blocked_ticket_id`, surfacing an `SRP Split` badge and `Blocks: <ticket_id>` relation in the Task Board and Diff Inspector.",
+              ],
+            },
+          ],
+        },
+        {
           id: "observability-backup-replication",
           heading: "Live Telemetry, Webhooks, Backup & Replication",
           blocks: [

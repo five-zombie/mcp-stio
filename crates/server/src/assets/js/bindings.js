@@ -972,6 +972,10 @@ function bind() {
     });
   }
 
+  $("ws-srp-gate-mode")?.addEventListener("change", (e) => {
+    updateSrpGateSummary(e.target.value, "");
+  });
+
   // Workspace Listener & Path Edit
   $("ws-edit-form").addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -986,6 +990,7 @@ function bind() {
     const portVal = f.preferred_port.value.trim();
     const rawKdir = f.knowledge_dir ? f.knowledge_dir.value.trim() : "";
     const normKdir = normalizeKnowledgeDirPreview(rawKdir);
+    const srpMode = f.srp_gate_mode ? f.srp_gate_mode.value : undefined;
     const body = {
       title,
       description: f.description.value.trim(),
@@ -994,6 +999,8 @@ function bind() {
       preferred_port: portVal ? parseInt(portVal, 10) : null,
       symbol_source: f.symbol_source.value,
       tool_list_mode: f.tool_list_mode ? f.tool_list_mode.value : undefined,
+      srp_gate_mode: srpMode,
+      gates: srpMode ? { srp_gate: srpMode } : undefined,
       knowledge_dir: f.knowledge_dir ? rawKdir : undefined,
       ignored_paths: f.ignored_paths
         ? f.ignored_paths.value.split(/\r?\n|,/).map((s) => s.trim()).filter(Boolean)

@@ -1040,6 +1040,25 @@ window.MCP_STUDIO_DOCS_I18N.id = {
           ],
         },
         {
+          id: "srp-by-default-gate",
+          heading: "SRP-by-Default Enforcement Gate (FR-18)",
+          blocks: [
+            {
+              type: "p",
+              text: "MCP Studio menegakkan disiplin *Single Responsibility Principle* (SRP) dan *reuse-first* secara native di Rust berbasis analisis AST `tree-sitter` untuk 6 bahasa (Rust, TypeScript/TSX, JavaScript, Python, Go, GDScript) tanpa migrasi SQLite baru. Atur `workspace.gates.srp_gate` (`srp_gate_mode`) per workspace di **Workspace Settings** atau `mcp-studio.workspace.json` (`balanced` default, `strict`, `warn`, `off`).",
+            },
+            {
+              type: "ul",
+              items: [
+                "**Hulu (`ticket.create`):** Memblokir file *grab-bag* generik (`utils.*`, `helpers.*`, `misc.*`, `common.*`, `shared.*`), mengevaluasi blast-radius terhadap `effort_estimate` serta cakupan multi-verb, dan otomatis menyisipkan `reuse_candidates` dari `workspace_symbols`.",
+                "**Tengah (`buffer.patch` / `symbol.insert` / `symbol.replace`):** Menyisipkan `srp_hints` non-blocking termasuk peringatan duplikat AST, pertumbuhan flag parameter `bool`, dan `srp_file_size_advisory` produksi non-test (`soft_warn = 600`, `hard_warn = 1.000`, ratchet legacy `+50`).",
+                "**Hilir (`buffer.commit`):** Memakai ulang parse tree syntax preflight serta LRU cache fingerprint terisolasi per workspace yang terhubung ke `ResourceGovernor` untuk menegakkan `srp_exact_duplicate`, `srp_same_name_duplicate`, dan *diff-only ratchet* `srp_god_function`. Waiver ter-scope (`srp_waivers`) wajib menyertakan alasan teknis konkret (`>= 20` karakter, `>= 3` token teknis), dicatat ke `audit_log` (`srp.waiver_applied`), dan tampil sebagai badge di Ticket Diff Inspector.",
+                "**Emergency SRP Split (`FR-18.10`):** Worker tanpa `ticket.create` dapat mengajukan `ticket.request(ticket_type=\"refactor\")` yang terhubung ke `blocked_ticket_id`, menampilkan badge `SRP Split` beserta relasi `Blocks: <ticket_id>` di Task Board dan Diff Inspector.",
+              ],
+            },
+          ],
+        },
+        {
           id: "observability-backup-replication",
           heading: "Telemetri Langsung, Webhook, Backup & Replikasi",
           blocks: [

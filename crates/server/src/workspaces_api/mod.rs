@@ -25,17 +25,17 @@ mod lifecycle_ops;
 
 pub use config_sync::{
     ConfigSyncDiffEntry, WORKSPACE_CONFIG_FILENAME, WORKSPACE_CONFIG_FORMAT_VERSION,
-    WorkspaceConfigFile, apply_workspace_config_from_disk, build_workspace_config_file,
-    compute_config_sync_diff, export_workspace_config_to_disk, read_workspace_config_from_disk,
-    resolve_workspace_config_file_path, workspaces_config_sync_apply, workspaces_config_sync_diff,
-    workspaces_config_sync_export,
+    WorkspaceConfigFile, WorkspaceGatesConfig, apply_workspace_config_from_disk,
+    build_workspace_config_file, compute_config_sync_diff, export_workspace_config_to_disk,
+    read_workspace_config_from_disk, resolve_workspace_config_file_path,
+    workspaces_config_sync_apply, workspaces_config_sync_diff, workspaces_config_sync_export,
 };
 pub use crud::{
     CloneWorkspaceBody, CreateWorkspaceBody, DeleteWorkspaceBody, DetectStackBody,
-    ImportBundleBody, PatchWorkspaceBody, contains_forbidden_secret_key, fs_detect_stack,
-    workspace_templates_list, workspaces_clone, workspaces_create, workspaces_delete,
-    workspaces_export, workspaces_get, workspaces_import_bundle, workspaces_patch,
-    workspaces_portable_bundle,
+    ImportBundleBody, PatchWorkspaceBody, WorkspaceGatesPatch, contains_forbidden_secret_key,
+    fs_detect_stack, workspace_templates_list, workspaces_clone, workspaces_create,
+    workspaces_delete, workspaces_export, workspaces_get, workspaces_import_bundle,
+    workspaces_patch, workspaces_portable_bundle,
 };
 pub use fs_browse::{
     FsBootstrapBody, FsBrowseQuery, FsMkdirBody, fs_bootstrap, fs_browse, fs_mkdir,
@@ -160,6 +160,51 @@ pub(super) fn runtime_json(rt: Option<&WorkspaceRuntime>) -> Value {
     }
 }
 
+/// Read the effective workspace `srp_gate_mode` from `<knowledge_dir>/project-profile.md`
+/// (`T-43.7`, zero DB migration). Returns `(Balanced, Some(warning))` on corrupt profiles so
+/// Settings and metrics remain inspectable.
+pub fn read_workspace_srp_gate_mode(
+    project_dir: &str,
+    knowledge_dir: &str,
+) -> (mcp_studio_core::srp::SrpGateMode, Option<String>) {
+    let trimmed = project_dir.trim();
+    if trimmed.is_empty() {
+        return (mcp_studio_core::srp::SrpGateMode::Balanced, None);
+    }
+    match crate::knowledges::read_project_profile_in(std::path::Path::new(trimmed), knowledge_dir) {
+        Ok(Some(profile)) => (profile.srp_gate_mode, None),
+        Ok(None) => (mcp_studio_core::srp::SrpGateMode::Balanced, None),
+        Err(e) => (mcp_studio_core::srp::SrpGateMode::Balanced, Some(e)),
+    }
+}
+
+/// Persist a validated `srp_gate_mode` update to `<knowledge_dir>/project-profile.md` atomically,
+/// returning the previous mode for `workspace.gates_updated` auditing (`T-43.7`).
+pub(super) fn persist_workspace_srp_gate_mode(
+    project_dir: &str,
+    knowledge_dir: &str,
+    next_mode: mcp_studio_core::srp::SrpGateMode,
+    now: i64,
+) -> Result<mcp_studio_core::srp::SrpGateMode, ApiError> {
+    let trimmed = project_dir.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_project_dir",
+            "workspace project_dir must be configured before changing srp_gate_mode",
+        ));
+    }
+    let dir = std::path::Path::new(trimmed);
+    let mut profile = crate::knowledges::read_project_profile_in(dir, knowledge_dir)
+        .map_err(|e| ApiError::owned(StatusCode::UNPROCESSABLE_ENTITY, "invalid_profile", e))?
+        .unwrap_or_default();
+    let prev = profile.srp_gate_mode;
+    profile.srp_gate_mode = next_mode;
+    crate::knowledges::write_project_profile_in(dir, knowledge_dir, &profile, now)
+        .map_err(|e| ApiError::owned(StatusCode::UNPROCESSABLE_ENTITY, "invalid_profile", e))?;
+    Ok(prev)
+}
+
 pub(super) fn workspace_detail_json(
     state: &SharedState,
     ws: &Workspace,
@@ -197,6 +242,8 @@ pub(super) fn workspace_detail_json(
                 | crate::raw_assets_api::RawAssetsDirError::Invalid(msg),
             ) => (true, false, Value::String(msg)),
         };
+    let (srp_gate_mode, srp_gate_warning) =
+        read_workspace_srp_gate_mode(&ws.project_dir, &ws.knowledge_dir);
     let status = rt.map(|r| r.status.as_str()).unwrap_or("stopped");
     let actual_port = rt.and_then(|r| r.actual_port);
     json!({
@@ -224,6 +271,11 @@ pub(super) fn workspace_detail_json(
         "knowledge_dir": ws.knowledge_dir,
         "knowledge_dir_warning": workspaces::knowledge_dir_warning(&ws.knowledge_dir),
         "tool_list_mode": ws.tool_list_mode,
+        "srp_gate_mode": srp_gate_mode.as_str(),
+        "gates": {
+            "srp_gate": srp_gate_mode.as_str(),
+        },
+        "srp_gate_warning": srp_gate_warning,
         "tool_list_counts": {
             "groups": crate::tools::groups::TOOL_GROUPS.len(),
             "grouped": crate::tools::groups::TOOL_GROUPS.len()

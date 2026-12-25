@@ -190,6 +190,56 @@ pub(super) fn parse_json_array(raw: &str) -> Vec<Value> {
     serde_json::from_str::<Vec<Value>>(raw).unwrap_or_default()
 }
 
+pub(super) fn ticket_srp_split_json(t: &repo::Ticket) -> Value {
+    let files = repo::parse_ticket_files(&t.files_json);
+    let is_srp_split =
+        t.ticket_type.as_deref() == Some("refactor") && t.blocked_ticket_id.is_some();
+    let created_files: Vec<String> = files
+        .iter()
+        .filter(|f| f.op == mcp_studio_core::tickets::FileOp::Create)
+        .map(|f| f.path.clone())
+        .collect();
+    json!({
+        "is_srp_split": is_srp_split,
+        "blocks_ticket_id": if is_srp_split { t.blocked_ticket_id.as_deref() } else { None },
+        "created_files": created_files,
+    })
+}
+
+pub(super) fn list_ticket_srp_waivers_json(
+    conn: &rusqlite::Connection,
+    workspace_id: &str,
+    ticket_id: &str,
+) -> Result<Vec<Value>, ApiError> {
+    let rows = repo::list_ticket_srp_waivers(conn, workspace_id, ticket_id).map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "db_error",
+            "database error",
+        )
+    })?;
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let meta = match serde_json::from_str::<Value>(&row.metadata_json) {
+                Ok(v) => v,
+                Err(_) => json!({}),
+            };
+            json!({
+                "id": row.id,
+                "actor_id": row.actor_id,
+                "rule": meta.get("rule").and_then(|v| v.as_str()).unwrap_or(""),
+                "target_symbol": meta.get("target_symbol").and_then(|v| v.as_str()).unwrap_or(""),
+                "reason": meta.get("reason").and_then(|v| v.as_str()).unwrap_or(""),
+                "path": meta.get("path").and_then(|v| v.as_str()).unwrap_or(""),
+                "mode": meta.get("mode").and_then(|v| v.as_str()).unwrap_or("balanced"),
+                "lead_approved": meta.get("lead_approved").and_then(|v| v.as_bool()).unwrap_or(false),
+                "created_at": row.created_at,
+            })
+        })
+        .collect())
+}
+
 pub(super) fn ticket_summary_json(
     t: &repo::Ticket,
     session_alias: Option<&str>,
@@ -216,6 +266,7 @@ pub(super) fn ticket_summary_json(
         "request_reason": t.request_reason,
         "request_evidence": t.request_evidence,
         "blocked_ticket_id": t.blocked_ticket_id,
+        "srp_split": ticket_srp_split_json(t),
         "emergency_at": t.emergency_at,
         "escalation_paused_remaining_ms": t.escalation_paused_remaining_ms,
         "files": repo::parse_ticket_files(&t.files_json),

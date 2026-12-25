@@ -144,7 +144,40 @@ impl ToolRuntime {
                     .inspect_err(|_| {
                         self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
                     })?;
-                let mut srp_warnings = check_ticket_create_srp_grab_bag(&targets, &srp_cfg)?;
+                let mut srp_warnings = match check_ticket_create_srp_grab_bag(&targets, &srp_cfg) {
+                    Ok(w) => w,
+                    Err(err) => {
+                        self.record_ws_metric(workspace_id, |m| {
+                            m.srp_violations = m.srp_violations.saturating_add(1);
+                            let e = m.srp_by_model.entry("unknown".to_string()).or_default();
+                            e.violations = e.violations.saturating_add(1);
+                        });
+                        let meta = json!({
+                            "rule": err.code,
+                            "severity": "enforce",
+                            "mode": srp_cfg.mode.as_str(),
+                            "tool": "ticket.create",
+                            "message": err.message,
+                        })
+                        .to_string();
+                        if repo::audit(
+                            conn,
+                            "system",
+                            Some(agent_id),
+                            "srp.violation",
+                            Some(workspace_id),
+                            Some("workspace"),
+                            Some(workspace_id),
+                            &meta,
+                            now,
+                        )
+                        .is_err()
+                        {
+                            self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                        }
+                        return Err(err);
+                    }
+                };
 
                 let normalized_refs =
                     normalize_ticket_knowledge_refs(proj_dir.as_deref(), &ws_kdir, &raw_refs)?;
@@ -357,13 +390,46 @@ impl ToolRuntime {
                 .map_err(|e| ToolFailure::new("invalid_params", e))?;
 
                 let scope_paths = domain::scope_paths_from_manifest(&targets);
-                srp_warnings.extend(check_ticket_create_srp_scope(
+                match check_ticket_create_srp_scope(
                     requirements.effort_estimate,
                     scope_paths.len(),
                     &title,
                     &desc,
                     &srp_cfg,
-                )?);
+                ) {
+                    Ok(w) => srp_warnings.extend(w),
+                    Err(err) => {
+                        self.record_ws_metric(workspace_id, |m| {
+                            m.srp_violations = m.srp_violations.saturating_add(1);
+                            let e = m.srp_by_model.entry("unknown".to_string()).or_default();
+                            e.violations = e.violations.saturating_add(1);
+                        });
+                        let meta = json!({
+                            "rule": err.code,
+                            "severity": "enforce",
+                            "mode": srp_cfg.mode.as_str(),
+                            "tool": "ticket.create",
+                            "message": err.message,
+                        })
+                        .to_string();
+                        if repo::audit(
+                            conn,
+                            "system",
+                            Some(agent_id),
+                            "srp.violation",
+                            Some(workspace_id),
+                            Some("workspace"),
+                            Some(workspace_id),
+                            &meta,
+                            now,
+                        )
+                        .is_err()
+                        {
+                            self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                        }
+                        return Err(err);
+                    }
+                }
 
                 let reuse_candidates = build_reuse_candidates_json(
                     conn,

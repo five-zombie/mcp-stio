@@ -99,7 +99,7 @@ use ticket_check::ClaimPauseGuard;
 
 pub use dispatch::BootReplaySummary;
 pub(crate) use dispatch::ToolDispatchCtx;
-pub use metrics::{Metrics, ToolStat, WorkspaceMetrics};
+pub use metrics::{Metrics, SrpModelMetrics, ToolStat, WorkspaceMetrics};
 
 /// Tool execution context (shared with queue workers).
 pub struct ToolRuntime {

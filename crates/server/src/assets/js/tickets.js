@@ -579,6 +579,14 @@ function renderTicketList() {
       typeBadge.textContent = t.ticket_type;
       badges.appendChild(typeBadge);
     }
+    if (t.srp_split && t.srp_split.is_srp_split) {
+      const splitBadge = document.createElement("span");
+      splitBadge.className = "badge badge-indigo";
+      splitBadge.textContent = t.srp_split.blocks_ticket_id
+        ? `SRP Split · Blocks: ${t.srp_split.blocks_ticket_id}`
+        : "SRP Split";
+      badges.appendChild(splitBadge);
+    }
     if (t.milestone) {
       const msBadge = document.createElement("span");
       msBadge.className = "badge badge-sky";
@@ -691,12 +699,17 @@ function renderTicketDiff(data) {
   const sumEl = $("td-diff-summary");
   const redEl = $("td-diff-redacted");
   const truncEl = $("td-diff-truncated");
+  const splitEl = $("td-diff-srp-split");
+  const waiversEl = $("td-diff-waivers");
+  const bannerEl = $("td-diff-srp-banner");
   if (!host) return;
 
   const files = Array.isArray(data.files) ? data.files : [];
   const summary = data.summary || {};
   const added = Number(summary.total_lines_added ?? 0);
   const removed = Number(summary.total_lines_removed ?? 0);
+  const srpSplit = data.srp_split || null;
+  const srpWaivers = Array.isArray(data.srp_waivers) ? data.srp_waivers : [];
 
   if (sumEl) {
     sumEl.className = files.length > 0 ? "badge badge-sky" : "badge badge-slate";
@@ -704,6 +717,86 @@ function renderTicketDiff(data) {
   }
   if (redEl) redEl.hidden = !summary.redacted;
   if (truncEl) truncEl.hidden = !summary.truncated;
+  if (splitEl) {
+    splitEl.hidden = !(srpSplit && srpSplit.is_srp_split);
+    if (srpSplit && srpSplit.blocks_ticket_id) {
+      splitEl.textContent = `SRP Split · Blocks: ${srpSplit.blocks_ticket_id}`;
+    } else {
+      splitEl.textContent = "SRP Split";
+    }
+  }
+  if (waiversEl) {
+    waiversEl.hidden = srpWaivers.length === 0;
+    waiversEl.textContent = `${srpWaivers.length} SRP waiver${srpWaivers.length === 1 ? "" : "s"}`;
+  }
+  if (bannerEl) {
+    bannerEl.textContent = "";
+    const showSplit = Boolean(srpSplit && srpSplit.is_srp_split);
+    const showWaivers = srpWaivers.length > 0;
+    bannerEl.hidden = !showSplit && !showWaivers;
+    if (showSplit) {
+      const box = document.createElement("div");
+      box.className = "diff-file-card";
+      const head = document.createElement("div");
+      head.className = "chip-group";
+      const tag = document.createElement("span");
+      tag.className = "badge badge-indigo";
+      tag.textContent = "SRP Split";
+      head.appendChild(tag);
+      if (srpSplit.blocks_ticket_id) {
+        const blk = document.createElement("span");
+        blk.className = "badge badge-slate";
+        blk.textContent = `Blocks: ${srpSplit.blocks_ticket_id}`;
+        head.appendChild(blk);
+      }
+      box.appendChild(head);
+      const createdFiles = Array.isArray(srpSplit.created_files) ? srpSplit.created_files : [];
+      if (createdFiles.length > 0) {
+        const preview = document.createElement("div");
+        preview.className = "chip-group";
+        const lbl = document.createElement("span");
+        lbl.className = "muted xs";
+        lbl.textContent = "New split files:";
+        preview.appendChild(lbl);
+        for (const p of createdFiles) {
+          const code = document.createElement("code");
+          code.textContent = String(p);
+          preview.appendChild(code);
+        }
+        box.appendChild(preview);
+      }
+      bannerEl.appendChild(box);
+    }
+    if (showWaivers) {
+      const box = document.createElement("div");
+      box.className = "diff-file-card";
+      const title = document.createElement("strong");
+      title.className = "xs";
+      title.textContent = "Audited SRP Waivers";
+      box.appendChild(title);
+      for (const w of srpWaivers) {
+        const row = document.createElement("div");
+        row.className = "chip-group";
+        const rBadge = document.createElement("span");
+        rBadge.className = "badge badge-amber";
+        rBadge.textContent = String(w.rule || "srp_waiver");
+        const symCode = document.createElement("code");
+        symCode.textContent = w.path ? `${w.path}#${w.target_symbol || ""}` : String(w.target_symbol || "");
+        const reasonSpan = document.createElement("span");
+        reasonSpan.className = "muted xs";
+        reasonSpan.textContent = String(w.reason || "");
+        row.append(rBadge, symCode, reasonSpan);
+        if (w.lead_approved) {
+          const leadBadge = document.createElement("span");
+          leadBadge.className = "badge badge-sky";
+          leadBadge.textContent = "lead approved";
+          row.appendChild(leadBadge);
+        }
+        box.appendChild(row);
+      }
+      bannerEl.appendChild(box);
+    }
+  }
 
   host.textContent = "";
   if (files.length === 0) {

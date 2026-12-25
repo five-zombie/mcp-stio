@@ -75,6 +75,17 @@
                 <span id="ws-tool-list-mode-summary" class="muted xs">Grouped mode exposes domain group facades plus batch.exec and tools.schema (and group.upstream when upstreams are active), covering 100% of built-in tools.</span>
               </label>
               <label class="field">
+                <span>SRP Enforcement Gate (<code>workspace.gates.srp_gate</code>)</span>
+                <select name="srp_gate_mode" id="ws-srp-gate-mode">
+                  <option value="balanced">Balanced (Default — enforce high-precision, warn heuristics)</option>
+                  <option value="strict">Strict (Enforce flag params &amp; blast radius; lead-approved waivers)</option>
+                  <option value="warn">Warn (Non-blocking advisories &amp; metrics only)</option>
+                  <option value="off">Off (Disabled)</option>
+                </select>
+                <span id="ws-srp-gate-summary" class="muted xs">Operator-only setting persisted to project-profile.md and synced via mcp-studio.workspace.json (agents cannot disable SRP gates via MCP).</span>
+              </label>
+              <div id="ws-srp-gate-warn" class="modal-warn-box" hidden></div>
+              <label class="field">
                 <span>Knowledge Directory (default <code>.knowledges</code>, dot-prefixed recommended)</span>
                 <input name="knowledge_dir" placeholder=".knowledges" autocomplete="off" spellcheck="false">
                 <span class="muted xs">Default is <code>.knowledges</code>. Dot-prefixed folders (e.g. <code>.specs</code>, <code>.ai-context</code>) are strongly recommended so internal AI specs do not collide with end-user documentation like <code>docs/</code>. Changing this setting does not move existing files on disk.</span>

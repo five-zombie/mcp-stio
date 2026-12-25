@@ -4095,3 +4095,241 @@ fn t_sh_11_resolve_actor_username_propagates_db_errors() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[tokio::test]
+async fn t_43_7_ticket_diff_srp_split_waivers_and_workspace_srp_metrics() {
+    let dir = std::env::temp_dir().join(format!(
+        "mcp-studio-t43-7-tickets-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let proj = dir.join("proj");
+    std::fs::create_dir_all(proj.join(".knowledges")).unwrap();
+    std::fs::create_dir_all(proj.join("src")).unwrap();
+    std::fs::write(proj.join(".knowledges/plan.md"), "# Plan\n").unwrap();
+    std::fs::write(proj.join("src/large.rs"), "pub fn orig() {}\n").unwrap();
+
+    let db_path = dir.join("t.db");
+    let db = mcp_studio_storage::db::Db::open(&db_path).unwrap();
+    mcp_studio_storage::db::migrate(&db, &db_path, &dir.join("b"), 1).unwrap();
+
+    let ts = now_ms();
+    let (ws, t_parent, t_split) = {
+        let conn = db.conn();
+        let ws = mcp_studio_storage::workspaces::create(
+            conn,
+            &mcp_studio_storage::workspaces::NewWorkspace {
+                slug: "ws-t43-7-srp".into(),
+                title: "SRP Inspector WS".into(),
+                description: String::new(),
+                project_dir: proj.to_string_lossy().into_owned(),
+                host: "127.0.0.1".into(),
+                preferred_port: None,
+                mcp_name: "mcp-t43-7".into(),
+                mcp_version: "0.1.0".into(),
+                mcp_instructions: String::new(),
+                auth_mode: "none".into(),
+                auto_start: false,
+                symbol_source: "treesitter".into(),
+                ignored_paths_json: "[]".into(),
+            },
+            ts,
+        )
+        .unwrap();
+        let t_parent = repo::create_ticket_with_manifest(
+            conn,
+            &ws.id,
+            "Parent feature ticket",
+            "Blocked by split",
+            Some(mcp_studio_core::tickets::TicketCategory::Feature),
+            r#"[{"op":"update","path":"src/large.rs"}]"#,
+            r#"[".knowledges/plan.md"]"#,
+            None,
+            ts,
+        )
+        .unwrap();
+        let t_split = repo::create_ticket_with_manifest(
+            conn,
+            &ws.id,
+            "Split src/large.rs into parser submodule",
+            "Behavior-preserving SRP split",
+            Some(mcp_studio_core::tickets::TicketCategory::Refactor),
+            r#"[{"op":"update","path":"src/large.rs"},{"op":"create","path":"src/parser.rs"}]"#,
+            r#"[".knowledges/plan.md"]"#,
+            None,
+            ts + 1,
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE tickets SET blocked_ticket_id = ?1 WHERE workspace_id = ?2 AND id = ?3",
+            rusqlite::params![&t_parent.id, &ws.id, &t_split.id],
+        )
+        .unwrap();
+        repo::audit(
+            conn,
+            "system",
+            Some("worker-1"),
+            "srp.violation",
+            Some(&ws.id),
+            Some("ticket"),
+            Some(&t_split.id),
+            r#"{"rule":"srp_exact_duplicate","target":"parse_frame","model_key":"claude-sonnet"}"#,
+            ts + 2,
+        )
+        .unwrap();
+        repo::audit(
+            conn,
+            "system",
+            Some("worker-1"),
+            "srp.waiver_applied",
+            Some(&ws.id),
+            Some("ticket"),
+            Some(&t_split.id),
+            r#"{"rule":"srp_exact_duplicate","target_symbol":"parse_frame","path":"src/parser.rs","reason":"protocol v2 wire header requires independent frame decoder path","mode":"balanced","model_key":"claude-sonnet","lead_approved":false}"#,
+            ts + 3,
+        )
+        .unwrap();
+        (ws, t_parent, t_split)
+    };
+
+    let rt = ToolRuntime::new_with_options(
+        db,
+        60_000,
+        crate::tools::DEV_PEPPER.to_vec(),
+        mcp_studio_storage::secrets::MasterKey::ephemeral([0x5Au8; 32], 1),
+        vec![proj.clone()],
+    );
+    rt.start_queue();
+    let state = build_state(
+        &Config::default(),
+        &dir.to_string_lossy(),
+        rt,
+        Some("tok-t43-7"),
+        Arc::new(Logger::new(Level::Error)),
+    );
+    let app = control::router(state.clone());
+
+    let mut setup_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/setup")
+        .header(header::HOST, CP_HOST)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-setup-token", "tok-t43-7")
+        .body(Body::from(
+            json!({
+                "username": "operator437",
+                "display_name": "Operator",
+                "password": "password-t437-strong-2026"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    setup_req
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 45043))));
+    let setup_res = app.clone().oneshot(setup_req).await.unwrap();
+    assert_eq!(setup_res.status(), StatusCode::CREATED);
+    let cookie = setup_res
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // 1. Ticket detail exposes srp_split and audited srp_waivers.
+    let detail_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "/api/v1/workspaces/{}/tickets/{}",
+                    ws.id, t_split.id
+                ))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(detail_res.status(), StatusCode::OK);
+    let detail_j: Value =
+        serde_json::from_slice(&detail_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(detail_j["data"]["srp_split"]["is_srp_split"], true);
+    assert_eq!(
+        detail_j["data"]["srp_split"]["blocks_ticket_id"],
+        t_parent.id
+    );
+    assert_eq!(
+        detail_j["data"]["srp_split"]["created_files"],
+        json!(["src/parser.rs"])
+    );
+    assert_eq!(detail_j["data"]["srp_waivers"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        detail_j["data"]["srp_waivers"][0]["rule"],
+        "srp_exact_duplicate"
+    );
+
+    // 2. Ticket diff inspector exposes srp_split and srp_waivers alongside summary.waiver_count.
+    let diff_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "/api/v1/workspaces/{}/tickets/{}/diff",
+                    ws.id, t_split.id
+                ))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(diff_res.status(), StatusCode::OK);
+    let diff_j: Value =
+        serde_json::from_slice(&diff_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(diff_j["data"]["srp_split"]["is_srp_split"], true);
+    assert_eq!(diff_j["data"]["summary"]["waiver_count"], 1);
+    assert_eq!(
+        diff_j["data"]["srp_waivers"][0]["target_symbol"],
+        "parse_frame"
+    );
+
+    // 3. Workspace metrics expose srp violations, waivers, and per-model breakdown.
+    let metrics_res = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/v1/workspaces/{}/metrics", ws.id))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(metrics_res.status(), StatusCode::OK);
+    let metrics_j: Value =
+        serde_json::from_slice(&metrics_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(metrics_j["data"]["srp"]["mode"], "balanced");
+    assert_eq!(metrics_j["data"]["srp"]["violations"], 1);
+    assert_eq!(metrics_j["data"]["srp"]["waivers"], 1);
+    assert_eq!(
+        metrics_j["data"]["srp"]["by_model"],
+        json!([{ "model_key": "claude-sonnet", "violations": 1, "waivers": 1 }])
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
