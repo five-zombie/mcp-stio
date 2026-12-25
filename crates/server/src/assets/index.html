@@ -10,11 +10,28 @@
 <body>
   <div id="toast-root" class="toast-stack" aria-live="polite"></div>
 
+  <!-- ========================================================= BOOT -->
+  <section id="view-boot" class="auth-shell" role="status" aria-live="polite">
+    <div class="boot-loader">
+      <div class="auth-brand">
+        <img class="brand-mark" src="/favicon.ico" alt="MCP Studio" width="34" height="34">
+        <div>
+          <strong>MCP Studio</strong>
+          <p class="muted xs">Control Plane</p>
+        </div>
+      </div>
+      <div class="boot-status">
+        <span class="boot-spinner" aria-hidden="true"></span>
+        <span class="muted">Loading…</span>
+      </div>
+    </div>
+  </section>
+
   <!-- ========================================================= SETUP -->
   <section id="view-setup" class="auth-shell" hidden>
     <div class="auth-card">
       <div class="auth-brand">
-        <span class="brand-mark" data-icon="cpu"></span>
+        <img class="brand-mark" src="/favicon.ico" alt="MCP Studio" width="34" height="34">
         <div>
           <h1>MCP Studio</h1>
           <p class="muted">First Operator Setup</p>
@@ -51,7 +68,7 @@
   <section id="view-login" class="auth-shell" hidden>
     <div class="auth-card">
       <div class="auth-brand">
-        <span class="brand-mark" data-icon="cpu"></span>
+        <img class="brand-mark" src="/favicon.ico" alt="MCP Studio" width="34" height="34">
         <div>
           <h1>MCP Studio</h1>
           <p class="muted">Control Plane</p>
@@ -114,7 +131,7 @@
   <div id="view-dashboard" class="app-shell" hidden>
     <aside class="sidebar">
       <div class="sidebar-head">
-        <span class="brand-mark" data-icon="cpu"></span>
+        <img class="brand-mark" src="/favicon.ico" alt="MCP Studio" width="34" height="34">
         <div class="brand-copy">
           <strong>MCP Studio</strong>
           <span class="muted xs">Control Plane</span>

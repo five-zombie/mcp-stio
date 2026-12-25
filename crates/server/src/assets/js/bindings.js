@@ -144,28 +144,51 @@ function bind() {
   $("login-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const f = e.target;
-    const payload = {
-      username: f.username.value,
-      password: f.password.value,
-    };
-    const otpVal = f.otp ? f.otp.value.trim() : "";
-    const rcVal = f.recovery_code ? f.recovery_code.value.trim() : "";
-    if (otpVal) payload.otp = otpVal;
-    if (rcVal) payload.recovery_code = rcVal;
-    const res = await api.post("/api/v1/auth/login", payload);
-    if (res.ok) {
-      f.reset();
-      if ($("login-mfa-fields")) $("login-mfa-fields").hidden = true;
-      $("login-msg").textContent = "";
-      await loadDashboard();
-    } else if (res.data?.error?.code === "mfa_required") {
-      if ($("login-mfa-fields")) {
-        $("login-mfa-fields").hidden = false;
-        f.otp?.focus();
+    const submitBtn = f.querySelector('button[type="submit"]');
+    if (submitBtn?.disabled) return;
+    const labelEl = submitBtn?.querySelector("span:last-child");
+    const origLabel = labelEl ? labelEl.textContent : "";
+    const msgEl = $("login-msg");
+    if (msgEl) msgEl.textContent = "";
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.classList.add("is-loading");
+      submitBtn.setAttribute("aria-busy", "true");
+    }
+    if (labelEl) labelEl.textContent = "Signing in…";
+    try {
+      const payload = {
+        username: f.username.value,
+        password: f.password.value,
+      };
+      const otpVal = f.otp ? f.otp.value.trim() : "";
+      const rcVal = f.recovery_code ? f.recovery_code.value.trim() : "";
+      if (otpVal) payload.otp = otpVal;
+      if (rcVal) payload.recovery_code = rcVal;
+      const res = await api.post("/api/v1/auth/login", payload);
+      if (res.ok) {
+        f.reset();
+        if ($("login-mfa-fields")) $("login-mfa-fields").hidden = true;
+        if (msgEl) msgEl.textContent = "";
+        await loadDashboard();
+      } else if (res.data?.error?.code === "mfa_required") {
+        if ($("login-mfa-fields")) {
+          $("login-mfa-fields").hidden = false;
+          f.otp?.focus();
+        }
+        if (msgEl) msgEl.textContent = "Enter your 6-digit authenticator code or a recovery code.";
+      } else {
+        if (msgEl) msgEl.textContent = errMsg(res.data, "Login failed");
       }
-      $("login-msg").textContent = "Enter your 6-digit authenticator code or a recovery code.";
-    } else {
-      $("login-msg").textContent = errMsg(res.data, "Login failed");
+    } catch {
+      if (msgEl) msgEl.textContent = "Network error. Please try again.";
+    } finally {
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.classList.remove("is-loading");
+        submitBtn.removeAttribute("aria-busy");
+      }
+      if (labelEl) labelEl.textContent = origLabel;
     }
   });
 

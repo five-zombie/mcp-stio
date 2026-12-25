@@ -10,10 +10,16 @@ async function boot() {
   syncTunnelProviderUI($("tunnel-conn-form").provider.value, false);
   syncCorsModeUI($("cors-form").mode.value);
   bind();
-  const status = await api.get("/api/v1/setup/status");
-  const d = status.ok ? status.data.data : { setup_required: false };
-  if (d.setup_required) { showView("view-setup"); return; }
-  await loadDashboard();
+  try {
+    const status = await api.get("/api/v1/setup/status");
+    const d = status.ok ? status.data.data : { setup_required: false };
+    if (d.setup_required) { showView("view-setup"); return; }
+    await loadDashboard();
+  } catch {
+    showView("view-login");
+    const msgEl = $("login-msg");
+    if (msgEl) msgEl.textContent = "Unable to reach the server. Please try again.";
+  }
 }
 
 boot();

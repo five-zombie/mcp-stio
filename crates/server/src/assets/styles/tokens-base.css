@@ -181,11 +181,12 @@ svg {
   width: 34px;
   height: 34px;
   border-radius: 9px;
-  background: linear-gradient(135deg, #6366f1, #06b6d4);
-  color: #fff;
-  box-shadow: 0 4px 14px rgba(99, 102, 241, 0.35);
+  background: #090d16;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+  object-fit: cover;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
 }
-.brand-mark svg { width: 19px; height: 19px; }
 .empty-ico {
   width: 44px;
   height: 44px;

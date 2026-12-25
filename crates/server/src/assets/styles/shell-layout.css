@@ -23,6 +23,34 @@
 .auth-brand { display: flex; align-items: center; gap: 12px; }
 .auth-desc { font-size: 0.86rem; color: var(--muted); }
 .form-msg { min-height: 1.2em; font-size: 0.84rem; color: var(--rose); }
+.boot-loader {
+  display: grid;
+  justify-items: center;
+  gap: 16px;
+}
+.boot-loader .auth-brand strong {
+  display: block;
+  font-size: 1.05rem;
+  line-height: 1.2;
+}
+.boot-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 0.9rem;
+}
+.boot-spinner {
+  width: 18px;
+  height: 18px;
+  border: 2px solid var(--border-hover, rgba(255, 255, 255, 0.25));
+  border-top-color: var(--accent, #6366f1);
+  border-radius: 50%;
+  flex-shrink: 0;
+  animation: btn-spin 0.65s linear infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .boot-spinner { animation-duration: 1.5s; }
+}
 
 /* OAuth Consent Card */
 #view-consent .auth-card {

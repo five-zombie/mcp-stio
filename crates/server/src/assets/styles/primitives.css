@@ -33,6 +33,28 @@
 .btn:active:not(:disabled):not([aria-disabled="true"]) { transform: translateY(1px); }
 .btn:disabled,
 .btn[aria-disabled="true"] { opacity: 0.45; cursor: not-allowed; transform: none; }
+.btn.is-loading {
+  opacity: 0.85;
+  cursor: progress;
+  pointer-events: none;
+}
+.btn.is-loading .ico { display: none; }
+.btn.is-loading::before {
+  content: "";
+  width: 14px;
+  height: 14px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  flex-shrink: 0;
+  animation: btn-spin 0.65s linear infinite;
+}
+@keyframes btn-spin {
+  to { transform: rotate(360deg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .btn.is-loading::before { animation-duration: 1.5s; }
+}
 
 /* Button Sizes */
 .btn-xs { --btn-h: var(--control-h-xs); --btn-px: 8px; --btn-py: 3px; --btn-font-size: 0.74rem; --btn-gap: 4px; }

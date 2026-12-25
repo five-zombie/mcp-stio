@@ -197,7 +197,10 @@ const api = {
 const $ = (id) => document.getElementById(id);
 
 function showView(which) {
-  for (const v of ["view-setup", "view-login", "view-consent", "view-dashboard"]) $(v).hidden = v !== which;
+  for (const v of ["view-boot", "view-setup", "view-login", "view-consent", "view-dashboard"]) {
+    const el = $(v);
+    if (el) el.hidden = v !== which;
+  }
 }
 
 function errMsg(data, fallback) {
