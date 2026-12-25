@@ -10150,3 +10150,322 @@ async fn t_d40_8_mcp_ticket_request_downgrades_emergency_on_foreign_lock() {
 
     std::fs::remove_dir_all(&proj).ok();
 }
+
+#[tokio::test]
+async fn t_43_4_ticket_create_srp_grab_bag_scope_reuse_and_fail_closed_profile() {
+    use mcp_studio_core::profile::ProjectProfile;
+    use mcp_studio_core::srp::SrpGateMode;
+
+    let rt = runtime();
+    let suffix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let proj = std::env::temp_dir().join(format!("mcp-t43-4-{}-{suffix}", std::process::id()));
+    let proj_other =
+        std::env::temp_dir().join(format!("mcp-t43-4-other-{}-{suffix}", std::process::id()));
+    mcp_studio_core::remove_temp_dir(&proj);
+    mcp_studio_core::remove_temp_dir(&proj_other);
+    std::fs::create_dir_all(proj.join(".knowledges")).unwrap();
+    std::fs::create_dir_all(proj.join("src")).unwrap();
+    std::fs::create_dir_all(proj_other.join(".knowledges")).unwrap();
+    std::fs::create_dir_all(proj_other.join("src")).unwrap();
+    std::fs::write(proj.join(".knowledges/plan.md"), "# Plan\n").unwrap();
+    std::fs::write(
+        proj.join("src/a.rs"),
+        "pub fn alpha() {}\npub fn alpha_two() {}\npub fn alpha_three() {}\n",
+    )
+    .unwrap();
+    std::fs::write(proj.join("src/b.rs"), "pub fn beta() {}\n").unwrap();
+    std::fs::write(proj.join("src/c.rs"), "pub fn gamma() {}\n").unwrap();
+    std::fs::write(
+        proj.join("src/token_parser.rs"),
+        "pub fn parse_token(raw: &str) -> &str { raw }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        proj_other.join("src/foreign_token.rs"),
+        "pub fn parse_token_foreign(raw: &str) -> &str { raw }\n",
+    )
+    .unwrap();
+    seed_test_project_profile(&proj);
+    seed_test_project_profile(&proj_other);
+
+    let ts_now = now_ms();
+    let (ws_id, ws_other_id) = {
+        let db = mcp_studio_core::lock(&rt.db);
+        let mk_ws = |slug: String, dir: &std::path::Path| {
+            let ws = mcp_studio_storage::workspaces::create(
+                db.conn(),
+                &mcp_studio_storage::workspaces::NewWorkspace {
+                    slug,
+                    title: "T-43.4 WS".into(),
+                    description: String::new(),
+                    project_dir: dir.to_string_lossy().into_owned(),
+                    host: "127.0.0.1".into(),
+                    preferred_port: None,
+                    mcp_name: "mcp-t43-4".into(),
+                    mcp_version: "0.1.0".into(),
+                    mcp_instructions: String::new(),
+                    auth_mode: "none".into(),
+                    auto_start: false,
+                    symbol_source: "treesitter".into(),
+                    ignored_paths_json: "[]".into(),
+                },
+                ts_now,
+            )
+            .unwrap();
+            mcp_studio_storage::profile::set_workspace_profiling_skipped(
+                db.conn(),
+                &ws.id,
+                true,
+                ts_now,
+            )
+            .unwrap();
+            ws.id
+        };
+        mcp_studio_storage::profile::set_user_profile_skipped(db.conn(), true, ts_now).unwrap();
+        let a = mk_ws(format!("ws-t43-4-a-{suffix}"), &proj);
+        let b = mk_ws(format!("ws-t43-4-b-{suffix}"), &proj_other);
+        mcp_studio_storage::symbol_index::reindex_file(
+            db.conn(),
+            &a,
+            "src/token_parser.rs",
+            "pub fn parse_token(raw: &str) -> &str { raw }\n",
+            ts_now,
+            ts_now,
+        )
+        .unwrap();
+        mcp_studio_storage::symbol_index::reindex_file(
+            db.conn(),
+            &b,
+            "src/foreign_token.rs",
+            "pub fn parse_token_foreign(raw: &str) -> &str { raw }\n",
+            ts_now,
+            ts_now,
+        )
+        .unwrap();
+        (a, b)
+    };
+    assert_ne!(ws_id, ws_other_id);
+    let lead_sid = delegate_test_ticket_session(&rt, &ws_id);
+
+    let set_mode = |mode: SrpGateMode| {
+        let profile = ProjectProfile {
+            srp_gate_mode: mode,
+            ..ProjectProfile::default()
+        };
+        let md = mcp_studio_core::profile::render_project_profile_markdown(&profile);
+        std::fs::write(proj.join(".knowledges/project-profile.md"), md).unwrap();
+    };
+
+    // 1. Balanced mode: grab-bag create rejected; op: create returns scoped reuse_candidates;
+    //    blast radius & multi-verb surface as non-blocking srp_warnings.
+    let grab_err = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "lead",
+            Some(&lead_sid),
+            &json!({
+                "name": "ticket.create",
+                "arguments": {
+                    "title": "Add helper file",
+                    "knowledge_refs": [".knowledges/plan.md"],
+                    "files": [{ "op": "create", "path": "src/helpers.rs" }]
+                }
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(grab_err.code, "srp_grab_bag_file");
+
+    let created = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "lead",
+            Some(&lead_sid),
+            &json!({
+                "name": "ticket.create",
+                "arguments": {
+                    "title": "Add token decoder and refactor logger",
+                    "effort_estimate": "xs",
+                    "knowledge_refs": [".knowledges/plan.md"],
+                    "files": [
+                        { "op": "create", "path": "src/token_decoder.rs" },
+                        { "op": "update", "path": "src/a.rs" },
+                        { "op": "update", "path": "src/b.rs" }
+                    ]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    let cands = created["reuse_candidates"].as_array().unwrap();
+    assert!(
+        cands.iter().any(|c| c["path"] == "src/token_parser.rs"
+            && c["name"] == "parse_token"
+            && c["kind"] == "function"
+            && c["line"] == 1),
+        "expected parse_token reuse candidate: {created}"
+    );
+    assert!(
+        !cands.iter().any(|c| c["path"] == "src/foreign_token.rs"),
+        "foreign workspace symbol must not leak: {cands:?}"
+    );
+    let warn_rules: Vec<&str> = created["srp_warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|w| w["rule"].as_str())
+        .collect();
+    assert!(warn_rules.contains(&"srp_ticket_blast_radius"), "{created}");
+    assert!(warn_rules.contains(&"srp_multi_verb_scope"), "{created}");
+
+    // Update-only ticket skips reuse_candidates lookup.
+    let upd_only = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "lead",
+            Some(&lead_sid),
+            &json!({
+                "name": "ticket.create",
+                "arguments": {
+                    "title": "Tune token parser",
+                    "knowledge_refs": [".knowledges/plan.md"],
+                    "files": [{ "op": "update", "path": "src/token_parser.rs" }]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(upd_only["reuse_candidates"], json!([]));
+
+    // 2. Warn mode: grab-bag create succeeds with warning.
+    set_mode(SrpGateMode::Warn);
+    let warned = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "lead",
+            Some(&lead_sid),
+            &json!({
+                "name": "ticket.create",
+                "arguments": {
+                    "title": "Temporary utility file",
+                    "knowledge_refs": [".knowledges/plan.md"],
+                    "files": [{ "op": "create", "path": "src/utils.rs" }]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        warned["srp_warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["rule"] == "srp_grab_bag_file" && w["severity"] == "warn"),
+        "{warned}"
+    );
+
+    // 3. Off mode: grab-bag allowed silently and reuse_candidates empty.
+    set_mode(SrpGateMode::Off);
+    let off_ok = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "lead",
+            Some(&lead_sid),
+            &json!({
+                "name": "ticket.create",
+                "arguments": {
+                    "title": "Add token helper and refactor cache",
+                    "effort_estimate": "xs",
+                    "knowledge_refs": [".knowledges/plan.md"],
+                    "files": [
+                        { "op": "create", "path": "src/util.rs" },
+                        { "op": "update", "path": "src/a.rs" },
+                        { "op": "update", "path": "src/b.rs" }
+                    ]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(off_ok["srp_warnings"], json!([]));
+    assert_eq!(off_ok["reuse_candidates"], json!([]));
+
+    // 4. Strict mode: XS blast radius with 3 distinct files is blocked, while 3 symbols in
+    //    the same file count as 1 file and pass.
+    set_mode(SrpGateMode::Strict);
+    let strict_same_file_ok = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "lead",
+            Some(&lead_sid),
+            &json!({
+                "name": "ticket.create",
+                "arguments": {
+                    "title": "Touch three symbols in one file",
+                    "effort_estimate": "xs",
+                    "knowledge_refs": [".knowledges/plan.md"],
+                    "files": [
+                        { "op": "update", "path": "src/a.rs", "symbol": "alpha" },
+                        { "op": "update", "path": "src/a.rs", "symbol": "alpha_two" },
+                        { "op": "update", "path": "src/a.rs", "symbol": "alpha_three" }
+                    ]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(strict_same_file_ok["srp_warnings"], json!([]));
+
+    let strict_err = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "lead",
+            Some(&lead_sid),
+            &json!({
+                "name": "ticket.create",
+                "arguments": {
+                    "title": "Touch three files",
+                    "effort_estimate": "xs",
+                    "knowledge_refs": [".knowledges/plan.md"],
+                    "files": [
+                        { "op": "update", "path": "src/a.rs" },
+                        { "op": "update", "path": "src/b.rs" },
+                        { "op": "update", "path": "src/c.rs" }
+                    ]
+                }
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(strict_err.code, "srp_ticket_blast_radius");
+
+    // 5. Corrupt project-profile.md fails closed with profile_error.
+    std::fs::write(
+        proj.join(".knowledges/project-profile.md"),
+        "---\nsrp_gate_mode: \"invalid_mode\"\n---\n",
+    )
+    .unwrap();
+    let prof_err = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "lead",
+            Some(&lead_sid),
+            &json!({
+                "name": "ticket.create",
+                "arguments": {
+                    "title": "Should fail closed",
+                    "knowledge_refs": [".knowledges/plan.md"],
+                    "files": [{ "op": "update", "path": "src/a.rs" }]
+                }
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(prof_err.code, "profile_error");
+
+    mcp_studio_core::remove_temp_dir(&proj);
+    mcp_studio_core::remove_temp_dir(&proj_other);
+}

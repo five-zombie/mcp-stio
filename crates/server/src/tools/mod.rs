@@ -84,8 +84,9 @@ pub(crate) use delegation::{
 use jobs::{job_snapshot_json, map_job_err};
 pub use manifest::truncate_utf8_chars;
 use manifest::{
-    ensure_ticket_lock, path_in_scope, resolve_effective_file_targets, verify_ticket_holds_lock,
-    workspace_knowledge_dir, workspace_project_dir,
+    build_reuse_candidates_json, check_ticket_create_srp_grab_bag, check_ticket_create_srp_scope,
+    ensure_ticket_lock, load_effective_srp_config, path_in_scope, resolve_effective_file_targets,
+    verify_ticket_holds_lock, workspace_knowledge_dir, workspace_project_dir,
 };
 pub(crate) use manifest::{normalize_ticket_knowledge_refs, validate_bugfix_manifest_targets};
 #[cfg(test)]

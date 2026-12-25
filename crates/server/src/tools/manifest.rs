@@ -5,7 +5,14 @@ use std::path::PathBuf;
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
+use std::collections::HashSet;
+
+use mcp_studio_core::capability::EffortEstimate;
 use mcp_studio_core::queue::ToolFailure;
+use mcp_studio_core::srp::{
+    SrpFinding, SrpGateConfig, SrpGateMode, evaluate_grab_bag_file, evaluate_multi_verb_scope,
+    evaluate_ticket_blast_radius,
+};
 use mcp_studio_core::tickets as domain;
 use mcp_studio_storage::tickets as repo;
 use mcp_studio_storage::tickets::TicketError;
@@ -314,4 +321,261 @@ pub(crate) fn normalize_ticket_knowledge_refs(
         }
     }
     Ok(normalized_refs)
+}
+
+const DEFAULT_REUSE_CANDIDATES_LIMIT: usize = 10;
+const MAX_REUSE_TOKENS: usize = 12;
+const MIN_REUSE_TOKEN_LEN: usize = 3;
+const REUSE_STOP_WORDS: &[&str] = &[
+    "the",
+    "and",
+    "for",
+    "with",
+    "from",
+    "into",
+    "that",
+    "this",
+    "not",
+    "new",
+    "add",
+    "fix",
+    "set",
+    "get",
+    "run",
+    "use",
+    "via",
+    "src",
+    "lib",
+    "mod",
+    "pkg",
+    "app",
+    "cmd",
+    "bin",
+    "core",
+    "file",
+    "files",
+    "code",
+    "create",
+    "update",
+    "delete",
+    "remove",
+    "refactor",
+    "implement",
+    "build",
+    "make",
+    "test",
+    "tests",
+    "dan",
+    "untuk",
+    "yang",
+    "dari",
+    "dengan",
+    "buat",
+    "tambah",
+    "perbaiki",
+    "hapus",
+    "ubah",
+    "ganti",
+    "kode",
+    "baru",
+    "pada",
+    "ke",
+    "di",
+];
+
+fn srp_finding_json(f: &SrpFinding) -> Value {
+    json!({
+        "rule": f.rule.as_str(),
+        "severity": f.severity.as_str(),
+        "target": f.target,
+        "message": f.message,
+        "actionable_fix": f.actionable_fix,
+    })
+}
+
+/// Resolve the effective SRP gate configuration from `<knowledge_dir>/project-profile.md`.
+///
+/// Missing profile files fall back to [`SrpGateConfig::default()`] (`balanced`), while
+/// unreadable, malformed, or invalid profiles fail closed with `profile_error`.
+pub(super) fn load_effective_srp_config(
+    proj_dir: Option<&std::path::Path>,
+    knowledge_dir: &str,
+) -> Result<SrpGateConfig, ToolFailure> {
+    let Some(dir) = proj_dir else {
+        return Ok(SrpGateConfig::default());
+    };
+    match crate::knowledges::read_project_profile_in(dir, knowledge_dir) {
+        Ok(Some(profile)) => Ok(profile.effective_srp_config()),
+        Ok(None) => Ok(SrpGateConfig::default()),
+        Err(e) => Err(ToolFailure::new(
+            "profile_error",
+            format!("failed to read project profile: {e}"),
+        )),
+    }
+}
+
+/// Enforce `srp_grab_bag_file` on `op: "create"` targets in `balanced`/`strict` modes
+/// and return non-blocking warnings otherwise (`FR-18.1`).
+pub(super) fn check_ticket_create_srp_grab_bag(
+    targets: &[domain::FileTarget],
+    cfg: &SrpGateConfig,
+) -> Result<Vec<Value>, ToolFailure> {
+    let mut warnings = Vec::new();
+    for target in targets {
+        if target.op != domain::FileOp::Create {
+            continue;
+        }
+        if let Some(finding) = evaluate_grab_bag_file(&target.path, cfg) {
+            if finding.severity.is_blocking() {
+                return Err(ToolFailure::new(
+                    finding.rule.as_str(),
+                    format!("{}. Fix: {}", finding.message, finding.actionable_fix),
+                ));
+            }
+            warnings.push(srp_finding_json(&finding));
+        }
+    }
+    Ok(warnings)
+}
+
+/// Evaluate `srp_ticket_blast_radius` (blocking in `strict` for `XS`/`S`/`M`) and
+/// advisory-only `srp_multi_verb_scope` (`FR-18.8`).
+pub(super) fn check_ticket_create_srp_scope(
+    effort: EffortEstimate,
+    file_count: usize,
+    title: &str,
+    description: &str,
+    cfg: &SrpGateConfig,
+) -> Result<Vec<Value>, ToolFailure> {
+    let mut warnings = Vec::new();
+    if let Some(finding) = evaluate_ticket_blast_radius(effort, file_count, cfg) {
+        if finding.severity.is_blocking() {
+            return Err(ToolFailure::new(
+                finding.rule.as_str(),
+                format!("{}. Fix: {}", finding.message, finding.actionable_fix),
+            ));
+        }
+        warnings.push(srp_finding_json(&finding));
+    }
+    if let Some(finding) = evaluate_multi_verb_scope(title, description, cfg) {
+        warnings.push(srp_finding_json(&finding));
+    }
+    Ok(warnings)
+}
+
+fn push_identifier_tokens(raw: &str, seen: &mut HashSet<String>, out: &mut Vec<String>) {
+    let mut push_one = |tok: &str| {
+        if out.len() >= MAX_REUSE_TOKENS {
+            return;
+        }
+        let lower = tok.trim().to_ascii_lowercase();
+        if lower.chars().count() < MIN_REUSE_TOKEN_LEN
+            || lower.chars().all(|c| c.is_ascii_digit())
+            || REUSE_STOP_WORDS.contains(&lower.as_str())
+        {
+            return;
+        }
+        if seen.insert(lower.clone()) {
+            out.push(lower);
+        }
+    };
+
+    for segment in raw.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+        let trimmed = segment.trim_matches('_');
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.contains('_') {
+            push_one(trimmed);
+        }
+        for snake_part in trimmed.split('_') {
+            if snake_part.is_empty() {
+                continue;
+            }
+            let mut word = String::new();
+            let chars: Vec<char> = snake_part.chars().collect();
+            for (i, &ch) in chars.iter().enumerate() {
+                let starts_camel = i > 0
+                    && ch.is_ascii_uppercase()
+                    && (chars[i - 1].is_ascii_lowercase()
+                        || chars[i - 1].is_ascii_digit()
+                        || chars.get(i + 1).is_some_and(|n| n.is_ascii_lowercase()));
+                if starts_camel && !word.is_empty() {
+                    push_one(&word);
+                    word.clear();
+                }
+                word.push(ch);
+            }
+            if !word.is_empty() {
+                push_one(&word);
+            }
+        }
+    }
+}
+
+/// Extract bounded normalized tokens from `op: "create"` targets, title, and first line of
+/// description for proactive `reuse_candidates` lookup (`FR-18.2`).
+pub(super) fn extract_reuse_tokens(
+    title: &str,
+    description: &str,
+    targets: &[domain::FileTarget],
+) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for target in targets {
+        if target.op != domain::FileOp::Create {
+            continue;
+        }
+        if let Some(ref sym) = target.symbol {
+            push_identifier_tokens(sym, &mut seen, &mut out);
+        }
+        let norm = target.path.replace('\\', "/");
+        let file = norm.rsplit('/').next().unwrap_or(norm.as_str());
+        let stem = file.rsplit_once('.').map_or(file, |(base, _)| base);
+        push_identifier_tokens(stem, &mut seen, &mut out);
+    }
+    push_identifier_tokens(title, &mut seen, &mut out);
+    if let Some(first_line) = description.lines().next() {
+        push_identifier_tokens(first_line, &mut seen, &mut out);
+    }
+    out
+}
+
+/// Query proactive `reuse_candidates` strictly when `ticket.create` includes at least one
+/// `op: "create"` target and `srp_gate_mode != Off` (`FR-18.2`).
+pub(super) fn build_reuse_candidates_json(
+    conn: &rusqlite::Connection,
+    workspace_id: &str,
+    title: &str,
+    description: &str,
+    targets: &[domain::FileTarget],
+    scope_paths: &[String],
+    cfg: &SrpGateConfig,
+) -> Result<Vec<Value>, ToolFailure> {
+    if cfg.mode == SrpGateMode::Off || !targets.iter().any(|t| t.op == domain::FileOp::Create) {
+        return Ok(Vec::new());
+    }
+    let tokens = extract_reuse_tokens(title, description, targets);
+    if tokens.is_empty() {
+        return Ok(Vec::new());
+    }
+    let hits = mcp_studio_storage::symbol_index::find_reuse_candidates(
+        conn,
+        workspace_id,
+        &tokens,
+        scope_paths,
+        DEFAULT_REUSE_CANDIDATES_LIMIT,
+    )
+    .map_err(|e| ToolFailure::new("db_error", format!("failed to query reuse candidates: {e}")))?;
+    Ok(hits
+        .into_iter()
+        .map(|sym| {
+            json!({
+                "path": sym.path,
+                "name": sym.name,
+                "kind": sym.kind,
+                "line": sym.start_line,
+            })
+        })
+        .collect())
 }

@@ -12,9 +12,11 @@ use mcp_studio_storage::tickets as repo;
 use mcp_studio_storage::tickets::TicketError;
 
 use super::{
-    ToolDispatchCtx, ToolRuntime, can_ticket_create_conn, effective_lsp_allowed_conn, fail,
-    manifest_symbol_resolver, normalize_ticket_knowledge_refs, notice_json, operator_note_json,
-    ticket_owned_by, workspace_knowledge_dir, workspace_project_dir,
+    ToolDispatchCtx, ToolRuntime, build_reuse_candidates_json, can_ticket_create_conn,
+    check_ticket_create_srp_grab_bag, check_ticket_create_srp_scope, effective_lsp_allowed_conn,
+    fail, load_effective_srp_config, manifest_symbol_resolver, normalize_ticket_knowledge_refs,
+    notice_json, operator_note_json, ticket_owned_by, workspace_knowledge_dir,
+    workspace_project_dir,
 };
 
 impl ToolRuntime {
@@ -137,6 +139,12 @@ impl ToolRuntime {
                     .as_ref()
                     .map(|w| w.symbol_source.clone())
                     .unwrap_or_else(|| "auto".to_string());
+
+                let srp_cfg = load_effective_srp_config(proj_dir.as_deref(), &ws_kdir)
+                    .inspect_err(|_| {
+                        self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                    })?;
+                let mut srp_warnings = check_ticket_create_srp_grab_bag(&targets, &srp_cfg)?;
 
                 let normalized_refs =
                     normalize_ticket_knowledge_refs(proj_dir.as_deref(), &ws_kdir, &raw_refs)?;
@@ -348,9 +356,30 @@ impl ToolRuntime {
                 .normalized()
                 .map_err(|e| ToolFailure::new("invalid_params", e))?;
 
+                let scope_paths = domain::scope_paths_from_manifest(&targets);
+                srp_warnings.extend(check_ticket_create_srp_scope(
+                    requirements.effort_estimate,
+                    scope_paths.len(),
+                    &title,
+                    &desc,
+                    &srp_cfg,
+                )?);
+
+                let reuse_candidates = build_reuse_candidates_json(
+                    conn,
+                    workspace_id,
+                    &title,
+                    &desc,
+                    &targets,
+                    &scope_paths,
+                    &srp_cfg,
+                )
+                .inspect_err(|_| {
+                    self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                })?;
+
                 let knl_json =
                     serde_json::to_string(&normalized_refs).unwrap_or_else(|_| "[]".to_string());
-                let scope_paths = domain::scope_paths_from_manifest(&targets);
                 let files_json =
                     serde_json::to_string(&targets).unwrap_or_else(|_| "[]".to_string());
 
@@ -391,6 +420,8 @@ impl ToolRuntime {
                     "min_track_record": t.min_track_record,
                     "require_probe": t.require_probe,
                     "probe_id": t.probe_id,
+                    "reuse_candidates": reuse_candidates,
+                    "srp_warnings": srp_warnings,
                 }))
             }
             "ticket.extend_claim" => {

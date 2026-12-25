@@ -9,9 +9,11 @@ use std::fs;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
-use mcp_studio_ast_engine::{AstLanguage, Reference, Symbol, extract_file_index};
+use mcp_studio_ast_engine::{
+    AstLanguage, Reference, Symbol, extract_file_index, is_test_file_path,
+};
 use mcp_studio_core::policy::{effective_read_exclusions, is_ignored};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, params, params_from_iter};
 
 use crate::db::{DbError, map_sql_err};
 
@@ -20,6 +22,10 @@ fn sql_err(e: rusqlite::Error) -> DbError {
 }
 
 const MAX_INDEXABLE_FILE_BYTES: u64 = 1024 * 1024; // 1 MiB cap per source file
+const MAX_REUSE_TOKENS: usize = 12;
+const MAX_REUSE_LIMIT: usize = 25;
+const MIN_REUSE_TOKEN_LEN: usize = 3;
+const MAX_REUSE_SQL_EXCLUDES: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexedSymbol {
@@ -595,6 +601,40 @@ pub fn index_stats(conn: &Connection, workspace_id: &str) -> Result<IndexStats, 
     })
 }
 
+fn map_indexed_symbol_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<IndexedSymbol> {
+    Ok(IndexedSymbol {
+        path: r.get(0)?,
+        language: r.get(1)?,
+        name: r.get(2)?,
+        kind: r.get(3)?,
+        is_public: r.get::<_, i64>(4)? != 0,
+        start_byte: r.get::<_, i64>(5)?.max(0) as usize,
+        end_byte: r.get::<_, i64>(6)?.max(0) as usize,
+        start_line: r.get::<_, i64>(7)?.max(1) as usize,
+        end_line: r.get::<_, i64>(8)?.max(1) as usize,
+        contract_hash: r.get(9)?,
+    })
+}
+
+fn escape_like_pattern(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn normalize_rel_path(raw: &str) -> String {
+    let mut s = raw.trim().replace('\\', "/");
+    while let Some(stripped) = s.strip_prefix("./") {
+        s = stripped.to_string();
+    }
+    s.trim_start_matches('/').to_string()
+}
+
 /// Query indexed symbol definitions across the workspace (or restricted to `path_filter`).
 pub fn find_definitions(
     conn: &Connection,
@@ -603,21 +643,6 @@ pub fn find_definitions(
     path_filter: Option<&str>,
 ) -> Result<Vec<IndexedSymbol>, DbError> {
     let mut out = Vec::new();
-    let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<IndexedSymbol> {
-        Ok(IndexedSymbol {
-            path: r.get(0)?,
-            language: r.get(1)?,
-            name: r.get(2)?,
-            kind: r.get(3)?,
-            is_public: r.get::<_, i64>(4)? != 0,
-            start_byte: r.get::<_, i64>(5)?.max(0) as usize,
-            end_byte: r.get::<_, i64>(6)?.max(0) as usize,
-            start_line: r.get::<_, i64>(7)?.max(1) as usize,
-            end_line: r.get::<_, i64>(8)?.max(1) as usize,
-            contract_hash: r.get(9)?,
-        })
-    };
-
     if let Some(p) = path_filter {
         let mut stmt = conn
             .prepare(
@@ -629,7 +654,7 @@ pub fn find_definitions(
             )
             .map_err(sql_err)?;
         let rows = stmt
-            .query_map(params![workspace_id, name, p], map_row)
+            .query_map(params![workspace_id, name, p], map_indexed_symbol_row)
             .map_err(sql_err)?;
         for r in rows {
             out.push(r.map_err(sql_err)?);
@@ -645,10 +670,117 @@ pub fn find_definitions(
             )
             .map_err(sql_err)?;
         let rows = stmt
-            .query_map(params![workspace_id, name], map_row)
+            .query_map(params![workspace_id, name], map_indexed_symbol_row)
             .map_err(sql_err)?;
         for r in rows {
             out.push(r.map_err(sql_err)?);
+        }
+    }
+    Ok(out)
+}
+
+/// Query indexed non-test symbol definitions matching any normalized keyword token in
+/// `workspace_symbols`, strictly scoped to `workspace_id` (`D21` / `FR-18.2`).
+///
+/// Prefers public symbols (`is_public = 1`), then stronger name/path token matches,
+/// excludes test files and `exclude_paths`, and returns at most `limit` items (max 25).
+pub fn find_reuse_candidates(
+    conn: &Connection,
+    workspace_id: &str,
+    tokens: &[String],
+    exclude_paths: &[String],
+    limit: usize,
+) -> Result<Vec<IndexedSymbol>, DbError> {
+    let clamped_limit = limit.min(MAX_REUSE_LIMIT);
+    if clamped_limit == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut seen = HashSet::new();
+    let mut norm_tokens = Vec::new();
+    for raw in tokens {
+        let tok = raw.trim().to_ascii_lowercase();
+        if tok.chars().count() < MIN_REUSE_TOKEN_LEN || !seen.insert(tok.clone()) {
+            continue;
+        }
+        norm_tokens.push(tok);
+        if norm_tokens.len() >= MAX_REUSE_TOKENS {
+            break;
+        }
+    }
+    if norm_tokens.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let excluded: HashSet<String> = exclude_paths
+        .iter()
+        .map(|p| normalize_rel_path(p))
+        .filter(|p| !p.is_empty())
+        .collect();
+
+    let mut sql_params: Vec<rusqlite::types::Value> = vec![workspace_id.to_string().into()];
+    let mut match_clauses = Vec::with_capacity(norm_tokens.len());
+    let mut score_clauses = Vec::with_capacity(norm_tokens.len());
+    for tok in &norm_tokens {
+        let pat = format!("%{}%", escape_like_pattern(tok));
+        let pat_idx = sql_params.len() + 1;
+        sql_params.push(pat.into());
+        let eq_idx = sql_params.len() + 1;
+        sql_params.push(tok.clone().into());
+        match_clauses.push(format!(
+            "(LOWER(name) LIKE ?{pat_idx} ESCAPE '\\' OR LOWER(path) LIKE ?{pat_idx} ESCAPE '\\')"
+        ));
+        score_clauses.push(format!(
+            "(CASE WHEN LOWER(name) = ?{eq_idx} THEN 4 WHEN LOWER(name) LIKE ?{pat_idx} ESCAPE '\\' THEN 2 WHEN LOWER(path) LIKE ?{pat_idx} ESCAPE '\\' THEN 1 ELSE 0 END)"
+        ));
+    }
+
+    let exclude_clause = if excluded.is_empty() {
+        String::new()
+    } else {
+        let mut ex_sorted: Vec<&String> = excluded.iter().collect();
+        ex_sorted.sort();
+        let placeholders: Vec<String> = ex_sorted
+            .into_iter()
+            .take(MAX_REUSE_SQL_EXCLUDES)
+            .map(|p| {
+                let idx = sql_params.len() + 1;
+                sql_params.push(p.clone().into());
+                format!("?{idx}")
+            })
+            .collect();
+        format!(" AND path NOT IN ({})", placeholders.join(", "))
+    };
+
+    let fetch_limit = clamped_limit.saturating_mul(8).clamp(64, 256) as i64;
+    let limit_idx = sql_params.len() + 1;
+    sql_params.push(fetch_limit.into());
+
+    let sql = format!(
+        "SELECT path, language, name, kind, is_public, start_byte, end_byte,
+                start_line, end_line, contract_hash
+         FROM workspace_symbols
+         WHERE workspace_id = ?1 AND ({}){exclude_clause}
+         ORDER BY is_public DESC, ({}) DESC, path ASC, start_line ASC
+         LIMIT ?{limit_idx}",
+        match_clauses.join(" OR "),
+        score_clauses.join(" + "),
+    );
+
+    let mut stmt = conn.prepare(&sql).map_err(sql_err)?;
+    let rows = stmt
+        .query_map(params_from_iter(sql_params), map_indexed_symbol_row)
+        .map_err(sql_err)?;
+
+    let mut out = Vec::with_capacity(clamped_limit);
+    for row in rows {
+        let sym = row.map_err(sql_err)?;
+        if is_test_file_path(&sym.path) || excluded.contains(&normalize_rel_path(&sym.path)) {
+            continue;
+        }
+        out.push(sym);
+        if out.len() >= clamped_limit {
+            break;
         }
     }
     Ok(out)
@@ -907,6 +1039,131 @@ pub fn extra() {}
         assert!(metadata_mtime_ms(&meta) > 0);
         assert_eq!(file_mtime_ms(&present), metadata_mtime_ms(&meta));
         assert_eq!(file_mtime_ms(&missing), 0);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn find_reuse_candidates_ranks_public_escapes_like_and_isolates_workspace() {
+        let (dir, db) = setup_db();
+        let ws_other = crate::workspaces::create(
+            db.conn(),
+            &crate::workspaces::NewWorkspace {
+                slug: "ws-other-reuse".to_string(),
+                title: "Other Reuse WS".to_string(),
+                description: String::new(),
+                project_dir: dir.join("other").to_string_lossy().into_owned(),
+                host: "127.0.0.1".to_string(),
+                preferred_port: None,
+                mcp_name: "other".to_string(),
+                mcp_version: "0.1.0".to_string(),
+                mcp_instructions: String::new(),
+                auth_mode: "none".to_string(),
+                auto_start: false,
+                symbol_source: "treesitter".to_string(),
+                ignored_paths_json: "[]".to_string(),
+            },
+            1_000,
+        )
+        .unwrap()
+        .id;
+
+        reindex_file(
+            db.conn(),
+            DEFAULT_WORKSPACE,
+            "src/auth_private.rs",
+            "fn parse_token_raw(s: &str) -> &str { s }
+",
+            100,
+            100,
+        )
+        .unwrap();
+        reindex_file(
+            db.conn(),
+            DEFAULT_WORKSPACE,
+            "src/auth/token_parser.rs",
+            "pub fn parse_token(s: &str) -> &str { s }
+pub fn verify_signature(s: &str) -> bool { !s.is_empty() }
+",
+            100,
+            100,
+        )
+        .unwrap();
+        reindex_file(
+            db.conn(),
+            DEFAULT_WORKSPACE,
+            "src/auth/token_test.rs",
+            "pub fn parse_token_test_helper() {}
+",
+            100,
+            100,
+        )
+        .unwrap();
+        reindex_file(
+            db.conn(),
+            DEFAULT_WORKSPACE,
+            "src/excluded.rs",
+            "pub fn parse_token_excluded() {}
+",
+            100,
+            100,
+        )
+        .unwrap();
+        reindex_file(
+            db.conn(),
+            DEFAULT_WORKSPACE,
+            "src/pct_match.rs",
+            "pub fn literal_pct_name() {}
+",
+            100,
+            100,
+        )
+        .unwrap();
+        reindex_file(
+            db.conn(),
+            &ws_other,
+            "src/foreign_auth.rs",
+            "pub fn parse_token_foreign() {}
+",
+            100,
+            100,
+        )
+        .unwrap();
+
+        let hits = find_reuse_candidates(
+            db.conn(),
+            DEFAULT_WORKSPACE,
+            &["parse_token".into(), "token".into(), "x".into()],
+            &["./src/excluded.rs".into()],
+            10,
+        )
+        .unwrap();
+
+        let names: Vec<&str> = hits.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["parse_token", "verify_signature", "parse_token_raw"],
+            "expected public exact match first, test/excluded/foreign skipped: {hits:?}"
+        );
+
+        // Limit is enforced and SQL LIKE wildcards are escaped literally.
+        let limited =
+            find_reuse_candidates(db.conn(), DEFAULT_WORKSPACE, &["token".into()], &[], 1).unwrap();
+        assert_eq!(limited.len(), 1);
+        assert!(limited[0].is_public);
+
+        let wildcard = find_reuse_candidates(
+            db.conn(),
+            DEFAULT_WORKSPACE,
+            &["%%%".into(), "___".into()],
+            &[],
+            10,
+        )
+        .unwrap();
+        assert!(
+            wildcard.is_empty(),
+            "LIKE wildcards must not match all rows: {wildcard:?}"
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }
