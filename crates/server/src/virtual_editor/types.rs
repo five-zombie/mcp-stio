@@ -94,7 +94,7 @@ pub struct RequiredPublicSymbol {
     pub origin_paths: Vec<String>,
 }
 
-/// Execution flags for [`VirtualEditorManager::commit_ticket`] (`I2-B.2`, `T-SH.15`).
+/// Execution flags for [`VirtualEditorManager::commit_ticket`] (`I2-B.2`, `T-SH.15`, `T-43.5`).
 #[derive(Default)]
 pub struct CommitOptions<'a> {
     pub auto_format: bool,
@@ -104,6 +104,7 @@ pub struct CommitOptions<'a> {
     pub strict_behavior_preserving_refactor: bool,
     pub diagnostic_resolver: Option<&'a CompositeSymbolSource>,
     pub required_public_symbols: &'a [RequiredPublicSymbol],
+    pub srp_gate: Option<&'a super::srp_cache::SrpCommitGateInput<'a>>,
 }
 
 /// Summary of memory reclaimed during a [`VirtualEditorManager::reclaim`] pass (`D48`).

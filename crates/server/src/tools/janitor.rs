@@ -98,7 +98,16 @@ impl ToolRuntime {
                 self.governor.budget().record_reclaim_event();
             }
         }
-        // Outside `self.db` and `self.virtual_editor` locks: reap idle/excess warm LSP sidecars.
+        // Outside `self.db` and `self.virtual_editor` locks: reclaim SRP cache & reap warm LSP sidecars.
+        let srp_freed = {
+            let allow_shrink =
+                janitor_pressure_level >= mcp_studio_core::resources::PressureLevel::Contention;
+            let mut cache = mcp_studio_core::lock(&self.srp_cache);
+            cache.reclaim(janitor_pressure_level, allow_shrink)
+        };
+        if srp_freed > 0 {
+            self.governor.budget().record_reclaim_event();
+        }
         let (lsp_ttl_secs, lsp_max_sessions) = janitor_pressure_level.lsp_pool_limits();
         let lsp_reaped = mcp_studio_ast_engine::reap_lsp_sessions(
             std::time::Duration::from_secs(lsp_ttl_secs),

@@ -3,18 +3,19 @@
 use std::path::Path;
 use std::time::Duration;
 
-use mcp_studio_ast_engine::AstLanguage;
+use mcp_studio_ast_engine::{AstLanguage, AstTree};
 use mcp_studio_core::editor::buffer::safe_relative;
 use mcp_studio_core::editor::commit::{CommitOutcome, CommitRequest};
 use mcp_studio_core::editor::diff::{
     build_unified_diff, format_bytes_in_memory_for_path, sha256_bytes,
 };
-use mcp_studio_core::editor::preflight::syntax_preflight_in;
+use mcp_studio_core::editor::preflight::syntax_preflight_tree_in;
 use mcp_studio_core::editor::stitcher::BlockEdit;
 use mcp_studio_core::tickets::{FileOp, FileTarget};
 
 use super::VirtualEditorManager;
 use super::helpers::*;
+use super::srp_cache::{SrpEvaluationReport, StagedSrpBuffer, evaluate_buffers_srp};
 use super::types::*;
 
 impl VirtualEditorManager {
@@ -54,6 +55,37 @@ impl VirtualEditorManager {
         options: CommitOptions<'_>,
         now_ms: i64,
     ) -> Result<(Vec<CommittedFileEntry>, Option<&'static str>), String> {
+        self.commit_ticket_detailed_with_srp(
+            workspace_id,
+            project_dir,
+            ticket_id,
+            manifest,
+            options,
+            now_ms,
+        )
+        .map(|(entries, backend, _)| (entries, backend))
+    }
+
+    /// Variant of [`Self::commit_ticket_detailed`] that additionally evaluates the Phase-1
+    /// SRP gate (`FR-18`, reusing parsed preflight AST trees) and returns the SRP evaluation
+    /// report alongside committed entries (`T-43.5`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_ticket_detailed_with_srp(
+        &mut self,
+        workspace_id: &str,
+        project_dir: &Path,
+        ticket_id: &str,
+        manifest: &[FileTarget],
+        options: CommitOptions<'_>,
+        now_ms: i64,
+    ) -> Result<
+        (
+            Vec<CommittedFileEntry>,
+            Option<&'static str>,
+            SrpEvaluationReport,
+        ),
+        String,
+    > {
         let ws = self.ensure_workspace(workspace_id, project_dir)?;
 
         let mut ticket_paths: Vec<String> = ws
@@ -123,6 +155,7 @@ impl VirtualEditorManager {
         // Uses the exact same `stitch_session_bytes` (`stitch_buffer`) as `buffer.preview`.
         let mut prevalidated: Vec<(String, TicketBufferSession, Vec<BlockEdit>, Vec<u8>)> =
             Vec::with_capacity(ticket_paths.len());
+        let mut prevalidated_trees: Vec<Option<AstTree>> = Vec::with_capacity(ticket_paths.len());
         for path in &ticket_paths {
             let Some(sess) = ws
                 .sessions
@@ -147,14 +180,16 @@ impl VirtualEditorManager {
                 }
             };
             let detected_lang = AstLanguage::from_path(path);
-            let preflight_res = (|| -> Result<(), String> {
+            let preflight_res = (|| -> Result<Option<AstTree>, String> {
                 let text = std::str::from_utf8(&stitched)
                     .map_err(|_| "file is not valid UTF-8".to_string())?;
-                if !options.skip_syntax_preflight
+                let parsed_tree = if !options.skip_syntax_preflight
                     && let Some(lang) = detected_lang
                 {
-                    syntax_preflight_in(&stitched, lang)?;
-                }
+                    syntax_preflight_tree_in(&stitched, lang)?
+                } else {
+                    None
+                };
                 if let Some(resolver) = options.diagnostic_resolver {
                     let file_resolver = resolver.clone().with_file_path(path);
                     let diags = file_resolver
@@ -177,13 +212,17 @@ impl VirtualEditorManager {
                         ));
                     }
                 }
-                Ok(())
+                Ok(parsed_tree)
             })();
-            if let Err(e) = preflight_res {
-                purge_failed_commit_state(ws, ticket_id, &ticket_paths, now_ms);
-                return Err(format!("commit failed on '{path}': preflight failed: {e}"));
-            }
+            let parsed_tree = match preflight_res {
+                Ok(tree) => tree,
+                Err(e) => {
+                    purge_failed_commit_state(ws, ticket_id, &ticket_paths, now_ms);
+                    return Err(format!("commit failed on '{path}': preflight failed: {e}"));
+                }
+            };
             prevalidated.push((path.clone(), sess, committed_since_base, stitched));
+            prevalidated_trees.push(parsed_tree);
         }
 
         // AUD-D40-09 / FR-18.10 #9: public symbols referenced by active parallel tickets'
@@ -221,6 +260,45 @@ impl VirtualEditorManager {
             purge_failed_commit_state(ws, ticket_id, &ticket_paths, now_ms);
             return Err(format!("refactor_not_behavior_preserving: {e}"));
         }
+
+        // Phase 1 SRP Gate (FR-18 / T-43.5): reuse preflight AST trees before any disk write.
+        let srp_report = if let Some(srp_in) = options.srp_gate {
+            let owned_texts: Vec<(String, bool, String, String)> = prevalidated
+                .iter()
+                .map(|(path, sess, _, stitched)| {
+                    (
+                        path.clone(),
+                        sess.is_new_file,
+                        String::from_utf8_lossy(&sess.base_trunk).into_owned(),
+                        String::from_utf8_lossy(stitched).into_owned(),
+                    )
+                })
+                .collect();
+            let staged: Vec<StagedSrpBuffer<'_>> = owned_texts
+                .iter()
+                .zip(prevalidated_trees.iter())
+                .map(|((path, is_new, before, after), tree)| StagedSrpBuffer {
+                    path: path.as_str(),
+                    is_new_file: *is_new,
+                    before_text: before.as_str(),
+                    after_text: after.as_str(),
+                    after_tree: tree.as_ref(),
+                })
+                .collect();
+            let report = evaluate_buffers_srp(&staged, srp_in.peers, srp_in.waivers, srp_in.cfg);
+            if !report.blocking.is_empty() {
+                purge_failed_commit_state(ws, ticket_id, &ticket_paths, now_ms);
+                let payload = serde_json::json!({
+                    "blocking": report.blocking,
+                    "warnings": report.warnings,
+                });
+                return Err(format!("srp_gate_rejected: {payload}"));
+            }
+            report
+        } else {
+            SrpEvaluationReport::default()
+        };
+        drop(prevalidated_trees);
 
         let mut committed_entries = Vec::new();
         let mut format_backend: Option<&'static str> = None;
@@ -399,7 +477,7 @@ impl VirtualEditorManager {
         }
         prune_orphan_committed_logs(ws);
 
-        Ok((committed_entries, format_backend))
+        Ok((committed_entries, format_backend, srp_report))
     }
 
     /// Stream-copy a reference asset from `<knowledge_dir>/raw-assets/` into the workspace source

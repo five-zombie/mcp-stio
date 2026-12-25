@@ -1280,8 +1280,9 @@ pub fn go_grammar_info() -> String {
     )
 }
 
-/// Check syntax for `lang`: `Err(SyntaxError)` when the AST contains an `ERROR`/`MISSING` node.
-pub fn check_syntax_in(source: &str, lang: AstLanguage) -> Result<(), SyntaxError> {
+/// Parse and check syntax for `lang`, returning the parsed [`Tree`] when free of
+/// `ERROR`/`MISSING` nodes so callers can reuse the AST without reparsing.
+pub fn parse_and_check_syntax_in(source: &str, lang: AstLanguage) -> Result<Tree, SyntaxError> {
     let tree = parse_in(source, lang).map_err(|e| SyntaxError {
         message: if lang == AstLanguage::Go {
             format!("{e} [{}]", go_grammar_info())
@@ -1298,8 +1299,13 @@ pub fn check_syntax_in(source: &str, lang: AstLanguage) -> Result<(), SyntaxErro
             }
             Err(e)
         }
-        None => Ok(()),
+        None => Ok(tree),
     }
+}
+
+/// Check syntax for `lang`: `Err(SyntaxError)` when the AST contains an `ERROR`/`MISSING` node.
+pub fn check_syntax_in(source: &str, lang: AstLanguage) -> Result<(), SyntaxError> {
+    parse_and_check_syntax_in(source, lang).map(|_| ())
 }
 
 fn first_syntax_error(node: Node<'_>) -> Option<SyntaxError> {

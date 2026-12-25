@@ -10469,3 +10469,556 @@ async fn t_43_4_ticket_create_srp_grab_bag_scope_reuse_and_fail_closed_profile()
     mcp_studio_core::remove_temp_dir(&proj);
     mcp_studio_core::remove_temp_dir(&proj_other);
 }
+
+#[tokio::test]
+async fn t_43_5_srp_hints_commit_gate_waivers_audit_and_anti_livelock() {
+    use mcp_studio_core::profile::ProjectProfile;
+    use mcp_studio_core::srp::SrpGateMode;
+
+    let rt = runtime();
+    let suffix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let proj = std::env::temp_dir().join(format!("mcp-t43-5-{}-{suffix}", std::process::id()));
+    mcp_studio_core::remove_temp_dir(&proj);
+    std::fs::create_dir_all(proj.join(".knowledges")).unwrap();
+    std::fs::create_dir_all(proj.join("src")).unwrap();
+    std::fs::write(proj.join(".knowledges/plan.md"), "# Plan\n").unwrap();
+
+    // Non-trivial function (>= 25 AST tokens & >= 5 statements) that will be fingerprinted.
+    let orig_fn_src = r#"pub fn compute_invoice_total(items: &[i64], tax_bps: i64, discount: i64) -> i64 {
+    let mut subtotal: i64 = 0;
+    for price in items {
+        if *price > 0 {
+            subtotal += *price;
+        }
+    }
+    let after_discount = (subtotal - discount).max(0);
+    let tax = (after_discount * tax_bps) / 10_000;
+    let total = after_discount + tax;
+    total
+}
+"#;
+    let dup_fn_renamed = r#"pub fn calculate_order_sum(prices: &[i64], rate_bps: i64, rebate: i64) -> i64 {
+    let mut sum: i64 = 0;
+    for amount in prices {
+        if *amount > 0 {
+            sum += *amount;
+        }
+    }
+    let discounted = (sum - rebate).max(0);
+    let levy = (discounted * rate_bps) / 10_000;
+    let grand = discounted + levy;
+    grand
+}
+"#;
+    let target_orig = "pub fn toggle_mode(flag_a: bool) -> bool {\n    flag_a\n}\n";
+    let caller_src = "fn call_one_off() { let _ = one_off_helper(1); }\n";
+
+    std::fs::write(proj.join("src/billing.rs"), orig_fn_src).unwrap();
+    std::fs::write(proj.join("src/target.rs"), target_orig).unwrap();
+    std::fs::write(proj.join("src/caller.rs"), caller_src).unwrap();
+    seed_test_project_profile(&proj);
+
+    let ts_now = now_ms();
+    let ws_id = {
+        let db = mcp_studio_core::lock(&rt.db);
+        mcp_studio_storage::profile::set_user_profile_skipped(db.conn(), true, ts_now).unwrap();
+        let ws = mcp_studio_storage::workspaces::create(
+            db.conn(),
+            &mcp_studio_storage::workspaces::NewWorkspace {
+                slug: format!("ws-t43-5-{suffix}"),
+                title: "T-43.5 WS".into(),
+                description: String::new(),
+                project_dir: proj.to_string_lossy().into_owned(),
+                host: "127.0.0.1".into(),
+                preferred_port: None,
+                mcp_name: "mcp-t43-5".into(),
+                mcp_version: "0.1.0".into(),
+                mcp_instructions: String::new(),
+                auth_mode: "none".into(),
+                auto_start: false,
+                symbol_source: "treesitter".into(),
+                ignored_paths_json: "[]".into(),
+            },
+            ts_now,
+        )
+        .unwrap();
+        mcp_studio_storage::profile::set_workspace_profiling_skipped(
+            db.conn(),
+            &ws.id,
+            true,
+            ts_now,
+        )
+        .unwrap();
+        for (rel, body) in [
+            ("src/billing.rs", orig_fn_src),
+            ("src/target.rs", target_orig),
+            ("src/caller.rs", caller_src),
+        ] {
+            let mtime = mcp_studio_storage::symbol_index::file_mtime_ms(&proj.join(rel));
+            mcp_studio_storage::symbol_index::reindex_file(
+                db.conn(),
+                &ws.id,
+                rel,
+                body,
+                mtime,
+                ts_now,
+            )
+            .unwrap();
+        }
+        ws.id
+    };
+
+    let lead_sid = delegate_test_ticket_session(&rt, &ws_id);
+    let worker_sid = mcp_studio_storage::mcp_sessions::new_uuid();
+    {
+        let db = mcp_studio_core::lock(&rt.db);
+        mcp_studio_storage::mcp_sessions::upsert_session(
+            db.conn(),
+            &ws_id,
+            &worker_sid,
+            mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID,
+            Some("worker-t43-5"),
+            "2025-06-18",
+            mcp_studio_storage::mcp_sessions::BODY_UUID_SESSION_IDLE_MS,
+            ts_now,
+        )
+        .unwrap();
+    }
+
+    // Create ticket covering src/target.rs (update) and src/one_off.rs (create).
+    let created = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "lead",
+            Some(&lead_sid),
+            &json!({
+                "name": "ticket.create",
+                "arguments": {
+                    "title": "Add order total helper",
+                    "knowledge_refs": [".knowledges/plan.md"],
+                    "files": [
+                        { "op": "update", "path": "src/target.rs" },
+                        { "op": "create", "path": "src/one_off.rs" }
+                    ]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    let tid = created["ticket_id"].as_str().unwrap().to_string();
+    rt.call_in_workspace_with_session(
+        &ws_id,
+        "worker",
+        Some(&worker_sid),
+        &json!({ "name": "ticket.claim", "arguments": { "ticket_id": tid } }),
+    )
+    .await
+    .unwrap();
+    rt.call_in_workspace_with_session(
+        &ws_id,
+        "worker",
+        Some(&worker_sid),
+        &json!({ "name": "buffer.open", "arguments": { "ticket_id": tid, "path": "src/target.rs" } }),
+    )
+    .await
+    .unwrap();
+    rt.call_in_workspace_with_session(
+        &ws_id,
+        "worker",
+        Some(&worker_sid),
+        &json!({ "name": "buffer.open", "arguments": { "ticket_id": tid, "path": "src/one_off.rs" } }),
+    )
+    .await
+    .unwrap();
+
+    // 1. symbol.replace adding a second bool flag emits non-blocking `srp_hints` (`srp_flag_param_growth`).
+    let sym_rep = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&worker_sid),
+            &json!({
+                "name": "symbol.replace",
+                "arguments": {
+                    "ticket_id": tid,
+                    "path": "src/target.rs",
+                    "symbol": "toggle_mode",
+                    "content": "pub fn toggle_mode(flag_a: bool, flag_b: bool) -> bool {\n    flag_a && flag_b\n}"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    let rep_hints = sym_rep["srp_hints"].as_array().unwrap();
+    assert!(
+        rep_hints
+            .iter()
+            .any(|h| h["rule"] == "srp_flag_param_growth" && h["will_block_commit"] == false),
+        "expected srp_flag_param_growth hint: {sym_rep}"
+    );
+
+    // 2. buffer.patch with exact duplicate emits non-blocking `srp_hints` (`will_block_commit: true`).
+    let patched = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&worker_sid),
+            &json!({
+                "name": "buffer.patch",
+                "arguments": {
+                    "ticket_id": tid,
+                    "path": "src/one_off.rs",
+                    "mode": "replace",
+                    "replacement": format!("fn one_off_helper(v: i64) -> i64 {{ v + 1 }}\n{dup_fn_renamed}")
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    let patch_hints = patched["srp_hints"].as_array().unwrap();
+    assert!(
+        patch_hints.iter().any(|h| {
+            h["rule"] == "srp_exact_duplicate"
+                && h["will_block_commit"] == true
+                && h["reuse_candidates"][0]["path"] == "src/billing.rs"
+                && h["reuse_candidates"][0]["name"] == "compute_invoice_total"
+        }),
+        "expected exact duplicate hint with reuse peer: {patched}"
+    );
+
+    // 3. buffer.commit blocks `srp_exact_duplicate`, leaves disk untouched, tracks srp_reject_count,
+    //    emits escalation_hint on retry 2, and does NOT trip SessionGuardTracker on rejections 1..=3.
+    for attempt in 1..=3u64 {
+        let rej = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "worker",
+                Some(&worker_sid),
+                &json!({
+                    "name": "buffer.commit",
+                    "arguments": { "ticket_id": tid, "format": false }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(rej.code, "srp_gate_rejected", "attempt {attempt}: {rej:?}");
+        let data = rej.data.as_ref().unwrap();
+        assert_eq!(data["srp_reject_count"], attempt);
+        assert_eq!(data["findings"][0]["rule"], "srp_exact_duplicate");
+        assert_eq!(
+            data["findings"][0]["reuse_candidates"][0]["path"],
+            "src/billing.rs"
+        );
+        if attempt >= 2 {
+            assert!(
+                data["escalation_hint"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("ticket.request"),
+                "expected escalation hint on attempt {attempt}: {data}"
+            );
+        }
+    }
+    assert!(
+        !proj.join("src/one_off.rs").exists(),
+        "rejected commit must not write disk"
+    );
+    let breaker = rt.inspect_session_breaker(&ws_id, &worker_sid, now_ms());
+    assert!(
+        !breaker.tripped && breaker.consecutive_errors == 0,
+        "guided SRP rejections 1..=3 must not trip SessionGuardTracker: {breaker:?}"
+    );
+
+    // 4. Vague & global waivers are rejected fail-closed.
+    let vague_err = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&worker_sid),
+            &json!({
+                "name": "buffer.commit",
+                "arguments": {
+                    "ticket_id": tid,
+                    "srp_waivers": [{
+                        "rule": "srp_exact_duplicate",
+                        "target_symbol": "calculate_order_sum",
+                        "reason": "refactor saja biar rapi"
+                    }]
+                }
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(vague_err.code, "srp_waiver_invalid");
+
+    let bypass_err = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&worker_sid),
+            &json!({
+                "name": "buffer.commit",
+                "arguments": {
+                    "ticket_id": tid,
+                    "skip_srp_gate": true
+                }
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(bypass_err.code, "srp_waiver_invalid");
+
+    // 5. Strict mode requires lead approval for waivers.
+    let strict_md = mcp_studio_core::profile::render_project_profile_markdown(&ProjectProfile {
+        srp_gate_mode: SrpGateMode::Strict,
+        ..ProjectProfile::default()
+    });
+    std::fs::write(proj.join(".knowledges/project-profile.md"), strict_md).unwrap();
+    let need_lead = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&worker_sid),
+            &json!({
+                "name": "buffer.commit",
+                "arguments": {
+                    "ticket_id": tid,
+                    "srp_waivers": [{
+                        "rule": "srp_exact_duplicate",
+                        "target_symbol": "calculate_order_sum",
+                        "reason": "billing ledger and order preview diverge in upcoming currency rounding pipeline"
+                    }]
+                }
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(need_lead.code, "srp_waiver_requires_lead");
+
+    // 6. Back to Balanced mode: valid technical waiver passes commit, writes `srp.waiver_applied`
+    //    audit record, and post-publish check surfaces `srp_single_use_helper` for `one_off_helper`.
+    let balanced_md = mcp_studio_core::profile::render_project_profile_markdown(&ProjectProfile {
+        srp_gate_mode: SrpGateMode::Balanced,
+        ..ProjectProfile::default()
+    });
+    std::fs::write(proj.join(".knowledges/project-profile.md"), balanced_md).unwrap();
+
+    let committed = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&worker_sid),
+            &json!({
+                "name": "buffer.commit",
+                "arguments": {
+                    "ticket_id": tid,
+                    "srp_waivers": [{
+                        "rule": "srp_exact_duplicate",
+                        "target_symbol": "calculate_order_sum",
+                        "reason": "billing ledger and order preview diverge in upcoming currency rounding pipeline"
+                    }]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(committed["committed"], true);
+    assert_eq!(
+        committed["srp_waivers_applied"].as_array().unwrap().len(),
+        1
+    );
+    let warnings = committed["srp_warnings"].as_array().unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w["rule"] == "srp_single_use_helper" && w["target"] == "one_off_helper"),
+        "expected srp_single_use_helper warning: {committed}"
+    );
+
+    {
+        let db = mcp_studio_core::lock(&rt.db);
+        let waiver_count =
+            mcp_studio_storage::tickets::count_ticket_srp_waivers(db.conn(), &ws_id, &tid).unwrap();
+        assert_eq!(waiver_count, 1);
+        let viol_count: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM audit_log WHERE workspace_id = ?1 AND action = 'srp.violation' AND target_id = ?2",
+                params![&ws_id, &tid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(viol_count, 3, "expected 3 audited srp.violation entries");
+    }
+
+    mcp_studio_core::remove_temp_dir(&proj);
+}
+
+#[tokio::test]
+async fn t_43_5_srp_cache_workspace_isolation_and_governor_reclaim() {
+    let rt = runtime();
+    let suffix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let proj_a = std::env::temp_dir().join(format!("mcp-t43-5-a-{}-{suffix}", std::process::id()));
+    let proj_b = std::env::temp_dir().join(format!("mcp-t43-5-b-{}-{suffix}", std::process::id()));
+    mcp_studio_core::remove_temp_dir(&proj_a);
+    mcp_studio_core::remove_temp_dir(&proj_b);
+    for p in [&proj_a, &proj_b] {
+        std::fs::create_dir_all(p.join(".knowledges")).unwrap();
+        std::fs::create_dir_all(p.join("src")).unwrap();
+        std::fs::write(p.join(".knowledges/plan.md"), "# Plan\n").unwrap();
+        seed_test_project_profile(p);
+    }
+
+    let body = r#"pub fn shared_tax_calc(items: &[i64], bps: i64, cut: i64) -> i64 {
+    let mut acc: i64 = 0;
+    for x in items {
+        if *x > 0 {
+            acc += *x;
+        }
+    }
+    let net = (acc - cut).max(0);
+    let fee = (net * bps) / 10_000;
+    let out = net + fee;
+    out
+}
+"#;
+    std::fs::write(proj_b.join("src/tax.rs"), body).unwrap();
+
+    let ts_now = now_ms();
+    let (ws_a, ws_b) = {
+        let db = mcp_studio_core::lock(&rt.db);
+        mcp_studio_storage::profile::set_user_profile_skipped(db.conn(), true, ts_now).unwrap();
+        let mk = |slug: String, dir: &std::path::Path| {
+            let ws = mcp_studio_storage::workspaces::create(
+                db.conn(),
+                &mcp_studio_storage::workspaces::NewWorkspace {
+                    slug,
+                    title: "ISO WS".into(),
+                    description: String::new(),
+                    project_dir: dir.to_string_lossy().into_owned(),
+                    host: "127.0.0.1".into(),
+                    preferred_port: None,
+                    mcp_name: "iso".into(),
+                    mcp_version: "0.1.0".into(),
+                    mcp_instructions: String::new(),
+                    auth_mode: "none".into(),
+                    auto_start: false,
+                    symbol_source: "treesitter".into(),
+                    ignored_paths_json: "[]".into(),
+                },
+                ts_now,
+            )
+            .unwrap();
+            mcp_studio_storage::profile::set_workspace_profiling_skipped(
+                db.conn(),
+                &ws.id,
+                true,
+                ts_now,
+            )
+            .unwrap();
+            ws.id
+        };
+        let a = mk(format!("ws-iso-a-{suffix}"), &proj_a);
+        let b = mk(format!("ws-iso-b-{suffix}"), &proj_b);
+        let mtime = mcp_studio_storage::symbol_index::file_mtime_ms(&proj_b.join("src/tax.rs"));
+        mcp_studio_storage::symbol_index::reindex_file(
+            db.conn(),
+            &b,
+            "src/tax.rs",
+            body,
+            mtime,
+            ts_now,
+        )
+        .unwrap();
+        (a, b)
+    };
+
+    // Warm cache for workspace B.
+    let indexed_b = {
+        let db = mcp_studio_core::lock(&rt.db);
+        mcp_studio_storage::symbol_index::list_indexed_mtimes(db.conn(), &ws_b)
+            .unwrap()
+            .into_iter()
+            .collect::<Vec<_>>()
+    };
+    let loaded_b = crate::virtual_editor::load_peer_fingerprints(
+        &rt.srp_cache,
+        &ws_b,
+        &proj_b,
+        &indexed_b,
+        &std::collections::HashSet::new(),
+    );
+    assert_eq!(loaded_b.len(), 1);
+    assert_eq!(mcp_studio_core::lock(&rt.srp_cache).len(), 1);
+
+    // Committing the exact same body in workspace A must succeed (zero cross-workspace leak, D21).
+    let lead_a = delegate_test_ticket_session(&rt, &ws_a);
+    let created = rt
+        .call_in_workspace_with_session(
+            &ws_a,
+            "lead",
+            Some(&lead_a),
+            &json!({
+                "name": "ticket.create",
+                "arguments": {
+                    "title": "Add workspace A tax calc",
+                    "knowledge_refs": [".knowledges/plan.md"],
+                    "files": [{ "op": "create", "path": "src/tax_a.rs" }]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    let tid_a = created["ticket_id"].as_str().unwrap();
+    rt.call_in_workspace_with_session(
+        &ws_a,
+        "lead",
+        Some(&lead_a),
+        &json!({ "name": "ticket.claim", "arguments": { "ticket_id": tid_a } }),
+    )
+    .await
+    .unwrap();
+    rt.call_in_workspace_with_session(
+        &ws_a,
+        "lead",
+        Some(&lead_a),
+        &json!({ "name": "buffer.open", "arguments": { "ticket_id": tid_a, "path": "src/tax_a.rs" } }),
+    )
+    .await
+    .unwrap();
+    rt.call_in_workspace_with_session(
+        &ws_a,
+        "lead",
+        Some(&lead_a),
+        &json!({ "name": "buffer.patch", "arguments": { "ticket_id": tid_a, "path": "src/tax_a.rs", "mode": "replace", "replacement": body } }),
+    )
+    .await
+    .unwrap();
+    let committed = rt
+        .call_in_workspace_with_session(
+            &ws_a,
+            "lead",
+            Some(&lead_a),
+            &json!({ "name": "buffer.commit", "arguments": { "ticket_id": tid_a } }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(committed["committed"], true);
+
+    // ResourceGovernor reclaim frees cached fingerprints under pressure (D48).
+    let freed = rt.reclaim_for_pressure(1_024, now_ms());
+    assert!(
+        freed > 0,
+        "reclaim_for_pressure must free srp_cache entries"
+    );
+    assert_eq!(mcp_studio_core::lock(&rt.srp_cache).len(), 0);
+
+    mcp_studio_core::remove_temp_dir(&proj_a);
+    mcp_studio_core::remove_temp_dir(&proj_b);
+}

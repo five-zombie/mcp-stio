@@ -239,6 +239,22 @@ pub(super) fn schema_for(tool: &str, session_prop: Value) -> Option<Value> {
                         "When true, explicitly bypasses the tree-sitter syntax preflight gate before publish (independent of check_diagnostics; default false).",
                     ),
                 ),
+                (
+                    "srp_waivers",
+                    json!({
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "rule": s("Exact SRP rule identifier (e.g. 'srp_exact_duplicate', 'srp_god_function'). Wildcards are forbidden."),
+                                "target_symbol": s("Exact symbol name waived by this entry."),
+                                "reason": s("Concrete technical justification (>= 20 chars and >= 3 non-vague technical tokens). Audited in audit_log.")
+                            },
+                            "required": ["rule", "target_symbol", "reason"]
+                        },
+                        "description": "Optional scoped, audited SRP waivers (max 2 per ticket in balanced mode; requires lead approval in strict mode)."
+                    }),
+                ),
             ],
             &["ticket_id"],
         ),

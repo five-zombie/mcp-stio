@@ -151,6 +151,7 @@ impl ToolRuntime {
                 .total_target_file_bytes
                 .saturating_add(out.target_bytes as u64);
         });
+        let srp_hints = self.compute_buffer_srp_hints(workspace_id, tid, branch, &rel_path)?;
         let mut resp = json!({
             "ticket_id": tid,
             "path": rel_path,
@@ -160,6 +161,7 @@ impl ToolRuntime {
             "lines_added": out.diff.lines_added,
             "lines_removed": out.diff.lines_removed,
             "unified_diff": out.diff.unified_diff,
+            "srp_hints": srp_hints,
         });
         if let Some(b) = branch
             && !b.trim().is_empty()
@@ -377,6 +379,7 @@ impl ToolRuntime {
             }
         };
         let released = if release_locks {
+            self.clear_ticket_srp_reject_count(workspace_id, tid);
             let conn = mcp_studio_core::lock(&self.db);
             repo::release_ticket_locks(conn.conn(), workspace_id, tid).map_err(fail)?
         } else {

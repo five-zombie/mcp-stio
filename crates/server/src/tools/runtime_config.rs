@@ -84,6 +84,8 @@ impl ToolRuntime {
             virtual_editor: Mutex::new(crate::virtual_editor::VirtualEditorManager::new(
                 std::env::temp_dir().join(format!("mcp-studio-buffers-{}", std::process::id())),
             )),
+            srp_cache: Mutex::new(crate::virtual_editor::SrpFingerprintCache::default()),
+            srp_reject_counts: Mutex::new(HashMap::new()),
             governor,
             control_reclaim_hook: Mutex::new(None),
             contract_event_hook: Mutex::new(None),
@@ -151,6 +153,11 @@ impl ToolRuntime {
         // Stage 1: L1 non-critical in-memory caches.
         let jwks_evicted = crate::auth::reclaim_jwks_cache(cache_level, now, allow_heavy);
         freed_bytes = freed_bytes.saturating_add((jwks_evicted as u64).saturating_mul(2_048));
+        let srp_freed = {
+            let mut cache = mcp_studio_core::lock(&self.srp_cache);
+            cache.reclaim(cache_level, allow_heavy)
+        };
+        freed_bytes = freed_bytes.saturating_add(srp_freed);
 
         let hook = mcp_studio_core::lock(&self.control_reclaim_hook).clone();
         if let Some(cb) = hook {

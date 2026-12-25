@@ -589,6 +589,11 @@ impl ToolRuntime {
                 .total_target_file_bytes
                 .saturating_add(out.target_bytes as u64);
         });
+        let srp_hints = if matches!(tool, "symbol.insert" | "symbol.replace") {
+            Some(self.compute_buffer_srp_hints(workspace_id, tid, branch, rel_path)?)
+        } else {
+            None
+        };
         let mut resp = json!({
             "ticket_id": tid,
             "path": rel_path,
@@ -601,6 +606,9 @@ impl ToolRuntime {
             "lines_removed": out.diff.lines_removed,
             "unified_diff": out.diff.unified_diff,
         });
+        if let (Some(hints), Some(obj)) = (srp_hints, resp.as_object_mut()) {
+            obj.insert("srp_hints".to_string(), json!(hints));
+        }
         if tool == "symbol.rename" {
             let sync_target = {
                 let conn = mcp_studio_core::lock(&self.db);

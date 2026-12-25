@@ -2371,4 +2371,69 @@ pub fn audit(
     .map_err(|e| crate::db::map_sql_err(e, "audit_log"))
 }
 
+/// Audited SRP waiver row loaded from `audit_log` (`action = 'srp.waiver_applied'`, `FR-18.8`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TicketSrpWaiverAudit {
+    pub id: String,
+    pub actor_id: Option<String>,
+    pub metadata_json: String,
+    pub created_at: i64,
+}
+
+/// Count previously applied SRP waivers for `(workspace_id, ticket_id)` from `audit_log`
+/// without requiring any schema migration (`v1-clean-8`).
+pub fn count_ticket_srp_waivers(
+    conn: &Connection,
+    workspace_id: &str,
+    ticket_id: &str,
+) -> Result<usize, DbError> {
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM audit_log
+             WHERE workspace_id = ?1
+               AND action = 'srp.waiver_applied'
+               AND target_type = 'ticket'
+               AND target_id = ?2",
+            params![workspace_id, ticket_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| crate::db::map_sql_err(e, "audit_log"))?;
+    Ok(count.max(0) as usize)
+}
+
+/// List audited SRP waivers applied to `(workspace_id, ticket_id)` newest first (`T-43.7`).
+pub fn list_ticket_srp_waivers(
+    conn: &Connection,
+    workspace_id: &str,
+    ticket_id: &str,
+) -> Result<Vec<TicketSrpWaiverAudit>, DbError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, actor_id, metadata_json, created_at
+             FROM audit_log
+             WHERE workspace_id = ?1
+               AND action = 'srp.waiver_applied'
+               AND target_type = 'ticket'
+               AND target_id = ?2
+             ORDER BY created_at DESC, id DESC
+             LIMIT 50",
+        )
+        .map_err(|e| crate::db::map_sql_err(e, "audit_log"))?;
+    let rows = stmt
+        .query_map(params![workspace_id, ticket_id], |r| {
+            Ok(TicketSrpWaiverAudit {
+                id: r.get(0)?,
+                actor_id: r.get(1)?,
+                metadata_json: r.get(2)?,
+                created_at: r.get(3)?,
+            })
+        })
+        .map_err(|e| crate::db::map_sql_err(e, "audit_log"))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| crate::db::map_sql_err(e, "audit_log"))?);
+    }
+    Ok(out)
+}
+
 // ---------------------------------------------------------------- tests

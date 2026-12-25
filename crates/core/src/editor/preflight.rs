@@ -12,7 +12,9 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use mcp_studio_ast_engine::{AstLanguage, SyntaxError, check_syntax_in, go_grammar_info};
+use mcp_studio_ast_engine::{
+    AstLanguage, AstTree, SyntaxError, go_grammar_info, parse_and_check_syntax_in,
+};
 
 const GOFMT_TIMEOUT_MS: u64 = 3_000;
 const MAX_GOFMT_STDERR_BYTES: usize = 64 * 1024;
@@ -173,18 +175,33 @@ pub fn syntax_preflight(bytes: &[u8]) -> Result<(), String> {
 
 /// `Ok(())` if `bytes` are valid UTF-8 with valid syntax in `lang`.
 pub fn syntax_preflight_in(bytes: &[u8], lang: AstLanguage) -> Result<(), String> {
+    syntax_preflight_tree_in(bytes, lang).map(|_| ())
+}
+
+/// Variant of [`syntax_preflight_in`] that returns the parsed tree-sitter [`AstTree`]
+/// so downstream commit gates (e.g. SRP analyzer) can reuse it without reparsing.
+/// Returns `Ok(None)` only when Go syntax succeeded via the `gofmt -e` fallback.
+pub fn syntax_preflight_tree_in(
+    bytes: &[u8],
+    lang: AstLanguage,
+) -> Result<Option<AstTree>, String> {
     let source =
         std::str::from_utf8(bytes).map_err(|_| "file contents are not valid UTF-8".to_string())?;
-    let ts_res = check_syntax_in(source, lang);
-    if lang == AstLanguage::Go {
-        return verify_go_syntax_with_fallback(
-            source,
-            ts_res,
-            "gofmt",
-            Duration::from_millis(GOFMT_TIMEOUT_MS),
-        );
+    match parse_and_check_syntax_in(source, lang) {
+        Ok(tree) => Ok(Some(tree)),
+        Err(ts_err) => {
+            if lang == AstLanguage::Go {
+                verify_go_syntax_with_fallback(
+                    source,
+                    Err(ts_err),
+                    "gofmt",
+                    Duration::from_millis(GOFMT_TIMEOUT_MS),
+                )?;
+                return Ok(None);
+            }
+            Err(ts_err.to_string())
+        }
     }
-    ts_res.map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

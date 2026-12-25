@@ -31,7 +31,7 @@ impl ToolRuntime {
 
         let excluded_pending = self.collect_pending_tickets_json(workspace_id);
 
-        let (ticket, proj_dir, symbol_source_mode, strict_behavior_preserving_refactor) = {
+        let (ticket, proj_dir, ws_kdir, symbol_source_mode, strict_behavior_preserving_refactor) = {
             let conn = mcp_studio_core::lock(&self.db);
             let t = repo::get_ticket(conn.conn(), workspace_id, tid)
                 .map_err(fail)?
@@ -57,6 +57,7 @@ impl ToolRuntime {
             (
                 t,
                 PathBuf::from(&ws.project_dir),
+                crate::knowledges::effective_knowledge_dir(&ws.knowledge_dir).to_string(),
                 ws.symbol_source,
                 strict_refactor,
             )
@@ -147,6 +148,24 @@ impl ToolRuntime {
         };
 
         let manifest = repo::parse_ticket_files(&ticket.files_json);
+        let prepared_srp = self.prepare_commit_srp_state(
+            workspace_id,
+            tid,
+            session_id,
+            &proj_dir,
+            &ws_kdir,
+            &manifest,
+            args,
+            now,
+        )?;
+        let srp_gate_input =
+            prepared_srp
+                .as_ref()
+                .map(|p| crate::virtual_editor::SrpCommitGateInput {
+                    cfg: &p.cfg,
+                    peers: &p.peers,
+                    waivers: &p.waivers,
+                });
         let required_public_symbols: Vec<crate::virtual_editor::RequiredPublicSymbol> = {
             let conn = mcp_studio_core::lock(&self.db);
             repo::active_parallel_contract_symbols(conn.conn(), workspace_id, tid)
@@ -160,9 +179,9 @@ impl ToolRuntime {
                 })
                 .collect()
         };
-        let (committed_entries, format_backend) = {
+        let (committed_entries, format_backend, srp_report) = {
             let mut ve = mcp_studio_core::lock(&self.virtual_editor);
-            ve.commit_ticket_detailed(
+            ve.commit_ticket_detailed_with_srp(
                 workspace_id,
                 &proj_dir,
                 tid,
@@ -175,11 +194,26 @@ impl ToolRuntime {
                     strict_behavior_preserving_refactor,
                     diagnostic_resolver: diag_resolver.as_ref(),
                     required_public_symbols: &required_public_symbols,
+                    srp_gate: srp_gate_input.as_ref(),
                 },
                 now,
             )
             .map_err(|e| {
-                if e.starts_with("refactor_not_behavior_preserving: ") {
+                if let Some(raw_payload) = e.strip_prefix("srp_gate_rejected: ") {
+                    let mode = prepared_srp
+                        .as_ref()
+                        .map(|p| p.cfg.mode)
+                        .unwrap_or(mcp_studio_core::srp::SrpGateMode::Balanced);
+                    self.handle_srp_commit_rejection(
+                        workspace_id,
+                        tid,
+                        agent_id,
+                        ticket.selected_model_key.as_deref(),
+                        mode,
+                        raw_payload,
+                        now,
+                    )
+                } else if e.starts_with("refactor_not_behavior_preserving: ") {
                     ToolFailure::new("refactor_not_behavior_preserving", e)
                 } else if e.starts_with("public_contract_violation: ") {
                     ToolFailure::new("public_contract_violation", e)
@@ -438,6 +472,17 @@ impl ToolRuntime {
             now,
         );
 
+        let (srp_warnings, srp_waivers_applied) = self.finalize_commit_srp_post_publish(
+            workspace_id,
+            tid,
+            agent_id,
+            ticket.selected_model_key.as_deref(),
+            prepared_srp.as_ref(),
+            &srp_report,
+            &committed_entries,
+            now,
+        );
+
         let mut resp = json!({
             "committed": true,
             "ticket_id": tid,
@@ -447,6 +492,8 @@ impl ToolRuntime {
             "committed_files": committed_files,
             "excluded_pending": excluded_pending,
             "contract_watcher_events": contract_watcher_events.len(),
+            "srp_warnings": srp_warnings,
+            "srp_waivers_applied": srp_waivers_applied,
         });
         if let (Some(fb), Some(obj)) = (format_backend, resp.as_object_mut()) {
             obj.insert("format_backend".to_string(), json!(fb));

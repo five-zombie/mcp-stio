@@ -438,6 +438,55 @@ impl VirtualEditorManager {
         String::from_utf8(bytes).map_err(|_| "buffer content is not valid UTF-8".to_string())
     }
 
+    /// Return `(is_new_file, before_text, after_text)` for an active buffer or CoW branch
+    /// so non-blocking `srp_hints` can run diff-only ratchet checks outside the VE lock (`T-43.5`).
+    pub fn buffer_before_and_after(
+        &mut self,
+        workspace_id: &str,
+        ticket_id: &str,
+        branch: Option<&str>,
+        rel_path: &str,
+    ) -> Result<(bool, String, String), String> {
+        let branch_name = match branch {
+            Some(b) if !b.trim().is_empty() => Some(validate_branch_name(b)?),
+            _ => None,
+        };
+        let ws = self
+            .workspaces
+            .get_mut(workspace_id)
+            .ok_or_else(|| "no open buffer for this workspace".to_string())?;
+        let sess = match &branch_name {
+            Some(b) => ws
+                .branches
+                .get(&(ticket_id.to_string(), rel_path.to_string(), b.clone()))
+                .cloned()
+                .ok_or_else(|| {
+                    format!("branch '{b}' not found for ticket '{ticket_id}' on '{rel_path}'")
+                })?,
+            None => {
+                let s = ws
+                    .sessions
+                    .get(&(ticket_id.to_string(), rel_path.to_string()))
+                    .cloned()
+                    .ok_or_else(|| {
+                        format!("no open buffer for ticket '{ticket_id}' on '{rel_path}'")
+                    })?;
+                if s.staged_delete {
+                    return Err(format!(
+                        "file '{rel_path}' is staged for atomic deletion (op: 'delete')"
+                    ));
+                }
+                s
+            }
+        };
+        let before_text = String::from_utf8_lossy(&sess.base_trunk).into_owned();
+        let after_bytes = stitch_session_bytes(ws, rel_path, &sess)
+            .map_err(|e| format!("buffer stitch failed: {e}"))?;
+        let after_text = String::from_utf8(after_bytes)
+            .map_err(|_| "buffer content is not valid UTF-8".to_string())?;
+        Ok((sess.is_new_file, before_text, after_text))
+    }
+
     /// Materialize a token-saving AST skeleton (`{ /* ... */ }`) of the current buffer.
     pub fn preview_buffer_skeleton(
         &mut self,
@@ -460,6 +509,20 @@ impl VirtualEditorManager {
                 let uniq: BTreeSet<String> =
                     ws.sessions.keys().map(|(tid, _)| tid.clone()).collect();
                 uniq.into_iter().collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Return all open relative paths currently staged for `(workspace_id, ticket_id)`.
+    pub fn open_paths_for_ticket(&self, workspace_id: &str, ticket_id: &str) -> Vec<String> {
+        self.workspaces
+            .get(workspace_id)
+            .map(|ws| {
+                ws.sessions
+                    .keys()
+                    .filter(|(tid, _)| tid == ticket_id)
+                    .map(|(_, path)| path.clone())
+                    .collect()
             })
             .unwrap_or_default()
     }

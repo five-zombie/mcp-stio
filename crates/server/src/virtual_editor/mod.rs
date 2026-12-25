@@ -17,6 +17,7 @@ mod contract_guard;
 mod edit_ops;
 mod helpers;
 mod refactor_guard;
+mod srp_cache;
 mod types;
 
 #[cfg(test)]
@@ -42,6 +43,11 @@ use self::helpers::*;
 pub use self::helpers::{
     find_dangling_rust_module_refs, is_knowledges_path, is_knowledges_path_in,
     revert_provenance_entry,
+};
+pub use self::srp_cache::{
+    CachedFileSrp, CachedSrpSymbol, DEFAULT_SRP_CACHE_MAX_BYTES, DEFAULT_SRP_CACHE_MAX_ENTRIES,
+    SrpCommitGateInput, SrpEvaluationReport, SrpFingerprintCache, SrpNewHelperCandidate,
+    SrpPathFinding, SrpReusePeer, StagedSrpBuffer, evaluate_buffers_srp, load_peer_fingerprints,
 };
 pub(super) use self::types::*;
 pub use self::types::{

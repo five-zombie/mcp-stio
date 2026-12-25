@@ -135,6 +135,10 @@ pub struct ToolRuntime {
     pub active_command_tickets: Mutex<HashMap<(String, String), Vec<String>>>,
     /// Virtual editor runtime (BufferStore + CommitPipeline + AST symbols, D28 / T-9.5).
     pub virtual_editor: Mutex<crate::virtual_editor::VirtualEditorManager>,
+    /// Bounded workspace-isolated LRU cache for AST SRP fingerprints (`D21`, `D48`, `T-43.5`).
+    pub srp_cache: Mutex<crate::virtual_editor::SrpFingerprintCache>,
+    /// Per-(workspace_id, ticket_id) SRP commit rejection counts for anti-livelock escalation (`NFR-4`).
+    pub srp_reject_counts: Mutex<HashMap<(String, String), HashMap<String, u32>>>,
     /// Adaptive resource governor enforcing 75%-80% RAM ceilings & cooperative reclaim (F29 / D48).
     pub governor: Arc<mcp_studio_core::resources::ResourceGovernor>,
     /// Optional callback registered by `http::build_state` to reclaim ControlState non-critical caches (`L1`).

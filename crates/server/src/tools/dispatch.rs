@@ -475,13 +475,23 @@ impl ToolRuntime {
         let res = rx
             .await
             .unwrap_or_else(|_| Err(ToolFailure::new("cancelled", "worker is gone")));
+        let counts_as_guard_error = match &res {
+            Ok(_) => false,
+            Err(f) if f.code == "srp_gate_rejected" => f
+                .data
+                .as_ref()
+                .and_then(|d| d.get("srp_reject_count"))
+                .and_then(|v| v.as_u64())
+                .is_some_and(|c| c > super::editor::SRP_GUARD_EXEMPT_REJECT_LIMIT),
+            Err(_) => true,
+        };
         if let Some(sid) = session_id
             && let Some(err) = self.record_session_guard_outcome(
                 workspace_id,
                 sid,
                 &tool_for_guard,
                 args_hash,
-                res.is_err(),
+                counts_as_guard_error,
                 now_ms(),
             )
         {
