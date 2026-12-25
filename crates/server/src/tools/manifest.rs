@@ -414,6 +414,26 @@ pub(super) fn load_effective_srp_config(
     }
 }
 
+/// Resolve the opt-in `auto_git_commit` setting from `<knowledge_dir>/project-profile.md` (`T-44.7`).
+///
+/// Missing profile files default to `false` (opt-in); corrupt profiles fail closed with `profile_error`.
+pub(super) fn load_effective_auto_git_commit(
+    proj_dir: Option<&std::path::Path>,
+    knowledge_dir: &str,
+) -> Result<bool, ToolFailure> {
+    let Some(dir) = proj_dir else {
+        return Ok(false);
+    };
+    match crate::knowledges::read_project_profile_in(dir, knowledge_dir) {
+        Ok(Some(profile)) => Ok(profile.auto_git_commit),
+        Ok(None) => Ok(false),
+        Err(e) => Err(ToolFailure::new(
+            "profile_error",
+            format!("failed to read project profile: {e}"),
+        )),
+    }
+}
+
 /// Enforce `srp_grab_bag_file` on `op: "create"` targets in `balanced`/`strict` modes
 /// and return non-blocking warnings otherwise (`FR-18.1`).
 pub(super) fn check_ticket_create_srp_grab_bag(

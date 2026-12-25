@@ -9,7 +9,9 @@ use mcp_studio_core::queue::ToolFailure;
 use mcp_studio_core::tickets as domain;
 use mcp_studio_storage::tickets as repo;
 
-use super::super::{ClaimPauseGuard, ToolRuntime, fail, ticket_owned_by, workspace_project_dir};
+use super::super::{
+    ClaimPauseGuard, ToolRuntime, fail, load_effective_auto_git_commit, ticket_owned_by,
+};
 use super::parity_gate::{
     parse_commit_comment, parse_merge_comments, parse_parity_explanations, parse_split_mappings,
 };
@@ -39,7 +41,14 @@ impl ToolRuntime {
 
         let excluded_pending = self.collect_pending_tickets_json(workspace_id);
 
-        let (ticket, proj_dir, ws_kdir, symbol_source_mode, strict_behavior_preserving_refactor) = {
+        let (
+            ticket,
+            proj_dir,
+            ws_kdir,
+            symbol_source_mode,
+            ignored_paths,
+            strict_behavior_preserving_refactor,
+        ) = {
             let conn = mcp_studio_core::lock(&self.db);
             let t = repo::get_ticket(conn.conn(), workspace_id, tid)
                 .map_err(fail)?
@@ -53,6 +62,7 @@ impl ToolRuntime {
                     "workspace project_dir is not configured",
                 ));
             }
+            let ignored = self.parse_workspace_ignored_paths(&ws.ignored_paths_json)?;
             let strict_refactor = if t.ticket_type.as_deref() == Some("refactor") {
                 repo::is_auto_escalated_without_lead_approval(conn.conn(), workspace_id, tid)
                     .inspect_err(|_| {
@@ -67,6 +77,7 @@ impl ToolRuntime {
                 PathBuf::from(&ws.project_dir),
                 crate::knowledges::effective_knowledge_dir(&ws.knowledge_dir).to_string(),
                 ws.symbol_source,
+                ignored,
                 strict_refactor,
             )
         };
@@ -578,6 +589,22 @@ impl ToolRuntime {
             now,
         );
 
+        let auto_git_commit = load_effective_auto_git_commit(Some(&proj_dir), &ws_kdir)?;
+        let git_outcome = if auto_git_commit {
+            self.run_opt_in_auto_git_commit(
+                workspace_id,
+                tid,
+                agent_id,
+                &proj_dir,
+                &ignored_paths,
+                &committed_paths,
+                &commit_comment,
+                now,
+            )
+        } else {
+            crate::git_ops::AutoGitCommitOutcome::disabled()
+        };
+
         let mut resp = json!({
             "committed": true,
             "ticket_id": tid,
@@ -586,6 +613,9 @@ impl ToolRuntime {
             "parity_auto_approved": parity_summary.auto_approved,
             "parity_human_approved": parity_summary.human_approved,
             "split_matches_count": parity_summary.split_matches_count,
+            "git_committed": git_outcome.committed,
+            "git_commit_sha": git_outcome.commit_sha,
+            "git_commit_error": git_outcome.error,
             "path": first_path,
             "bytes": first_bytes,
             "syntax_preflight_skipped": skip_syntax_preflight,
@@ -635,21 +665,30 @@ impl ToolRuntime {
             requested
         };
 
-        let proj_dir = {
+        let (proj_dir, ws_kdir, ignored_paths) = {
             let conn = mcp_studio_core::lock(&self.db);
-            workspace_project_dir(conn.conn(), workspace_id)
-                .inspect_err(|_| {
-                    self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
-                })?
-                .ok_or_else(|| {
-                    ToolFailure::new("invalid_params", "workspace project_dir is not configured")
-                })?
+            let ws =
+                self.load_workspace_required(conn.conn(), workspace_id, "for virtual.merge")?;
+            if ws.project_dir.trim().is_empty() {
+                return Err(ToolFailure::new(
+                    "invalid_params",
+                    "workspace project_dir is not configured",
+                ));
+            }
+            let ignored = self.parse_workspace_ignored_paths(&ws.ignored_paths_json)?;
+            (
+                PathBuf::from(&ws.project_dir),
+                crate::knowledges::effective_knowledge_dir(&ws.knowledge_dir).to_string(),
+                ignored,
+            )
         };
+        let auto_git_commit = load_effective_auto_git_commit(Some(&proj_dir), &ws_kdir)?;
 
         let mut merged = Vec::new();
         let mut excluded_pending = Vec::new();
         let mut errors = Vec::new();
         let mut deleted_paths_to_close = Vec::new();
+        let mut git_commits = Vec::new();
 
         for tid in candidates {
             let ticket_opt = {
@@ -882,6 +921,24 @@ impl ToolRuntime {
                         active_human_approval.as_ref(),
                         now,
                     );
+                    if auto_git_commit {
+                        let git_outcome = self.run_opt_in_auto_git_commit(
+                            workspace_id,
+                            &tid,
+                            agent_id,
+                            &proj_dir,
+                            &ignored_paths,
+                            &merge_paths,
+                            &ticket_comment,
+                            now,
+                        );
+                        git_commits.push(json!({
+                            "ticket_id": tid,
+                            "git_committed": git_outcome.committed,
+                            "git_commit_sha": git_outcome.commit_sha,
+                            "git_commit_error": git_outcome.error,
+                        }));
+                    }
                 }
                 Err(e) => {
                     if let Some(raw_payload) = e.strip_prefix("commit_parity_rejected: ") {
@@ -963,6 +1020,7 @@ impl ToolRuntime {
             "merged": merged,
             "excluded_pending": excluded_pending,
             "errors": errors,
+            "git_commits": git_commits,
         }))
     }
 }

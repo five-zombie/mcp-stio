@@ -668,6 +668,12 @@ function fillGeneralForm(d) {
       : "balanced";
     updateSrpGateSummary(f.srp_gate_mode.value, d.srp_gate_warning || "");
   }
+  if (f.auto_git_commit) {
+    const autoGit = d.gates && typeof d.gates.auto_git_commit === "boolean"
+      ? d.gates.auto_git_commit
+      : Boolean(d.auto_git_commit);
+    f.auto_git_commit.checked = autoGit;
+  }
   if (f.knowledge_dir) {
     f.knowledge_dir.value = d.knowledge_dir || ".knowledges";
     updateKnowledgeDirInlineWarning(f.knowledge_dir.value);

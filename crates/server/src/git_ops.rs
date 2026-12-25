@@ -4,6 +4,7 @@
 //! non-empty commit messages, non-empty staged index on commit, and blocks
 //! destructive force-push / discard flags by default.
 
+use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -13,6 +14,40 @@ use serde_json::{Value, json};
 use crate::tools::truncate_utf8_chars;
 
 const MAX_GIT_STDOUT_BYTES: usize = 512 * 1024;
+
+/// Explicit result of opt-in path-scoped `auto_git_commit` after `buffer.commit` (`T-44.7`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoGitCommitOutcome {
+    pub committed: bool,
+    pub commit_sha: Option<String>,
+    pub error: Option<String>,
+}
+
+impl AutoGitCommitOutcome {
+    pub fn disabled() -> Self {
+        Self {
+            committed: false,
+            commit_sha: None,
+            error: None,
+        }
+    }
+
+    pub fn failed(err: impl Into<String>) -> Self {
+        Self {
+            committed: false,
+            commit_sha: None,
+            error: Some(err.into()),
+        }
+    }
+
+    pub fn succeeded(sha: String) -> Self {
+        Self {
+            committed: true,
+            commit_sha: Some(sha),
+            error: None,
+        }
+    }
+}
 
 pub struct GitCtx<'a> {
     pub project_dir: &'a Path,
@@ -569,5 +604,198 @@ pub fn handle_git_write(
             "tool_not_found",
             format!("unknown git write tool '{other}'"),
         )),
+    }
+}
+
+/// Inspect `git status --porcelain=v1 -z -- <paths...>` output and return any paths that
+/// already have staged index changes or unmerged conflict states before `auto_git_commit` runs.
+fn find_preexisting_staged_conflicts(raw_porcelain_z: &[u8]) -> Vec<String> {
+    let mut conflicts = Vec::new();
+    let mut entries = raw_porcelain_z.split(|&b| b == 0);
+    while let Some(rec) = entries.next() {
+        if rec.len() < 4 || rec[2] != b' ' {
+            continue;
+        }
+        let x = rec[0];
+        let y = rec[1];
+        let path = String::from_utf8_lossy(&rec[3..]).into_owned();
+        if matches!(x, b'R' | b'C') {
+            // Rename/copy records carry an additional NUL-terminated source path entry.
+            if entries.next().is_none() {
+                break;
+            }
+        }
+        let has_staged = x != b' ' && x != b'?';
+        let is_unmerged =
+            x == b'U' || y == b'U' || (x == b'A' && y == b'A') || (x == b'D' && y == b'D');
+        if (has_staged || is_unmerged) && !conflicts.contains(&path) {
+            conflicts.push(path);
+        }
+    }
+    conflicts
+}
+
+/// Execute opt-in path-scoped `git add -- <paths>` + `git commit --only -m <comment> -- <paths>`
+/// strictly via `Command::new("git")` argument arrays (never a shell, never `git add -A`, never `git push`).
+///
+/// Must be called strictly AFTER `buffer.commit` passes all gates and `publish_atomic` succeeds,
+/// and strictly OUTSIDE `self.db` and `self.virtual_editor` locks (`T-44.7`).
+pub fn auto_git_commit_paths(
+    ctx: &GitCtx<'_>,
+    paths: &[String],
+    comment: &str,
+) -> AutoGitCommitOutcome {
+    let msg = comment.trim();
+    if msg.is_empty() {
+        return AutoGitCommitOutcome::failed("auto_git_commit requires a non-empty commit comment");
+    }
+    if paths.is_empty() {
+        return AutoGitCommitOutcome::failed("no committed paths to stage for auto_git_commit");
+    }
+
+    let mut unique_paths = BTreeSet::new();
+    for raw in paths {
+        match validate_git_path(ctx, raw) {
+            Ok(norm) => {
+                unique_paths.insert(norm);
+            }
+            Err(e) => {
+                return AutoGitCommitOutcome::failed(format!(
+                    "path validation failed for '{raw}': {}",
+                    e.message
+                ));
+            }
+        }
+    }
+    let norm_paths: Vec<String> = unique_paths.into_iter().collect();
+
+    let repo_dir = match resolve_git_repo_dir(ctx) {
+        Ok(d) => d,
+        Err(e) => return AutoGitCommitOutcome::failed(e.message),
+    };
+
+    // Fail-safe if any target path already has staged changes from another user/process.
+    let mut status_args: Vec<&str> = vec!["status", "--porcelain=v1", "-z", "--"];
+    for p in &norm_paths {
+        status_args.push(p.as_str());
+    }
+    let status_out = match Command::new("git")
+        .args(&status_args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .current_dir(&repo_dir)
+        .output()
+    {
+        Ok(o) => o,
+        Err(e) => {
+            return AutoGitCommitOutcome::failed(format!("failed to run git status: {e}"));
+        }
+    };
+    if !status_out.status.success() {
+        let stderr = String::from_utf8_lossy(&status_out.stderr)
+            .trim()
+            .to_string();
+        return AutoGitCommitOutcome::failed(format!("git status failed: {stderr}"));
+    }
+    let staged_conflicts = find_preexisting_staged_conflicts(&status_out.stdout);
+    if !staged_conflicts.is_empty() {
+        return AutoGitCommitOutcome::failed(format!(
+            "staged conflict: path(s) [{}] already have staged changes in the git index",
+            staged_conflicts.join(", ")
+        ));
+    }
+
+    let has_head = match run_git(&repo_dir, &["rev-parse", "--verify", "--quiet", "HEAD"]) {
+        Ok((code, _, _)) => code == 0,
+        Err(e) => return AutoGitCommitOutcome::failed(e.message),
+    };
+
+    // Stage strictly the ticket's published/deleted paths (never `git add -A`).
+    let mut add_args: Vec<&str> = vec!["add", "--"];
+    for p in &norm_paths {
+        add_args.push(p.as_str());
+    }
+    match run_git(&repo_dir, &add_args) {
+        Ok((0, _, _)) => {}
+        Ok((code, _, stderr)) => {
+            return AutoGitCommitOutcome::failed(format!("git add failed (exit {code}): {stderr}"));
+        }
+        Err(e) => return AutoGitCommitOutcome::failed(e.message),
+    }
+
+    // Confirm there is a real staged change on the committed paths.
+    let mut diff_args: Vec<&str> = vec!["diff", "--cached", "--quiet", "--"];
+    for p in &norm_paths {
+        diff_args.push(p.as_str());
+    }
+    match run_git(&repo_dir, &diff_args) {
+        Ok((0, _, _)) => {
+            return AutoGitCommitOutcome::failed(
+                "no git changes to commit for the published ticket paths",
+            );
+        }
+        Ok((1, _, _)) => {}
+        Ok((code, _, stderr)) => {
+            return AutoGitCommitOutcome::failed(format!(
+                "git diff --cached check failed (exit {code}): {stderr}"
+            ));
+        }
+        Err(e) => return AutoGitCommitOutcome::failed(e.message),
+    }
+
+    // Commit strictly the scoped paths (`--only`), leaving unrelated staged/unstaged user edits untouched.
+    let mut commit_args: Vec<&str> = vec!["commit", "--only", "-m", msg, "--"];
+    for p in &norm_paths {
+        commit_args.push(p.as_str());
+    }
+    match run_git(&repo_dir, &commit_args) {
+        Ok((0, _, _)) => {}
+        Ok((code, stdout, stderr)) => {
+            // Unstage only the paths we just staged so a failed hook does not leave stale index conflicts.
+            let mut rollback_note = String::new();
+            let mut reset_args: Vec<&str> = if has_head {
+                vec!["reset", "-q", "HEAD", "--"]
+            } else {
+                vec!["rm", "--cached", "-q", "--ignore-unmatch", "--"]
+            };
+            for p in &norm_paths {
+                reset_args.push(p.as_str());
+            }
+            match run_git(&repo_dir, &reset_args) {
+                Ok((0, _, _)) => {}
+                Ok((rc, _, rerr)) => {
+                    rollback_note = format!(" (unstage cleanup exit {rc}: {rerr})");
+                }
+                Err(re) => {
+                    rollback_note = format!(" (unstage cleanup error: {})", re.message);
+                }
+            }
+            let detail = if !stderr.is_empty() {
+                stderr
+            } else if !stdout.trim().is_empty() {
+                stdout.trim().to_string()
+            } else {
+                format!("exit code {code}")
+            };
+            return AutoGitCommitOutcome::failed(format!(
+                "git commit failed (exit {code}): {detail}{rollback_note}"
+            ));
+        }
+        Err(e) => return AutoGitCommitOutcome::failed(e.message),
+    }
+
+    match run_git(&repo_dir, &["rev-parse", "HEAD"]) {
+        Ok((0, sha_out, _)) => {
+            let sha = sha_out.trim().to_string();
+            if sha.is_empty() {
+                AutoGitCommitOutcome::failed("git rev-parse HEAD returned an empty commit SHA")
+            } else {
+                AutoGitCommitOutcome::succeeded(sha)
+            }
+        }
+        Ok((code, _, stderr)) => AutoGitCommitOutcome::failed(format!(
+            "git commit succeeded but rev-parse HEAD failed (exit {code}): {stderr}"
+        )),
+        Err(e) => AutoGitCommitOutcome::failed(e.message),
     }
 }

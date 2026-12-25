@@ -991,6 +991,10 @@ function bind() {
     const rawKdir = f.knowledge_dir ? f.knowledge_dir.value.trim() : "";
     const normKdir = normalizeKnowledgeDirPreview(rawKdir);
     const srpMode = f.srp_gate_mode ? f.srp_gate_mode.value : undefined;
+    const autoGitCommit = f.auto_git_commit ? Boolean(f.auto_git_commit.checked) : undefined;
+    const gatesPatch = {};
+    if (srpMode) gatesPatch.srp_gate = srpMode;
+    if (typeof autoGitCommit === "boolean") gatesPatch.auto_git_commit = autoGitCommit;
     const body = {
       title,
       description: f.description.value.trim(),
@@ -1000,7 +1004,8 @@ function bind() {
       symbol_source: f.symbol_source.value,
       tool_list_mode: f.tool_list_mode ? f.tool_list_mode.value : undefined,
       srp_gate_mode: srpMode,
-      gates: srpMode ? { srp_gate: srpMode } : undefined,
+      auto_git_commit: autoGitCommit,
+      gates: Object.keys(gatesPatch).length ? gatesPatch : undefined,
       knowledge_dir: f.knowledge_dir ? rawKdir : undefined,
       ignored_paths: f.ignored_paths
         ? f.ignored_paths.value.split(/\r?\n|,/).map((s) => s.trim()).filter(Boolean)

@@ -358,10 +358,11 @@ pub async fn workspaces_get(
     Ok(Json(json!({ "data": detail })).into_response())
 }
 
-/// Unified workspace gates patch aligned with `workspace.gates.srp_gate` (`T-43.7` / `T-44.8`).
+/// Unified workspace gates patch aligned with `workspace.gates` (`T-43.7` / `T-44.7` / `T-44.8`).
 #[derive(Deserialize, Default)]
 pub struct WorkspaceGatesPatch {
     pub srp_gate: Option<String>,
+    pub auto_git_commit: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -383,6 +384,7 @@ pub struct PatchWorkspaceBody {
     pub knowledge_dir: Option<String>,
     pub tool_list_mode: Option<String>,
     pub srp_gate_mode: Option<String>,
+    pub auto_git_commit: Option<bool>,
     pub gates: Option<WorkspaceGatesPatch>,
 }
 
@@ -416,6 +418,21 @@ pub async fn workspaces_patch(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "invalid_config",
                 "srp_gate_mode and gates.srp_gate conflict",
+            ));
+        }
+        (Some(a), _) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    let requested_auto_git = match (
+        body.auto_git_commit,
+        body.gates.as_ref().and_then(|g| g.auto_git_commit),
+    ) {
+        (Some(a), Some(b)) if a != b => {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_config",
+                "auto_git_commit and gates.auto_git_commit conflict",
             ));
         }
         (Some(a), _) => Some(a),
@@ -468,41 +485,74 @@ pub async fn workspaces_patch(
         (ws, rt)
     };
 
-    if let Some(next_mode) = requested_srp_mode {
-        let prev_mode = super::persist_workspace_srp_gate_mode(
+    if requested_srp_mode.is_some() || requested_auto_git.is_some() {
+        let (prev_mode, prev_auto_git) = super::persist_workspace_gate_updates(
             &ws.project_dir,
             &ws.knowledge_dir,
-            next_mode,
+            requested_srp_mode,
+            requested_auto_git,
             now,
         )?;
-        let meta = json!({
-            "actor_user_id": auth.user_id,
-            "field": "srp_gate",
-            "before": prev_mode.as_str(),
-            "after": next_mode.as_str(),
-        })
-        .to_string();
         let conn = mcp_studio_core::lock(&state.runtime.db);
-        if let Err(e) = mcp_studio_storage::tickets::audit(
-            conn.conn(),
-            "user",
-            Some(&uid),
-            "workspace.gates_updated",
-            Some(&ws.id),
-            Some("workspace"),
-            Some(&ws.id),
-            &meta,
-            now,
-        ) {
-            state
-                .runtime
-                .metrics
-                .persist_errors
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            state.control.logger.warn(
-                "failed to write workspace.gates_updated audit row",
-                &[crate::logging::field("error", &e.to_string())],
-            );
+        if let Some(next_mode) = requested_srp_mode {
+            let meta = json!({
+                "actor_user_id": auth.user_id,
+                "field": "srp_gate",
+                "before": prev_mode.as_str(),
+                "after": next_mode.as_str(),
+            })
+            .to_string();
+            if let Err(e) = mcp_studio_storage::tickets::audit(
+                conn.conn(),
+                "user",
+                Some(&uid),
+                "workspace.gates_updated",
+                Some(&ws.id),
+                Some("workspace"),
+                Some(&ws.id),
+                &meta,
+                now,
+            ) {
+                state
+                    .runtime
+                    .metrics
+                    .persist_errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                state.control.logger.warn(
+                    "failed to write workspace.gates_updated audit row",
+                    &[crate::logging::field("error", &e.to_string())],
+                );
+            }
+        }
+        if let Some(next_auto_git) = requested_auto_git {
+            let meta = json!({
+                "actor_user_id": auth.user_id,
+                "field": "auto_git_commit",
+                "before": prev_auto_git,
+                "after": next_auto_git,
+            })
+            .to_string();
+            if let Err(e) = mcp_studio_storage::tickets::audit(
+                conn.conn(),
+                "user",
+                Some(&uid),
+                "workspace.gates_updated",
+                Some(&ws.id),
+                Some("workspace"),
+                Some(&ws.id),
+                &meta,
+                now,
+            ) {
+                state
+                    .runtime
+                    .metrics
+                    .persist_errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                state.control.logger.warn(
+                    "failed to write workspace.gates_updated audit row",
+                    &[crate::logging::field("error", &e.to_string())],
+                );
+            }
         }
     }
 

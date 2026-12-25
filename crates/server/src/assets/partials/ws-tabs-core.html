@@ -85,6 +85,10 @@
                 <span id="ws-srp-gate-summary" class="muted xs">Operator-only setting persisted to project-profile.md and synced via mcp-studio.workspace.json (agents cannot disable SRP gates via MCP).</span>
               </label>
               <div id="ws-srp-gate-warn" class="modal-warn-box" hidden></div>
+              <label class="check-field">
+                <input name="auto_git_commit" id="ws-auto-git-commit" type="checkbox">
+                <span>Opt-in Auto <code>git commit</code> (<code>workspace.gates.auto_git_commit</code> — path-scoped <code>git add -- &lt;paths&gt;</code> using validated worker <code>comment</code>; never <code>git add -A</code> or <code>git push</code>)</span>
+              </label>
               <label class="field">
                 <span>Knowledge Directory (default <code>.knowledges</code>, dot-prefixed recommended)</span>
                 <input name="knowledge_dir" placeholder=".knowledges" autocomplete="off" spellcheck="false">

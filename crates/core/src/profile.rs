@@ -265,6 +265,8 @@ pub struct ProjectProfile {
     pub srp_file_legacy_ratchet_delta_lines: Option<usize>,
     #[serde(default)]
     pub srp_file_size_exempt_globs: Vec<String>,
+    #[serde(default)]
+    pub auto_git_commit: bool,
     pub updated_at: i64,
 }
 
@@ -292,6 +294,7 @@ impl Default for ProjectProfile {
             srp_file_hard_warn_lines: None,
             srp_file_legacy_ratchet_delta_lines: None,
             srp_file_size_exempt_globs: Vec::new(),
+            auto_git_commit: false,
             updated_at: 0,
         }
     }
@@ -510,6 +513,9 @@ pub fn render_project_profile_markdown(p: &ProjectProfile) -> String {
             json_vec(&p.srp_file_size_exempt_globs)
         ));
     }
+    if p.auto_git_commit {
+        out.push_str("auto_git_commit: true\n");
+    }
     out.push_str(&format!("updated_at: {}\n", p.updated_at));
     out.push_str("---\n\n");
 
@@ -594,6 +600,10 @@ pub fn render_project_profile_markdown(p: &ProjectProfile) -> String {
         "- **SRP Gate Mode:** `{}`\n",
         p.srp_gate_mode.as_str()
     ));
+    out.push_str(&format!(
+        "- **Auto Git Commit:** `{}`\n",
+        if p.auto_git_commit { "on" } else { "off" }
+    ));
     out.push_str(&format!("- **DoD Preset:** `{}`\n", p.dod_preset.as_str()));
     for item in &p.dod_items {
         out.push_str(&format!("  - [ ] {item}\n"));
@@ -676,6 +686,9 @@ pub fn parse_project_profile_markdown(raw: &str) -> Result<ProjectProfile, Strin
             "srp_file_size_exempt_globs" => {
                 profile.srp_file_size_exempt_globs = parse_yaml_string_list(val)?;
             }
+            "auto_git_commit" => {
+                profile.auto_git_commit = parse_yaml_bool(val, "auto_git_commit")?;
+            }
             "updated_at" => {
                 profile.updated_at = val
                     .parse::<i64>()
@@ -697,6 +710,16 @@ fn parse_yaml_string(val: &str) -> String {
         return s;
     }
     val.trim_matches('\'').trim_matches('"').to_string()
+}
+
+fn parse_yaml_bool(val: &str, field: &str) -> Result<bool, String> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        other => Err(format!(
+            "invalid {field}: expected true or false, got '{other}'"
+        )),
+    }
 }
 
 fn parse_yaml_string_list(val: &str) -> Result<Vec<String>, String> {
@@ -825,6 +848,7 @@ mod tests {
             srp_file_hard_warn_lines: Some(900),
             srp_file_legacy_ratchet_delta_lines: Some(40),
             srp_file_size_exempt_globs: vec!["**/schemas/*.rs".into()],
+            auto_git_commit: true,
             updated_at: 1_700_000_000_000,
         };
         let md = render_project_profile_markdown(&profile);

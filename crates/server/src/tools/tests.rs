@@ -11938,3 +11938,606 @@ async fn t_44_4_parity_escalation_freezes_pending_protects_janitor_and_emits_sse
 
     mcp_studio_core::remove_temp_dir(&proj);
 }
+
+#[tokio::test]
+async fn t_44_7_opt_in_auto_git_commit_path_scoped_conflicts_non_git_and_hook_failure() {
+    use std::process::Command;
+
+    let rt = runtime();
+    rt.start_queue();
+
+    let proj = std::env::temp_dir().join(format!(
+        "mcp_studio_t44_7_git_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(proj.join(".knowledges")).unwrap();
+    std::fs::create_dir_all(proj.join("src")).unwrap();
+    std::fs::write(proj.join(".knowledges/plan.md"), "# T44.7 Plan\n").unwrap();
+    std::fs::write(
+        proj.join("src/math.rs"),
+        "pub fn double(v: i32) -> i32 { v * 2 }\n",
+    )
+    .unwrap();
+    std::fs::write(proj.join("user_manual.txt"), "initial manual\n").unwrap();
+    std::fs::write(proj.join("user_staged.txt"), "initial staged\n").unwrap();
+    seed_test_project_profile(&proj);
+
+    // Initialize git repository with initial commit.
+    let run_git_ok = |dir: &std::path::Path, args: &[&str]| -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    run_git_ok(&proj, &["init", "-q"]);
+    run_git_ok(&proj, &["config", "user.name", "MCP Test"]);
+    run_git_ok(&proj, &["config", "user.email", "mcp-test@example.com"]);
+    run_git_ok(&proj, &["add", "."]);
+    run_git_ok(&proj, &["commit", "-q", "-m", "initial commit"]);
+    let head_initial = run_git_ok(&proj, &["rev-parse", "HEAD"]);
+
+    let ws_id = {
+        let db = mcp_studio_core::lock(&rt.db);
+        let ws = mcp_studio_storage::workspaces::create(
+            db.conn(),
+            &mcp_studio_storage::workspaces::NewWorkspace {
+                slug: format!("ws-t44-7-{}", std::process::id()),
+                title: "T44.7 Auto Git WS".into(),
+                description: String::new(),
+                project_dir: proj.to_string_lossy().into_owned(),
+                host: "127.0.0.1".into(),
+                preferred_port: None,
+                mcp_name: "mcp-t44-7".into(),
+                mcp_version: "0.1.0".into(),
+                mcp_instructions: String::new(),
+                auth_mode: "none".into(),
+                auto_start: false,
+                symbol_source: "treesitter".into(),
+                ignored_paths_json: "[]".into(),
+            },
+            100,
+        )
+        .unwrap();
+        mcp_studio_storage::profile::set_workspace_profiling_skipped(db.conn(), &ws.id, true, 100)
+            .unwrap();
+        mcp_studio_storage::profile::set_user_profile_skipped(db.conn(), true, 100).unwrap();
+        ws.id
+    };
+    let sid = delegate_test_ticket_session(&rt, &ws_id);
+
+    // 1. Default `auto_git_commit = false`: no git commit is performed.
+    let tid1 = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&sid),
+            &json!({
+                "name": "ticket.create",
+                "arguments": {
+                    "title": "Add triple helper without auto git commit",
+                    "knowledge_refs": [".knowledges/plan.md"],
+                    "files": [{ "op": "update", "path": "src/math.rs" }]
+                }
+            }),
+        )
+        .await
+        .unwrap()["ticket_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    rt.call_in_workspace_with_session(
+        &ws_id,
+        "worker",
+        Some(&sid),
+        &json!({ "name": "ticket.claim", "arguments": { "ticket_id": tid1 } }),
+    )
+    .await
+    .unwrap();
+    rt.call_in_workspace_with_session(
+        &ws_id,
+        "worker",
+        Some(&sid),
+        &json!({ "name": "buffer.open", "arguments": { "ticket_id": tid1, "path": "src/math.rs" } }),
+    )
+    .await
+    .unwrap();
+    rt.call_in_workspace_with_session(
+        &ws_id,
+        "worker",
+        Some(&sid),
+        &json!({
+            "name": "buffer.patch",
+            "arguments": {
+                "ticket_id": tid1,
+                "path": "src/math.rs",
+                "mode": "replace",
+                "replacement": "pub fn double(v: i32) -> i32 { v * 2 }\npub fn triple(v: i32) -> i32 { v * 3 }\n"
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let res1 = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&sid),
+            &json!({
+                "name": "buffer.commit",
+                "arguments": {
+                    "ticket_id": tid1,
+                    "comment": "Add triple integer helper while keeping auto_git_commit disabled"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res1["committed"], true);
+    assert_eq!(res1["git_committed"], false);
+    assert!(res1["git_commit_sha"].is_null());
+    assert!(res1["git_commit_error"].is_null());
+    assert_eq!(run_git_ok(&proj, &["rev-parse", "HEAD"]), head_initial);
+
+    // Commit current src/math.rs baseline so next ticket starts clean.
+    run_git_ok(&proj, &["add", "src/math.rs"]);
+    run_git_ok(&proj, &["commit", "-q", "-m", "baseline math"]);
+
+    // Enable `auto_git_commit: true` in `.knowledges/project-profile.md`.
+    let profile = mcp_studio_core::profile::ProjectProfile {
+        auto_git_commit: true,
+        ..Default::default()
+    };
+    crate::knowledges::write_project_profile_in(&proj, ".knowledges", &profile, 200).unwrap();
+
+    // Create unrelated user edits (one unstaged, one pre-staged) that MUST NOT be committed.
+    std::fs::write(proj.join("user_manual.txt"), "manual user edit\n").unwrap();
+    std::fs::write(proj.join("user_staged.txt"), "manual user staged edit\n").unwrap();
+    run_git_ok(&proj, &["add", "user_staged.txt"]);
+
+    // 2. `auto_git_commit = true`: commits ONLY `src/math.rs` using validated worker `comment`.
+    let tid2 = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&sid),
+            &json!({
+                "name": "ticket.create",
+                "arguments": {
+                    "title": "Add quadruple helper with auto git commit",
+                    "knowledge_refs": [".knowledges/plan.md"],
+                    "files": [{ "op": "update", "path": "src/math.rs" }]
+                }
+            }),
+        )
+        .await
+        .unwrap()["ticket_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    rt.call_in_workspace_with_session(
+        &ws_id,
+        "worker",
+        Some(&sid),
+        &json!({ "name": "ticket.claim", "arguments": { "ticket_id": tid2 } }),
+    )
+    .await
+    .unwrap();
+    rt.call_in_workspace_with_session(
+        &ws_id,
+        "worker",
+        Some(&sid),
+        &json!({ "name": "buffer.open", "arguments": { "ticket_id": tid2, "path": "src/math.rs" } }),
+    )
+    .await
+    .unwrap();
+    rt.call_in_workspace_with_session(
+        &ws_id,
+        "worker",
+        Some(&sid),
+        &json!({
+            "name": "buffer.patch",
+            "arguments": {
+                "ticket_id": tid2,
+                "path": "src/math.rs",
+                "mode": "replace",
+                "replacement": "pub fn double(v: i32) -> i32 { v * 2 }\npub fn triple(v: i32) -> i32 { v * 3 }\npub fn quadruple(v: i32) -> i32 { v * 4 }\n"
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let expected_msg = "Add quadruple helper via path-scoped auto git commit";
+    let res2 = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&sid),
+            &json!({
+                "name": "buffer.commit",
+                "arguments": {
+                    "ticket_id": tid2,
+                    "comment": expected_msg
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res2["committed"], true);
+    assert_eq!(res2["git_committed"], true);
+    let commit_sha = res2["git_commit_sha"].as_str().unwrap();
+    assert_eq!(commit_sha, run_git_ok(&proj, &["rev-parse", "HEAD"]));
+    assert!(res2["git_commit_error"].is_null());
+    assert_eq!(
+        run_git_ok(&proj, &["log", "-1", "--pretty=%s"]),
+        expected_msg
+    );
+    let committed_in_git = run_git_ok(&proj, &["show", "--pretty=format:", "--name-only", "HEAD"]);
+    assert_eq!(committed_in_git.trim(), "src/math.rs");
+
+    // Unrelated user files remain unstaged/staged (never swept into the commit).
+    let status_after = run_git_ok(&proj, &["status", "--porcelain"]);
+    assert!(
+        status_after.contains("M  user_staged.txt"),
+        "{status_after}"
+    );
+    assert!(
+        status_after.contains(" M user_manual.txt"),
+        "{status_after}"
+    );
+
+    // Audit log recorded `commit_parity.git_committed`.
+    {
+        let conn = mcp_studio_core::lock(&rt.db);
+        let meta: String = conn
+            .conn()
+            .query_row(
+                "SELECT metadata_json FROM audit_log WHERE workspace_id = ?1 AND target_id = ?2 AND action = 'commit_parity.git_committed' ORDER BY created_at DESC LIMIT 1",
+                rusqlite::params![&ws_id, &tid2],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let v: Value = serde_json::from_str(&meta).unwrap();
+        assert_eq!(v["git_commit_sha"], commit_sha);
+    }
+
+    // 3. Staged conflict on the same ticket path fails safe without committing.
+    let head_before_conflict = run_git_ok(&proj, &["rev-parse", "HEAD"]);
+    std::fs::write(
+        proj.join("src/math.rs"),
+        "pub fn double(v: i32) -> i32 { v * 2 }\npub fn triple(v: i32) -> i32 { v * 3 }\npub fn quadruple(v: i32) -> i32 { v * 4 }\n// manual staged\n",
+    )
+    .unwrap();
+    run_git_ok(&proj, &["add", "src/math.rs"]);
+
+    let tid3 = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&sid),
+            &json!({
+                "name": "ticket.create",
+                "arguments": {
+                    "title": "Add quintuple while src/math.rs has staged conflict",
+                    "knowledge_refs": [".knowledges/plan.md"],
+                    "files": [{ "op": "update", "path": "src/math.rs" }]
+                }
+            }),
+        )
+        .await
+        .unwrap()["ticket_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    rt.call_in_workspace_with_session(
+        &ws_id,
+        "worker",
+        Some(&sid),
+        &json!({ "name": "ticket.claim", "arguments": { "ticket_id": tid3 } }),
+    )
+    .await
+    .unwrap();
+    rt.call_in_workspace_with_session(
+        &ws_id,
+        "worker",
+        Some(&sid),
+        &json!({ "name": "buffer.open", "arguments": { "ticket_id": tid3, "path": "src/math.rs" } }),
+    )
+    .await
+    .unwrap();
+    rt.call_in_workspace_with_session(
+        &ws_id,
+        "worker",
+        Some(&sid),
+        &json!({
+            "name": "buffer.patch",
+            "arguments": {
+                "ticket_id": tid3,
+                "path": "src/math.rs",
+                "mode": "replace",
+                "replacement": "pub fn double(v: i32) -> i32 { v * 2 }\npub fn triple(v: i32) -> i32 { v * 3 }\npub fn quadruple(v: i32) -> i32 { v * 4 }\npub fn quintuple(v: i32) -> i32 { v * 5 }\n"
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let res3 = rt
+        .call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&sid),
+            &json!({
+                "name": "buffer.commit",
+                "arguments": {
+                    "ticket_id": tid3,
+                    "comment": "Add quintuple helper when index already has staged conflict"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res3["committed"], true);
+    assert_eq!(res3["git_committed"], false);
+    assert!(res3["git_commit_sha"].is_null());
+    assert!(
+        res3["git_commit_error"]
+            .as_str()
+            .unwrap()
+            .contains("staged conflict"),
+        "{res3}"
+    );
+    assert_eq!(
+        run_git_ok(&proj, &["rev-parse", "HEAD"]),
+        head_before_conflict
+    );
+
+    // Reset staged src/math.rs, then install a failing pre-commit hook to test hook failure reporting.
+    run_git_ok(&proj, &["reset", "-q", "HEAD", "--", "src/math.rs"]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let hook_path = proj.join(".git/hooks/pre-commit");
+        std::fs::write(
+            &hook_path,
+            "#!/bin/sh\necho 'custom hook rejected' >&2\nexit 1\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&hook_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&hook_path, perms).unwrap();
+
+        let tid4 = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "worker",
+                Some(&sid),
+                &json!({
+                    "name": "ticket.create",
+                    "arguments": {
+                        "title": "Add sextuple under failing pre-commit hook",
+                        "knowledge_refs": [".knowledges/plan.md"],
+                        "files": [{ "op": "update", "path": "src/math.rs" }]
+                    }
+                }),
+            )
+            .await
+            .unwrap()["ticket_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&sid),
+            &json!({ "name": "ticket.claim", "arguments": { "ticket_id": tid4 } }),
+        )
+        .await
+        .unwrap();
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&sid),
+            &json!({ "name": "buffer.open", "arguments": { "ticket_id": tid4, "path": "src/math.rs" } }),
+        )
+        .await
+        .unwrap();
+        rt.call_in_workspace_with_session(
+            &ws_id,
+            "worker",
+            Some(&sid),
+            &json!({
+                "name": "buffer.patch",
+                "arguments": {
+                    "ticket_id": tid4,
+                    "path": "src/math.rs",
+                    "mode": "replace",
+                    "replacement": "pub fn double(v: i32) -> i32 { v * 2 }\npub fn triple(v: i32) -> i32 { v * 3 }\npub fn quadruple(v: i32) -> i32 { v * 4 }\npub fn quintuple(v: i32) -> i32 { v * 5 }\npub fn sextuple(v: i32) -> i32 { v * 6 }\n"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let res4 = rt
+            .call_in_workspace_with_session(
+                &ws_id,
+                "worker",
+                Some(&sid),
+                &json!({
+                    "name": "buffer.commit",
+                    "arguments": {
+                        "ticket_id": tid4,
+                        "comment": "Add sextuple helper expecting explicit pre-commit hook failure"
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res4["committed"], true);
+        assert_eq!(res4["git_committed"], false);
+        assert!(
+            res4["git_commit_error"]
+                .as_str()
+                .unwrap()
+                .contains("custom hook rejected"),
+            "{res4}"
+        );
+        // Failed commit must unstage `src/math.rs` cleanly.
+        let staged_after_hook = run_git_ok(
+            &proj,
+            &["diff", "--cached", "--name-only", "--", "src/math.rs"],
+        );
+        assert!(
+            staged_after_hook.is_empty(),
+            "failed commit must not leave src/math.rs staged: {staged_after_hook}"
+        );
+    }
+
+    // 4. Non-`.git` directory reports explicit `git_committed: false` + `not inside a Git work tree`.
+    let non_git_proj = std::env::temp_dir().join(format!(
+        "mcp_studio_t44_7_nongit_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(non_git_proj.join(".knowledges")).unwrap();
+    std::fs::create_dir_all(non_git_proj.join("src")).unwrap();
+    std::fs::write(non_git_proj.join(".knowledges/plan.md"), "# Plan\n").unwrap();
+    std::fs::write(
+        non_git_proj.join("src/plain.rs"),
+        "pub fn one() -> i32 { 1 }\n",
+    )
+    .unwrap();
+    crate::knowledges::write_project_profile_in(&non_git_proj, ".knowledges", &profile, 200)
+        .unwrap();
+
+    let ws_nongit = {
+        let db = mcp_studio_core::lock(&rt.db);
+        let ws = mcp_studio_storage::workspaces::create(
+            db.conn(),
+            &mcp_studio_storage::workspaces::NewWorkspace {
+                slug: format!("ws-t44-7-ng-{}", std::process::id()),
+                title: "T44.7 Non-Git WS".into(),
+                description: String::new(),
+                project_dir: non_git_proj.to_string_lossy().into_owned(),
+                host: "127.0.0.1".into(),
+                preferred_port: None,
+                mcp_name: "mcp-t44-7-ng".into(),
+                mcp_version: "0.1.0".into(),
+                mcp_instructions: String::new(),
+                auth_mode: "none".into(),
+                auto_start: false,
+                symbol_source: "treesitter".into(),
+                ignored_paths_json: "[]".into(),
+            },
+            100,
+        )
+        .unwrap();
+        mcp_studio_storage::profile::set_workspace_profiling_skipped(db.conn(), &ws.id, true, 100)
+            .unwrap();
+        ws.id
+    };
+    let sid_ng = delegate_test_ticket_session(&rt, &ws_nongit);
+    let tid_ng = rt
+        .call_in_workspace_with_session(
+            &ws_nongit,
+            "worker",
+            Some(&sid_ng),
+            &json!({
+                "name": "ticket.create",
+                "arguments": {
+                    "title": "Add two helper in non-git workspace",
+                    "knowledge_refs": [".knowledges/plan.md"],
+                    "files": [{ "op": "update", "path": "src/plain.rs" }]
+                }
+            }),
+        )
+        .await
+        .unwrap()["ticket_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    rt.call_in_workspace_with_session(
+        &ws_nongit,
+        "worker",
+        Some(&sid_ng),
+        &json!({ "name": "ticket.claim", "arguments": { "ticket_id": tid_ng } }),
+    )
+    .await
+    .unwrap();
+    rt.call_in_workspace_with_session(
+        &ws_nongit,
+        "worker",
+        Some(&sid_ng),
+        &json!({ "name": "buffer.open", "arguments": { "ticket_id": tid_ng, "path": "src/plain.rs" } }),
+    )
+    .await
+    .unwrap();
+    rt.call_in_workspace_with_session(
+        &ws_nongit,
+        "worker",
+        Some(&sid_ng),
+        &json!({
+            "name": "buffer.patch",
+            "arguments": {
+                "ticket_id": tid_ng,
+                "path": "src/plain.rs",
+                "mode": "replace",
+                "replacement": "pub fn one() -> i32 { 1 }\npub fn two() -> i32 { 2 }\n"
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let res_ng = rt
+        .call_in_workspace_with_session(
+            &ws_nongit,
+            "worker",
+            Some(&sid_ng),
+            &json!({
+                "name": "buffer.commit",
+                "arguments": {
+                    "ticket_id": tid_ng,
+                    "comment": "Add two helper inside non-git workspace with auto_git_commit"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_ng["committed"], true);
+    assert_eq!(res_ng["git_committed"], false);
+    assert!(
+        res_ng["git_commit_error"]
+            .as_str()
+            .unwrap()
+            .contains("not inside a Git work tree"),
+        "{res_ng}"
+    );
+    {
+        let conn = mcp_studio_core::lock(&rt.db);
+        let failed_count: i64 = conn
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM audit_log WHERE workspace_id = ?1 AND action = 'commit_parity.git_commit_failed'",
+                rusqlite::params![&ws_nongit],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(failed_count, 1);
+    }
+
+    mcp_studio_core::remove_temp_dir(&proj);
+    mcp_studio_core::remove_temp_dir(&non_git_proj);
+}
