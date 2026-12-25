@@ -14,7 +14,7 @@ use mcp_studio_core::commit_parity::{
     CommitParityReport, DEFAULT_MAX_PARITY_EXEMPT_RETRIES, ExplanationError, ParityExplanation,
     SplitMapping, SymbolCallerRef, validate_commit_comment,
 };
-use mcp_studio_core::normalize_rel_slashes as normalize_rel;
+use mcp_studio_core::normalize_rel_slashes;
 use mcp_studio_core::queue::ToolFailure;
 use mcp_studio_core::tickets::{FileOp, FileTarget};
 use mcp_studio_storage::tickets as repo;
@@ -184,10 +184,12 @@ impl ToolRuntime {
             ve.ticket_open_base_trunks(workspace_id, ticket_id)
         };
 
-        let mut touched_paths: BTreeSet<String> =
-            manifest.iter().map(|t| normalize_rel(&t.path)).collect();
+        let mut touched_paths: BTreeSet<String> = manifest
+            .iter()
+            .map(|t| normalize_rel_slashes(&t.path))
+            .collect();
         for (p, _) in &open_trunks {
-            touched_paths.insert(normalize_rel(p));
+            touched_paths.insert(normalize_rel_slashes(p));
         }
 
         // Extract baseline symbol names outside both `self.db` and `self.virtual_editor` locks.
@@ -249,9 +251,9 @@ impl ToolRuntime {
             })?;
             let ext: Vec<SymbolCallerRef> = refs
                 .into_iter()
-                .filter(|r| !touched_paths.contains(&normalize_rel(&r.path)))
+                .filter(|r| !touched_paths.contains(&normalize_rel_slashes(&r.path)))
                 .map(|r| SymbolCallerRef {
-                    path: normalize_rel(&r.path),
+                    path: normalize_rel_slashes(&r.path),
                     line: r.line,
                 })
                 .collect();

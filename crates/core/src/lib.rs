@@ -121,18 +121,22 @@ pub fn sync_dir_best_effort(dir: &std::fs::File) {
     }
 }
 
-/// Normalize a relative path to POSIX `/` separators, trimming whitespace,
-/// leading `./` prefixes, and leading `/`.
+/// Normalize a relative path to POSIX `/` separators, trimming whitespace
+/// and any leading `/` or `./` prefixes (including interleaved forms like `/./`).
 ///
 /// This helper does not reject `..` traversal or NUL bytes; security-sensitive
 /// filesystem boundaries must validate traversal explicitly.
 pub fn normalize_rel_slashes(raw: &str) -> String {
     let s = raw.trim().replace('\\', "/");
     let mut slice = s.as_str();
-    while let Some(stripped) = slice.strip_prefix("./") {
-        slice = stripped;
+    loop {
+        let trimmed = slice.trim_start_matches('/');
+        if let Some(stripped) = trimmed.strip_prefix("./") {
+            slice = stripped;
+        } else {
+            return trimmed.to_string();
+        }
     }
-    slice.trim_start_matches('/').to_string()
 }
 
 /// Return the POSIX parent directory portion of `rel`, or `""` if it has no `/`.
@@ -198,7 +202,10 @@ mod tests {
             "foo/bar/baz.rs"
         );
         assert_eq!(normalize_rel_slashes("///a/b.rs"), "a/b.rs");
+        assert_eq!(normalize_rel_slashes("/./a.rs"), "a.rs");
+        assert_eq!(normalize_rel_slashes("//././a.rs"), "a.rs");
         assert_eq!(normalize_rel_slashes("./"), "");
+        assert_eq!(normalize_rel_slashes("///"), "");
         assert_eq!(parent_dir("a/b/c.rs"), "a/b");
         assert_eq!(parent_dir("lib.rs"), "");
         assert_eq!(file_stem("a/b/mod.rs"), "mod");

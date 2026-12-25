@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use mcp_studio_ast_engine::{AstLanguage, is_test_file_path};
-use mcp_studio_core::normalize_rel_slashes as normalize_rel;
+use mcp_studio_core::normalize_rel_slashes;
 use mcp_studio_core::queue::ToolFailure;
 use mcp_studio_core::srp::{
     SrpFinding, SrpGateConfig, SrpGateMode, SrpRule, SrpSeverity, SrpWaiver, validate_srp_waivers,
@@ -109,7 +109,7 @@ impl ToolRuntime {
         branch: Option<&str>,
         rel_path: &str,
     ) -> Result<Vec<Value>, ToolFailure> {
-        let norm_path = normalize_rel(rel_path);
+        let norm_path = normalize_rel_slashes(rel_path);
         if is_test_file_path(&norm_path) || !AstLanguage::is_supported_path(&norm_path) {
             return Ok(Vec::new());
         }
@@ -242,12 +242,14 @@ impl ToolRuntime {
 
         // Exclude all files belonging to this ticket's manifest/open buffers from disk peers
         // so moving/splitting symbols across files in one commit never self-collides.
-        let mut exclude: HashSet<String> =
-            manifest.iter().map(|t| normalize_rel(&t.path)).collect();
+        let mut exclude: HashSet<String> = manifest
+            .iter()
+            .map(|t| normalize_rel_slashes(&t.path))
+            .collect();
         {
             let ve = mcp_studio_core::lock(&self.virtual_editor);
             for p in ve.open_paths_for_ticket(workspace_id, ticket_id) {
-                exclude.insert(normalize_rel(&p));
+                exclude.insert(normalize_rel_slashes(&p));
             }
         }
         let peers = load_peer_fingerprints(
@@ -464,7 +466,7 @@ impl ToolRuntime {
         // 2. Non-blocking `srp_single_use_helper` check via `workspace_symbol_refs` (`FR-18.7`).
         if single_use_sev != SrpSeverity::Off && !report.new_helper_candidates.is_empty() {
             for cand in &report.new_helper_candidates {
-                let norm_cand = normalize_rel(&cand.path);
+                let norm_cand = normalize_rel_slashes(&cand.path);
                 if let Ok(refs) = mcp_studio_storage::symbol_index::find_references(
                     conn.conn(),
                     workspace_id,
@@ -473,7 +475,7 @@ impl ToolRuntime {
                 ) {
                     let caller_files: BTreeSet<String> = refs
                         .into_iter()
-                        .map(|r| normalize_rel(&r.path))
+                        .map(|r| normalize_rel_slashes(&r.path))
                         .filter(|p| p != &norm_cand && !is_test_file_path(p))
                         .collect();
                     if caller_files.len() <= 1 {

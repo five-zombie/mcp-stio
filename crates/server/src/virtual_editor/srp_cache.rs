@@ -16,7 +16,7 @@ use mcp_studio_ast_engine::{
     AstLanguage, AstTree, FileSrpProfile, SymbolSrpProfile, analyze_file_srp, analyze_file_srp_in,
     analyze_tree_srp, is_test_file_path,
 };
-use mcp_studio_core::normalize_rel_slashes as normalize_rel;
+use mcp_studio_core::normalize_rel_slashes;
 use mcp_studio_core::resources::PressureLevel;
 use mcp_studio_core::srp::{
     SrpFinding, SrpGateConfig, SrpGateMode, SrpRule, SrpSeverity, SrpWaiver,
@@ -66,7 +66,7 @@ impl CachedFileSrp {
             })
             .collect();
         Self {
-            path: normalize_rel(path),
+            path: normalize_rel_slashes(path),
             prod_non_test_lines: profile.prod_non_test_lines,
             is_generated_or_declarative: profile.is_generated_or_declarative,
             symbols,
@@ -147,7 +147,7 @@ impl SrpFingerprintCache {
         rel_path: &str,
         mtime_ms: i64,
     ) -> Option<CachedFileSrp> {
-        let key = (workspace_id.to_string(), normalize_rel(rel_path));
+        let key = (workspace_id.to_string(), normalize_rel_slashes(rel_path));
         let next = self.next_seq();
         let entry = self.entries.get_mut(&key)?;
         if entry.mtime_ms != mtime_ms {
@@ -169,7 +169,7 @@ impl SrpFingerprintCache {
         if size > self.max_bytes || self.max_entries == 0 {
             return;
         }
-        let key = (workspace_id.to_string(), normalize_rel(rel_path));
+        let key = (workspace_id.to_string(), normalize_rel_slashes(rel_path));
         if let Some(old) = self.entries.remove(&key) {
             self.used_bytes = self.used_bytes.saturating_sub(old.bytes);
         }
@@ -192,7 +192,7 @@ impl SrpFingerprintCache {
 
     /// Invalidate a single workspace file after commit or deletion.
     pub fn invalidate_path(&mut self, workspace_id: &str, rel_path: &str) {
-        let key = (workspace_id.to_string(), normalize_rel(rel_path));
+        let key = (workspace_id.to_string(), normalize_rel_slashes(rel_path));
         if let Some(old) = self.entries.remove(&key) {
             self.used_bytes = self.used_bytes.saturating_sub(old.bytes);
         }
@@ -271,7 +271,7 @@ pub fn load_peer_fingerprints(
         if scanned >= MAX_PEER_FILES_SCAN {
             break;
         }
-        let norm = normalize_rel(raw_path);
+        let norm = normalize_rel_slashes(raw_path);
         if norm.is_empty()
             || exclude_paths.contains(&norm)
             || is_test_file_path(&norm)
@@ -377,14 +377,14 @@ fn evaluate_exact_duplicate(
         return None;
     }
     let hash = sym.exact_norm_hash.as_deref()?;
-    let norm_curr = normalize_rel(current_path);
+    let norm_curr = normalize_rel_slashes(current_path);
     let mut matches: Vec<SrpReusePeer> = Vec::new();
 
     for peer in peers {
         if is_test_file_path(&peer.path) {
             continue;
         }
-        let peer_norm = normalize_rel(&peer.path);
+        let peer_norm = normalize_rel_slashes(&peer.path);
         for ps in &peer.symbols {
             if peer_norm == norm_curr && ps.name == sym.name {
                 continue;
@@ -447,7 +447,7 @@ pub fn evaluate_buffers_srp(
     let mut staged_compacts: Vec<CachedFileSrp> = Vec::with_capacity(buffers.len());
 
     for (idx, buf) in buffers.iter().enumerate() {
-        let norm = normalize_rel(buf.path);
+        let norm = normalize_rel_slashes(buf.path);
         if is_test_file_path(&norm) {
             continue;
         }
@@ -555,13 +555,15 @@ pub fn evaluate_buffers_srp(
             {
                 let reuse_peers: Vec<SrpReusePeer> = all_peers
                     .iter()
-                    .filter(|p| normalize_rel(&p.path) != *norm_path && !is_test_file_path(&p.path))
+                    .filter(|p| {
+                        normalize_rel_slashes(&p.path) != *norm_path && !is_test_file_path(&p.path)
+                    })
                     .flat_map(|p| {
                         p.symbols
                             .iter()
                             .filter(|s| !s.is_method && s.name == sym.name)
                             .map(|s| SrpReusePeer {
-                                path: normalize_rel(&p.path),
+                                path: normalize_rel_slashes(&p.path),
                                 name: s.name.clone(),
                                 line: s.start_line,
                             })

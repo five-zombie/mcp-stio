@@ -79,3 +79,21 @@ pub(crate) fn split_top_level_commas(input: &str) -> Vec<&str> {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::split_top_level_commas;
+
+    #[test]
+    fn split_top_level_commas_respects_nested_delimiters_and_skips_empty() {
+        assert_eq!(
+            split_top_level_commas("a, b::{c, d}, e(f, g), h[i, j], "),
+            vec!["a", "b::{c, d}", "e(f, g)", "h[i, j]"]
+        );
+        assert_eq!(
+            split_top_level_commas("test, , feature = \"α\""),
+            vec!["test", "feature = \"α\""]
+        );
+        assert!(split_top_level_commas("   ,  , ").is_empty());
+    }
+}

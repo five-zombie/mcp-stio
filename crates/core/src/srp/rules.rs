@@ -5,7 +5,7 @@ use mcp_studio_ast_engine::{
 };
 
 use crate::capability::EffortEstimate;
-use crate::normalize_rel_slashes;
+use crate::{file_stem, normalize_rel_slashes};
 
 use super::config::{
     DEFAULT_FLAG_PARAM_MIN_BOOLS, DEFAULT_GOD_MAX_CYCLOMATIC, DEFAULT_GOD_MAX_NESTING,
@@ -84,11 +84,7 @@ pub fn evaluate_grab_bag_file(path: &str, cfg: &SrpGateConfig) -> Option<SrpFind
         return None;
     }
     let norm = normalize_rel_slashes(path);
-    let file = norm.rsplit('/').next().unwrap_or(norm.as_str());
-    let stem = file
-        .rsplit_once('.')
-        .map_or(file, |(base, _)| base)
-        .to_ascii_lowercase();
+    let stem = file_stem(&norm).to_ascii_lowercase();
     if DEFAULT_GRAB_BAG_BASENAMES.contains(&stem.as_str()) {
         return Some(SrpFinding {
             rule: SrpRule::GrabBagFile,
