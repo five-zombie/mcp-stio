@@ -86,7 +86,7 @@ use jobs::{job_snapshot_json, map_job_err};
 pub use manifest::truncate_utf8_chars;
 use manifest::{
     build_reuse_candidates_json, check_ticket_create_srp_grab_bag, check_ticket_create_srp_scope,
-    ensure_ticket_lock, load_effective_auto_git_commit, load_effective_srp_config, path_in_scope,
+    ensure_ticket_lock, load_effective_srp_config, load_effective_workspace_gates, path_in_scope,
     resolve_effective_file_targets, verify_ticket_holds_lock, workspace_knowledge_dir,
     workspace_project_dir,
 };

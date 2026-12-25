@@ -359,9 +359,15 @@ pub async fn workspaces_get(
 }
 
 /// Unified workspace gates patch aligned with `workspace.gates` (`T-43.7` / `T-44.7` / `T-44.8`).
+/// Uses `deny_unknown_fields` so attempting to disable hard-locked invariants fails closed.
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct WorkspaceGatesPatch {
     pub srp_gate: Option<String>,
+    pub commit_parity_gate: Option<bool>,
+    pub commit_comment_required: Option<bool>,
+    pub lsp_diagnostic_gate: Option<bool>,
+    pub verification_gate: Option<bool>,
     pub auto_git_commit: Option<bool>,
 }
 
@@ -440,6 +446,17 @@ pub async fn workspaces_patch(
         (None, None) => None,
     };
 
+    let requested_commit_parity = body.gates.as_ref().and_then(|g| g.commit_parity_gate);
+    let requested_commit_comment = body.gates.as_ref().and_then(|g| g.commit_comment_required);
+    let requested_lsp_diag = body.gates.as_ref().and_then(|g| g.lsp_diagnostic_gate);
+    let requested_verification = body.gates.as_ref().and_then(|g| g.verification_gate);
+    let has_gate_update = requested_srp_mode.is_some()
+        || requested_auto_git.is_some()
+        || requested_commit_parity.is_some()
+        || requested_commit_comment.is_some()
+        || requested_lsp_diag.is_some()
+        || requested_verification.is_some();
+
     let resolved_dir = match &body.project_dir {
         Some(raw) => Some(resolve_project_dir(&state, raw)?),
         None => None,
@@ -485,73 +502,64 @@ pub async fn workspaces_patch(
         (ws, rt)
     };
 
-    if requested_srp_mode.is_some() || requested_auto_git.is_some() {
-        let (prev_mode, prev_auto_git) = super::persist_workspace_gate_updates(
+    if has_gate_update {
+        let (prev_gates, next_gates) = super::persist_workspace_gates(
             &ws.project_dir,
             &ws.knowledge_dir,
-            requested_srp_mode,
-            requested_auto_git,
+            |g| {
+                if let Some(m) = requested_srp_mode {
+                    g.srp_gate = m;
+                }
+                if let Some(v) = requested_commit_parity {
+                    g.commit_parity_gate = v;
+                }
+                if let Some(v) = requested_commit_comment {
+                    g.commit_comment_required = v;
+                }
+                if let Some(v) = requested_lsp_diag {
+                    g.lsp_diagnostic_gate = v;
+                }
+                if let Some(v) = requested_verification {
+                    g.verification_gate = v;
+                }
+                if let Some(v) = requested_auto_git {
+                    g.auto_git_commit = v;
+                }
+            },
             now,
         )?;
-        let conn = mcp_studio_core::lock(&state.runtime.db);
-        if let Some(next_mode) = requested_srp_mode {
-            let meta = json!({
-                "actor_user_id": auth.user_id,
-                "field": "srp_gate",
-                "before": prev_mode.as_str(),
-                "after": next_mode.as_str(),
-            })
-            .to_string();
-            if let Err(e) = mcp_studio_storage::tickets::audit(
-                conn.conn(),
-                "user",
-                Some(&uid),
-                "workspace.gates_updated",
-                Some(&ws.id),
-                Some("workspace"),
-                Some(&ws.id),
-                &meta,
-                now,
-            ) {
-                state
-                    .runtime
-                    .metrics
-                    .persist_errors
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                state.control.logger.warn(
-                    "failed to write workspace.gates_updated audit row",
-                    &[crate::logging::field("error", &e.to_string())],
-                );
-            }
-        }
-        if let Some(next_auto_git) = requested_auto_git {
-            let meta = json!({
-                "actor_user_id": auth.user_id,
-                "field": "auto_git_commit",
-                "before": prev_auto_git,
-                "after": next_auto_git,
-            })
-            .to_string();
-            if let Err(e) = mcp_studio_storage::tickets::audit(
-                conn.conn(),
-                "user",
-                Some(&uid),
-                "workspace.gates_updated",
-                Some(&ws.id),
-                Some("workspace"),
-                Some(&ws.id),
-                &meta,
-                now,
-            ) {
-                state
-                    .runtime
-                    .metrics
-                    .persist_errors
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                state.control.logger.warn(
-                    "failed to write workspace.gates_updated audit row",
-                    &[crate::logging::field("error", &e.to_string())],
-                );
+        let diffs = prev_gates.diff_entries(&next_gates);
+        if !diffs.is_empty() {
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            for (field, before, after) in diffs {
+                let meta = json!({
+                    "actor_user_id": auth.user_id,
+                    "field": field,
+                    "before": before,
+                    "after": after,
+                })
+                .to_string();
+                if let Err(e) = mcp_studio_storage::tickets::audit(
+                    conn.conn(),
+                    "user",
+                    Some(&uid),
+                    "workspace.gates_updated",
+                    Some(&ws.id),
+                    Some("workspace"),
+                    Some(&ws.id),
+                    &meta,
+                    now,
+                ) {
+                    state
+                        .runtime
+                        .metrics
+                        .persist_errors
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    state.control.logger.warn(
+                        "failed to write workspace.gates_updated audit row",
+                        &[crate::logging::field("error", &e.to_string())],
+                    );
+                }
             }
         }
     }

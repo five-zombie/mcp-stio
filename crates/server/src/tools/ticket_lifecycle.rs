@@ -1160,18 +1160,34 @@ impl ToolRuntime {
             ));
         }
 
-        let is_lead = {
+        let (is_lead, proj_dir, ws_kdir) = {
             let conn = mcp_studio_core::lock(&self.db);
-            can_ticket_create_conn(conn.conn(), workspace_id, session_id, now).inspect_err(
-                |_| {
+            let lead = can_ticket_create_conn(conn.conn(), workspace_id, session_id, now)
+                .inspect_err(|_| {
                     self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
-                },
-            )?
+                })?;
+            let (dir, kdir) = if state == domain::TicketState::Done {
+                let d = workspace_project_dir(conn.conn(), workspace_id).inspect_err(|_| {
+                    self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                })?;
+                let k = workspace_knowledge_dir(conn.conn(), workspace_id).inspect_err(|_| {
+                    self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                })?;
+                (d, k)
+            } else {
+                (None, crate::knowledges::KNOWLEDGES_DIR.to_string())
+            };
+            (lead, dir, kdir)
         };
 
-        // Compute combined virtual-buffer + SQLite tree stamp before locking `self.db` (`T-32.2`).
+        // Compute combined virtual-buffer + SQLite tree stamp before locking `self.db` (`T-32.2`, `T-44.8`).
         let tree_stamp = if state == domain::TicketState::Done {
-            Some(self.effective_ticket_tree_stamp(workspace_id, &tid)?)
+            let ws_gates = super::load_effective_workspace_gates(proj_dir.as_deref(), &ws_kdir)?;
+            if ws_gates.verification_gate {
+                Some(self.effective_ticket_tree_stamp(workspace_id, &tid)?)
+            } else {
+                None
+            }
         } else {
             None
         };

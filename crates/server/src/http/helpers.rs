@@ -965,6 +965,13 @@ pub(super) fn workspace_identity(
                     format!("failed to read project profile for workspace identity: {e}")
                 })?
             };
+            let ws_gates = project_profile
+                .as_ref()
+                .map(mcp_studio_core::profile::ProjectProfile::effective_gates)
+                .unwrap_or_default();
+            let gates_block =
+                mcp_studio_core::profile::build_workspace_gates_instruction_block(&ws_gates);
+            instructions = format!("{instructions}\n\n{gates_block}");
             let audit_due = mcp_studio_core::profile::is_audit_due(
                 project_profile.as_ref(),
                 changes_since_audit,

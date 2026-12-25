@@ -6638,3 +6638,81 @@ fn header_str_for_log_handles_absent_utf8_and_non_utf8() {
         "<non-utf8>"
     );
 }
+
+#[tokio::test]
+async fn t_44_8_initialize_instructions_include_workspace_gates_summary() {
+    let dir = std::env::temp_dir().join(format!(
+        "mcp_studio_t44_8_init_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(dir.join(".knowledges")).unwrap();
+    let mut prof = mcp_studio_core::profile::ProjectProfile::default();
+    prof.apply_gates(mcp_studio_core::profile::WorkspaceGates {
+        srp_gate: mcp_studio_core::srp::SrpGateMode::Strict,
+        commit_parity_gate: false,
+        commit_comment_required: true,
+        lsp_diagnostic_gate: true,
+        verification_gate: true,
+        auto_git_commit: true,
+    });
+    crate::knowledges::write_project_profile_in(&dir, ".knowledges", &prof, 100).unwrap();
+
+    let (state, token) = bearer_state(&["tools:read"]);
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        mcp_studio_storage::workspaces::update(
+            conn.conn(),
+            auth::default_workspace(),
+            &mcp_studio_storage::workspaces::WorkspacePatch {
+                project_dir: Some(dir.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+            100,
+        )
+        .unwrap();
+    }
+    let app = mcp_router(state.max_body).with_state(state);
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .header("host", HOST)
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::from(
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {
+                            "protocolVersion": mcp::PROTOCOL_VERSION,
+                            "capabilities": {},
+                            "clientInfo": { "name": "test-client", "version": "1.0" }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    let instr = body["result"]["instructions"].as_str().unwrap_or("");
+    assert!(instr.contains("Workspace Quality Gates"), "{instr}");
+    assert!(instr.contains("srp_gate=strict"), "{instr}");
+    assert!(instr.contains("commit_parity_gate=off"), "{instr}");
+    assert!(instr.contains("auto_git_commit=on"), "{instr}");
+    assert!(
+        instr.contains("WARNING: disabled quality gates: commit_parity_gate"),
+        "{instr}"
+    );
+    assert!(instr.contains("syntax_preflight"), "{instr}");
+
+    mcp_studio_core::remove_temp_dir(&dir);
+}

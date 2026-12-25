@@ -414,19 +414,20 @@ pub(super) fn load_effective_srp_config(
     }
 }
 
-/// Resolve the opt-in `auto_git_commit` setting from `<knowledge_dir>/project-profile.md` (`T-44.7`).
+/// Resolve the unified workspace quality gates from `<knowledge_dir>/project-profile.md` (`T-44.8`).
 ///
-/// Missing profile files default to `false` (opt-in); corrupt profiles fail closed with `profile_error`.
-pub(super) fn load_effective_auto_git_commit(
+/// Missing profile files fall back to [`mcp_studio_core::profile::WorkspaceGates::default()`]
+/// (all quality gates ON, `auto_git_commit` OFF); corrupt profiles fail closed with `profile_error`.
+pub(super) fn load_effective_workspace_gates(
     proj_dir: Option<&std::path::Path>,
     knowledge_dir: &str,
-) -> Result<bool, ToolFailure> {
+) -> Result<mcp_studio_core::profile::WorkspaceGates, ToolFailure> {
     let Some(dir) = proj_dir else {
-        return Ok(false);
+        return Ok(mcp_studio_core::profile::WorkspaceGates::default());
     };
     match crate::knowledges::read_project_profile_in(dir, knowledge_dir) {
-        Ok(Some(profile)) => Ok(profile.auto_git_commit),
-        Ok(None) => Ok(false),
+        Ok(Some(profile)) => Ok(profile.effective_gates()),
+        Ok(None) => Ok(mcp_studio_core::profile::WorkspaceGates::default()),
         Err(e) => Err(ToolFailure::new(
             "profile_error",
             format!("failed to read project profile: {e}"),

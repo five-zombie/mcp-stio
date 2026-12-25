@@ -74,21 +74,45 @@
                 </select>
                 <span id="ws-tool-list-mode-summary" class="muted xs">Grouped mode exposes domain group facades plus batch.exec and tools.schema (and group.upstream when upstreams are active), covering 100% of built-in tools.</span>
               </label>
-              <label class="field">
-                <span>SRP Enforcement Gate (<code>workspace.gates.srp_gate</code>)</span>
-                <select name="srp_gate_mode" id="ws-srp-gate-mode">
-                  <option value="balanced">Balanced (Default — enforce high-precision, warn heuristics)</option>
-                  <option value="strict">Strict (Enforce flag params &amp; blast radius; lead-approved waivers)</option>
-                  <option value="warn">Warn (Non-blocking advisories &amp; metrics only)</option>
-                  <option value="off">Off (Disabled)</option>
-                </select>
-                <span id="ws-srp-gate-summary" class="muted xs">Operator-only setting persisted to project-profile.md and synced via mcp-studio.workspace.json (agents cannot disable SRP gates via MCP).</span>
-              </label>
-              <div id="ws-srp-gate-warn" class="modal-warn-box" hidden></div>
-              <label class="check-field">
-                <input name="auto_git_commit" id="ws-auto-git-commit" type="checkbox">
-                <span>Opt-in Auto <code>git commit</code> (<code>workspace.gates.auto_git_commit</code> — path-scoped <code>git add -- &lt;paths&gt;</code> using validated worker <code>comment</code>; never <code>git add -A</code> or <code>git push</code>)</span>
-              </label>
+              <div class="probe-box">
+                <div class="probe-head">
+                  <strong class="xs">Workspace Quality Gates (<code>workspace.gates</code>)</strong>
+                  <span class="muted xs">Operator-only (CSRF Control Plane &amp; <code>mcp-studio.workspace.json</code>; agents cannot disable via MCP)</span>
+                </div>
+                <label class="field">
+                  <span>SRP Enforcement Gate (<code>gates.srp_gate</code>)</span>
+                  <select name="srp_gate_mode" id="ws-srp-gate-mode">
+                    <option value="balanced">Balanced (Default — enforce high-precision, warn heuristics)</option>
+                    <option value="strict">Strict (Enforce flag params &amp; blast radius; lead-approved waivers)</option>
+                    <option value="warn">Warn (Non-blocking advisories &amp; metrics only)</option>
+                    <option value="off">Off (Disabled)</option>
+                  </select>
+                </label>
+                <div class="checkbox-grid">
+                  <label class="check-field">
+                    <input name="commit_parity_gate" id="ws-gate-commit-parity" type="checkbox" checked>
+                    <span>Commit Parity Gate (<code>gates.commit_parity_gate</code> — default ON)</span>
+                  </label>
+                  <label class="check-field">
+                    <input name="commit_comment_required" id="ws-gate-commit-comment" type="checkbox" checked>
+                    <span>Mandatory Commit Comment (<code>gates.commit_comment_required</code> — default ON)</span>
+                  </label>
+                  <label class="check-field">
+                    <input name="lsp_diagnostic_gate" id="ws-gate-lsp-diag" type="checkbox" checked>
+                    <span>LSP Diagnostic Gate (<code>gates.lsp_diagnostic_gate</code> — default ON)</span>
+                  </label>
+                  <label class="check-field">
+                    <input name="verification_gate" id="ws-gate-verification" type="checkbox" checked>
+                    <span>Ticket Done Verification Gate (<code>gates.verification_gate</code> — default ON)</span>
+                  </label>
+                  <label class="check-field">
+                    <input name="auto_git_commit" id="ws-auto-git-commit" type="checkbox">
+                    <span>Opt-in Auto <code>git commit</code> (<code>gates.auto_git_commit</code> — default OFF; path-scoped <code>git add -- &lt;paths&gt;</code>, never <code>git add -A</code> or <code>git push</code>)</span>
+                  </label>
+                </div>
+                <div id="ws-srp-gate-warn" class="modal-warn-box" hidden></div>
+                <p class="muted xs">Hard-locked security &amp; integrity invariants (cannot be disabled): Auth/Scope/Delegation (<code>D44</code>, <code>knowledge.write</code>, <code>ticket.create</code>), Workspace Isolation (<code>D21</code>), Path/Symlink Guard, <code>QuiesceGate</code>, <code>publish_atomic</code>, <code>syntax_preflight</code>, and Secret Redaction.</p>
+              </div>
               <label class="field">
                 <span>Knowledge Directory (default <code>.knowledges</code>, dot-prefixed recommended)</span>
                 <input name="knowledge_dir" placeholder=".knowledges" autocomplete="off" spellcheck="false">

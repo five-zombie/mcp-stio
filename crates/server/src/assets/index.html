@@ -261,6 +261,7 @@
           <span class="muted xs">/</span>
           <span id="ws-crumb-name" class="xs"></span>
           <div class="breadcrumb-right">
+            <span id="ws-gates-off-badge" class="badge badge-amber" hidden>Gates OFF</span>
             <span id="ws-shared-badge" class="badge badge-amber" hidden>Shared dir</span>
             <a id="ws-open-new-tab" class="btn btn-ghost btn-sm" target="_blank" rel="noopener">
               <span class="ico" data-icon="external"></span>
@@ -305,6 +306,8 @@
             </button>
           </div>
         </header>
+
+        <div id="ws-gates-disabled-banner" class="modal-warn-box" role="status" hidden></div>
 
         <div class="tabs" role="tablist">
           <button type="button" class="tab is-active" data-tab="listener"><span class="ico" data-icon="sliders"></span><span>Listener &amp; Path</span></button>

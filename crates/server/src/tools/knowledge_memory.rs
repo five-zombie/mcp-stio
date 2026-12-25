@@ -77,6 +77,25 @@ impl ToolRuntime {
                     .get("path")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| ToolFailure::new("invalid_params", "path is required"))?;
+                let (norm_check, _) = crate::knowledges::resolve_knowledge_path_in(
+                    &proj_dir,
+                    &knowledge_dir,
+                    path,
+                    false,
+                )
+                .map_err(|e| ToolFailure::new("knowledge_error", e))?;
+                let protected_profile = format!(
+                    "{knowledge_dir}/{}",
+                    mcp_studio_core::profile::PROJECT_PROFILE_REL_PATH
+                );
+                if norm_check == protected_profile {
+                    return Err(ToolFailure::new(
+                        "scope_denied",
+                        format!(
+                            "{protected_profile} cannot be overwritten via knowledge.write; use profile.set_project for profile fields (operator-only workspace.gates can only be changed in the Dashboard Control Plane)"
+                        ),
+                    ));
+                }
                 let content = args
                     .get("content")
                     .and_then(|v| v.as_str())

@@ -32,6 +32,28 @@ function renderWorkspaceHero(item) {
   }
   $("ws-shared-badge").hidden = !item.shared_project_dir_warning;
 
+  const disabledGates = Array.isArray(item.disabled_primary_gates)
+    ? item.disabled_primary_gates
+    : collectDisabledPrimaryGates(item.gates || {});
+  const gatesOffBadge = $("ws-gates-off-badge");
+  if (gatesOffBadge) {
+    gatesOffBadge.hidden = disabledGates.length === 0;
+    gatesOffBadge.textContent = disabledGates.length > 0
+      ? `Gates OFF (${disabledGates.length})`
+      : "Gates OFF";
+  }
+  const gatesBanner = $("ws-gates-disabled-banner");
+  if (gatesBanner) {
+    if (disabledGates.length > 0) {
+      gatesBanner.hidden = false;
+      gatesBanner.textContent =
+        `Warning: primary quality gate(s) currently OFF for this workspace: ${disabledGates.join(", ")}. Re-enable in Listener & Path Settings -> Workspace Quality Gates when done.`;
+    } else {
+      gatesBanner.hidden = true;
+      gatesBanner.textContent = "";
+    }
+  }
+
   const pubUrl = item.tunnel && item.tunnel.public_url;
   $("ws-detail-pub-wrap").hidden = !pubUrl;
   $("ws-detail-pub").textContent = pubUrl || "";
@@ -632,17 +654,48 @@ function updateToolListModeSummary(mode, counts) {
   }
 }
 
+function collectDisabledPrimaryGates(gates) {
+  const g = gates || {};
+  const disabled = [];
+  if (String(g.srp_gate || "balanced").toLowerCase() === "off") disabled.push("srp_gate");
+  if (g.commit_parity_gate === false) disabled.push("commit_parity_gate");
+  if (g.commit_comment_required === false) disabled.push("commit_comment_required");
+  if (g.lsp_diagnostic_gate === false) disabled.push("lsp_diagnostic_gate");
+  if (g.verification_gate === false) disabled.push("verification_gate");
+  return disabled;
+}
+
+function readGatesFromForm(f) {
+  if (!f) return {};
+  return {
+    srp_gate: f.srp_gate_mode ? f.srp_gate_mode.value : "balanced",
+    commit_parity_gate: f.commit_parity_gate ? Boolean(f.commit_parity_gate.checked) : true,
+    commit_comment_required: f.commit_comment_required ? Boolean(f.commit_comment_required.checked) : true,
+    lsp_diagnostic_gate: f.lsp_diagnostic_gate ? Boolean(f.lsp_diagnostic_gate.checked) : true,
+    verification_gate: f.verification_gate ? Boolean(f.verification_gate.checked) : true,
+    auto_git_commit: f.auto_git_commit ? Boolean(f.auto_git_commit.checked) : false,
+  };
+}
+
 function updateSrpGateSummary(mode, profileWarning) {
   const warnBox = $("ws-srp-gate-warn");
   if (!warnBox) return;
-  const normalized = String(mode || "balanced").toLowerCase();
+  const f = $("ws-edit-form");
+  const gates = readGatesFromForm(f);
+  if (mode) gates.srp_gate = mode;
+  const disabled = collectDisabledPrimaryGates(gates);
+  const parts = [];
   if (profileWarning) {
+    parts.push(`Project profile warning: ${profileWarning}`);
+  }
+  if (disabled.length > 0) {
+    parts.push(
+      `Primary quality gate(s) OFF: ${disabled.join(", ")}. Hard-locked security & integrity invariants remain active.`
+    );
+  }
+  if (parts.length > 0) {
     warnBox.hidden = false;
-    warnBox.textContent = `Project profile warning: ${profileWarning}`;
-  } else if (normalized === "off") {
-    warnBox.hidden = false;
-    warnBox.textContent =
-      "SRP Enforcement Gate is OFF for this workspace. Grab-bag files, AST duplicate detection, god-function ratchets, and reuse candidates are disabled until re-enabled.";
+    warnBox.textContent = parts.join(" | ");
   } else {
     warnBox.hidden = true;
     warnBox.textContent = "";
@@ -661,19 +714,32 @@ function fillGeneralForm(d) {
     f.tool_list_mode.value = d.tool_list_mode === "flat" ? "flat" : "grouped";
     updateToolListModeSummary(f.tool_list_mode.value, d.tool_list_counts);
   }
+  const gates = d.gates || {};
   if (f.srp_gate_mode) {
-    const srpMode = (d.gates && d.gates.srp_gate) || d.srp_gate_mode || "balanced";
+    const srpMode = gates.srp_gate || d.srp_gate_mode || "balanced";
     f.srp_gate_mode.value = ["off", "warn", "balanced", "strict"].includes(srpMode)
       ? srpMode
       : "balanced";
-    updateSrpGateSummary(f.srp_gate_mode.value, d.srp_gate_warning || "");
+  }
+  if (f.commit_parity_gate) {
+    f.commit_parity_gate.checked = gates.commit_parity_gate !== false;
+  }
+  if (f.commit_comment_required) {
+    f.commit_comment_required.checked = gates.commit_comment_required !== false;
+  }
+  if (f.lsp_diagnostic_gate) {
+    f.lsp_diagnostic_gate.checked = gates.lsp_diagnostic_gate !== false;
+  }
+  if (f.verification_gate) {
+    f.verification_gate.checked = gates.verification_gate !== false;
   }
   if (f.auto_git_commit) {
-    const autoGit = d.gates && typeof d.gates.auto_git_commit === "boolean"
-      ? d.gates.auto_git_commit
+    const autoGit = typeof gates.auto_git_commit === "boolean"
+      ? gates.auto_git_commit
       : Boolean(d.auto_git_commit);
     f.auto_git_commit.checked = autoGit;
   }
+  updateSrpGateSummary(f.srp_gate_mode ? f.srp_gate_mode.value : "balanced", d.srp_gate_warning || "");
   if (f.knowledge_dir) {
     f.knowledge_dir.value = d.knowledge_dir || ".knowledges";
     updateKnowledgeDirInlineWarning(f.knowledge_dir.value);

@@ -12541,3 +12541,453 @@ async fn t_44_7_opt_in_auto_git_commit_path_scoped_conflicts_non_git_and_hook_fa
     mcp_studio_core::remove_temp_dir(&proj);
     mcp_studio_core::remove_temp_dir(&non_git_proj);
 }
+
+#[tokio::test]
+async fn t_44_8_workspace_gates_runtime_enforcement_mcp_denial_and_visibility() {
+    let rt = runtime();
+    rt.start_queue();
+
+    // 1. No MCP tool exists to mutate workspace gates.
+    assert!(
+        !TOOLS
+            .iter()
+            .any(|t| t.name.contains("gate") || t.name.contains("workspace.set")),
+        "no MCP tool may expose workspace gate mutation"
+    );
+
+    let proj_a = std::env::temp_dir().join(format!(
+        "mcp_studio_t44_8_a_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let proj_b = std::env::temp_dir().join(format!(
+        "mcp_studio_t44_8_b_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    for proj in [&proj_a, &proj_b] {
+        std::fs::create_dir_all(proj.join(".knowledges")).unwrap();
+        std::fs::create_dir_all(proj.join("src")).unwrap();
+        std::fs::write(proj.join(".knowledges/plan.md"), "# T44.8 Plan\n").unwrap();
+        std::fs::write(
+            proj.join("src/lib.rs"),
+            "pub fn keep() -> i32 { 1 }\npub fn removable() -> i32 { 2 }\n",
+        )
+        .unwrap();
+    }
+
+    // Workspace A: disable all toggleable quality gates via operator-written project-profile.md.
+    let mut prof_a = mcp_studio_core::profile::ProjectProfile::default();
+    prof_a.apply_gates(mcp_studio_core::profile::WorkspaceGates {
+        srp_gate: mcp_studio_core::srp::SrpGateMode::Off,
+        commit_parity_gate: false,
+        commit_comment_required: false,
+        lsp_diagnostic_gate: false,
+        verification_gate: false,
+        auto_git_commit: false,
+    });
+    crate::knowledges::write_project_profile_in(&proj_a, ".knowledges", &prof_a, 100).unwrap();
+    // Workspace B: default gates (all ON).
+    seed_test_project_profile(&proj_b);
+
+    let create_ws = |slug: &str, title: &str, proj: &std::path::Path| -> String {
+        let db = mcp_studio_core::lock(&rt.db);
+        let ws = mcp_studio_storage::workspaces::create(
+            db.conn(),
+            &mcp_studio_storage::workspaces::NewWorkspace {
+                slug: slug.to_string(),
+                title: title.to_string(),
+                description: String::new(),
+                project_dir: proj.to_string_lossy().into_owned(),
+                host: "127.0.0.1".into(),
+                preferred_port: None,
+                mcp_name: slug.to_string(),
+                mcp_version: "0.1.0".into(),
+                mcp_instructions: String::new(),
+                auth_mode: "none".into(),
+                auto_start: false,
+                symbol_source: "treesitter".into(),
+                ignored_paths_json: "[]".into(),
+            },
+            100,
+        )
+        .unwrap();
+        mcp_studio_storage::profile::set_workspace_profiling_skipped(db.conn(), &ws.id, true, 100)
+            .unwrap();
+        mcp_studio_storage::profile::set_user_profile_skipped(db.conn(), true, 100).unwrap();
+        // Register a required verification command on both workspaces.
+        mcp_studio_storage::commands::create(
+            db.conn(),
+            &ws.id,
+            &mcp_studio_storage::commands::NewWorkspaceCommand {
+                alias: "verify".into(),
+                command: "echo ok".into(),
+                cwd_rel: String::new(),
+                mode: "oneshot".into(),
+                auto_start: false,
+                enabled: true,
+                timeout_ms: None,
+                description: String::new(),
+                require_for_ticket_done: true,
+            },
+            100,
+        )
+        .unwrap();
+        ws.id
+    };
+
+    let ws_a = create_ws(
+        &format!("ws-t44-8-a-{}", std::process::id()),
+        "T44.8 Gates Off",
+        &proj_a,
+    );
+    let ws_b = create_ws(
+        &format!("ws-t44-8-b-{}", std::process::id()),
+        "T44.8 Gates On",
+        &proj_b,
+    );
+    let sid_a = delegate_test_ticket_session(&rt, &ws_a);
+    let sid_b = delegate_test_ticket_session(&rt, &ws_b);
+    {
+        let db = mcp_studio_core::lock(&rt.db);
+        mcp_studio_storage::mcp_sessions::set_knowledge_write_delegate(
+            db.conn(),
+            &ws_b,
+            &sid_b,
+            true,
+            "user",
+            Some("1"),
+            200,
+        )
+        .unwrap();
+    }
+
+    // 2. `knowledge.write` cannot overwrite `.knowledges/project-profile.md` to disable gates.
+    let tamper_err = rt
+        .call_in_workspace_with_session(
+            &ws_b,
+            "worker",
+            Some(&sid_b),
+            &json!({
+                "name": "knowledge.write",
+                "arguments": {
+                    "path": ".knowledges/project-profile.md",
+                    "content": "---\ncommit_parity_gate: false\nsrp_gate_mode: \"off\"\n---\n"
+                }
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(tamper_err.code, "scope_denied");
+
+    // 3. `profile.set_project` preserves operator-configured gates (cannot disable them).
+    let set_prof = rt
+        .call_in_workspace_with_session(
+            &ws_b,
+            "worker",
+            Some(&sid_b),
+            &json!({
+                "name": "profile.set_project",
+                "arguments": {
+                    "user_confirmed": true,
+                    "confidence_score": 90,
+                    "vision": "Updated vision only",
+                    "commit_parity_gate": false,
+                    "srp_gate_mode": "off"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(set_prof["saved"], true);
+    let prof_b_after = crate::knowledges::read_project_profile_in(&proj_b, ".knowledges")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        prof_b_after.effective_gates(),
+        mcp_studio_core::profile::WorkspaceGates::default()
+    );
+
+    // 4. `workflow.status` reports live workspace_gates status for both workspaces.
+    let wf_a = rt
+        .call_in_workspace_with_session(
+            &ws_a,
+            "worker",
+            Some(&sid_a),
+            &json!({ "name": "workflow.status", "arguments": {} }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wf_a["workspace_gates"]["srp_gate"], "off");
+    assert_eq!(wf_a["workspace_gates"]["commit_parity_gate"], false);
+    assert_eq!(wf_a["workspace_gates"]["commit_comment_required"], false);
+    assert_eq!(wf_a["workspace_gates"]["verification_gate"], false);
+    assert_eq!(
+        wf_a["workspace_gates"]["disabled_primary_gates"]
+            .as_array()
+            .unwrap()
+            .len(),
+        5
+    );
+    assert!(
+        wf_a["workspace_gates"]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("WARNING")
+    );
+
+    let wf_b = rt
+        .call_in_workspace_with_session(
+            &ws_b,
+            "worker",
+            Some(&sid_b),
+            &json!({ "name": "workflow.status", "arguments": {} }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wf_b["workspace_gates"]["commit_parity_gate"], true);
+    assert_eq!(wf_b["workspace_gates"]["disabled_primary_gates"], json!([]));
+
+    // 5. Workspace A (gates OFF): `buffer.commit` succeeds without `comment` and when dropping `pub fn removable`,
+    //    AND `ticket.update(done)` succeeds with `verification_gate = false`,
+    //    YET hard-locked `syntax_preflight` STILL rejects invalid Rust syntax!
+    let tid_a = rt
+        .call_in_workspace_with_session(
+            &ws_a,
+            "worker",
+            Some(&sid_a),
+            &json!({
+                "name": "ticket.create",
+                "arguments": {
+                    "title": "Drop removable function when workspace A gates are off",
+                    "knowledge_refs": [".knowledges/plan.md"],
+                    "files": [{ "op": "update", "path": "src/lib.rs" }]
+                }
+            }),
+        )
+        .await
+        .unwrap()["ticket_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    rt.call_in_workspace_with_session(
+        &ws_a,
+        "worker",
+        Some(&sid_a),
+        &json!({ "name": "ticket.claim", "arguments": { "ticket_id": tid_a } }),
+    )
+    .await
+    .unwrap();
+    rt.call_in_workspace_with_session(
+        &ws_a,
+        "worker",
+        Some(&sid_a),
+        &json!({ "name": "ticket.update", "arguments": { "ticket_id": tid_a, "state": "in_progress" } }),
+    )
+    .await
+    .unwrap();
+    rt.call_in_workspace_with_session(
+        &ws_a,
+        "worker",
+        Some(&sid_a),
+        &json!({ "name": "buffer.open", "arguments": { "ticket_id": tid_a, "path": "src/lib.rs" } }),
+    )
+    .await
+    .unwrap();
+    // Hard-locked syntax_preflight must still reject broken syntax even when all toggleable gates are OFF.
+    rt.call_in_workspace_with_session(
+        &ws_a,
+        "worker",
+        Some(&sid_a),
+        &json!({
+            "name": "buffer.patch",
+            "arguments": {
+                "ticket_id": tid_a,
+                "path": "src/lib.rs",
+                "mode": "replace",
+                "replacement": "pub fn broken( { }\n"
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let syn_err = rt
+        .call_in_workspace_with_session(
+            &ws_a,
+            "worker",
+            Some(&sid_a),
+            &json!({ "name": "buffer.commit", "arguments": { "ticket_id": tid_a } }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(syn_err.code, "commit_failed");
+
+    // Valid Rust removing `pub fn removable` without comment succeeds on Workspace A.
+    rt.call_in_workspace_with_session(
+        &ws_a,
+        "worker",
+        Some(&sid_a),
+        &json!({
+            "name": "buffer.patch",
+            "arguments": {
+                "ticket_id": tid_a,
+                "path": "src/lib.rs",
+                "mode": "replace",
+                "replacement": "pub fn keep() -> i32 { 1 }\n"
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let commit_a = rt
+        .call_in_workspace_with_session(
+            &ws_a,
+            "worker",
+            Some(&sid_a),
+            &json!({ "name": "buffer.commit", "arguments": { "ticket_id": tid_a } }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(commit_a["committed"], true);
+    rt.call_in_workspace_with_session(
+        &ws_a,
+        "worker",
+        Some(&sid_a),
+        &json!({ "name": "ticket.update", "arguments": { "ticket_id": tid_a, "state": "review" } }),
+    )
+    .await
+    .unwrap();
+    let done_a = rt
+        .call_in_workspace_with_session(
+            &ws_a,
+            "worker",
+            Some(&sid_a),
+            &json!({ "name": "ticket.update", "arguments": { "ticket_id": tid_a, "state": "done" } }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(done_a["state"], "done");
+
+    // 6. Workspace B (gates ON): missing comment rejected, parity removal rejected, verification gate enforced!
+    let tid_b = rt
+        .call_in_workspace_with_session(
+            &ws_b,
+            "worker",
+            Some(&sid_b),
+            &json!({
+                "name": "ticket.create",
+                "arguments": {
+                    "title": "Verify workspace B keeps all gates active",
+                    "knowledge_refs": [".knowledges/plan.md"],
+                    "files": [{ "op": "update", "path": "src/lib.rs" }]
+                }
+            }),
+        )
+        .await
+        .unwrap()["ticket_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    rt.call_in_workspace_with_session(
+        &ws_b,
+        "worker",
+        Some(&sid_b),
+        &json!({ "name": "ticket.claim", "arguments": { "ticket_id": tid_b } }),
+    )
+    .await
+    .unwrap();
+    rt.call_in_workspace_with_session(
+        &ws_b,
+        "worker",
+        Some(&sid_b),
+        &json!({ "name": "ticket.update", "arguments": { "ticket_id": tid_b, "state": "in_progress" } }),
+    )
+    .await
+    .unwrap();
+    rt.call_in_workspace_with_session(
+        &ws_b,
+        "worker",
+        Some(&sid_b),
+        &json!({ "name": "buffer.open", "arguments": { "ticket_id": tid_b, "path": "src/lib.rs" } }),
+    )
+    .await
+    .unwrap();
+    rt.call_in_workspace_with_session(
+        &ws_b,
+        "worker",
+        Some(&sid_b),
+        &json!({
+            "name": "buffer.patch",
+            "arguments": {
+                "ticket_id": tid_b,
+                "path": "src/lib.rs",
+                "mode": "replace",
+                "replacement": "pub fn keep() -> i32 { 1 }\n"
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let no_comment_b = rt
+        .call_in_workspace_with_session(
+            &ws_b,
+            "worker",
+            Some(&sid_b),
+            &json!({ "name": "buffer.commit", "arguments": { "ticket_id": tid_b } }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(no_comment_b.code, "invalid_params");
+    let parity_err_b = rt
+        .call_in_workspace_with_session(
+            &ws_b,
+            "worker",
+            Some(&sid_b),
+            &json!({
+                "name": "buffer.commit",
+                "arguments": {
+                    "ticket_id": tid_b,
+                    "comment": "Attempt removing public removable export while parity gate active"
+                }
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(parity_err_b.code, "commit_parity_rejected");
+
+    rt.call_in_workspace_with_session(
+        &ws_b,
+        "worker",
+        Some(&sid_b),
+        &json!({ "name": "buffer.discard", "arguments": { "ticket_id": tid_b } }),
+    )
+    .await
+    .unwrap();
+    rt.call_in_workspace_with_session(
+        &ws_b,
+        "worker",
+        Some(&sid_b),
+        &json!({ "name": "ticket.update", "arguments": { "ticket_id": tid_b, "state": "review" } }),
+    )
+    .await
+    .unwrap();
+    let verify_err_b = rt
+        .call_in_workspace_with_session(
+            &ws_b,
+            "worker",
+            Some(&sid_b),
+            &json!({ "name": "ticket.update", "arguments": { "ticket_id": tid_b, "state": "done" } }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(verify_err_b.code, "verification_gate_failed");
+
+    mcp_studio_core::remove_temp_dir(&proj_a);
+    mcp_studio_core::remove_temp_dir(&proj_b);
+}

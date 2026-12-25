@@ -975,6 +975,16 @@ function bind() {
   $("ws-srp-gate-mode")?.addEventListener("change", (e) => {
     updateSrpGateSummary(e.target.value, "");
   });
+  for (const gateId of [
+    "ws-gate-commit-parity",
+    "ws-gate-commit-comment",
+    "ws-gate-lsp-diag",
+    "ws-gate-verification",
+  ]) {
+    $(gateId)?.addEventListener("change", () => {
+      updateSrpGateSummary($("ws-srp-gate-mode")?.value || "balanced", "");
+    });
+  }
 
   // Workspace Listener & Path Edit
   $("ws-edit-form").addEventListener("submit", async (e) => {
@@ -994,6 +1004,12 @@ function bind() {
     const autoGitCommit = f.auto_git_commit ? Boolean(f.auto_git_commit.checked) : undefined;
     const gatesPatch = {};
     if (srpMode) gatesPatch.srp_gate = srpMode;
+    if (f.commit_parity_gate) gatesPatch.commit_parity_gate = Boolean(f.commit_parity_gate.checked);
+    if (f.commit_comment_required) {
+      gatesPatch.commit_comment_required = Boolean(f.commit_comment_required.checked);
+    }
+    if (f.lsp_diagnostic_gate) gatesPatch.lsp_diagnostic_gate = Boolean(f.lsp_diagnostic_gate.checked);
+    if (f.verification_gate) gatesPatch.verification_gate = Boolean(f.verification_gate.checked);
     if (typeof autoGitCommit === "boolean") gatesPatch.auto_git_commit = autoGitCommit;
     const body = {
       title,

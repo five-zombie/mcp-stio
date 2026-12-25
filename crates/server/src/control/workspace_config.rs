@@ -543,8 +543,13 @@ fn build_workspace_entries(state: &SharedState) -> Result<Vec<Value>, ApiError> 
         let live_port = state.control.supervisor.actual_port(&w.id);
         let shared_dir = !w.project_dir.trim().is_empty()
             && dir_counts.get(w.project_dir.trim()).copied().unwrap_or(0) > 1;
+        let (ws_gates, _) =
+            crate::workspaces_api::read_workspace_gates(&w.project_dir, &w.knowledge_dir);
+        let disabled_gates = ws_gates.disabled_primary_gates();
         let mut item = workspace_json(w);
         if let Some(obj) = item.as_object_mut() {
+            obj.insert("gates".into(), json!(ws_gates));
+            obj.insert("disabled_primary_gates".into(), json!(disabled_gates));
             obj.insert(
                 "runtime".into(),
                 json!({

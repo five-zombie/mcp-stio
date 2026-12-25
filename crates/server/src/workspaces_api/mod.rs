@@ -160,21 +160,21 @@ pub(super) fn runtime_json(rt: Option<&WorkspaceRuntime>) -> Value {
     }
 }
 
-/// Read the effective workspace `srp_gate_mode` and `auto_git_commit` from
-/// `<knowledge_dir>/project-profile.md` in a single read (`T-43.7`, `T-44.7`, zero DB migration).
+/// Read the unified workspace quality gates from `<knowledge_dir>/project-profile.md`
+/// in a single read (`T-43.7`, `T-44.7`, `T-44.8`, zero DB migration).
 /// Returns defaults with `Some(warning)` on corrupt profiles so Settings remain inspectable.
-pub fn read_workspace_gate_snapshot(
+pub fn read_workspace_gates(
     project_dir: &str,
     knowledge_dir: &str,
-) -> (mcp_studio_core::srp::SrpGateMode, bool, Option<String>) {
+) -> (mcp_studio_core::profile::WorkspaceGates, Option<String>) {
     let trimmed = project_dir.trim();
     if trimmed.is_empty() {
-        return (mcp_studio_core::srp::SrpGateMode::Balanced, false, None);
+        return (mcp_studio_core::profile::WorkspaceGates::default(), None);
     }
     match crate::knowledges::read_project_profile_in(std::path::Path::new(trimmed), knowledge_dir) {
-        Ok(Some(profile)) => (profile.srp_gate_mode, profile.auto_git_commit, None),
-        Ok(None) => (mcp_studio_core::srp::SrpGateMode::Balanced, false, None),
-        Err(e) => (mcp_studio_core::srp::SrpGateMode::Balanced, false, Some(e)),
+        Ok(Some(profile)) => (profile.effective_gates(), None),
+        Ok(None) => (mcp_studio_core::profile::WorkspaceGates::default(), None),
+        Err(e) => (mcp_studio_core::profile::WorkspaceGates::default(), Some(e)),
     }
 }
 
@@ -185,20 +185,25 @@ pub fn read_workspace_srp_gate_mode(
     project_dir: &str,
     knowledge_dir: &str,
 ) -> (mcp_studio_core::srp::SrpGateMode, Option<String>) {
-    let (mode, _, warn) = read_workspace_gate_snapshot(project_dir, knowledge_dir);
-    (mode, warn)
+    let (gates, warn) = read_workspace_gates(project_dir, knowledge_dir);
+    (gates.srp_gate, warn)
 }
 
-/// Persist validated `srp_gate_mode` / `auto_git_commit` updates to `<knowledge_dir>/project-profile.md`
-/// atomically in one read-modify-write, returning `(prev_srp_mode, prev_auto_git_commit)` for
-/// `workspace.gates_updated` auditing (`T-43.7`, `T-44.7`).
-pub(super) fn persist_workspace_gate_updates(
+/// Persist validated [`mcp_studio_core::profile::WorkspaceGates`] updates to
+/// `<knowledge_dir>/project-profile.md` atomically in one read-modify-write, returning
+/// `(prev_gates, next_gates)` for `workspace.gates_updated` auditing (`T-43.7`, `T-44.7`, `T-44.8`).
+pub(super) fn persist_workspace_gates(
     project_dir: &str,
     knowledge_dir: &str,
-    next_srp_mode: Option<mcp_studio_core::srp::SrpGateMode>,
-    next_auto_git_commit: Option<bool>,
+    apply_fn: impl FnOnce(&mut mcp_studio_core::profile::WorkspaceGates),
     now: i64,
-) -> Result<(mcp_studio_core::srp::SrpGateMode, bool), ApiError> {
+) -> Result<
+    (
+        mcp_studio_core::profile::WorkspaceGates,
+        mcp_studio_core::profile::WorkspaceGates,
+    ),
+    ApiError,
+> {
     let trimmed = project_dir.trim();
     if trimmed.is_empty() {
         return Err(ApiError::new(
@@ -211,16 +216,13 @@ pub(super) fn persist_workspace_gate_updates(
     let mut profile = crate::knowledges::read_project_profile_in(dir, knowledge_dir)
         .map_err(|e| ApiError::owned(StatusCode::UNPROCESSABLE_ENTITY, "invalid_profile", e))?
         .unwrap_or_default();
-    let prev = (profile.srp_gate_mode, profile.auto_git_commit);
-    if let Some(m) = next_srp_mode {
-        profile.srp_gate_mode = m;
-    }
-    if let Some(auto_git) = next_auto_git_commit {
-        profile.auto_git_commit = auto_git;
-    }
+    let prev = profile.effective_gates();
+    let mut next = prev;
+    apply_fn(&mut next);
+    profile.apply_gates(next);
     crate::knowledges::write_project_profile_in(dir, knowledge_dir, &profile, now)
         .map_err(|e| ApiError::owned(StatusCode::UNPROCESSABLE_ENTITY, "invalid_profile", e))?;
-    Ok(prev)
+    Ok((prev, next))
 }
 
 pub(super) fn workspace_detail_json(
@@ -260,8 +262,8 @@ pub(super) fn workspace_detail_json(
                 | crate::raw_assets_api::RawAssetsDirError::Invalid(msg),
             ) => (true, false, Value::String(msg)),
         };
-    let (srp_gate_mode, auto_git_commit, srp_gate_warning) =
-        read_workspace_gate_snapshot(&ws.project_dir, &ws.knowledge_dir);
+    let (ws_gates, srp_gate_warning) = read_workspace_gates(&ws.project_dir, &ws.knowledge_dir);
+    let disabled_primary_gates = ws_gates.disabled_primary_gates();
     let status = rt.map(|r| r.status.as_str()).unwrap_or("stopped");
     let actual_port = rt.and_then(|r| r.actual_port);
     json!({
@@ -289,12 +291,11 @@ pub(super) fn workspace_detail_json(
         "knowledge_dir": ws.knowledge_dir,
         "knowledge_dir_warning": workspaces::knowledge_dir_warning(&ws.knowledge_dir),
         "tool_list_mode": ws.tool_list_mode,
-        "srp_gate_mode": srp_gate_mode.as_str(),
-        "auto_git_commit": auto_git_commit,
-        "gates": {
-            "srp_gate": srp_gate_mode.as_str(),
-            "auto_git_commit": auto_git_commit,
-        },
+        "srp_gate_mode": ws_gates.srp_gate.as_str(),
+        "auto_git_commit": ws_gates.auto_git_commit,
+        "gates": ws_gates,
+        "disabled_primary_gates": disabled_primary_gates,
+        "hard_locked_invariants": mcp_studio_core::profile::HARD_LOCKED_WORKSPACE_INVARIANTS,
         "srp_gate_warning": srp_gate_warning,
         "tool_list_counts": {
             "groups": crate::tools::groups::TOOL_GROUPS.len(),

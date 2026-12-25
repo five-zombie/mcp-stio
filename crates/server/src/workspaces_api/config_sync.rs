@@ -31,13 +31,8 @@ fn default_ws_config_obj() -> Value {
 }
 
 /// Unified declarative workspace gate toggles (`T-43.7` / `T-44.7` / `T-44.8`).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
-pub struct WorkspaceGatesConfig {
-    #[serde(default)]
-    pub srp_gate: mcp_studio_core::srp::SrpGateMode,
-    #[serde(default)]
-    pub auto_git_commit: bool,
-}
+/// Re-exports the strictly validated [`mcp_studio_core::profile::WorkspaceGates`] domain type.
+pub type WorkspaceGatesConfig = mcp_studio_core::profile::WorkspaceGates;
 
 /// Declarative, non-secret workspace configuration stored in `<project_dir>/mcp-studio.workspace.json`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -91,8 +86,7 @@ pub fn build_workspace_config_file(
     let ws = workspaces::get(conn, workspace_id)
         .map_err(|e| WorkspaceError::Db(e.to_string()))?
         .ok_or(WorkspaceError::NotFound)?;
-    let (srp_gate, auto_git_commit, _) =
-        super::read_workspace_gate_snapshot(&ws.project_dir, &ws.knowledge_dir);
+    let (gates, _) = super::read_workspace_gates(&ws.project_dir, &ws.knowledge_dir);
     let bundle = workspaces::export_portable_bundle(conn, workspace_id)?;
     Ok(WorkspaceConfigFile {
         format_version: WORKSPACE_CONFIG_FORMAT_VERSION,
@@ -105,10 +99,7 @@ pub fn build_workspace_config_file(
         require_plan_approval: bundle.require_plan_approval,
         knowledge_dir: bundle.knowledge_dir,
         tool_list_mode: bundle.tool_list_mode,
-        gates: WorkspaceGatesConfig {
-            srp_gate,
-            auto_git_commit,
-        },
+        gates,
         ignored_paths: bundle.ignored_paths,
         cors: bundle.cors,
         response_headers: bundle.response_headers,
@@ -456,49 +447,20 @@ pub fn apply_workspace_config_from_disk(
         })?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "workspace not found"))?;
 
-    let srp_changed = current.gates.srp_gate != incoming.gates.srp_gate;
-    let auto_git_changed = current.gates.auto_git_commit != incoming.gates.auto_git_commit;
-    if srp_changed || auto_git_changed {
-        let (prev_mode, prev_auto_git) = super::persist_workspace_gate_updates(
+    let gate_diffs = current.gates.diff_entries(&incoming.gates);
+    if !gate_diffs.is_empty() {
+        let (prev_gates, next_gates) = super::persist_workspace_gates(
             &updated.project_dir,
             &updated.knowledge_dir,
-            srp_changed.then_some(incoming.gates.srp_gate),
-            auto_git_changed.then_some(incoming.gates.auto_git_commit),
+            |g| *g = incoming.gates,
             now,
         )?;
-        if srp_changed {
+        for (field, before, after) in prev_gates.diff_entries(&next_gates) {
             let meta = json!({
                 "source": "config_sync",
-                "field": "srp_gate",
-                "before": prev_mode.as_str(),
-                "after": incoming.gates.srp_gate.as_str(),
-            })
-            .to_string();
-            mcp_studio_storage::tickets::audit(
-                conn,
-                "system",
-                None,
-                "workspace.gates_updated",
-                Some(&updated.id),
-                Some("workspace"),
-                Some(&updated.id),
-                &meta,
-                now,
-            )
-            .map_err(|_| {
-                ApiError::new(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "internal_error",
-                    "failed to audit workspace.gates_updated",
-                )
-            })?;
-        }
-        if auto_git_changed {
-            let meta = json!({
-                "source": "config_sync",
-                "field": "auto_git_commit",
-                "before": prev_auto_git,
-                "after": incoming.gates.auto_git_commit,
+                "field": field,
+                "before": before,
+                "after": after,
             })
             .to_string();
             mcp_studio_storage::tickets::audit(

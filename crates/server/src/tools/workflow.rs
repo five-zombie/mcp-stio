@@ -899,12 +899,29 @@ impl ToolRuntime {
             })),
         });
 
+        let ws_gates = project_profile
+            .as_ref()
+            .map(mcp_studio_core::profile::ProjectProfile::effective_gates)
+            .unwrap_or_default();
+        let workspace_gates_json = json!({
+            "srp_gate": ws_gates.srp_gate.as_str(),
+            "commit_parity_gate": ws_gates.commit_parity_gate,
+            "commit_comment_required": ws_gates.commit_comment_required,
+            "lsp_diagnostic_gate": ws_gates.lsp_diagnostic_gate,
+            "verification_gate": ws_gates.verification_gate,
+            "auto_git_commit": ws_gates.auto_git_commit,
+            "disabled_primary_gates": ws_gates.disabled_primary_gates(),
+            "hard_locked": mcp_studio_core::profile::HARD_LOCKED_WORKSPACE_INVARIANTS,
+            "summary": ws_gates.compact_summary(),
+        });
+
         Ok(json!({
             "workspace_id": workspace_id,
             "knowledge_dir": knowledge_dir,
             "current_stage": current_stage,
             "knl_view_detected": crate::knowledges::is_knl_view_installed(),
             "require_plan_approval": require_approval,
+            "workspace_gates": workspace_gates_json,
             "active_profile": active_profile_json,
             "effort_calibration": calibration_samples.as_ref().map(|samples| {
                 mcp_studio_core::probes::compute_effort_calibration(samples, &cap_policy)

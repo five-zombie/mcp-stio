@@ -10,7 +10,7 @@ use mcp_studio_core::tickets as domain;
 use mcp_studio_storage::tickets as repo;
 
 use super::super::{
-    ClaimPauseGuard, ToolRuntime, fail, load_effective_auto_git_commit, ticket_owned_by,
+    ClaimPauseGuard, ToolRuntime, fail, load_effective_workspace_gates, ticket_owned_by,
 };
 use super::parity_gate::{
     parse_commit_comment, parse_merge_comments, parse_parity_explanations, parse_split_mappings,
@@ -30,29 +30,9 @@ impl ToolRuntime {
             .and_then(|v| v.as_str())
             .ok_or_else(|| ToolFailure::new("ticket_required", "ticket_id is required"))?;
 
-        // Step [0]: Validate mandatory commit comment and optional parity inputs before touching disk.
-        let commit_comment = parse_commit_comment(args)?;
-        let parity_explanations = parse_parity_explanations(args)?;
-        let split_mappings = parse_split_mappings(args)?;
-
-        // Run janitor tick first so expired virtual sessions move to hold or `pending`.
-        self.run_janitor_tick(now)
-            .map_err(|e| ToolFailure::new("db_error", format!("janitor tick failed: {e}")))?;
-
-        let excluded_pending = self.collect_pending_tickets_json(workspace_id);
-
-        let (
-            ticket,
-            proj_dir,
-            ws_kdir,
-            symbol_source_mode,
-            ignored_paths,
-            strict_behavior_preserving_refactor,
-        ) = {
+        // Load workspace path & unified quality gates once outside disk commit / VE locks (`T-44.8`).
+        let (proj_dir, ws_kdir, symbol_source_mode, ignored_paths) = {
             let conn = mcp_studio_core::lock(&self.db);
-            let t = repo::get_ticket(conn.conn(), workspace_id, tid)
-                .map_err(fail)?
-                .ok_or_else(|| ToolFailure::new("not_found", "ticket not found"))?;
             let ws = mcp_studio_storage::workspaces::get(conn.conn(), workspace_id)
                 .map_err(|e| ToolFailure::new("db_error", e.to_string()))?
                 .ok_or_else(|| ToolFailure::new("not_found", "workspace not found"))?;
@@ -63,6 +43,40 @@ impl ToolRuntime {
                 ));
             }
             let ignored = self.parse_workspace_ignored_paths(&ws.ignored_paths_json)?;
+            (
+                PathBuf::from(&ws.project_dir),
+                crate::knowledges::effective_knowledge_dir(&ws.knowledge_dir).to_string(),
+                ws.symbol_source,
+                ignored,
+            )
+        };
+        let ws_gates = load_effective_workspace_gates(Some(&proj_dir), &ws_kdir)?;
+
+        // Step [0]: Validate mandatory commit comment (when gate ON) and optional parity inputs before touching disk.
+        let commit_comment = if ws_gates.commit_comment_required {
+            parse_commit_comment(args)?
+        } else {
+            args.get("comment")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("workspace commit for ticket {tid}"))
+        };
+        let parity_explanations = parse_parity_explanations(args)?;
+        let split_mappings = parse_split_mappings(args)?;
+
+        // Run janitor tick first so expired virtual sessions move to hold or `pending`.
+        self.run_janitor_tick(now)
+            .map_err(|e| ToolFailure::new("db_error", format!("janitor tick failed: {e}")))?;
+
+        let excluded_pending = self.collect_pending_tickets_json(workspace_id);
+
+        let (ticket, strict_behavior_preserving_refactor) = {
+            let conn = mcp_studio_core::lock(&self.db);
+            let t = repo::get_ticket(conn.conn(), workspace_id, tid)
+                .map_err(fail)?
+                .ok_or_else(|| ToolFailure::new("not_found", "ticket not found"))?;
             let strict_refactor = if t.ticket_type.as_deref() == Some("refactor") {
                 repo::is_auto_escalated_without_lead_approval(conn.conn(), workspace_id, tid)
                     .inspect_err(|_| {
@@ -72,14 +86,7 @@ impl ToolRuntime {
             } else {
                 false
             };
-            (
-                t,
-                PathBuf::from(&ws.project_dir),
-                crate::knowledges::effective_knowledge_dir(&ws.knowledge_dir).to_string(),
-                ws.symbol_source,
-                ignored,
-                strict_refactor,
-            )
+            (t, strict_refactor)
         };
         if ticket.claim_hold_at.is_some() {
             return Err(ToolFailure::new(
@@ -153,10 +160,11 @@ impl ToolRuntime {
             .get("format")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let run_diag_gate = args
-            .get("check_diagnostics")
-            .and_then(|v| v.as_bool())
-            .unwrap_or_else(|| symbol_source_mode.eq_ignore_ascii_case("lsp"));
+        let run_diag_gate = ws_gates.lsp_diagnostic_gate
+            && args
+                .get("check_diagnostics")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| symbol_source_mode.eq_ignore_ascii_case("lsp"));
         let skip_syntax_preflight = args
             .get("skip_syntax_preflight")
             .and_then(|v| v.as_bool())
@@ -213,16 +221,22 @@ impl ToolRuntime {
                 })
                 .collect()
         };
-        let external_callers =
-            self.collect_external_callers_for_ticket(workspace_id, tid, &proj_dir, &manifest)?;
-        let active_human_approval = {
+        #[cfg(test)]
+        let run_parity_gate = ws_gates.commit_parity_gate
+            && !self.bypass_commit_parity_for_test.load(Ordering::Relaxed);
+        #[cfg(not(test))]
+        let run_parity_gate = ws_gates.commit_parity_gate;
+        let external_callers = if run_parity_gate {
+            self.collect_external_callers_for_ticket(workspace_id, tid, &proj_dir, &manifest)?
+        } else {
+            std::collections::BTreeMap::new()
+        };
+        let active_human_approval = if run_parity_gate {
             let conn = mcp_studio_core::lock(&self.db);
             repo::active_parity_human_approval(conn.conn(), workspace_id, tid).map_err(fail)?
+        } else {
+            None
         };
-        #[cfg(test)]
-        let run_parity_gate = !self.bypass_commit_parity_for_test.load(Ordering::Relaxed);
-        #[cfg(not(test))]
-        let run_parity_gate = true;
         let parity_gate_input = crate::virtual_editor::CommitParityGateInput {
             split_mappings: &split_mappings,
             explanations: &parity_explanations,
@@ -589,8 +603,7 @@ impl ToolRuntime {
             now,
         );
 
-        let auto_git_commit = load_effective_auto_git_commit(Some(&proj_dir), &ws_kdir)?;
-        let git_outcome = if auto_git_commit {
+        let git_outcome = if ws_gates.auto_git_commit {
             self.run_opt_in_auto_git_commit(
                 workspace_id,
                 tid,
@@ -638,7 +651,44 @@ impl ToolRuntime {
         args: &Value,
         now: i64,
     ) -> Result<Value, ToolFailure> {
-        let (default_comment, per_ticket_comments) = parse_merge_comments(args)?;
+        let (proj_dir, ws_kdir, ignored_paths) = {
+            let conn = mcp_studio_core::lock(&self.db);
+            let ws =
+                self.load_workspace_required(conn.conn(), workspace_id, "for virtual.merge")?;
+            if ws.project_dir.trim().is_empty() {
+                return Err(ToolFailure::new(
+                    "invalid_params",
+                    "workspace project_dir is not configured",
+                ));
+            }
+            let ignored = self.parse_workspace_ignored_paths(&ws.ignored_paths_json)?;
+            (
+                PathBuf::from(&ws.project_dir),
+                crate::knowledges::effective_knowledge_dir(&ws.knowledge_dir).to_string(),
+                ignored,
+            )
+        };
+        let ws_gates = load_effective_workspace_gates(Some(&proj_dir), &ws_kdir)?;
+
+        let (default_comment, per_ticket_comments) = if ws_gates.commit_comment_required {
+            parse_merge_comments(args)?
+        } else {
+            let def = args
+                .get("comment")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let mut map = std::collections::HashMap::new();
+            if let Some(obj) = args.get("ticket_comments").and_then(|v| v.as_object()) {
+                for (k, v) in obj {
+                    if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        map.insert(k.clone(), s.to_string());
+                    }
+                }
+            }
+            (def, map)
+        };
         let parity_explanations = parse_parity_explanations(args)?;
         let split_mappings = parse_split_mappings(args)?;
 
@@ -664,25 +714,6 @@ impl ToolRuntime {
         } else {
             requested
         };
-
-        let (proj_dir, ws_kdir, ignored_paths) = {
-            let conn = mcp_studio_core::lock(&self.db);
-            let ws =
-                self.load_workspace_required(conn.conn(), workspace_id, "for virtual.merge")?;
-            if ws.project_dir.trim().is_empty() {
-                return Err(ToolFailure::new(
-                    "invalid_params",
-                    "workspace project_dir is not configured",
-                ));
-            }
-            let ignored = self.parse_workspace_ignored_paths(&ws.ignored_paths_json)?;
-            (
-                PathBuf::from(&ws.project_dir),
-                crate::knowledges::effective_knowledge_dir(&ws.knowledge_dir).to_string(),
-                ignored,
-            )
-        };
-        let auto_git_commit = load_effective_auto_git_commit(Some(&proj_dir), &ws_kdir)?;
 
         let mut merged = Vec::new();
         let mut excluded_pending = Vec::new();
@@ -714,25 +745,36 @@ impl ToolRuntime {
                 continue;
             }
 
-            let Some(ticket_comment) = per_ticket_comments
+            let ticket_comment = match per_ticket_comments
                 .get(&tid)
                 .or(default_comment.as_ref())
                 .cloned()
-            else {
-                return Err(ToolFailure::new(
-                    "invalid_params",
-                    format!(
-                        "commit comment is required for ticket '{tid}' in virtual.merge (supply 'comment' or 'ticket_comments[\"{tid}\"]')"
-                    ),
-                ));
+            {
+                Some(c) => c,
+                None if !ws_gates.commit_comment_required => {
+                    format!("workspace merge commit for ticket {tid}")
+                }
+                None => {
+                    return Err(ToolFailure::new(
+                        "invalid_params",
+                        format!(
+                            "commit comment is required for ticket '{tid}' in virtual.merge (supply 'comment' or 'ticket_comments[\"{tid}\"]')"
+                        ),
+                    ));
+                }
             };
 
             let manifest = repo::parse_ticket_files(&t.files_json);
-            let external_callers =
-                self.collect_external_callers_for_ticket(workspace_id, &tid, &proj_dir, &manifest)?;
-            let active_human_approval = {
+            let external_callers = if ws_gates.commit_parity_gate {
+                self.collect_external_callers_for_ticket(workspace_id, &tid, &proj_dir, &manifest)?
+            } else {
+                std::collections::BTreeMap::new()
+            };
+            let active_human_approval = if ws_gates.commit_parity_gate {
                 let conn = mcp_studio_core::lock(&self.db);
                 repo::active_parity_human_approval(conn.conn(), workspace_id, &tid).map_err(fail)?
+            } else {
+                None
             };
             let parity_gate_input = crate::virtual_editor::CommitParityGateInput {
                 split_mappings: &split_mappings,
@@ -750,7 +792,7 @@ impl ToolRuntime {
                     &tid,
                     &manifest,
                     crate::virtual_editor::CommitOptions {
-                        parity_gate: Some(&parity_gate_input),
+                        parity_gate: ws_gates.commit_parity_gate.then_some(&parity_gate_input),
                         ..crate::virtual_editor::CommitOptions::default()
                     },
                     now,
@@ -921,7 +963,7 @@ impl ToolRuntime {
                         active_human_approval.as_ref(),
                         now,
                     );
-                    if auto_git_commit {
+                    if ws_gates.auto_git_commit {
                         let git_outcome = self.run_opt_in_auto_git_commit(
                             workspace_id,
                             &tid,

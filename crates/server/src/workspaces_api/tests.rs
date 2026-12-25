@@ -2697,3 +2697,268 @@ async fn t_44_7_workspace_auto_git_commit_patch_csrf_audit_and_config_sync() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[tokio::test]
+async fn t_44_8_unified_workspace_gates_csrf_audit_isolation_hard_locked_and_config_sync() {
+    let (dir, state, cookie, csrf) = setup_state();
+    let proj_a = dir.join("proj_a");
+    let proj_b = dir.join("proj_b");
+    std::fs::create_dir_all(proj_a.join(".knowledges")).unwrap();
+    std::fs::create_dir_all(proj_b.join(".knowledges")).unwrap();
+    let app = control::router(state.clone());
+
+    let create_ws = |title: &str, proj: &std::path::Path| {
+        let app = app.clone();
+        let cookie = cookie.clone();
+        let csrf = csrf.clone();
+        let body = json!({
+            "title": title,
+            "project_dir": proj.to_string_lossy(),
+            "host": "127.0.0.1",
+            "auth_mode": "none"
+        })
+        .to_string();
+        async move {
+            let res = app
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/api/v1/workspaces")
+                        .header(header::HOST, CP_HOST)
+                        .header(header::COOKIE, &cookie)
+                        .header("x-csrf-token", &csrf)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::CREATED);
+            read_json(res).await
+        }
+    };
+
+    let ws_a_j = create_ws("Unified Gates Alpha", &proj_a).await;
+    let ws_b_j = create_ws("Unified Gates Beta", &proj_b).await;
+    let ws_a = ws_a_j["data"]["id"].as_str().unwrap().to_string();
+    let ws_b = ws_b_j["data"]["id"].as_str().unwrap().to_string();
+
+    // Defaults: all quality gates ON, auto_git_commit OFF, hard-locked invariants listed.
+    assert_eq!(ws_a_j["data"]["gates"]["srp_gate"], "balanced");
+    assert_eq!(ws_a_j["data"]["gates"]["commit_parity_gate"], true);
+    assert_eq!(ws_a_j["data"]["gates"]["commit_comment_required"], true);
+    assert_eq!(ws_a_j["data"]["gates"]["lsp_diagnostic_gate"], true);
+    assert_eq!(ws_a_j["data"]["gates"]["verification_gate"], true);
+    assert_eq!(ws_a_j["data"]["gates"]["auto_git_commit"], false);
+    assert_eq!(ws_a_j["data"]["disabled_primary_gates"], json!([]));
+    assert!(
+        ws_a_j["data"]["hard_locked_invariants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "syntax_preflight")
+    );
+
+    // Hard-locked invariant cannot be disabled via PATCH (deny_unknown_fields -> 4xx).
+    let hard_locked_attempt = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/workspaces/{ws_a}"))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "gates": { "syntax_preflight": false } }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        hard_locked_attempt.status().is_client_error(),
+        "hard-locked gate toggle must be rejected: {}",
+        hard_locked_attempt.status()
+    );
+
+    // Disable quality gates & enable auto_git_commit on Workspace A only (with CSRF).
+    let patch_a = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/workspaces/{ws_a}"))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "gates": {
+                            "srp_gate": "off",
+                            "commit_parity_gate": false,
+                            "commit_comment_required": false,
+                            "lsp_diagnostic_gate": false,
+                            "verification_gate": false,
+                            "auto_git_commit": true
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patch_a.status(), StatusCode::OK);
+    let patch_a_j = read_json(patch_a).await;
+    assert_eq!(patch_a_j["data"]["gates"]["srp_gate"], "off");
+    assert_eq!(patch_a_j["data"]["gates"]["commit_parity_gate"], false);
+    assert_eq!(patch_a_j["data"]["gates"]["commit_comment_required"], false);
+    assert_eq!(patch_a_j["data"]["gates"]["lsp_diagnostic_gate"], false);
+    assert_eq!(patch_a_j["data"]["gates"]["verification_gate"], false);
+    assert_eq!(patch_a_j["data"]["gates"]["auto_git_commit"], true);
+    assert_eq!(
+        patch_a_j["data"]["disabled_primary_gates"]
+            .as_array()
+            .unwrap()
+            .len(),
+        5
+    );
+
+    // Workspace B remains strictly isolated (D21) with all defaults intact.
+    let get_b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/v1/workspaces/{ws_b}"))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_b.status(), StatusCode::OK);
+    let get_b_j = read_json(get_b).await;
+    assert_eq!(get_b_j["data"]["gates"]["srp_gate"], "balanced");
+    assert_eq!(get_b_j["data"]["gates"]["commit_parity_gate"], true);
+    assert_eq!(get_b_j["data"]["gates"]["commit_comment_required"], true);
+    assert_eq!(get_b_j["data"]["gates"]["lsp_diagnostic_gate"], true);
+    assert_eq!(get_b_j["data"]["gates"]["verification_gate"], true);
+    assert_eq!(get_b_j["data"]["gates"]["auto_git_commit"], false);
+    assert_eq!(get_b_j["data"]["disabled_primary_gates"], json!([]));
+
+    // Audit log recorded all 6 `workspace.gates_updated` entries with actor + before -> after.
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let mut stmt = conn
+            .conn()
+            .prepare(
+                "SELECT metadata_json FROM audit_log WHERE workspace_id = ?1 AND action = 'workspace.gates_updated'",
+            )
+            .unwrap();
+        let rows: Vec<Value> = stmt
+            .query_map(rusqlite::params![&ws_a], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|res| serde_json::from_str::<Value>(&res.unwrap()).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 6, "expected 6 gate audit rows: {rows:?}");
+        for expected_field in [
+            "srp_gate",
+            "commit_parity_gate",
+            "commit_comment_required",
+            "lsp_diagnostic_gate",
+            "verification_gate",
+            "auto_git_commit",
+        ] {
+            assert!(
+                rows.iter()
+                    .any(|r| r["field"] == expected_field && r["actor_user_id"].is_number()),
+                "missing audit row for {expected_field}: {rows:?}"
+            );
+        }
+    }
+
+    // Config-as-Code export + reject hard-locked key in mcp-studio.workspace.json + valid apply roundtrip.
+    let exp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/workspaces/{ws_a}/config-sync/export"))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(exp.status(), StatusCode::OK);
+    let exp_j = read_json(exp).await;
+    assert_eq!(
+        exp_j["data"]["config"]["gates"]["commit_parity_gate"],
+        false
+    );
+    assert_eq!(exp_j["data"]["config"]["gates"]["verification_gate"], false);
+
+    let cfg_path = proj_a.join(WORKSPACE_CONFIG_FILENAME);
+    let mut disk_cfg: Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    disk_cfg["gates"]["publish_atomic"] = json!(false);
+    std::fs::write(&cfg_path, serde_json::to_string_pretty(&disk_cfg).unwrap()).unwrap();
+
+    let bad_apply = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/workspaces/{ws_a}/config-sync/apply"))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_apply.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Fix disk config to re-enable commit_parity_gate & verification_gate, then apply.
+    disk_cfg["gates"]
+        .as_object_mut()
+        .unwrap()
+        .remove("publish_atomic");
+    disk_cfg["gates"]["commit_parity_gate"] = json!(true);
+    disk_cfg["gates"]["verification_gate"] = json!(true);
+    std::fs::write(&cfg_path, serde_json::to_string_pretty(&disk_cfg).unwrap()).unwrap();
+
+    let ok_apply = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/workspaces/{ws_a}/config-sync/apply"))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_apply.status(), StatusCode::OK);
+    let ok_apply_j = read_json(ok_apply).await;
+    assert_eq!(
+        ok_apply_j["data"]["workspace"]["gates"]["commit_parity_gate"],
+        true
+    );
+    assert_eq!(
+        ok_apply_j["data"]["workspace"]["gates"]["verification_gate"],
+        true
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
