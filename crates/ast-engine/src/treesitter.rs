@@ -116,6 +116,18 @@ pub(crate) fn rust_has_visibility(node: Node<'_>) -> bool {
         .any(|c| c.kind() == "visibility_modifier")
 }
 
+pub(crate) fn rust_visibility_text(node: Node<'_>, source: &str) -> Option<String> {
+    let mut cursor = node.walk();
+    node.children(&mut cursor)
+        .find(|c| c.kind() == "visibility_modifier")
+        .map(|c| {
+            node_text(c, source)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+}
+
 /// Name + kind for a Rust item that has a contract.
 fn rust_name_and_kind(node: Node<'_>, source: &str) -> Option<(String, SymbolKind)> {
     let kind = match node.kind() {
@@ -568,7 +580,7 @@ fn collect_gd_symbols(root: Node<'_>, source: &str) -> Vec<Symbol> {
     out
 }
 
-fn collect_symbols_in(root: Node<'_>, source: &str, lang: AstLanguage) -> Vec<Symbol> {
+pub(crate) fn collect_symbols_in(root: Node<'_>, source: &str, lang: AstLanguage) -> Vec<Symbol> {
     match lang {
         AstLanguage::Rust => collect_rust_symbols(root, source),
         AstLanguage::TypeScript | AstLanguage::Tsx | AstLanguage::JavaScript => {
@@ -684,7 +696,7 @@ fn extract_name_node<'t>(node: Node<'t>, source: &str, lang: AstLanguage) -> Opt
 }
 
 /// Find the item node for `name` (supports `Type::method`) in `lang`.
-fn find_item_node_in<'t>(
+pub(crate) fn find_item_node_in<'t>(
     root: Node<'t>,
     source: &str,
     name: &str,
@@ -1599,7 +1611,14 @@ pub struct ImportDecl {
 /// List top-level import and re-export declarations in `source` for `lang` (`F20: T-20.3`).
 pub fn list_imports_in(source: &str, lang: AstLanguage) -> Result<Vec<ImportDecl>, AstError> {
     let tree = parse_in(source, lang)?;
-    let root = tree.root_node();
+    Ok(list_imports_from_root(tree.root_node(), source, lang))
+}
+
+pub(crate) fn list_imports_from_root(
+    root: Node<'_>,
+    source: &str,
+    lang: AstLanguage,
+) -> Vec<ImportDecl> {
     let mut out = Vec::new();
     let mut cursor = root.walk();
 
@@ -1694,7 +1713,7 @@ pub fn list_imports_in(source: &str, lang: AstLanguage) -> Result<Vec<ImportDecl
         }
     }
 
-    Ok(out)
+    out
 }
 
 fn is_js_ts_reexport(node: Node<'_>, raw: &str) -> bool {

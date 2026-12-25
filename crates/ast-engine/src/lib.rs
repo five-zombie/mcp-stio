@@ -8,6 +8,7 @@
 pub mod contract;
 pub mod knlview;
 pub mod lsp;
+pub mod parity;
 pub mod source;
 pub mod srp;
 pub mod symbol;
@@ -25,6 +26,11 @@ pub use lsp::{
     LspWorkspaceEdit, MAX_POOLED_LSP_SESSIONS, apply_text_edits, close_lsp_document,
     detect_lsp_in_path, detect_lsp_in_path_for_project, file_uri_to_rel_path, lsp_session_count,
     parse_tcp_endpoint, reap_lsp_sessions,
+};
+pub use parity::{
+    FileParitySurface, JsonParityDiff, JsonParityIssue, JsonParityKind, ParitySymbol,
+    ReExportEntry, SymbolVisibility, compare_json_parity, compare_json_str_parity,
+    extract_file_parity_surface, extract_file_parity_surface_from_tree,
 };
 pub use source::SymbolSource;
 pub use srp::{
