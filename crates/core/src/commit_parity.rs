@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::tickets::{FileOp, FileTarget};
+use crate::{crate_src_root, file_stem, parent_dir};
 
 /// Minimum trimmed character length for a valid commit comment.
 pub const MIN_COMMIT_COMMENT_CHARS: usize = 15;
@@ -529,15 +530,6 @@ pub(crate) fn normalize_rel_path(raw: &str) -> String {
     parts.join("/")
 }
 
-fn parent_dir(rel: &str) -> &str {
-    rel.rsplit_once('/').map(|(p, _)| p).unwrap_or("")
-}
-
-fn file_stem(rel: &str) -> &str {
-    let name = rel.rsplit('/').next().unwrap_or(rel);
-    name.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(name)
-}
-
 fn join_norm(base: &str, rel: &str) -> String {
     if base.is_empty() {
         normalize_rel_path(rel)
@@ -546,16 +538,6 @@ fn join_norm(base: &str, rel: &str) -> String {
     } else {
         normalize_rel_path(&format!("{base}/{rel}"))
     }
-}
-
-fn crate_src_root(origin: &str) -> &str {
-    if origin.starts_with("src/") {
-        return "src";
-    }
-    if let Some(idx) = origin.find("/src/") {
-        return &origin[..idx + "/src".len()];
-    }
-    ""
 }
 
 fn barrel_paths_for_source(src_path: &str, lang: AstLanguage) -> Vec<String> {

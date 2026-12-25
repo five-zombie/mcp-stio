@@ -11,6 +11,7 @@ use serde_json::Value;
 use tree_sitter::{Node, Tree};
 
 use crate::contract::{canonical_signature_in, hash_signature};
+use crate::split_top_level_commas;
 use crate::symbol::{AstError, AstLanguage, SymbolKind};
 use crate::treesitter::{
     ImportDecl, ImportDeclKind, collect_symbols_in, find_item_node_in, list_imports_from_root,
@@ -298,31 +299,6 @@ fn extract_re_exports_from_root(
         AstLanguage::Go | AstLanguage::GdScript => {}
     }
     set.into_iter().collect()
-}
-
-fn split_top_level_commas(input: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut depth = 0usize;
-    let mut start = 0usize;
-    for (idx, ch) in input.char_indices() {
-        match ch {
-            '{' | '(' | '[' => depth = depth.saturating_add(1),
-            '}' | ')' | ']' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
-                let seg = input[start..idx].trim();
-                if !seg.is_empty() {
-                    out.push(seg);
-                }
-                start = idx + 1;
-            }
-            _ => {}
-        }
-    }
-    let tail = input[start..].trim();
-    if !tail.is_empty() {
-        out.push(tail);
-    }
-    out
 }
 
 fn expand_rust_use_tree(

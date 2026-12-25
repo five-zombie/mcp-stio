@@ -16,6 +16,7 @@ use mcp_studio_ast_engine::{
     AstLanguage, AstTree, FileSrpProfile, SymbolSrpProfile, analyze_file_srp, analyze_file_srp_in,
     analyze_tree_srp, is_test_file_path,
 };
+use mcp_studio_core::normalize_rel_slashes as normalize_rel;
 use mcp_studio_core::resources::PressureLevel;
 use mcp_studio_core::srp::{
     SrpFinding, SrpGateConfig, SrpGateMode, SrpRule, SrpSeverity, SrpWaiver,
@@ -29,14 +30,6 @@ pub const DEFAULT_SRP_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Default maximum cached non-test files across all workspaces.
 pub const DEFAULT_SRP_CACHE_MAX_ENTRIES: usize = 1_024;
 const MAX_PEER_FILES_SCAN: usize = 512;
-
-fn normalize_rel(raw: &str) -> String {
-    let mut s = raw.trim().replace('\\', "/");
-    while let Some(stripped) = s.strip_prefix("./") {
-        s = stripped.to_string();
-    }
-    s.trim_start_matches('/').to_string()
-}
 
 /// Compact cached SRP summary for a single function/method in a workspace file.
 #[derive(Debug, Clone, PartialEq, Eq)]

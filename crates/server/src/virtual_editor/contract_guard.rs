@@ -9,6 +9,7 @@ use mcp_studio_ast_engine::{
     AstLanguage, ContractHash, ImportDeclKind, list_imports_in, public_contract_hash_detail_in,
 };
 use mcp_studio_core::editor::stitcher::BlockEdit;
+use mcp_studio_core::{crate_src_root, file_stem, parent_dir};
 
 use super::helpers::{
     collect_rust_files, find_dangling_module_ref_in_text, is_rust_ident, is_rust_module_root,
@@ -46,18 +47,6 @@ fn normalize_joined(base_dir: &str, rel: &str) -> Option<String> {
         format!("{base_dir}/{rel}")
     };
     normalize_rel_path(&combined)
-}
-
-fn parent_dir(rel_path: &str) -> String {
-    rel_path
-        .rsplit_once('/')
-        .map(|(parent, _)| parent.to_string())
-        .unwrap_or_default()
-}
-
-fn file_stem(rel_path: &str) -> &str {
-    let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
-    name.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(name)
 }
 
 struct StagedView<'a> {
@@ -155,13 +144,13 @@ fn rust_module_file_exists(view: &StagedView<'_>, origin_rel: &str, name: &str) 
     let parent = parent_dir(origin_rel);
     let stem = file_stem(origin_rel);
     let mut candidates = Vec::new();
-    let direct = normalize_joined(&parent, name);
+    let direct = normalize_joined(parent, name);
     if let Some(p) = direct {
         candidates.push(format!("{p}.rs"));
         candidates.push(format!("{p}/mod.rs"));
     }
     if !is_rust_module_root(stem) {
-        let nested_base = normalize_joined(&parent, stem).unwrap_or_default();
+        let nested_base = normalize_joined(parent, stem).unwrap_or_default();
         if let Some(p) = normalize_joined(&nested_base, name) {
             candidates.push(format!("{p}.rs"));
             candidates.push(format!("{p}/mod.rs"));
@@ -170,19 +159,9 @@ fn rust_module_file_exists(view: &StagedView<'_>, origin_rel: &str, name: &str) 
     candidates.iter().any(|p| view.exists(p))
 }
 
-fn crate_src_root(origin_rel: &str) -> String {
-    if origin_rel.starts_with("src/") {
-        return "src".to_string();
-    }
-    if let Some(idx) = origin_rel.find("/src/") {
-        return origin_rel[..idx + "/src".len()].to_string();
-    }
-    String::new()
-}
-
 fn crate_module_file_exists(view: &StagedView<'_>, origin_rel: &str, first: &str) -> bool {
     let root = crate_src_root(origin_rel);
-    if let Some(p) = normalize_joined(&root, first)
+    if let Some(p) = normalize_joined(root, first)
         && (view.exists(&format!("{p}.rs")) || view.exists(&format!("{p}/mod.rs")))
     {
         return true;
@@ -190,7 +169,7 @@ fn crate_module_file_exists(view: &StagedView<'_>, origin_rel: &str, first: &str
     let parent = parent_dir(origin_rel);
     let stem = file_stem(origin_rel);
     if !is_rust_module_root(stem)
-        && let Some(p) = normalize_joined(&parent, first)
+        && let Some(p) = normalize_joined(parent, first)
         && (view.exists(&format!("{p}.rs")) || view.exists(&format!("{p}/mod.rs")))
     {
         return true;
@@ -211,7 +190,7 @@ fn crate_root_declares_inline(
     let root = crate_src_root(origin_rel);
     let mut candidates = Vec::new();
     for root_file in ["lib.rs", "main.rs", "mod.rs"] {
-        candidates.push(normalize_joined(&root, root_file).unwrap_or_default());
+        candidates.push(normalize_joined(root, root_file).unwrap_or_default());
     }
     if root.is_empty() {
         candidates.push(normalize_joined("src", "lib.rs").unwrap_or_default());
@@ -380,27 +359,27 @@ fn rust_module_candidates(origin_rel: &str, module_path: &str) -> Vec<String> {
     let stem = file_stem(origin_rel);
     let mut bases: Vec<String> = Vec::new();
     let rest = if let Some(rest) = trimmed.strip_prefix("crate::") {
-        bases.push(crate_src_root(origin_rel));
+        bases.push(crate_src_root(origin_rel).to_string());
         rest.to_string()
     } else if let Some(rest) = trimmed.strip_prefix("self::") {
-        bases.push(parent.clone());
+        bases.push(parent.to_string());
         if !is_rust_module_root(stem) {
-            bases.push(normalize_joined(&parent, stem).unwrap_or_default());
+            bases.push(normalize_joined(parent, stem).unwrap_or_default());
         }
         rest.to_string()
     } else if trimmed.starts_with("super::") {
-        let mut dir = parent.clone();
+        let mut dir = parent.to_string();
         let mut rest = trimmed;
         while let Some(next) = rest.strip_prefix("super::") {
             rest = next;
-            dir = parent_dir(&dir);
+            dir = parent_dir(&dir).to_string();
         }
         bases.push(dir);
         rest.to_string()
     } else {
-        bases.push(parent.clone());
+        bases.push(parent.to_string());
         if !is_rust_module_root(stem) {
-            bases.push(normalize_joined(&parent, stem).unwrap_or_default());
+            bases.push(normalize_joined(parent, stem).unwrap_or_default());
         }
         if parent.is_empty() {
             bases.push("src".to_string());
@@ -426,7 +405,7 @@ fn ts_module_candidates(origin_rel: &str, module_path: &str) -> Vec<String> {
         return Vec::new();
     }
     let base = if trimmed.starts_with('.') {
-        parent_dir(origin_rel)
+        parent_dir(origin_rel).to_string()
     } else {
         String::new()
     };

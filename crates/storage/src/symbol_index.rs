@@ -12,6 +12,7 @@ use std::time::UNIX_EPOCH;
 use mcp_studio_ast_engine::{
     AstLanguage, Reference, Symbol, extract_file_index, is_test_file_path,
 };
+use mcp_studio_core::normalize_rel_slashes;
 use mcp_studio_core::policy::{effective_read_exclusions, is_ignored};
 use rusqlite::{Connection, params, params_from_iter};
 
@@ -627,14 +628,6 @@ fn escape_like_pattern(raw: &str) -> String {
     out
 }
 
-fn normalize_rel_path(raw: &str) -> String {
-    let mut s = raw.trim().replace('\\', "/");
-    while let Some(stripped) = s.strip_prefix("./") {
-        s = stripped.to_string();
-    }
-    s.trim_start_matches('/').to_string()
-}
-
 /// Query indexed symbol definitions across the workspace (or restricted to `path_filter`).
 pub fn find_definitions(
     conn: &Connection,
@@ -714,7 +707,7 @@ pub fn find_reuse_candidates(
 
     let excluded: HashSet<String> = exclude_paths
         .iter()
-        .map(|p| normalize_rel_path(p))
+        .map(|p| normalize_rel_slashes(p))
         .filter(|p| !p.is_empty())
         .collect();
 
@@ -775,7 +768,7 @@ pub fn find_reuse_candidates(
     let mut out = Vec::with_capacity(clamped_limit);
     for row in rows {
         let sym = row.map_err(sql_err)?;
-        if is_test_file_path(&sym.path) || excluded.contains(&normalize_rel_path(&sym.path)) {
+        if is_test_file_path(&sym.path) || excluded.contains(&normalize_rel_slashes(&sym.path)) {
             continue;
         }
         out.push(sym);

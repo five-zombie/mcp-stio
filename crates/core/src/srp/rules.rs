@@ -5,11 +5,12 @@ use mcp_studio_ast_engine::{
 };
 
 use crate::capability::EffortEstimate;
+use crate::normalize_rel_slashes;
 
 use super::config::{
     DEFAULT_FLAG_PARAM_MIN_BOOLS, DEFAULT_GOD_MAX_CYCLOMATIC, DEFAULT_GOD_MAX_NESTING,
     DEFAULT_GOD_MAX_PARAMS, DEFAULT_GRAB_BAG_BASENAMES, DEFAULT_LARGE_EFFORT_ADVISORY_FILES,
-    SrpFinding, SrpGateConfig, SrpGateMode, SrpRule, SrpSeverity, normalize_posix_path,
+    SrpFinding, SrpGateConfig, SrpGateMode, SrpRule, SrpSeverity,
 };
 
 const MULTI_VERB_CONJUNCTIONS: &[&str] = &[
@@ -82,7 +83,7 @@ pub fn evaluate_grab_bag_file(path: &str, cfg: &SrpGateConfig) -> Option<SrpFind
     if severity == SrpSeverity::Off || is_test_file_path(path) {
         return None;
     }
-    let norm = normalize_posix_path(path);
+    let norm = normalize_rel_slashes(path);
     let file = norm.rsplit('/').next().unwrap_or(norm.as_str());
     let stem = file
         .rsplit_once('.')
@@ -122,11 +123,11 @@ pub fn evaluate_same_name_duplicate(
     {
         return None;
     }
-    let current_norm = normalize_posix_path(current_path);
+    let current_norm = normalize_rel_slashes(current_path);
     let mut conflicts: Vec<String> = existing_paths
         .iter()
         .filter(|p| !is_test_file_path(p))
-        .map(|p| normalize_posix_path(p))
+        .map(|p| normalize_rel_slashes(p))
         .filter(|p| p != &current_norm)
         .collect();
     conflicts.sort();
@@ -245,14 +246,14 @@ pub fn evaluate_near_duplicate(
     }
     let sig = symbol.shingle_sig.as_ref()?;
     let threshold = cfg.near_duplicate_threshold();
-    let current_norm = normalize_posix_path(current_path);
+    let current_norm = normalize_rel_slashes(current_path);
     let mut best: Option<(String, String, f64)> = None;
 
     for &(cand_path, cand_name, cand_sig) in candidates {
         if is_test_file_path(cand_path) {
             continue;
         }
-        let cand_norm = normalize_posix_path(cand_path);
+        let cand_norm = normalize_rel_slashes(cand_path);
         if cand_norm == current_norm && cand_name == symbol.name {
             continue;
         }
@@ -296,7 +297,7 @@ pub fn evaluate_file_size_advisory(
     {
         return None;
     }
-    let norm = normalize_posix_path(path);
+    let norm = normalize_rel_slashes(path);
     let curr = current.prod_non_test_lines;
     let soft = cfg.file_soft_warn_lines;
     let hard = cfg.file_hard_warn_lines;

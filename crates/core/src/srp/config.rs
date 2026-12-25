@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::normalize_rel_slashes;
+
 /// Default soft advisory threshold for non-test production lines per file (`FR-18.9`).
 pub const DEFAULT_FILE_SOFT_WARN_LINES: usize = 600;
 /// Default hard advisory threshold for non-test production lines per file (`FR-18.9`).
@@ -284,10 +286,10 @@ impl SrpGateConfig {
     }
 
     pub fn is_path_size_exempt(&self, path: &str) -> bool {
-        let norm = normalize_posix_path(path);
+        let norm = normalize_rel_slashes(path);
         self.file_size_exempt_globs
             .iter()
-            .any(|pattern| glob_matches(&normalize_posix_path(pattern), &norm))
+            .any(|pattern| glob_matches(&normalize_rel_slashes(pattern), &norm))
     }
 }
 
@@ -299,14 +301,6 @@ pub struct SrpFinding {
     pub target: String,
     pub message: String,
     pub actionable_fix: String,
-}
-
-pub(super) fn normalize_posix_path(raw: &str) -> String {
-    let mut s = raw.trim().replace('\\', "/");
-    while let Some(stripped) = s.strip_prefix("./") {
-        s = stripped.to_string();
-    }
-    s.trim_start_matches('/').to_string()
 }
 
 /// Minimal deterministic glob matcher supporting `*`, `**`, and `?` over POSIX paths.

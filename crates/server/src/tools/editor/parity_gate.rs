@@ -14,6 +14,7 @@ use mcp_studio_core::commit_parity::{
     CommitParityReport, DEFAULT_MAX_PARITY_EXEMPT_RETRIES, ExplanationError, ParityExplanation,
     SplitMapping, SymbolCallerRef, validate_commit_comment,
 };
+use mcp_studio_core::normalize_rel_slashes as normalize_rel;
 use mcp_studio_core::queue::ToolFailure;
 use mcp_studio_core::tickets::{FileOp, FileTarget};
 use mcp_studio_storage::tickets as repo;
@@ -48,14 +49,6 @@ struct Phase1ParityEscalatePayload {
 struct Phase1ParityApprovalMismatchPayload {
     approved_bundle_sha256: String,
     actual_bundle_sha256: String,
-}
-
-fn normalize_rel(raw: &str) -> String {
-    let mut s = raw.trim().replace('\\', "/");
-    while let Some(stripped) = s.strip_prefix("./") {
-        s = stripped.to_string();
-    }
-    s.trim_start_matches('/').to_string()
 }
 
 /// Validate mandatory `comment` argument on `buffer.commit`.

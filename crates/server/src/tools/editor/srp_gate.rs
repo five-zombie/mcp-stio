@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use mcp_studio_ast_engine::{AstLanguage, is_test_file_path};
+use mcp_studio_core::normalize_rel_slashes as normalize_rel;
 use mcp_studio_core::queue::ToolFailure;
 use mcp_studio_core::srp::{
     SrpFinding, SrpGateConfig, SrpGateMode, SrpRule, SrpSeverity, SrpWaiver, validate_srp_waivers,
@@ -38,14 +39,6 @@ pub(super) struct PreparedCommitSrp {
     pub(super) peers: Vec<CachedFileSrp>,
     pub(super) waivers: Vec<SrpWaiver>,
     pub(super) lead_approved: bool,
-}
-
-fn normalize_rel(raw: &str) -> String {
-    let mut s = raw.trim().replace('\\', "/");
-    while let Some(stripped) = s.strip_prefix("./") {
-        s = stripped.to_string();
-    }
-    s.trim_start_matches('/').to_string()
 }
 
 fn path_finding_json(pf: &SrpPathFinding, is_hint: bool) -> Value {

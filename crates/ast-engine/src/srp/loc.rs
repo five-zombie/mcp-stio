@@ -2,6 +2,7 @@
 
 use tree_sitter::Node;
 
+use crate::split_top_level_commas;
 use crate::symbol::AstLanguage;
 use crate::treesitter::node_text;
 
@@ -65,27 +66,6 @@ fn unwrap_call_arg<'a>(expr: &'a str, name: &str) -> Option<&'a str> {
         .map(str::trim)
         .and_then(|s| s.strip_prefix('('))
         .and_then(|s| s.strip_suffix(')'))
-}
-
-fn split_top_level_commas(expr: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let (mut depth, mut start) = (0usize, 0usize);
-    for (i, ch) in expr.char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
-                parts.push(expr[start..i].trim());
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    let tail = expr[start..].trim();
-    if !tail.is_empty() {
-        parts.push(tail);
-    }
-    parts
 }
 
 fn cfg_expr_requires_test(expr: &str) -> bool {

@@ -52,3 +52,30 @@ pub use treesitter::{
     public_contract_hash, public_contract_hash_detail, public_contract_hash_detail_in,
     public_contract_hash_in, render_capture_template, render_skeleton, render_skeleton_in,
 };
+
+/// Split `input` on commas at delimiter depth 0 (ignoring commas inside `{}`, `()`, or `[]`),
+/// trimming whitespace and skipping empty segments.
+pub(crate) fn split_top_level_commas(input: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in input.char_indices() {
+        match ch {
+            '{' | '(' | '[' => depth = depth.saturating_add(1),
+            '}' | ')' | ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                let seg = input[start..idx].trim();
+                if !seg.is_empty() {
+                    out.push(seg);
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = input[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}

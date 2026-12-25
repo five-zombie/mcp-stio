@@ -121,6 +121,42 @@ pub fn sync_dir_best_effort(dir: &std::fs::File) {
     }
 }
 
+/// Normalize a relative path to POSIX `/` separators, trimming whitespace,
+/// leading `./` prefixes, and leading `/`.
+///
+/// This helper does not reject `..` traversal or NUL bytes; security-sensitive
+/// filesystem boundaries must validate traversal explicitly.
+pub fn normalize_rel_slashes(raw: &str) -> String {
+    let s = raw.trim().replace('\\', "/");
+    let mut slice = s.as_str();
+    while let Some(stripped) = slice.strip_prefix("./") {
+        slice = stripped;
+    }
+    slice.trim_start_matches('/').to_string()
+}
+
+/// Return the POSIX parent directory portion of `rel`, or `""` if it has no `/`.
+pub fn parent_dir(rel: &str) -> &str {
+    rel.rsplit_once('/').map(|(p, _)| p).unwrap_or("")
+}
+
+/// Return the final filename stem (without its last extension) of a POSIX path.
+pub fn file_stem(rel: &str) -> &str {
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    name.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(name)
+}
+
+/// Return the Rust crate `src` root directory (`"src"` or `"<crate>/src"`) for `origin`.
+pub fn crate_src_root(origin: &str) -> &str {
+    if origin.starts_with("src/") {
+        return "src";
+    }
+    if let Some(idx) = origin.find("/src/") {
+        return &origin[..idx + "/src".len()];
+    }
+    ""
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,5 +189,26 @@ mod tests {
                 "expected range reject: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn shared_posix_path_helpers_match_expected_semantics() {
+        assert_eq!(
+            normalize_rel_slashes("  ././foo\\bar/baz.rs "),
+            "foo/bar/baz.rs"
+        );
+        assert_eq!(normalize_rel_slashes("///a/b.rs"), "a/b.rs");
+        assert_eq!(normalize_rel_slashes("./"), "");
+        assert_eq!(parent_dir("a/b/c.rs"), "a/b");
+        assert_eq!(parent_dir("lib.rs"), "");
+        assert_eq!(file_stem("a/b/mod.rs"), "mod");
+        assert_eq!(file_stem("Makefile"), "Makefile");
+        assert_eq!(file_stem("a/b/foo.test.ts"), "foo.test");
+        assert_eq!(crate_src_root("src/lib.rs"), "src");
+        assert_eq!(
+            crate_src_root("crates/core/src/srp/mod.rs"),
+            "crates/core/src"
+        );
+        assert_eq!(crate_src_root("tests/integration.rs"), "");
     }
 }
