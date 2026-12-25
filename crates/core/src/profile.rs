@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::srp::{SrpGateConfig, SrpGateMode};
 
+/// Default audit skills repository URL used when a project profile does not specify a custom
+/// `audit_skills_source` in `<knowledge_dir>/project-profile.md` (or when `skills-lock.json`
+/// sync receives an empty source).
 pub const DEFAULT_AUDIT_SKILLS_REPO: &str = "https://github.com/rachmanzz/skills";
 pub const PROJECT_PROFILE_REL_PATH: &str = "project-profile.md";
 

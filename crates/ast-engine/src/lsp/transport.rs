@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::process::{Child, ChildStderr, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -298,7 +298,7 @@ fn connect_tcp_bounded(host: &str, port: u16, timeout: Duration) -> Result<TcpSt
 fn reserve_loopback_port() -> Result<u16, AstError> {
     // Godot `--lsp-port` binds IPv4 loopback (`127.0.0.1`) by default; dropping the listener
     // before spawning carries the standard ephemeral-port TOCTOU race if another process binds it.
-    let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|e| {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|e| {
         AstError::ExternalUnavailable(format!(
             "failed to reserve loopback port for Godot LSP: {e}"
         ))
@@ -473,7 +473,7 @@ impl LspClientSession {
         };
         let stderr_tail = spawn_stderr_tail_reader(stderr);
         let mut guard = ChildGuard { child };
-        let addr: std::net::SocketAddr = ([127, 0, 0, 1], port).into();
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         let deadline = Instant::now() + init_timeout;
         let poll = Duration::from_millis(LSP_TCP_CONNECT_POLL_MS);
 
@@ -500,7 +500,7 @@ impl LspClientSession {
             if now >= deadline {
                 let tail = read_stderr_tail(&stderr_tail, false);
                 let base = format!(
-                    "Godot LSP TCP port 127.0.0.1:{port} did not become ready within {}ms",
+                    "Godot LSP TCP port {addr} did not become ready within {}ms",
                     init_timeout.as_millis()
                 );
                 let msg = if tail.is_empty() {
