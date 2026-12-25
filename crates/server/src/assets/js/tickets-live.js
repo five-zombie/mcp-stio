@@ -37,6 +37,15 @@ function startLiveStream() {
   liveSource.addEventListener("ticket.requested", onTicketSse);
   liveSource.addEventListener("ticket.emergency", onTicketSse);
   liveSource.addEventListener("ticket.updated", onTicketSse);
+  liveSource.addEventListener("ticket.parity_review_requested", (e) => {
+    handleSseEvent("ticket.parity_review_requested", e, (ev) => {
+      if (currentWs && ev.workspace_id === currentWs.id) {
+        toast(`Human commit parity review requested for ticket ${ev.ticket_id || ""}`, false);
+        loadTickets();
+      }
+    });
+  });
+  liveSource.addEventListener("ticket.parity_review_decided", onTicketSse);
   liveSource.addEventListener("plan.updated", (e) => {
     handleSseEvent("plan.updated", e, (ev) => {
       if (currentWs && ev.workspace_id === currentWs.id) {

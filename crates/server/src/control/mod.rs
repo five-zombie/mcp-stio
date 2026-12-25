@@ -1012,6 +1012,10 @@ pub fn router(state: SharedState) -> Router {
             "/api/v1/workspaces/{id}/tickets/{ticket_id}/override-verification",
             post(crate::tickets_api::ticket_override_verification),
         )
+        .route(
+            "/api/v1/workspaces/{id}/tickets/{ticket_id}/parity-review",
+            post(crate::tickets_api::ticket_parity_review),
+        )
         // F9 D29 (T-9.9) — Active agent sessions & alias rename
         .route(
             "/api/v1/workspaces/{id}/sessions",

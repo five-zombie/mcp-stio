@@ -30,6 +30,7 @@ use mcp_studio_core::tickets::{
 mod contracts;
 mod escalation;
 mod notices_notes;
+mod parity_review;
 mod refactor_split;
 mod requests;
 #[cfg(test)]
@@ -39,6 +40,7 @@ pub use contracts::*;
 pub use escalation::*;
 use notices_notes::insert_notice;
 pub use notices_notes::*;
+pub use parity_review::*;
 use refactor_split::apply_deferred_blocked_scope_expansion;
 use requests::targets_overlap;
 pub use requests::*;

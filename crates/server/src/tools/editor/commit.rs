@@ -204,6 +204,10 @@ impl ToolRuntime {
         };
         let external_callers =
             self.collect_external_callers_for_ticket(workspace_id, tid, &proj_dir, &manifest)?;
+        let active_human_approval = {
+            let conn = mcp_studio_core::lock(&self.db);
+            repo::active_parity_human_approval(conn.conn(), workspace_id, tid).map_err(fail)?
+        };
         #[cfg(test)]
         let run_parity_gate = !self.bypass_commit_parity_for_test.load(Ordering::Relaxed);
         #[cfg(not(test))]
@@ -212,6 +216,9 @@ impl ToolRuntime {
             split_mappings: &split_mappings,
             explanations: &parity_explanations,
             external_callers: &external_callers,
+            approved_bundle_sha256: active_human_approval
+                .as_ref()
+                .map(|a| a.bundle_sha256.as_str()),
         };
         // Execute Phase 1 + Phase 2 under `self.virtual_editor`, then release the lock BEFORE
         // handling any rejection/escalation that writes to `self.db` (zero nested locks).
@@ -271,6 +278,15 @@ impl ToolRuntime {
                     tid,
                     agent_id,
                     &commit_comment,
+                    raw_payload,
+                    now,
+                )
+            } else if let Some(raw_payload) = e.strip_prefix("commit_parity_approval_mismatch: ") {
+                self.handle_commit_parity_approval_mismatch(
+                    workspace_id,
+                    tid,
+                    agent_id,
+                    active_human_approval.as_ref(),
                     raw_payload,
                     now,
                 )
@@ -558,6 +574,7 @@ impl ToolRuntime {
             &provenance_ids,
             &committed_paths,
             &parity_summary,
+            active_human_approval.as_ref(),
             now,
         );
 
@@ -567,6 +584,7 @@ impl ToolRuntime {
             "comment": commit_comment,
             "bundle_sha256": parity_summary.bundle_sha256,
             "parity_auto_approved": parity_summary.auto_approved,
+            "parity_human_approved": parity_summary.human_approved,
             "split_matches_count": parity_summary.split_matches_count,
             "path": first_path,
             "bytes": first_bytes,
@@ -673,10 +691,17 @@ impl ToolRuntime {
             let manifest = repo::parse_ticket_files(&t.files_json);
             let external_callers =
                 self.collect_external_callers_for_ticket(workspace_id, &tid, &proj_dir, &manifest)?;
+            let active_human_approval = {
+                let conn = mcp_studio_core::lock(&self.db);
+                repo::active_parity_human_approval(conn.conn(), workspace_id, &tid).map_err(fail)?
+            };
             let parity_gate_input = crate::virtual_editor::CommitParityGateInput {
                 split_mappings: &split_mappings,
                 explanations: &parity_explanations,
                 external_callers: &external_callers,
+                approved_bundle_sha256: active_human_approval
+                    .as_ref()
+                    .map(|a| a.bundle_sha256.as_str()),
             };
             let commit_res = {
                 let mut ve = mcp_studio_core::lock(&self.virtual_editor);
@@ -854,6 +879,7 @@ impl ToolRuntime {
                         &merge_prov_ids,
                         &merge_paths,
                         &parity_summary,
+                        active_human_approval.as_ref(),
                         now,
                     );
                 }
@@ -889,6 +915,23 @@ impl ToolRuntime {
                             "code": esc.code,
                             "error": esc.message,
                             "data": esc.data,
+                        }));
+                    } else if let Some(raw_payload) =
+                        e.strip_prefix("commit_parity_approval_mismatch: ")
+                    {
+                        let mm = self.handle_commit_parity_approval_mismatch(
+                            workspace_id,
+                            &tid,
+                            agent_id,
+                            active_human_approval.as_ref(),
+                            raw_payload,
+                            now,
+                        );
+                        errors.push(json!({
+                            "ticket_id": tid,
+                            "code": mm.code,
+                            "error": mm.message,
+                            "data": mm.data,
                         }));
                     } else {
                         errors.push(json!({

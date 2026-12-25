@@ -57,6 +57,8 @@ function renderTicketDetailEmpty() {
   if (body) body.hidden = true;
   const diffFiles = $("td-diff-files");
   if (diffFiles) diffFiles.textContent = "";
+  const prPanel = $("td-parity-review-panel");
+  if (prPanel) prPanel.hidden = true;
   for (const id of ["td-effort", "td-policy", "td-capability"]) {
     const el = $(id);
     if (el) el.hidden = true;
@@ -614,6 +616,12 @@ function renderTicketList() {
     stBadge.className = ticketStateBadgeClass(t.state);
     stBadge.textContent = t.state;
     badges.appendChild(stBadge);
+    if (t.parity_review_pending) {
+      const prBadge = document.createElement("span");
+      prBadge.className = "badge badge-amber";
+      prBadge.textContent = "Parity Review";
+      badges.appendChild(prBadge);
+    }
     if (t.pending_notes > 0) {
       const noteBadge = document.createElement("span");
       noteBadge.className = "badge badge-amber";
@@ -887,6 +895,178 @@ function renderTicketDiff(data) {
 
     card.appendChild(viewer);
     host.appendChild(card);
+  }
+}
+
+function renderParityReviewPanel(pr) {
+  const panel = $("td-parity-review-panel");
+  if (!panel) return;
+  if (!pr || typeof pr !== "object") {
+    panel.hidden = true;
+    return;
+  }
+  panel.hidden = false;
+
+  const statusEl = $("td-pr-status");
+  const status = String(pr.status || (pr.pending ? "pending" : "reviewed"));
+  if (statusEl) {
+    if (pr.pending || status === "pending") {
+      statusEl.className = "badge badge-amber";
+      statusEl.textContent = "Awaiting Human Review";
+    } else if (status === "approved" || status === "consumed") {
+      statusEl.className = "badge badge-emerald";
+      statusEl.textContent = status === "consumed" ? "Approved & Committed" : "Approved (Single-Use Ready)";
+    } else if (status === "rejected" || status === "invalidated") {
+      statusEl.className = "badge badge-rose";
+      statusEl.textContent = status === "invalidated" ? "Approval Invalidated (Buffer Changed)" : "Rejected";
+    } else {
+      statusEl.className = "badge badge-slate";
+      statusEl.textContent = status;
+    }
+  }
+
+  const hashEl = $("td-pr-hash-status");
+  if (hashEl) {
+    if (pr.pending) {
+      hashEl.hidden = false;
+      hashEl.className = pr.bundle_matches ? "badge badge-emerald" : "badge badge-rose";
+      hashEl.textContent = pr.bundle_matches ? "Bundle SHA-256 Verified" : "Bundle SHA-256 Mismatch";
+    } else {
+      hashEl.hidden = true;
+    }
+  }
+
+  const bundleEl = $("td-pr-bundle");
+  if (bundleEl) {
+    const sha = String(pr.bundle_sha256 || "");
+    if (sha) {
+      bundleEl.hidden = false;
+      bundleEl.textContent = `sha256:${sha.slice(0, 12)}…`;
+      bundleEl.title = sha;
+    } else {
+      bundleEl.hidden = true;
+    }
+  }
+
+  const commentEl = $("td-pr-comment");
+  if (commentEl) {
+    commentEl.textContent = pr.comment ? `Commit comment: ${pr.comment}` : "";
+  }
+
+  const escWrap = $("td-pr-escalation");
+  if (escWrap) {
+    escWrap.textContent = "";
+    const reasons = Array.isArray(pr.escalation_reasons) ? pr.escalation_reasons : [];
+    for (const r of reasons) {
+      const chip = document.createElement("span");
+      chip.className = "badge badge-amber";
+      chip.textContent = String(r);
+      escWrap.appendChild(chip);
+    }
+  }
+
+  const missingWrap = $("td-pr-missing-wrap");
+  const missingList = $("td-pr-missing");
+  const missing = Array.isArray(pr.missing) ? pr.missing : [];
+  if (missingWrap && missingList) {
+    missingList.textContent = "";
+    missingWrap.hidden = missing.length === 0;
+    for (const item of missing) {
+      const li = document.createElement("li");
+      li.className = "item-row";
+      const main = document.createElement("div");
+      main.className = "item-row-main";
+      const top = document.createElement("div");
+      top.className = "chip-group";
+      const kindBadge = document.createElement("span");
+      kindBadge.className = "badge badge-rose";
+      kindBadge.textContent = String(item.kind || "missing");
+      const symCode = document.createElement("code");
+      symCode.textContent = item.path ? `${item.path}#${item.symbol || ""}` : String(item.symbol || "");
+      top.append(kindBadge, symCode);
+      if (item.is_public) {
+        const pubBadge = document.createElement("span");
+        pubBadge.className = "badge badge-amber";
+        pubBadge.textContent = "public";
+        top.appendChild(pubBadge);
+      }
+      main.appendChild(top);
+      const callers = Array.isArray(item.dangling_callers) ? item.dangling_callers : [];
+      if (callers.length > 0) {
+        const sub = document.createElement("span");
+        sub.className = "muted xs";
+        const preview = callers.slice(0, 5).map((c) => `${c.path}:${c.line}`).join(", ");
+        sub.textContent = `Dangling callers (${callers.length}): ${preview}`;
+        main.appendChild(sub);
+      }
+      li.appendChild(main);
+      missingList.appendChild(li);
+    }
+  }
+
+  const splitsWrap = $("td-pr-splits-wrap");
+  const splitsList = $("td-pr-splits");
+  const splits = Array.isArray(pr.split_map) ? pr.split_map : [];
+  if (splitsWrap && splitsList) {
+    splitsList.textContent = "";
+    splitsWrap.hidden = splits.length === 0;
+    for (const sp of splits) {
+      const li = document.createElement("li");
+      li.className = "item-row";
+      const main = document.createElement("div");
+      main.className = "item-row-main";
+      const code = document.createElement("code");
+      code.textContent = `${sp.from_path || ""}#${sp.from_symbol || ""} -> ${sp.to_path || ""}#${sp.to_symbol || ""}`;
+      main.appendChild(code);
+      li.appendChild(main);
+      splitsList.appendChild(li);
+    }
+  }
+
+  const expWrap = $("td-pr-explanations-wrap");
+  const expList = $("td-pr-explanations");
+  const explanations = Array.isArray(pr.parity_explanations) ? pr.parity_explanations : [];
+  if (expWrap && expList) {
+    expList.textContent = "";
+    expWrap.hidden = explanations.length === 0;
+    for (const ex of explanations) {
+      const li = document.createElement("li");
+      li.className = "item-row";
+      const main = document.createElement("div");
+      main.className = "item-row-main";
+      const sym = document.createElement("code");
+      sym.textContent = ex.path ? `${ex.path}#${ex.symbol || ""}` : String(ex.symbol || "");
+      const detail = document.createElement("span");
+      detail.className = "muted xs";
+      detail.textContent = `Reason: ${ex.reason || "-"} · Impact: ${ex.impact || "-"} · Replacement: ${ex.replacement || "none"}`;
+      main.append(sym, detail);
+      li.appendChild(main);
+      expList.appendChild(li);
+    }
+  }
+
+  const decEl = $("td-pr-decision-summary");
+  if (decEl) {
+    if (!pr.pending && pr.reviewed_by) {
+      decEl.hidden = false;
+      const when = pr.reviewed_at ? ` · ${new Date(pr.reviewed_at).toLocaleString()}` : "";
+      const noteTxt = pr.review_note ? ` — "${pr.review_note}"` : "";
+      decEl.textContent = `Reviewed by ${pr.reviewed_by}${when}${noteTxt}`;
+    } else {
+      decEl.hidden = true;
+    }
+  }
+
+  const form = $("ticket-parity-review-form");
+  if (form) {
+    form.hidden = !pr.pending;
+    const appBtn = $("btn-td-parity-approve");
+    if (appBtn) {
+      appBtn.disabled = !pr.bundle_matches;
+      appBtn.title = pr.bundle_matches
+        ? "Bind a single-use approval token to the verified bundle SHA-256 and thaw ticket"
+        : "Cannot approve: staged virtual buffers do not match the escalated bundle SHA-256";
+    }
   }
 }
 
@@ -1231,9 +1411,11 @@ function renderTicketDetail(detail) {
     }
   }
 
+  renderParityReviewPanel(detail.parity_review || null);
+
   const notesList = $("td-notes");
   notesList.textContent = "";
-  const notes = detail.notes || [];
+  const notes = (detail.notes || []).filter((n) => n.author !== "system:commit_parity");
   if (!notes.length) {
     const li = document.createElement("li");
     li.className = "muted xs";

@@ -150,6 +150,40 @@
 
                 <hr class="divider">
 
+                <div id="td-parity-review-panel" class="detail-group" hidden>
+                  <div class="meta-row xs">
+                    <strong class="xs">Commit Parity Human Review</strong>
+                    <span id="td-pr-status" class="badge badge-amber">Awaiting Review</span>
+                    <span id="td-pr-hash-status" class="badge badge-slate" hidden>Hash</span>
+                    <code id="td-pr-bundle" hidden></code>
+                  </div>
+                  <p id="td-pr-comment" class="xs"></p>
+                  <div id="td-pr-escalation" class="chip-group"></div>
+                  <div id="td-pr-missing-wrap" class="form-stack" hidden>
+                    <strong class="xs">Missing / Narrowed Capabilities</strong>
+                    <ul id="td-pr-missing" class="item-list"></ul>
+                  </div>
+                  <div id="td-pr-splits-wrap" class="form-stack" hidden>
+                    <strong class="xs">Split Mapping Checked</strong>
+                    <ul id="td-pr-splits" class="item-list"></ul>
+                  </div>
+                  <div id="td-pr-explanations-wrap" class="form-stack" hidden>
+                    <strong class="xs">AI Explanations</strong>
+                    <ul id="td-pr-explanations" class="item-list"></ul>
+                  </div>
+                  <p id="td-pr-decision-summary" class="muted xs" hidden></p>
+                  <form id="ticket-parity-review-form" class="form-stack" hidden>
+                    <label class="field">
+                      <span>Operator Review Note (required on Reject, optional on Approve)</span>
+                      <textarea name="note" rows="2" maxlength="1024" placeholder="Confirm public API reduction is intentional or explain what the AI must restore..."></textarea>
+                    </label>
+                    <div class="btn-row">
+                      <button id="btn-td-parity-approve" type="button" class="btn btn-primary btn-sm">Approve Commit (Bind SHA-256)</button>
+                      <button id="btn-td-parity-reject" type="button" class="btn btn-danger btn-sm">Reject &amp; Return to AI</button>
+                    </div>
+                  </form>
+                </div>
+
                 <div id="td-diff-panel" class="detail-group">
                   <div class="card-head-row">
                     <div class="meta-row xs">

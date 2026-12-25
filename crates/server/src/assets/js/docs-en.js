@@ -617,6 +617,25 @@ window.MCP_STUDIO_DOCS_I18N.en = {
           ],
         },
         {
+          id: "commit-parity-gate",
+          heading: "Native Commit Parity Gate & Human Review Escalation",
+          blocks: [
+            {
+              type: "p",
+              text: "Before `buffer.commit` or `virtual.merge` publishes virtual buffers to disk, MCP Studio enforces a three-layer native Rust **Commit Parity Gate** powered by `tree-sitter` AST analysis (6 languages) and JSON schema/key parity checks:",
+            },
+            {
+              type: "ol",
+              items: [
+                "**Mandatory Technical Comment (`comment`):** Every `buffer.commit` (and per-ticket `virtual.merge`) requires a concrete technical comment (`>= 15` chars and `>= 3` distinct non-generic tokens). Generic phrases like `\"done\"` or `\"fix bug\"` are rejected before touching disk.",
+                "**Layer 1 — Split-Aware AST & JSON Parity:** Evaluates the union of all `update`, `create`, and `delete` files in the ticket. Moving symbols across split files with identical contract hashes and valid re-exports (`pub use`, TS/JS barrel exports, Python `__init__.py`, same Go package) passes with `0%` false loss, while partial split commits missing declared `op: \"create\"` targets are rejected (`partial_split_commit`).",
+                "**Layer 2 — AI Explanation Evaluator (`parity_explanations`):** Vague justifications or fictional replacements are rejected back to the ticket. Only machine-verified false positives or uncalled private symbols may auto-approve; any public contract removal, visibility narrowing, or JSON schema narrowing always escalates to human review.",
+                "**Layer 3 — Human Intervention & Single-Use `bundle_sha256` Binding:** Escalated tickets and their virtual buffers freeze to `pending` (`awaiting human commit parity review`), protected from janitor `expires_at` and idle-session cleanup, and emit SSE `ticket.parity_review_requested`. Operators inspect the **Commit Parity Human Review** panel alongside the **Unified Diff Inspector** and call `POST /api/v1/workspaces/{id}/tickets/{ticket_id}/parity-review` (`approve` or `reject`). Approvals bind a single-use token strictly to the verified `bundle_sha256`—modifying even 1 byte invalidates the approval fail-closed.",
+              ],
+            },
+          ],
+        },
+        {
           id: "worker-bug-escalation",
           heading: "Worker Bug Requests & 1-Minute Emergency Escalation",
           blocks: [

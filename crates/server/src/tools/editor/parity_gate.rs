@@ -44,6 +44,12 @@ struct Phase1ParityEscalatePayload {
     escalation_reasons: Vec<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct Phase1ParityApprovalMismatchPayload {
+    approved_bundle_sha256: String,
+    actual_bundle_sha256: String,
+}
+
 fn normalize_rel(raw: &str) -> String {
     let mut s = raw.trim().replace('\\', "/");
     while let Some(stripped) = s.strip_prefix("./") {
@@ -465,14 +471,75 @@ impl ToolRuntime {
         .with_data(data)
     }
 
+    /// Invalidate a stale one-time human parity approval immediately when the staged buffer hash
+    /// changed even 1 byte after operator approval, and reject the commit fail-closed (`T-44.5`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn handle_commit_parity_approval_mismatch(
+        &self,
+        workspace_id: &str,
+        ticket_id: &str,
+        agent_id: &str,
+        approval: Option<&repo::ParityHumanApproval>,
+        raw_payload: &str,
+        now: i64,
+    ) -> ToolFailure {
+        let parsed: Phase1ParityApprovalMismatchPayload = match serde_json::from_str(raw_payload) {
+            Ok(p) => p,
+            Err(e) => {
+                return ToolFailure::new(
+                    "parity_approval_bundle_mismatch",
+                    format!(
+                        "human parity approval invalidated because staged buffer changed (decode error: {e})"
+                    ),
+                );
+            }
+        };
+
+        let token = approval
+            .map(|a| a.approval_token.as_str())
+            .unwrap_or("unknown");
+        {
+            let conn = mcp_studio_core::lock(&self.db);
+            if repo::record_parity_approval_invalidated(
+                conn.conn(),
+                workspace_id,
+                ticket_id,
+                agent_id,
+                token,
+                &parsed.approved_bundle_sha256,
+                &parsed.actual_bundle_sha256,
+                now,
+            )
+            .is_err()
+            {
+                self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        ToolFailure::new(
+            "parity_approval_bundle_mismatch",
+            format!(
+                "human parity approval for ticket '{ticket_id}' was invalidated because the staged buffer changed (approved bundle {}, actual bundle {}); re-submit commit for parity verification",
+                parsed.approved_bundle_sha256, parsed.actual_bundle_sha256
+            ),
+        )
+        .with_data(json!({
+            "ticket_id": ticket_id,
+            "approved_bundle_sha256": parsed.approved_bundle_sha256,
+            "actual_bundle_sha256": parsed.actual_bundle_sha256,
+            "approval_invalidated": true,
+        }))
+    }
+
     /// Clear tracked parity rejection counter for `(workspace_id, ticket_id)` on commit or discard.
     pub(super) fn clear_ticket_parity_reject_count(&self, workspace_id: &str, ticket_id: &str) {
         let mut map = mcp_studio_core::lock(&self.parity_reject_counts);
         map.remove(&(workspace_id.to_string(), ticket_id.to_string()));
     }
 
-    /// Record validated commit `comment`, `bundle_sha256`, `provenance_ids`, and optional
-    /// `commit_parity.auto_approved` audit event after atomic publish succeeds (`T-44.3`).
+    /// Record validated commit `comment`, `bundle_sha256`, `provenance_ids`, optional
+    /// `commit_parity.auto_approved`, and consume any single-use human approval after atomic
+    /// publish succeeds (`T-44.3`, `T-44.5`).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn record_commit_parity_audit(
         &self,
@@ -483,6 +550,7 @@ impl ToolRuntime {
         provenance_ids: &[i64],
         committed_paths: &[String],
         parity_summary: &CommitParityAuditSummary,
+        human_approval: Option<&repo::ParityHumanApproval>,
         now: i64,
     ) {
         self.clear_ticket_parity_reject_count(workspace_id, ticket_id);
@@ -493,6 +561,7 @@ impl ToolRuntime {
             "provenance_ids": provenance_ids,
             "paths": committed_paths,
             "parity_auto_approved": parity_summary.auto_approved,
+            "parity_human_approved": parity_summary.human_approved,
             "split_matches_count": parity_summary.split_matches_count,
         });
         let commit_meta_str =
@@ -511,6 +580,23 @@ impl ToolRuntime {
             now,
         )
         .is_err()
+        {
+            self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+        }
+
+        if parity_summary.human_approved
+            && let Some(app) = human_approval
+            && repo::record_parity_approval_consumed(
+                conn.conn(),
+                workspace_id,
+                ticket_id,
+                agent_id,
+                &app.approval_token,
+                &parity_summary.bundle_sha256,
+                &app.approved_by,
+                now,
+            )
+            .is_err()
         {
             self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
         }

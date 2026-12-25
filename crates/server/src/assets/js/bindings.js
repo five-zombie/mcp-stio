@@ -1580,6 +1580,39 @@ function bind() {
     }
   });
 
+  $("ticket-parity-review-form")?.addEventListener("submit", (e) => {
+    e.preventDefault();
+  });
+  const submitParityReview = async (decision) => {
+    if (!currentWs || !selectedTicketId) return;
+    const form = $("ticket-parity-review-form");
+    const note = form && form.note ? form.note.value.trim() : "";
+    if (decision === "reject" && !note) {
+      toast("Operator note is required when rejecting a commit parity review", false);
+      if (form && form.note) form.note.focus();
+      return;
+    }
+    const res = await api.post(
+      `/api/v1/workspaces/${currentWs.id}/tickets/${encodeURIComponent(selectedTicketId)}/parity-review`,
+      { decision, note },
+      api.csrf
+    );
+    if (res.ok) {
+      if (form && form.note) form.note.value = "";
+      toast(
+        decision === "approve"
+          ? "Commit parity approved (single-use SHA-256 token bound; ticket thawed)"
+          : "Commit parity rejected and operator note sent to AI",
+        true
+      );
+      await loadTickets();
+    } else {
+      toast(errMsg(res.data, "Failed to submit commit parity review"), false);
+    }
+  };
+  $("btn-td-parity-approve")?.addEventListener("click", () => submitParityReview("approve"));
+  $("btn-td-parity-reject")?.addEventListener("click", () => submitParityReview("reject"));
+
   $("ticket-override-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     if (!currentWs || !selectedTicketId) return;

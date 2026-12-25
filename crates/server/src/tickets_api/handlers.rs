@@ -110,7 +110,7 @@ pub async fn ticket_get(
         .effective_ticket_tree_stamp(&ws.id, &ticket_id)
         .unwrap_or_default();
 
-    let detail = {
+    let (mut detail, parity_snapshot, is_parity_pending, manifest) = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
         let t = repo::get_ticket(conn.conn(), &ws.id, &ticket_id)
             .map_err(|_| {
@@ -210,8 +210,19 @@ pub async fn ticket_get(
 
         let srp_waivers = list_ticket_srp_waivers_json(conn.conn(), &ws.id, &t.id)?;
         let srp_split = ticket_srp_split_json(&t);
+        let parity_snapshot = repo::latest_parity_review_snapshot(conn.conn(), &ws.id, &t.id)
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "db_error",
+                    "database error",
+                )
+            })?;
+        let is_parity_pending =
+            mcp_studio_core::tickets::is_pending_parity_review(&t.state, &t.pending_reason);
+        let manifest = repo::parse_ticket_files(&t.files_json);
 
-        json!({
+        let body = json!({
             "ticket": ticket_summary_json(&t, session_alias, created_by_alias, contracts.len(), pending),
             "srp_split": srp_split,
             "srp_waivers": srp_waivers,
@@ -238,8 +249,39 @@ pub async fn ticket_get(
                 "overridden": verification_overridden,
             },
             "audit": audit_rows,
-        })
+        });
+        (body, parity_snapshot, is_parity_pending, manifest)
     };
+
+    let current_bundle_sha256 = if parity_snapshot.is_some() && is_parity_pending {
+        let mut ve = mcp_studio_core::lock(&state.runtime.virtual_editor);
+        match ve.compute_ticket_bundle_sha256(&ws.id, &ticket_id, &manifest) {
+            Ok(sha) => sha,
+            Err(e) => {
+                state.control.logger.warn(
+                    "failed to compute live bundle_sha256 for ticket parity review detail",
+                    &[
+                        crate::logging::field("workspace_id", &ws.id),
+                        crate::logging::field("ticket_id", &ticket_id),
+                        crate::logging::field("error", &e),
+                    ],
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(obj) = detail.as_object_mut() {
+        obj.insert(
+            "parity_review".to_string(),
+            super::parity_review::build_parity_review_json(
+                parity_snapshot,
+                current_bundle_sha256,
+                is_parity_pending,
+            ),
+        );
+    }
 
     Ok((StatusCode::OK, Json(json!({ "data": detail }))).into_response())
 }

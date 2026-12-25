@@ -22,6 +22,7 @@ mod tests;
 
 mod diff_redact;
 mod handlers;
+mod parity_review;
 mod plans;
 mod sessions;
 
@@ -30,6 +31,7 @@ pub use handlers::{
     ticket_get, ticket_override_verification, ticket_reject_request, ticket_release_ownership,
     ticket_review_request, ticket_set_priority, tickets_list,
 };
+pub use parity_review::{ParityReviewBody, ticket_parity_review};
 pub use plans::{PlansQuery, RejectPlanBody, plan_approve, plan_get, plan_reject, plans_list};
 pub use sessions::{
     DelegateKnowledgeWriteBody, DelegateLspExecBody, DelegateTicketCreateBody,
@@ -257,6 +259,7 @@ pub(super) fn ticket_summary_json(
         "ticket_type": t.ticket_type,
         "state": t.state,
         "pending_reason": t.pending_reason,
+        "parity_review_pending": mcp_studio_core::tickets::is_pending_parity_review(&t.state, &t.pending_reason),
         "owner_agent": t.owner_agent,
         "mcp_session_id": t.mcp_session_id,
         "session_alias": session_alias,

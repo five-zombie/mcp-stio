@@ -736,6 +736,102 @@ impl VirtualEditorManager {
         out
     }
 
+    /// Compute the exact deterministic `bundle_sha256` across all staged non-delete virtual
+    /// buffers and manifest whole-file deletes for `(workspace_id, ticket_id)` (`F44` / `T-44.5`).
+    ///
+    /// Uses the exact same stitching and entry ordering as Phase-1 `prepare_phase1_parity`,
+    /// guaranteeing 100% byte identity for human parity approval verification. Returns `Ok(None)`
+    /// when no staged buffer or whole-file delete exists for `ticket_id`.
+    pub fn compute_ticket_bundle_sha256(
+        &mut self,
+        workspace_id: &str,
+        ticket_id: &str,
+        manifest: &[FileTarget],
+    ) -> Result<Option<String>, String> {
+        let mut whole_file_deletes: Vec<String> = manifest
+            .iter()
+            .filter(|t| t.op == FileOp::Delete && t.symbol.is_none())
+            .map(|t| t.path.clone())
+            .collect();
+        whole_file_deletes.sort();
+        whole_file_deletes.dedup();
+
+        let Some(ws) = self.workspaces.get_mut(workspace_id) else {
+            if whole_file_deletes.is_empty() {
+                return Ok(None);
+            }
+            let entries: Vec<mcp_studio_core::commit_parity::BundleFileEntry<'_>> =
+                whole_file_deletes
+                    .iter()
+                    .map(|p| mcp_studio_core::commit_parity::BundleFileEntry {
+                        path: p.as_str(),
+                        deleted: true,
+                        bytes: &[],
+                    })
+                    .collect();
+            return Ok(Some(mcp_studio_core::commit_parity::compute_bundle_sha256(
+                &entries,
+            )));
+        };
+
+        let mut ticket_paths: Vec<String> = ws
+            .sessions
+            .keys()
+            .filter(|(tid, _)| tid == ticket_id)
+            .map(|(_, p)| p.clone())
+            .collect();
+        ticket_paths.sort();
+
+        if ticket_paths.is_empty() && whole_file_deletes.is_empty() {
+            return Ok(None);
+        }
+
+        let mut owned_stitched: Vec<(String, Vec<u8>)> = Vec::with_capacity(ticket_paths.len());
+        for path in &ticket_paths {
+            let Some(sess) = ws
+                .sessions
+                .get(&(ticket_id.to_string(), path.clone()))
+                .cloned()
+            else {
+                continue;
+            };
+            if sess.staged_delete {
+                continue;
+            }
+            let store_id = session_store_id(ticket_id, path);
+            ensure_materialized_in(
+                &mut ws.store,
+                &ws.project_dir,
+                &store_id,
+                path,
+                &sess.base_trunk,
+            )?;
+            let stitched = stitch_session_bytes(ws, path, &sess)
+                .map_err(|e| format!("failed stitching '{path}' for bundle hash: {e}"))?;
+            owned_stitched.push((path.clone(), stitched));
+        }
+
+        let mut entries: Vec<mcp_studio_core::commit_parity::BundleFileEntry<'_>> =
+            Vec::with_capacity(owned_stitched.len() + whole_file_deletes.len());
+        for (path, bytes) in &owned_stitched {
+            entries.push(mcp_studio_core::commit_parity::BundleFileEntry {
+                path: path.as_str(),
+                deleted: false,
+                bytes: bytes.as_slice(),
+            });
+        }
+        for del_path in &whole_file_deletes {
+            entries.push(mcp_studio_core::commit_parity::BundleFileEntry {
+                path: del_path.as_str(),
+                deleted: true,
+                bytes: &[],
+            });
+        }
+        Ok(Some(mcp_studio_core::commit_parity::compute_bundle_sha256(
+            &entries,
+        )))
+    }
+
     pub fn freeze_ticket(&mut self, workspace_id: &str, ticket_id: &str) {
         if let Some(ws) = self.workspaces.get_mut(workspace_id) {
             for ((tid, _), sess) in ws.sessions.iter_mut() {

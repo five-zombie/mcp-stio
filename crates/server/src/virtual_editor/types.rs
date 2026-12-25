@@ -95,18 +95,21 @@ pub struct RequiredPublicSymbol {
     pub origin_paths: Vec<String>,
 }
 
-/// Pre-loaded Commit Parity Gate inputs prepared outside `VirtualEditorManager` lock (`T-44.3`).
+/// Pre-loaded Commit Parity Gate inputs prepared outside `VirtualEditorManager` lock (`T-44.3`, `T-44.5`).
 pub struct CommitParityGateInput<'a> {
     pub split_mappings: &'a [SplitMapping],
     pub explanations: &'a [ParityExplanation],
     pub external_callers: &'a BTreeMap<String, Vec<SymbolCallerRef>>,
+    /// One-time human approval bound to a single `bundle_sha256` (`T-44.5`).
+    pub approved_bundle_sha256: Option<&'a str>,
 }
 
-/// Summary of Phase-1 Commit Parity Gate execution returned on successful publish (`T-44.3`).
+/// Summary of Phase-1 Commit Parity Gate execution returned on successful publish (`T-44.3`, `T-44.5`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CommitParityAuditSummary {
     pub bundle_sha256: String,
     pub auto_approved: bool,
+    pub human_approved: bool,
     pub verified_notes: Vec<String>,
     pub split_matches_count: usize,
 }

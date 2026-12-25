@@ -617,6 +617,25 @@ window.MCP_STUDIO_DOCS_I18N.id = {
           ],
         },
         {
+          id: "commit-parity-gate",
+          heading: "Commit Parity Gate Native & Eskalasi Human Review",
+          blocks: [
+            {
+              type: "p",
+              text: "Sebelum `buffer.commit` atau `virtual.merge` memublikasikan buffer virtual ke disk, MCP Studio menegakkan **Commit Parity Gate** tiga lapis berbasis AST `tree-sitter` native Rust (6 bahasa) serta pengecekan paritas kunci & skema JSON:",
+            },
+            {
+              type: "ol",
+              items: [
+                "**Komentar Teknis Wajib (`comment`):** Setiap `buffer.commit` (dan setiap tiket pada `virtual.merge`) wajib menyertakan komentar teknis konkret (`>= 15` karakter dan `>= 3` token non-generik). Frasa umum seperti `\"done\"`, `\"fix bug\"`, atau `\"rapikan kode\"` ditolak sebelum menyentuh disk.",
+                "**Lapis 1 — Paritas AST & JSON Sadar Pemecahan File (*Split-Aware*):** Mengevaluasi gabungan seluruh berkas `update`, `create`, dan `delete` dalam satu tiket. Pemindahan simbol lintas berkas pecahan dengan hash kontrak identik serta re-export valid (`pub use`, barrel export TS/JS, `__init__.py` Python, atau package Go yang sama) lulus dengan `0%` *false loss*, sedangkan *partial split commit* yang belum men-stage target `op: \"create\"` langsung ditolak (`partial_split_commit`).",
+                "**Lapis 2 — Evaluator Alasan AI (`parity_explanations`):** Alasan generik atau simbol pengganti fiktif ditolak kembali ke tiket. Auto-approve hanya berlaku untuk *false positive* yang terbukti mesin atau simbol privat tanpa pemanggil aktif; setiap penghapusan/penyempitan kontrak publik maupun skema JSON wajib dieskalasi ke manusia.",
+                "**Lapis 3 — Human Intervention & Pengikatan `bundle_sha256` Sekali Pakai:** Tiket dan buffer virtual yang dieskalasi dibekukan ke `pending` (`awaiting human commit parity review`), terlindungi dari janitor `expires_at` maupun kedaluwarsa sesi idle, dan memancarkan SSE `ticket.parity_review_requested`. Operator meninjau panel **Commit Parity Human Review** bersama **Unified Diff Inspector** lalu memutuskan `approve` atau `reject` via `POST /api/v1/workspaces/{id}/tickets/{ticket_id}/parity-review`. Persetujuan mengikat token sekali pakai tepat pada `bundle_sha256` terverifikasi—mengubah 1 byte saja otomatis menghanguskan persetujuan secara *fail-closed*.",
+              ],
+            },
+          ],
+        },
+        {
           id: "worker-bug-escalation",
           heading: "Laporan Bug Worker & Eskalasi Darurat 1 Menit",
           blocks: [

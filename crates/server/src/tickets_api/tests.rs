@@ -4352,3 +4352,574 @@ async fn t_43_7_ticket_diff_srp_split_waivers_and_workspace_srp_metrics() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[tokio::test]
+async fn t_44_5_parity_review_api_reject_approve_hash_binding_csrf_and_isolation() {
+    let dir = std::env::temp_dir().join(format!(
+        "mcp-studio-t44-5-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let proj_a = dir.join("proj-a");
+    let proj_b = dir.join("proj-b");
+    std::fs::create_dir_all(proj_a.join(".knowledges/docs")).unwrap();
+    std::fs::create_dir_all(proj_a.join("src")).unwrap();
+    std::fs::create_dir_all(proj_b.join(".knowledges/docs")).unwrap();
+    std::fs::write(proj_a.join(".knowledges/docs/plan.md"), "# Parity Plan\n").unwrap();
+    std::fs::write(
+        proj_a.join(".knowledges/project-profile.md"),
+        "---\nschema_version: 1\n---\n# Project\n",
+    )
+    .unwrap();
+    let orig_src = "pub fn public_api(x: i32) -> i32 { x + 1 }\n";
+    std::fs::write(proj_a.join("src/api.rs"), orig_src).unwrap();
+
+    let db_path = dir.join("t44_5.db");
+    let db = mcp_studio_storage::db::Db::open(&db_path).unwrap();
+    mcp_studio_storage::db::migrate(&db, &db_path, &dir.join("backups"), 1).unwrap();
+
+    let ws_a = mcp_studio_storage::workspaces::create(
+        db.conn(),
+        &mcp_studio_storage::workspaces::NewWorkspace {
+            slug: "parity-ws-a".into(),
+            title: "Parity WS A".into(),
+            description: String::new(),
+            project_dir: proj_a.to_string_lossy().into_owned(),
+            host: "127.0.0.1".into(),
+            preferred_port: None,
+            mcp_name: "mcp-parity-a".into(),
+            mcp_version: "0.1.0".into(),
+            mcp_instructions: String::new(),
+            auth_mode: "none".into(),
+            auto_start: false,
+            symbol_source: "treesitter".into(),
+            ignored_paths_json: "[]".into(),
+        },
+        10,
+    )
+    .unwrap();
+    let ws_b = mcp_studio_storage::workspaces::create(
+        db.conn(),
+        &mcp_studio_storage::workspaces::NewWorkspace {
+            slug: "parity-ws-b".into(),
+            title: "Parity WS B".into(),
+            description: String::new(),
+            project_dir: proj_b.to_string_lossy().into_owned(),
+            host: "127.0.0.1".into(),
+            preferred_port: None,
+            mcp_name: "mcp-parity-b".into(),
+            mcp_version: "0.1.0".into(),
+            mcp_instructions: String::new(),
+            auth_mode: "none".into(),
+            auto_start: false,
+            symbol_source: "treesitter".into(),
+            ignored_paths_json: "[]".into(),
+        },
+        11,
+    )
+    .unwrap();
+    mcp_studio_storage::profile::set_workspace_profiling_skipped(db.conn(), &ws_a.id, true, 12)
+        .unwrap();
+    mcp_studio_storage::profile::set_user_profile_skipped(db.conn(), true, 12).unwrap();
+
+    let rt = ToolRuntime::new(db, 60_000);
+    rt.start_queue();
+    let state = build_state(
+        &Config::default(),
+        &dir.to_string_lossy(),
+        rt.clone(),
+        Some("tok-t44-5"),
+        Arc::new(Logger::new(Level::Error)),
+    );
+    let app = control::router(state.clone());
+
+    // Setup operator account & extract session cookie + CSRF token.
+    let mut setup_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/setup")
+        .header(header::HOST, CP_HOST)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-setup-token", "tok-t44-5")
+        .body(Body::from(
+            json!({
+                "username": "operator",
+                "display_name": "Operator",
+                "password": "password-t44-5-strong-2026"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    setup_req
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 45445))));
+    let setup_res = app.clone().oneshot(setup_req).await.unwrap();
+    assert_eq!(setup_res.status(), StatusCode::CREATED);
+    let cookie = setup_res
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let setup_j = read_json(setup_res).await;
+    let csrf = setup_j["data"]["csrf_token"].as_str().unwrap().to_string();
+
+    // Seed delegated MCP session and create + claim + patch a ticket that narrows a public fn.
+    let sid = "44556677-8899-4aaa-8bbb-ccccccccdddd";
+    {
+        let conn = mcp_studio_core::lock(&rt.db);
+        let t_now = now_ms();
+        mcp_studio_storage::mcp_sessions::upsert_session(
+            conn.conn(),
+            &ws_a.id,
+            sid,
+            mcp_studio_storage::mcp_sessions::SOURCE_BODY_UUID,
+            Some("worker"),
+            "2025-03-26",
+            3_600_000,
+            t_now,
+        )
+        .unwrap();
+        mcp_studio_storage::mcp_sessions::set_ticket_create_delegate(
+            conn.conn(),
+            &ws_a.id,
+            sid,
+            true,
+            "user",
+            Some("operator"),
+            t_now,
+        )
+        .unwrap();
+    }
+
+    let tid = rt
+        .call_in_workspace_with_session(
+            &ws_a.id,
+            "worker",
+            Some(sid),
+            &json!({
+                "name": "ticket.create",
+                "arguments": {
+                    "title": "Narrow public_api export visibility",
+                    "knowledge_refs": [".knowledges/docs/plan.md"],
+                    "files": [{ "op": "update", "path": "src/api.rs" }]
+                }
+            }),
+        )
+        .await
+        .unwrap()["ticket_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    rt.call_in_workspace_with_session(
+        &ws_a.id,
+        "worker",
+        Some(sid),
+        &json!({ "name": "ticket.claim", "arguments": { "ticket_id": tid } }),
+    )
+    .await
+    .unwrap();
+    rt.call_in_workspace_with_session(
+        &ws_a.id,
+        "worker",
+        Some(sid),
+        &json!({ "name": "buffer.open", "arguments": { "ticket_id": tid, "path": "src/api.rs" } }),
+    )
+    .await
+    .unwrap();
+    let narrowed_v1 = "pub(crate) fn public_api(x: i32) -> i32 { x + 1 }\n";
+    rt.call_in_workspace_with_session(
+        &ws_a.id,
+        "worker",
+        Some(sid),
+        &json!({
+            "name": "buffer.patch",
+            "arguments": {
+                "ticket_id": tid,
+                "path": "src/api.rs",
+                "mode": "replace",
+                "replacement": narrowed_v1
+            }
+        }),
+    )
+    .await
+    .unwrap();
+
+    let commit_args = json!({
+        "name": "buffer.commit",
+        "arguments": {
+            "ticket_id": tid,
+            "comment": "Restrict public_api visibility to crate-internal after facade migration",
+            "parity_explanations": [{
+                "symbol": "public_api",
+                "path": "src/api.rs",
+                "reason": "Restricting public_api export so external callers use new v2 facade",
+                "impact": "External crates calling public_api directly must migrate to facade",
+                "replacement": "none"
+            }]
+        }
+    });
+
+    // 1. Escalate to human review -> freezes ticket in `pending`.
+    let esc1 = rt
+        .call_in_workspace_with_session(&ws_a.id, "worker", Some(sid), &commit_args)
+        .await
+        .unwrap_err();
+    assert_eq!(esc1.code, "pending_human_review");
+    let bundle_sha_v1 = esc1.data.as_ref().unwrap()["bundle_sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. GET /tickets & GET /tickets/{id} expose `parity_review_pending` and structured `parity_review`.
+    let list_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/v1/workspaces/{}/tickets", ws_a.id))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_res.status(), StatusCode::OK);
+    let list_j = read_json(list_res).await;
+    assert_eq!(list_j["data"]["tickets"][0]["parity_review_pending"], true);
+
+    let det_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/v1/workspaces/{}/tickets/{}", ws_a.id, tid))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(det_res.status(), StatusCode::OK);
+    let det_j = read_json(det_res).await;
+    assert_eq!(det_j["data"]["parity_review"]["pending"], true);
+    assert_eq!(det_j["data"]["parity_review"]["bundle_matches"], true);
+    assert_eq!(
+        det_j["data"]["parity_review"]["bundle_sha256"],
+        bundle_sha_v1
+    );
+    assert_eq!(
+        det_j["data"]["parity_review"]["missing"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 3. CSRF enforcement: missing `x-csrf-token` returns 403.
+    let no_csrf = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!(
+                    "/api/v1/workspaces/{}/tickets/{}/parity-review",
+                    ws_a.id, tid
+                ))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "decision": "approve", "note": "ok" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+
+    // 4. Cross-workspace isolation (D21): workspace B cannot review workspace A's ticket.
+    let cross_ws = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!(
+                    "/api/v1/workspaces/{}/tickets/{}/parity-review",
+                    ws_b.id, tid
+                ))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "decision": "approve", "note": "ok" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cross_ws.status(), StatusCode::NOT_FOUND);
+
+    // 5. Validation errors: bad decision -> 422; reject without note -> 422.
+    let bad_dec = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!(
+                    "/api/v1/workspaces/{}/tickets/{}/parity-review",
+                    ws_a.id, tid
+                ))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "decision": "maybe", "note": "x" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_dec.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let empty_rej = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!(
+                    "/api/v1/workspaces/{}/tickets/{}/parity-review",
+                    ws_a.id, tid
+                ))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "decision": "reject", "note": "   " }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty_rej.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 6. Operator Reject -> thaws `pending -> claimed`, sends piggyback notice, keeps disk clean.
+    let rej_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!(
+                    "/api/v1/workspaces/{}/tickets/{}/parity-review",
+                    ws_a.id, tid
+                ))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "decision": "reject",
+                        "note": "Keep public_api exported until deprecation window ends"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rej_res.status(), StatusCode::OK);
+    let rej_j = read_json(rej_res).await;
+    assert_eq!(rej_j["data"]["decision"], "reject");
+    assert_eq!(rej_j["data"]["state"], "claimed");
+    assert_eq!(
+        std::fs::read_to_string(proj_a.join("src/api.rs")).unwrap(),
+        orig_src
+    );
+    let op_notes =
+        crate::tools::pending_operator_notes_for_workspace(&rt, &ws_a.id, "worker", Some(sid));
+    assert!(
+        op_notes.iter().any(|n| n["note"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Keep public_api exported")),
+        "rejection note must piggyback to AI via _operator_notes"
+    );
+
+    // 7. Re-escalate -> Operator Approve -> AI mutates 1 byte -> commit MUST fail closed (`parity_approval_bundle_mismatch`).
+    let esc2 = rt
+        .call_in_workspace_with_session(&ws_a.id, "worker", Some(sid), &commit_args)
+        .await
+        .unwrap_err();
+    assert_eq!(esc2.code, "pending_human_review");
+
+    let app1_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!(
+                    "/api/v1/workspaces/{}/tickets/{}/parity-review",
+                    ws_a.id, tid
+                ))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "decision": "approve",
+                        "note": "Approved narrowing for v2 release"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(app1_res.status(), StatusCode::OK);
+    let app1_j = read_json(app1_res).await;
+    assert_eq!(app1_j["data"]["decision"], "approve");
+    assert_eq!(app1_j["data"]["state"], "claimed");
+    assert_eq!(app1_j["data"]["bundle_sha256"], bundle_sha_v1);
+    assert!(
+        app1_j["data"]["approval_token_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("cpa_")
+    );
+
+    // AI modifies 1 byte in buffer after approval (`x + 1` -> `x + 2`).
+    let narrowed_v2 = "pub(crate) fn public_api(x: i32) -> i32 { x + 2 }\n";
+    rt.call_in_workspace_with_session(
+        &ws_a.id,
+        "worker",
+        Some(sid),
+        &json!({
+            "name": "buffer.patch",
+            "arguments": {
+                "ticket_id": tid,
+                "path": "src/api.rs",
+                "mode": "replace",
+                "replacement": narrowed_v2
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let mismatch = rt
+        .call_in_workspace_with_session(&ws_a.id, "worker", Some(sid), &commit_args)
+        .await
+        .unwrap_err();
+    assert_eq!(mismatch.code, "parity_approval_bundle_mismatch");
+    assert_eq!(
+        mismatch.data.as_ref().unwrap()["approval_invalidated"],
+        true
+    );
+    assert_eq!(
+        std::fs::read_to_string(proj_a.join("src/api.rs")).unwrap(),
+        orig_src,
+        "tampered buffer after approval must NOT write to disk"
+    );
+
+    // 8. Re-escalate v2 -> Operator Approve -> AI commits untouched buffer -> publishes to disk & consumes token!
+    let esc3 = rt
+        .call_in_workspace_with_session(&ws_a.id, "worker", Some(sid), &commit_args)
+        .await
+        .unwrap_err();
+    assert_eq!(esc3.code, "pending_human_review");
+    let bundle_sha_v2 = esc3.data.as_ref().unwrap()["bundle_sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(bundle_sha_v2, bundle_sha_v1);
+
+    let app2_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!(
+                    "/api/v1/workspaces/{}/tickets/{}/parity-review",
+                    ws_a.id, tid
+                ))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "decision": "approve",
+                        "note": "Approved v2 bundle"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(app2_res.status(), StatusCode::OK);
+
+    let ok_commit = rt
+        .call_in_workspace_with_session(&ws_a.id, "worker", Some(sid), &commit_args)
+        .await
+        .unwrap();
+    assert_eq!(ok_commit["committed"], true);
+    assert_eq!(ok_commit["parity_human_approved"], true);
+    assert_eq!(ok_commit["bundle_sha256"], bundle_sha_v2);
+    assert_eq!(
+        std::fs::read_to_string(proj_a.join("src/api.rs")).unwrap(),
+        narrowed_v2
+    );
+
+    // Verify single-use token is consumed and cannot be reused.
+    {
+        let conn = mcp_studio_core::lock(&rt.db);
+        let active = repo::active_parity_human_approval(conn.conn(), &ws_a.id, &tid).unwrap();
+        assert!(
+            active.is_none(),
+            "one-time human approval token must be consumed after publish"
+        );
+    }
+
+    // 9. Verify Dashboard embedded assets include CSP-safe Human Review Panel & docs in EN + ID.
+    let index_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/")
+                .header(header::HOST, CP_HOST)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(index_res.status(), StatusCode::OK);
+    let index_html = String::from_utf8(
+        index_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(index_html.contains("td-parity-review-panel"));
+    assert!(index_html.contains("btn-td-parity-approve"));
+    assert!(index_html.contains("btn-td-parity-reject"));
+
+    std::fs::remove_dir_all(&dir).ok();
+}

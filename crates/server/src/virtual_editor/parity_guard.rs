@@ -237,6 +237,10 @@ pub(super) fn is_partial_split_staged(
 }
 
 /// Evaluate Layer-1 & Layer-2 Commit Parity Gate against prepared Phase-1 surfaces.
+///
+/// When an active one-time human approval bound to `approved_bundle_sha256` exists (`T-44.5`),
+/// an exact 100% hash match allows publishing cleanly, while any 1-byte mismatch fails closed
+/// with `commit_parity_approval_mismatch` so the stale approval is immediately invalidated.
 pub(super) fn evaluate_phase1_commit_parity(
     manifest: &[FileTarget],
     prepared: &PreparedPhase1Parity,
@@ -248,6 +252,25 @@ pub(super) fn evaluate_phase1_commit_parity(
         split_mappings: parity_in.split_mappings,
         external_callers: parity_in.external_callers,
     });
+
+    if let Some(approved_sha) = parity_in.approved_bundle_sha256 {
+        if prepared.bundle_sha256 == approved_sha {
+            return Ok(CommitParityAuditSummary {
+                bundle_sha256: prepared.bundle_sha256.clone(),
+                auto_approved: false,
+                human_approved: true,
+                verified_notes: vec![format!("human_approved:{approved_sha}")],
+                split_matches_count: report.split_matches.len(),
+            });
+        }
+        let payload = serde_json::json!({
+            "approved_bundle_sha256": approved_sha,
+            "actual_bundle_sha256": prepared.bundle_sha256,
+            "report": report,
+        });
+        return Err(format!("commit_parity_approval_mismatch: {payload}"));
+    }
+
     let decision =
         evaluate_parity_explanations(report, &prepared.staged_files, parity_in.explanations);
 
@@ -255,6 +278,7 @@ pub(super) fn evaluate_phase1_commit_parity(
         ParityGateDecision::Pass { report } => Ok(CommitParityAuditSummary {
             bundle_sha256: prepared.bundle_sha256.clone(),
             auto_approved: false,
+            human_approved: false,
             verified_notes: Vec::new(),
             split_matches_count: report.split_matches.len(),
         }),
@@ -264,6 +288,7 @@ pub(super) fn evaluate_phase1_commit_parity(
         } => Ok(CommitParityAuditSummary {
             bundle_sha256: prepared.bundle_sha256.clone(),
             auto_approved: true,
+            human_approved: false,
             verified_notes,
             split_matches_count: report.split_matches.len(),
         }),
