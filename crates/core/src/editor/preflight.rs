@@ -291,8 +291,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn i2_b1_gofmt_fallback_enforces_bounded_timeout() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = std::env::temp_dir().join(format!(
             "mcp-preflight-timeout-{}-{}",
             std::process::id(),
@@ -303,10 +301,18 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let fake_gofmt = dir.join("fake-gofmt");
-        std::fs::write(&fake_gofmt, "#!/bin/sh\nsleep 5\n").unwrap();
-        let mut perms = std::fs::metadata(&fake_gofmt).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&fake_gofmt, perms).unwrap();
+        // Write the script from a child shell so this test process never holds a
+        // writable fd to it, avoiding Linux ETXTBSY races when sibling tests fork.
+        let status = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '#!/bin/sh\\nsleep 5\\n' > \"$1\" && chmod 755 \"$1\"",
+                "--",
+            ])
+            .arg(&fake_gofmt)
+            .status()
+            .unwrap();
+        assert!(status.success(), "failed to create fake-gofmt script");
 
         let simulated_ts_err = Err(SyntaxError {
             message: "error node: ERROR".to_string(),
