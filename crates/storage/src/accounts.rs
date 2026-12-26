@@ -1649,6 +1649,67 @@ pub fn has_webauthn_credentials(conn: &Connection, user_id: i64) -> Result<bool,
     Ok(count > 0)
 }
 
+/// Fixed lifetime of a trusted-device MFA bypass cookie (24 hours).
+pub const MFA_REMEMBER_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// Store a hashed opaque trusted-device token after MFA verification succeeds.
+pub fn insert_mfa_trusted_device(
+    conn: &Connection,
+    user_id: i64,
+    token_hash: &[u8],
+    now: i64,
+    ttl_ms: i64,
+) -> Result<(), AccountError> {
+    conn.execute(
+        "DELETE FROM mfa_trusted_devices WHERE expires_at <= ?1",
+        params![now],
+    )
+    .map_err(sql)?;
+    conn.execute(
+        "INSERT INTO mfa_trusted_devices (token_hash, user_id, created_at, expires_at, last_used_at)
+         VALUES (?1, ?2, ?3, ?4, ?3)",
+        params![token_hash, user_id, now, now.saturating_add(ttl_ms)],
+    )
+    .map_err(sql)?;
+    Ok(())
+}
+
+/// Atomically verify an unexpired trusted-device token and update `last_used_at`
+/// without extending its fixed `expires_at` deadline.
+pub fn verify_mfa_trusted_device(
+    conn: &Connection,
+    user_id: i64,
+    token_hash: &[u8],
+    now: i64,
+) -> Result<bool, AccountError> {
+    conn.execute(
+        "DELETE FROM mfa_trusted_devices WHERE expires_at <= ?1",
+        params![now],
+    )
+    .map_err(sql)?;
+    let affected = conn
+        .execute(
+            "UPDATE mfa_trusted_devices
+                SET last_used_at = ?3
+              WHERE token_hash = ?1 AND user_id = ?2 AND expires_at > ?3",
+            params![token_hash, user_id, now],
+        )
+        .map_err(sql)?;
+    Ok(affected > 0)
+}
+
+/// Revoke all trusted-device MFA bypass tokens for a user.
+pub fn delete_mfa_trusted_devices_for_user(
+    conn: &Connection,
+    user_id: i64,
+) -> Result<usize, AccountError> {
+    conn.execute(
+        "DELETE FROM mfa_trusted_devices WHERE user_id = ?1",
+        params![user_id],
+    )
+    .map_err(sql)
+}
+
 // ---------------------------------------------------------------- tests
 
 #[cfg(test)]
@@ -2277,5 +2338,42 @@ fn webauthn_credential_crud_roundtrip() {
     assert_eq!(listed[0].passkey_json, "{\"c\":1}");
     assert!(delete_webauthn_credential(conn, uid, &rec.id).unwrap());
     assert!(!has_webauthn_credentials(conn, uid).unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(test)]
+#[test]
+fn mfa_trusted_device_roundtrip_and_expiry() {
+    let dir = std::env::temp_dir().join(format!(
+        "mcp-studio-mfa-trusted-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("t.db");
+    let db = crate::db::Db::open(&db_path).unwrap();
+    crate::db::migrate(&db, &db_path, &dir.join("b"), 1).unwrap();
+    let conn = db.conn();
+    let h = hash_password("strong-pass-2026").unwrap();
+    create_user(conn, "admin", "Admin", &h, 1).unwrap();
+    let uid = get_user(conn).unwrap().unwrap().id;
+
+    let raw = new_token();
+    let th = token_hash(&raw);
+    let t0 = 1_000_000;
+    insert_mfa_trusted_device(conn, uid, &th, t0, MFA_REMEMBER_MS).unwrap();
+    assert!(verify_mfa_trusted_device(conn, uid, &th, t0 + 1_000).unwrap());
+    assert!(!verify_mfa_trusted_device(conn, uid + 1, &th, t0 + 1_000).unwrap());
+    // Fixed 24h expiry does not slide forward on reuse.
+    assert!(!verify_mfa_trusted_device(conn, uid, &th, t0 + MFA_REMEMBER_MS).unwrap());
+
+    let raw2 = new_token();
+    let th2 = token_hash(&raw2);
+    insert_mfa_trusted_device(conn, uid, &th2, t0, MFA_REMEMBER_MS).unwrap();
+    assert_eq!(delete_mfa_trusted_devices_for_user(conn, uid).unwrap(), 1);
+    assert!(!verify_mfa_trusted_device(conn, uid, &th2, t0 + 1_000).unwrap());
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -192,6 +192,7 @@ function bind() {
     const payload = {
       username: pendingLoginCreds.username,
       password: pendingLoginCreds.password,
+      remember_mfa: Boolean(f.remember_mfa && f.remember_mfa.checked),
     };
     if (otpVal) payload.otp = otpVal;
     if (rcVal) payload.recovery_code = rcVal;

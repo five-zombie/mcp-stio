@@ -420,6 +420,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "cf_origin_request_nullable",
         sql: include_str!("migrations/0081_cf_origin_request_nullable.sql"),
     },
+    Migration {
+        version: 82,
+        name: "mfa_trusted_devices",
+        sql: include_str!("migrations/0082_mfa_trusted_devices.sql"),
+    },
 ];
 
 pub struct Migration {
@@ -1362,7 +1367,7 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        assert_eq!(table_count, 80);
+        assert_eq!(table_count, 81);
 
         // Insert workspace + legacy-shaped ticket (omitting all 7 F37 columns) to verify defaults.
         db.exec(
@@ -1533,7 +1538,7 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        assert_eq!(table_count, 80);
+        assert_eq!(table_count, 81);
 
         // Seeded cross-provider catalog rows exist and reject invalid effort / inverted budget ranges.
         let cat_count = db
@@ -1676,7 +1681,7 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        assert_eq!(table_count, 80);
+        assert_eq!(table_count, 81);
 
         // Seed workspace, ticket (verifying active_dispute_id defaults to NULL), and policy defaults.
         db.exec(
@@ -1863,7 +1868,7 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        assert_eq!(table_count, 80);
+        assert_eq!(table_count, 81);
 
         // Seed workspace, command, ticket, probe, and probe result; enforce CHECKs & UNIQUE.
         db.exec(
@@ -1977,8 +1982,8 @@ mod tests {
         let db_path = dir.join("fresh.db");
         let db = Db::open(&db_path).unwrap();
         let rep = migrate(&db, &db_path, &backup_dir, 100).unwrap();
-        assert_eq!(rep.applied, 81);
-        assert_eq!(rep.to_version, 81);
+        assert_eq!(rep.applied, 82);
+        assert_eq!(rep.to_version, 82);
         assert_eq!(
             db.query_str("SELECT value FROM app_meta WHERE key = 'schema_epoch';")
                 .unwrap()
@@ -1991,7 +1996,7 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        assert_eq!(table_count, 80);
+        assert_eq!(table_count, 81);
 
         // Verify tunnel_hosts row + cloudflare_remote_tunnel_config accepts 'tunnel_host'
         // and still rejects non-loopback origin_host values.

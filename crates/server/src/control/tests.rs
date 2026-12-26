@@ -3682,3 +3682,173 @@ async fn webauthn_endpoints_enforce_origin_and_return_challenge_on_localhost() {
         .unwrap();
     assert_eq!(js_res.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn mfa_remember_device_skips_mfa_and_revokes_on_logout_all() {
+    let state = test_state(Some("tok-mfa-rem"));
+    let app = router(state.clone());
+    let (cookie, csrf) = setup_operator(&app, "tok-mfa-rem").await;
+
+    // Enroll and confirm TOTP MFA
+    let res = app
+        .clone()
+        .oneshot(req(
+            Method::POST,
+            "/api/v1/account/mfa/enroll",
+            Some(&cookie),
+            Some(&csrf),
+            Some(json!({})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let (_, j) = cookie_and_json(res).await;
+    let raw_secret = accounts::base32_decode(j["data"]["secret_base32"].as_str().unwrap()).unwrap();
+    let otp = accounts::totp_code_at_ms(&raw_secret, now_ms() - 30_000);
+
+    let res = app
+        .clone()
+        .oneshot(req(
+            Method::POST,
+            "/api/v1/account/mfa/confirm",
+            Some(&cookie),
+            Some(&csrf),
+            Some(json!({ "code": otp })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // 1. TOTP login with remember_mfa: true issues mcp_studio_mfa_remember cookie (24h, HttpOnly)
+    let otp2 = accounts::totp_code_at_ms(&raw_secret, now_ms());
+    let login_res = app
+        .clone()
+        .oneshot(req(
+            Method::POST,
+            "/api/v1/auth/login",
+            None,
+            None,
+            Some(json!({
+                "username": "operator",
+                "password": "strong-password",
+                "otp": otp2,
+                "remember_mfa": true
+            })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(login_res.status(), StatusCode::OK);
+    let set_cookies: Vec<String> = login_res
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap().to_string())
+        .collect();
+    let rem_hdr = set_cookies
+        .iter()
+        .find(|c| c.starts_with(&format!("{MFA_REMEMBER_COOKIE}=")))
+        .expect("expected mcp_studio_mfa_remember Set-Cookie header");
+    assert!(rem_hdr.contains("HttpOnly"));
+    assert!(rem_hdr.contains("SameSite=Lax"));
+    assert!(rem_hdr.contains("Max-Age=86400"));
+    let rem_cookie_pair = rem_hdr.split(';').next().unwrap().to_string();
+    let sess_hdr = set_cookies
+        .iter()
+        .find(|c| c.starts_with(&format!("{SESSION_COOKIE}=")))
+        .unwrap();
+    let sess_cookie_pair = sess_hdr.split(';').next().unwrap().to_string();
+    let (_, login_j) = cookie_and_json(login_res).await;
+    let new_csrf = login_j["data"]["csrf_token"].as_str().unwrap().to_string();
+
+    // 2. Password-only login with bogus remember cookie still fails with 401 mfa_required
+    let mut bad_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/auth/login")
+        .header(header::HOST, "127.0.0.1:8787")
+        .header(header::COOKIE, format!("{MFA_REMEMBER_COOKIE}=invalid"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "username": "operator",
+                "password": "strong-password"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    bad_req.extensions_mut().insert(RequestHttps(false));
+    bad_req.extensions_mut().insert(ConnectInfo(
+        "127.0.0.1:41001".parse::<SocketAddr>().unwrap(),
+    ));
+    let bad_res = app.clone().oneshot(bad_req).await.unwrap();
+    assert_eq!(bad_res.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. Password-only login with valid remember cookie skips MFA and succeeds
+    let mut ok_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/auth/login")
+        .header(header::HOST, "127.0.0.1:8787")
+        .header(header::COOKIE, &rem_cookie_pair)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "username": "operator",
+                "password": "strong-password"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    ok_req.extensions_mut().insert(RequestHttps(false));
+    ok_req.extensions_mut().insert(ConnectInfo(
+        "127.0.0.1:41002".parse::<SocketAddr>().unwrap(),
+    ));
+    let ok_res = app.clone().oneshot(ok_req).await.unwrap();
+    assert_eq!(ok_res.status(), StatusCode::OK);
+
+    // 4. logout-all clears the cookie and revokes all trusted devices in DB
+    let mut lo_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/auth/logout-all")
+        .header(header::HOST, "127.0.0.1:8787")
+        .header(header::COOKIE, &sess_cookie_pair)
+        .header("x-csrf-token", &new_csrf)
+        .body(Body::empty())
+        .unwrap();
+    lo_req.extensions_mut().insert(RequestHttps(false));
+    let lo_res = app.clone().oneshot(lo_req).await.unwrap();
+    assert_eq!(lo_res.status(), StatusCode::NO_CONTENT);
+    let cleared: Vec<String> = lo_res
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap().to_string())
+        .collect();
+    assert!(
+        cleared
+            .iter()
+            .any(|c| c.starts_with(&format!("{MFA_REMEMBER_COOKIE}=")) && c.contains("Max-Age=0"))
+    );
+
+    // 5. Reusing the revoked remember cookie now requires MFA again
+    let mut after_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/auth/login")
+        .header(header::HOST, "127.0.0.1:8787")
+        .header(header::COOKIE, &rem_cookie_pair)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "username": "operator",
+                "password": "strong-password"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    after_req.extensions_mut().insert(RequestHttps(false));
+    after_req.extensions_mut().insert(ConnectInfo(
+        "127.0.0.1:41003".parse::<SocketAddr>().unwrap(),
+    ));
+    let after_res = app.oneshot(after_req).await.unwrap();
+    assert_eq!(after_res.status(), StatusCode::UNAUTHORIZED);
+    let (_, after_j) = cookie_and_json(after_res).await;
+    assert_eq!(after_j["error"]["code"], "mfa_required");
+}

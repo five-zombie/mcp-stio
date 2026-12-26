@@ -20,8 +20,8 @@ use mcp_studio_storage::accounts;
 
 use super::{
     ApiError, ApiJson, LOGIN_MAX, LOGIN_WINDOW_MS, RequestHttps, audit, audit_conn, create_session,
-    invalid_credentials, json_with_cookie, map_err, now_ms, rate_limited, record_login_fail,
-    require_csrf, session_cookie, session_from, user_json,
+    invalid_credentials, issue_mfa_remember_cookie, json_with_cookies, map_err, now_ms,
+    rate_limited, record_login_fail, require_csrf, session_cookie, session_from, user_json,
 };
 
 const CHALLENGE_TTL_MS: i64 = 5 * 60 * 1000;
@@ -550,6 +550,8 @@ pub(super) async fn webauthn_login_start(
 pub(super) struct WebauthnLoginFinishBody {
     state_id: String,
     credential: PublicKeyCredential,
+    #[serde(default)]
+    remember_mfa: bool,
 }
 
 pub(super) async fn webauthn_login_finish(
@@ -645,9 +647,13 @@ pub(super) async fn webauthn_login_finish(
 
     mcp_studio_core::lock(&state.control.login).clear(&key);
     let (token, csrf) = create_session(&state, user.id, &headers, now)?;
-    Ok(json_with_cookie(
+    let mut cookies = vec![session_cookie(&token, is_https)];
+    if body.remember_mfa {
+        cookies.push(issue_mfa_remember_cookie(&state, user.id, now, is_https)?);
+    }
+    Ok(json_with_cookies(
         StatusCode::OK,
         json!({ "data": { "user": user_json(&user), "csrf_token": csrf } }),
-        Some(session_cookie(&token, is_https)),
+        &cookies,
     ))
 }

@@ -43,6 +43,7 @@ use system::*;
 use workspace_config::*;
 
 pub const SESSION_COOKIE: &str = "mcp_studio_session";
+pub const MFA_REMEMBER_COOKIE: &str = "mcp_studio_mfa_remember";
 const SESSION_IDLE_MS: i64 = 30 * 60 * 1000; // idle 30 minutes
 const SESSION_ABSOLUTE_MS: i64 = 12 * 60 * 60 * 1000; // absolute 12 hours
 const SETUP_TOKEN_TTL_MS: i64 = 15 * 60 * 1000; // 15 minutes
@@ -1832,18 +1833,60 @@ fn clear_cookie(secure: bool) -> String {
     format!("{SESSION_COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{sec}")
 }
 
+pub(crate) fn mfa_remember_cookie(token: &str, secure: bool) -> String {
+    let sec = if secure { "; Secure" } else { "" };
+    format!(
+        "{MFA_REMEMBER_COOKIE}={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={}{sec}",
+        accounts::MFA_REMEMBER_MS / 1000
+    )
+}
+
+pub(crate) fn clear_mfa_remember_cookie(secure: bool) -> String {
+    let sec = if secure { "; Secure" } else { "" };
+    format!("{MFA_REMEMBER_COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{sec}")
+}
+
+pub(crate) fn issue_mfa_remember_cookie(
+    state: &SharedState,
+    user_id: i64,
+    now: i64,
+    is_https: bool,
+) -> Result<String, ApiError> {
+    let raw = accounts::new_token();
+    let th = accounts::token_hash(&raw);
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        accounts::insert_mfa_trusted_device(
+            conn.conn(),
+            user_id,
+            &th,
+            now,
+            accounts::MFA_REMEMBER_MS,
+        )
+        .map_err(|e| map_err(state, &e))?;
+    }
+    Ok(mfa_remember_cookie(&raw, is_https))
+}
+
+pub(crate) fn json_with_cookies(status: StatusCode, body: Value, cookies: &[String]) -> Response {
+    let mut res = (status, Json(body)).into_response();
+    for c in cookies {
+        if let Ok(v) = HeaderValue::from_str(c) {
+            res.headers_mut().append(header::SET_COOKIE, v);
+        }
+    }
+    res
+}
+
 pub(crate) fn json_with_cookie(
     status: StatusCode,
     body: Value,
     cookie: Option<String>,
 ) -> Response {
-    let mut res = (status, Json(body)).into_response();
-    if let Some(c) = cookie
-        && let Ok(v) = HeaderValue::from_str(&c)
-    {
-        res.headers_mut().insert(header::SET_COOKIE, v);
+    match cookie {
+        Some(c) => json_with_cookies(status, body, &[c]),
+        None => json_with_cookies(status, body, &[]),
     }
-    res
 }
 
 fn constant_eq(a: &[u8], b: &[u8]) -> bool {

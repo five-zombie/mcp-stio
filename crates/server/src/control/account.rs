@@ -14,10 +14,11 @@ use crate::logging::field;
 use mcp_studio_storage::accounts;
 
 use super::{
-    ApiError, ApiJson, LOGIN_MAX, LOGIN_WINDOW_MS, LOOPBACK_IP, RequestHttps, SETUP_MAX,
-    SETUP_WINDOW_MS, audit, audit_conn, check_setup_token, clear_cookie, create_session,
-    invalid_credentials, json_with_cookie, load_user, map_err, now_ms, rate_limited,
-    record_login_fail, require_csrf, session_cookie, session_from, user_json,
+    ApiError, ApiJson, LOGIN_MAX, LOGIN_WINDOW_MS, LOOPBACK_IP, MFA_REMEMBER_COOKIE, RequestHttps,
+    SETUP_MAX, SETUP_WINDOW_MS, audit, audit_conn, check_setup_token, clear_cookie,
+    clear_mfa_remember_cookie, cookie, create_session, invalid_credentials,
+    issue_mfa_remember_cookie, json_with_cookie, json_with_cookies, load_user, map_err, now_ms,
+    rate_limited, record_login_fail, require_csrf, session_cookie, session_from, user_json,
 };
 
 // ---------------------------------------------------------------- setup & auth
@@ -160,6 +161,8 @@ pub(super) struct LoginBody {
     otp: Option<String>,
     #[serde(default)]
     recovery_code: Option<String>,
+    #[serde(default)]
+    remember_mfa: bool,
 }
 
 pub(super) async fn login(
@@ -218,7 +221,7 @@ pub(super) async fn login(
         return Err(invalid_credentials());
     }
 
-    let (user, mfa_outcome) = {
+    let (user, mfa_outcome, used_remembered_mfa) = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
         let u = accounts::get_user(conn.conn())
             .map_err(|e| map_err(&state, &e))?
@@ -233,52 +236,66 @@ pub(super) async fn login(
                 .recovery_code
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty());
-            if !has_otp && !has_rc {
-                let msg = if has_webauthn {
-                    "MFA verification required (TOTP code, recovery code, or passkey)"
-                } else {
-                    "MFA verification code or recovery code required"
-                };
-                return Err(ApiError::new(StatusCode::UNAUTHORIZED, "mfa_required", msg));
-            }
-            if !u.mfa_enabled {
-                return Err(ApiError::new(
-                    StatusCode::UNAUTHORIZED,
-                    "mfa_required",
-                    "Passkey verification required for this account",
-                ));
-            }
-            match accounts::verify_login_mfa(
-                conn.conn(),
-                &state.runtime.master_key.key,
-                u.id,
-                body.otp.as_deref(),
-                body.recovery_code.as_deref(),
-                now,
-            ) {
-                Ok(outcome) => (u, Some(outcome)),
-                Err(accounts::AccountError::InvalidMfaCode) => {
-                    let uid_s = u.id.to_string();
-                    audit_conn(
-                        &state.control.logger,
-                        conn.conn(),
-                        "user",
-                        Some(&uid_s),
-                        "login.mfa_failed",
-                        now,
-                    );
-                    drop(conn);
-                    record_login_fail(&state, &key, now);
+            let remembered = if !has_otp
+                && !has_rc
+                && let Some(raw_rem) = cookie(&headers, MFA_REMEMBER_COOKIE)
+            {
+                let rem_hash = accounts::token_hash(&raw_rem);
+                accounts::verify_mfa_trusted_device(conn.conn(), u.id, &rem_hash, now)
+                    .map_err(|e| map_err(&state, &e))?
+            } else {
+                false
+            };
+            if remembered {
+                (u, None, true)
+            } else {
+                if !has_otp && !has_rc {
+                    let msg = if has_webauthn {
+                        "MFA verification required (TOTP code, recovery code, or passkey)"
+                    } else {
+                        "MFA verification code or recovery code required"
+                    };
+                    return Err(ApiError::new(StatusCode::UNAUTHORIZED, "mfa_required", msg));
+                }
+                if !u.mfa_enabled {
                     return Err(ApiError::new(
                         StatusCode::UNAUTHORIZED,
-                        "invalid_mfa_code",
-                        "invalid MFA code or recovery code",
+                        "mfa_required",
+                        "Passkey verification required for this account",
                     ));
                 }
-                Err(e) => return Err(map_err(&state, &e)),
+                match accounts::verify_login_mfa(
+                    conn.conn(),
+                    &state.runtime.master_key.key,
+                    u.id,
+                    body.otp.as_deref(),
+                    body.recovery_code.as_deref(),
+                    now,
+                ) {
+                    Ok(outcome) => (u, Some(outcome), false),
+                    Err(accounts::AccountError::InvalidMfaCode) => {
+                        let uid_s = u.id.to_string();
+                        audit_conn(
+                            &state.control.logger,
+                            conn.conn(),
+                            "user",
+                            Some(&uid_s),
+                            "login.mfa_failed",
+                            now,
+                        );
+                        drop(conn);
+                        record_login_fail(&state, &key, now);
+                        return Err(ApiError::new(
+                            StatusCode::UNAUTHORIZED,
+                            "invalid_mfa_code",
+                            "invalid MFA code or recovery code",
+                        ));
+                    }
+                    Err(e) => return Err(map_err(&state, &e)),
+                }
             }
         } else {
-            (u, None)
+            (u, None, false)
         }
     };
 
@@ -286,9 +303,13 @@ pub(super) async fn login(
     {
         let conn = mcp_studio_core::lock(&state.runtime.db);
         let uid_s = user.id.to_string();
-        let action = match mfa_outcome {
-            Some(accounts::MfaVerifyOutcome::RecoveryCode) => "login.success_recovery_code",
-            _ => "login.success",
+        let action = if used_remembered_mfa {
+            "login.success_remembered_mfa"
+        } else {
+            match mfa_outcome {
+                Some(accounts::MfaVerifyOutcome::RecoveryCode) => "login.success_recovery_code",
+                _ => "login.success",
+            }
         };
         audit_conn(
             &state.control.logger,
@@ -301,10 +322,14 @@ pub(super) async fn login(
     };
 
     let (token, csrf) = create_session(&state, user.id, &headers, now)?;
-    Ok(json_with_cookie(
+    let mut cookies = vec![session_cookie(&token, is_https)];
+    if body.remember_mfa && mfa_outcome.is_some() {
+        cookies.push(issue_mfa_remember_cookie(&state, user.id, now, is_https)?);
+    }
+    Ok(json_with_cookies(
         StatusCode::OK,
         json!({ "data": { "user": user_json(&user), "csrf_token": csrf } }),
-        Some(session_cookie(&token, is_https)),
+        &cookies,
     ))
 }
 
@@ -349,6 +374,8 @@ pub(super) async fn logout_all(
         let conn = mcp_studio_core::lock(&state.runtime.db);
         accounts::delete_all_sessions(conn.conn(), auth.user_id, None)
             .map_err(|e| map_err(&state, &e))?;
+        accounts::delete_mfa_trusted_devices_for_user(conn.conn(), auth.user_id)
+            .map_err(|e| map_err(&state, &e))?;
         let uid_s = auth.user_id.to_string();
         audit_conn(
             &state.control.logger,
@@ -359,10 +386,10 @@ pub(super) async fn logout_all(
             now,
         );
     }
-    Ok(json_with_cookie(
+    Ok(json_with_cookies(
         StatusCode::NO_CONTENT,
         json!({}),
-        Some(clear_cookie(is_https)),
+        &[clear_cookie(is_https), clear_mfa_remember_cookie(is_https)],
     ))
 }
 
@@ -508,8 +535,10 @@ pub(super) async fn account_password(
     {
         let conn = mcp_studio_core::lock(&state.runtime.db);
         accounts::update_password(conn.conn(), &new_hash, now).map_err(|e| map_err(&state, &e))?;
-        // revoke other sessions, keep the current session
+        // revoke other sessions and remembered MFA devices, keep the current session
         accounts::delete_all_sessions(conn.conn(), auth.user_id, Some(&th))
+            .map_err(|e| map_err(&state, &e))?;
+        accounts::delete_mfa_trusted_devices_for_user(conn.conn(), auth.user_id)
             .map_err(|e| map_err(&state, &e))?;
         let uid_s = auth.user_id.to_string();
         audit_conn(
@@ -716,6 +745,8 @@ pub(super) async fn account_mfa_disable(
             now,
         )
         .map_err(|e| map_err(&state, &e))?;
+        accounts::delete_mfa_trusted_devices_for_user(conn.conn(), auth.user_id)
+            .map_err(|e| map_err(&state, &e))?;
         accounts::get_mfa_status(conn.conn()).map_err(|e| map_err(&state, &e))?
     };
     Ok(Json(json!({ "data": mfa_status_json(&status) })).into_response())

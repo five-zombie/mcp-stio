@@ -322,6 +322,7 @@ async function loginWithPasskey() {
     const finishRes = await api.post("/api/v1/auth/webauthn/login/finish", {
       state_id,
       credential: serializeAuthenticationCredential(cred),
+      remember_mfa: Boolean(mfaForm && mfaForm.remember_mfa && mfaForm.remember_mfa.checked),
     });
     if (!finishRes.ok) {
       throw new Error(errMsg(finishRes.data, "Passkey verification failed"));
