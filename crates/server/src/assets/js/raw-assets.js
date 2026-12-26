@@ -43,6 +43,7 @@ const RA_EXT_CATEGORY = {
 const RA_TEXT_RAW_EXTS = new Set(["txt", "md", "csv", "rtf"]);
 const RA_OFFICE_RAW_EXTS = new Set(["docx", "pptx", "xlsx", "odt", "odp", "ods", "rtf"]);
 const RA_EXTRACTABLE_RAW_EXTS = new Set(["pdf", "docx", "pptx", "xlsx", "odt", "odp", "ods", "rtf"]);
+const RA_3D_PREVIEW_EXTS = new Set(["glb", "gltf", "obj", "stl", "fbx"]);
 
 let raItems = [];
 let raGlbViewer = null;
@@ -684,7 +685,7 @@ async function selectRawAsset(relPath) {
     await showRaHtmlViewer(wsId, item, seq);
   } else if (item.category === "videos") {
     await showRaVideoViewer(wsId, item, seq);
-  } else if (raExtLower(item.filename) === "glb") {
+  } else if (RA_3D_PREVIEW_EXTS.has(raExtLower(item.filename))) {
     await showRaGlbViewer(wsId, item, seq);
   } else {
     raExtractState = {
@@ -949,14 +950,16 @@ async function showRaGlbViewer(wsId, item, seq) {
   const msgEl = $("ra-glb-msg");
   const gridChk = $("ra-glb-grid");
   const rotateChk = $("ra-glb-autorotate");
+  const format = raExtLower(item.filename);
+  const label = format.toUpperCase() || "3D";
   if (pane) pane.hidden = false;
-  if (metaEl) metaEl.textContent = "Loading GLB…";
+  if (metaEl) metaEl.textContent = `Loading ${label}…`;
   setRaBanner(msgEl, "");
   if (stage) stage.textContent = "";
 
   if (!window.McpGlbViewer || typeof window.McpGlbViewer.mount !== "function") {
     if (metaEl) metaEl.textContent = "-";
-    setRaBanner(msgEl, "3D GLB viewer bundle is unavailable. Use Download to inspect locally.", "error");
+    setRaBanner(msgEl, "3D viewer bundle is unavailable. Use Download to inspect locally.", "error");
     return;
   }
 
@@ -972,13 +975,14 @@ async function showRaGlbViewer(wsId, item, seq) {
   } catch (err) {
     if (seq !== raDetailSeq || !currentWs || currentWs.id !== wsId) return;
     if (metaEl) metaEl.textContent = "-";
-    setRaBanner(msgEl, `Failed to load GLB: ${String(err && err.message ? err.message : err)}`, "error");
+    setRaBanner(msgEl, `Failed to load ${label}: ${String(err && err.message ? err.message : err)}`, "error");
     return;
   }
   if (seq !== raDetailSeq || !currentWs || currentWs.id !== wsId) return;
 
   disposeRaGlbViewer();
   raGlbViewer = window.McpGlbViewer.mount(stage, arrayBuffer, {
+    format,
     onLoaded(stats) {
       if (seq !== raDetailSeq || !currentWs || currentWs.id !== wsId) return;
       const parts = [
@@ -995,7 +999,7 @@ async function showRaGlbViewer(wsId, item, seq) {
     onError(message) {
       if (seq !== raDetailSeq || !currentWs || currentWs.id !== wsId) return;
       if (metaEl) metaEl.textContent = "-";
-      setRaBanner(msgEl, message || "Failed to render GLB preview.", "error");
+      setRaBanner(msgEl, message || `Failed to render ${label} preview.`, "error");
     },
   });
 }
