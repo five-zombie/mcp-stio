@@ -1951,7 +1951,7 @@ async fn f30_fs_bootstrap_initializes_git_and_knowledges_idempotently_and_enforc
     assert!(!outside.join(".git").exists());
     assert!(!outside.join(".knowledges").exists());
 
-    // 3. First bootstrap on greenfield directory initializes .git + .knowledges/{README.md,map.json}
+    // 3. First bootstrap on greenfield directory initializes .knowledges/{README.md,map.json} only (no .git)
     let first_res = app
         .clone()
         .oneshot(
@@ -1971,11 +1971,10 @@ async fn f30_fs_bootstrap_initializes_git_and_knowledges_idempotently_and_enforc
         .unwrap();
     assert_eq!(first_res.status(), StatusCode::OK);
     let first_j = read_json(first_res).await;
-    assert_eq!(first_j["data"]["git_initialized"], true);
-    assert_eq!(first_j["data"]["git_already_present"], false);
+    assert!(first_j["data"].get("git_initialized").is_none());
     let created_files = first_j["data"]["created_files"].as_array().unwrap();
     assert_eq!(created_files.len(), 2);
-    assert!(greenfield.join(".git").exists());
+    assert!(!greenfield.join(".git").exists());
     assert!(greenfield.join(".knowledges/README.md").is_file());
     assert!(greenfield.join(".knowledges/map.json").is_file());
 
@@ -2002,8 +2001,8 @@ async fn f30_fs_bootstrap_initializes_git_and_knowledges_idempotently_and_enforc
         .unwrap();
     assert_eq!(second_res.status(), StatusCode::OK);
     let second_j = read_json(second_res).await;
-    assert_eq!(second_j["data"]["git_initialized"], false);
-    assert_eq!(second_j["data"]["git_already_present"], true);
+    assert!(second_j["data"].get("git_initialized").is_none());
+    assert!(!greenfield.join(".git").exists());
     assert!(
         second_j["data"]["created_files"]
             .as_array()
@@ -3234,6 +3233,276 @@ async fn orphan_dirs_list_guards_and_double_confirmed_delete() {
             )
             .unwrap();
         assert_eq!(audit_count, 1);
+    }
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn workspace_save_settings_git_identity_init_sync_and_failure_notification() {
+    let (dir, state, cookie, csrf) = setup_state();
+    let proj = dir.join("git-proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let app = control::router(state.clone());
+
+    // 1. Create workspace with uninitialized project_dir (no `.git` yet).
+    let create_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/workspaces")
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "title": "Git Identity WS",
+                        "project_dir": proj.to_string_lossy(),
+                        "host": "127.0.0.1",
+                        "auth_mode": "none"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_res.status(), StatusCode::CREATED);
+    let created_j = read_json(create_res).await;
+    let ws_id = created_j["data"]["id"].as_str().unwrap().to_string();
+    assert_eq!(created_j["data"]["git_identity"]["is_repo"], false);
+    assert_eq!(created_j["data"]["git_identity"]["configured"], false);
+    assert!(!proj.join(".git").exists());
+
+    // 2. Reject invalid / missing Git Name or Email with 422 invalid_git_identity.
+    for bad in [
+        json!({ "git_name": "", "git_email": "dev@example.com" }),
+        json!({ "git_name": "Dev", "git_email": "not-an-email" }),
+        json!({ "git_name": "-badflag", "git_email": "dev@example.com" }),
+        json!({ "git_organisation": "Acme Org" }),
+    ] {
+        let rej = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri(format!("/api/v1/workspaces/{ws_id}"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(bad.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rej.status(), StatusCode::UNPROCESSABLE_ENTITY, "body={bad}");
+        let rj = read_json(rej).await;
+        assert_eq!(rj["error"]["code"], "invalid_git_identity", "body={bad}");
+    }
+
+    // 3. First valid Save Settings initializes `.git` and writes local name/email/organisation.
+    let p1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/workspaces/{ws_id}"))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "description": "Initial Git configured",
+                        "git_name": "Alice Dev",
+                        "git_email": "alice@example.com",
+                        "git_organisation": "Acme Labs"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(p1.status(), StatusCode::OK);
+    let p1_j = read_json(p1).await;
+    assert_eq!(p1_j["meta"]["git_setup"]["ok"], true);
+    assert_eq!(p1_j["meta"]["git_setup"]["git_initialized"], true);
+    assert_eq!(p1_j["meta"]["git_setup"]["config_updated"], true);
+    assert_eq!(p1_j["data"]["git_identity"]["is_repo"], true);
+    assert_eq!(p1_j["data"]["git_identity"]["configured"], true);
+    assert_eq!(p1_j["data"]["git_identity"]["name"], "Alice Dev");
+    assert_eq!(p1_j["data"]["git_identity"]["email"], "alice@example.com");
+    assert_eq!(p1_j["data"]["git_identity"]["organisation"], "Acme Labs");
+    assert!(proj.join(".git").exists());
+
+    // 4. Re-saving identical values is a no-op (`config_updated == false`, `git_initialized == false`).
+    let p2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/workspaces/{ws_id}"))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "git_name": "Alice Dev",
+                        "git_email": "alice@example.com",
+                        "git_organisation": "Acme Labs"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(p2.status(), StatusCode::OK);
+    let p2_j = read_json(p2).await;
+    assert_eq!(p2_j["meta"]["git_setup"]["ok"], true);
+    assert_eq!(p2_j["meta"]["git_setup"]["git_initialized"], false);
+    assert_eq!(p2_j["meta"]["git_setup"]["config_updated"], false);
+
+    // 5. Updating name/email and clearing optional organisation updates `.git/config` directly.
+    let p3 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/workspaces/{ws_id}"))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "git_name": "Bob Maintainer",
+                        "git_email": "bob@example.org",
+                        "git_organisation": ""
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(p3.status(), StatusCode::OK);
+    let p3_j = read_json(p3).await;
+    assert_eq!(p3_j["meta"]["git_setup"]["ok"], true);
+    assert_eq!(p3_j["meta"]["git_setup"]["config_updated"], true);
+    assert_eq!(p3_j["data"]["git_identity"]["name"], "Bob Maintainer");
+    assert_eq!(p3_j["data"]["git_identity"]["email"], "bob@example.org");
+    assert_eq!(p3_j["data"]["git_identity"]["organisation"], "");
+
+    // 6. Direct edit via `git config --local` is immediately reflected by GET (single source of truth).
+    let cfg_out = std::process::Command::new("git")
+        .args(["config", "--local", "user.name", "Terminal Override"])
+        .current_dir(&proj)
+        .output()
+        .unwrap();
+    assert!(cfg_out.status.success());
+    let get_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/v1/workspaces/{ws_id}"))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_res.status(), StatusCode::OK);
+    let get_j = read_json(get_res).await;
+    assert_eq!(get_j["data"]["git_identity"]["name"], "Terminal Override");
+
+    // 7. When Git setup cannot run (missing `project_dir`), settings STILL save and failure is surfaced.
+    let create_empty = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/workspaces")
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "title": "No Dir Git WS",
+                        "host": "127.0.0.1",
+                        "auth_mode": "none"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_empty.status(), StatusCode::CREATED);
+    let empty_id = read_json(create_empty).await["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let p_fail = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/workspaces/{empty_id}"))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "description": "Saved even without git",
+                        "git_name": "Alice Dev",
+                        "git_email": "alice@example.com"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(p_fail.status(), StatusCode::OK);
+    let pf_j = read_json(p_fail).await;
+    assert_eq!(pf_j["data"]["description"], "Saved even without git");
+    assert_eq!(pf_j["meta"]["git_setup"]["ok"], false);
+    assert!(
+        pf_j["meta"]["git_setup"]["error"]
+            .as_str()
+            .is_some_and(|s| s.contains("project_dir"))
+    );
+
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let cfg_audits: i64 = conn
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM audit_log WHERE workspace_id = ?1 AND action = 'workspace.git_configured'",
+                rusqlite::params![&ws_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cfg_audits, 2);
+        let fail_audits: i64 = conn
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM audit_log WHERE workspace_id = ?1 AND action = 'workspace.git_setup_failed'",
+                rusqlite::params![&empty_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fail_audits, 1);
     }
 
     std::fs::remove_dir_all(&dir).ok();

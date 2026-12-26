@@ -121,7 +121,28 @@
                 <span class="muted xs">Built-in formats (including <code>.glb</code>) stay enabled with header validation. Executable, script, archive, and macro extensions remain hard-denied.</span>
               </label>
               <div id="ws-raw-assets-cfg-warn" class="modal-warn-box" hidden></div>
-              <label class="check-field">
+              <div class="probe-box ws-section-gap">
+                <div class="probe-head">
+                  <strong class="xs">Git Repository Identity (<code>.git/config</code> — Required)</strong>
+                </div>
+                <div class="form-row-3">
+                  <label class="field">
+                    <span>Git Name</span>
+                    <input name="git_name" id="ws-git-name" required maxlength="120" placeholder="Your Name" autocomplete="name" spellcheck="false">
+                  </label>
+                  <label class="field">
+                    <span>Git Email</span>
+                    <input name="git_email" id="ws-git-email" type="email" required maxlength="254" placeholder="you@example.com" autocomplete="email" spellcheck="false">
+                  </label>
+                  <label class="field">
+                    <span>Organisation (optional)</span>
+                    <input name="git_organisation" id="ws-git-organisation" maxlength="120" placeholder="Optional" autocomplete="organization" spellcheck="false">
+                  </label>
+                </div>
+                <p class="muted xs">Saving settings automatically runs <code>git init</code> if <code>.git</code> is missing, and updates local <code>user.name</code> / <code>user.email</code> / <code>mcp-studio.organisation</code> when values differ. If Git is unavailable or fails, workspace settings are still saved and the error is shown below.</p>
+                <div id="ws-git-status" class="modal-warn-box" role="status" aria-live="polite" hidden></div>
+              </div>
+              <label class="check-field ws-section-gap">
                 <input name="auto_start" type="checkbox">
                 <span>Auto-start the listener when MCP Studio runs</span>
               </label>

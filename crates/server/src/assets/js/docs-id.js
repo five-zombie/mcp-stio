@@ -468,7 +468,7 @@ window.MCP_STUDIO_DOCS_I18N.id = {
           blocks: [
             {
               type: "p",
-              text: "Saat memilih atau membuat folder proyek melalui pemilih folder di Dashboard, MCP Studio memeriksa berkas penanda (`Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`, `project.godot`) untuk merekomendasikan `ignored_paths` serta pengaturan indeks simbol AST. Folder kosong juga dapat diinisialisasi satu klik dengan `git init` dan kerangka 3-tier `.knowledges/`.",
+              text: "Saat memilih atau membuat folder proyek melalui pemilih folder di Dashboard, MCP Studio memeriksa berkas penanda (`Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`, `project.godot`) untuk merekomendasikan `ignored_paths` serta pengaturan indeks simbol AST. Folder kosong dapat membuat kerangka `.knowledges/` (`README.md`, `map.json`) satu klik, sedangkan inisialisasi `.git` dan identitas lokal (`user.name`, `user.email`, opsional `mcp-studio.organisation`) dilakukan dari **Workspace Settings -> Save Settings** (disimpan langsung di `.git/config`, tanpa salinan DB).",
             },
             {
               type: "code",

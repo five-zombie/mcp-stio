@@ -115,8 +115,9 @@ pub async fn fs_mkdir(
         .into_response())
 }
 
-/// `POST /api/v1/fs/bootstrap` — idempotently initialize `.git` and `.knowledges/` (`README.md`, `map.json`)
-/// inside a validated project directory.
+/// `POST /api/v1/fs/bootstrap` — idempotently initialize `.knowledges/` (`README.md`, `map.json`)
+/// inside a validated project directory. Git initialization and identity configuration are handled
+/// by Workspace Save Settings (`PATCH /api/v1/workspaces/{id}`).
 pub async fn fs_bootstrap(
     State(state): State<SharedState>,
     headers: HeaderMap,
@@ -242,33 +243,8 @@ pub(super) fn bootstrap_project_dir_on_disk(
         ));
     }
 
-    // 1. Idempotent `git init` via array args (no shell).
-    let dot_git = canon_dir.join(".git");
-    let (git_initialized, git_already_present) = if dot_git.exists() {
-        (false, true)
-    } else {
-        let output = std::process::Command::new("git")
-            .arg("init")
-            .current_dir(canon_dir)
-            .output()
-            .map_err(|_| {
-                ApiError::new(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "git_init_failed",
-                    "failed to invoke git init",
-                )
-            })?;
-        if !output.status.success() {
-            return Err(ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "git_init_failed",
-                "git init exited with non-zero status",
-            ));
-        }
-        (true, false)
-    };
-
-    // 2. Idempotent `<knowledge_dir>/` skeleton (`README.md` + `map.json`) with symlink containment guard.
+    // Idempotent `<knowledge_dir>/` skeleton (`README.md` + `map.json`) with symlink containment guard.
+    // `.git` initialization and identity configuration live exclusively in Workspace Save Settings.
     let kdir_path = canon_dir.join(knowledge_dir);
     if let Ok(meta) = std::fs::symlink_metadata(&kdir_path)
         && (meta.file_type().is_symlink() || !meta.is_dir())
@@ -371,8 +347,6 @@ Central technical, feature, and roadmap documentation for `{project_title}`.
     Ok(json!({
         "path": canon_dir.to_string_lossy(),
         "knowledge_dir": knowledge_dir,
-        "git_initialized": git_initialized,
-        "git_already_present": git_already_present,
         "created_files": created_files,
         "existing_files": existing_files,
     }))

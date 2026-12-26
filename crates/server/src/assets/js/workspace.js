@@ -183,7 +183,7 @@ async function detectWorkspaceFormStack(dirPath, silent = false) {
     emptyBadge.className = "badge badge-amber";
     emptyBadge.textContent = "Greenfield / Empty";
     badges.appendChild(emptyBadge);
-    note.textContent = "No language markers detected yet. Use Choose Folder -> Bootstrap Greenfield to initialize .git and .knowledges/.";
+    note.textContent = "No language markers detected yet. Use Choose Folder -> Bootstrap .knowledges/ Skeleton to create README.md and map.json; Git (.git) is initialized on Save Settings.";
     applyBtn.hidden = true;
   }
   if (!silent) {
@@ -616,14 +616,67 @@ function closeKnowledgeDirWarningModal() {
   if (modal) modal.hidden = true;
 }
 
+let lastGitSetupFailure = "";
+
+function updateGitIdentityStatus(gitIdentity, overrideError) {
+  const box = $("ws-git-status");
+  if (!box) return;
+  const g = gitIdentity || {};
+  const err = overrideError || (typeof g.error === "string" ? g.error : "");
+  if (err) {
+    box.hidden = false;
+    box.textContent = `Git setup error: ${err}`;
+    return;
+  }
+  if (!g.project_dir_configured) {
+    box.hidden = false;
+    box.textContent = "Choose a Project Folder first so Save Settings can initialize .git and write local Git identity.";
+    return;
+  }
+  if (g.git_available === false) {
+    box.hidden = false;
+    box.textContent = "Git binary is not available on PATH. Workspace settings still save, but .git initialization and auto-commit require Git.";
+    return;
+  }
+  if (!g.is_repo) {
+    box.hidden = false;
+    box.textContent = "No .git repository found yet. Click Save Settings to run git init and write local Git identity.";
+    return;
+  }
+  if (!g.configured) {
+    box.hidden = false;
+    box.textContent = "Local .git/config is missing user.name or user.email. Fill both fields and click Save Settings.";
+    return;
+  }
+  box.hidden = true;
+  box.textContent = "";
+}
+
 async function submitWorkspaceSettingsPatch(body) {
   if (!currentWs) return;
   const res = await api.patch(`/api/v1/workspaces/${currentWs.id}`, body, api.csrf);
   if (res.ok) {
     const warn = res.data?.data?.knowledge_dir_warning;
-    toast(warn ? "Workspace settings saved (non-dot knowledge_dir active)" : "Workspace settings saved", true);
+    const gitSetup = res.data?.meta?.git_setup || null;
+    if (gitSetup && gitSetup.ok === false) {
+      lastGitSetupFailure = gitSetup.error || "Git setup failed";
+      toast(`Settings saved, but Git setup failed: ${lastGitSetupFailure}`, false);
+    } else {
+      lastGitSetupFailure = "";
+      const notes = [];
+      if (warn) notes.push("non-dot knowledge_dir active");
+      if (gitSetup && gitSetup.git_initialized) notes.push(".git initialized");
+      if (gitSetup && gitSetup.config_updated) notes.push(".git/config updated");
+      toast(
+        notes.length ? `Workspace settings saved (${notes.join(", ")})` : "Workspace settings saved",
+        true
+      );
+    }
     await refreshWorkspaces();
     await openWorkspace(currentWs.id, "listener", false);
+    if (lastGitSetupFailure) {
+      updateGitIdentityStatus(res.data?.data?.git_identity, lastGitSetupFailure);
+    }
   } else {
     toast(errMsg(res.data, "Failed to save settings"), false);
   }
@@ -747,6 +800,11 @@ function fillGeneralForm(d) {
     raCfgWarn.textContent = warn ? `Raw assets config warning: ${warn}` : "";
   }
   f.auto_start.checked = Boolean(d.auto_start);
+  const gitId = d.git_identity || {};
+  if (f.git_name) f.git_name.value = gitId.name || "";
+  if (f.git_email) f.git_email.value = gitId.email || "";
+  if (f.git_organisation) f.git_organisation.value = gitId.organisation || "";
+  updateGitIdentityStatus(gitId, "");
 }
 
 // ---------------------------------------------------------------- workspace sub-loaders

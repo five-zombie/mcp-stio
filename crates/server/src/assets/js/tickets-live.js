@@ -366,7 +366,7 @@ async function inspectFolderStack(dirPath) {
     emptyBadge.className = "badge badge-amber";
     emptyBadge.textContent = "Greenfield / Empty";
     badges.appendChild(emptyBadge);
-    summary.textContent = "No language manifests detected in this folder yet. Initialize .git and .knowledges/ (README.md, map.json) in one click:";
+    summary.textContent = "No language manifests detected in this folder yet. Create .knowledges/ (README.md, map.json) in one click (Git is initialized in Save Settings):";
     applyRow.hidden = true;
     applyChk.checked = false;
     bootRow.hidden = false;
@@ -374,7 +374,7 @@ async function inspectFolderStack(dirPath) {
     if (bootLbl) {
       bootLbl.textContent = folderBootstrapping
         ? "Bootstrapping..."
-        : "Bootstrap Greenfield (.git + .knowledges)";
+        : "Bootstrap .knowledges/ Skeleton";
     }
   }
 }
@@ -395,7 +395,7 @@ async function bootstrapCurrentFolder() {
   const res = await api.post("/api/v1/fs/bootstrap", payload, api.csrf);
   folderBootstrapping = false;
   if (bootBtn) bootBtn.disabled = false;
-  if (bootLbl) bootLbl.textContent = "Bootstrap Greenfield (.git + .knowledges)";
+  if (bootLbl) bootLbl.textContent = "Bootstrap .knowledges/ Skeleton";
 
   if (!res.ok || !res.data || !res.data.data) {
     toast(errMsg(res.data, "Failed to bootstrap project folder"), false);
@@ -404,12 +404,10 @@ async function bootstrapCurrentFolder() {
 
   const info = res.data.data;
   const created = Array.isArray(info.created_files) ? info.created_files : [];
-  const parts = [];
-  if (info.git_initialized) parts.push(".git initialized");
-  else if (info.git_already_present) parts.push(".git already present");
-  if (created.length > 0) parts.push(`created ${created.join(", ")}`);
-  else parts.push(`${info.knowledge_dir || ".knowledges"} already initialized`);
-  toast(`Greenfield bootstrap complete (${parts.join("; ")})`, true);
+  const msg = created.length > 0
+    ? `created ${created.join(", ")}`
+    : `${info.knowledge_dir || ".knowledges"} already initialized`;
+  toast(`Knowledge bootstrap complete (${msg})`, true);
   await browseFolder(folderCurrentPath);
 }
 

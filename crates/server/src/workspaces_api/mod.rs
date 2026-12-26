@@ -276,6 +276,11 @@ pub(super) fn workspace_detail_json(
             Err(e) => (Vec::new(), Some(e.to_string())),
         }
     };
+    let git_identity = crate::git_ops::read_workspace_git_identity(
+        &ws.project_dir,
+        project_dir_trusted,
+        project_dir_trust_error.as_str(),
+    );
     let disabled_primary_gates = ws_gates.disabled_primary_gates();
     let status = rt.map(|r| r.status.as_str()).unwrap_or("stopped");
     let actual_port = rt.and_then(|r| r.actual_port);
@@ -320,6 +325,7 @@ pub(super) fn workspace_detail_json(
         "ignored_paths_warning": ignored_paths_warning,
         "extra_raw_extensions": extra_raw_extensions,
         "raw_assets_config_warning": raw_assets_config_warning,
+        "git_identity": git_identity,
         "runtime": runtime_json(rt),
         "created_at": ws.created_at,
         "updated_at": ws.updated_at,

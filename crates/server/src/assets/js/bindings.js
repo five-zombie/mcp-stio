@@ -1084,6 +1084,19 @@ function bind() {
       toast(nameErr, false);
       return;
     }
+    const gitName = f.git_name ? f.git_name.value.trim() : "";
+    const gitEmail = f.git_email ? f.git_email.value.trim() : "";
+    const gitOrganisation = f.git_organisation ? f.git_organisation.value.trim() : "";
+    if (!gitName) {
+      toast("Git Name is required before saving settings", false);
+      f.git_name?.focus();
+      return;
+    }
+    if (!gitEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(gitEmail)) {
+      toast("A valid Git Email is required before saving settings", false);
+      f.git_email?.focus();
+      return;
+    }
     const portVal = f.preferred_port.value.trim();
     const rawKdir = f.knowledge_dir ? f.knowledge_dir.value.trim() : "";
     const normKdir = normalizeKnowledgeDirPreview(rawKdir);
@@ -1114,6 +1127,9 @@ function bind() {
             .filter(Boolean)
         : undefined,
       auto_start: f.auto_start.checked,
+      git_name: gitName,
+      git_email: gitEmail,
+      git_organisation: gitOrganisation,
     };
     if (f.knowledge_dir && !normKdir.startsWith(".")) {
       openKnowledgeDirWarningModal(normKdir, body);

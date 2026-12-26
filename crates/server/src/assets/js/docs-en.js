@@ -468,7 +468,7 @@ window.MCP_STUDIO_DOCS_I18N.en = {
           blocks: [
             {
               type: "p",
-              text: "When browsing or creating a project folder in the Dashboard folder picker, MCP Studio inspects manifest markers (`Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`, `project.godot`) to recommend `ignored_paths` and AST symbol settings. Empty folders can be initialized in one click with `git init` and a 3-tier `.knowledges/` skeleton.",
+              text: "When browsing or creating a project folder in the Dashboard folder picker, MCP Studio inspects manifest markers (`Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`, `project.godot`) to recommend `ignored_paths` and AST symbol settings. Empty folders can bootstrap a `.knowledges/` skeleton (`README.md`, `map.json`) in one click, while `.git` initialization and local identity (`user.name`, `user.email`, optional `mcp-studio.organisation`) are managed exclusively in **Workspace Settings -> Save Settings** (stored directly in `.git/config`, zero DB copy).",
             },
             {
               type: "code",

@@ -9,11 +9,64 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use mcp_studio_core::queue::ToolFailure;
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::tools::truncate_utf8_chars;
 
 const MAX_GIT_STDOUT_BYTES: usize = 512 * 1024;
+/// Custom local `.git/config` key storing the optional workspace organisation metadata.
+pub const GIT_ORGANISATION_CONFIG_KEY: &str = "mcp-studio.organisation";
+
+/// Validated per-workspace Git identity persisted directly in `<project_dir>/.git/config`
+/// (single source of truth; no SQLite schema storage).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct WorkspaceGitIdentity {
+    pub name: String,
+    pub email: String,
+    pub organisation: String,
+}
+
+/// Snapshot read directly from `<project_dir>/.git/config` for Dashboard display and pre-fill.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GitIdentitySnapshot {
+    pub project_dir_configured: bool,
+    pub git_available: bool,
+    pub is_repo: bool,
+    pub name: String,
+    pub email: String,
+    pub organisation: String,
+    pub configured: bool,
+    pub error: Option<String>,
+}
+
+/// Outcome of ensuring `<project_dir>/.git` exists and matches the submitted Git identity on save.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GitSetupOutcome {
+    pub ok: bool,
+    pub git_initialized: bool,
+    pub git_already_present: bool,
+    pub config_updated: bool,
+    pub identity: GitIdentitySnapshot,
+    pub error: Option<String>,
+}
+
+enum GitExecError {
+    NotFound(String),
+    Io(String),
+}
+
+impl GitExecError {
+    fn message(&self) -> &str {
+        match self {
+            Self::NotFound(m) | Self::Io(m) => m.as_str(),
+        }
+    }
+
+    fn is_not_found(&self) -> bool {
+        matches!(self, Self::NotFound(_))
+    }
+}
 
 /// Explicit result of mandatory path-scoped `auto_git_commit` after `buffer.commit` / `virtual.merge` (`T-44.7`, `D56`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,14 +222,22 @@ fn validate_git_ref_name(raw: &str) -> Result<String, ToolFailure> {
     Ok(name.to_string())
 }
 
-fn run_git(repo_dir: &Path, args: &[&str]) -> Result<(i32, String, String), ToolFailure> {
+fn run_git_checked(repo_dir: &Path, args: &[&str]) -> Result<(i32, String, String), GitExecError> {
     let out = Command::new("git")
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
         .current_dir(repo_dir)
         .output()
-        .map_err(|e| ToolFailure::new("git_error", format!("failed to execute git: {e}")))?;
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                GitExecError::NotFound(
+                    "git binary is not installed or not found on PATH".to_string(),
+                )
+            } else {
+                GitExecError::Io(format!("failed to execute git: {e}"))
+            }
+        })?;
     let code = out.status.code().unwrap_or(-1);
     let stdout_bytes = if out.stdout.len() > MAX_GIT_STDOUT_BYTES {
         &out.stdout[..MAX_GIT_STDOUT_BYTES]
@@ -186,6 +247,419 @@ fn run_git(repo_dir: &Path, args: &[&str]) -> Result<(i32, String, String), Tool
     let stdout = String::from_utf8_lossy(stdout_bytes).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
     Ok((code, stdout, stderr))
+}
+
+fn run_git(repo_dir: &Path, args: &[&str]) -> Result<(i32, String, String), ToolFailure> {
+    run_git_checked(repo_dir, args).map_err(|e| ToolFailure::new("git_error", e.message()))
+}
+
+fn validate_git_text_field(
+    raw: &str,
+    label: &str,
+    required: bool,
+    max_chars: usize,
+) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return if required {
+            Err(format!("{label} is required"))
+        } else {
+            Ok(String::new())
+        };
+    }
+    if trimmed.chars().count() > max_chars {
+        return Err(format!("{label} must be at most {max_chars} characters"));
+    }
+    if trimmed.starts_with('-') {
+        return Err(format!("{label} must not start with '-'"));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(format!("{label} must not contain control characters"));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validate mandatory `git_name` / `git_email` and optional `git_organisation` for local `.git/config`.
+pub fn validate_git_identity(
+    raw_name: &str,
+    raw_email: &str,
+    raw_organisation: Option<&str>,
+) -> Result<WorkspaceGitIdentity, String> {
+    let name = validate_git_text_field(raw_name, "git_name", true, 120)?;
+    let email = validate_git_text_field(raw_email, "git_email", true, 254)?;
+    if email.chars().any(char::is_whitespace) {
+        return Err("git_email must not contain whitespace".to_string());
+    }
+    let Some((local, domain)) = email.split_once('@') else {
+        return Err("git_email must be a valid email address".to_string());
+    };
+    if local.is_empty()
+        || domain.is_empty()
+        || domain.contains('@')
+        || !domain.contains('.')
+        || domain.starts_with('.')
+        || domain.ends_with('.')
+    {
+        return Err("git_email must be a valid email address".to_string());
+    }
+    let organisation = validate_git_text_field(
+        raw_organisation.unwrap_or(""),
+        "git_organisation",
+        false,
+        120,
+    )?;
+    Ok(WorkspaceGitIdentity {
+        name,
+        email,
+        organisation,
+    })
+}
+
+fn read_local_git_keys(repo_dir: &Path) -> Result<WorkspaceGitIdentity, GitExecError> {
+    let (code, stdout, stderr) = run_git_checked(
+        repo_dir,
+        &[
+            "config",
+            "--local",
+            "-z",
+            "--get-regexp",
+            r"^(user\.(name|email)|mcp-studio\.organisation)$",
+        ],
+    )?;
+    if code == 1 {
+        return Ok(WorkspaceGitIdentity::default());
+    }
+    if code != 0 {
+        let detail = if stderr.is_empty() {
+            format!("exit code {code}")
+        } else {
+            stderr
+        };
+        return Err(GitExecError::Io(format!(
+            "failed to read local .git/config: {detail}"
+        )));
+    }
+    let mut id = WorkspaceGitIdentity::default();
+    for entry in stdout.split('\0') {
+        if entry.is_empty() {
+            continue;
+        }
+        let Some((key, val)) = entry.split_once('\n') else {
+            continue;
+        };
+        match key {
+            "user.name" => id.name = val.to_string(),
+            "user.email" => id.email = val.to_string(),
+            GIT_ORGANISATION_CONFIG_KEY => id.organisation = val.to_string(),
+            _ => {}
+        }
+    }
+    Ok(id)
+}
+
+fn snapshot_error(
+    project_dir_configured: bool,
+    git_available: bool,
+    is_repo: bool,
+    msg: impl Into<String>,
+) -> GitIdentitySnapshot {
+    GitIdentitySnapshot {
+        project_dir_configured,
+        git_available,
+        is_repo,
+        name: String::new(),
+        email: String::new(),
+        organisation: String::new(),
+        configured: false,
+        error: Some(msg.into()),
+    }
+}
+
+/// Read workspace Git identity directly from `<project_dir>/.git/config` without SQLite storage.
+pub fn read_workspace_git_identity(
+    project_dir: &str,
+    project_dir_trusted: bool,
+    trust_error: Option<&str>,
+) -> GitIdentitySnapshot {
+    let trimmed = project_dir.trim();
+    if trimmed.is_empty() {
+        return GitIdentitySnapshot {
+            project_dir_configured: false,
+            git_available: true,
+            is_repo: false,
+            name: String::new(),
+            email: String::new(),
+            organisation: String::new(),
+            configured: false,
+            error: None,
+        };
+    }
+    if !project_dir_trusted {
+        return snapshot_error(
+            true,
+            true,
+            false,
+            trust_error.unwrap_or("project_dir is outside trusted_dir_projects"),
+        );
+    }
+    let canon_dir = match std::fs::canonicalize(trimmed) {
+        Ok(p) if p.is_dir() => p,
+        Ok(_) => {
+            return snapshot_error(true, true, false, "project_dir is not a directory");
+        }
+        Err(e) => {
+            return snapshot_error(
+                true,
+                true,
+                false,
+                format!("project_dir is not accessible: {e}"),
+            );
+        }
+    };
+
+    if std::fs::symlink_metadata(canon_dir.join(".git")).is_err() {
+        let git_check = run_git_checked(&canon_dir, &["--version"]);
+        if let Err(e) = git_check {
+            return snapshot_error(true, !e.is_not_found(), false, e.message().to_string());
+        }
+        return GitIdentitySnapshot {
+            project_dir_configured: true,
+            git_available: true,
+            is_repo: false,
+            name: String::new(),
+            email: String::new(),
+            organisation: String::new(),
+            configured: false,
+            error: None,
+        };
+    }
+
+    match read_local_git_keys(&canon_dir) {
+        Ok(id) => {
+            let configured = !id.name.trim().is_empty() && !id.email.trim().is_empty();
+            GitIdentitySnapshot {
+                project_dir_configured: true,
+                git_available: true,
+                is_repo: true,
+                name: id.name,
+                email: id.email,
+                organisation: id.organisation,
+                configured,
+                error: None,
+            }
+        }
+        Err(e) => snapshot_error(true, !e.is_not_found(), true, e.message().to_string()),
+    }
+}
+
+fn setup_failed(
+    git_initialized: bool,
+    git_already_present: bool,
+    config_updated: bool,
+    identity: GitIdentitySnapshot,
+    err: impl Into<String>,
+) -> GitSetupOutcome {
+    let error = err.into();
+    GitSetupOutcome {
+        ok: false,
+        git_initialized,
+        git_already_present,
+        config_updated,
+        identity,
+        error: Some(error),
+    }
+}
+
+/// Ensure `<project_dir>/.git` exists (via `git init` without shell) and sync local
+/// `user.name`, `user.email`, and optional `mcp-studio.organisation` when missing or different.
+pub fn sync_workspace_git_identity(
+    project_dir: &str,
+    trusted_dirs: &[PathBuf],
+    identity: &WorkspaceGitIdentity,
+) -> GitSetupOutcome {
+    let trimmed = project_dir.trim();
+    if trimmed.is_empty() {
+        let msg = "project_dir must be configured before initializing Git";
+        return setup_failed(
+            false,
+            false,
+            false,
+            snapshot_error(false, true, false, msg),
+            msg,
+        );
+    }
+    let canon_dir = if !trusted_dirs.is_empty() {
+        match mcp_studio_core::policy::validate_project_dir(Path::new(trimmed), trusted_dirs) {
+            Ok(p) => p,
+            Err(e) => {
+                let msg = format!("project_dir validation failed: {e}");
+                return setup_failed(
+                    false,
+                    false,
+                    false,
+                    snapshot_error(true, true, false, msg.clone()),
+                    msg,
+                );
+            }
+        }
+    } else {
+        match std::fs::canonicalize(trimmed) {
+            Ok(p) if p.is_dir() => p,
+            Ok(_) => {
+                let msg = "project_dir is not a directory";
+                return setup_failed(
+                    false,
+                    false,
+                    false,
+                    snapshot_error(true, true, false, msg),
+                    msg,
+                );
+            }
+            Err(e) => {
+                let msg = format!("project_dir is not accessible: {e}");
+                return setup_failed(
+                    false,
+                    false,
+                    false,
+                    snapshot_error(true, true, false, msg.clone()),
+                    msg,
+                );
+            }
+        }
+    };
+
+    let dot_git = canon_dir.join(".git");
+    let (git_initialized, git_already_present) = if std::fs::symlink_metadata(&dot_git).is_ok() {
+        (false, true)
+    } else {
+        match run_git_checked(&canon_dir, &["init"]) {
+            Ok((0, _, _)) => (true, false),
+            Ok((code, _, stderr)) => {
+                let detail = if stderr.is_empty() {
+                    format!("exit code {code}")
+                } else {
+                    stderr
+                };
+                let msg = format!("git init failed ({detail})");
+                return setup_failed(
+                    false,
+                    false,
+                    false,
+                    snapshot_error(true, true, false, msg.clone()),
+                    msg,
+                );
+            }
+            Err(e) => {
+                let msg = e.message().to_string();
+                return setup_failed(
+                    false,
+                    false,
+                    false,
+                    snapshot_error(true, !e.is_not_found(), false, msg.clone()),
+                    msg,
+                );
+            }
+        }
+    };
+
+    let current = match read_local_git_keys(&canon_dir) {
+        Ok(c) => c,
+        Err(e) => {
+            let msg = e.message().to_string();
+            return setup_failed(
+                git_initialized,
+                git_already_present,
+                false,
+                snapshot_error(true, !e.is_not_found(), true, msg.clone()),
+                msg,
+            );
+        }
+    };
+
+    let mut config_updated = false;
+    let updates: [(&str, &str, &str); 3] = [
+        ("user.name", current.name.as_str(), identity.name.as_str()),
+        (
+            "user.email",
+            current.email.as_str(),
+            identity.email.as_str(),
+        ),
+        (
+            GIT_ORGANISATION_CONFIG_KEY,
+            current.organisation.as_str(),
+            identity.organisation.as_str(),
+        ),
+    ];
+    for (key, cur, next) in updates {
+        if cur == next {
+            continue;
+        }
+        let res = if next.is_empty() {
+            run_git_checked(&canon_dir, &["config", "--local", "--unset", key])
+        } else {
+            run_git_checked(&canon_dir, &["config", "--local", key, next])
+        };
+        match res {
+            Ok((0, _, _)) => config_updated = true,
+            Ok((code, _, stderr)) => {
+                let detail = if stderr.is_empty() {
+                    format!("exit code {code}")
+                } else {
+                    stderr
+                };
+                let msg = format!("git config --local {key} failed ({detail})");
+                return setup_failed(
+                    git_initialized,
+                    git_already_present,
+                    config_updated,
+                    snapshot_error(true, true, true, msg.clone()),
+                    msg,
+                );
+            }
+            Err(e) => {
+                let msg = e.message().to_string();
+                return setup_failed(
+                    git_initialized,
+                    git_already_present,
+                    config_updated,
+                    snapshot_error(true, !e.is_not_found(), true, msg.clone()),
+                    msg,
+                );
+            }
+        }
+    }
+
+    let snapshot = match read_local_git_keys(&canon_dir) {
+        Ok(id) => GitIdentitySnapshot {
+            project_dir_configured: true,
+            git_available: true,
+            is_repo: true,
+            configured: !id.name.trim().is_empty() && !id.email.trim().is_empty(),
+            name: id.name,
+            email: id.email,
+            organisation: id.organisation,
+            error: None,
+        },
+        Err(e) => {
+            let msg = e.message().to_string();
+            return setup_failed(
+                git_initialized,
+                git_already_present,
+                config_updated,
+                snapshot_error(true, !e.is_not_found(), true, msg.clone()),
+                msg,
+            );
+        }
+    };
+
+    GitSetupOutcome {
+        ok: true,
+        git_initialized,
+        git_already_present,
+        config_updated,
+        identity: snapshot,
+        error: None,
+    }
 }
 
 pub fn handle_git_read(ctx: &GitCtx<'_>, tool: &str, args: &Value) -> Result<Value, ToolFailure> {

@@ -390,6 +390,9 @@ pub struct PatchWorkspaceBody {
     pub tool_list_mode: Option<String>,
     pub srp_gate_mode: Option<String>,
     pub gates: Option<WorkspaceGatesPatch>,
+    pub git_name: Option<String>,
+    pub git_email: Option<String>,
+    pub git_organisation: Option<String>,
 }
 
 /// `PATCH /api/v1/workspaces/{id}` — change the safe workspace config.
@@ -435,6 +438,21 @@ pub async fn workspaces_patch(
         || requested_commit_parity.is_some()
         || requested_lsp_diag.is_some()
         || requested_verification.is_some();
+
+    let has_git_fields =
+        body.git_name.is_some() || body.git_email.is_some() || body.git_organisation.is_some();
+    let requested_git_identity = if has_git_fields {
+        let name = body.git_name.as_deref().unwrap_or("");
+        let email = body.git_email.as_deref().unwrap_or("");
+        let org = body.git_organisation.as_deref();
+        Some(
+            crate::git_ops::validate_git_identity(name, email, org).map_err(|e| {
+                ApiError::owned(StatusCode::UNPROCESSABLE_ENTITY, "invalid_git_identity", e)
+            })?,
+        )
+    } else {
+        None
+    };
 
     let resolved_dir = match &body.project_dir {
         Some(raw) => Some(resolve_project_dir(&state, raw)?),
@@ -605,7 +623,105 @@ pub async fn workspaces_patch(
         }
     }
 
-    Ok(Json(json!({ "data": workspace_detail_json(&state, &ws, rt.as_ref()) })).into_response())
+    let mut git_setup_meta: Option<crate::git_ops::GitSetupOutcome> = None;
+    if let Some(git_id) = requested_git_identity {
+        let dir_for_io = ws.project_dir.clone();
+        let trusted_for_io = state.runtime.trusted_dir_projects.clone();
+        let id_for_io = git_id.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            crate::git_ops::sync_workspace_git_identity(&dir_for_io, &trusted_for_io, &id_for_io)
+        })
+        .await
+        .map_err(|e| {
+            ApiError::owned(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                format!("failed to run git identity sync task: {e}"),
+            )
+        })?;
+
+        if !outcome.ok {
+            let err_msg = outcome
+                .error
+                .clone()
+                .unwrap_or_else(|| "unknown git setup error".to_string());
+            state.control.logger.warn(
+                "workspace settings saved, but git setup failed",
+                &[
+                    crate::logging::field("workspace_id", &ws.id),
+                    crate::logging::field("error", &err_msg),
+                ],
+            );
+            let meta = json!({
+                "actor_user_id": auth.user_id,
+                "error": err_msg,
+                "git_available": outcome.identity.git_available,
+            })
+            .to_string();
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            if let Err(e) = mcp_studio_storage::tickets::audit(
+                conn.conn(),
+                "user",
+                Some(&uid),
+                "workspace.git_setup_failed",
+                Some(&ws.id),
+                Some("workspace"),
+                Some(&ws.id),
+                &meta,
+                now,
+            ) {
+                state
+                    .runtime
+                    .metrics
+                    .persist_errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                state.control.logger.warn(
+                    "failed to write workspace.git_setup_failed audit row",
+                    &[crate::logging::field("error", &e.to_string())],
+                );
+            }
+        } else if outcome.git_initialized || outcome.config_updated {
+            let meta = json!({
+                "actor_user_id": auth.user_id,
+                "git_initialized": outcome.git_initialized,
+                "config_updated": outcome.config_updated,
+                "name": git_id.name,
+                "email": git_id.email,
+                "organisation": git_id.organisation,
+            })
+            .to_string();
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            if let Err(e) = mcp_studio_storage::tickets::audit(
+                conn.conn(),
+                "user",
+                Some(&uid),
+                "workspace.git_configured",
+                Some(&ws.id),
+                Some("workspace"),
+                Some(&ws.id),
+                &meta,
+                now,
+            ) {
+                state
+                    .runtime
+                    .metrics
+                    .persist_errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                state.control.logger.warn(
+                    "failed to write workspace.git_configured audit row",
+                    &[crate::logging::field("error", &e.to_string())],
+                );
+            }
+        }
+        git_setup_meta = Some(outcome);
+    }
+
+    let detail = workspace_detail_json(&state, &ws, rt.as_ref());
+    if let Some(git_setup) = git_setup_meta {
+        Ok(Json(json!({ "data": detail, "meta": { "git_setup": git_setup } })).into_response())
+    } else {
+        Ok(Json(json!({ "data": detail })).into_response())
+    }
 }
 
 #[derive(Deserialize)]
