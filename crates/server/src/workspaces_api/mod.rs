@@ -305,7 +305,6 @@ pub(super) fn workspace_detail_json(
         "knowledge_dir_warning": workspaces::knowledge_dir_warning(&ws.knowledge_dir),
         "tool_list_mode": ws.tool_list_mode,
         "srp_gate_mode": ws_gates.srp_gate.as_str(),
-        "auto_git_commit": ws_gates.auto_git_commit,
         "gates": ws_gates,
         "disabled_primary_gates": disabled_primary_gates,
         "hard_locked_invariants": mcp_studio_core::profile::HARD_LOCKED_WORKSPACE_INVARIANTS,

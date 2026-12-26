@@ -15,7 +15,7 @@ use crate::tools::truncate_utf8_chars;
 
 const MAX_GIT_STDOUT_BYTES: usize = 512 * 1024;
 
-/// Explicit result of opt-in path-scoped `auto_git_commit` after `buffer.commit` (`T-44.7`).
+/// Explicit result of mandatory path-scoped `auto_git_commit` after `buffer.commit` / `virtual.merge` (`T-44.7`, `D56`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutoGitCommitOutcome {
     pub committed: bool,
@@ -635,7 +635,7 @@ fn find_preexisting_staged_conflicts(raw_porcelain_z: &[u8]) -> Vec<String> {
     conflicts
 }
 
-/// Execute opt-in path-scoped `git add -- <paths>` + `git commit --only -m <comment> -- <paths>`
+/// Execute mandatory path-scoped `git add -- <paths>` + `git commit --only -m <comment> -- <paths>` (`D56`)
 /// strictly via `Command::new("git")` argument arrays (never a shell, never `git add -A`, never `git push`).
 ///
 /// Must be called strictly AFTER `buffer.commit` passes all gates and `publish_atomic` succeeds,

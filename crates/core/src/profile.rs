@@ -27,6 +27,8 @@ pub const HARD_LOCKED_WORKSPACE_INVARIANTS: &[&str] = &[
     "publish_atomic",
     "syntax_preflight",
     "secret_redaction",
+    "commit_comment_required",
+    "auto_git_commit",
 ];
 
 fn default_gate_enabled() -> bool {
@@ -47,18 +49,12 @@ pub struct WorkspaceGates {
     /// Native AST + JSON Commit Parity Gate on `buffer.commit` / `virtual.merge` (default `true`).
     #[serde(default = "default_gate_enabled")]
     pub commit_parity_gate: bool,
-    /// Mandatory concrete technical `comment` on `buffer.commit` / `virtual.merge` (default `true`).
-    #[serde(default = "default_gate_enabled")]
-    pub commit_comment_required: bool,
     /// LSP overlay diagnostic gate on `buffer.commit` when diagnostics are enabled (default `true`).
     #[serde(default = "default_gate_enabled")]
     pub lsp_diagnostic_gate: bool,
     /// Required verification command gate on `ticket.update(state="done")` (default `true`).
     #[serde(default = "default_gate_enabled")]
     pub verification_gate: bool,
-    /// Opt-in path-scoped `git commit` after `buffer.commit` succeeds (default `false`).
-    #[serde(default)]
-    pub auto_git_commit: bool,
 }
 
 impl Default for WorkspaceGates {
@@ -66,10 +62,8 @@ impl Default for WorkspaceGates {
         Self {
             srp_gate: SrpGateMode::Balanced,
             commit_parity_gate: true,
-            commit_comment_required: true,
             lsp_diagnostic_gate: true,
             verification_gate: true,
-            auto_git_commit: false,
         }
     }
 }
@@ -83,9 +77,6 @@ impl WorkspaceGates {
         }
         if !self.commit_parity_gate {
             off.push("commit_parity_gate");
-        }
-        if !self.commit_comment_required {
-            off.push("commit_comment_required");
         }
         if !self.lsp_diagnostic_gate {
             off.push("lsp_diagnostic_gate");
@@ -116,13 +107,6 @@ impl WorkspaceGates {
                 serde_json::json!(next.commit_parity_gate),
             ));
         }
-        if self.commit_comment_required != next.commit_comment_required {
-            out.push((
-                "commit_comment_required",
-                serde_json::json!(self.commit_comment_required),
-                serde_json::json!(next.commit_comment_required),
-            ));
-        }
         if self.lsp_diagnostic_gate != next.lsp_diagnostic_gate {
             out.push((
                 "lsp_diagnostic_gate",
@@ -137,13 +121,6 @@ impl WorkspaceGates {
                 serde_json::json!(next.verification_gate),
             ));
         }
-        if self.auto_git_commit != next.auto_git_commit {
-            out.push((
-                "auto_git_commit",
-                serde_json::json!(self.auto_git_commit),
-                serde_json::json!(next.auto_git_commit),
-            ));
-        }
         out
     }
 
@@ -151,13 +128,11 @@ impl WorkspaceGates {
     pub fn compact_summary(&self) -> String {
         let on_off = |b: bool| if b { "on" } else { "off" };
         let base = format!(
-            "srp_gate={}, commit_parity_gate={}, commit_comment_required={}, lsp_diagnostic_gate={}, verification_gate={}, auto_git_commit={}",
+            "srp_gate={}, commit_parity_gate={}, lsp_diagnostic_gate={}, verification_gate={}",
             self.srp_gate.as_str(),
             on_off(self.commit_parity_gate),
-            on_off(self.commit_comment_required),
             on_off(self.lsp_diagnostic_gate),
             on_off(self.verification_gate),
-            on_off(self.auto_git_commit),
         );
         let disabled = self.disabled_primary_gates();
         if disabled.is_empty() {
@@ -437,13 +412,9 @@ pub struct ProjectProfile {
     #[serde(default = "default_gate_enabled")]
     pub commit_parity_gate: bool,
     #[serde(default = "default_gate_enabled")]
-    pub commit_comment_required: bool,
-    #[serde(default = "default_gate_enabled")]
     pub lsp_diagnostic_gate: bool,
     #[serde(default = "default_gate_enabled")]
     pub verification_gate: bool,
-    #[serde(default)]
-    pub auto_git_commit: bool,
     pub updated_at: i64,
 }
 
@@ -472,10 +443,8 @@ impl Default for ProjectProfile {
             srp_file_legacy_ratchet_delta_lines: None,
             srp_file_size_exempt_globs: Vec::new(),
             commit_parity_gate: true,
-            commit_comment_required: true,
             lsp_diagnostic_gate: true,
             verification_gate: true,
-            auto_git_commit: false,
             updated_at: 0,
         }
     }
@@ -510,10 +479,8 @@ impl ProjectProfile {
         WorkspaceGates {
             srp_gate: self.srp_gate_mode,
             commit_parity_gate: self.commit_parity_gate,
-            commit_comment_required: self.commit_comment_required,
             lsp_diagnostic_gate: self.lsp_diagnostic_gate,
             verification_gate: self.verification_gate,
-            auto_git_commit: self.auto_git_commit,
         }
     }
 
@@ -521,10 +488,8 @@ impl ProjectProfile {
     pub fn apply_gates(&mut self, gates: WorkspaceGates) {
         self.srp_gate_mode = gates.srp_gate;
         self.commit_parity_gate = gates.commit_parity_gate;
-        self.commit_comment_required = gates.commit_comment_required;
         self.lsp_diagnostic_gate = gates.lsp_diagnostic_gate;
         self.verification_gate = gates.verification_gate;
-        self.auto_git_commit = gates.auto_git_commit;
     }
 
     /// Resolve effective SRP gate configuration by overlaying optional profile overrides
@@ -719,17 +684,11 @@ pub fn render_project_profile_markdown(p: &ProjectProfile) -> String {
     if !p.commit_parity_gate {
         out.push_str("commit_parity_gate: false\n");
     }
-    if !p.commit_comment_required {
-        out.push_str("commit_comment_required: false\n");
-    }
     if !p.lsp_diagnostic_gate {
         out.push_str("lsp_diagnostic_gate: false\n");
     }
     if !p.verification_gate {
         out.push_str("verification_gate: false\n");
-    }
-    if p.auto_git_commit {
-        out.push_str("auto_git_commit: true\n");
     }
     out.push_str(&format!("updated_at: {}\n", p.updated_at));
     out.push_str("---\n\n");
@@ -900,17 +859,16 @@ pub fn parse_project_profile_markdown(raw: &str) -> Result<ProjectProfile, Strin
             "commit_parity_gate" => {
                 profile.commit_parity_gate = parse_yaml_bool(val, "commit_parity_gate")?;
             }
-            "commit_comment_required" => {
-                profile.commit_comment_required = parse_yaml_bool(val, "commit_comment_required")?;
+            "commit_comment_required" | "auto_git_commit" => {
+                return Err(format!(
+                    "{key} is hard-locked (D56) and cannot be configured in project-profile.md"
+                ));
             }
             "lsp_diagnostic_gate" => {
                 profile.lsp_diagnostic_gate = parse_yaml_bool(val, "lsp_diagnostic_gate")?;
             }
             "verification_gate" => {
                 profile.verification_gate = parse_yaml_bool(val, "verification_gate")?;
-            }
-            "auto_git_commit" => {
-                profile.auto_git_commit = parse_yaml_bool(val, "auto_git_commit")?;
             }
             "gates" => {
                 let parsed: WorkspaceGates = serde_json::from_str(val)
@@ -1077,10 +1035,8 @@ mod tests {
             srp_file_legacy_ratchet_delta_lines: Some(40),
             srp_file_size_exempt_globs: vec!["**/schemas/*.rs".into()],
             commit_parity_gate: false,
-            commit_comment_required: false,
             lsp_diagnostic_gate: true,
             verification_gate: false,
-            auto_git_commit: true,
             updated_at: 1_700_000_000_000,
         };
         let md = render_project_profile_markdown(&profile);
@@ -1136,40 +1092,50 @@ mod tests {
         let def = WorkspaceGates::default();
         assert_eq!(def.srp_gate, SrpGateMode::Balanced);
         assert!(def.commit_parity_gate);
-        assert!(def.commit_comment_required);
         assert!(def.lsp_diagnostic_gate);
         assert!(def.verification_gate);
-        assert!(!def.auto_git_commit);
         assert!(def.disabled_primary_gates().is_empty());
         assert!(!def.compact_summary().contains("WARNING"));
 
-        // Hard-locked invariants cannot be deserialized into WorkspaceGates.
+        // Hard-locked invariants (including D56 commit_comment_required & auto_git_commit)
+        // cannot be deserialized into WorkspaceGates or set in project-profile.md.
         assert!(serde_json::from_str::<WorkspaceGates>(r#"{"syntax_preflight": false}"#).is_err());
         assert!(serde_json::from_str::<WorkspaceGates>(r#"{"auth_and_scope": false}"#).is_err());
         assert!(serde_json::from_str::<WorkspaceGates>(r#"{"publish_atomic": false}"#).is_err());
+        assert!(
+            serde_json::from_str::<WorkspaceGates>(r#"{"commit_comment_required": false}"#)
+                .is_err()
+        );
+        assert!(serde_json::from_str::<WorkspaceGates>(r#"{"auto_git_commit": false}"#).is_err());
+        assert!(
+            parse_project_profile_markdown(
+                "---\nproject_type: \"service\"\nphase: \"dev\"\ncommit_comment_required: false\n---\n"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_project_profile_markdown(
+                "---\nproject_type: \"service\"\nphase: \"dev\"\nauto_git_commit: false\n---\n"
+            )
+            .is_err()
+        );
 
         let modified = WorkspaceGates {
             srp_gate: SrpGateMode::Off,
             commit_parity_gate: false,
-            commit_comment_required: false,
             lsp_diagnostic_gate: true,
             verification_gate: false,
-            auto_git_commit: true,
         };
         assert_eq!(
             modified.disabled_primary_gates(),
-            vec![
-                "srp_gate",
-                "commit_parity_gate",
-                "commit_comment_required",
-                "verification_gate",
-            ]
+            vec!["srp_gate", "commit_parity_gate", "verification_gate",]
         );
         let diffs = def.diff_entries(&modified);
-        assert_eq!(diffs.len(), 5);
+        assert_eq!(diffs.len(), 3);
         let block = build_workspace_gates_instruction_block(&modified);
         assert!(block.contains("WARNING: disabled quality gates:"));
         assert!(block.contains("syntax_preflight"));
-        assert!(block.contains("auto_git_commit=on"));
+        assert!(block.contains("commit_comment_required"));
+        assert!(block.contains("auto_git_commit"));
     }
 }

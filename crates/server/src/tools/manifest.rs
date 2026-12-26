@@ -432,7 +432,8 @@ pub(super) fn load_effective_srp_config(
 /// (with read-only fallback to `<knowledge_dir>/project-profile.md` for legacy workspaces).
 ///
 /// Missing files fall back to [`mcp_studio_core::profile::WorkspaceGates::default()`]
-/// (all quality gates ON, `auto_git_commit` OFF); corrupt files fail closed with `profile_error`.
+/// (all toggleable quality gates ON; `commit_comment_required` & `auto_git_commit` are hard-locked per `D56`);
+/// corrupt files fail closed with `profile_error`.
 pub(super) fn load_effective_workspace_gates(
     proj_dir: Option<&std::path::Path>,
     knowledge_dir: &str,

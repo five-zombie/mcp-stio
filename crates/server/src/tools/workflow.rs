@@ -921,10 +921,8 @@ impl ToolRuntime {
         let workspace_gates_json = json!({
             "srp_gate": ws_gates.srp_gate.as_str(),
             "commit_parity_gate": ws_gates.commit_parity_gate,
-            "commit_comment_required": ws_gates.commit_comment_required,
             "lsp_diagnostic_gate": ws_gates.lsp_diagnostic_gate,
             "verification_gate": ws_gates.verification_gate,
-            "auto_git_commit": ws_gates.auto_git_commit,
             "disabled_primary_gates": ws_gates.disabled_primary_gates(),
             "hard_locked": mcp_studio_core::profile::HARD_LOCKED_WORKSPACE_INVARIANTS,
             "summary": ws_gates.compact_summary(),

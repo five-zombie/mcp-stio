@@ -110,11 +110,11 @@ impl ToolRuntime {
         Ok(result)
     }
 
-    /// Execute opt-in path-scoped `git commit` after `buffer.commit` / `virtual.merge`
+    /// Execute mandatory path-scoped `git commit` (`D56`) after `buffer.commit` / `virtual.merge`
     /// publishes atomically, strictly outside `self.db` and `self.virtual_editor` locks,
     /// and record `commit_parity.git_committed` or `commit_parity.git_commit_failed` in `audit_log` (`T-44.7`).
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn run_opt_in_auto_git_commit(
+    pub(super) fn run_auto_git_commit(
         &self,
         workspace_id: &str,
         ticket_id: &str,

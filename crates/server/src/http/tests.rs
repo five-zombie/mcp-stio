@@ -6654,10 +6654,8 @@ async fn t_44_8_initialize_instructions_include_workspace_gates_summary() {
     prof.apply_gates(mcp_studio_core::profile::WorkspaceGates {
         srp_gate: mcp_studio_core::srp::SrpGateMode::Strict,
         commit_parity_gate: false,
-        commit_comment_required: true,
         lsp_diagnostic_gate: true,
         verification_gate: true,
-        auto_git_commit: true,
     });
     crate::knowledges::write_project_profile_in(&dir, ".knowledges", &prof, 100).unwrap();
 
@@ -6707,7 +6705,8 @@ async fn t_44_8_initialize_instructions_include_workspace_gates_summary() {
     assert!(instr.contains("Workspace Quality Gates"), "{instr}");
     assert!(instr.contains("srp_gate=strict"), "{instr}");
     assert!(instr.contains("commit_parity_gate=off"), "{instr}");
-    assert!(instr.contains("auto_git_commit=on"), "{instr}");
+    assert!(instr.contains("commit_comment_required"), "{instr}");
+    assert!(instr.contains("auto_git_commit"), "{instr}");
     assert!(
         instr.contains("WARNING: disabled quality gates: commit_parity_gate"),
         "{instr}"

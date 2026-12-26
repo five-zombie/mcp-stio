@@ -2621,70 +2621,50 @@ async fn t_44_7_workspace_auto_git_commit_patch_csrf_audit_and_config_sync() {
     assert_eq!(create_res.status(), StatusCode::CREATED);
     let created_j = read_json(create_res).await;
     let ws_id = created_j["data"]["id"].as_str().unwrap().to_string();
-    assert_eq!(created_j["data"]["auto_git_commit"], false);
-    assert_eq!(created_j["data"]["gates"]["auto_git_commit"], false);
-
-    // Conflicting top-level and nested auto_git_commit rejected 422.
-    let conflict = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::PATCH)
-                .uri(format!("/api/v1/workspaces/{ws_id}"))
-                .header(header::HOST, CP_HOST)
-                .header(header::COOKIE, &cookie)
-                .header("x-csrf-token", &csrf)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    json!({ "auto_git_commit": true, "gates": { "auto_git_commit": false } })
-                        .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
+    // D56: `auto_git_commit` and `commit_comment_required` are hard-locked invariants,
+    // not mutable workspace gate fields.
+    assert!(created_j["data"].get("auto_git_commit").is_none());
+    assert!(created_j["data"]["gates"].get("auto_git_commit").is_none());
+    assert!(
+        created_j["data"]["gates"]
+            .get("commit_comment_required")
+            .is_none()
+    );
+    let hard_locked = created_j["data"]["hard_locked_invariants"]
+        .as_array()
         .unwrap();
-    assert_eq!(conflict.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(hard_locked.iter().any(|v| v == "auto_git_commit"));
+    assert!(hard_locked.iter().any(|v| v == "commit_comment_required"));
 
-    // Valid CSRF PATCH enables auto_git_commit and records workspace.gates_updated audit row.
-    let patched = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::PATCH)
-                .uri(format!("/api/v1/workspaces/{ws_id}"))
-                .header(header::HOST, CP_HOST)
-                .header(header::COOKIE, &cookie)
-                .header("x-csrf-token", &csrf)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    json!({ "gates": { "auto_git_commit": true } }).to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(patched.status(), StatusCode::OK);
-    let patched_j = read_json(patched).await;
-    assert_eq!(patched_j["data"]["auto_git_commit"], true);
-    assert_eq!(patched_j["data"]["gates"]["auto_git_commit"], true);
-
-    {
-        let conn = mcp_studio_core::lock(&state.runtime.db);
-        let audit_meta: String = conn
-            .conn()
-            .query_row(
-                "SELECT metadata_json FROM audit_log WHERE workspace_id = ?1 AND action = 'workspace.gates_updated' ORDER BY created_at DESC LIMIT 1",
-                rusqlite::params![&ws_id],
-                |r| r.get(0),
+    // Attempting to toggle either hard-locked field via PATCH fails closed (422).
+    for payload in [
+        json!({ "gates": { "auto_git_commit": false } }),
+        json!({ "gates": { "auto_git_commit": true } }),
+        json!({ "gates": { "commit_comment_required": false } }),
+    ] {
+        let rej = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri(format!("/api/v1/workspaces/{ws_id}"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
             )
+            .await
             .unwrap();
-        let meta_v: Value = serde_json::from_str(&audit_meta).unwrap();
-        assert_eq!(meta_v["field"], "auto_git_commit");
-        assert_eq!(meta_v["before"], false);
-        assert_eq!(meta_v["after"], true);
+        assert_eq!(
+            rej.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "payload={payload}"
+        );
     }
 
-    // Export -> disable in mcp-studio.workspace.json -> apply roundtrip.
+    // Export omits hard-locked commit fields; injecting them into mcp-studio.workspace.json fails closed.
     let exp = app
         .clone()
         .oneshot(
@@ -2701,34 +2681,49 @@ async fn t_44_7_workspace_auto_git_commit_patch_csrf_audit_and_config_sync() {
         .unwrap();
     assert_eq!(exp.status(), StatusCode::OK);
     let exp_j = read_json(exp).await;
-    assert_eq!(exp_j["data"]["config"]["gates"]["auto_git_commit"], true);
+    assert!(
+        exp_j["data"]["config"]["gates"]
+            .get("auto_git_commit")
+            .is_none()
+    );
+    assert!(
+        exp_j["data"]["config"]["gates"]
+            .get("commit_comment_required")
+            .is_none()
+    );
 
     let cfg_path = proj.join(WORKSPACE_CONFIG_FILENAME);
-    let mut disk_cfg: Value =
-        serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
-    disk_cfg["gates"]["auto_git_commit"] = json!(false);
-    std::fs::write(&cfg_path, serde_json::to_string_pretty(&disk_cfg).unwrap()).unwrap();
+    for (key, val) in [
+        ("auto_git_commit", json!(false)),
+        ("commit_comment_required", json!(false)),
+    ] {
+        let mut disk_cfg: Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        disk_cfg["gates"][key] = val;
+        std::fs::write(&cfg_path, serde_json::to_string_pretty(&disk_cfg).unwrap()).unwrap();
 
-    let applied = app
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri(format!("/api/v1/workspaces/{ws_id}/config-sync/apply"))
-                .header(header::HOST, CP_HOST)
-                .header(header::COOKIE, &cookie)
-                .header("x-csrf-token", &csrf)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(applied.status(), StatusCode::OK);
-    let applied_j = read_json(applied).await;
-    assert_eq!(applied_j["data"]["workspace"]["auto_git_commit"], false);
-    assert_eq!(
-        applied_j["data"]["workspace"]["gates"]["auto_git_commit"],
-        false
-    );
+        let applied = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/v1/workspaces/{ws_id}/config-sync/apply"))
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            applied.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "key={key}"
+        );
+        disk_cfg["gates"].as_object_mut().unwrap().remove(key);
+        std::fs::write(&cfg_path, serde_json::to_string_pretty(&disk_cfg).unwrap()).unwrap();
+    }
 
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -2778,21 +2773,22 @@ async fn t_44_8_unified_workspace_gates_csrf_audit_isolation_hard_locked_and_con
     let ws_a = ws_a_j["data"]["id"].as_str().unwrap().to_string();
     let ws_b = ws_b_j["data"]["id"].as_str().unwrap().to_string();
 
-    // Defaults: all quality gates ON, auto_git_commit OFF, hard-locked invariants listed.
+    // Defaults: all 4 toggleable quality gates ON; commit_comment_required & auto_git_commit hard-locked (D56).
     assert_eq!(ws_a_j["data"]["gates"]["srp_gate"], "balanced");
     assert_eq!(ws_a_j["data"]["gates"]["commit_parity_gate"], true);
-    assert_eq!(ws_a_j["data"]["gates"]["commit_comment_required"], true);
     assert_eq!(ws_a_j["data"]["gates"]["lsp_diagnostic_gate"], true);
     assert_eq!(ws_a_j["data"]["gates"]["verification_gate"], true);
-    assert_eq!(ws_a_j["data"]["gates"]["auto_git_commit"], false);
-    assert_eq!(ws_a_j["data"]["disabled_primary_gates"], json!([]));
     assert!(
-        ws_a_j["data"]["hard_locked_invariants"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|v| v == "syntax_preflight")
+        ws_a_j["data"]["gates"]
+            .get("commit_comment_required")
+            .is_none()
     );
+    assert!(ws_a_j["data"]["gates"].get("auto_git_commit").is_none());
+    assert_eq!(ws_a_j["data"]["disabled_primary_gates"], json!([]));
+    let hl_a = ws_a_j["data"]["hard_locked_invariants"].as_array().unwrap();
+    assert!(hl_a.iter().any(|v| v == "syntax_preflight"));
+    assert!(hl_a.iter().any(|v| v == "commit_comment_required"));
+    assert!(hl_a.iter().any(|v| v == "auto_git_commit"));
 
     // Hard-locked invariant cannot be disabled via PATCH (deny_unknown_fields -> 4xx).
     let hard_locked_attempt = app
@@ -2818,7 +2814,7 @@ async fn t_44_8_unified_workspace_gates_csrf_audit_isolation_hard_locked_and_con
         hard_locked_attempt.status()
     );
 
-    // Disable quality gates & enable auto_git_commit on Workspace A only (with CSRF).
+    // Disable the 4 toggleable quality gates on Workspace A only (with CSRF).
     let patch_a = app
         .clone()
         .oneshot(
@@ -2834,10 +2830,8 @@ async fn t_44_8_unified_workspace_gates_csrf_audit_isolation_hard_locked_and_con
                         "gates": {
                             "srp_gate": "off",
                             "commit_parity_gate": false,
-                            "commit_comment_required": false,
                             "lsp_diagnostic_gate": false,
-                            "verification_gate": false,
-                            "auto_git_commit": true
+                            "verification_gate": false
                         }
                     })
                     .to_string(),
@@ -2850,16 +2844,14 @@ async fn t_44_8_unified_workspace_gates_csrf_audit_isolation_hard_locked_and_con
     let patch_a_j = read_json(patch_a).await;
     assert_eq!(patch_a_j["data"]["gates"]["srp_gate"], "off");
     assert_eq!(patch_a_j["data"]["gates"]["commit_parity_gate"], false);
-    assert_eq!(patch_a_j["data"]["gates"]["commit_comment_required"], false);
     assert_eq!(patch_a_j["data"]["gates"]["lsp_diagnostic_gate"], false);
     assert_eq!(patch_a_j["data"]["gates"]["verification_gate"], false);
-    assert_eq!(patch_a_j["data"]["gates"]["auto_git_commit"], true);
     assert_eq!(
         patch_a_j["data"]["disabled_primary_gates"]
             .as_array()
             .unwrap()
             .len(),
-        5
+        4
     );
 
     // Workspace B remains strictly isolated (D21) with all defaults intact.
@@ -2880,13 +2872,11 @@ async fn t_44_8_unified_workspace_gates_csrf_audit_isolation_hard_locked_and_con
     let get_b_j = read_json(get_b).await;
     assert_eq!(get_b_j["data"]["gates"]["srp_gate"], "balanced");
     assert_eq!(get_b_j["data"]["gates"]["commit_parity_gate"], true);
-    assert_eq!(get_b_j["data"]["gates"]["commit_comment_required"], true);
     assert_eq!(get_b_j["data"]["gates"]["lsp_diagnostic_gate"], true);
     assert_eq!(get_b_j["data"]["gates"]["verification_gate"], true);
-    assert_eq!(get_b_j["data"]["gates"]["auto_git_commit"], false);
     assert_eq!(get_b_j["data"]["disabled_primary_gates"], json!([]));
 
-    // Audit log recorded all 6 `workspace.gates_updated` entries with actor + before -> after.
+    // Audit log recorded all 4 `workspace.gates_updated` entries with actor + before -> after.
     {
         let conn = mcp_studio_core::lock(&state.runtime.db);
         let mut stmt = conn
@@ -2900,14 +2890,12 @@ async fn t_44_8_unified_workspace_gates_csrf_audit_isolation_hard_locked_and_con
             .unwrap()
             .map(|res| serde_json::from_str::<Value>(&res.unwrap()).unwrap())
             .collect();
-        assert_eq!(rows.len(), 6, "expected 6 gate audit rows: {rows:?}");
+        assert_eq!(rows.len(), 4, "expected 4 gate audit rows: {rows:?}");
         for expected_field in [
             "srp_gate",
             "commit_parity_gate",
-            "commit_comment_required",
             "lsp_diagnostic_gate",
             "verification_gate",
-            "auto_git_commit",
         ] {
             assert!(
                 rows.iter()

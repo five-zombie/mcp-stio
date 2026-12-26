@@ -659,7 +659,6 @@ function collectDisabledPrimaryGates(gates) {
   const disabled = [];
   if (String(g.srp_gate || "balanced").toLowerCase() === "off") disabled.push("srp_gate");
   if (g.commit_parity_gate === false) disabled.push("commit_parity_gate");
-  if (g.commit_comment_required === false) disabled.push("commit_comment_required");
   if (g.lsp_diagnostic_gate === false) disabled.push("lsp_diagnostic_gate");
   if (g.verification_gate === false) disabled.push("verification_gate");
   return disabled;
@@ -670,10 +669,8 @@ function readGatesFromForm(f) {
   return {
     srp_gate: f.srp_gate_mode ? f.srp_gate_mode.value : "balanced",
     commit_parity_gate: f.commit_parity_gate ? Boolean(f.commit_parity_gate.checked) : true,
-    commit_comment_required: f.commit_comment_required ? Boolean(f.commit_comment_required.checked) : true,
     lsp_diagnostic_gate: f.lsp_diagnostic_gate ? Boolean(f.lsp_diagnostic_gate.checked) : true,
     verification_gate: f.verification_gate ? Boolean(f.verification_gate.checked) : true,
-    auto_git_commit: f.auto_git_commit ? Boolean(f.auto_git_commit.checked) : false,
   };
 }
 
@@ -724,20 +721,11 @@ function fillGeneralForm(d) {
   if (f.commit_parity_gate) {
     f.commit_parity_gate.checked = gates.commit_parity_gate !== false;
   }
-  if (f.commit_comment_required) {
-    f.commit_comment_required.checked = gates.commit_comment_required !== false;
-  }
   if (f.lsp_diagnostic_gate) {
     f.lsp_diagnostic_gate.checked = gates.lsp_diagnostic_gate !== false;
   }
   if (f.verification_gate) {
     f.verification_gate.checked = gates.verification_gate !== false;
-  }
-  if (f.auto_git_commit) {
-    const autoGit = typeof gates.auto_git_commit === "boolean"
-      ? gates.auto_git_commit
-      : Boolean(d.auto_git_commit);
-    f.auto_git_commit.checked = autoGit;
   }
   updateSrpGateSummary(f.srp_gate_mode ? f.srp_gate_mode.value : "balanced", d.srp_gate_warning || "");
   if (f.knowledge_dir) {

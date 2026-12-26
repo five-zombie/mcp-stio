@@ -365,10 +365,8 @@ pub async fn workspaces_get(
 pub struct WorkspaceGatesPatch {
     pub srp_gate: Option<String>,
     pub commit_parity_gate: Option<bool>,
-    pub commit_comment_required: Option<bool>,
     pub lsp_diagnostic_gate: Option<bool>,
     pub verification_gate: Option<bool>,
-    pub auto_git_commit: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -391,7 +389,6 @@ pub struct PatchWorkspaceBody {
     pub knowledge_dir: Option<String>,
     pub tool_list_mode: Option<String>,
     pub srp_gate_mode: Option<String>,
-    pub auto_git_commit: Option<bool>,
     pub gates: Option<WorkspaceGatesPatch>,
 }
 
@@ -431,30 +428,11 @@ pub async fn workspaces_patch(
         (None, Some(b)) => Some(b),
         (None, None) => None,
     };
-    let requested_auto_git = match (
-        body.auto_git_commit,
-        body.gates.as_ref().and_then(|g| g.auto_git_commit),
-    ) {
-        (Some(a), Some(b)) if a != b => {
-            return Err(ApiError::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "invalid_config",
-                "auto_git_commit and gates.auto_git_commit conflict",
-            ));
-        }
-        (Some(a), _) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    };
-
     let requested_commit_parity = body.gates.as_ref().and_then(|g| g.commit_parity_gate);
-    let requested_commit_comment = body.gates.as_ref().and_then(|g| g.commit_comment_required);
     let requested_lsp_diag = body.gates.as_ref().and_then(|g| g.lsp_diagnostic_gate);
     let requested_verification = body.gates.as_ref().and_then(|g| g.verification_gate);
     let has_gate_update = requested_srp_mode.is_some()
-        || requested_auto_git.is_some()
         || requested_commit_parity.is_some()
-        || requested_commit_comment.is_some()
         || requested_lsp_diag.is_some()
         || requested_verification.is_some();
 
@@ -514,17 +492,11 @@ pub async fn workspaces_patch(
                 if let Some(v) = requested_commit_parity {
                     g.commit_parity_gate = v;
                 }
-                if let Some(v) = requested_commit_comment {
-                    g.commit_comment_required = v;
-                }
                 if let Some(v) = requested_lsp_diag {
                     g.lsp_diagnostic_gate = v;
                 }
                 if let Some(v) = requested_verification {
                     g.verification_gate = v;
-                }
-                if let Some(v) = requested_auto_git {
-                    g.auto_git_commit = v;
                 }
             },
             now,

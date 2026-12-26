@@ -11979,7 +11979,7 @@ async fn t_44_7_opt_in_auto_git_commit_path_scoped_conflicts_non_git_and_hook_fa
             args,
             String::from_utf8_lossy(&out.stderr)
         );
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
+        String::from_utf8_lossy(&out.stdout).trim_end().to_string()
     };
     run_git_ok(&proj, &["init", "-q"]);
     run_git_ok(&proj, &["config", "user.name", "MCP Test"]);
@@ -12017,7 +12017,7 @@ async fn t_44_7_opt_in_auto_git_commit_path_scoped_conflicts_non_git_and_hook_fa
     };
     let sid = delegate_test_ticket_session(&rt, &ws_id);
 
-    // 1. Default `auto_git_commit = false`: no git commit is performed.
+    // 1. D56: auto_git_commit is always ON (hard-locked), so buffer.commit commits by default.
     let tid1 = rt
         .call_in_workspace_with_session(
             &ws_id,
@@ -12026,7 +12026,7 @@ async fn t_44_7_opt_in_auto_git_commit_path_scoped_conflicts_non_git_and_hook_fa
             &json!({
                 "name": "ticket.create",
                 "arguments": {
-                    "title": "Add triple helper without auto git commit",
+                    "title": "Add triple helper with mandatory auto git commit",
                     "knowledge_refs": [".knowledges/plan.md"],
                     "files": [{ "op": "update", "path": "src/math.rs" }]
                 }
@@ -12078,35 +12078,25 @@ async fn t_44_7_opt_in_auto_git_commit_path_scoped_conflicts_non_git_and_hook_fa
                 "name": "buffer.commit",
                 "arguments": {
                     "ticket_id": tid1,
-                    "comment": "Add triple integer helper while keeping auto_git_commit disabled"
+                    "comment": "Add triple integer helper with mandatory auto git commit"
                 }
             }),
         )
         .await
         .unwrap();
     assert_eq!(res1["committed"], true);
-    assert_eq!(res1["git_committed"], false);
-    assert!(res1["git_commit_sha"].is_null());
+    assert_eq!(res1["git_committed"], true);
+    let first_sha = res1["git_commit_sha"].as_str().unwrap();
+    assert_ne!(first_sha, head_initial);
+    assert_eq!(first_sha, run_git_ok(&proj, &["rev-parse", "HEAD"]));
     assert!(res1["git_commit_error"].is_null());
-    assert_eq!(run_git_ok(&proj, &["rev-parse", "HEAD"]), head_initial);
-
-    // Commit current src/math.rs baseline so next ticket starts clean.
-    run_git_ok(&proj, &["add", "src/math.rs"]);
-    run_git_ok(&proj, &["commit", "-q", "-m", "baseline math"]);
-
-    // Enable `auto_git_commit: true` in `.knowledges/project-profile.md`.
-    let profile = mcp_studio_core::profile::ProjectProfile {
-        auto_git_commit: true,
-        ..Default::default()
-    };
-    crate::knowledges::write_project_profile_in(&proj, ".knowledges", &profile, 200).unwrap();
 
     // Create unrelated user edits (one unstaged, one pre-staged) that MUST NOT be committed.
     std::fs::write(proj.join("user_manual.txt"), "manual user edit\n").unwrap();
     std::fs::write(proj.join("user_staged.txt"), "manual user staged edit\n").unwrap();
     run_git_ok(&proj, &["add", "user_staged.txt"]);
 
-    // 2. `auto_git_commit = true`: commits ONLY `src/math.rs` using validated worker `comment`.
+    // 2. Subsequent commit commits ONLY `src/math.rs` using validated worker `comment`.
     let tid2 = rt
         .call_in_workspace_with_session(
             &ws_id,
@@ -12420,8 +12410,13 @@ async fn t_44_7_opt_in_auto_git_commit_path_scoped_conflicts_non_git_and_hook_fa
         "pub fn one() -> i32 { 1 }\n",
     )
     .unwrap();
-    crate::knowledges::write_project_profile_in(&non_git_proj, ".knowledges", &profile, 200)
-        .unwrap();
+    crate::knowledges::write_project_profile_in(
+        &non_git_proj,
+        ".knowledges",
+        &mcp_studio_core::profile::ProjectProfile::default(),
+        200,
+    )
+    .unwrap();
 
     let ws_nongit = {
         let db = mcp_studio_core::lock(&rt.db);
@@ -12582,15 +12577,13 @@ async fn t_44_8_workspace_gates_runtime_enforcement_mcp_denial_and_visibility() 
         .unwrap();
     }
 
-    // Workspace A: disable all toggleable quality gates via operator-written project-profile.md.
+    // Workspace A: disable the 4 toggleable quality gates via operator-written project-profile.md.
     let mut prof_a = mcp_studio_core::profile::ProjectProfile::default();
     prof_a.apply_gates(mcp_studio_core::profile::WorkspaceGates {
         srp_gate: mcp_studio_core::srp::SrpGateMode::Off,
         commit_parity_gate: false,
-        commit_comment_required: false,
         lsp_diagnostic_gate: false,
         verification_gate: false,
-        auto_git_commit: false,
     });
     crate::knowledges::write_project_profile_in(&proj_a, ".knowledges", &prof_a, 100).unwrap();
     // Workspace B: default gates (all ON).
@@ -12733,14 +12726,22 @@ async fn t_44_8_workspace_gates_runtime_enforcement_mcp_denial_and_visibility() 
         .unwrap();
     assert_eq!(wf_a["workspace_gates"]["srp_gate"], "off");
     assert_eq!(wf_a["workspace_gates"]["commit_parity_gate"], false);
-    assert_eq!(wf_a["workspace_gates"]["commit_comment_required"], false);
     assert_eq!(wf_a["workspace_gates"]["verification_gate"], false);
+    assert!(
+        wf_a["workspace_gates"]
+            .get("commit_comment_required")
+            .is_none()
+    );
+    assert!(wf_a["workspace_gates"].get("auto_git_commit").is_none());
+    let hl_wf_a = wf_a["workspace_gates"]["hard_locked"].as_array().unwrap();
+    assert!(hl_wf_a.iter().any(|v| v == "commit_comment_required"));
+    assert!(hl_wf_a.iter().any(|v| v == "auto_git_commit"));
     assert_eq!(
         wf_a["workspace_gates"]["disabled_primary_gates"]
             .as_array()
             .unwrap()
             .len(),
-        5
+        4
     );
     assert!(
         wf_a["workspace_gates"]["summary"]
@@ -12792,9 +12793,10 @@ async fn t_44_8_workspace_gates_runtime_enforcement_mcp_denial_and_visibility() 
     );
     let _ = std::fs::remove_file(proj_b.join(".knowledges/workspace-gates.json"));
 
-    // 5. Workspace A (gates OFF): `buffer.commit` succeeds without `comment` and when dropping `pub fn removable`,
-    //    AND `ticket.update(done)` succeeds with `verification_gate = false`,
-    //    YET hard-locked `syntax_preflight` STILL rejects invalid Rust syntax!
+    // 5. Workspace A (toggleable gates OFF): hard-locked `commit_comment_required` (D56) STILL rejects missing `comment`,
+    //    hard-locked `syntax_preflight` STILL rejects invalid Rust syntax,
+    //    AND `buffer.commit` with a valid comment succeeds when dropping `pub fn removable`,
+    //    plus `ticket.update(done)` succeeds with `verification_gate = false`!
     let tid_a = rt
         .call_in_workspace_with_session(
             &ws_a,
@@ -12855,7 +12857,8 @@ async fn t_44_8_workspace_gates_runtime_enforcement_mcp_denial_and_visibility() 
     )
     .await
     .unwrap();
-    let syn_err = rt
+    // Missing comment must fail even when toggleable gates are OFF (D56 hard-locked).
+    let no_comment_a = rt
         .call_in_workspace_with_session(
             &ws_a,
             "worker",
@@ -12864,9 +12867,25 @@ async fn t_44_8_workspace_gates_runtime_enforcement_mcp_denial_and_visibility() 
         )
         .await
         .unwrap_err();
+    assert_eq!(no_comment_a.code, "invalid_params");
+    let syn_err = rt
+        .call_in_workspace_with_session(
+            &ws_a,
+            "worker",
+            Some(&sid_a),
+            &json!({
+                "name": "buffer.commit",
+                "arguments": {
+                    "ticket_id": tid_a,
+                    "comment": "Attempt committing broken syntax while toggleable gates are disabled"
+                }
+            }),
+        )
+        .await
+        .unwrap_err();
     assert_eq!(syn_err.code, "commit_failed");
 
-    // Valid Rust removing `pub fn removable` without comment succeeds on Workspace A.
+    // Valid Rust removing `pub fn removable` with a valid comment succeeds on Workspace A.
     rt.call_in_workspace_with_session(
         &ws_a,
         "worker",
@@ -12888,7 +12907,13 @@ async fn t_44_8_workspace_gates_runtime_enforcement_mcp_denial_and_visibility() 
             &ws_a,
             "worker",
             Some(&sid_a),
-            &json!({ "name": "buffer.commit", "arguments": { "ticket_id": tid_a } }),
+            &json!({
+                "name": "buffer.commit",
+                "arguments": {
+                    "ticket_id": tid_a,
+                    "comment": "Remove unused removable export with commit parity gate disabled"
+                }
+            }),
         )
         .await
         .unwrap();

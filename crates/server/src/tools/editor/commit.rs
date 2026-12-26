@@ -52,17 +52,8 @@ impl ToolRuntime {
         };
         let ws_gates = load_effective_workspace_gates(Some(&proj_dir), &ws_kdir)?;
 
-        // Step [0]: Validate mandatory commit comment (when gate ON) and optional parity inputs before touching disk.
-        let commit_comment = if ws_gates.commit_comment_required {
-            parse_commit_comment(args)?
-        } else {
-            args.get("comment")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("workspace commit for ticket {tid}"))
-        };
+        // Step [0]: Validate mandatory commit comment (hard-locked, D56) and optional parity inputs before touching disk.
+        let commit_comment = parse_commit_comment(args)?;
         let parity_explanations = parse_parity_explanations(args)?;
         let split_mappings = parse_split_mappings(args)?;
 
@@ -603,20 +594,16 @@ impl ToolRuntime {
             now,
         );
 
-        let git_outcome = if ws_gates.auto_git_commit {
-            self.run_opt_in_auto_git_commit(
-                workspace_id,
-                tid,
-                agent_id,
-                &proj_dir,
-                &ignored_paths,
-                &committed_paths,
-                &commit_comment,
-                now,
-            )
-        } else {
-            crate::git_ops::AutoGitCommitOutcome::disabled()
-        };
+        let git_outcome = self.run_auto_git_commit(
+            workspace_id,
+            tid,
+            agent_id,
+            &proj_dir,
+            &ignored_paths,
+            &committed_paths,
+            &commit_comment,
+            now,
+        );
 
         let mut resp = json!({
             "committed": true,
@@ -670,25 +657,7 @@ impl ToolRuntime {
         };
         let ws_gates = load_effective_workspace_gates(Some(&proj_dir), &ws_kdir)?;
 
-        let (default_comment, per_ticket_comments) = if ws_gates.commit_comment_required {
-            parse_merge_comments(args)?
-        } else {
-            let def = args
-                .get("comment")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            let mut map = std::collections::HashMap::new();
-            if let Some(obj) = args.get("ticket_comments").and_then(|v| v.as_object()) {
-                for (k, v) in obj {
-                    if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                        map.insert(k.clone(), s.to_string());
-                    }
-                }
-            }
-            (def, map)
-        };
+        let (default_comment, per_ticket_comments) = parse_merge_comments(args)?;
         let parity_explanations = parse_parity_explanations(args)?;
         let split_mappings = parse_split_mappings(args)?;
 
@@ -751,9 +720,6 @@ impl ToolRuntime {
                 .cloned()
             {
                 Some(c) => c,
-                None if !ws_gates.commit_comment_required => {
-                    format!("workspace merge commit for ticket {tid}")
-                }
                 None => {
                     return Err(ToolFailure::new(
                         "invalid_params",
@@ -963,24 +929,22 @@ impl ToolRuntime {
                         active_human_approval.as_ref(),
                         now,
                     );
-                    if ws_gates.auto_git_commit {
-                        let git_outcome = self.run_opt_in_auto_git_commit(
-                            workspace_id,
-                            &tid,
-                            agent_id,
-                            &proj_dir,
-                            &ignored_paths,
-                            &merge_paths,
-                            &ticket_comment,
-                            now,
-                        );
-                        git_commits.push(json!({
-                            "ticket_id": tid,
-                            "git_committed": git_outcome.committed,
-                            "git_commit_sha": git_outcome.commit_sha,
-                            "git_commit_error": git_outcome.error,
-                        }));
-                    }
+                    let git_outcome = self.run_auto_git_commit(
+                        workspace_id,
+                        &tid,
+                        agent_id,
+                        &proj_dir,
+                        &ignored_paths,
+                        &merge_paths,
+                        &ticket_comment,
+                        now,
+                    );
+                    git_commits.push(json!({
+                        "ticket_id": tid,
+                        "git_committed": git_outcome.committed,
+                        "git_commit_sha": git_outcome.commit_sha,
+                        "git_commit_error": git_outcome.error,
+                    }));
                 }
                 Err(e) => {
                     if let Some(raw_payload) = e.strip_prefix("commit_parity_rejected: ") {
