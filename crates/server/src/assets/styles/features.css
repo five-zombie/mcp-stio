@@ -966,4 +966,31 @@
   height: 100%;
   display: block;
 }
+.mfa-qr-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.mfa-qr-wrap {
+  display: inline-flex;
+  align-self: flex-start;
+  padding: 10px;
+  border-radius: var(--radius-sm);
+  background: #ffffff;
+  border: 1px solid var(--border);
+}
+.mfa-qr-img {
+  width: 200px;
+  height: 200px;
+  display: block;
+}
+.mfa-copy-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.mfa-copy-row input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
 

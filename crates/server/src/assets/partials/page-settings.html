@@ -67,15 +67,32 @@
                 </div>
 
                 <div id="mfa-enroll-box" class="form-stack" hidden>
-                  <p class="muted xs">Add this secret or URI to your authenticator app, then verify with a 6-digit code.</p>
+                  <p class="muted xs">Choose any of the 3 setup methods below (100% offline — secret never leaves this server), then verify with a 6-digit code. One-time recovery codes are issued right after activation.</p>
+
+                  <div class="mfa-qr-section">
+                    <span class="xs muted"><strong>Method 1 — Scan QR Code</strong></span>
+                    <div class="mfa-qr-wrap">
+                      <img id="mfa-qr-img" class="mfa-qr-img" alt="TOTP MFA QR code">
+                    </div>
+                  </div>
+
                   <label class="field">
-                    <span>Secret (Base32)</span>
-                    <input id="mfa-secret-out" readonly>
+                    <span><strong>Method 2 — Manual Key</strong> (Secret Base32)</span>
+                    <div class="mfa-copy-row">
+                      <input id="mfa-secret-out" readonly>
+                      <button id="mfa-copy-secret-btn" type="button" class="btn btn-ghost btn-sm">Copy</button>
+                    </div>
                   </label>
+
                   <label class="field">
-                    <span>otpauth URI</span>
-                    <input id="mfa-uri-out" readonly>
+                    <span><strong>Method 3 — otpauth URI</strong></span>
+                    <div class="mfa-copy-row">
+                      <input id="mfa-uri-out" readonly>
+                      <button id="mfa-copy-uri-btn" type="button" class="btn btn-ghost btn-sm">Copy</button>
+                      <a id="mfa-uri-open" class="btn btn-ghost btn-sm" href="#">Open App</a>
+                    </div>
                   </label>
+
                   <form id="mfa-confirm-form" class="form-stack" autocomplete="off">
                     <label class="field">
                       <span>Verification code (6 digits)</span>

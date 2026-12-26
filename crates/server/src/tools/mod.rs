@@ -25,6 +25,7 @@ use mcp_studio_storage::tickets::TicketError;
 
 mod agent_support;
 mod assets;
+pub(crate) use assets::encode_base64_rfc4648;
 mod batch;
 mod catalog;
 mod commands;

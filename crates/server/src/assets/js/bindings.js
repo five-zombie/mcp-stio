@@ -199,10 +199,42 @@ function bind() {
       toast(errMsg(res.data, "Failed to start MFA enrollment"), false);
       return;
     }
-    $("mfa-secret-out").value = res.data.data.secret_base32;
-    $("mfa-uri-out").value = res.data.data.otpauth_uri;
+    const d = (res.data && res.data.data) || {};
+    $("mfa-secret-out").value = d.secret_base32 || "";
+    $("mfa-uri-out").value = d.otpauth_uri || "";
+    const qrImg = $("mfa-qr-img");
+    if (qrImg) {
+      if (d.qr_svg_data_uri) qrImg.src = d.qr_svg_data_uri;
+      else qrImg.removeAttribute("src");
+    }
+    const uriOpen = $("mfa-uri-open");
+    if (uriOpen) {
+      uriOpen.setAttribute("href", d.otpauth_uri || "#");
+    }
     $("mfa-enroll-box").hidden = false;
     $("mfa-recovery-box").hidden = true;
+  });
+
+  $("mfa-copy-secret-btn")?.addEventListener("click", async () => {
+    const val = $("mfa-secret-out")?.value || "";
+    if (!val) return;
+    try {
+      await navigator.clipboard.writeText(val);
+      toast("TOTP secret copied", true);
+    } catch (err) {
+      toast(`Failed to copy secret: ${String(err)}`, false);
+    }
+  });
+
+  $("mfa-copy-uri-btn")?.addEventListener("click", async () => {
+    const val = $("mfa-uri-out")?.value || "";
+    if (!val) return;
+    try {
+      await navigator.clipboard.writeText(val);
+      toast("otpauth URI copied", true);
+    } catch (err) {
+      toast(`Failed to copy URI: ${String(err)}`, false);
+    }
   });
 
   $("mfa-confirm-form")?.addEventListener("submit", async (e) => {
@@ -215,6 +247,10 @@ function bind() {
     }
     f.reset();
     $("mfa-enroll-box").hidden = true;
+    $("mfa-secret-out").value = "";
+    $("mfa-uri-out").value = "";
+    $("mfa-qr-img")?.removeAttribute("src");
+    $("mfa-uri-open")?.setAttribute("href", "#");
     $("mfa-recovery-list").textContent = (res.data.data.recovery_codes || []).join("\n");
     $("mfa-recovery-box").hidden = false;
     toast("TOTP MFA enabled. Save your recovery codes now.", true);

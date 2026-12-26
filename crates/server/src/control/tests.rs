@@ -1358,6 +1358,11 @@ async fn f17_totp_mfa_enrollment_login_recovery_and_cli_reset() {
     let secret_b32 = j["data"]["secret_base32"].as_str().unwrap().to_string();
     let uri = j["data"]["otpauth_uri"].as_str().unwrap().to_string();
     assert!(uri.starts_with("otpauth://totp/"));
+    let qr = j["data"]["qr_svg_data_uri"].as_str().unwrap();
+    let qr_b64 = qr
+        .strip_prefix("data:image/svg+xml;base64,")
+        .expect("qr_svg_data_uri must be a base64 SVG data URI");
+    assert!(qr_b64.len() > 100);
     let raw_secret = accounts::base32_decode(&secret_b32).unwrap();
 
     // 4. Confirm with wrong OTP fails 401

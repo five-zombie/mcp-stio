@@ -538,6 +538,23 @@ pub(super) async fn account_mfa_get(
     Ok(Json(json!({ "data": mfa_status_json(&st) })).into_response())
 }
 
+fn build_totp_qr_data_uri(otpauth_uri: &str) -> Result<String, ApiError> {
+    let code = qrcode::QrCode::new(otpauth_uri.as_bytes()).map_err(|e| {
+        ApiError::owned(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "mfa_qr_error",
+            format!("failed to encode TOTP QR code: {e}"),
+        )
+    })?;
+    let svg = code
+        .render::<qrcode::render::svg::Color<'_>>()
+        .min_dimensions(200, 200)
+        .quiet_zone(true)
+        .build();
+    let b64 = crate::tools::encode_base64_rfc4648(svg.as_bytes());
+    Ok(format!("data:image/svg+xml;base64,{b64}"))
+}
+
 pub(super) async fn account_mfa_enroll_start(
     State(state): State<SharedState>,
     headers: HeaderMap,
@@ -555,10 +572,12 @@ pub(super) async fn account_mfa_enroll_start(
         )
         .map_err(|e| map_err(&state, &e))?
     };
+    let qr_svg_data_uri = build_totp_qr_data_uri(&started.otpauth_uri)?;
     Ok(Json(json!({
         "data": {
             "secret_base32": started.secret_base32,
             "otpauth_uri": started.otpauth_uri,
+            "qr_svg_data_uri": qr_svg_data_uri,
             "digits": 6,
             "period": accounts::TOTP_PERIOD_SECS,
             "algorithm": "SHA1",
