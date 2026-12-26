@@ -577,7 +577,7 @@ function bind() {
   });
   $("px-cf-btn-sync")?.addEventListener("click", async () => {
     if (!currentProxy) return;
-    await runCfRemoteSync(
+    const syncResult = await runCfRemoteSync(
       `/api/v1/proxies/${encodeURIComponent(currentProxy.id)}/tunnel/cloudflare`,
       "px-cf",
       async () => {
@@ -610,7 +610,9 @@ function bind() {
       },
     );
     await openProxy(currentProxy.id, "network", false);
-    if (currentProxyCfSyncStatus === "synced") {
+    if (syncResult && syncResult.verify) {
+      renderProxyTunnelVerify(syncResult.verify);
+    } else if (currentProxyCfSyncStatus === "synced") {
       await verifyProxyTunnel(true);
     }
   });
@@ -1349,10 +1351,13 @@ function bind() {
   $("ws-cf-remote-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     if (!currentWs) return;
-    await saveCfRemotePanel(
+    const saved = await saveCfRemotePanel(
       `/api/v1/workspaces/${encodeURIComponent(currentWs.id)}/tunnel/cloudflare`,
       "ws-cf",
     );
+    if (saved) {
+      await loadTunnel({ skipCfRemoteReload: true, skipProbe: true });
+    }
   });
   $("ws-cf-btn-open-global")?.addEventListener("click", async () => {
     navigate("settings");
@@ -1361,7 +1366,8 @@ function bind() {
   });
   $("ws-cf-btn-sync")?.addEventListener("click", async () => {
     if (!currentWs) return;
-    await runCfRemoteSync(
+    let savedDuringSync = false;
+    const syncResult = await runCfRemoteSync(
       `/api/v1/workspaces/${encodeURIComponent(currentWs.id)}/tunnel/cloudflare`,
       "ws-cf",
       async () => {
@@ -1376,8 +1382,23 @@ function bind() {
         }
         return true;
       },
+      () => {
+        savedDuringSync = true;
+      },
     );
-    await runPublicHealthCheck(true);
+    if (syncResult) {
+      await loadTunnel({
+        skipCfRemoteReload: true,
+        skipProbe: true,
+        verifyCheck: syncResult.verify || null,
+      });
+    } else if (savedDuringSync) {
+      await loadTunnel({
+        skipCfRemoteReload: true,
+        skipProbe: true,
+        skipVerify: true,
+      });
+    }
   });
 
   $("tunnel-start").addEventListener("click", async () => {

@@ -1013,11 +1013,43 @@ pub async fn workspace_cf_remote_sync(
     let ctx = resolve_workspace_context(&state, &id)?;
     let (api_base, policy) = resolve_cf_endpoint(&state);
     let outcome = run_sync_and_record(&state, ctx, &api_base, policy, Some(auth.user_id)).await?;
+    let verify_now = now_ms();
+    let st_bg = state.clone();
+    let ws_bg = id.clone();
+    let verify_outcome = match tokio::task::spawn_blocking(move || {
+        st_bg.control.tunnels.verify(&st_bg, &ws_bg, verify_now)
+    })
+    .await
+    {
+        Ok(Ok(v)) => Some(v),
+        Ok(Err(err)) => {
+            state.control.logger.warn(
+                "post-sync workspace DNS/health verification failed",
+                &[
+                    field("workspace_id", &id),
+                    field("code", err.code),
+                    field("error", &err.message),
+                ],
+            );
+            None
+        }
+        Err(join_err) => {
+            state.control.logger.warn(
+                "post-sync workspace verify worker failed",
+                &[
+                    field("workspace_id", &id),
+                    field("error", &join_err.to_string()),
+                ],
+            );
+            None
+        }
+    };
     let refreshed = resolve_workspace_context(&state, &id)?;
     Ok(Json(json!({
         "data": {
             "sync": outcome,
             "remote": refreshed.to_view_json(),
+            "verify": verify_outcome,
         }
     }))
     .into_response())
@@ -1084,11 +1116,46 @@ pub async fn proxy_cf_remote_sync(
     let ctx = resolve_proxy_context(&state, &id)?;
     let (api_base, policy) = resolve_cf_endpoint(&state);
     let outcome = run_sync_and_record(&state, ctx, &api_base, policy, Some(auth.user_id)).await?;
+    let verify_now = now_ms();
+    let st_bg = state.clone();
+    let px_bg = id.clone();
+    let verify_outcome = match tokio::task::spawn_blocking(move || {
+        st_bg
+            .control
+            .proxy_hub
+            .verify_tunnel(&st_bg, &px_bg, verify_now)
+    })
+    .await
+    {
+        Ok(Ok(v)) => Some(v),
+        Ok(Err(err)) => {
+            state.control.logger.warn(
+                "post-sync proxy DNS/health verification failed",
+                &[
+                    field("proxy_id", &id),
+                    field("code", err.code),
+                    field("error", &err.message),
+                ],
+            );
+            None
+        }
+        Err(join_err) => {
+            state.control.logger.warn(
+                "post-sync proxy verify worker failed",
+                &[
+                    field("proxy_id", &id),
+                    field("error", &join_err.to_string()),
+                ],
+            );
+            None
+        }
+    };
     let refreshed = resolve_proxy_context(&state, &id)?;
     Ok(Json(json!({
         "data": {
             "sync": outcome,
             "remote": refreshed.to_view_json(),
+            "verify": verify_outcome,
         }
     }))
     .into_response())

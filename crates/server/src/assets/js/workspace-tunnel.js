@@ -306,20 +306,24 @@ async function runPublicHealthCheck(silent = true) {
     return;
   }
   const d = res.data.data;
-  renderHostnameCheck(d);
-  const provider = $("tunnel-conn-form").provider.value;
-  domainResolved = provider !== "none" && Boolean(savedHostname) && d.dns_status === "active";
-  publicHealthy = domainResolved && d.health_status === "healthy";
-  oauthHealthStatus = d.health_status || "unreachable";
-  oauthHealthDetail = d.health_detail || d.dns_status || "";
-  syncAuthModeUI();
+  applyHostnameVerifyResult(d);
   if (!silent) {
     const ok = d.health_status === "healthy";
     toast(`Healthcheck: ${d.health_detail || d.dns_status}`, ok);
   }
 }
 
-async function loadTunnel() {
+function applyHostnameVerifyResult(check) {
+  renderHostnameCheck(check);
+  const provider = $("tunnel-conn-form").provider.value;
+  domainResolved = provider !== "none" && Boolean(savedHostname) && check.dns_status === "active";
+  publicHealthy = domainResolved && check.health_status === "healthy";
+  oauthHealthStatus = check.health_status || "unreachable";
+  oauthHealthDetail = check.health_detail || check.dns_status || "";
+  syncAuthModeUI();
+}
+
+async function loadTunnel(options = {}) {
   if (!currentWs) return;
   const res = await api.get(`/api/v1/workspaces/${currentWs.id}/tunnel`);
   if (!res.ok) return;
@@ -370,12 +374,17 @@ async function loadTunnel() {
     : (rtStatus === "running" ? "Public connection is active and connected to the local listener." : "Public connection is not active yet.");
 
   $("hostname-check-box").hidden = !hostname;
-  if (hostname) {
+  if (options.verifyCheck) {
+    applyHostnameVerifyResult(options.verifyCheck);
+  } else if (hostname && !options.skipVerify) {
     runPublicHealthCheck(true);
   }
 
-  if (provider === "cloudflare") {
-    await Promise.all([probeCloudflared(), loadWorkspaceCfRemote()]);
+  if (provider === "cloudflare" && (!options.skipCfRemoteReload || !options.skipProbe)) {
+    const tasks = [];
+    if (!options.skipProbe) tasks.push(probeCloudflared());
+    if (!options.skipCfRemoteReload) tasks.push(loadWorkspaceCfRemote());
+    await Promise.all(tasks);
   }
 }
 

@@ -882,6 +882,47 @@ async fn f36_end_to_end_least_privilege_token_zones_ownership_guards_and_auto_po
     assert_eq!(sync_ok_json["data"]["sync"]["dns_action"], "created");
     assert_eq!(sync_ok_json["data"]["sync"]["dns_record_type"], "CNAME");
     assert_eq!(sync_ok_json["data"]["sync"]["preserved_sibling_rules"], 2);
+    assert!(
+        matches!(
+            sync_ok_json["data"]["verify"]["dns_status"].as_str(),
+            Some("pending" | "active")
+        ),
+        "expected post-sync verify outcome: {sync_ok_json}"
+    );
+    assert!(sync_ok_json["data"]["verify"]["health_status"].is_string());
+
+    // Confirm PUT propagated hostname/public_url to tunnel_config and sync updated tunnel_runtime.
+    let expected_host = put_cf_json["data"]["resolved"]["hostname"]
+        .as_str()
+        .unwrap();
+    let expected_public_url = ["https", "://", expected_host].concat();
+    let get_ws_tun = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/v1/workspaces/{ws_id}/tunnel"))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_ws_tun.status(), StatusCode::OK);
+    let get_ws_tun_json: Value =
+        serde_json::from_slice(&get_ws_tun.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(get_ws_tun_json["data"]["config"]["hostname"], expected_host);
+    assert_eq!(
+        get_ws_tun_json["data"]["config"]["public_url"],
+        expected_public_url
+    );
+    assert_eq!(
+        get_ws_tun_json["data"]["runtime"]["dns_status"],
+        sync_ok_json["data"]["verify"]["dns_status"]
+    );
+    assert!(get_ws_tun_json["data"]["runtime"]["last_checked_at"].is_number());
 
     let expected_comment = managed_dns_comment(CF_REMOTE_OWNER_WORKSPACE, &ws_id);
     {
@@ -1368,6 +1409,16 @@ async fn f36_proxy_delete_auto_cleans_cloudflare_and_orphan_endpoint_removes_sta
         .await
         .unwrap();
     assert_eq!(sync_px_cf.status(), StatusCode::OK);
+    let sync_px_cf_json: Value =
+        serde_json::from_slice(&sync_px_cf.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert!(
+        matches!(
+            sync_px_cf_json["data"]["verify"]["dns_status"].as_str(),
+            Some("pending" | "active")
+        ),
+        "expected post-sync proxy verify outcome: {sync_px_cf_json}"
+    );
 
     {
         let g = mock_state.lock().unwrap();

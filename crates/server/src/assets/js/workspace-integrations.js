@@ -458,7 +458,7 @@ async function saveCfRemotePanel(apiPath, prefix, extra = {}, silent = false) {
   return true;
 }
 
-async function runCfRemoteSync(apiPath, prefix, beforeSyncHook = null) {
+async function runCfRemoteSync(apiPath, prefix, beforeSyncHook = null, onAfterSave = null) {
   const syncBtn = $(`${prefix}-btn-sync`);
   if (syncBtn) {
     syncBtn.disabled = true;
@@ -469,10 +469,11 @@ async function runCfRemoteSync(apiPath, prefix, beforeSyncHook = null) {
   try {
     if (beforeSyncHook) {
       const preOk = await beforeSyncHook();
-      if (!preOk) return;
+      if (!preOk) return null;
     }
     const saved = await saveCfRemotePanel(apiPath, prefix, {}, true);
-    if (!saved) return;
+    if (!saved) return null;
+    if (onAfterSave) onAfterSave();
 
     const res = await api.post(`${apiPath}/sync`, {}, api.csrf);
     if (!res.ok || !res.data || !res.data.data) {
@@ -480,7 +481,7 @@ async function runCfRemoteSync(apiPath, prefix, beforeSyncHook = null) {
       setCfRemoteMsg(prefix, msg, "error");
       toast(msg, false);
       await loadCfRemotePanel(apiPath, prefix);
-      return;
+      return null;
     }
     const d = res.data.data;
     if (d.remote) renderCfRemoteView(prefix, d.remote);
@@ -492,6 +493,7 @@ async function runCfRemoteSync(apiPath, prefix, beforeSyncHook = null) {
     const summary = `Synced ${s.service_url} -> ${s.hostname} (${dnsNote}, ${s.preserved_sibling_rules || 0} sibling rules preserved).`;
     setCfRemoteMsg(prefix, summary, "ok");
     toast("Synced tunnel ingress & DNS to Cloudflare", true);
+    return d;
   } finally {
     if (syncBtn) {
       syncBtn.disabled = false;

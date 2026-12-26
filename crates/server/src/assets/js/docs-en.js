@@ -103,10 +103,10 @@ window.MCP_STUDIO_DOCS_I18N.en = {
             {
               type: "ol",
               items: [
-                "**Cloudflare Remote Tunnel API:** Confirm your global Account ID, Tunnel ID, and Token badge appear at the top of the card, click **Load Domains**, select your authorized domain, and enter a single-label **Subdomain** (for example `mcp`).",
+                "**Cloudflare Remote Tunnel API:** Confirm your global Account ID, Tunnel ID, and Token badge appear at the top of the card, click **Load Domains**, select your authorized domain, and enter a single-label **Subdomain** (for example `mcp`). Saving remote settings automatically fills **Hostname Settings** (`[subdomain].[domain]`) and runs DNS/healthcheck verification.",
                 "**Local Origin Scheme, Host & Port:** Choose `http` + loopback host `127.0.0.1`, and leave **Port Override** blank (`Auto`) so ingress automatically follows the active listener port (keep **Auto-sync active listener port** checked).",
                 "**Origin Timeouts & Keep-Alive:** Expand **Origin Timeouts & Keep-Alive** and configure `connectTimeout`, `tlsTimeout`, `tcpKeepAlive`, `keepAliveTimeout`, and `keepAliveConnections` so long-running builds, tests, or AST operations finish without premature gateway timeouts while keep-alive heartbeats remain steady.",
-                "**Tunnel Connection (`cloudflared`):** Ensure the `cloudflare (cloudflared)` tunnel connection is started (`running`), click **Sync to Cloudflare Now**, and verify both DNS resolution and the `/health` check pass.",
+                "**Tunnel Connection (`cloudflared`):** Ensure the `cloudflare (cloudflared)` tunnel connection is started (`running`), click **Sync to Cloudflare Now** (which syncs ingress/CNAME and automatically runs DNS resolution plus `/health` verification via `data.verify`), and confirm both checks pass.",
                 "**CORS Policy:** Set **Mode** to `auto` (automatically allows loopback and your active tunnel domain) or `custom` if additional browser origins are required.",
                 "**MCP Authentication (OAuth 2.1 & Scopes):** Click **+ Add Auth** -> select **OAuth2 / OIDC Provider** (`OAuth 2.1`) for cloud connectors such as **Gemini Web Connector** (using default MCP path `/mcp`). Enable the required **Scopes** (`tools:read`, `virtual:write`, `tickets:read`, `tickets:write`, `knowledges:read`, `knowledges:write`, `tools:job`) and add project-specific `cmd:<alias>` scopes matching your stack (for example `cmd:bun`, `cmd:cargo`, `cmd:npm`), then click **Save OAuth**.",
               ],
@@ -891,7 +891,7 @@ window.MCP_STUDIO_DOCS_I18N.en = {
           blocks: [
             {
               type: "p",
-              text: "Public hostnames are composed strictly as `[single-label subdomain] . [authorized zone]` (blocking root apex `@`, wildcards `*`, multi-level dots, and infrastructure labels such as `www`, `mail`, `smtp`, `ns1`–`ns4`). Local origin targets are locked at both the API and SQLite `CHECK` layers to loopback (`127.0.0.1`, `localhost`, `::1`).",
+              text: "Public hostnames are composed strictly as `[single-label subdomain] . [authorized zone]` (blocking root apex `@`, wildcards `*`, multi-level dots, and infrastructure labels such as `www`, `mail`, `smtp`, `ns1`–`ns4`). Clicking **Save Remote Settings** or **Sync to Cloudflare Now** automatically propagates `[subdomain].[domain]` to **Hostname Settings** (no need to re-enter it manually) and runs DNS resolution + `/health` verification (`POST .../tunnel/cloudflare/sync` returns `data.verify`). Local origin targets are locked at both the API and SQLite `CHECK` layers to loopback (`127.0.0.1`, `localhost`, `::1`).",
             },
             {
               type: "callout",

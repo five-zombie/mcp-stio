@@ -103,10 +103,10 @@ window.MCP_STUDIO_DOCS_I18N.id = {
             {
               type: "ol",
               items: [
-                "**Cloudflare Remote Tunnel API:** Pastikan Account ID, Tunnel ID, dan status Token global tampil di bagian atas kartu, klik **Load Domains**, pilih domain terotorisasi, lalu isi **Subdomain** satu label (misalnya `mcp`).",
+                "**Cloudflare Remote Tunnel API:** Pastikan Account ID, Tunnel ID, dan status Token global tampil di bagian atas kartu, klik **Load Domains**, pilih domain terotorisasi, lalu isi **Subdomain** satu label (misalnya `mcp`). Menyimpan remote settings otomatis mengisi **Hostname Settings** (`[subdomain].[domain]`) dan menjalankan verifikasi DNS/healthcheck.",
                 "**Local Origin Scheme, Host/IP & Port:** Pilih scheme `http` + host loopback `127.0.0.1`, dan biarkan **Port Override** kosong (`Auto`) agar port ingress mengikuti port listener aktif secara otomatis (pastikan **Auto-sync active listener port** tetap tercentang).",
                 "**Origin Timeouts & Keep-Alive:** Buka bagian **Origin Timeouts & Keep-Alive** dan sesuaikan `connectTimeout`, `tlsTimeout`, `tcpKeepAlive`, `keepAliveTimeout`, serta `keepAliveConnections` agar proses build, pengujian, atau operasi AST berdurasi panjang selesai tanpa timeout dan heartbeat koneksi tetap terpantau.",
-                "**Tunnel Connection (`cloudflared`):** Nyalakan/pastikan koneksi `cloudflared` aktif (`running`), klik **Sync to Cloudflare Now**, dan pastikan resolusi DNS serta pengecekan `/health` berhasil.",
+                "**Tunnel Connection (`cloudflared`):** Nyalakan/pastikan koneksi `cloudflared` aktif (`running`), klik **Sync to Cloudflare Now** (otomatis menyinkronkan ingress/CNAME sekaligus menjalankan resolusi DNS dan `/health` lewat `data.verify`), lalu pastikan keduanya berhasil.",
                 "**CORS Policy:** Atur **Mode** ke `auto` (mengizinkan loopback dan domain tunnel aktif secara otomatis) atau `custom` bila diperlukan.",
                 "**MCP Authentication (OAuth 2.1 & Scopes):** Klik **+ Add Auth** -> pilih **OAuth2 / OIDC Provider** (`OAuth 2.1`) untuk konektor cloud (seperti **Gemini Web Connector**) dengan path default `/mcp`. Aktifkan **Scopes** yang dibutuhkan (`tools:read`, `virtual:write`, `tickets:read`, `tickets:write`, `knowledges:read`, `knowledges:write`, `tools:job`), serta tambahkan scope dinamis `cmd:<alias>` sesuai stack proyek (misalnya `cmd:bun`, `cmd:cargo`, `cmd:npm`), lalu klik **Save OAuth**.",
               ],
@@ -891,7 +891,7 @@ window.MCP_STUDIO_DOCS_I18N.id = {
           blocks: [
             {
               type: "p",
-              text: "Hostname publik disusun ketat sebagai `[subdomain satu label] . [zona terotorisasi]` (memblokir root apex `@`, wildcard `*`, titik bertingkat, serta label infrastruktur seperti `www`, `mail`, `smtp`, `ns1`–`ns4`). Target origin lokal dikunci pada lapisan API maupun SQLite `CHECK` khusus ke alamat loopback (`127.0.0.1`, `localhost`, `::1`).",
+              text: "Hostname publik disusun ketat sebagai `[subdomain satu label] . [zona terotorisasi]` (memblokir root apex `@`, wildcard `*`, titik bertingkat, serta label infrastruktur seperti `www`, `mail`, `smtp`, `ns1`–`ns4`). Klik **Save Remote Settings** atau **Sync to Cloudflare Now** otomatis mempropagasi `[subdomain].[domain]` ke **Hostname Settings** (tidak perlu mengetik ulang secara manual) dan menjalankan verifikasi DNS + `/health` (`POST .../tunnel/cloudflare/sync` mengembalikan `data.verify`). Target origin lokal dikunci pada lapisan API maupun SQLite `CHECK` khusus ke alamat loopback (`127.0.0.1`, `localhost`, `::1`).",
             },
             {
               type: "callout",
