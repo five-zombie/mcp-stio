@@ -3108,6 +3108,10 @@ async fn f42_dashboard_raw_assets_served_and_csp_safe() {
         vendor_csp.contains("img-src 'self' data: blob:"),
         "csp={vendor_csp}"
     );
+    assert!(
+        vendor_csp.contains("connect-src 'self' blob:"),
+        "csp={vendor_csp}"
+    );
     let vendor_js = String::from_utf8(
         vendor_res
             .into_body()

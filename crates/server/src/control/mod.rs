@@ -53,7 +53,7 @@ const MAX_USER_AGENT: usize = 512;
 const LOOPBACK_IP: &str = mcp_studio_core::DEFAULT_BIND_HOST;
 
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; \
-     connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+     connect-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
 const INDEX_HTML: &str = include_str!(concat!(env!("OUT_DIR"), "/index.html"));
 const APP_CSS: &str = include_str!(concat!(env!("OUT_DIR"), "/app.css"));
