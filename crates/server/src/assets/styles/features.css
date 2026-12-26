@@ -528,6 +528,23 @@
   background: var(--surface-2);
   font-weight: 600;
 }
+.orphan-table td {
+  vertical-align: middle;
+}
+.orphan-table tbody tr:hover td {
+  background: var(--surface-2);
+}
+.orphan-col-nowrap {
+  white-space: nowrap;
+}
+.orphan-col-path code {
+  word-break: break-word;
+}
+.orphan-col-action {
+  width: 1%;
+  text-align: right;
+  white-space: nowrap;
+}
 .docs-callout {
   margin: 14px 0 16px;
   padding: 12px 14px;

@@ -51,12 +51,20 @@ function renderOrphanDirs(data) {
     return;
   }
 
+  const wrap = document.createElement("div");
+  wrap.className = "docs-table-wrap";
   const table = document.createElement("table");
-  table.className = "data-table";
+  table.className = "orphan-table";
   const thead = document.createElement("thead");
   const hrow = document.createElement("tr");
-  for (const label of ["Directory", "Full Path", "Last Modified", "Action"]) {
+  for (const [label, cls] of [
+    ["Directory", ""],
+    ["Full Path", ""],
+    ["Last Modified", "orphan-col-nowrap"],
+    ["Action", "orphan-col-action"],
+  ]) {
     const th = document.createElement("th");
+    if (cls) th.className = cls;
     th.textContent = label;
     hrow.appendChild(th);
   }
@@ -68,12 +76,14 @@ function renderOrphanDirs(data) {
     const tr = document.createElement("tr");
 
     const tdName = document.createElement("td");
+    tdName.className = "orphan-col-nowrap";
     const nameStrong = document.createElement("strong");
     nameStrong.textContent = item.name || "";
     tdName.appendChild(nameStrong);
     tr.appendChild(tdName);
 
     const tdPath = document.createElement("td");
+    tdPath.className = "orphan-col-path";
     const pathCode = document.createElement("code");
     pathCode.className = "xs";
     pathCode.textContent = item.path || "";
@@ -81,11 +91,12 @@ function renderOrphanDirs(data) {
     tr.appendChild(tdPath);
 
     const tdMod = document.createElement("td");
-    tdMod.className = "muted xs";
+    tdMod.className = "muted xs orphan-col-nowrap";
     tdMod.textContent = formatOrphanModified(item.modified_at_ms);
     tr.appendChild(tdMod);
 
     const tdAct = document.createElement("td");
+    tdAct.className = "orphan-col-action";
     const delBtn = document.createElement("button");
     delBtn.type = "button";
     delBtn.className = "btn btn-danger btn-sm";
@@ -97,7 +108,8 @@ function renderOrphanDirs(data) {
     tbody.appendChild(tr);
   }
   table.appendChild(tbody);
-  listEl.appendChild(table);
+  wrap.appendChild(table);
+  listEl.appendChild(wrap);
 }
 
 async function loadOrphanDirs() {
