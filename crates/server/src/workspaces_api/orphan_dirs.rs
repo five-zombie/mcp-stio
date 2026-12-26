@@ -13,7 +13,7 @@ use serde_json::json;
 
 use crate::control::{ApiError, ApiJson, now_ms, require_csrf, session_from};
 use crate::http::SharedState;
-use crate::logging::field;
+use crate::logging::{Logger, field};
 use mcp_studio_storage::workspaces;
 
 const MAX_ORPHAN_ENTRIES: usize = 250;
@@ -34,12 +34,33 @@ pub struct DeleteOrphanDirBody {
     pub acknowledged: bool,
 }
 
-fn dir_modified_at_ms(meta: &fs::Metadata) -> i64 {
-    meta.modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
-        .unwrap_or(0)
+fn dir_modified_at_ms(meta: &fs::Metadata, path: &Path, logger: &Logger) -> i64 {
+    let modified = match meta.modified() {
+        Ok(t) => t,
+        Err(e) => {
+            logger.warn(
+                "failed to read orphan directory modification time",
+                &[
+                    field("path", &path.to_string_lossy()),
+                    field("error", &e.to_string()),
+                ],
+            );
+            return 0;
+        }
+    };
+    match modified.duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_millis().min(i64::MAX as u128) as i64,
+        Err(e) => {
+            logger.warn(
+                "orphan directory modification time precedes UNIX epoch",
+                &[
+                    field("path", &path.to_string_lossy()),
+                    field("error", &e.to_string()),
+                ],
+            );
+            0
+        }
+    }
 }
 
 fn canonicalize_active_dirs(raw_dirs: &[String]) -> Vec<PathBuf> {
@@ -94,6 +115,7 @@ fn load_active_workspace_dirs(state: &SharedState) -> Result<Vec<String>, ApiErr
 pub(super) fn list_orphan_project_dirs(
     trusted_roots: &[PathBuf],
     raw_active_dirs: &[String],
+    logger: &Logger,
 ) -> Result<(Vec<OrphanDirEntry>, Vec<String>), ApiError> {
     let roots = canonical_trusted_roots(trusted_roots);
     let active_dirs = canonicalize_active_dirs(raw_active_dirs);
@@ -139,7 +161,7 @@ pub(super) fn list_orphan_project_dirs(
                 name: name.to_string(),
                 path: canon.to_string_lossy().into_owned(),
                 root: root.to_string_lossy().into_owned(),
-                modified_at_ms: dir_modified_at_ms(&meta),
+                modified_at_ms: dir_modified_at_ms(&meta, &canon, logger),
             });
         }
     }
@@ -157,6 +179,7 @@ pub(super) fn delete_orphan_project_dir(
     trusted_roots: &[PathBuf],
     raw_active_dirs: &[String],
     body: &DeleteOrphanDirBody,
+    logger: &Logger,
 ) -> Result<OrphanDirEntry, ApiError> {
     if !body.acknowledged {
         return Err(ApiError::new(
@@ -267,7 +290,7 @@ pub(super) fn delete_orphan_project_dir(
         name: name.to_string(),
         path: canon_target.to_string_lossy().into_owned(),
         root: matched_root.to_string_lossy().into_owned(),
-        modified_at_ms: dir_modified_at_ms(&meta),
+        modified_at_ms: dir_modified_at_ms(&meta, &canon_target, logger),
     };
 
     fs::remove_dir_all(&canon_target).map_err(|e| {
@@ -292,16 +315,18 @@ pub async fn workspaces_orphan_dirs_list(
     let active_dirs = load_active_workspace_dirs(&state)?;
     let configured = !trusted_roots.is_empty();
 
-    let (items, roots) =
-        tokio::task::spawn_blocking(move || list_orphan_project_dirs(&trusted_roots, &active_dirs))
-            .await
-            .map_err(|_| {
-                ApiError::new(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "internal_error",
-                    "failed to scan orphan directories",
-                )
-            })??;
+    let logger = state.control.logger.clone();
+    let (items, roots) = tokio::task::spawn_blocking(move || {
+        list_orphan_project_dirs(&trusted_roots, &active_dirs, &logger)
+    })
+    .await
+    .map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "failed to scan orphan directories",
+        )
+    })??;
 
     Ok(Json(json!({
         "data": {
@@ -328,8 +353,9 @@ pub async fn workspaces_orphan_dirs_delete(
     let trusted_roots = state.runtime.trusted_dir_projects.clone();
     let active_dirs = load_active_workspace_dirs(&state)?;
 
+    let logger = state.control.logger.clone();
     let deleted = tokio::task::spawn_blocking(move || {
-        delete_orphan_project_dir(&trusted_roots, &active_dirs, &body)
+        delete_orphan_project_dir(&trusted_roots, &active_dirs, &body, &logger)
     })
     .await
     .map_err(|_| {
