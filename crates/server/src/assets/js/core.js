@@ -652,7 +652,7 @@ function setHash(hash) {
 
 function navigate(page, updateHash = true) {
   currentPage = page;
-  for (const p of ["workspaces", "proxy-hub", "proxy-detail", "ws-detail", "observability", "tunnel-hosts", "settings", "docs"]) {
+  for (const p of ["workspaces", "proxy-hub", "proxy-detail", "ws-detail", "observability", "tunnel-hosts", "orphan-dirs", "settings", "docs"]) {
     const el = $(`page-${p}`);
     if (el) el.hidden = p !== page;
   }
@@ -727,6 +727,11 @@ async function applyHashRoute() {
   if (h === "#tunnel-hosts") {
     navigate("tunnel-hosts", false);
     await loadTunnelHosts();
+    return;
+  }
+  if (h === "#orphan-dirs") {
+    navigate("orphan-dirs", false);
+    await loadOrphanDirs();
     return;
   }
   if (h === "#docs" || h.startsWith("#docs/")) {

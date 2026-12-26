@@ -12,7 +12,6 @@
           <button type="button" class="tab" data-settings-tab="cloudflare"><span class="ico" data-icon="globe"></span><span>Cloudflare Tunnel</span></button>
           <button type="button" class="tab" data-settings-tab="agent-support"><span class="ico" data-icon="plug"></span><span>Agent Support Bot</span></button>
           <button type="button" class="tab" data-settings-tab="instance"><span class="ico" data-icon="cpu"></span><span>Instance &amp; Runtime</span></button>
-          <button type="button" class="tab" data-settings-tab="orphan-dirs"><span class="ico" data-icon="trash"></span><span>Orphan Directories</span></button>
         </div>
 
         <!-- SETTINGS TAB 1: ACCOUNT, PASSWORD, MFA & ACTIVE SESSIONS -->
@@ -379,24 +378,6 @@
               <p class="muted xs">Global runtime configuration (read-only).</p>
             </div>
             <dl id="settings" class="kv-list"></dl>
-          </article>
-        </div>
-
-        <!-- SETTINGS TAB 5: ORPHAN DIRECTORIES -->
-        <div id="settings-tab-orphan-dirs" class="tab-panel" hidden>
-          <article class="card">
-            <div class="card-head-row">
-              <div>
-                <h2>Orphan Directories</h2>
-                <p class="muted xs">Leftover project folders directly inside <code>trusted_dir_projects</code> not referenced by any active workspace. Deleting a folder requires a 2-step confirmation and cannot be undone.</p>
-              </div>
-              <button id="btn-refresh-orphan-dirs" type="button" class="btn btn-ghost btn-sm">
-                <span class="ico" data-icon="refresh"></span>
-                <span>Refresh</span>
-              </button>
-            </div>
-            <div id="orphan-dirs-notice" class="modal-warn-box" role="status" aria-live="polite" hidden></div>
-            <div id="orphan-dirs-list"></div>
           </article>
         </div>
       </section>

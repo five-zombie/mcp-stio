@@ -170,6 +170,10 @@
             <span class="nav-text">Tunnel Host</span>
             <span id="nav-tunnel-hosts-count" class="pill">0</span>
           </button>
+          <button type="button" class="nav-item" data-nav="orphan-dirs" title="Orphan Directories">
+            <span class="ico" data-icon="trash"></span>
+            <span class="nav-text">Orphan Directories</span>
+          </button>
           <button type="button" class="nav-item" data-nav="docs" title="Documentation">
             <span class="ico" data-icon="book-open"></span>
             <span class="nav-text">Documentation</span>
@@ -532,6 +536,27 @@
             </article>
           </div>
         </div>
+      </section>
+
+      <!-- =================== PAGE: ORPHAN DIRECTORIES ==================== -->
+      <section id="page-orphan-dirs" class="page" hidden>
+        <header class="page-head">
+          <div>
+            <h1>Orphan Directories</h1>
+            <p class="muted">Leftover project folders directly inside <code>trusted_dir_projects</code> with no linked workspace. Permanent deletion requires a 2-step confirmation.</p>
+          </div>
+          <div class="btn-row">
+            <button id="btn-refresh-orphan-dirs" type="button" class="btn btn-ghost btn-sm">
+              <span class="ico" data-icon="refresh"></span>
+              <span>Refresh</span>
+            </button>
+          </div>
+        </header>
+
+        <article class="card">
+          <div id="orphan-dirs-notice" class="modal-warn-box" role="status" aria-live="polite" hidden></div>
+          <div id="orphan-dirs-list"></div>
+        </article>
       </section>
     </main>
   </div>

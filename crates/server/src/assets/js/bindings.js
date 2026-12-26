@@ -38,6 +38,7 @@ function bind() {
       if (target === "proxy-hub") await loadProxyHub();
       if (target === "observability") await refreshAudit();
       if (target === "tunnel-hosts") await loadTunnelHosts();
+      if (target === "orphan-dirs") await loadOrphanDirs();
       if (target === "docs") {
         openDocsRoute(window.location.hash.startsWith("#docs") ? window.location.hash : "#docs", true);
       }
@@ -75,12 +76,9 @@ function bind() {
       for (const b of document.querySelectorAll("[data-settings-tab]")) {
         b.classList.toggle("is-active", b.getAttribute("data-settings-tab") === target);
       }
-      for (const t of ["account", "cloudflare", "agent-support", "instance", "orphan-dirs"]) {
+      for (const t of ["account", "cloudflare", "agent-support", "instance"]) {
         const panel = $(`settings-tab-${t}`);
         if (panel) panel.hidden = t !== target;
-      }
-      if (target === "orphan-dirs" && typeof loadOrphanDirs === "function") {
-        loadOrphanDirs();
       }
     });
   }
