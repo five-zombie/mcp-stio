@@ -1495,6 +1495,10 @@ pub fn reset_mfa_cli(conn: &Connection, username: &str, now: i64) -> Result<usiz
             .map_err(|e| AccountError::SecretStore(e.to_string()))?;
         conn.execute("DELETE FROM mfa_recovery_codes WHERE user_id = 1", [])
             .map_err(sql)?;
+        conn.execute("DELETE FROM webauthn_credentials WHERE user_id = 1", [])
+            .map_err(sql)?;
+        conn.execute("DELETE FROM mfa_trusted_devices WHERE user_id = 1", [])
+            .map_err(sql)?;
         let revoked = conn
             .execute("DELETE FROM sessions WHERE user_id = 1", [])
             .map_err(sql)?;
@@ -2174,7 +2178,7 @@ mod tests {
             MFA_RECOVERY_CODE_COUNT - 1
         );
 
-        // Create active session, then reset MFA via CLI -> disables MFA, clears secrets & sessions
+        // Create active session, passkey, and trusted device, then reset MFA via CLI
         ins(
             conn,
             &token_hash("s1"),
@@ -2185,6 +2189,20 @@ mod tests {
             None,
             None,
         );
+        insert_webauthn_credential(
+            conn,
+            1,
+            "cred-reset-1",
+            "Security Key",
+            "{}",
+            "localhost",
+            next_ms,
+        )
+        .unwrap();
+        let td_hash = token_hash("trusted-device-1");
+        insert_mfa_trusted_device(conn, 1, &td_hash, next_ms, 86_400_000).unwrap();
+        assert!(has_webauthn_credentials(conn, 1).unwrap());
+        assert!(verify_mfa_trusted_device(conn, 1, &td_hash, next_ms + 5).unwrap());
         assert_eq!(
             reset_mfa_cli(conn, "wrong-user", next_ms).unwrap_err(),
             AccountError::NotFound
@@ -2202,6 +2220,8 @@ mod tests {
             )
             .unwrap()
         );
+        assert!(!has_webauthn_credentials(conn, 1).unwrap());
+        assert!(!verify_mfa_trusted_device(conn, 1, &td_hash, next_ms + 15).unwrap());
         assert!(list_sessions(conn, 1).unwrap().is_empty());
     }
 
