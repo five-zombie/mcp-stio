@@ -101,11 +101,30 @@ fn f36_safe_ingress_merge_preserves_siblings_top_level_fields_and_catchall() {
         ]
     });
 
+    let default_cfg = CloudflareRemoteTunnelConfig::default_for(CF_REMOTE_OWNER_WORKSPACE, "ws-0");
+    assert_eq!(build_origin_request_json(&default_cfg), json!({}));
+    let (default_merged, _) = merge_cloudflare_ingress(
+        None,
+        "default.example.com",
+        None,
+        "http://127.0.0.1:9156",
+        &build_origin_request_json(&default_cfg),
+    );
+    assert!(default_merged["ingress"][0].get("originRequest").is_none());
+
     let mut cfg = CloudflareRemoteTunnelConfig::default_for(CF_REMOTE_OWNER_WORKSPACE, "ws-1");
-    cfg.connect_timeout_secs = 45;
-    cfg.keep_alive_timeout_secs = 120;
+    cfg.connect_timeout_secs = Some(45);
+    cfg.keep_alive_timeout_secs = Some(120);
     cfg.http_host_header = Some("internal.local".into());
     let origin_req = build_origin_request_json(&cfg);
+    assert_eq!(
+        origin_req,
+        json!({
+            "connectTimeout": 45,
+            "keepAliveTimeout": 120,
+            "httpHostHeader": "internal.local",
+        })
+    );
 
     let (merged, preserved) = merge_cloudflare_ingress(
         Some(&existing),

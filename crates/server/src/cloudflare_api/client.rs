@@ -90,7 +90,11 @@ pub fn merge_cloudflare_ingress(
                 let mut updated = obj.clone();
                 updated.insert("hostname".into(), json!(norm_host));
                 updated.insert("service".into(), json!(service_url));
-                updated.insert("originRequest".into(), origin_request.clone());
+                if origin_request.as_object().is_some_and(|m| !m.is_empty()) {
+                    updated.insert("originRequest".into(), origin_request.clone());
+                } else {
+                    updated.remove("originRequest");
+                }
                 kept_rules.push(Value::Object(updated));
                 updated_in_place = true;
             }
@@ -102,11 +106,13 @@ pub fn merge_cloudflare_ingress(
     }
 
     if !updated_in_place {
-        kept_rules.push(json!({
-            "hostname": norm_host,
-            "service": service_url,
-            "originRequest": origin_request,
-        }));
+        let mut rule = serde_json::Map::new();
+        rule.insert("hostname".into(), json!(norm_host));
+        rule.insert("service".into(), json!(service_url));
+        if origin_request.as_object().is_some_and(|m| !m.is_empty()) {
+            rule.insert("originRequest".into(), origin_request.clone());
+        }
+        kept_rules.push(Value::Object(rule));
     }
 
     kept_rules.push(catch_all_rule.unwrap_or_else(|| json!({ "service": "http_status:404" })));

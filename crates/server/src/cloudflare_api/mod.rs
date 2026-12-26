@@ -174,19 +174,27 @@ pub fn extract_ids_from_tunnel_token(raw_token: &str) -> Option<(String, String)
 
 pub fn build_origin_request_json(cfg: &CloudflareRemoteTunnelConfig) -> Value {
     let mut map = serde_json::Map::new();
-    map.insert("connectTimeout".into(), json!(cfg.connect_timeout_secs));
-    map.insert("tlsTimeout".into(), json!(cfg.tls_timeout_secs));
-    map.insert("tcpKeepAlive".into(), json!(cfg.tcp_keep_alive_secs));
-    map.insert(
-        "keepAliveTimeout".into(),
-        json!(cfg.keep_alive_timeout_secs),
-    );
-    map.insert(
-        "keepAliveConnections".into(),
-        json!(cfg.keep_alive_connections),
-    );
-    map.insert("noTLSVerify".into(), json!(cfg.no_tls_verify));
-    map.insert("noHappyEyeballs".into(), json!(cfg.no_happy_eyeballs));
+    if let Some(v) = cfg.connect_timeout_secs {
+        map.insert("connectTimeout".into(), json!(v));
+    }
+    if let Some(v) = cfg.tls_timeout_secs {
+        map.insert("tlsTimeout".into(), json!(v));
+    }
+    if let Some(v) = cfg.tcp_keep_alive_secs {
+        map.insert("tcpKeepAlive".into(), json!(v));
+    }
+    if let Some(v) = cfg.keep_alive_timeout_secs {
+        map.insert("keepAliveTimeout".into(), json!(v));
+    }
+    if let Some(v) = cfg.keep_alive_connections {
+        map.insert("keepAliveConnections".into(), json!(v));
+    }
+    if cfg.no_tls_verify {
+        map.insert("noTLSVerify".into(), json!(true));
+    }
+    if cfg.no_happy_eyeballs {
+        map.insert("noHappyEyeballs".into(), json!(true));
+    }
     if let Some(ref hh) = cfg.http_host_header
         && !hh.trim().is_empty()
     {

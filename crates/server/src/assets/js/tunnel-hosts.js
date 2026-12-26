@@ -586,14 +586,7 @@ function openTunnelHostModal(item = null) {
     form.origin_host.value = cf.origin_host || "127.0.0.1";
     form.origin_port.value = cf.origin_port_override ? String(cf.origin_port_override) : "";
     form.manage_dns.checked = cf.manage_dns !== false;
-    form.connect_timeout_secs.value = String(cf.connect_timeout_secs || 30);
-    form.tls_timeout_secs.value = String(cf.tls_timeout_secs || 10);
-    form.tcp_keep_alive_secs.value = String(cf.tcp_keep_alive_secs || 30);
-    form.keep_alive_timeout_secs.value = String(cf.keep_alive_timeout_secs || 90);
-    form.keep_alive_connections.value = String(cf.keep_alive_connections || 100);
-    form.http_host_header.value = cf.http_host_header || "";
-    form.no_tls_verify.checked = Boolean(cf.no_tls_verify);
-    form.no_happy_eyeballs.checked = Boolean(cf.no_happy_eyeballs);
+    applyCfOriginRequestFields(form, cf);
   } else {
     if (titleEl) titleEl.textContent = "Add Tunnel Host";
     if (saveBtn) saveBtn.textContent = "Create Tunnel Host";
@@ -601,11 +594,7 @@ function openTunnelHostModal(item = null) {
     form.origin_scheme.value = "http";
     form.origin_host.value = "127.0.0.1";
     form.manage_dns.checked = true;
-    form.connect_timeout_secs.value = "30";
-    form.tls_timeout_secs.value = "10";
-    form.tcp_keep_alive_secs.value = "30";
-    form.keep_alive_timeout_secs.value = "90";
-    form.keep_alive_connections.value = "100";
+    applyCfOriginRequestFields(form, {});
     setThZoneOptions("", "");
   }
 
@@ -623,11 +612,6 @@ function closeTunnelHostModal() {
   if (modal) modal.hidden = true;
   thEditingItem = null;
   setThFormMsg("");
-}
-
-function thIntVal(input, fallback) {
-  const parsed = parseInt(input.value, 10);
-  return Number.isFinite(parsed) ? parsed : fallback;
 }
 
 async function saveTunnelHostForm(e) {
@@ -668,14 +652,7 @@ async function saveTunnelHostForm(e) {
     manage_dns: Boolean(form.manage_dns.checked),
     dns_proxied: true,
     dns_ttl: 1,
-    connect_timeout_secs: thIntVal(form.connect_timeout_secs, 30),
-    tls_timeout_secs: thIntVal(form.tls_timeout_secs, 10),
-    tcp_keep_alive_secs: thIntVal(form.tcp_keep_alive_secs, 30),
-    keep_alive_timeout_secs: thIntVal(form.keep_alive_timeout_secs, 90),
-    keep_alive_connections: thIntVal(form.keep_alive_connections, 100),
-    http_host_header: form.http_host_header.value.trim() || null,
-    no_tls_verify: Boolean(form.no_tls_verify.checked),
-    no_happy_eyeballs: Boolean(form.no_happy_eyeballs.checked),
+    ...collectCfOriginRequestFields(form),
   };
 
   if (saveBtn) saveBtn.disabled = true;
@@ -795,6 +772,7 @@ function bindTunnelHosts() {
       ctrl.addEventListener("input", syncTunnelHostPreview);
       ctrl.addEventListener("change", syncTunnelHostPreview);
     }
+    bindCfOriginRequestBadges(thForm);
   }
 
   $("btn-close-th-modal")?.addEventListener("click", closeTunnelHostModal);

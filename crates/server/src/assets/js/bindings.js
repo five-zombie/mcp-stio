@@ -552,6 +552,7 @@ function bind() {
   $("px-cf-remote-form")?.manage_dns.addEventListener("change", () => syncCfRemoteDnsFields("px-cf"));
   $("px-cf-remote-form")?.subdomain.addEventListener("input", () => syncCfHostnamePreview("px-cf"));
   $("px-cf-remote-form")?.zone_id.addEventListener("change", () => syncCfHostnamePreview("px-cf"));
+  bindCfOriginRequestBadges($("px-cf-remote-form"));
   $("px-cf-routes-filter")?.addEventListener("change", () => renderCfDiscoveredRoutes("px-cf"));
   $("px-cf-btn-load-zones")?.addEventListener("click", async () => {
     if (!currentProxy) return;
@@ -1329,6 +1330,7 @@ function bind() {
   $("ws-cf-remote-form")?.manage_dns.addEventListener("change", () => syncCfRemoteDnsFields("ws-cf"));
   $("ws-cf-remote-form")?.subdomain.addEventListener("input", () => syncCfHostnamePreview("ws-cf"));
   $("ws-cf-remote-form")?.zone_id.addEventListener("change", () => syncCfHostnamePreview("ws-cf"));
+  bindCfOriginRequestBadges($("ws-cf-remote-form"));
   $("ws-cf-routes-filter")?.addEventListener("change", () => renderCfDiscoveredRoutes("ws-cf"));
   $("ws-cf-btn-load-zones")?.addEventListener("click", async () => {
     if (!currentWs) return;

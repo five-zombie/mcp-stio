@@ -849,11 +849,11 @@ pub struct CloudflareRemoteTunnelConfig {
     pub manage_dns: bool,
     pub dns_proxied: bool,
     pub dns_ttl: u32,
-    pub connect_timeout_secs: u32,
-    pub tls_timeout_secs: u32,
-    pub tcp_keep_alive_secs: u32,
-    pub keep_alive_timeout_secs: u32,
-    pub keep_alive_connections: u32,
+    pub connect_timeout_secs: Option<u32>,
+    pub tls_timeout_secs: Option<u32>,
+    pub tcp_keep_alive_secs: Option<u32>,
+    pub keep_alive_timeout_secs: Option<u32>,
+    pub keep_alive_connections: Option<u32>,
     pub http_host_header: Option<String>,
     pub no_tls_verify: bool,
     pub no_happy_eyeballs: bool,
@@ -882,11 +882,11 @@ impl CloudflareRemoteTunnelConfig {
             manage_dns: true,
             dns_proxied: true,
             dns_ttl: 1,
-            connect_timeout_secs: 30,
-            tls_timeout_secs: 10,
-            tcp_keep_alive_secs: 30,
-            keep_alive_timeout_secs: 90,
-            keep_alive_connections: 100,
+            connect_timeout_secs: None,
+            tls_timeout_secs: None,
+            tcp_keep_alive_secs: None,
+            keep_alive_timeout_secs: None,
+            keep_alive_connections: None,
             http_host_header: None,
             no_tls_verify: false,
             no_happy_eyeballs: false,
@@ -1103,11 +1103,21 @@ pub fn get_cf_remote_config(
                 manage_dns: r.get::<_, i64>(11)? != 0,
                 dns_proxied: true,
                 dns_ttl: 1,
-                connect_timeout_secs: u32::try_from(r.get::<_, i64>(14)?).unwrap_or(30),
-                tls_timeout_secs: u32::try_from(r.get::<_, i64>(15)?).unwrap_or(10),
-                tcp_keep_alive_secs: u32::try_from(r.get::<_, i64>(16)?).unwrap_or(30),
-                keep_alive_timeout_secs: u32::try_from(r.get::<_, i64>(17)?).unwrap_or(90),
-                keep_alive_connections: u32::try_from(r.get::<_, i64>(18)?).unwrap_or(100),
+                connect_timeout_secs: r
+                    .get::<_, Option<i64>>(14)?
+                    .and_then(|v| u32::try_from(v).ok()),
+                tls_timeout_secs: r
+                    .get::<_, Option<i64>>(15)?
+                    .and_then(|v| u32::try_from(v).ok()),
+                tcp_keep_alive_secs: r
+                    .get::<_, Option<i64>>(16)?
+                    .and_then(|v| u32::try_from(v).ok()),
+                keep_alive_timeout_secs: r
+                    .get::<_, Option<i64>>(17)?
+                    .and_then(|v| u32::try_from(v).ok()),
+                keep_alive_connections: r
+                    .get::<_, Option<i64>>(18)?
+                    .and_then(|v| u32::try_from(v).ok()),
                 http_host_header: r.get(19)?,
                 no_tls_verify: r.get::<_, i64>(20)? != 0,
                 no_happy_eyeballs: r.get::<_, i64>(21)? != 0,
@@ -1288,11 +1298,21 @@ pub fn list_cf_remote_configs(
                 manage_dns: r.get::<_, i64>(11)? != 0,
                 dns_proxied: true,
                 dns_ttl: 1,
-                connect_timeout_secs: u32::try_from(r.get::<_, i64>(14)?).unwrap_or(30),
-                tls_timeout_secs: u32::try_from(r.get::<_, i64>(15)?).unwrap_or(10),
-                tcp_keep_alive_secs: u32::try_from(r.get::<_, i64>(16)?).unwrap_or(30),
-                keep_alive_timeout_secs: u32::try_from(r.get::<_, i64>(17)?).unwrap_or(90),
-                keep_alive_connections: u32::try_from(r.get::<_, i64>(18)?).unwrap_or(100),
+                connect_timeout_secs: r
+                    .get::<_, Option<i64>>(14)?
+                    .and_then(|v| u32::try_from(v).ok()),
+                tls_timeout_secs: r
+                    .get::<_, Option<i64>>(15)?
+                    .and_then(|v| u32::try_from(v).ok()),
+                tcp_keep_alive_secs: r
+                    .get::<_, Option<i64>>(16)?
+                    .and_then(|v| u32::try_from(v).ok()),
+                keep_alive_timeout_secs: r
+                    .get::<_, Option<i64>>(17)?
+                    .and_then(|v| u32::try_from(v).ok()),
+                keep_alive_connections: r
+                    .get::<_, Option<i64>>(18)?
+                    .and_then(|v| u32::try_from(v).ok()),
                 http_host_header: r.get(19)?,
                 no_tls_verify: r.get::<_, i64>(20)? != 0,
                 no_happy_eyeballs: r.get::<_, i64>(21)? != 0,
@@ -1369,27 +1389,37 @@ pub fn upsert_cf_remote_config(
         ));
     }
     let effective_ttl: u32 = 1;
-    if !(1..=300).contains(&cfg.connect_timeout_secs) {
+    if let Some(v) = cfg.connect_timeout_secs
+        && !(1..=300).contains(&v)
+    {
         return Err(TunnelError::InvalidCloudflareRemoteConfig(
             "connect_timeout_secs must be between 1 and 300".into(),
         ));
     }
-    if !(1..=300).contains(&cfg.tls_timeout_secs) {
+    if let Some(v) = cfg.tls_timeout_secs
+        && !(1..=300).contains(&v)
+    {
         return Err(TunnelError::InvalidCloudflareRemoteConfig(
             "tls_timeout_secs must be between 1 and 300".into(),
         ));
     }
-    if !(5..=600).contains(&cfg.tcp_keep_alive_secs) {
+    if let Some(v) = cfg.tcp_keep_alive_secs
+        && !(5..=600).contains(&v)
+    {
         return Err(TunnelError::InvalidCloudflareRemoteConfig(
             "tcp_keep_alive_secs must be between 5 and 600".into(),
         ));
     }
-    if !(5..=3600).contains(&cfg.keep_alive_timeout_secs) {
+    if let Some(v) = cfg.keep_alive_timeout_secs
+        && !(5..=3600).contains(&v)
+    {
         return Err(TunnelError::InvalidCloudflareRemoteConfig(
             "keep_alive_timeout_secs must be between 5 and 3600".into(),
         ));
     }
-    if !(1..=1000).contains(&cfg.keep_alive_connections) {
+    if let Some(v) = cfg.keep_alive_connections
+        && !(1..=1000).contains(&v)
+    {
         return Err(TunnelError::InvalidCloudflareRemoteConfig(
             "keep_alive_connections must be between 1 and 1000".into(),
         ));
@@ -1461,11 +1491,11 @@ pub fn upsert_cf_remote_config(
             i64::from(cfg.manage_dns),
             1_i64,
             i64::from(effective_ttl),
-            i64::from(cfg.connect_timeout_secs),
-            i64::from(cfg.tls_timeout_secs),
-            i64::from(cfg.tcp_keep_alive_secs),
-            i64::from(cfg.keep_alive_timeout_secs),
-            i64::from(cfg.keep_alive_connections),
+            cfg.connect_timeout_secs.map(i64::from),
+            cfg.tls_timeout_secs.map(i64::from),
+            cfg.tcp_keep_alive_secs.map(i64::from),
+            cfg.keep_alive_timeout_secs.map(i64::from),
+            cfg.keep_alive_connections.map(i64::from),
             http_host_header,
             i64::from(cfg.no_tls_verify),
             i64::from(cfg.no_happy_eyeballs),
@@ -1814,8 +1844,8 @@ mod tests {
         cfg.origin_host = "localhost".into();
         cfg.dns_proxied = true;
         cfg.dns_ttl = 300;
-        cfg.connect_timeout_secs = 45;
-        cfg.keep_alive_timeout_secs = 180;
+        cfg.connect_timeout_secs = Some(45);
+        cfg.keep_alive_timeout_secs = Some(180);
         let saved = upsert_cf_remote_config(c, &cfg, 500).unwrap();
         assert_eq!(saved.subdomain.as_deref(), Some("mcp-dev"));
         assert_eq!(saved.zone_name.as_deref(), Some("agentdev.web.id"));
@@ -1826,8 +1856,11 @@ mod tests {
         assert_eq!(saved.origin_host, "localhost");
         assert!(saved.dns_proxied);
         assert_eq!(saved.dns_ttl, 1);
-        assert_eq!(saved.connect_timeout_secs, 45);
-        assert_eq!(saved.keep_alive_timeout_secs, 180);
+        assert_eq!(saved.connect_timeout_secs, Some(45));
+        assert_eq!(saved.keep_alive_timeout_secs, Some(180));
+        assert_eq!(saved.tls_timeout_secs, None);
+        assert_eq!(saved.tcp_keep_alive_secs, None);
+        assert_eq!(saved.keep_alive_connections, None);
 
         // Subdomain guards: reject apex (@), wildcards (*), dots, underscores, and reserved infra labels
         for forbidden_sub in [

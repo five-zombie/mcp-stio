@@ -62,16 +62,16 @@ pub struct CloudflareRemotePutBody {
     pub dns_proxied: bool,
     #[serde(default = "default_ttl")]
     pub dns_ttl: u32,
-    #[serde(default = "default_connect_timeout")]
-    pub connect_timeout_secs: u32,
-    #[serde(default = "default_tls_timeout")]
-    pub tls_timeout_secs: u32,
-    #[serde(default = "default_tcp_keep_alive")]
-    pub tcp_keep_alive_secs: u32,
-    #[serde(default = "default_keep_alive_timeout")]
-    pub keep_alive_timeout_secs: u32,
-    #[serde(default = "default_keep_alive_conns")]
-    pub keep_alive_connections: u32,
+    #[serde(default)]
+    pub connect_timeout_secs: Option<u32>,
+    #[serde(default)]
+    pub tls_timeout_secs: Option<u32>,
+    #[serde(default)]
+    pub tcp_keep_alive_secs: Option<u32>,
+    #[serde(default)]
+    pub keep_alive_timeout_secs: Option<u32>,
+    #[serde(default)]
+    pub keep_alive_connections: Option<u32>,
     #[serde(default)]
     pub http_host_header: Option<String>,
     #[serde(default)]
@@ -102,21 +102,6 @@ fn default_true() -> bool {
 }
 fn default_ttl() -> u32 {
     1
-}
-fn default_connect_timeout() -> u32 {
-    30
-}
-fn default_tls_timeout() -> u32 {
-    10
-}
-fn default_tcp_keep_alive() -> u32 {
-    30
-}
-fn default_keep_alive_timeout() -> u32 {
-    90
-}
-fn default_keep_alive_conns() -> u32 {
-    100
 }
 
 // Persists remote tunnel settings, AEAD secrets, and audit trail in one validated boundary.

@@ -61,14 +61,7 @@ function renderCfRemoteView(prefix, payload) {
   form.auto_sync_port.checked = cfg.auto_sync_port !== false;
   form.manage_dns.checked = cfg.manage_dns !== false;
 
-  form.connect_timeout_secs.value = String(cfg.connect_timeout_secs || 30);
-  form.tls_timeout_secs.value = String(cfg.tls_timeout_secs || 10);
-  form.tcp_keep_alive_secs.value = String(cfg.tcp_keep_alive_secs || 30);
-  form.keep_alive_timeout_secs.value = String(cfg.keep_alive_timeout_secs || 90);
-  form.keep_alive_connections.value = String(cfg.keep_alive_connections || 100);
-  form.http_host_header.value = cfg.http_host_header || "";
-  form.no_tls_verify.checked = Boolean(cfg.no_tls_verify);
-  form.no_happy_eyeballs.checked = Boolean(cfg.no_happy_eyeballs);
+  applyCfOriginRequestFields(form, cfg);
 
   syncCfRemoteDnsFields(prefix);
 
@@ -115,6 +108,99 @@ function renderCfRemoteView(prefix, payload) {
   }
 }
 
+function cfOptionalInt(input) {
+  if (!input) return null;
+  const raw = String(input.value || "").trim();
+  if (!raw) return null;
+  const parsed = parseInt(raw, 10);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+const CF_ORIGIN_FIELD_GROUPS = {
+  http: ["http_host_header"],
+  tls: ["tls_timeout_secs", "no_tls_verify"],
+  connection: [
+    "connect_timeout_secs",
+    "keep_alive_timeout_secs",
+    "keep_alive_connections",
+    "tcp_keep_alive_secs",
+    "no_happy_eyeballs",
+  ],
+};
+
+function updateCfOriginRequestBadges(form) {
+  if (!form) return;
+  let total = 0;
+  for (const [group, names] of Object.entries(CF_ORIGIN_FIELD_GROUPS)) {
+    let count = 0;
+    for (const name of names) {
+      const ctrl = form[name];
+      if (!ctrl) continue;
+      if (ctrl.type === "checkbox") {
+        if (ctrl.checked) count += 1;
+      } else if (String(ctrl.value || "").trim() !== "") {
+        count += 1;
+      }
+    }
+    total += count;
+    const badge = form.querySelector(`[data-cf-origin-group="${group}"] [data-cf-origin-badge]`);
+    if (badge) {
+      badge.className = count > 0 ? "badge badge-accent" : "badge badge-slate";
+      badge.textContent = count > 0 ? `${count} customized` : "Using defaults";
+    }
+  }
+  const totalBadge = form.querySelector("[data-cf-origin-total-badge]");
+  if (totalBadge) {
+    totalBadge.className = total > 0 ? "badge badge-accent" : "badge badge-slate";
+    totalBadge.textContent = total > 0 ? `${total} customized` : "Using defaults";
+  }
+}
+
+function applyCfOriginRequestFields(form, cfg = {}) {
+  if (!form) return;
+  for (const name of [
+    "connect_timeout_secs",
+    "tls_timeout_secs",
+    "tcp_keep_alive_secs",
+    "keep_alive_timeout_secs",
+    "keep_alive_connections",
+  ]) {
+    if (form[name]) {
+      form[name].value = cfg[name] != null ? String(cfg[name]) : "";
+    }
+  }
+  if (form.http_host_header) form.http_host_header.value = cfg.http_host_header || "";
+  if (form.no_tls_verify) form.no_tls_verify.checked = Boolean(cfg.no_tls_verify);
+  if (form.no_happy_eyeballs) form.no_happy_eyeballs.checked = Boolean(cfg.no_happy_eyeballs);
+  updateCfOriginRequestBadges(form);
+}
+
+function collectCfOriginRequestFields(form) {
+  return {
+    connect_timeout_secs: cfOptionalInt(form.connect_timeout_secs),
+    tls_timeout_secs: cfOptionalInt(form.tls_timeout_secs),
+    tcp_keep_alive_secs: cfOptionalInt(form.tcp_keep_alive_secs),
+    keep_alive_timeout_secs: cfOptionalInt(form.keep_alive_timeout_secs),
+    keep_alive_connections: cfOptionalInt(form.keep_alive_connections),
+    http_host_header: form.http_host_header.value.trim() || null,
+    no_tls_verify: Boolean(form.no_tls_verify.checked),
+    no_happy_eyeballs: Boolean(form.no_happy_eyeballs.checked),
+  };
+}
+
+function bindCfOriginRequestBadges(form) {
+  if (!form) return;
+  for (const names of Object.values(CF_ORIGIN_FIELD_GROUPS)) {
+    for (const name of names) {
+      const ctrl = form[name];
+      if (!ctrl) continue;
+      ctrl.addEventListener("input", () => updateCfOriginRequestBadges(form));
+      ctrl.addEventListener("change", () => updateCfOriginRequestBadges(form));
+    }
+  }
+  updateCfOriginRequestBadges(form);
+}
+
 function collectCfRemoteBody(prefix, extra = {}) {
   const f = $(`${prefix}-remote-form`);
   const portRaw = f.origin_port_override.value.trim();
@@ -129,14 +215,7 @@ function collectCfRemoteBody(prefix, extra = {}) {
     manage_dns: f.manage_dns.checked,
     dns_proxied: true,
     dns_ttl: 1,
-    connect_timeout_secs: parseInt(f.connect_timeout_secs.value, 10) || 30,
-    tls_timeout_secs: parseInt(f.tls_timeout_secs.value, 10) || 10,
-    tcp_keep_alive_secs: parseInt(f.tcp_keep_alive_secs.value, 10) || 30,
-    keep_alive_timeout_secs: parseInt(f.keep_alive_timeout_secs.value, 10) || 90,
-    keep_alive_connections: parseInt(f.keep_alive_connections.value, 10) || 100,
-    http_host_header: f.http_host_header.value.trim() || null,
-    no_tls_verify: f.no_tls_verify.checked,
-    no_happy_eyeballs: f.no_happy_eyeballs.checked,
+    ...collectCfOriginRequestFields(f),
     ...extra,
   };
 }

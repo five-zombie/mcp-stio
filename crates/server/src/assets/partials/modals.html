@@ -385,47 +385,88 @@
           </div>
         </div>
 
-        <details class="advanced-fold">
-          <summary>Origin Timeouts &amp; Keep-Alive (connectTimeout, tlsTimeout, keepAliveTimeout)</summary>
-          <div class="form-stack">
-            <div class="form-row-3">
-              <label class="field">
-                <span>Connect Timeout (sec)</span>
-                <input name="connect_timeout_secs" type="number" min="1" max="300" value="30">
-              </label>
-              <label class="field">
-                <span>TLS Handshake Timeout (sec)</span>
-                <input name="tls_timeout_secs" type="number" min="1" max="300" value="10">
-              </label>
-              <label class="field">
-                <span>TCP Keep-Alive Interval (sec)</span>
-                <input name="tcp_keep_alive_secs" type="number" min="5" max="600" value="30">
-              </label>
-            </div>
-            <div class="form-row-3">
-              <label class="field">
-                <span>Keep-Alive Idle Timeout (sec)</span>
-                <input name="keep_alive_timeout_secs" type="number" min="5" max="3600" value="90">
-              </label>
-              <label class="field">
-                <span>Max Keep-Alive Connections</span>
-                <input name="keep_alive_connections" type="number" min="1" max="1000" value="100">
-              </label>
-              <label class="field">
-                <span>HTTP Host Header (optional)</span>
-                <input name="http_host_header" placeholder="Optional Host header">
-              </label>
-            </div>
-            <div class="checkbox-grid">
-              <label class="checkbox-row">
-                <input type="checkbox" name="no_tls_verify">
-                <span>Skip local TLS certificate verification (noTLSVerify)</span>
-              </label>
-              <label class="checkbox-row">
-                <input type="checkbox" name="no_happy_eyeballs">
-                <span>Disable IPv4/IPv6 Happy Eyeballs (noHappyEyeballs)</span>
-              </label>
-            </div>
+        <details class="advanced-fold cf-origin-settings">
+          <summary class="cf-origin-summary">
+            <span>Additional application settings</span>
+            <span class="badge badge-slate" data-cf-origin-total-badge>Using defaults</span>
+          </summary>
+          <p class="muted xs cf-origin-hint">Customize how Cloudflare connects to your origin. Blank fields use Cloudflare defaults.</p>
+          <div class="cf-origin-groups">
+            <details class="cf-origin-group" data-cf-origin-group="http">
+              <summary class="cf-origin-group-summary">
+                <span class="cf-origin-group-title">
+                  <strong>HTTP</strong>
+                  <span class="muted xs">Host header</span>
+                </span>
+                <span class="badge badge-slate" data-cf-origin-badge>Using defaults</span>
+              </summary>
+              <div class="cf-origin-group-body">
+                <label class="field">
+                  <span>HTTP Host Header</span>
+                  <input name="http_host_header" placeholder="Optional Host header">
+                  <span class="muted xs">Override the HTTP Host header sent to your origin.</span>
+                </label>
+              </div>
+            </details>
+
+            <details class="cf-origin-group" data-cf-origin-group="tls">
+              <summary class="cf-origin-group-summary">
+                <span class="cf-origin-group-title">
+                  <strong>TLS</strong>
+                  <span class="muted xs">Handshake timeout, certificate verification</span>
+                </span>
+                <span class="badge badge-slate" data-cf-origin-badge>Using defaults</span>
+              </summary>
+              <div class="cf-origin-group-body">
+                <label class="field">
+                  <span>TLS Handshake Timeout (sec)</span>
+                  <input name="tls_timeout_secs" type="number" min="1" max="300" placeholder="ex. 10">
+                  <span class="muted xs">Timeout for TLS handshake with your origin (default: 10s).</span>
+                </label>
+                <label class="checkbox-row">
+                  <input type="checkbox" name="no_tls_verify">
+                  <span>Skip local TLS certificate verification (noTLSVerify)</span>
+                </label>
+              </div>
+            </details>
+
+            <details class="cf-origin-group" data-cf-origin-group="connection">
+              <summary class="cf-origin-group-summary">
+                <span class="cf-origin-group-title">
+                  <strong>Connection</strong>
+                  <span class="muted xs">Timeouts, keep-alive, Happy Eyeballs</span>
+                </span>
+                <span class="badge badge-slate" data-cf-origin-badge>Using defaults</span>
+              </summary>
+              <div class="cf-origin-group-body">
+                <div class="cf-origin-grid">
+                  <label class="field">
+                    <span>Connect Timeout (sec)</span>
+                    <input name="connect_timeout_secs" type="number" min="1" max="300" placeholder="ex. 30">
+                    <span class="muted xs">Seconds cloudflared waits to establish a TCP connection.</span>
+                  </label>
+                  <label class="field">
+                    <span>Keep-Alive Timeout (sec)</span>
+                    <input name="keep_alive_timeout_secs" type="number" min="5" max="3600" placeholder="ex. 90">
+                    <span class="muted xs">Seconds an idle keep-alive connection stays open.</span>
+                  </label>
+                  <label class="field">
+                    <span>Keep-Alive Connections</span>
+                    <input name="keep_alive_connections" type="number" min="1" max="1000" placeholder="ex. 100">
+                    <span class="muted xs">Max idle keep-alive connections to your origin.</span>
+                  </label>
+                  <label class="field">
+                    <span>TCP Keep-Alive Interval (sec)</span>
+                    <input name="tcp_keep_alive_secs" type="number" min="5" max="600" placeholder="ex. 30">
+                    <span class="muted xs">Seconds between TCP keep-alive probes on idle connections.</span>
+                  </label>
+                </div>
+                <label class="checkbox-row">
+                  <input type="checkbox" name="no_happy_eyeballs">
+                  <span>Disable IPv4/IPv6 Happy Eyeballs (noHappyEyeballs)</span>
+                </label>
+              </div>
+            </details>
           </div>
         </details>
 

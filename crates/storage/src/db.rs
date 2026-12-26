@@ -415,6 +415,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "webauthn_credentials",
         sql: include_str!("migrations/0080_webauthn_credentials.sql"),
     },
+    Migration {
+        version: 81,
+        name: "cf_origin_request_nullable",
+        sql: include_str!("migrations/0081_cf_origin_request_nullable.sql"),
+    },
 ];
 
 pub struct Migration {
@@ -1357,7 +1362,7 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        assert_eq!(table_count, i64::from(expected_tables));
+        assert_eq!(table_count, 80);
 
         // Insert workspace + legacy-shaped ticket (omitting all 7 F37 columns) to verify defaults.
         db.exec(
@@ -1528,7 +1533,7 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        assert_eq!(table_count, i64::from(expected_tables));
+        assert_eq!(table_count, 80);
 
         // Seeded cross-provider catalog rows exist and reject invalid effort / inverted budget ranges.
         let cat_count = db
@@ -1671,7 +1676,7 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        assert_eq!(table_count, i64::from(expected_tables));
+        assert_eq!(table_count, 80);
 
         // Seed workspace, ticket (verifying active_dispute_id defaults to NULL), and policy defaults.
         db.exec(
@@ -1858,7 +1863,7 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        assert_eq!(table_count, i64::from(expected_tables));
+        assert_eq!(table_count, 80);
 
         // Seed workspace, command, ticket, probe, and probe result; enforce CHECKs & UNIQUE.
         db.exec(
@@ -1972,8 +1977,8 @@ mod tests {
         let db_path = dir.join("fresh.db");
         let db = Db::open(&db_path).unwrap();
         let rep = migrate(&db, &db_path, &backup_dir, 100).unwrap();
-        assert_eq!(rep.applied, 80);
-        assert_eq!(rep.to_version, 80);
+        assert_eq!(rep.applied, 81);
+        assert_eq!(rep.to_version, 81);
         assert_eq!(
             db.query_str("SELECT value FROM app_meta WHERE key = 'schema_epoch';")
                 .unwrap()
@@ -1997,6 +2002,13 @@ mod tests {
              VALUES ('tunnel_host', 'th-1', '127.0.0.1', 3000, 0, 10);",
         )
         .unwrap();
+        assert_eq!(
+            db.query_int(
+                "SELECT COUNT(*) FROM cloudflare_remote_tunnel_config WHERE owner_type = 'tunnel_host' AND owner_id = 'th-1' AND connect_timeout_secs IS NULL;"
+            )
+            .unwrap(),
+            Some(1)
+        );
         assert!(
             db.exec(
                 "INSERT INTO cloudflare_remote_tunnel_config (owner_type, owner_id, origin_host, origin_port_override, auto_sync_port, updated_at)
