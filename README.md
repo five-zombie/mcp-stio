@@ -88,6 +88,8 @@ To prevent context bloat, runaway processes, memory exhaustion, and multi-agent 
 | **Workspace Quotas** | Rate, CPU time, buffer, index & token caps | Unlimited (`0`) by default | Configurable per workspace (`max_tool_calls_per_minute`, `max_execution_ms_per_hour`, `max_buffer_bytes`, `max_index_symbols`, `max_daily_tokens`) |
 | **Security & Filesystem** | Path, symlink, SSRF & session isolation | Strict deny-by-default | Mutations restricted to `--trusted-dir`; symlinks escaping root and private/metadata IPs (SSRF) are blocked |
 
+> **Hard-locked security & integrity invariants (cannot be disabled via Dashboard, API, config, or MCP):** Auth/Scope/Delegation (`D44`, `knowledge.write`, `ticket.create`), Workspace Isolation (`D21`), Path/Symlink Guard, `QuiesceGate`, `publish_atomic`, `syntax_preflight`, Secret Redaction, Mandatory Commit Comment (`commit_comment_required`, `D56`), and Path-Scoped Auto `git commit` (`auto_git_commit`, `D56`; `git add -- <paths>`, never `git add -A` or `git push`). Changing these requires modifying the source code directly.
+
 ---
 
 ## How to Run
