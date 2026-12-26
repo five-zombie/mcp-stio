@@ -900,7 +900,7 @@ impl ToolRuntime {
         });
 
         let ws_gates = match proj_dir.as_deref() {
-            Some(d) => crate::knowledges::read_effective_workspace_gates_in(d, &knowledge_dir)
+            Some(d) => crate::knowledges::read_workspace_gates_in(d, &knowledge_dir)
                 .map_err(|e| {
                     self.metrics
                         .persist_errors
@@ -909,7 +909,13 @@ impl ToolRuntime {
                         "profile_error",
                         format!("failed to read workspace gates: {e}"),
                     )
-                })?,
+                })?
+                .or_else(|| {
+                    project_profile
+                        .as_ref()
+                        .map(mcp_studio_core::profile::ProjectProfile::effective_gates)
+                })
+                .unwrap_or_default(),
             None => mcp_studio_core::profile::WorkspaceGates::default(),
         };
         let workspace_gates_json = json!({

@@ -968,7 +968,7 @@ pub(super) fn workspace_identity(
             let ws_gates = if ws.project_dir.trim().is_empty() {
                 mcp_studio_core::profile::WorkspaceGates::default()
             } else {
-                crate::knowledges::read_effective_workspace_gates_in(
+                crate::knowledges::read_workspace_gates_in(
                     std::path::Path::new(&ws.project_dir),
                     &kdir,
                 )
@@ -979,6 +979,12 @@ pub(super) fn workspace_identity(
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     format!("failed to read workspace gates for workspace identity: {e}")
                 })?
+                .or_else(|| {
+                    project_profile
+                        .as_ref()
+                        .map(mcp_studio_core::profile::ProjectProfile::effective_gates)
+                })
+                .unwrap_or_default()
             };
             let gates_block =
                 mcp_studio_core::profile::build_workspace_gates_instruction_block(&ws_gates);

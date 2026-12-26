@@ -12668,23 +12668,28 @@ async fn t_44_8_workspace_gates_runtime_enforcement_mcp_denial_and_visibility() 
         .unwrap();
     }
 
-    // 2. `knowledge.write` cannot overwrite `.knowledges/project-profile.md` to disable gates.
-    let tamper_err = rt
-        .call_in_workspace_with_session(
-            &ws_b,
-            "worker",
-            Some(&sid_b),
-            &json!({
-                "name": "knowledge.write",
-                "arguments": {
-                    "path": ".knowledges/project-profile.md",
-                    "content": "---\ncommit_parity_gate: false\nsrp_gate_mode: \"off\"\n---\n"
-                }
-            }),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(tamper_err.code, "scope_denied");
+    // 2. `knowledge.write` cannot overwrite `project-profile.md` or `workspace-gates.json`.
+    for protected in [
+        ".knowledges/project-profile.md",
+        ".knowledges/workspace-gates.json",
+    ] {
+        let tamper_err = rt
+            .call_in_workspace_with_session(
+                &ws_b,
+                "worker",
+                Some(&sid_b),
+                &json!({
+                    "name": "knowledge.write",
+                    "arguments": {
+                        "path": protected,
+                        "content": "{\"commit_parity_gate\":false,\"srp_gate\":\"off\"}\n"
+                    }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(tamper_err.code, "scope_denied", "path={protected}");
+    }
 
     // 3. `profile.set_project` preserves operator-configured gates (cannot disable them).
     let set_prof = rt
@@ -12753,6 +12758,37 @@ async fn t_44_8_workspace_gates_runtime_enforcement_mcp_denial_and_visibility() 
         .unwrap();
     assert_eq!(wf_b["workspace_gates"]["commit_parity_gate"], true);
     assert_eq!(wf_b["workspace_gates"]["disabled_primary_gates"], json!([]));
+
+    // 4b. `workspace-gates.json` overrides `project-profile.md` `srp_gate` across
+    //     `workflow.status`, `load_effective_srp_config`, and `read_workspace_gates`.
+    let override_gates = mcp_studio_core::profile::WorkspaceGates {
+        srp_gate: mcp_studio_core::srp::SrpGateMode::Strict,
+        ..Default::default()
+    };
+    crate::knowledges::write_workspace_gates_in(&proj_b, ".knowledges", &override_gates).unwrap();
+    let wf_b_override = rt
+        .call_in_workspace_with_session(
+            &ws_b,
+            "worker",
+            Some(&sid_b),
+            &json!({ "name": "workflow.status", "arguments": {} }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wf_b_override["workspace_gates"]["srp_gate"], "strict");
+    assert_eq!(
+        super::manifest::load_effective_srp_config(Some(&proj_b), ".knowledges")
+            .unwrap()
+            .mode,
+        mcp_studio_core::srp::SrpGateMode::Strict
+    );
+    assert_eq!(
+        crate::workspaces_api::read_workspace_gates(proj_b.to_str().unwrap(), ".knowledges")
+            .0
+            .srp_gate,
+        mcp_studio_core::srp::SrpGateMode::Strict
+    );
+    let _ = std::fs::remove_file(proj_b.join(".knowledges/workspace-gates.json"));
 
     // 5. Workspace A (gates OFF): `buffer.commit` succeeds without `comment` and when dropping `pub fn removable`,
     //    AND `ticket.update(done)` succeeds with `verification_gate = false`,

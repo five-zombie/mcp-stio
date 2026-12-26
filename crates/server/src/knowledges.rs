@@ -653,18 +653,13 @@ pub fn is_brownfield_project_in(project_dir: &Path, knowledge_dir: &str) -> bool
     false
 }
 
-/// Read and parse `<knowledge_dir>/workspace-gates.json` if present.
-///
-/// Never creates `<knowledge_dir>/` or `project-profile.md`; missing files return `Ok(None)`.
-pub fn read_workspace_gates_in(
+fn read_optional_knowledge_file(
     project_dir: &Path,
     knowledge_dir: &str,
-) -> Result<Option<mcp_studio_core::profile::WorkspaceGates>, String> {
+    filename: &str,
+) -> Result<Option<String>, String> {
     let kdir = effective_knowledge_dir(knowledge_dir);
-    let rel = format!(
-        "{kdir}/{}",
-        mcp_studio_core::profile::WORKSPACE_GATES_REL_PATH
-    );
+    let rel = format!("{kdir}/{filename}");
     let canon_project =
         fs::canonicalize(project_dir).map_err(|e| format!("project_dir is not accessible: {e}"))?;
     let knl_dir = canon_project.join(&kdir);
@@ -678,14 +673,37 @@ pub fn read_workspace_gates_in(
     if !canon_knl.starts_with(&canon_project) || !canon_knl.is_dir() {
         return Err(format!("{kdir}/ escapes project_dir boundary"));
     }
-    let candidate = canon_knl.join(mcp_studio_core::profile::WORKSPACE_GATES_REL_PATH);
+    let candidate = canon_knl.join(filename);
     match fs::symlink_metadata(&candidate) {
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("failed to inspect {rel}: {e}")),
     }
     let (_, abs) = resolve_knowledge_path_in(project_dir, &kdir, &rel, true)?;
-    let raw = fs::read_to_string(&abs).map_err(|e| format!("failed to read {rel}: {e}"))?;
+    let raw = fs::read_to_string(&abs).map_err(|e| format!("failed to read {filename}: {e}"))?;
+    Ok(Some(raw))
+}
+
+/// Read and parse `<knowledge_dir>/workspace-gates.json` if present.
+///
+/// Never creates `<knowledge_dir>/` or `project-profile.md`; missing files return `Ok(None)`.
+pub fn read_workspace_gates_in(
+    project_dir: &Path,
+    knowledge_dir: &str,
+) -> Result<Option<mcp_studio_core::profile::WorkspaceGates>, String> {
+    let Some(raw) = read_optional_knowledge_file(
+        project_dir,
+        knowledge_dir,
+        mcp_studio_core::profile::WORKSPACE_GATES_REL_PATH,
+    )?
+    else {
+        return Ok(None);
+    };
+    let kdir = effective_knowledge_dir(knowledge_dir);
+    let rel = format!(
+        "{kdir}/{}",
+        mcp_studio_core::profile::WORKSPACE_GATES_REL_PATH
+    );
     let gates: mcp_studio_core::profile::WorkspaceGates =
         serde_json::from_str(&raw).map_err(|e| format!("invalid {rel}: {e}"))?;
     Ok(Some(gates))
@@ -733,30 +751,14 @@ pub fn read_project_profile_in(
     project_dir: &Path,
     knowledge_dir: &str,
 ) -> Result<Option<mcp_studio_core::profile::ProjectProfile>, String> {
-    let kdir = effective_knowledge_dir(knowledge_dir);
-    let profile_path = format!("{kdir}/project-profile.md");
-    let canon_project =
-        fs::canonicalize(project_dir).map_err(|e| format!("project_dir is not accessible: {e}"))?;
-    let knl_dir = canon_project.join(&kdir);
-    match fs::symlink_metadata(&knl_dir) {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("failed to inspect {kdir}/ directory: {e}")),
-    }
-    let canon_knl =
-        fs::canonicalize(&knl_dir).map_err(|e| format!("failed to canonicalize {kdir}/: {e}"))?;
-    if !canon_knl.starts_with(&canon_project) || !canon_knl.is_dir() {
-        return Err(format!("{kdir}/ escapes project_dir boundary"));
-    }
-    let candidate = canon_knl.join("project-profile.md");
-    match fs::symlink_metadata(&candidate) {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("failed to inspect {profile_path}: {e}")),
-    }
-    let (_, abs) = resolve_knowledge_path_in(project_dir, &kdir, &profile_path, true)?;
-    let raw =
-        fs::read_to_string(&abs).map_err(|e| format!("failed to read project-profile.md: {e}"))?;
+    let Some(raw) = read_optional_knowledge_file(
+        project_dir,
+        knowledge_dir,
+        mcp_studio_core::profile::PROJECT_PROFILE_REL_PATH,
+    )?
+    else {
+        return Ok(None);
+    };
     mcp_studio_core::profile::parse_project_profile_markdown(&raw).map(Some)
 }
 
