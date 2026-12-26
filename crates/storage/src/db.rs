@@ -410,6 +410,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "tunnel_hosts",
         sql: include_str!("migrations/0079_tunnel_hosts.sql"),
     },
+    Migration {
+        version: 80,
+        name: "webauthn_credentials",
+        sql: include_str!("migrations/0080_webauthn_credentials.sql"),
+    },
 ];
 
 pub struct Migration {
@@ -1967,8 +1972,8 @@ mod tests {
         let db_path = dir.join("fresh.db");
         let db = Db::open(&db_path).unwrap();
         let rep = migrate(&db, &db_path, &backup_dir, 100).unwrap();
-        assert_eq!(rep.applied, 79);
-        assert_eq!(rep.to_version, 79);
+        assert_eq!(rep.applied, 80);
+        assert_eq!(rep.to_version, 80);
         assert_eq!(
             db.query_str("SELECT value FROM app_meta WHERE key = 'schema_epoch';")
                 .unwrap()
@@ -1981,7 +1986,7 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        assert_eq!(table_count, 79);
+        assert_eq!(table_count, 80);
 
         // Verify tunnel_hosts row + cloudflare_remote_tunnel_config accepts 'tunnel_host'
         // and still rejects non-loopback origin_host values.

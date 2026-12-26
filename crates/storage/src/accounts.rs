@@ -1523,6 +1523,132 @@ pub fn reset_mfa_cli(conn: &Connection, username: &str, now: i64) -> Result<usiz
     }
 }
 
+// ---------------------------------------------------------------- WebAuthn / Passkeys
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebauthnCredentialRecord {
+    pub id: String,
+    pub user_id: i64,
+    pub credential_id: String,
+    pub label: String,
+    pub passkey_json: String,
+    pub rp_id: String,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+}
+
+pub fn insert_webauthn_credential(
+    conn: &Connection,
+    user_id: i64,
+    credential_id: &str,
+    label: &str,
+    passkey_json: &str,
+    rp_id: &str,
+    now: i64,
+) -> Result<WebauthnCredentialRecord, AccountError> {
+    let trimmed_label = label.trim();
+    let final_label = if trimmed_label.is_empty() {
+        "Passkey"
+    } else {
+        trimmed_label
+    };
+    if final_label.chars().count() > 80 {
+        return Err(AccountError::Db(
+            "passkey label must be at most 80 characters".into(),
+        ));
+    }
+    let id = new_token();
+    conn.execute(
+        "INSERT INTO webauthn_credentials (id, user_id, credential_id, label, passkey_json, rp_id, created_at, last_used_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)",
+        params![id, user_id, credential_id, final_label, passkey_json, rp_id, now],
+    )
+    .map_err(sql)?;
+    Ok(WebauthnCredentialRecord {
+        id,
+        user_id,
+        credential_id: credential_id.to_string(),
+        label: final_label.to_string(),
+        passkey_json: passkey_json.to_string(),
+        rp_id: rp_id.to_string(),
+        created_at: now,
+        last_used_at: None,
+    })
+}
+
+pub fn list_webauthn_credentials(
+    conn: &Connection,
+    user_id: i64,
+) -> Result<Vec<WebauthnCredentialRecord>, AccountError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, user_id, credential_id, label, passkey_json, rp_id, created_at, last_used_at
+             FROM webauthn_credentials
+             WHERE user_id = ?1
+             ORDER BY created_at DESC",
+        )
+        .map_err(sql)?;
+    let rows = stmt
+        .query_map(params![user_id], |r| {
+            Ok(WebauthnCredentialRecord {
+                id: r.get(0)?,
+                user_id: r.get(1)?,
+                credential_id: r.get(2)?,
+                label: r.get(3)?,
+                passkey_json: r.get(4)?,
+                rp_id: r.get(5)?,
+                created_at: r.get(6)?,
+                last_used_at: r.get(7)?,
+            })
+        })
+        .map_err(sql)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(sql)?);
+    }
+    Ok(out)
+}
+
+pub fn update_webauthn_credential_after_auth(
+    conn: &Connection,
+    credential_id: &str,
+    passkey_json: &str,
+    now: i64,
+) -> Result<(), AccountError> {
+    conn.execute(
+        "UPDATE webauthn_credentials SET passkey_json = ?1, last_used_at = ?2
+         WHERE credential_id = ?3",
+        params![passkey_json, now, credential_id],
+    )
+    .map_err(sql)?;
+    Ok(())
+}
+
+pub fn delete_webauthn_credential(
+    conn: &Connection,
+    user_id: i64,
+    id: &str,
+) -> Result<bool, AccountError> {
+    let affected = conn
+        .execute(
+            "DELETE FROM webauthn_credentials WHERE user_id = ?1 AND id = ?2",
+            params![user_id, id],
+        )
+        .map_err(sql)?;
+    Ok(affected > 0)
+}
+
+pub fn has_webauthn_credentials(conn: &Connection, user_id: i64) -> Result<bool, AccountError> {
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM webauthn_credentials WHERE user_id = ?1",
+            params![user_id],
+            |r| r.get(0),
+        )
+        .map_err(sql)?;
+    Ok(count > 0)
+}
+
 // ---------------------------------------------------------------- tests
 
 #[cfg(test)]
@@ -2117,4 +2243,39 @@ mod tests {
         assert!(st_after.pending);
         assert_eq!(st_after.recovery_codes_remaining, 0);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn webauthn_credential_crud_roundtrip() {
+    let dir = std::env::temp_dir().join(format!(
+        "mcp-studio-webauthn-cred-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("t.db");
+    let db = crate::db::Db::open(&db_path).unwrap();
+    crate::db::migrate(&db, &db_path, &dir.join("b"), 1).unwrap();
+    let conn = db.conn();
+    let h = hash_password("strong-pass-2026").unwrap();
+    create_user(conn, "admin", "Admin", &h, 1).unwrap();
+    let uid = get_user(conn).unwrap().unwrap().id;
+
+    assert!(!has_webauthn_credentials(conn, uid).unwrap());
+    let rec = insert_webauthn_credential(conn, uid, "aabbcc", "My YubiKey", "{}", "localhost", 100)
+        .unwrap();
+    assert_eq!(rec.label, "My YubiKey");
+    assert!(has_webauthn_credentials(conn, uid).unwrap());
+    update_webauthn_credential_after_auth(conn, "aabbcc", "{\"c\":1}", 200).unwrap();
+    let listed = list_webauthn_credentials(conn, uid).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].last_used_at, Some(200));
+    assert_eq!(listed[0].passkey_json, "{\"c\":1}");
+    assert!(delete_webauthn_credential(conn, uid, &rec.id).unwrap());
+    assert!(!has_webauthn_credentials(conn, uid).unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
 }

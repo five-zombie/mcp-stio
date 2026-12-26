@@ -125,6 +125,24 @@
               </article>
 
               <article class="card">
+                <div class="card-head">
+                  <h2>Passkeys / WebAuthn</h2>
+                  <p class="muted xs">Add a phishing-resistant hardware key or biometric passkey (requires <code>http://localhost:&lt;port&gt;</code> or HTTPS domain).</p>
+                </div>
+                <form id="webauthn-register-form" class="form-stack" autocomplete="off">
+                  <label class="field">
+                    <span>Device / key label</span>
+                    <input name="label" maxlength="80" placeholder="e.g. MacBook TouchID or YubiKey">
+                  </label>
+                  <div class="form-actions">
+                    <button id="webauthn-register-btn" type="submit" class="btn btn-primary btn-sm">Add Passkey / Security Key</button>
+                  </div>
+                </form>
+                <p id="webauthn-msg" class="cf-remote-msg xs" role="status" aria-live="polite" hidden></p>
+                <ul id="webauthn-list" class="item-list"></ul>
+              </article>
+
+              <article class="card">
                 <div class="card-head-row">
                   <div>
                     <h2>Active Sessions</h2>

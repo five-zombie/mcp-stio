@@ -3606,3 +3606,79 @@ async fn t_sh_4_ws_policy_get_fails_closed_on_corrupt_stored_policy() {
         1
     );
 }
+
+#[tokio::test]
+async fn webauthn_endpoints_enforce_origin_and_return_challenge_on_localhost() {
+    let state = test_state(Some("tok-webauthn"));
+    let app = router(state.clone());
+    let (cookie, csrf) = setup_operator(&app, "tok-webauthn").await;
+
+    // 1. List is initially empty.
+    let list_res = app
+        .clone()
+        .oneshot(req(
+            Method::GET,
+            "/api/v1/account/webauthn",
+            Some(&cookie),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(list_res.status(), StatusCode::OK);
+    let (_, list_j) = cookie_and_json(list_res).await;
+    assert_eq!(list_j["data"]["items"], json!([]));
+
+    // 2. Register start on raw IPv4 host (127.0.0.1) fails closed with 422.
+    let ip_res = app
+        .clone()
+        .oneshot(req(
+            Method::POST,
+            "/api/v1/account/webauthn/register/start",
+            Some(&cookie),
+            Some(&csrf),
+            Some(json!({ "label": "Dev Key" })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(ip_res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 3. Register start on http://localhost:8787 returns challenge & state_id.
+    let mut loc_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/account/webauthn/register/start")
+        .header(header::HOST, "localhost:8787")
+        .header(header::ORIGIN, "http://localhost:8787")
+        .header(header::COOKIE, format!("{SESSION_COOKIE}={cookie}"))
+        .header("x-csrf-token", &csrf)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({ "label": "Laptop TouchID" }).to_string()))
+        .unwrap();
+    loc_req.extensions_mut().insert(RequestHttps(false));
+    loc_req.extensions_mut().insert(ConnectInfo(
+        "127.0.0.1:40000".parse::<SocketAddr>().unwrap(),
+    ));
+    let ok_res = app.clone().oneshot(loc_req).await.unwrap();
+    assert_eq!(ok_res.status(), StatusCode::OK);
+    let (_, ok_j) = cookie_and_json(ok_res).await;
+    assert_eq!(ok_j["data"]["rp_id"], "localhost");
+    assert!(
+        ok_j["data"]["state_id"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert!(ok_j["data"]["options"]["publicKey"]["challenge"].is_string());
+
+    // 4. Embedded webauthn.js asset is served cleanly.
+    let js_res = app
+        .oneshot(
+            Request::builder()
+                .uri("/assets/js/webauthn.js")
+                .header(header::HOST, "127.0.0.1:8787")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(js_res.status(), StatusCode::OK);
+}

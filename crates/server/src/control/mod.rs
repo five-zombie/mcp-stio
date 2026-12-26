@@ -34,6 +34,7 @@ mod profile_knowledges;
 mod system;
 #[cfg(test)]
 mod tests;
+mod webauthn;
 mod workspace_config;
 
 use account::*;
@@ -72,6 +73,7 @@ const JS_TICKETS_LIVE: &str = include_str!("../assets/js/tickets-live.js");
 const JS_RAW_ASSETS: &str = include_str!("../assets/js/raw-assets.js");
 const VENDOR_THREE_GLB: &str = include_str!("../assets/vendor/three-glb-viewer.js");
 const JS_ORPHAN_DIRS: &str = include_str!("../assets/js/orphan-dirs.js");
+const JS_WEBAUTHN: &str = include_str!("../assets/js/webauthn.js");
 const JS_DOCS_EN: &str = include_str!("../assets/js/docs-en.js");
 const JS_DOCS_ID: &str = include_str!("../assets/js/docs-id.js");
 const JS_DOCS: &str = include_str!("../assets/js/docs.js");
@@ -157,6 +159,7 @@ pub struct ControlState {
     pub setup_limit: Mutex<LoginLimiter>,
     pub oauth_states: Mutex<crate::dashboard_oauth::OauthStateStore>,
     pub oauth_consents: Mutex<HashMap<String, crate::oauth_provider::PendingConsent>>,
+    pub webauthn_states: Mutex<webauthn::WebauthnStateStore>,
     pub dashboard_origin: Mutex<Option<String>>,
     pub supervisor: crate::lifecycle::WorkspaceSupervisor,
     pub tunnels: crate::tunnel::TunnelSupervisor,
@@ -267,6 +270,7 @@ impl ControlState {
             setup_limit: Mutex::new(LoginLimiter::default()),
             oauth_states: Mutex::new(crate::dashboard_oauth::OauthStateStore::default()),
             oauth_consents: Mutex::default(),
+            webauthn_states: Mutex::new(webauthn::WebauthnStateStore::default()),
             dashboard_origin: Mutex::default(),
             supervisor: crate::lifecycle::WorkspaceSupervisor::default(),
             tunnels: crate::tunnel::TunnelSupervisor::new(cloudflared_bin),
@@ -404,6 +408,7 @@ pub fn router(state: SharedState) -> Router {
             get(asset_vendor_three_glb),
         )
         .route("/assets/js/orphan-dirs.js", get(asset_js_orphan_dirs))
+        .route("/assets/js/webauthn.js", get(asset_js_webauthn))
         .route("/assets/js/docs-en.js", get(asset_js_docs_en))
         .route("/assets/js/docs-id.js", get(asset_js_docs_id))
         .route("/assets/js/docs.js", get(asset_js_docs))
@@ -415,6 +420,14 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/v1/setup/status", get(setup_status))
         .route("/api/v1/setup", post(setup))
         .route("/api/v1/auth/login", post(login))
+        .route(
+            "/api/v1/auth/webauthn/login/start",
+            post(webauthn::webauthn_login_start),
+        )
+        .route(
+            "/api/v1/auth/webauthn/login/finish",
+            post(webauthn::webauthn_login_finish),
+        )
         .route("/api/v1/auth/logout", post(logout))
         .route("/api/v1/auth/logout-all", post(logout_all))
         .route("/api/v1/auth/me", get(me))
@@ -436,6 +449,19 @@ pub fn router(state: SharedState) -> Router {
         )
         // F17 (T-17.1) — single-account TOTP MFA
         .route("/api/v1/account/mfa", get(account_mfa_get))
+        .route("/api/v1/account/webauthn", get(webauthn::webauthn_list))
+        .route(
+            "/api/v1/account/webauthn/register/start",
+            post(webauthn::webauthn_register_start),
+        )
+        .route(
+            "/api/v1/account/webauthn/register/finish",
+            post(webauthn::webauthn_register_finish),
+        )
+        .route(
+            "/api/v1/account/webauthn/{id}",
+            delete(webauthn::webauthn_delete),
+        )
         .route("/api/v1/account/mfa/enroll", post(account_mfa_enroll_start))
         .route(
             "/api/v1/account/mfa/confirm",
@@ -1455,6 +1481,10 @@ async fn asset_vendor_three_glb() -> impl IntoResponse {
 
 async fn asset_js_orphan_dirs() -> impl IntoResponse {
     js_asset(JS_ORPHAN_DIRS)
+}
+
+async fn asset_js_webauthn() -> impl IntoResponse {
+    js_asset(JS_WEBAUTHN)
 }
 
 async fn asset_js_tunnel_hosts() -> impl IntoResponse {

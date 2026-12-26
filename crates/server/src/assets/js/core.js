@@ -740,7 +740,7 @@ async function applyHashRoute() {
   }
   if (h === "#settings") {
     navigate("settings", false);
-    await Promise.all([refreshSessions(), refreshSettings(), refreshMfaStatus(), loadGlobalCfSettings(), loadAgentSupportSettings()]);
+    await Promise.all([refreshSessions(), refreshSettings(), refreshMfaStatus(), refreshWebauthnList(), loadGlobalCfSettings(), loadAgentSupportSettings()]);
     return;
   }
   navigate("workspaces", false);

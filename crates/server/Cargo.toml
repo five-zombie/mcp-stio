@@ -24,6 +24,7 @@ rusqlite = { workspace = true }
 rand = { workspace = true }
 hex = { workspace = true }
 qrcode = { version = "0.15", default-features = false, features = ["svg"] }
+webauthn-rs = "0.6.3"
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 jsonwebtoken = { workspace = true }
 ring = "0.17"

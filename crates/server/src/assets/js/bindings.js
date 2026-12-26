@@ -43,7 +43,7 @@ function bind() {
         openDocsRoute(window.location.hash.startsWith("#docs") ? window.location.hash : "#docs", true);
       }
       if (target === "settings") {
-        await Promise.all([refreshSessions(), refreshSettings(), refreshMfaStatus(), loadGlobalCfSettings(), loadAgentSupportSettings()]);
+        await Promise.all([refreshSessions(), refreshSettings(), refreshMfaStatus(), refreshWebauthnList(), loadGlobalCfSettings(), loadAgentSupportSettings()]);
       }
     });
   }
@@ -1757,6 +1757,7 @@ function bind() {
   bindWorkspaceCommands();
   bindRawAssets();
   if (typeof initOrphanDirs === "function") initOrphanDirs();
+  if (typeof initWebauthn === "function") initWebauthn();
   bindTunnelHosts();
 }
 

@@ -225,17 +225,27 @@ pub(super) async fn login(
             .ok_or_else(|| {
                 ApiError::new(StatusCode::NOT_FOUND, "not_found", "account not found")
             })?;
-        if u.mfa_enabled {
+        let has_webauthn = accounts::has_webauthn_credentials(conn.conn(), u.id)
+            .map_err(|e| map_err(&state, &e))?;
+        if u.mfa_enabled || has_webauthn {
             let has_otp = body.otp.as_deref().is_some_and(|s| !s.trim().is_empty());
             let has_rc = body
                 .recovery_code
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty());
             if !has_otp && !has_rc {
+                let msg = if has_webauthn {
+                    "MFA verification required (TOTP code, recovery code, or passkey)"
+                } else {
+                    "MFA verification code or recovery code required"
+                };
+                return Err(ApiError::new(StatusCode::UNAUTHORIZED, "mfa_required", msg));
+            }
+            if !u.mfa_enabled {
                 return Err(ApiError::new(
                     StatusCode::UNAUTHORIZED,
                     "mfa_required",
-                    "MFA verification code or recovery code required",
+                    "Passkey verification required for this account",
                 ));
             }
             match accounts::verify_login_mfa(
