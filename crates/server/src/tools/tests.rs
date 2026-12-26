@@ -12538,6 +12538,330 @@ async fn t_44_7_opt_in_auto_git_commit_path_scoped_conflicts_non_git_and_hook_fa
 }
 
 #[tokio::test]
+async fn t_44_7_auto_git_commit_unborn_head_root_commit_and_hook_rollback() {
+    use std::process::Command;
+
+    let rt = runtime();
+    rt.start_queue();
+
+    let run_git_ok = |dir: &std::path::Path, args: &[&str]| -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim_end().to_string()
+    };
+
+    let init_unborn_ws = |tag: &str, slug_prefix: &str| -> (std::path::PathBuf, String) {
+        let dir = std::env::temp_dir().join(format!(
+            "mcp_studio_t44_7_unborn_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join(".knowledges")).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join(".knowledges/plan.md"), "# Unborn HEAD Plan\n").unwrap();
+        seed_test_project_profile(&dir);
+
+        run_git_ok(&dir, &["init", "-q"]);
+        run_git_ok(&dir, &["config", "user.name", "MCP Unborn Test"]);
+        run_git_ok(&dir, &["config", "user.email", "unborn@example.com"]);
+        let head_check = Command::new("git")
+            .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(
+            !head_check.status.success(),
+            "HEAD must be unborn initially"
+        );
+
+        let ws_id = {
+            let db = mcp_studio_core::lock(&rt.db);
+            let ws = mcp_studio_storage::workspaces::create(
+                db.conn(),
+                &mcp_studio_storage::workspaces::NewWorkspace {
+                    slug: format!("{slug_prefix}-{}", std::process::id()),
+                    title: format!("T44.7 Unborn {tag}"),
+                    description: String::new(),
+                    project_dir: dir.to_string_lossy().into_owned(),
+                    host: "127.0.0.1".into(),
+                    preferred_port: None,
+                    mcp_name: slug_prefix.into(),
+                    mcp_version: "0.1.0".into(),
+                    mcp_instructions: String::new(),
+                    auth_mode: "none".into(),
+                    auto_start: false,
+                    symbol_source: "treesitter".into(),
+                    ignored_paths_json: "[]".into(),
+                },
+                100,
+            )
+            .unwrap();
+            mcp_studio_storage::profile::set_workspace_profiling_skipped(
+                db.conn(),
+                &ws.id,
+                true,
+                100,
+            )
+            .unwrap();
+            mcp_studio_storage::profile::set_user_profile_skipped(db.conn(), true, 100).unwrap();
+            ws.id
+        };
+        (dir, ws_id)
+    };
+
+    // 1. Root commit on unborn HEAD with unrelated pre-staged and untracked files.
+    let (proj_ok, ws_ok) = init_unborn_ws("ok", "ws-t44-7-unborn-ok");
+    let sid_ok = delegate_test_ticket_session(&rt, &ws_ok);
+    std::fs::write(
+        proj_ok.join("user_staged.txt"),
+        "staged before root commit\n",
+    )
+    .unwrap();
+    std::fs::write(proj_ok.join("user_manual.txt"), "untracked manual edit\n").unwrap();
+    run_git_ok(&proj_ok, &["add", "--", "user_staged.txt"]);
+
+    let tid_ok = rt
+        .call_in_workspace_with_session(
+            &ws_ok,
+            "worker",
+            Some(&sid_ok),
+            &json!({
+                "name": "ticket.create",
+                "arguments": {
+                    "title": "Create initial module on unborn HEAD",
+                    "knowledge_refs": [".knowledges/plan.md"],
+                    "files": [{ "op": "create", "path": "src/init.rs" }]
+                }
+            }),
+        )
+        .await
+        .unwrap()["ticket_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    rt.call_in_workspace_with_session(
+        &ws_ok,
+        "worker",
+        Some(&sid_ok),
+        &json!({ "name": "ticket.claim", "arguments": { "ticket_id": tid_ok } }),
+    )
+    .await
+    .unwrap();
+    rt.call_in_workspace_with_session(
+        &ws_ok,
+        "worker",
+        Some(&sid_ok),
+        &json!({ "name": "buffer.open", "arguments": { "ticket_id": tid_ok, "path": "src/init.rs" } }),
+    )
+    .await
+    .unwrap();
+    rt.call_in_workspace_with_session(
+        &ws_ok,
+        "worker",
+        Some(&sid_ok),
+        &json!({
+            "name": "buffer.patch",
+            "arguments": {
+                "ticket_id": tid_ok,
+                "path": "src/init.rs",
+                "mode": "replace",
+                "replacement": "pub fn bootstrap() -> i32 { 1 }\n"
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let root_msg = "Create initial bootstrap module on unborn HEAD branch";
+    let res_ok = rt
+        .call_in_workspace_with_session(
+            &ws_ok,
+            "worker",
+            Some(&sid_ok),
+            &json!({
+                "name": "buffer.commit",
+                "arguments": { "ticket_id": tid_ok, "comment": root_msg }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_ok["committed"], true);
+    assert_eq!(res_ok["git_committed"], true, "{res_ok}");
+    let root_sha = res_ok["git_commit_sha"].as_str().unwrap();
+    assert_eq!(root_sha, run_git_ok(&proj_ok, &["rev-parse", "HEAD"]));
+    assert!(res_ok["git_commit_error"].is_null());
+    assert_eq!(
+        run_git_ok(&proj_ok, &["log", "-1", "--pretty=%s"]),
+        root_msg
+    );
+    let committed_files = run_git_ok(
+        &proj_ok,
+        &["show", "--pretty=format:", "--name-only", "HEAD"],
+    );
+    assert_eq!(committed_files.trim(), "src/init.rs");
+
+    let status_after = run_git_ok(&proj_ok, &["status", "--porcelain"]);
+    assert!(
+        status_after.contains("A  user_staged.txt"),
+        "{status_after}"
+    );
+    assert!(
+        status_after.contains("?? user_manual.txt"),
+        "{status_after}"
+    );
+
+    {
+        let conn = mcp_studio_core::lock(&rt.db);
+        let ok_audit: i64 = conn
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM audit_log WHERE workspace_id = ?1 AND target_id = ?2 AND action = 'commit_parity.git_committed'",
+                rusqlite::params![&ws_ok, &tid_ok],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ok_audit, 1);
+    }
+
+    // 2. Failing pre-commit hook on unborn HEAD unstages cleanly via `git rm --cached` and leaves HEAD unborn.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (proj_fail, ws_fail) = init_unborn_ws("fail", "ws-t44-7-unborn-fail");
+        let sid_fail = delegate_test_ticket_session(&rt, &ws_fail);
+        let hook_path = proj_fail.join(".git/hooks/pre-commit");
+        std::fs::write(
+            &hook_path,
+            "#!/bin/sh\necho 'unborn hook rejected' >&2\nexit 1\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&hook_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&hook_path, perms).unwrap();
+
+        let tid_fail = rt
+            .call_in_workspace_with_session(
+                &ws_fail,
+                "worker",
+                Some(&sid_fail),
+                &json!({
+                    "name": "ticket.create",
+                    "arguments": {
+                        "title": "Create module blocked by pre-commit hook on unborn HEAD",
+                        "knowledge_refs": [".knowledges/plan.md"],
+                        "files": [{ "op": "create", "path": "src/fail_root.rs" }]
+                    }
+                }),
+            )
+            .await
+            .unwrap()["ticket_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        rt.call_in_workspace_with_session(
+            &ws_fail,
+            "worker",
+            Some(&sid_fail),
+            &json!({ "name": "ticket.claim", "arguments": { "ticket_id": tid_fail } }),
+        )
+        .await
+        .unwrap();
+        rt.call_in_workspace_with_session(
+            &ws_fail,
+            "worker",
+            Some(&sid_fail),
+            &json!({ "name": "buffer.open", "arguments": { "ticket_id": tid_fail, "path": "src/fail_root.rs" } }),
+        )
+        .await
+        .unwrap();
+        rt.call_in_workspace_with_session(
+            &ws_fail,
+            "worker",
+            Some(&sid_fail),
+            &json!({
+                "name": "buffer.patch",
+                "arguments": {
+                    "ticket_id": tid_fail,
+                    "path": "src/fail_root.rs",
+                    "mode": "replace",
+                    "replacement": "pub fn blocked() -> i32 { 0 }\n"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let res_fail = rt
+            .call_in_workspace_with_session(
+                &ws_fail,
+                "worker",
+                Some(&sid_fail),
+                &json!({
+                    "name": "buffer.commit",
+                    "arguments": {
+                        "ticket_id": tid_fail,
+                        "comment": "Attempt initial commit expecting pre-commit hook rollback"
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_fail["committed"], true);
+        assert_eq!(res_fail["git_committed"], false, "{res_fail}");
+        assert!(
+            res_fail["git_commit_error"]
+                .as_str()
+                .unwrap()
+                .contains("unborn hook rejected"),
+            "{res_fail}"
+        );
+        let staged_after = run_git_ok(
+            &proj_fail,
+            &["diff", "--cached", "--name-only", "--", "src/fail_root.rs"],
+        );
+        assert!(
+            staged_after.is_empty(),
+            "failed root commit must unstage src/fail_root.rs: {staged_after}"
+        );
+        let head_still_unborn = Command::new("git")
+            .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+            .current_dir(&proj_fail)
+            .output()
+            .unwrap();
+        assert!(
+            !head_still_unborn.status.success(),
+            "HEAD must remain unborn after failed hook"
+        );
+        {
+            let conn = mcp_studio_core::lock(&rt.db);
+            let fail_audit: i64 = conn
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM audit_log WHERE workspace_id = ?1 AND target_id = ?2 AND action = 'commit_parity.git_commit_failed'",
+                    rusqlite::params![&ws_fail, &tid_fail],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(fail_audit, 1);
+        }
+        mcp_studio_core::remove_temp_dir(&proj_fail);
+    }
+
+    mcp_studio_core::remove_temp_dir(&proj_ok);
+}
+
+#[tokio::test]
 async fn t_44_8_workspace_gates_runtime_enforcement_mcp_denial_and_visibility() {
     let rt = runtime();
     rt.start_queue();
