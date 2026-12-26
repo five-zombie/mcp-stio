@@ -3683,6 +3683,60 @@ async fn webauthn_endpoints_enforce_origin_and_return_challenge_on_localhost() {
     assert_eq!(js_res.status(), StatusCode::OK);
 }
 
+#[test]
+fn webauthn_counter_update_fails_closed_and_increments_persist_errors() {
+    let state = test_state(Some("tok-webauthn-fail"));
+    let conn = mcp_studio_core::lock(&state.runtime.db);
+    let before = state
+        .runtime
+        .metrics
+        .persist_errors
+        .load(std::sync::atomic::Ordering::Relaxed);
+
+    // 1. Missing matching credential record (None branch) fails closed.
+    let err_missing = webauthn::persist_passkey_counter_update(
+        &state,
+        conn.conn(),
+        Vec::new(),
+        "deadbeef",
+        1_000,
+        |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(err_missing.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(err_missing.code, "webauthn_error");
+
+    // 2. Corrupt stored Passkey JSON fails closed.
+    let corrupt_rec = accounts::WebauthnCredentialRecord {
+        id: "id-corrupt".to_string(),
+        user_id: 1,
+        credential_id: "cafebabe".to_string(),
+        label: "Corrupt Key".to_string(),
+        passkey_json: "{invalid-json".to_string(),
+        rp_id: "localhost".to_string(),
+        created_at: 1_000,
+        last_used_at: None,
+    };
+    let err_corrupt = webauthn::persist_passkey_counter_update(
+        &state,
+        conn.conn(),
+        vec![corrupt_rec],
+        "cafebabe",
+        1_001,
+        |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(err_corrupt.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(err_corrupt.code, "webauthn_error");
+
+    let after = state
+        .runtime
+        .metrics
+        .persist_errors
+        .load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(after - before, 2);
+}
+
 #[tokio::test]
 async fn mfa_remember_device_skips_mfa_and_revokes_on_logout_all() {
     let state = test_state(Some("tok-mfa-rem"));

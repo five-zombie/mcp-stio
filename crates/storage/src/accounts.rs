@@ -1475,8 +1475,8 @@ pub fn disable_mfa(
 }
 
 /// Reset TOTP MFA via local CLI (`--reset-mfa <user>`): disable MFA, delete
-/// encrypted TOTP secrets & recovery codes, revoke all active sessions, and
-/// record an audit entry atomically.
+/// encrypted TOTP secrets, recovery codes, WebAuthn credentials, and trusted
+/// MFA devices, revoke all active sessions, and record an audit entry atomically.
 pub fn reset_mfa_cli(conn: &Connection, username: &str, now: i64) -> Result<usize, AccountError> {
     conn.execute_batch("BEGIN IMMEDIATE;").map_err(sql)?;
     let res = (|| -> Result<usize, AccountError> {
@@ -1497,8 +1497,7 @@ pub fn reset_mfa_cli(conn: &Connection, username: &str, now: i64) -> Result<usiz
             .map_err(sql)?;
         conn.execute("DELETE FROM webauthn_credentials WHERE user_id = 1", [])
             .map_err(sql)?;
-        conn.execute("DELETE FROM mfa_trusted_devices WHERE user_id = 1", [])
-            .map_err(sql)?;
+        delete_mfa_trusted_devices_for_user(conn, 1)?;
         let revoked = conn
             .execute("DELETE FROM sessions WHERE user_id = 1", [])
             .map_err(sql)?;
@@ -1619,12 +1618,16 @@ pub fn update_webauthn_credential_after_auth(
     passkey_json: &str,
     now: i64,
 ) -> Result<(), AccountError> {
-    conn.execute(
-        "UPDATE webauthn_credentials SET passkey_json = ?1, last_used_at = ?2
-         WHERE credential_id = ?3",
-        params![passkey_json, now, credential_id],
-    )
-    .map_err(sql)?;
+    let affected = conn
+        .execute(
+            "UPDATE webauthn_credentials SET passkey_json = ?1, last_used_at = ?2
+             WHERE credential_id = ?3",
+            params![passkey_json, now, credential_id],
+        )
+        .map_err(sql)?;
+    if affected == 0 {
+        return Err(AccountError::NotFound);
+    }
     Ok(())
 }
 
@@ -2200,7 +2203,7 @@ mod tests {
         )
         .unwrap();
         let td_hash = token_hash("trusted-device-1");
-        insert_mfa_trusted_device(conn, 1, &td_hash, next_ms, 86_400_000).unwrap();
+        insert_mfa_trusted_device(conn, 1, &td_hash, next_ms, MFA_REMEMBER_MS).unwrap();
         assert!(has_webauthn_credentials(conn, 1).unwrap());
         assert!(verify_mfa_trusted_device(conn, 1, &td_hash, next_ms + 5).unwrap());
         assert_eq!(
@@ -2357,6 +2360,10 @@ fn webauthn_credential_crud_roundtrip() {
     assert_eq!(listed[0].last_used_at, Some(200));
     assert_eq!(listed[0].passkey_json, "{\"c\":1}");
     assert!(delete_webauthn_credential(conn, uid, &rec.id).unwrap());
+    assert_eq!(
+        update_webauthn_credential_after_auth(conn, "aabbcc", "{\"c\":2}", 300).unwrap_err(),
+        AccountError::NotFound
+    );
     assert!(!has_webauthn_credentials(conn, uid).unwrap());
     let _ = std::fs::remove_dir_all(&dir);
 }

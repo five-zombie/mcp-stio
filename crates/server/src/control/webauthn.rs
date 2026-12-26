@@ -194,6 +194,67 @@ fn build_webauthn_for_request(
     Ok((webauthn, rp_id))
 }
 
+fn passkey_counter_error(state: &SharedState, message: &str, detail: &str) -> ApiError {
+    state
+        .runtime
+        .metrics
+        .persist_errors
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    state
+        .control
+        .logger
+        .error(message, &[field("error", detail)]);
+    ApiError::new(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "webauthn_error",
+        "failed to update passkey counter",
+    )
+}
+
+pub(super) fn persist_passkey_counter_update(
+    state: &SharedState,
+    conn: &rusqlite::Connection,
+    matching: Vec<accounts::WebauthnCredentialRecord>,
+    cred_id_hex: &str,
+    now: i64,
+    apply: impl FnOnce(&mut Passkey),
+) -> Result<(), ApiError> {
+    let Some(rec) = matching
+        .into_iter()
+        .find(|r| r.credential_id == cred_id_hex)
+    else {
+        return Err(passkey_counter_error(
+            state,
+            "webauthn credential missing during counter update",
+            "credential_not_found",
+        ));
+    };
+    let mut pk: Passkey = serde_json::from_str(&rec.passkey_json).map_err(|e| {
+        passkey_counter_error(
+            state,
+            "failed to deserialize webauthn passkey for counter update",
+            &e.to_string(),
+        )
+    })?;
+    apply(&mut pk);
+    let updated_json = serde_json::to_string(&pk).map_err(|e| {
+        passkey_counter_error(
+            state,
+            "failed to serialize webauthn passkey for counter update",
+            &e.to_string(),
+        )
+    })?;
+    accounts::update_webauthn_credential_after_auth(conn, cred_id_hex, &updated_json, now).map_err(
+        |e| {
+            passkey_counter_error(
+                state,
+                "failed to update webauthn credential counter",
+                &e.to_string(),
+            )
+        },
+    )
+}
+
 fn load_passkeys_for_rp(
     conn: &rusqlite::Connection,
     user_id: i64,
@@ -608,66 +669,9 @@ pub(super) async fn webauthn_login_finish(
     let user = {
         let conn = mcp_studio_core::lock(&state.runtime.db);
         let (_, matching) = load_passkeys_for_rp(conn.conn(), user_id, &rp_id)?;
-        if let Some(rec) = matching
-            .into_iter()
-            .find(|r| r.credential_id == cred_id_hex)
-        {
-            let mut pk: Passkey = serde_json::from_str(&rec.passkey_json).map_err(|e| {
-                state
-                    .runtime
-                    .metrics
-                    .persist_errors
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                state.control.logger.error(
-                    "failed to deserialize webauthn passkey for counter update",
-                    &[field("error", &e.to_string())],
-                );
-                ApiError::new(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "webauthn_error",
-                    "failed to update passkey counter",
-                )
-            })?;
+        persist_passkey_counter_update(&state, conn.conn(), matching, &cred_id_hex, now, |pk| {
             pk.update_credential(&auth_result);
-            let updated_json = serde_json::to_string(&pk).map_err(|e| {
-                state
-                    .runtime
-                    .metrics
-                    .persist_errors
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                state.control.logger.error(
-                    "failed to serialize webauthn passkey for counter update",
-                    &[field("error", &e.to_string())],
-                );
-                ApiError::new(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "webauthn_error",
-                    "failed to update passkey counter",
-                )
-            })?;
-            accounts::update_webauthn_credential_after_auth(
-                conn.conn(),
-                &cred_id_hex,
-                &updated_json,
-                now,
-            )
-            .map_err(|e| {
-                state
-                    .runtime
-                    .metrics
-                    .persist_errors
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                state.control.logger.error(
-                    "failed to update webauthn credential counter",
-                    &[field("error", &e.to_string())],
-                );
-                ApiError::new(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "webauthn_error",
-                    "failed to update passkey counter",
-                )
-            })?;
-        }
+        })?;
         let u = accounts::get_user(conn.conn())
             .map_err(|e| map_err(&state, &e))?
             .ok_or_else(|| {
