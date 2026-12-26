@@ -952,4 +952,18 @@
 .ra-frame-input {
   width: 84px;
 }
+.ra-glb-stage {
+  width: 100%;
+  height: 360px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  overflow: hidden;
+  position: relative;
+}
+.ra-glb-canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
 

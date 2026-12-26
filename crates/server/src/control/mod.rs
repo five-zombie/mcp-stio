@@ -52,7 +52,7 @@ const SETUP_MAX: usize = 3;
 const MAX_USER_AGENT: usize = 512;
 const LOOPBACK_IP: &str = mcp_studio_core::DEFAULT_BIND_HOST;
 
-const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
+const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; \
      connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
 const INDEX_HTML: &str = include_str!(concat!(env!("OUT_DIR"), "/index.html"));
@@ -70,6 +70,7 @@ const JS_TICKETS: &str = include_str!("../assets/js/tickets.js");
 const JS_TICKETS_GOVERNANCE: &str = include_str!("../assets/js/tickets-governance.js");
 const JS_TICKETS_LIVE: &str = include_str!("../assets/js/tickets-live.js");
 const JS_RAW_ASSETS: &str = include_str!("../assets/js/raw-assets.js");
+const VENDOR_THREE_GLB: &str = include_str!("../assets/vendor/three-glb-viewer.js");
 const JS_ORPHAN_DIRS: &str = include_str!("../assets/js/orphan-dirs.js");
 const JS_DOCS_EN: &str = include_str!("../assets/js/docs-en.js");
 const JS_DOCS_ID: &str = include_str!("../assets/js/docs-id.js");
@@ -398,6 +399,10 @@ pub fn router(state: SharedState) -> Router {
         )
         .route("/assets/js/tickets-live.js", get(asset_js_tickets_live))
         .route("/assets/js/raw-assets.js", get(asset_js_raw_assets))
+        .route(
+            "/assets/vendor/three-glb-viewer.js",
+            get(asset_vendor_three_glb),
+        )
         .route("/assets/js/orphan-dirs.js", get(asset_js_orphan_dirs))
         .route("/assets/js/docs-en.js", get(asset_js_docs_en))
         .route("/assets/js/docs-id.js", get(asset_js_docs_id))
@@ -1442,6 +1447,10 @@ async fn asset_js_tickets_live() -> impl IntoResponse {
 
 async fn asset_js_raw_assets() -> impl IntoResponse {
     js_asset(JS_RAW_ASSETS)
+}
+
+async fn asset_vendor_three_glb() -> impl IntoResponse {
+    js_asset(VENDOR_THREE_GLB)
 }
 
 async fn asset_js_orphan_dirs() -> impl IntoResponse {

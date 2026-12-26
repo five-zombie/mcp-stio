@@ -45,6 +45,7 @@ const RA_OFFICE_RAW_EXTS = new Set(["docx", "pptx", "xlsx", "odt", "odp", "ods",
 const RA_EXTRACTABLE_RAW_EXTS = new Set(["pdf", "docx", "pptx", "xlsx", "odt", "odp", "ods", "rtf"]);
 
 let raItems = [];
+let raGlbViewer = null;
 let raExtraRawExts = [];
 let raDefaultExts = Object.keys(RA_EXT_CATEGORY);
 let raSelectedPath = null;
@@ -173,7 +174,21 @@ function setRaBanner(el, text, kind = "") {
   if (kind === "ok") el.classList.add("is-ok");
 }
 
+function disposeRaGlbViewer() {
+  if (raGlbViewer) {
+    try {
+      raGlbViewer.dispose();
+    } catch (err) {
+      console.warn("[raw-assets] failed disposing GLB viewer", { err: String(err) });
+    }
+    raGlbViewer = null;
+  }
+  const stage = $("ra-glb-stage");
+  if (stage) stage.textContent = "";
+}
+
 function raClearMediaElements() {
+  disposeRaGlbViewer();
   const img = $("ra-img-preview");
   if (img) {
     img.removeAttribute("src");
@@ -208,7 +223,7 @@ function raResetViewer() {
   const body = $("ra-viewer-body");
   if (empty) empty.hidden = false;
   if (body) body.hidden = true;
-  for (const id of ["ra-view-image", "ra-view-svg", "ra-view-html", "ra-view-video", "ra-view-raw"]) {
+  for (const id of ["ra-view-image", "ra-view-svg", "ra-view-html", "ra-view-video", "ra-view-raw", "ra-view-glb"]) {
     const pane = $(id);
     if (pane) pane.hidden = true;
   }
@@ -651,7 +666,7 @@ async function selectRawAsset(relPath) {
   raClearMediaElements();
   renderSelectedRaHeader(item);
 
-  for (const id of ["ra-view-image", "ra-view-svg", "ra-view-html", "ra-view-video", "ra-view-raw"]) {
+  for (const id of ["ra-view-image", "ra-view-svg", "ra-view-html", "ra-view-video", "ra-view-raw", "ra-view-glb"]) {
     const pane = $(id);
     if (pane) pane.hidden = true;
   }
@@ -669,6 +684,8 @@ async function selectRawAsset(relPath) {
     await showRaHtmlViewer(wsId, item, seq);
   } else if (item.category === "videos") {
     await showRaVideoViewer(wsId, item, seq);
+  } else if (raExtLower(item.filename) === "glb") {
+    await showRaGlbViewer(wsId, item, seq);
   } else {
     raExtractState = {
       page: 1,
@@ -925,6 +942,64 @@ function raRenderRawControls(item) {
   }
 }
 
+async function showRaGlbViewer(wsId, item, seq) {
+  const pane = $("ra-view-glb");
+  const stage = $("ra-glb-stage");
+  const metaEl = $("ra-glb-meta");
+  const msgEl = $("ra-glb-msg");
+  const gridChk = $("ra-glb-grid");
+  const rotateChk = $("ra-glb-autorotate");
+  if (pane) pane.hidden = false;
+  if (metaEl) metaEl.textContent = "Loading GLB…";
+  setRaBanner(msgEl, "");
+  if (stage) stage.textContent = "";
+
+  if (!window.McpGlbViewer || typeof window.McpGlbViewer.mount !== "function") {
+    if (metaEl) metaEl.textContent = "-";
+    setRaBanner(msgEl, "3D GLB viewer bundle is unavailable. Use Download to inspect locally.", "error");
+    return;
+  }
+
+  let arrayBuffer;
+  try {
+    const resp = await fetch(raContentUrl(wsId, item.path, false), {
+      credentials: "same-origin",
+    });
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status}`);
+    }
+    arrayBuffer = await resp.arrayBuffer();
+  } catch (err) {
+    if (seq !== raDetailSeq || !currentWs || currentWs.id !== wsId) return;
+    if (metaEl) metaEl.textContent = "-";
+    setRaBanner(msgEl, `Failed to load GLB: ${String(err && err.message ? err.message : err)}`, "error");
+    return;
+  }
+  if (seq !== raDetailSeq || !currentWs || currentWs.id !== wsId) return;
+
+  disposeRaGlbViewer();
+  raGlbViewer = window.McpGlbViewer.mount(stage, arrayBuffer, {
+    onLoaded(stats) {
+      if (seq !== raDetailSeq || !currentWs || currentWs.id !== wsId) return;
+      const parts = [
+        `${stats.meshes} mesh${stats.meshes === 1 ? "" : "es"}`,
+        `${stats.triangles} tris`,
+      ];
+      if (stats.animations > 0) {
+        parts.push(`${stats.animations} anim${stats.animations === 1 ? "" : "s"}`);
+      }
+      if (metaEl) metaEl.textContent = parts.join(" · ");
+      if (raGlbViewer && gridChk) raGlbViewer.setGridVisible(Boolean(gridChk.checked));
+      if (raGlbViewer && rotateChk) raGlbViewer.setAutoRotate(Boolean(rotateChk.checked));
+    },
+    onError(message) {
+      if (seq !== raDetailSeq || !currentWs || currentWs.id !== wsId) return;
+      if (metaEl) metaEl.textContent = "-";
+      setRaBanner(msgEl, message || "Failed to render GLB preview.", "error");
+    },
+  });
+}
+
 async function showRaRawDocViewer(wsId, item, seq, append) {
   const pane = $("ra-view-raw");
   const pre = $("ra-raw-text");
@@ -941,12 +1016,16 @@ async function showRaRawDocViewer(wsId, item, seq, append) {
       "Binary/custom raw asset (download-only). Use Download to inspect this file locally.",
       "info"
     );
-    if (pre) pre.textContent = "";
+    if (pre) {
+      pre.textContent = "";
+      pre.hidden = true;
+    }
     raExtractState.truncated = false;
     raExtractState.sheets = [];
     raRenderRawControls(item);
     return;
   }
+  if (pre) pre.hidden = false;
   setRaBanner(hintEl, "");
   if (pre && !append) pre.textContent = "Extracting document text…";
 
@@ -1423,6 +1502,16 @@ function bindRawAssets() {
     if (!currentWs || !raSelectedPath || !raExtractState.truncated) return;
     const item = raItems.find((it) => it.path === raSelectedPath);
     if (item) await showRaRawDocViewer(currentWs.id, item, raDetailSeq, true);
+  });
+
+  $("btn-ra-glb-reset")?.addEventListener("click", () => {
+    if (raGlbViewer) raGlbViewer.resetCamera();
+  });
+  $("ra-glb-grid")?.addEventListener("change", (e) => {
+    if (raGlbViewer) raGlbViewer.setGridVisible(Boolean(e.target.checked));
+  });
+  $("ra-glb-autorotate")?.addEventListener("change", (e) => {
+    if (raGlbViewer) raGlbViewer.setAutoRotate(Boolean(e.target.checked));
   });
 
   $("ra-rename-form")?.addEventListener("submit", submitRaRename);

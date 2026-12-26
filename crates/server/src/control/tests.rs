@@ -3077,12 +3077,49 @@ async fn f42_dashboard_raw_assets_served_and_csp_safe() {
         r#"id="ra-video-player""#,
         r#"id="modal-ra-rename""#,
         r#"id="modal-ra-delete""#,
+        r#"id="ra-view-glb""#,
+        r#"/assets/vendor/three-glb-viewer.js""#,
         r#"/assets/js/raw-assets.js""#,
     ] {
         assert!(html.contains(needle), "index.html missing {needle}");
     }
     assert!(!html.contains("allow-scripts"));
     assert!(!html.contains("allow-same-origin"));
+
+    let vendor_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/assets/vendor/three-glb-viewer.js")
+                .header(header::HOST, "127.0.0.1:8787")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(vendor_res.status(), StatusCode::OK);
+    let vendor_csp = vendor_res
+        .headers()
+        .get("content-security-policy")
+        .and_then(|v| v.to_str().ok())
+        .unwrap();
+    assert!(vendor_csp.contains("script-src 'self'"), "csp={vendor_csp}");
+    assert!(
+        vendor_csp.contains("img-src 'self' data: blob:"),
+        "csp={vendor_csp}"
+    );
+    let vendor_js = String::from_utf8(
+        vendor_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(vendor_js.contains("McpGlbViewer"));
+    assert!(vendor_js.contains("three@0.174.0"));
 
     let js_res = app
         .oneshot(

@@ -534,6 +534,26 @@
                   </div>
                   <pre id="ra-raw-text" class="code-box ra-text-preview"></pre>
                 </div>
+
+                <!-- 3D GLB Interactive Preview (local vendored Three.js, zero CDN) -->
+                <div id="ra-view-glb" class="ra-viewer-pane" hidden>
+                  <div class="ra-viewer-toolbar">
+                    <div class="btn-row">
+                      <button id="btn-ra-glb-reset" type="button" class="btn btn-ghost btn-sm">Reset View</button>
+                      <label class="checkbox-inline xs">
+                        <input id="ra-glb-grid" type="checkbox" checked>
+                        <span>Grid</span>
+                      </label>
+                      <label class="checkbox-inline xs">
+                        <input id="ra-glb-autorotate" type="checkbox">
+                        <span>Auto-rotate</span>
+                      </label>
+                    </div>
+                    <span id="ra-glb-meta" class="muted xs mono">-</span>
+                  </div>
+                  <p id="ra-glb-msg" class="cf-remote-msg xs" role="status" aria-live="polite" hidden></p>
+                  <div id="ra-glb-stage" class="ra-glb-stage" aria-label="Interactive 3D GLB preview"></div>
+                </div>
               </div>
             </article>
           </div>
