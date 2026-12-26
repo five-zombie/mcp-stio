@@ -147,49 +147,73 @@ function bind() {
     const f = e.target;
     const submitBtn = f.querySelector('button[type="submit"]');
     if (submitBtn?.disabled) return;
-    const labelEl = submitBtn?.querySelector("span:last-child");
-    const origLabel = labelEl ? labelEl.textContent : "";
     const msgEl = $("login-msg");
     if (msgEl) msgEl.textContent = "";
-    if (submitBtn) {
-      submitBtn.disabled = true;
-      submitBtn.classList.add("is-loading");
-      submitBtn.setAttribute("aria-busy", "true");
-    }
-    if (labelEl) labelEl.textContent = "Signing in…";
+    const username = f.username.value;
+    const password = f.password.value;
+    setAuthButtonBusy(submitBtn, true, "Signing in…");
     try {
-      const payload = {
-        username: f.username.value,
-        password: f.password.value,
-      };
-      const otpVal = f.otp ? f.otp.value.trim() : "";
-      const rcVal = f.recovery_code ? f.recovery_code.value.trim() : "";
-      if (otpVal) payload.otp = otpVal;
-      if (rcVal) payload.recovery_code = rcVal;
-      const res = await api.post("/api/v1/auth/login", payload);
+      const res = await api.post("/api/v1/auth/login", { username, password });
       if (res.ok) {
-        f.reset();
-        if ($("login-mfa-fields")) $("login-mfa-fields").hidden = true;
-        if (msgEl) msgEl.textContent = "";
+        resetLoginFlow();
         await loadDashboard();
       } else if (res.data?.error?.code === "mfa_required") {
-        if ($("login-mfa-fields")) {
-          $("login-mfa-fields").hidden = false;
-          f.otp?.focus();
-        }
-        if (msgEl) msgEl.textContent = "Enter your 6-digit authenticator code or a recovery code.";
+        showLoginMfaCard(username, password);
       } else {
         if (msgEl) msgEl.textContent = errMsg(res.data, "Login failed");
       }
     } catch {
       if (msgEl) msgEl.textContent = "Network error. Please try again.";
     } finally {
-      if (submitBtn) {
-        submitBtn.disabled = false;
-        submitBtn.classList.remove("is-loading");
-        submitBtn.removeAttribute("aria-busy");
+      setAuthButtonBusy(submitBtn, false);
+    }
+  });
+
+  $("login-mfa-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const f = e.target;
+    const submitBtn = f.querySelector('button[type="submit"]');
+    const passkeyBtn = $("login-webauthn-btn");
+    if (submitBtn?.disabled) return;
+    if (!pendingLoginCreds || !pendingLoginCreds.username || !pendingLoginCreds.password) {
+      resetLoginFlow();
+      const loginMsg = $("login-msg");
+      if (loginMsg) loginMsg.textContent = "Session expired. Please sign in again.";
+      return;
+    }
+    const msgEl = $("login-mfa-msg");
+    if (msgEl) msgEl.textContent = "";
+    const otpVal = f.otp ? f.otp.value.trim() : "";
+    const rcVal = f.recovery_code ? f.recovery_code.value.trim() : "";
+    if (!otpVal && !rcVal) {
+      if (msgEl) msgEl.textContent = "Enter a 6-digit authenticator code, a recovery code, or verify with a passkey.";
+      return;
+    }
+    const payload = {
+      username: pendingLoginCreds.username,
+      password: pendingLoginCreds.password,
+    };
+    if (otpVal) payload.otp = otpVal;
+    if (rcVal) payload.recovery_code = rcVal;
+    setAuthButtonBusy(submitBtn, true, "Verifying…");
+    if (passkeyBtn) passkeyBtn.disabled = true;
+    try {
+      const res = await api.post("/api/v1/auth/login", payload);
+      if (res.ok) {
+        resetLoginFlow();
+        await loadDashboard();
+      } else if (res.data?.error?.code === "invalid_credentials") {
+        resetLoginFlow();
+        const loginMsg = $("login-msg");
+        if (loginMsg) loginMsg.textContent = errMsg(res.data, "Invalid username or password.");
+      } else {
+        if (msgEl) msgEl.textContent = errMsg(res.data, "Verification failed");
       }
-      if (labelEl) labelEl.textContent = origLabel;
+    } catch {
+      if (msgEl) msgEl.textContent = "Network error. Please try again.";
+    } finally {
+      setAuthButtonBusy(submitBtn, false);
+      if (passkeyBtn) passkeyBtn.disabled = false;
     }
   });
 
@@ -326,12 +350,14 @@ function bind() {
   $("logout").addEventListener("click", async () => {
     await api.post("/api/v1/auth/logout", {}, api.csrf);
     api.csrf = "";
+    resetLoginFlow();
     showView("view-login");
   });
 
   $("logout-all").addEventListener("click", async () => {
     await api.post("/api/v1/auth/logout-all", {}, api.csrf);
     api.csrf = "";
+    resetLoginFlow();
     showView("view-login");
   });
 

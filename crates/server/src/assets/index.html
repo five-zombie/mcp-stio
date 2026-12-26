@@ -66,7 +66,7 @@
 
   <!-- ========================================================= LOGIN -->
   <section id="view-login" class="auth-shell" hidden>
-    <div class="auth-card">
+    <div id="login-card" class="auth-card">
       <div class="auth-brand">
         <img class="brand-mark" src="/favicon.ico" alt="MCP Studio" width="34" height="34">
         <div>
@@ -83,22 +83,46 @@
           <span>Password</span>
           <input name="password" type="password" required autocomplete="current-password" placeholder="••••••••••••">
         </label>
-        <div id="login-mfa-fields" class="form-stack" hidden>
-          <label class="field">
-            <span>Authenticator code (6 digits)</span>
-            <input name="otp" inputmode="numeric" autocomplete="one-time-code" placeholder="123456">
-          </label>
-          <label class="field">
-            <span>Or one-time recovery code</span>
-            <input name="recovery_code" autocomplete="off" placeholder="XXXX-XXXX">
-          </label>
-        </div>
         <button type="submit" class="btn btn-primary btn-full">
           <span class="ico" data-icon="lock"></span>
           <span>Sign In</span>
         </button>
       </form>
       <p id="login-msg" class="form-msg" role="alert"></p>
+    </div>
+
+    <div id="login-mfa-card" class="auth-card" hidden>
+      <div class="auth-brand">
+        <img class="brand-mark" src="/favicon.ico" alt="MCP Studio" width="34" height="34">
+        <div>
+          <h1>MCP Studio</h1>
+          <p class="muted">Two-Factor Verification</p>
+        </div>
+      </div>
+      <p class="auth-desc">Verify your identity to continue.</p>
+      <form id="login-mfa-form" class="form-stack" autocomplete="off">
+        <label class="field">
+          <span>Authenticator code (6 digits)</span>
+          <input name="otp" inputmode="numeric" autocomplete="one-time-code" placeholder="123456">
+        </label>
+        <label class="field">
+          <span>Or one-time recovery code</span>
+          <input name="recovery_code" autocomplete="off" placeholder="XXXX-XXXX">
+        </label>
+        <button id="login-webauthn-btn" type="button" class="btn btn-secondary btn-full">
+          <span class="ico" data-icon="shield"></span>
+          <span>Verify with Passkey / Security Key</span>
+        </button>
+        <button type="submit" class="btn btn-primary btn-full">
+          <span class="ico" data-icon="lock"></span>
+          <span>Verify &amp; Sign In</span>
+        </button>
+        <button id="login-mfa-back-btn" type="button" class="btn btn-ghost btn-full">
+          <span class="ico" data-icon="arrow-left"></span>
+          <span>Back to Sign In</span>
+        </button>
+      </form>
+      <p id="login-mfa-msg" class="form-msg" role="alert"></p>
     </div>
   </section>
 
