@@ -170,7 +170,8 @@ pub fn resolve_asset_path(
     let category = AssetCategory::parse(&rel_after_assets[0])
         .ok_or_else(|| AssetError::InvalidParams("unknown asset category".to_string()))?;
     let filename = sanitize_filename(&rel_after_assets[1])?;
-    let _spec = lookup_spec(category, &filename)?;
+    let extra_raw_exts = super::load_extra_raw_extensions(project_dir, knowledge_dir)?;
+    let _spec = lookup_spec(category, &filename, &extra_raw_exts)?;
 
     let assets_root = resolve_existing_assets_root(project_dir, knowledge_dir)?
         .ok_or_else(|| AssetError::NotFound("raw-assets directory does not exist".to_string()))?;

@@ -135,6 +135,26 @@ pub(super) fn verify_magic_bytes(
                 ));
             }
         }
+        SpecKind::Glb => {
+            if sample.len() < 12 || &sample[0..4] != b"glTF" {
+                return Err(AssetError::InvalidAsset(
+                    "invalid GLB magic header".to_string(),
+                ));
+            }
+            let version = u32::from_le_bytes([sample[4], sample[5], sample[6], sample[7]]);
+            if version != 2 {
+                return Err(AssetError::InvalidAsset(format!(
+                    "unsupported GLB version {version} (expected version 2)"
+                )));
+            }
+            let total_len = u32::from_le_bytes([sample[8], sample[9], sample[10], sample[11]]);
+            if total_len < 12 {
+                return Err(AssetError::InvalidAsset(
+                    "invalid GLB declared length".to_string(),
+                ));
+            }
+        }
+        SpecKind::Custom => {}
         SpecKind::OoxmlDocx
         | SpecKind::OoxmlPptx
         | SpecKind::OoxmlXlsx

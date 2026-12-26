@@ -37,12 +37,16 @@ const RA_EXT_CATEGORY = {
   txt: "raws",
   md: "raws",
   csv: "raws",
+  glb: "raws",
 };
 
 const RA_TEXT_RAW_EXTS = new Set(["txt", "md", "csv", "rtf"]);
 const RA_OFFICE_RAW_EXTS = new Set(["docx", "pptx", "xlsx", "odt", "odp", "ods", "rtf"]);
+const RA_EXTRACTABLE_RAW_EXTS = new Set(["pdf", "docx", "pptx", "xlsx", "odt", "odp", "ods", "rtf"]);
 
 let raItems = [];
+let raExtraRawExts = [];
+let raDefaultExts = Object.keys(RA_EXT_CATEGORY);
 let raSelectedPath = null;
 let raFilterCategory = "";
 let raSearchQuery = "";
@@ -304,9 +308,40 @@ function raApplyDisabledState(reason) {
   }
 }
 
+function raAllowedExtsList() {
+  const seen = new Set();
+  const out = [];
+  for (const ext of raDefaultExts.concat(raExtraRawExts)) {
+    const norm = String(ext || "").trim().toLowerCase().replace(/^\./, "");
+    if (!norm || seen.has(norm)) continue;
+    seen.add(norm);
+    out.push(norm);
+  }
+  return out;
+}
+
+function raAllowedSummaryText() {
+  const base = raAllowedExtsList().map((e) => e.toUpperCase());
+  return `Allowed: ${base.join(", ")}.`;
+}
+
+function raSyncAllowedInput() {
+  const exts = raAllowedExtsList();
+  const fileInput = $("ra-file-input");
+  if (fileInput) {
+    fileInput.accept = exts.map((e) => `.${e}`).join(",");
+  }
+  const fileInfo = $("ra-upload-file-info");
+  if (fileInfo && !raSelectedFile) {
+    fileInfo.textContent = raAllowedSummaryText();
+  }
+}
+
 function resetRawAssetsState() {
   raListSeq += 1;
   raItems = [];
+  raExtraRawExts = [];
+  raDefaultExts = Object.keys(RA_EXT_CATEGORY);
   raSelectedPath = null;
   raFilterCategory = "";
   raSearchQuery = "";
@@ -338,8 +373,7 @@ function resetRawAssetsState() {
   if (fileInput) fileInput.value = "";
   const fnameInput = $("ra-upload-filename");
   if (fnameInput) fnameInput.value = "";
-  const fileInfo = $("ra-upload-file-info");
-  if (fileInfo) fileInfo.textContent = "Allowed: PNG, JPG, WebP, GIF, SVG, HTML, MP4, WebM, MOV, PDF, DOCX, PPTX, XLSX, ODT, ODP, ODS, RTF, TXT, MD, CSV.";
+  raSyncAllowedInput();
   const progressWrap = $("ra-upload-progress-wrap");
   if (progressWrap) progressWrap.hidden = true;
   setRaBanner($("ra-upload-msg"), "");
@@ -530,6 +564,13 @@ async function loadWorkspaceRawAssets() {
 
   const d = (res.data && res.data.data) || {};
   raItems = Array.isArray(d.items) ? d.items : [];
+  raDefaultExts = Array.isArray(d.default_extensions)
+    ? d.default_extensions.map((e) => String(e).toLowerCase())
+    : Object.keys(RA_EXT_CATEGORY);
+  raExtraRawExts = Array.isArray(d.extra_raw_extensions)
+    ? d.extra_raw_extensions.map((e) => String(e).toLowerCase())
+    : [];
+  raSyncAllowedInput();
   raUsedBytes = Number(d.used_bytes) || 0;
   raQuotaBytes = Number(d.quota_bytes) || RA_DEFAULT_QUOTA_BYTES;
   if (d.limits_by_category && typeof d.limits_by_category === "object") {
@@ -890,9 +931,22 @@ async function showRaRawDocViewer(wsId, item, seq, append) {
   const hintEl = $("ra-raw-hint");
   const ocrBadge = $("ra-raw-ocr-badge");
   const officeNote = $("ra-raw-office-note");
+  const ext = raExtLower(item.filename);
   if (pane) pane.hidden = false;
-  if (officeNote) officeNote.hidden = !RA_OFFICE_RAW_EXTS.has(raExtLower(item.filename));
+  if (officeNote) officeNote.hidden = !RA_OFFICE_RAW_EXTS.has(ext);
   if (ocrBadge) ocrBadge.hidden = true;
+  if (!RA_EXTRACTABLE_RAW_EXTS.has(ext)) {
+    setRaBanner(
+      hintEl,
+      "Binary/custom raw asset (download-only). Use Download to inspect this file locally.",
+      "info"
+    );
+    if (pre) pre.textContent = "";
+    raExtractState.truncated = false;
+    raExtractState.sheets = [];
+    raRenderRawControls(item);
+    return;
+  }
   setRaBanner(hintEl, "");
   if (pre && !append) pre.textContent = "Extracting document text…";
 
@@ -963,7 +1017,7 @@ function raHandleFilePicked(file) {
   raSelectedFile = file;
   if (fnameInput) fnameInput.value = file.name;
   const ext = raExtLower(file.name);
-  const detected = RA_EXT_CATEGORY[ext] || "";
+  const detected = RA_EXT_CATEGORY[ext] || (raExtraRawExts.includes(ext) ? "raws" : "");
   if (detected && catSel) {
     catSel.value = detected;
   }

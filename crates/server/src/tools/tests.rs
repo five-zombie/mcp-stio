@@ -12668,10 +12668,12 @@ async fn t_44_8_workspace_gates_runtime_enforcement_mcp_denial_and_visibility() 
         .unwrap();
     }
 
-    // 2. `knowledge.write` cannot overwrite `project-profile.md` or `workspace-gates.json`.
+    // 2. `knowledge.write` cannot overwrite `project-profile.md`, `workspace-gates.json`,
+    //    or `raw-assets-config.json`.
     for protected in [
         ".knowledges/project-profile.md",
         ".knowledges/workspace-gates.json",
+        ".knowledges/raw-assets-config.json",
     ] {
         let tamper_err = rt
             .call_in_workspace_with_session(

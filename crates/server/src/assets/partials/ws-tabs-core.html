@@ -123,6 +123,12 @@
                 <span>Read Exclusions (one path/glob per line — applied to file.read, file.list, code.grep, &amp; symbol indexing)</span>
                 <textarea name="ignored_paths" rows="4" placeholder="node_modules&#10;dist&#10;build&#10;target&#10;.env*"></textarea>
               </label>
+              <label class="field">
+                <span>Extra Raw Asset Extensions (comma-separated, saved to <code>raw-assets-config.json</code> under <code>raws</code>, download-only)</span>
+                <input name="extra_raw_extensions" id="ws-extra-raw-extensions" type="text" placeholder="fbx, obj, wav, ttf" autocomplete="off" spellcheck="false">
+                <span class="muted xs">Built-in formats (including <code>.glb</code>) stay enabled with header validation. Executable, script, archive, and macro extensions remain hard-denied.</span>
+              </label>
+              <div id="ws-raw-assets-cfg-warn" class="modal-warn-box" hidden></div>
               <label class="check-field">
                 <input name="auto_start" type="checkbox">
                 <span>Auto-start the listener when MCP Studio runs</span>
@@ -356,10 +362,10 @@
                   <span class="ico" data-icon="upload"></span>
                   <div>
                     <strong class="sm">Drop a file here or pick one to upload</strong>
-                    <p id="ra-upload-file-info" class="muted xs">Allowed: PNG, JPG, WebP, GIF, SVG, HTML, MP4, WebM, MOV, PDF, DOCX, PPTX, XLSX, ODT, ODP, ODS, RTF, TXT, MD, CSV.</p>
+                    <p id="ra-upload-file-info" class="muted xs">Allowed: PNG, JPG, WebP, GIF, SVG, HTML, MP4, WebM, MOV, PDF, DOCX, PPTX, XLSX, ODT, ODP, ODS, RTF, TXT, MD, CSV, GLB.</p>
                   </div>
                 </div>
-                <input id="ra-file-input" type="file" class="ra-file-input" aria-label="Select asset file" accept=".png,.jpg,.jpeg,.webp,.gif,.svg,.html,.htm,.mp4,.webm,.mov,.pdf,.docx,.pptx,.xlsx,.odt,.odp,.ods,.rtf,.txt,.md,.csv">
+                <input id="ra-file-input" type="file" class="ra-file-input" aria-label="Select asset file" accept=".png,.jpg,.jpeg,.webp,.gif,.svg,.html,.htm,.mp4,.webm,.mov,.pdf,.docx,.pptx,.xlsx,.odt,.odp,.ods,.rtf,.txt,.md,.csv,.glb">
               </div>
 
               <div class="ra-upload-controls">

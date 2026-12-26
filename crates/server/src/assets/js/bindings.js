@@ -1049,6 +1049,12 @@ function bind() {
       ignored_paths: f.ignored_paths
         ? f.ignored_paths.value.split(/\r?\n|,/).map((s) => s.trim()).filter(Boolean)
         : undefined,
+      extra_raw_extensions: f.extra_raw_extensions
+        ? f.extra_raw_extensions.value
+            .split(/[\r\n,\s]+/)
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : undefined,
       auto_start: f.auto_start.checked,
     };
     if (f.knowledge_dir && !normKdir.startsWith(".")) {

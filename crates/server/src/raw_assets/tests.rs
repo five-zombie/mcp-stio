@@ -557,3 +557,137 @@ fn t42_1_zip_bombs_odf_mimetype_utf8_svg_rename_symlink_and_knl_exclusion() {
 
     mcp_studio_core::remove_temp_dir(&proj);
 }
+
+#[test]
+fn glb_and_extra_raw_extensions_validation_and_persistence() {
+    let proj = temp_project("glb-extra-exts");
+
+    // 1. Valid GLB v2 passes under `raws` and is download-only.
+    let mut valid_glb = Vec::new();
+    valid_glb.extend_from_slice(b"glTF");
+    valid_glb.extend_from_slice(&2u32.to_le_bytes());
+    valid_glb.extend_from_slice(&20u32.to_le_bytes());
+    valid_glb.extend_from_slice(&[0u8; 8]);
+    let glb_entry = ingest_asset_stream(
+        &proj,
+        ".knowledges",
+        AssetCategory::Raws,
+        "robot.glb",
+        AssetIngestOptions {
+            conflict_policy: ConflictPolicy::Reject,
+            expected_sha256: None,
+            quota_bytes: DEFAULT_WORKSPACE_QUOTA_BYTES,
+        },
+        std::io::Cursor::new(&valid_glb),
+    )
+    .unwrap();
+    assert_eq!(glb_entry.mime_type, "model/gltf-binary");
+    assert!(is_download_only_raw(AssetCategory::Raws, "robot.glb"));
+    assert!(!proj.join(".knowledges/project-profile.md").exists());
+
+    // Invalid GLB magic header and wrong version are rejected.
+    let bad_glb_err = ingest_asset_stream(
+        &proj,
+        ".knowledges",
+        AssetCategory::Raws,
+        "bad.glb",
+        AssetIngestOptions {
+            conflict_policy: ConflictPolicy::Reject,
+            expected_sha256: None,
+            quota_bytes: DEFAULT_WORKSPACE_QUOTA_BYTES,
+        },
+        std::io::Cursor::new(b"NOT_GLB_DATA_1234"),
+    )
+    .unwrap_err();
+    assert!(matches!(bad_glb_err, AssetError::InvalidAsset(_)));
+
+    let mut glb_v1 = Vec::new();
+    glb_v1.extend_from_slice(b"glTF");
+    glb_v1.extend_from_slice(&1u32.to_le_bytes());
+    glb_v1.extend_from_slice(&12u32.to_le_bytes());
+    let glb_v1_err = ingest_asset_stream(
+        &proj,
+        ".knowledges",
+        AssetCategory::Raws,
+        "v1.glb",
+        AssetIngestOptions {
+            conflict_policy: ConflictPolicy::Reject,
+            expected_sha256: None,
+            quota_bytes: DEFAULT_WORKSPACE_QUOTA_BYTES,
+        },
+        std::io::Cursor::new(&glb_v1),
+    )
+    .unwrap_err();
+    assert!(matches!(glb_v1_err, AssetError::InvalidAsset(_)));
+
+    // 2. Hard-denied and malformed custom extensions are rejected.
+    for bad in [
+        "exe",
+        ".sh",
+        "js",
+        "zip",
+        "docm",
+        "bad-ext",
+        "toolongextension",
+    ] {
+        assert!(
+            save_extra_raw_extensions(&proj, ".knowledges", &[bad.to_string()]).is_err(),
+            "expected '{bad}' to be rejected"
+        );
+    }
+
+    // 3. Operator-configured `.fbx` succeeds under `raws` as download-only `application/octet-stream`,
+    //    is listed, and is rejected in non-`raws` categories.
+    let saved = save_extra_raw_extensions(
+        &proj,
+        ".knowledges",
+        &[".FBX".to_string(), "fbx".to_string(), "glb".to_string()],
+    )
+    .unwrap();
+    assert_eq!(saved, vec!["fbx".to_string()]);
+    assert!(!proj.join(".knowledges/project-profile.md").exists());
+
+    let fbx_entry = ingest_asset_stream(
+        &proj,
+        ".knowledges",
+        AssetCategory::Raws,
+        "mesh.fbx",
+        AssetIngestOptions {
+            conflict_policy: ConflictPolicy::Reject,
+            expected_sha256: None,
+            quota_bytes: DEFAULT_WORKSPACE_QUOTA_BYTES,
+        },
+        std::io::Cursor::new(b"Kaydara FBX Binary"),
+    )
+    .unwrap();
+    assert_eq!(fbx_entry.mime_type, "application/octet-stream");
+    assert!(is_download_only_raw(AssetCategory::Raws, "mesh.fbx"));
+
+    let wrong_cat = ingest_asset_stream(
+        &proj,
+        ".knowledges",
+        AssetCategory::Images,
+        "mesh.fbx",
+        AssetIngestOptions {
+            conflict_policy: ConflictPolicy::Reject,
+            expected_sha256: None,
+            quota_bytes: DEFAULT_WORKSPACE_QUOTA_BYTES,
+        },
+        std::io::Cursor::new(b"Kaydara FBX Binary"),
+    )
+    .unwrap_err();
+    assert!(matches!(wrong_cat, AssetError::UnsupportedMediaType(_)));
+
+    let (listed, _) = list_assets(
+        &proj,
+        ".knowledges",
+        Some(AssetCategory::Raws),
+        None,
+        None,
+        DEFAULT_WORKSPACE_QUOTA_BYTES,
+    )
+    .unwrap();
+    assert_eq!(listed.len(), 2);
+
+    mcp_studio_core::remove_temp_dir(&proj);
+}

@@ -19,6 +19,7 @@ pub use git_helper::{
     has_raw_assets_git_rule,
 };
 
+pub(crate) use ops::list_assets_with_extra;
 pub use ops::{
     cleanup_orphan_temp_files, delete_asset, get_asset_entry, ingest_asset_stream, list_assets,
     rename_asset,
@@ -26,7 +27,10 @@ pub use ops::{
 pub use paths::{
     ensure_raw_assets_dirs, is_tmp_upload_name, resolve_asset_path, sanitize_filename,
 };
-pub use specs::{detect_extractors, is_download_only_raw, security_headers_for};
+pub use specs::{
+    default_allowed_extensions, detect_extractors, is_download_only_raw, load_extra_raw_extensions,
+    normalize_extra_extensions, save_extra_raw_extensions, security_headers_for,
+};
 pub(crate) use specs::{detect_extractors_with_path, find_executable_on_path};
 
 pub const RAW_ASSETS_DIR: &str = "raw-assets";

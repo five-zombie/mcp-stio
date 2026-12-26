@@ -2455,7 +2455,11 @@ async fn t_43_7_workspace_srp_gate_mode_csrf_audit_and_config_sync() {
                 .header("x-csrf-token", &csrf)
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
-                    json!({ "gates": { "srp_gate": "strict" } }).to_string(),
+                    json!({
+                        "gates": { "srp_gate": "strict" },
+                        "extra_raw_extensions": [".FBX", "wav"]
+                    })
+                    .to_string(),
                 ))
                 .unwrap(),
         )
@@ -2465,11 +2469,36 @@ async fn t_43_7_workspace_srp_gate_mode_csrf_audit_and_config_sync() {
     let patched_j = read_json(patched).await;
     assert_eq!(patched_j["data"]["srp_gate_mode"], "strict");
     assert_eq!(patched_j["data"]["gates"]["srp_gate"], "strict");
+    assert_eq!(
+        patched_j["data"]["extra_raw_extensions"],
+        json!(["fbx", "wav"])
+    );
     assert!(proj.join(".knowledges/workspace-gates.json").is_file());
+    assert!(proj.join(".knowledges/raw-assets-config.json").is_file());
     assert!(
         !proj.join(".knowledges/project-profile.md").exists(),
-        "updating workspace gates must never auto-create project-profile.md"
+        "updating workspace gates or raw asset extensions must never auto-create project-profile.md"
     );
+
+    // Denied extension in PATCH returns 422 without overwriting valid config.
+    let bad_ext = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/workspaces/{ws_id}"))
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "extra_raw_extensions": ["exe"] }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_ext.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
     {
         let conn = mcp_studio_core::lock(&state.runtime.db);

@@ -34,7 +34,8 @@ pub fn get_asset_entry(
         .and_then(|n| n.to_str())
         .ok_or_else(|| AssetError::InvalidParams("invalid asset filename".to_string()))?
         .to_string();
-    let spec = lookup_spec(category, &filename)?;
+    let extra_raw_exts = super::load_extra_raw_extensions(project_dir, knowledge_dir)?;
+    let spec = lookup_spec(category, &filename, &extra_raw_exts)?;
     let meta = fs::symlink_metadata(&canon_file)
         .map_err(|e| AssetError::Io(format!("stat failed: {e}")))?;
     let (sha256, size_bytes) = sha256_file_hex(&canon_file)?;
@@ -67,10 +68,11 @@ pub fn rename_asset(
         .and_then(|n| n.to_str())
         .ok_or_else(|| AssetError::InvalidParams("invalid source filename".to_string()))?
         .to_string();
-    let old_spec = lookup_spec(category, &old_filename)?;
+    let extra_raw_exts = super::load_extra_raw_extensions(project_dir, knowledge_dir)?;
+    let old_spec = lookup_spec(category, &old_filename, &extra_raw_exts)?;
 
     let new_filename = sanitize_filename(raw_new_filename)?;
-    let new_spec = lookup_spec(category, &new_filename)?;
+    let new_spec = lookup_spec(category, &new_filename, &extra_raw_exts)?;
     if old_spec.ext != new_spec.ext {
         return Err(AssetError::InvalidParams(format!(
             "cannot change asset extension from '.{}' to '.{}' on rename",
@@ -224,6 +226,27 @@ pub fn list_assets(
     limit: Option<usize>,
     quota_bytes: u64,
 ) -> Result<(Vec<AssetEntry>, AssetQuotaSummary), AssetError> {
+    let extra_raw_exts = super::load_extra_raw_extensions(project_dir, knowledge_dir)?;
+    list_assets_with_extra(
+        project_dir,
+        knowledge_dir,
+        category_filter,
+        query,
+        limit,
+        quota_bytes,
+        &extra_raw_exts,
+    )
+}
+
+pub(crate) fn list_assets_with_extra(
+    project_dir: &Path,
+    knowledge_dir: &str,
+    category_filter: Option<AssetCategory>,
+    query: Option<&str>,
+    limit: Option<usize>,
+    quota_bytes: u64,
+    extra_raw_exts: &[String],
+) -> Result<(Vec<AssetEntry>, AssetQuotaSummary), AssetError> {
     let kdir = effective_knowledge_dir(knowledge_dir);
     let needle = query
         .map(str::trim)
@@ -256,7 +279,7 @@ pub fn list_assets(
                 if meta.file_type().is_symlink() || !meta.is_file() {
                     continue;
                 }
-                let Ok(spec) = lookup_spec(cat, filename) else {
+                let Ok(spec) = lookup_spec(cat, filename, extra_raw_exts) else {
                     continue;
                 };
                 let size_bytes = meta.len();
@@ -432,8 +455,9 @@ pub fn ingest_asset_stream<R: Read>(
 ) -> Result<AssetEntry, AssetError> {
     let kdir = effective_knowledge_dir(knowledge_dir);
     let filename = sanitize_filename(raw_filename)?;
-    let spec = lookup_spec(category, &filename)?;
-    let cat_max_bytes = category.max_bytes_for_ext(spec.ext);
+    let extra_raw_exts = super::load_extra_raw_extensions(project_dir, knowledge_dir)?;
+    let spec = lookup_spec(category, &filename, &extra_raw_exts)?;
+    let cat_max_bytes = category.max_bytes_for_ext(&spec.ext);
 
     let assets_root = ensure_raw_assets_dirs(project_dir, knowledge_dir)?;
     let cat_dir = assets_root.join(category.as_str());
@@ -625,7 +649,8 @@ pub fn delete_asset(
         .and_then(|n| n.to_str())
         .ok_or_else(|| AssetError::InvalidParams("invalid asset filename".to_string()))?
         .to_string();
-    let spec = lookup_spec(category, &filename)?;
+    let extra_raw_exts = super::load_extra_raw_extensions(project_dir, knowledge_dir)?;
+    let spec = lookup_spec(category, &filename, &extra_raw_exts)?;
     let (sha256, size_bytes) = sha256_file_hex(&canon_file)?;
     let updated_at_ms = file_updated_at_ms(&canon_file)?;
 

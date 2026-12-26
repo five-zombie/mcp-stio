@@ -386,6 +386,7 @@ pub struct PatchWorkspaceBody {
     pub maintenance: Option<bool>,
     pub symbol_source: Option<String>,
     pub ignored_paths: Option<Vec<String>>,
+    pub extra_raw_extensions: Option<Vec<String>>,
     pub require_plan_approval: Option<bool>,
     pub knowledge_dir: Option<String>,
     pub tool_list_mode: Option<String>,
@@ -560,6 +561,74 @@ pub async fn workspaces_patch(
                         &[crate::logging::field("error", &e.to_string())],
                     );
                 }
+            }
+        }
+    }
+
+    if let Some(raw_exts) = body.extra_raw_extensions.as_deref() {
+        let trimmed_dir = ws.project_dir.trim();
+        if trimmed_dir.is_empty() {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_project_dir",
+                "workspace project_dir must be configured before changing raw asset extensions",
+            ));
+        }
+        let dir = std::path::Path::new(trimmed_dir);
+        let prev_result = crate::raw_assets::load_extra_raw_extensions(dir, &ws.knowledge_dir);
+        let prev_audit = match &prev_result {
+            Ok(v) => json!(v),
+            Err(e) => {
+                state.control.logger.warn(
+                    "existing raw-assets-config.json could not be parsed before update",
+                    &[
+                        crate::logging::field("workspace_id", &ws.id),
+                        crate::logging::field("error", &e.to_string()),
+                    ],
+                );
+                json!({ "load_error": e.to_string() })
+            }
+        };
+        let next = crate::raw_assets::save_extra_raw_extensions(dir, &ws.knowledge_dir, raw_exts)
+            .map_err(|e| {
+            ApiError::owned(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_raw_asset_extensions",
+                e.to_string(),
+            )
+        })?;
+        let changed = match &prev_result {
+            Ok(prev) => prev != &next,
+            Err(_) => true,
+        };
+        if changed {
+            let conn = mcp_studio_core::lock(&state.runtime.db);
+            let meta = json!({
+                "actor_user_id": auth.user_id,
+                "before": prev_audit,
+                "after": next,
+            })
+            .to_string();
+            if let Err(e) = mcp_studio_storage::tickets::audit(
+                conn.conn(),
+                "user",
+                Some(&uid),
+                "workspace.raw_assets_config_updated",
+                Some(&ws.id),
+                Some("workspace"),
+                Some(&ws.id),
+                &meta,
+                now,
+            ) {
+                state
+                    .runtime
+                    .metrics
+                    .persist_errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                state.control.logger.warn(
+                    "failed to write workspace.raw_assets_config_updated audit row",
+                    &[crate::logging::field("error", &e.to_string())],
+                );
             }
         }
     }

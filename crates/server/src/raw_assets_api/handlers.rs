@@ -172,16 +172,20 @@ pub async fn raw_assets_list(
     let q = query.q;
     let limit = query.limit;
     let listed = tokio::task::spawn_blocking(move || {
-        let res = raw_assets::list_assets(
-            &project_dir,
-            &knowledge_dir,
-            category_filter,
-            q.as_deref(),
-            limit,
-            DEFAULT_WORKSPACE_QUOTA_BYTES,
-        );
+        let extra_exts = raw_assets::load_extra_raw_extensions(&project_dir, &knowledge_dir);
+        let res = extra_exts.as_ref().map_err(|_| ()).map(|exts| {
+            raw_assets::list_assets_with_extra(
+                &project_dir,
+                &knowledge_dir,
+                category_filter,
+                q.as_deref(),
+                limit,
+                DEFAULT_WORKSPACE_QUOTA_BYTES,
+                exts,
+            )
+        });
         let extractors = raw_assets::detect_extractors();
-        (res, extractors)
+        (res, extractors, extra_exts)
     })
     .await
     .map_err(|e| {
@@ -196,7 +200,18 @@ pub async fn raw_assets_list(
         )
     })?;
 
-    let (entries, quota) = listed.0.map_err(|e| map_asset_err(&state, e))?;
+    let extra_raw_extensions = listed.2.map_err(|e| map_asset_err(&state, e))?;
+    let (entries, quota) = match listed.0 {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => return Err(map_asset_err(&state, e)),
+        Err(()) => {
+            return Err(ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "asset listing failed",
+            ));
+        }
+    };
     let items: Vec<serde_json::Value> = entries.iter().map(asset_json).collect();
 
     Ok(Json(json!({
@@ -207,6 +222,8 @@ pub async fn raw_assets_list(
             "quota_bytes": quota.quota_bytes,
             "remaining_bytes": quota.remaining_bytes,
             "limits_by_category": raw_assets::limits_by_category_json(),
+            "default_extensions": raw_assets::default_allowed_extensions(),
+            "extra_raw_extensions": extra_raw_extensions,
             "extractors": listed.1,
             "git_warning": quota.git_warning,
         }

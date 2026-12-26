@@ -14,6 +14,7 @@ use crate::srp::{SrpGateConfig, SrpGateMode};
 pub const DEFAULT_AUDIT_SKILLS_REPO: &str = "https://github.com/rachmanzz/skills";
 pub const PROJECT_PROFILE_REL_PATH: &str = "project-profile.md";
 pub const WORKSPACE_GATES_REL_PATH: &str = "workspace-gates.json";
+pub const RAW_ASSETS_CONFIG_REL_PATH: &str = "raw-assets-config.json";
 
 /// Security and integrity invariants that are permanently hard-locked and can never be disabled
 /// via `workspace.gates` or any MCP tool (`T-44.8`).

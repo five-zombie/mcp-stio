@@ -436,7 +436,7 @@ fn load_json_object_or_default(
     Ok(parsed)
 }
 
-fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = target
         .parent()
         .ok_or_else(|| "target path has no parent directory".to_string())?;
@@ -653,7 +653,7 @@ pub fn is_brownfield_project_in(project_dir: &Path, knowledge_dir: &str) -> bool
     false
 }
 
-fn read_optional_knowledge_file(
+pub(crate) fn read_optional_knowledge_file(
     project_dir: &Path,
     knowledge_dir: &str,
     filename: &str,

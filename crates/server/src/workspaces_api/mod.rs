@@ -261,6 +261,17 @@ pub(super) fn workspace_detail_json(
             ) => (true, false, Value::String(msg)),
         };
     let (ws_gates, srp_gate_warning) = read_workspace_gates(&ws.project_dir, &ws.knowledge_dir);
+    let (extra_raw_extensions, raw_assets_config_warning) = if ws.project_dir.trim().is_empty() {
+        (Vec::new(), None)
+    } else {
+        match crate::raw_assets::load_extra_raw_extensions(
+            std::path::Path::new(ws.project_dir.trim()),
+            &ws.knowledge_dir,
+        ) {
+            Ok(v) => (v, None),
+            Err(e) => (Vec::new(), Some(e.to_string())),
+        }
+    };
     let disabled_primary_gates = ws_gates.disabled_primary_gates();
     let status = rt.map(|r| r.status.as_str()).unwrap_or("stopped");
     let actual_port = rt.and_then(|r| r.actual_port);
@@ -304,6 +315,8 @@ pub(super) fn workspace_detail_json(
         "ignored_paths": ignored,
         "ignored_paths_corrupt": ignored_paths_corrupt,
         "ignored_paths_warning": ignored_paths_warning,
+        "extra_raw_extensions": extra_raw_extensions,
+        "raw_assets_config_warning": raw_assets_config_warning,
         "runtime": runtime_json(rt),
         "created_at": ws.created_at,
         "updated_at": ws.updated_at,

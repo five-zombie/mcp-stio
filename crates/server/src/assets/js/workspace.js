@@ -747,6 +747,17 @@ function fillGeneralForm(d) {
   if (f.ignored_paths) {
     f.ignored_paths.value = Array.isArray(d.ignored_paths) ? d.ignored_paths.join("\n") : "";
   }
+  if (f.extra_raw_extensions) {
+    f.extra_raw_extensions.value = Array.isArray(d.extra_raw_extensions)
+      ? d.extra_raw_extensions.join(", ")
+      : "";
+  }
+  const raCfgWarn = $("ws-raw-assets-cfg-warn");
+  if (raCfgWarn) {
+    const warn = typeof d.raw_assets_config_warning === "string" ? d.raw_assets_config_warning : "";
+    raCfgWarn.hidden = !warn;
+    raCfgWarn.textContent = warn ? `Raw assets config warning: ${warn}` : "";
+  }
   f.auto_start.checked = Boolean(d.auto_start);
 }
 

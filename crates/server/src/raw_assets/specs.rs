@@ -59,12 +59,12 @@ pub fn is_download_only_raw(category: AssetCategory, filename: &str) -> bool {
     if category != AssetCategory::Raws {
         return false;
     }
-    matches!(
+    !matches!(
         filename
             .rsplit_once('.')
             .map(|(_, e)| e.to_ascii_lowercase())
             .as_deref(),
-        Some("docx" | "pptx" | "xlsx" | "odt" | "odp" | "ods" | "rtf")
+        Some("pdf" | "txt" | "md" | "csv")
     )
 }
 
@@ -104,6 +104,13 @@ pub(super) struct AllowedSpec {
     pub(super) kind: SpecKind,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ResolvedSpec {
+    pub(super) ext: String,
+    pub(super) mime: &'static str,
+    pub(super) kind: SpecKind,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SpecKind {
     Png,
@@ -124,6 +131,8 @@ pub(super) enum SpecKind {
     OdfOds,
     Rtf,
     Utf8Text,
+    Glb,
+    Custom,
 }
 
 const ALLOWED_SPECS: &[AllowedSpec] = &[
@@ -237,7 +246,120 @@ const ALLOWED_SPECS: &[AllowedSpec] = &[
         mime: "text/csv; charset=utf-8",
         kind: SpecKind::Utf8Text,
     },
+    AllowedSpec {
+        ext: "glb",
+        mime: "model/gltf-binary",
+        kind: SpecKind::Glb,
+    },
 ];
+
+pub const MAX_EXTRA_RAW_EXTENSIONS: usize = 64;
+pub const MAX_RAW_EXT_LEN: usize = 12;
+
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAssetsConfigFile {
+    #[serde(default)]
+    extra_raw_extensions: Vec<String>,
+}
+
+pub fn default_allowed_extensions() -> Vec<&'static str> {
+    ALLOWED_SPECS.iter().map(|s| s.ext).collect()
+}
+
+/// Normalize and validate operator-configured custom extensions for `raws`.
+///
+/// Rejects invalid syntax, extensions exceeding [`MAX_RAW_EXT_LEN`], lists exceeding
+/// [`MAX_EXTRA_RAW_EXTENSIONS`], and any extension listed in `EXPLICIT_DENIED_EXTS`.
+/// Built-in extensions are omitted from the returned sorted, deduplicated list.
+pub fn normalize_extra_extensions(raw: &[String]) -> Result<Vec<String>, AssetError> {
+    let mut out = Vec::new();
+    for item in raw {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let ext = trimmed
+            .strip_prefix('.')
+            .unwrap_or(trimmed)
+            .to_ascii_lowercase();
+        if ext.is_empty()
+            || ext.len() > MAX_RAW_EXT_LEN
+            || !ext.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            return Err(AssetError::InvalidParams(format!(
+                "invalid custom raw asset extension '{trimmed}': use 1..={MAX_RAW_EXT_LEN} ASCII letters/digits"
+            )));
+        }
+        if EXPLICIT_DENIED_EXTS.contains(&ext.as_str()) {
+            return Err(AssetError::InvalidParams(format!(
+                "extension '.{ext}' is explicitly denied and cannot be enabled for raw-assets"
+            )));
+        }
+        if ALLOWED_SPECS.iter().any(|s| s.ext == ext) {
+            continue;
+        }
+        out.push(ext);
+    }
+    out.sort();
+    out.dedup();
+    if out.len() > MAX_EXTRA_RAW_EXTENSIONS {
+        return Err(AssetError::InvalidParams(format!(
+            "too many custom raw asset extensions (max {MAX_EXTRA_RAW_EXTENSIONS})"
+        )));
+    }
+    Ok(out)
+}
+
+/// Read `<knowledge_dir>/raw-assets-config.json` if present.
+/// Never creates `<knowledge_dir>/` or `project-profile.md`.
+pub fn load_extra_raw_extensions(
+    project_dir: &Path,
+    knowledge_dir: &str,
+) -> Result<Vec<String>, AssetError> {
+    let Some(raw) = crate::knowledges::read_optional_knowledge_file(
+        project_dir,
+        knowledge_dir,
+        mcp_studio_core::profile::RAW_ASSETS_CONFIG_REL_PATH,
+    )
+    .map_err(AssetError::Boundary)?
+    else {
+        return Ok(Vec::new());
+    };
+    let kdir = crate::knowledges::effective_knowledge_dir(knowledge_dir);
+    let rel = format!(
+        "{kdir}/{}",
+        mcp_studio_core::profile::RAW_ASSETS_CONFIG_REL_PATH
+    );
+    let cfg: RawAssetsConfigFile = serde_json::from_str(&raw)
+        .map_err(|e| AssetError::InvalidParams(format!("invalid {rel}: {e}")))?;
+    normalize_extra_extensions(&cfg.extra_raw_extensions)
+}
+
+/// Validate and persist custom raw asset extensions atomically to
+/// `<knowledge_dir>/raw-assets-config.json`.
+pub fn save_extra_raw_extensions(
+    project_dir: &Path,
+    knowledge_dir: &str,
+    raw: &[String],
+) -> Result<Vec<String>, AssetError> {
+    let normalized = normalize_extra_extensions(raw)?;
+    let kdir = crate::knowledges::effective_knowledge_dir(knowledge_dir);
+    let rel = format!(
+        "{kdir}/{}",
+        mcp_studio_core::profile::RAW_ASSETS_CONFIG_REL_PATH
+    );
+    let (_, abs) = crate::knowledges::resolve_knowledge_path_in(project_dir, &kdir, &rel, false)
+        .map_err(AssetError::Boundary)?;
+    let payload = RawAssetsConfigFile {
+        extra_raw_extensions: normalized.clone(),
+    };
+    let pretty = serde_json::to_string_pretty(&payload)
+        .map_err(|e| AssetError::Io(format!("failed to serialize {rel}: {e}")))?;
+    crate::knowledges::atomic_write(&abs, format!("{pretty}\n").as_bytes())
+        .map_err(AssetError::Io)?;
+    Ok(normalized)
+}
 
 const EXPLICIT_DENIED_EXTS: &[&str] = &[
     "exe", "msi", "elf", "dll", "so", "dylib", "bin", "wasm", "app", "apk", "dmg", "deb", "rpm",
@@ -248,7 +370,8 @@ const EXPLICIT_DENIED_EXTS: &[&str] = &[
 pub(super) fn lookup_spec(
     category: AssetCategory,
     filename: &str,
-) -> Result<AllowedSpec, AssetError> {
+    extra_raw_exts: &[String],
+) -> Result<ResolvedSpec, AssetError> {
     let ext = filename
         .rsplit_once('.')
         .map(|(_, e)| e.to_ascii_lowercase())
@@ -263,44 +386,60 @@ pub(super) fn lookup_spec(
         )));
     }
 
-    let spec = ALLOWED_SPECS
-        .iter()
-        .copied()
-        .find(|s| s.ext == ext)
-        .ok_or_else(|| {
-            AssetError::UnsupportedMediaType(format!("unsupported asset extension '.{ext}'"))
-        })?;
+    if let Some(spec) = ALLOWED_SPECS.iter().copied().find(|s| s.ext == ext) {
+        let matches_category = match category {
+            AssetCategory::Images => matches!(
+                spec.kind,
+                SpecKind::Png | SpecKind::Jpeg | SpecKind::Webp | SpecKind::Gif
+            ),
+            AssetCategory::Svgs => spec.kind == SpecKind::Svg,
+            AssetCategory::Html => spec.kind == SpecKind::Html,
+            AssetCategory::Videos => {
+                matches!(spec.kind, SpecKind::Mp4 | SpecKind::Webm | SpecKind::Mov)
+            }
+            AssetCategory::Raws => matches!(
+                spec.kind,
+                SpecKind::Pdf
+                    | SpecKind::OoxmlDocx
+                    | SpecKind::OoxmlPptx
+                    | SpecKind::OoxmlXlsx
+                    | SpecKind::OdfOdt
+                    | SpecKind::OdfOdp
+                    | SpecKind::OdfOds
+                    | SpecKind::Rtf
+                    | SpecKind::Utf8Text
+                    | SpecKind::Glb
+            ),
+        };
 
-    let matches_category = match category {
-        AssetCategory::Images => matches!(
-            spec.kind,
-            SpecKind::Png | SpecKind::Jpeg | SpecKind::Webp | SpecKind::Gif
-        ),
-        AssetCategory::Svgs => spec.kind == SpecKind::Svg,
-        AssetCategory::Html => spec.kind == SpecKind::Html,
-        AssetCategory::Videos => {
-            matches!(spec.kind, SpecKind::Mp4 | SpecKind::Webm | SpecKind::Mov)
+        if !matches_category {
+            return Err(AssetError::UnsupportedMediaType(format!(
+                "extension '.{ext}' does not belong in category '{}'",
+                category.as_str()
+            )));
         }
-        AssetCategory::Raws => matches!(
-            spec.kind,
-            SpecKind::Pdf
-                | SpecKind::OoxmlDocx
-                | SpecKind::OoxmlPptx
-                | SpecKind::OoxmlXlsx
-                | SpecKind::OdfOdt
-                | SpecKind::OdfOdp
-                | SpecKind::OdfOds
-                | SpecKind::Rtf
-                | SpecKind::Utf8Text
-        ),
-    };
 
-    if !matches_category {
-        return Err(AssetError::UnsupportedMediaType(format!(
-            "extension '.{ext}' does not belong in category '{}'",
-            category.as_str()
-        )));
+        return Ok(ResolvedSpec {
+            ext: spec.ext.to_string(),
+            mime: spec.mime,
+            kind: spec.kind,
+        });
     }
 
-    Ok(spec)
+    if extra_raw_exts.iter().any(|e| e == &ext) {
+        if category != AssetCategory::Raws {
+            return Err(AssetError::UnsupportedMediaType(format!(
+                "custom extension '.{ext}' must be uploaded to category 'raws'"
+            )));
+        }
+        return Ok(ResolvedSpec {
+            ext,
+            mime: "application/octet-stream",
+            kind: SpecKind::Custom,
+        });
+    }
+
+    Err(AssetError::UnsupportedMediaType(format!(
+        "unsupported asset extension '.{ext}'"
+    )))
 }
