@@ -393,10 +393,11 @@ fn srp_finding_json(f: &SrpFinding) -> Value {
     })
 }
 
-/// Resolve the effective SRP gate configuration from `<knowledge_dir>/project-profile.md`.
+/// Resolve the effective SRP gate configuration from `<knowledge_dir>/project-profile.md`,
+/// with `mode` overridden by `<knowledge_dir>/workspace-gates.json` when present.
 ///
-/// Missing profile files fall back to [`SrpGateConfig::default()`] (`balanced`), while
-/// unreadable, malformed, or invalid profiles fail closed with `profile_error`.
+/// Missing profile/gate files fall back to [`SrpGateConfig::default()`] (`balanced`), while
+/// unreadable, malformed, or invalid files fail closed with `profile_error`.
 pub(super) fn load_effective_srp_config(
     proj_dir: Option<&std::path::Path>,
     knowledge_dir: &str,
@@ -404,20 +405,34 @@ pub(super) fn load_effective_srp_config(
     let Some(dir) = proj_dir else {
         return Ok(SrpGateConfig::default());
     };
-    match crate::knowledges::read_project_profile_in(dir, knowledge_dir) {
-        Ok(Some(profile)) => Ok(profile.effective_srp_config()),
-        Ok(None) => Ok(SrpGateConfig::default()),
-        Err(e) => Err(ToolFailure::new(
-            "profile_error",
-            format!("failed to read project profile: {e}"),
-        )),
+    let mut cfg = match crate::knowledges::read_project_profile_in(dir, knowledge_dir) {
+        Ok(Some(profile)) => profile.effective_srp_config(),
+        Ok(None) => SrpGateConfig::default(),
+        Err(e) => {
+            return Err(ToolFailure::new(
+                "profile_error",
+                format!("failed to read project profile: {e}"),
+            ));
+        }
+    };
+    if let Some(gates) =
+        crate::knowledges::read_workspace_gates_in(dir, knowledge_dir).map_err(|e| {
+            ToolFailure::new(
+                "profile_error",
+                format!("failed to read workspace gates: {e}"),
+            )
+        })?
+    {
+        cfg.mode = gates.srp_gate;
     }
+    Ok(cfg)
 }
 
-/// Resolve the unified workspace quality gates from `<knowledge_dir>/project-profile.md` (`T-44.8`).
+/// Resolve the unified workspace quality gates from `<knowledge_dir>/workspace-gates.json`
+/// (with read-only fallback to `<knowledge_dir>/project-profile.md` for legacy workspaces).
 ///
-/// Missing profile files fall back to [`mcp_studio_core::profile::WorkspaceGates::default()`]
-/// (all quality gates ON, `auto_git_commit` OFF); corrupt profiles fail closed with `profile_error`.
+/// Missing files fall back to [`mcp_studio_core::profile::WorkspaceGates::default()`]
+/// (all quality gates ON, `auto_git_commit` OFF); corrupt files fail closed with `profile_error`.
 pub(super) fn load_effective_workspace_gates(
     proj_dir: Option<&std::path::Path>,
     knowledge_dir: &str,
@@ -425,14 +440,12 @@ pub(super) fn load_effective_workspace_gates(
     let Some(dir) = proj_dir else {
         return Ok(mcp_studio_core::profile::WorkspaceGates::default());
     };
-    match crate::knowledges::read_project_profile_in(dir, knowledge_dir) {
-        Ok(Some(profile)) => Ok(profile.effective_gates()),
-        Ok(None) => Ok(mcp_studio_core::profile::WorkspaceGates::default()),
-        Err(e) => Err(ToolFailure::new(
+    crate::knowledges::read_effective_workspace_gates_in(dir, knowledge_dir).map_err(|e| {
+        ToolFailure::new(
             "profile_error",
-            format!("failed to read project profile: {e}"),
-        )),
-    }
+            format!("failed to read workspace gates: {e}"),
+        )
+    })
 }
 
 /// Enforce `srp_grab_bag_file` on `op: "create"` targets in `balanced`/`strict` modes

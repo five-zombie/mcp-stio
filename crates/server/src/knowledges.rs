@@ -653,6 +653,81 @@ pub fn is_brownfield_project_in(project_dir: &Path, knowledge_dir: &str) -> bool
     false
 }
 
+/// Read and parse `<knowledge_dir>/workspace-gates.json` if present.
+///
+/// Never creates `<knowledge_dir>/` or `project-profile.md`; missing files return `Ok(None)`.
+pub fn read_workspace_gates_in(
+    project_dir: &Path,
+    knowledge_dir: &str,
+) -> Result<Option<mcp_studio_core::profile::WorkspaceGates>, String> {
+    let kdir = effective_knowledge_dir(knowledge_dir);
+    let rel = format!(
+        "{kdir}/{}",
+        mcp_studio_core::profile::WORKSPACE_GATES_REL_PATH
+    );
+    let canon_project =
+        fs::canonicalize(project_dir).map_err(|e| format!("project_dir is not accessible: {e}"))?;
+    let knl_dir = canon_project.join(&kdir);
+    match fs::symlink_metadata(&knl_dir) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("failed to inspect {kdir}/ directory: {e}")),
+    }
+    let canon_knl =
+        fs::canonicalize(&knl_dir).map_err(|e| format!("failed to canonicalize {kdir}/: {e}"))?;
+    if !canon_knl.starts_with(&canon_project) || !canon_knl.is_dir() {
+        return Err(format!("{kdir}/ escapes project_dir boundary"));
+    }
+    let candidate = canon_knl.join(mcp_studio_core::profile::WORKSPACE_GATES_REL_PATH);
+    match fs::symlink_metadata(&candidate) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("failed to inspect {rel}: {e}")),
+    }
+    let (_, abs) = resolve_knowledge_path_in(project_dir, &kdir, &rel, true)?;
+    let raw = fs::read_to_string(&abs).map_err(|e| format!("failed to read {rel}: {e}"))?;
+    let gates: mcp_studio_core::profile::WorkspaceGates =
+        serde_json::from_str(&raw).map_err(|e| format!("invalid {rel}: {e}"))?;
+    Ok(Some(gates))
+}
+
+/// Resolve the effective [`mcp_studio_core::profile::WorkspaceGates`] for a workspace.
+///
+/// Prefers `<knowledge_dir>/workspace-gates.json`, falls back read-only to gate fields in an
+/// existing `<knowledge_dir>/project-profile.md` for backward compatibility, and otherwise
+/// returns [`mcp_studio_core::profile::WorkspaceGates::default()`].
+pub fn read_effective_workspace_gates_in(
+    project_dir: &Path,
+    knowledge_dir: &str,
+) -> Result<mcp_studio_core::profile::WorkspaceGates, String> {
+    if let Some(gates) = read_workspace_gates_in(project_dir, knowledge_dir)? {
+        return Ok(gates);
+    }
+    if let Some(profile) = read_project_profile_in(project_dir, knowledge_dir)? {
+        return Ok(profile.effective_gates());
+    }
+    Ok(mcp_studio_core::profile::WorkspaceGates::default())
+}
+
+/// Persist operator-managed [`mcp_studio_core::profile::WorkspaceGates`] atomically to
+/// `<knowledge_dir>/workspace-gates.json` without creating or modifying `project-profile.md`.
+pub fn write_workspace_gates_in(
+    project_dir: &Path,
+    knowledge_dir: &str,
+    gates: &mcp_studio_core::profile::WorkspaceGates,
+) -> Result<String, String> {
+    let kdir = effective_knowledge_dir(knowledge_dir);
+    let rel = format!(
+        "{kdir}/{}",
+        mcp_studio_core::profile::WORKSPACE_GATES_REL_PATH
+    );
+    let (norm, abs) = resolve_knowledge_path_in(project_dir, &kdir, &rel, false)?;
+    let pretty = serde_json::to_string_pretty(gates)
+        .map_err(|e| format!("failed to serialize {rel}: {e}"))?;
+    atomic_write(&abs, format!("{pretty}\n").as_bytes())?;
+    Ok(norm)
+}
+
 /// Read and parse `<knowledge_dir>/project-profile.md` (Tier 0) if present.
 pub fn read_project_profile_in(
     project_dir: &Path,

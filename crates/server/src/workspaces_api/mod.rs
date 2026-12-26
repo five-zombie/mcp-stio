@@ -160,9 +160,9 @@ pub(super) fn runtime_json(rt: Option<&WorkspaceRuntime>) -> Value {
     }
 }
 
-/// Read the unified workspace quality gates from `<knowledge_dir>/project-profile.md`
-/// in a single read (`T-43.7`, `T-44.7`, `T-44.8`, zero DB migration).
-/// Returns defaults with `Some(warning)` on corrupt profiles so Settings remain inspectable.
+/// Read the unified workspace quality gates from `<knowledge_dir>/workspace-gates.json`
+/// (with read-only fallback to `<knowledge_dir>/project-profile.md` for legacy workspaces).
+/// Returns defaults with `Some(warning)` on corrupt files so Settings remain inspectable.
 pub fn read_workspace_gates(
     project_dir: &str,
     knowledge_dir: &str,
@@ -171,16 +171,17 @@ pub fn read_workspace_gates(
     if trimmed.is_empty() {
         return (mcp_studio_core::profile::WorkspaceGates::default(), None);
     }
-    match crate::knowledges::read_project_profile_in(std::path::Path::new(trimmed), knowledge_dir) {
-        Ok(Some(profile)) => (profile.effective_gates(), None),
-        Ok(None) => (mcp_studio_core::profile::WorkspaceGates::default(), None),
+    match crate::knowledges::read_effective_workspace_gates_in(
+        std::path::Path::new(trimmed),
+        knowledge_dir,
+    ) {
+        Ok(gates) => (gates, None),
         Err(e) => (mcp_studio_core::profile::WorkspaceGates::default(), Some(e)),
     }
 }
 
-/// Read the effective workspace `srp_gate_mode` from `<knowledge_dir>/project-profile.md`
-/// (`T-43.7`, zero DB migration). Returns `(Balanced, Some(warning))` on corrupt profiles so
-/// Settings and metrics remain inspectable.
+/// Read the effective workspace `srp_gate_mode` (`T-43.7`, zero DB migration).
+/// Returns `(Balanced, Some(warning))` on corrupt gate/profile files so Settings remain inspectable.
 pub fn read_workspace_srp_gate_mode(
     project_dir: &str,
     knowledge_dir: &str,
@@ -189,14 +190,14 @@ pub fn read_workspace_srp_gate_mode(
     (gates.srp_gate, warn)
 }
 
-/// Persist validated [`mcp_studio_core::profile::WorkspaceGates`] updates to
-/// `<knowledge_dir>/project-profile.md` atomically in one read-modify-write, returning
-/// `(prev_gates, next_gates)` for `workspace.gates_updated` auditing (`T-43.7`, `T-44.7`, `T-44.8`).
+/// Persist validated [`mcp_studio_core::profile::WorkspaceGates`] updates atomically to
+/// `<knowledge_dir>/workspace-gates.json` without creating or modifying `project-profile.md`,
+/// returning `(prev_gates, next_gates)` for `workspace.gates_updated` auditing.
 pub(super) fn persist_workspace_gates(
     project_dir: &str,
     knowledge_dir: &str,
     apply_fn: impl FnOnce(&mut mcp_studio_core::profile::WorkspaceGates),
-    now: i64,
+    _now: i64,
 ) -> Result<
     (
         mcp_studio_core::profile::WorkspaceGates,
@@ -213,14 +214,11 @@ pub(super) fn persist_workspace_gates(
         ));
     }
     let dir = std::path::Path::new(trimmed);
-    let mut profile = crate::knowledges::read_project_profile_in(dir, knowledge_dir)
-        .map_err(|e| ApiError::owned(StatusCode::UNPROCESSABLE_ENTITY, "invalid_profile", e))?
-        .unwrap_or_default();
-    let prev = profile.effective_gates();
+    let prev = crate::knowledges::read_effective_workspace_gates_in(dir, knowledge_dir)
+        .map_err(|e| ApiError::owned(StatusCode::UNPROCESSABLE_ENTITY, "invalid_profile", e))?;
     let mut next = prev;
     apply_fn(&mut next);
-    profile.apply_gates(next);
-    crate::knowledges::write_project_profile_in(dir, knowledge_dir, &profile, now)
+    crate::knowledges::write_workspace_gates_in(dir, knowledge_dir, &next)
         .map_err(|e| ApiError::owned(StatusCode::UNPROCESSABLE_ENTITY, "invalid_profile", e))?;
     Ok((prev, next))
 }

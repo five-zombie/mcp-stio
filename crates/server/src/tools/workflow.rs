@@ -899,10 +899,19 @@ impl ToolRuntime {
             })),
         });
 
-        let ws_gates = project_profile
-            .as_ref()
-            .map(mcp_studio_core::profile::ProjectProfile::effective_gates)
-            .unwrap_or_default();
+        let ws_gates = match proj_dir.as_deref() {
+            Some(d) => crate::knowledges::read_effective_workspace_gates_in(d, &knowledge_dir)
+                .map_err(|e| {
+                    self.metrics
+                        .persist_errors
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    ToolFailure::new(
+                        "profile_error",
+                        format!("failed to read workspace gates: {e}"),
+                    )
+                })?,
+            None => mcp_studio_core::profile::WorkspaceGates::default(),
+        };
         let workspace_gates_json = json!({
             "srp_gate": ws_gates.srp_gate.as_str(),
             "commit_parity_gate": ws_gates.commit_parity_gate,

@@ -2442,7 +2442,8 @@ async fn t_43_7_workspace_srp_gate_mode_csrf_audit_and_config_sync() {
         .unwrap();
     assert_eq!(conflict.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
-    // Valid CSRF PATCH updates project-profile.md and writes `workspace.gates_updated` audit row.
+    // Valid CSRF PATCH updates workspace-gates.json (without auto-creating project-profile.md)
+    // and writes `workspace.gates_updated` audit row.
     let patched = app
         .clone()
         .oneshot(
@@ -2464,6 +2465,11 @@ async fn t_43_7_workspace_srp_gate_mode_csrf_audit_and_config_sync() {
     let patched_j = read_json(patched).await;
     assert_eq!(patched_j["data"]["srp_gate_mode"], "strict");
     assert_eq!(patched_j["data"]["gates"]["srp_gate"], "strict");
+    assert!(proj.join(".knowledges/workspace-gates.json").is_file());
+    assert!(
+        !proj.join(".knowledges/project-profile.md").exists(),
+        "updating workspace gates must never auto-create project-profile.md"
+    );
 
     {
         let conn = mcp_studio_core::lock(&state.runtime.db);

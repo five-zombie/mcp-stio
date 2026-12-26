@@ -88,11 +88,15 @@ impl ToolRuntime {
                     "{knowledge_dir}/{}",
                     mcp_studio_core::profile::PROJECT_PROFILE_REL_PATH
                 );
-                if norm_check == protected_profile {
+                let protected_gates = format!(
+                    "{knowledge_dir}/{}",
+                    mcp_studio_core::profile::WORKSPACE_GATES_REL_PATH
+                );
+                if norm_check == protected_profile || norm_check == protected_gates {
                     return Err(ToolFailure::new(
                         "scope_denied",
                         format!(
-                            "{protected_profile} cannot be overwritten via knowledge.write; use profile.set_project for profile fields (operator-only workspace.gates can only be changed in the Dashboard Control Plane)"
+                            "{norm_check} cannot be overwritten via knowledge.write; use profile.set_project for profile fields (operator-only workspace.gates can only be changed in the Dashboard Control Plane)"
                         ),
                     ));
                 }

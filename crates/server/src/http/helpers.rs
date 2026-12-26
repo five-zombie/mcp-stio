@@ -965,10 +965,21 @@ pub(super) fn workspace_identity(
                     format!("failed to read project profile for workspace identity: {e}")
                 })?
             };
-            let ws_gates = project_profile
-                .as_ref()
-                .map(mcp_studio_core::profile::ProjectProfile::effective_gates)
-                .unwrap_or_default();
+            let ws_gates = if ws.project_dir.trim().is_empty() {
+                mcp_studio_core::profile::WorkspaceGates::default()
+            } else {
+                crate::knowledges::read_effective_workspace_gates_in(
+                    std::path::Path::new(&ws.project_dir),
+                    &kdir,
+                )
+                .map_err(|e| {
+                    runtime
+                        .metrics
+                        .persist_errors
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    format!("failed to read workspace gates for workspace identity: {e}")
+                })?
+            };
             let gates_block =
                 mcp_studio_core::profile::build_workspace_gates_instruction_block(&ws_gates);
             instructions = format!("{instructions}\n\n{gates_block}");
