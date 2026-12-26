@@ -2997,3 +2997,256 @@ async fn t_44_8_unified_workspace_gates_csrf_audit_isolation_hard_locked_and_con
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[tokio::test]
+async fn orphan_dirs_list_guards_and_double_confirmed_delete() {
+    let dir = std::env::temp_dir().join(format!(
+        "mcp-studio-orphan-dirs-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let root = dir.join("projects");
+    let active_dir = root.join("active-proj");
+    let orphan_dir = root.join("old-proj");
+    let hidden_dir = root.join(".hidden-cache");
+    let nested_dir = orphan_dir.join("sub");
+    std::fs::create_dir_all(&active_dir).unwrap();
+    std::fs::create_dir_all(&nested_dir).unwrap();
+    std::fs::write(nested_dir.join("note.txt"), "leftover").unwrap();
+    std::fs::create_dir_all(&hidden_dir).unwrap();
+    std::fs::write(root.join("readme.txt"), "not a dir").unwrap();
+
+    #[cfg(unix)]
+    let outside_dir = {
+        let out = dir.join("outside");
+        std::fs::create_dir_all(&out).unwrap();
+        std::os::unix::fs::symlink(&out, root.join("sym-proj")).unwrap();
+        out
+    };
+
+    let db_path = dir.join("t.db");
+    let db = mcp_studio_storage::db::Db::open(&db_path).unwrap();
+    mcp_studio_storage::db::migrate(&db, &db_path, &dir.join("b"), 1).unwrap();
+    let rt = ToolRuntime::new_with_options(
+        db,
+        60_000,
+        b"test-pepper-orphan".to_vec(),
+        mcp_studio_storage::secrets::MasterKey::ephemeral([0x5Au8; 32], 1),
+        vec![root.clone()],
+    );
+    let cfg = Config {
+        trusted_dir_projects: vec![root.clone()],
+        ..Default::default()
+    };
+    let logger = Arc::new(Logger::new(crate::config::Level::Error));
+    let state = http::build_state(&cfg, &dir.to_string_lossy(), rt, Some("tok-1"), logger);
+    let h = mcp_studio_storage::accounts::hash_password("kobar-strong-2026").unwrap();
+    let (tok, csrf) = {
+        let db = mcp_studio_core::lock(&state.runtime.db);
+        mcp_studio_storage::accounts::create_user(db.conn(), "admin", "Admin", &h, 10).unwrap();
+        let t = mcp_studio_storage::accounts::new_token();
+        let c = mcp_studio_storage::accounts::new_token();
+        let th = mcp_studio_storage::accounts::token_hash(&t);
+        let ch = mcp_studio_storage::accounts::token_hash(&c);
+        mcp_studio_storage::accounts::insert_session(
+            db.conn(),
+            &mcp_studio_storage::accounts::NewSession {
+                token_hash: &th,
+                csrf_hash: &ch,
+                user_id: 1,
+                now: now_ms(),
+                expires_at: now_ms() + 3_600_000,
+                ip: Some("127.0.0.1"),
+                user_agent: None,
+            },
+        )
+        .unwrap();
+        (t, c)
+    };
+    let cookie = format!("{}={tok}", control::SESSION_COOKIE);
+    let app = control::router(state.clone());
+
+    let create_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/workspaces")
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "title": "Active Workspace",
+                        "project_dir": active_dir.to_string_lossy(),
+                        "host": "127.0.0.1",
+                        "auth_mode": "none",
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+
+    // 1. GET lists only `old-proj` (excludes active, hidden, file, symlink).
+    let listed = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/workspaces/orphan-dirs")
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(listed.status(), StatusCode::OK);
+    let listed_j = read_json(listed).await;
+    assert_eq!(listed_j["data"]["trusted_roots_configured"], true);
+    let items = listed_j["data"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["name"], "old-proj");
+
+    // 2. Reject missing acknowledgment, wrong confirm_name, active dir, root, nested, and symlink.
+    let reject_cases = [
+        (
+            orphan_dir.clone(),
+            "old-proj",
+            false,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            orphan_dir.clone(),
+            "wrong-name",
+            true,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            active_dir.clone(),
+            "active-proj",
+            true,
+            StatusCode::CONFLICT,
+        ),
+        (
+            root.clone(),
+            "projects",
+            true,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            nested_dir.clone(),
+            "sub",
+            true,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            hidden_dir.clone(),
+            ".hidden-cache",
+            true,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ];
+    for (path, confirm, ack, expected_status) in reject_cases {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/api/v1/workspaces/orphan-dirs")
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "path": path.to_string_lossy(),
+                            "confirm_name": confirm,
+                            "acknowledged": ack,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), expected_status, "path={path:?}");
+    }
+    #[cfg(unix)]
+    {
+        let sym_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/api/v1/workspaces/orphan-dirs")
+                    .header(header::HOST, CP_HOST)
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "path": root.join("sym-proj").to_string_lossy(),
+                            "confirm_name": "sym-proj",
+                            "acknowledged": true,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sym_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(outside_dir.is_dir());
+    }
+    assert!(orphan_dir.is_dir());
+    assert!(active_dir.is_dir());
+
+    // 3. Valid double-confirmed DELETE removes `old-proj` and logs audit row.
+    let del_ok = app
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri("/api/v1/workspaces/orphan-dirs")
+                .header(header::HOST, CP_HOST)
+                .header(header::COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "path": orphan_dir.to_string_lossy(),
+                        "confirm_name": "old-proj",
+                        "acknowledged": true,
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_ok.status(), StatusCode::OK);
+    assert!(!orphan_dir.exists());
+    assert!(active_dir.is_dir());
+
+    {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        let audit_count: i64 = conn
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM audit_log WHERE action = 'workspace.orphan_dir_deleted'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(audit_count, 1);
+    }
+
+    std::fs::remove_dir_all(&dir).ok();
+}

@@ -22,6 +22,7 @@ mod config_sync;
 mod crud;
 mod fs_browse;
 mod lifecycle_ops;
+mod orphan_dirs;
 
 pub use config_sync::{
     ConfigSyncDiffEntry, WORKSPACE_CONFIG_FILENAME, WORKSPACE_CONFIG_FORMAT_VERSION,
@@ -46,6 +47,9 @@ pub use lifecycle_ops::{
     ListOpsQuery, PortCheckBody, RestartActionBody, StartActionBody, action_reload, action_restart,
     action_start, action_stop, operations_get, operations_list, workspace_port_check,
     workspace_status,
+};
+pub use orphan_dirs::{
+    DeleteOrphanDirBody, OrphanDirEntry, workspaces_orphan_dirs_delete, workspaces_orphan_dirs_list,
 };
 
 pub(super) fn map_ws_err(e: WorkspaceError) -> ApiError {

@@ -70,6 +70,7 @@ const JS_TICKETS: &str = include_str!("../assets/js/tickets.js");
 const JS_TICKETS_GOVERNANCE: &str = include_str!("../assets/js/tickets-governance.js");
 const JS_TICKETS_LIVE: &str = include_str!("../assets/js/tickets-live.js");
 const JS_RAW_ASSETS: &str = include_str!("../assets/js/raw-assets.js");
+const JS_ORPHAN_DIRS: &str = include_str!("../assets/js/orphan-dirs.js");
 const JS_DOCS_EN: &str = include_str!("../assets/js/docs-en.js");
 const JS_DOCS_ID: &str = include_str!("../assets/js/docs-id.js");
 const JS_DOCS: &str = include_str!("../assets/js/docs.js");
@@ -397,6 +398,7 @@ pub fn router(state: SharedState) -> Router {
         )
         .route("/assets/js/tickets-live.js", get(asset_js_tickets_live))
         .route("/assets/js/raw-assets.js", get(asset_js_raw_assets))
+        .route("/assets/js/orphan-dirs.js", get(asset_js_orphan_dirs))
         .route("/assets/js/docs-en.js", get(asset_js_docs_en))
         .route("/assets/js/docs-id.js", get(asset_js_docs_id))
         .route("/assets/js/docs.js", get(asset_js_docs))
@@ -542,6 +544,11 @@ pub fn router(state: SharedState) -> Router {
         .route(
             "/api/v1/workspaces/import-bundle",
             post(crate::workspaces_api::workspaces_import_bundle),
+        )
+        .route(
+            "/api/v1/workspaces/orphan-dirs",
+            get(crate::workspaces_api::workspaces_orphan_dirs_list)
+                .delete(crate::workspaces_api::workspaces_orphan_dirs_delete),
         )
         .route(
             "/api/v1/workspaces/{id}/portable-bundle",
@@ -1435,6 +1442,10 @@ async fn asset_js_tickets_live() -> impl IntoResponse {
 
 async fn asset_js_raw_assets() -> impl IntoResponse {
     js_asset(JS_RAW_ASSETS)
+}
+
+async fn asset_js_orphan_dirs() -> impl IntoResponse {
+    js_asset(JS_ORPHAN_DIRS)
 }
 
 async fn asset_js_tunnel_hosts() -> impl IntoResponse {

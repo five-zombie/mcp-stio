@@ -593,7 +593,58 @@
   <script src="/assets/js/tickets.js"></script>
   <script src="/assets/js/tickets-governance.js"></script>
   <script src="/assets/js/tickets-live.js"></script>
+  <!-- Modal: 2-Step Confirm Delete Orphan Directory -->
+  <div id="modal-orphan-delete" class="modal-backdrop" hidden>
+    <div class="modal-card modal-sm" role="dialog" aria-modal="true" aria-labelledby="orphan-del-title">
+      <div class="modal-head">
+        <div>
+          <h2 id="orphan-del-title">Delete Orphan Directory</h2>
+        </div>
+        <button id="btn-close-orphan-del" type="button" class="btn btn-ghost btn-icon" aria-label="Close">
+          <span class="ico" data-icon="x"></span>
+        </button>
+      </div>
+
+      <div id="orphan-del-step-1" class="form-stack">
+        <p class="muted xs"><strong>Step 1 of 2 — Verify directory name.</strong> This folder is not linked to any workspace. Deleting it removes all files inside it from disk.</p>
+        <dl class="kv-list">
+          <dt>Directory</dt>
+          <dd><strong id="orphan-del-name"></strong></dd>
+          <dt>Full Path</dt>
+          <dd><code id="orphan-del-path" class="xs"></code></dd>
+          <dt>Last Modified</dt>
+          <dd id="orphan-del-mod" class="muted xs"></dd>
+        </dl>
+        <label class="field">
+          <span>Type the exact directory name to continue</span>
+          <input id="orphan-del-confirm-input" type="text" autocomplete="off" spellcheck="false">
+        </label>
+        <div class="modal-foot">
+          <button id="btn-cancel-orphan-del" type="button" class="btn btn-ghost">Cancel</button>
+          <button id="btn-orphan-del-next" type="button" class="btn btn-danger" disabled>Continue to Final Confirmation</button>
+        </div>
+      </div>
+
+      <div id="orphan-del-step-2" class="form-stack" hidden>
+        <div class="modal-warn-box">
+          <strong>Step 2 of 2 — Final irreversible confirmation.</strong>
+          <p class="xs">Permanent deletion: <code id="orphan-del-final-path" class="xs"></code></p>
+        </div>
+        <label class="check-field">
+          <input id="orphan-del-ack" type="checkbox">
+          <span>I understand this directory and all files inside it will be permanently deleted and cannot be undone.</span>
+        </label>
+        <p id="orphan-del-msg" class="cf-remote-msg xs" role="status" aria-live="polite" hidden></p>
+        <div class="modal-foot">
+          <button id="btn-orphan-del-back" type="button" class="btn btn-ghost">Back</button>
+          <button id="btn-orphan-del-confirm" type="button" class="btn btn-danger" disabled>Permanently Delete</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <script src="/assets/js/raw-assets.js"></script>
+  <script src="/assets/js/orphan-dirs.js"></script>
   <script src="/assets/js/docs-en.js"></script>
   <script src="/assets/js/docs-id.js"></script>
   <script src="/assets/js/docs.js"></script>

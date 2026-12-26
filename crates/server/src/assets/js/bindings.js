@@ -75,9 +75,12 @@ function bind() {
       for (const b of document.querySelectorAll("[data-settings-tab]")) {
         b.classList.toggle("is-active", b.getAttribute("data-settings-tab") === target);
       }
-      for (const t of ["account", "cloudflare", "agent-support", "instance"]) {
+      for (const t of ["account", "cloudflare", "agent-support", "instance", "orphan-dirs"]) {
         const panel = $(`settings-tab-${t}`);
         if (panel) panel.hidden = t !== target;
+      }
+      if (target === "orphan-dirs" && typeof loadOrphanDirs === "function") {
+        loadOrphanDirs();
       }
     });
   }
@@ -1719,6 +1722,7 @@ function bind() {
 
   bindWorkspaceCommands();
   bindRawAssets();
+  if (typeof initOrphanDirs === "function") initOrphanDirs();
   bindTunnelHosts();
 }
 
