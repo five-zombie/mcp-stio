@@ -840,16 +840,6 @@ pub fn platform_asset_for(os: &str, arch: &str) -> Result<PlatformAsset, Version
             binary_name: UNIX_BINARY_NAME,
             archive_kind: ArchiveKind::TarGz,
         }),
-        ("macos", "aarch64") => Ok(PlatformAsset {
-            asset_name: "mcp-studio-macos-arm64.tar.gz",
-            binary_name: UNIX_BINARY_NAME,
-            archive_kind: ArchiveKind::TarGz,
-        }),
-        ("macos", "x86_64") => Ok(PlatformAsset {
-            asset_name: "mcp-studio-macos-amd64.tar.gz",
-            binary_name: UNIX_BINARY_NAME,
-            archive_kind: ArchiveKind::TarGz,
-        }),
         ("windows", "x86_64") => Ok(PlatformAsset {
             asset_name: "mcp-studio-windows-amd64.exe",
             binary_name: WINDOWS_BINARY_NAME,
@@ -1109,7 +1099,7 @@ mod tests {
             h1
         );
         assert!(matches!(
-            parse_sha256sums_for_asset(&sums, "mcp-studio-macos-arm64.tar.gz"),
+            parse_sha256sums_for_asset(&sums, "mcp-studio-linux-arm64.tar.gz"),
             Err(VersionError::ChecksumMissing(_))
         ));
         assert!(matches!(
@@ -1141,14 +1131,8 @@ mod tests {
             platform_asset_for("linux", "aarch64").unwrap().asset_name,
             "mcp-studio-linux-arm64.tar.gz"
         );
-        assert_eq!(
-            platform_asset_for("macos", "aarch64").unwrap().asset_name,
-            "mcp-studio-macos-arm64.tar.gz"
-        );
-        assert_eq!(
-            platform_asset_for("macos", "x86_64").unwrap().asset_name,
-            "mcp-studio-macos-amd64.tar.gz"
-        );
+        assert!(platform_asset_for("macos", "aarch64").is_err());
+        assert!(platform_asset_for("macos", "x86_64").is_err());
         let win = platform_asset_for("windows", "x86_64").unwrap();
         assert_eq!(win.asset_name, "mcp-studio-windows-amd64.exe");
         assert_eq!(win.archive_kind, ArchiveKind::RawExe);
