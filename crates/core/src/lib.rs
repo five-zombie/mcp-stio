@@ -23,6 +23,7 @@ pub mod sessions;
 pub mod srp;
 pub mod ticket_refactor;
 pub mod tickets;
+pub mod versioning;
 
 use std::sync::{Mutex, MutexGuard};
 
