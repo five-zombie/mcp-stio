@@ -292,7 +292,10 @@ jobs:
             rm -rf "${WORK_DIR}"
             mkdir -p "${WORK_DIR}"
             if git ls-remote --exit-code --heads "https://github.com/${REPO_SLUG}.git" release-index >/dev/null 2>&1; then
-              git clone --depth=1 --branch release-index "https://github.com/${REPO_SLUG}.git" "${WORK_DIR}"
+              git -C "${WORK_DIR}" init -q
+              git -C "${WORK_DIR}" remote add origin "https://github.com/${REPO_SLUG}.git"
+              git -C "${WORK_DIR}" fetch --depth=1 origin release-index
+              git -C "${WORK_DIR}" checkout -B release-index FETCH_HEAD
             else
               git -C "${WORK_DIR}" init -q
               git -C "${WORK_DIR}" checkout --orphan release-index -q
@@ -323,7 +326,8 @@ jobs:
               echo "Published release-index for ${RELEASE_TAG}"
               exit 0
             fi
-            echo "Push to release-index failed (attempt ${attempt}/3); retrying..."
+            echo "Push to release-index failed (attempt ${attempt}/3); fetching latest and retrying..."
+            git -C "${WORK_DIR}" fetch --depth=1 origin release-index || true
             sleep $((attempt * 2))
           done
           echo "::error::Failed to push releases.json to release-index after 3 attempts."
