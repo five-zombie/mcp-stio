@@ -88,6 +88,8 @@ jobs:
 
       - name: Build CLI/Server (Unix)
         if: matrix.kind != 'windows'
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         shell: bash
         run: |
           set -euo pipefail
@@ -95,6 +97,10 @@ jobs:
           RUSTUP_HOME_DIR="${RUSTUP_HOME:-$HOME/.rustup}"
           export RUSTFLAGS="--remap-path-prefix=${GITHUB_WORKSPACE}=/src --remap-path-prefix=${CARGO_HOME_DIR}=/cargo --remap-path-prefix=${RUSTUP_HOME_DIR}=/rustup"
           export CFLAGS="-ffile-prefix-map=${CARGO_HOME_DIR}=/cargo -ffile-prefix-map=${GITHUB_WORKSPACE}=/src"
+
+          if [[ "${RELEASE_TAG}" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            export MCP_STUDIO_RELEASE_VERSION="${RELEASE_TAG}"
+          fi
 
           if [[ "${{ matrix.kind }}" == "linux-arm64" ]]; then
             export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
@@ -107,12 +113,18 @@ jobs:
 
       - name: Build CLI/Server (Windows)
         if: matrix.kind == 'windows'
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
           $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE ".rustup" }
           $env:RUSTFLAGS = "--remap-path-prefix=$($env:GITHUB_WORKSPACE)=/src --remap-path-prefix=$cargoHome=/cargo --remap-path-prefix=$rustupHome=/rustup"
+
+          if ($env:RELEASE_TAG -match '^v?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$') {
+            $env:MCP_STUDIO_RELEASE_VERSION = $env:RELEASE_TAG
+          }
 
           cargo build --release --locked --target ${{ matrix.target }} --bin mcp-studio
 
@@ -190,10 +202,74 @@ jobs:
     needs: build-and-package
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
       - uses: actions/download-artifact@v8
         with:
           path: artifacts
           merge-multiple: true
+
+      - name: Prepare release body from annotated tag
+        id: release_body
+        if: startsWith(github.ref, 'refs/tags/') || inputs.tag != ''
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          RAW_FILE="${RUNNER_TEMP}/raw-tag-body.txt"
+          BODY_FILE="${RUNNER_TEMP}/release-body.md"
+          : > "${BODY_FILE}"
+
+          if git rev-parse --verify "refs/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
+            TAG_TYPE="$(git cat-file -t "refs/tags/${RELEASE_TAG}")"
+            if [[ "${TAG_TYPE}" == "tag" ]]; then
+              git for-each-ref --format='%(contents)' "refs/tags/${RELEASE_TAG}" > "${RAW_FILE}"
+              python3 - "${RAW_FILE}" "${BODY_FILE}" <<'PY'
+          import re
+          import sys
+
+          raw_path, out_path = sys.argv[1], sys.argv[2]
+          with open(raw_path, "r", encoding="utf-8") as fh:
+              raw = fh.read()
+
+          tier_rank = {"safe": 0, "minor-breaking": 1, "major-breaking": 2}
+          marker_re = re.compile(
+              r"<!--\s*mcp-studio-update:\s*(safe|minor-breaking|major-breaking)\s*-->",
+              re.IGNORECASE,
+          )
+          matches = [m.group(1).lower() for m in marker_re.finditer(raw)]
+          cleaned = marker_re.sub("", raw).strip()
+
+          if not matches:
+              print(
+                  "::warning::Annotated tag body is missing <!-- mcp-studio-update: safe|minor-breaking|major-breaking --> marker."
+              )
+              body = raw.strip()
+          else:
+              strictest = max(matches, key=lambda t: tier_rank[t])
+              if len(set(matches)) > 1:
+                  print(
+                      f"::warning::Conflicting update-tier markers found in tag body {matches}; hoisting strictest tier '{strictest}' to line 1."
+                  )
+              marker_line = f"<!-- mcp-studio-update: {strictest} -->"
+              body = f"{marker_line}\n\n{cleaned}" if cleaned else marker_line
+
+          with open(out_path, "w", encoding="utf-8") as fh:
+              fh.write(body + ("\n" if body else ""))
+          PY
+            else
+              echo "::warning::Tag ${RELEASE_TAG} is lightweight (type=${TAG_TYPE}); use annotated tags (git tag -a) to propagate release markers."
+            fi
+          fi
+
+          if [[ -s "${BODY_FILE}" ]]; then
+            echo "path=${BODY_FILE}" >> "${GITHUB_OUTPUT}"
+          else
+            echo "path=" >> "${GITHUB_OUTPUT}"
+          fi
 
       - name: Generate SHA256SUMS
         run: |
@@ -210,6 +286,7 @@ jobs:
           name: "MCP Studio ${{ inputs.tag || github.ref_name }} (Prerelease)"
           prerelease: true
           generate_release_notes: true
+          body_path: ${{ steps.release_body.outputs.path }}
           files: artifacts/*
 
   publish-container:

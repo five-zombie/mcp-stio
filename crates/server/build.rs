@@ -98,6 +98,23 @@ fn main() {
         Err(e) => fail(&format!("OUT_DIR unavailable: {e}")),
     };
 
+    println!("cargo:rerun-if-env-changed=MCP_STUDIO_RELEASE_VERSION");
+    if let Ok(raw_ver) = env::var("MCP_STUDIO_RELEASE_VERSION") {
+        let trimmed = raw_ver.trim();
+        if !trimmed.is_empty() {
+            if trimmed.len() > 128
+                || trimmed
+                    .bytes()
+                    .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+            {
+                fail(
+                    "MCP_STUDIO_RELEASE_VERSION must be a single non-whitespace token (<= 128 bytes)",
+                );
+            }
+            println!("cargo:rustc-env=MCP_STUDIO_BUILD_VERSION={trimmed}");
+        }
+    }
+
     let assets_dir = manifest_dir.join("src").join("assets");
     write_assembled_asset(&assets_dir, &out_dir, &HTML_SPEC);
     write_assembled_asset(&assets_dir, &out_dir, &CSS_SPEC);

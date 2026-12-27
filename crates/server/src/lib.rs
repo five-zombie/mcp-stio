@@ -47,4 +47,8 @@ pub mod workspaces_api;
 pub use config::Config;
 pub use http::{AppState, SharedState, build_state};
 
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Release version injected from the Git tag by CI (`build.rs`), falling back to `Cargo.toml`.
+pub const VERSION: &str = match option_env!("MCP_STUDIO_BUILD_VERSION") {
+    Some(v) if !v.is_empty() => v,
+    _ => env!("CARGO_PKG_VERSION"),
+};
