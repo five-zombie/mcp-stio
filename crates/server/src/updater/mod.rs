@@ -10,6 +10,7 @@
 //!   while computing SHA-256 on the fly to avoid buffering large payloads in RAM.
 
 pub mod cache;
+pub mod cli;
 pub mod client;
 pub mod install;
 
@@ -22,6 +23,10 @@ use serde::{Deserialize, Serialize};
 pub use cache::{
     CacheLookup, DEFAULT_CACHE_TTL_MS, DEFAULT_REFRESH_COOLDOWN_MS, MAX_CACHE_BYTES,
     MAX_COMPARE_ENTRIES, MAX_RELEASE_PAGE_ENTRIES, UpdaterCache,
+};
+pub use cli::{
+    CliEnv, CliIo, UPDATE_USAGE, UpdateCliOptions, execute_update, parse_update_args,
+    run_update_cli, validate_update_options,
 };
 pub use client::{UpdaterClient, UpdaterEndpointConfig};
 pub use install::{

@@ -19,12 +19,20 @@ use tokio::net::TcpListener;
 use mcp_studio_server::config::EnvLookup;
 use mcp_studio_server::logging::{Logger, field, int_field};
 use mcp_studio_server::{
-    VERSION, commands_api, config, control, http, observability, tls, tools, workspaces_api,
+    VERSION, commands_api, config, control, http, observability, tls, tools, updater,
+    workspaces_api,
 };
 use mcp_studio_storage::{db, secrets};
 
 fn main() {
     let owned_args: Vec<String> = std::env::args().skip(1).collect();
+
+    if owned_args.first().map(String::as_str) == Some("update")
+        && owned_args[1..].iter().any(|a| a == "-h" || a == "--help")
+    {
+        print!("{USAGE}", USAGE = updater::UPDATE_USAGE);
+        return;
+    }
 
     if owned_args.iter().any(|a| a == "-h" || a == "--help") {
         print!("{USAGE}", USAGE = config::USAGE);
@@ -41,7 +49,8 @@ fn main() {
         }
     };
 
-    match cfg.command {
+    // Dispatch maintenance commands that must run before Tokio and SQLite open.
+    match &cfg.command {
         config::CliCommand::InstallService => {
             run_install_service(&cfg, &env);
             return;
@@ -50,7 +59,16 @@ fn main() {
             run_uninstall_service(&env);
             return;
         }
+        config::CliCommand::Update(opts) => {
+            let code = updater::run_update_cli(opts, cfg.data_dir.as_deref(), &env);
+            std::process::exit(code);
+        }
         _ => {}
+    }
+
+    #[cfg(windows)]
+    if let Ok(exe_path) = std::env::current_exe() {
+        updater::cleanup_windows_old_binary(&exe_path);
     }
 
     let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -263,6 +281,10 @@ async fn run(cfg: config::Config, env: EnvLookup) {
         config::CliCommand::UninstallService => {
             run_uninstall_service(&env);
             return;
+        }
+        config::CliCommand::Update(opts) => {
+            let code = updater::run_update_cli(opts, cfg.data_dir.as_deref(), &env);
+            std::process::exit(code);
         }
     }
 

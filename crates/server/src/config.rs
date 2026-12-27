@@ -83,6 +83,7 @@ pub enum CliCommand {
     WorkspaceSyncApply { slug: String },
     ReplicationExport { path: PathBuf },
     ReplicationApply { path: PathBuf },
+    Update(crate::updater::UpdateCliOptions),
 }
 
 #[derive(Debug, Clone)]
@@ -229,6 +230,11 @@ pub const USAGE: &str = "\
 mcp-studio — MCP server native Rust (control plane + MCP listener)
 
 Usage: mcp-studio [options]
+       mcp-studio update [update-options]
+
+Subcommands:
+  update                     inspect releases, diff versions, self-update, or roll back
+                             (run `mcp-studio update --help` for all update options)
 
 Options:
   --config <path>      JSON configuration file (layer between defaults and env)
@@ -1070,6 +1076,14 @@ fn apply_cli(cfg: &mut Config, args: &[String], diag: &mut Diag) -> Result<(), L
                 let id = value(&mut i, "--machine-id")?;
                 cfg.replication_machine_id = Some(id);
             }
+            "update" => {
+                let opts = crate::updater::parse_update_args(&args[i + 1..]).map_err(|msg| {
+                    diag.set(msg);
+                    LoadError::Invalid
+                })?;
+                cfg.command = CliCommand::Update(opts);
+                break;
+            }
             other => {
                 diag.set(format!("CLI: unknown option '{other}'"));
                 return Err(LoadError::Invalid);
@@ -1904,5 +1918,69 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn update_subcommand_parses_options_and_rejects_invalid_args() {
+        let env = EnvLookup::from_pairs(&[]);
+        let mut diag = Diag::default();
+
+        let cfg_list = load_ok(
+            &["update", "--list", "--limit", "25", "--page", "2", "--pre"],
+            &env,
+            &mut diag,
+        );
+        match cfg_list.command {
+            CliCommand::Update(opts) => {
+                assert!(opts.list);
+                assert!(opts.include_prerelease);
+                assert_eq!(opts.limit, 25);
+                assert_eq!(opts.page, 2);
+            }
+            other => panic!("expected CliCommand::Update, got {other:?}"),
+        }
+
+        let cfg_with_data_dir = load_ok(
+            &[
+                "--data-dir",
+                "/tmp/mcp-upd",
+                "update",
+                "--diff-to",
+                "v0.3.0",
+            ],
+            &env,
+            &mut diag,
+        );
+        assert_eq!(
+            cfg_with_data_dir.data_dir,
+            Some(PathBuf::from("/tmp/mcp-upd"))
+        );
+        match cfg_with_data_dir.command {
+            CliCommand::Update(opts) => {
+                assert_eq!(opts.diff_to.as_deref(), Some("v0.3.0"));
+            }
+            other => panic!("expected CliCommand::Update, got {other:?}"),
+        }
+
+        let mut bad_diag = Diag::default();
+        assert!(
+            load(
+                &["update".into(), "--limit".into(), "101".into()],
+                &env,
+                &mut bad_diag
+            )
+            .is_err()
+        );
+        assert!(bad_diag.msg().contains("limit"), "{}", bad_diag.msg());
+
+        let mut bad_conflict = Diag::default();
+        assert!(
+            load(
+                &["update".into(), "--list".into(), "--rollback".into()],
+                &env,
+                &mut bad_conflict
+            )
+            .is_err()
+        );
     }
 }
