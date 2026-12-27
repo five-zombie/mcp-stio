@@ -39,18 +39,18 @@ All prebuilt binaries are published under `five-zombie/mcp-stio` (`releases/tag/
    > ```
    > Remove the user service anytime with `mcp-studio --uninstall-service`.
 
-2. **Linux / macOS Tarball (`tar.gz`):**
+2. **Linux Tarball (`tar.gz`):**
    ```sh
    REPO="five-zombie/mcp-stio"
    VERSION="v0.1.0"                    # replace with release tag
-   TARGET="linux-amd64"                # linux-amd64 | linux-arm64 | macos-arm64 | macos-amd64
+   TARGET="linux-amd64"                # linux-amd64 | linux-arm64
    FILE="mcp-studio-${TARGET}.tar.gz"
    BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 
    # 1. Download archive & SHA256SUMS.txt
    curl -fL -O "${BASE_URL}/${FILE}" -O "${BASE_URL}/SHA256SUMS.txt"
 
-   # 2. Verify SHA-256 checksum (Linux: sha256sum -c - | macOS: shasum -a 256 -c -)
+   # 2. Verify SHA-256 checksum
    grep " ${FILE}\$" SHA256SUMS.txt | sha256sum -c -
 
    # 3. Extract & install
@@ -318,7 +318,6 @@ server {
 ### Per-OS CLI/Server Packaging (`.github/workflows/cd-prerelease.yml` & `.github/workflows/cd-release.yml`)
 - **Triggers:** `cd-prerelease.yml` runs on prerelease tags (`v*-pre*`, `v*-prerelease*`, `v*-alpha*`, `v*-beta*`, `v*-rc*`, `prerelease*`) and publishes a GitHub Prerelease; `cd-release.yml` runs on stable tags (`v*` excluding prerelease suffixes, `release*`) and publishes a GitHub Release with `SHA256SUMS.txt`.
 - **Ubuntu / Debian (`.deb` & `tar.gz`):** packages standard Debian archives `mcp-studio_<ver>_amd64.deb` and `mcp-studio_<ver>_arm64.deb` via `dpkg-deb`, plus `mcp-studio-linux-amd64.tar.gz` and `mcp-studio-linux-arm64.tar.gz`.
-- **macOS (`tar.gz`):** builds `mcp-studio-macos-arm64.tar.gz` and `mcp-studio-macos-amd64.tar.gz`.
 - **Windows (`.exe` & `.zip`):** builds standalone `mcp-studio-windows-amd64.exe` alongside the portable `mcp-studio-windows-amd64.zip` bundle.
 - **Container Image (`ghcr.io/five-zombie/mcp-stio`):** builds and pushes multi-arch `linux/amd64` + `linux/arm64` OCI images to GHCR (`<tag>` + `latest` on `cd-release.yml`; `<tag>` only on `cd-prerelease.yml`).
 
