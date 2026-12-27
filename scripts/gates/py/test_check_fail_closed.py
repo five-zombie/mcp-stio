@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for scripts/check_fail_closed.py (zero external dependencies)."""
+"""Unit tests for scripts/gates/py/check_fail_closed.py (zero external dependencies)."""
 
 from __future__ import annotations
 

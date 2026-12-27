@@ -281,7 +281,7 @@ jobs:
           UPDATER="${RUNNER_TEMP}/update_release_index.py"
           ARTIFACTS_ABS="${PWD}/artifacts"
           PUBLISHED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          cp scripts/update_release_index.py "${UPDATER}"
+          cp scripts/release/py/update_release_index.py "${UPDATER}"
 
           AUTH_B64="$(printf 'x-access-token:%s' "${GITHUB_TOKEN}" | base64 -w0)"
           export GIT_CONFIG_COUNT=1
