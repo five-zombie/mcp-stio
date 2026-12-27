@@ -268,7 +268,7 @@ pub fn deliver_webhook_with_retry(
     Err(last_err)
 }
 
-fn resolve_redirect_url(current: &ParsedUrl, location: &str) -> String {
+pub(crate) fn resolve_redirect_url(current: &ParsedUrl, location: &str) -> String {
     if location.starts_with('/') && !location.starts_with("//") {
         let host = if current.host.contains(':') {
             format!("[{}]", current.host)

@@ -41,6 +41,7 @@ pub mod tools;
 pub mod tunnel;
 pub mod tunnel_api;
 pub mod tunnel_hosts_api;
+pub mod updater;
 pub mod virtual_editor;
 pub mod workspaces_api;
 

@@ -24,7 +24,7 @@ use crate::outbound::verify_resolved_ips;
 
 const GITHUB_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const GITHUB_MAX_RESPONSE_BYTES: usize = 256 * 1024;
-const GITHUB_API_VERSION: &str = "2022-11-28";
+pub(crate) const GITHUB_API_VERSION: &str = "2022-11-28";
 
 /// Maximum GitHub App JWT lifetime per GitHub specification (`<= 10 minutes`; we issue 9 min).
 const GITHUB_JWT_TTL_SECS: u64 = 540;
