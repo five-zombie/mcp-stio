@@ -80,6 +80,7 @@ const JS_WEBAUTHN: &str = include_str!("../assets/js/webauthn.js");
 const JS_DOCS_EN: &str = include_str!("../assets/js/docs-en.js");
 const JS_DOCS_ID: &str = include_str!("../assets/js/docs-id.js");
 const JS_DOCS: &str = include_str!("../assets/js/docs.js");
+const JS_UPDATES: &str = include_str!("../assets/js/updates.js");
 const JS_BINDINGS: &str = include_str!("../assets/js/bindings.js");
 const FAVICON_SVG: &str = include_str!("../../../../logo.svg");
 
@@ -421,6 +422,7 @@ pub fn router(state: SharedState) -> Router {
         .route("/assets/js/docs-en.js", get(asset_js_docs_en))
         .route("/assets/js/docs-id.js", get(asset_js_docs_id))
         .route("/assets/js/docs.js", get(asset_js_docs))
+        .route("/assets/js/updates.js", get(asset_js_updates))
         .route("/assets/js/bindings.js", get(asset_js_bindings))
         .route("/favicon.ico", get(asset_favicon))
         .route("/healthz", get(healthz))
@@ -1517,6 +1519,10 @@ async fn asset_js_docs_id() -> impl IntoResponse {
 
 async fn asset_js_docs() -> impl IntoResponse {
     js_asset(JS_DOCS)
+}
+
+async fn asset_js_updates() -> impl IntoResponse {
+    js_asset(JS_UPDATES)
 }
 
 async fn asset_js_bindings() -> impl IntoResponse {

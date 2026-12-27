@@ -163,6 +163,10 @@
         <div class="brand-copy">
           <strong>MCP Studio</strong>
           <span class="muted xs">Control Plane</span>
+          <button id="sidebar-version-btn" type="button" class="sidebar-version-chip" title="Open Updates &amp; Versions" hidden>
+            <span id="sidebar-version-label" class="mono"></span>
+            <span id="sidebar-update-badge" class="badge badge-emerald sidebar-update-badge" hidden>Update</span>
+          </button>
         </div>
         <button id="sidebar-toggle" type="button" class="btn btn-ghost btn-icon-sm ml-auto" title="Collapse sidebar" aria-label="Collapse sidebar" aria-expanded="true">
           <span class="ico" data-icon="panel-left"></span>
@@ -209,6 +213,7 @@
           <button type="button" class="nav-item" data-nav="settings" title="Global Settings">
             <span class="ico" data-icon="sliders"></span>
             <span class="nav-text">Global Settings</span>
+            <span id="nav-settings-update-dot" class="dot dot-running" hidden></span>
           </button>
         </nav>
       </div>
@@ -703,6 +708,7 @@
   <script src="/assets/js/docs-en.js"></script>
   <script src="/assets/js/docs-id.js"></script>
   <script src="/assets/js/docs.js"></script>
+  <script src="/assets/js/updates.js"></script>
   <script src="/assets/js/bindings.js"></script>
   <script src="/assets/app.js"></script>
 </body>

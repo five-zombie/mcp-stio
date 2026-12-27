@@ -1080,6 +1080,30 @@ window.MCP_STUDIO_DOCS_I18N.id = {
           ],
         },
         {
+          id: "versioning-and-self-update",
+          heading: "Versioning, Breaking Change 3-Tier & CLI Self-Update (FR-20)",
+          blocks: [
+            {
+              type: "p",
+              text: "MCP Studio mengambil informasi versi langsung dari Git Tags dan rilis publik GitHub (`five-zombie/mcp-stio`) tanpa file manifest statis di repositori Git. Operator dapat memeriksa versi, diff lintas-versi, dan risiko breaking change melalui tab **Global Settings -> Updates & Versions** (cache memori terbatas TTL 15 menit) maupun perintah CLI `mcp-studio update`.",
+            },
+            {
+              type: "table",
+              headers: ["Tier", "Marker Baris 1 Release Body", "Aturan Default SemVer", "Gate CLI & Perlindungan Data"],
+              rows: [
+                ["`safe`", "`<!-- mcp-studio-update: safe -->`", "Patch (`0.2.5 -> 0.2.6` atau `1.2 -> 1.3`)", "Lanjut setelah verifikasi SHA-256 & smoke test `--help`; menyimpan `mcp-studio.prev`."],
+                ["`minor-breaking`", "`<!-- mcp-studio-update: minor-breaking -->`", "Minor pada `0.x` (`0.2.x -> 0.3.x`)", "Berhenti dengan exit `10`; membuat snapshot WAL-safe `data_dir/backups/pre-update-*.db`; wajib `--allow-minor-breaking`."],
+                ["`major-breaking`", "`<!-- mcp-studio-update: major-breaking -->`", "Major (`1.x -> 2.x`)", "Blokir keras exit `10` meski `--yes` dipakai; override (`--allow-major-breaking`) mengarsipkan `data_dir.bak-<old>`."],
+              ],
+            },
+            {
+              type: "code",
+              lang: "bash",
+              code: "# Daftar rilis non-draft (default limit 10, rentang valid 1..=100)\nmcp-studio update --list --limit 20 --page 1\n\n# Inspeksi diff commit, akumulasi tier tertinggi & gabungan Migration Notes\nmcp-studio update --diff-to v0.3.0 --files\n\n# Update dengan verifikasi checksum, smoke test & backup rollback\nmcp-studio update --version v0.3.0 --allow-minor-breaking\n\n# Kembalikan binary dari mcp-studio.prev\nmcp-studio update --rollback",
+            },
+          ],
+        },
+        {
           id: "observability-backup-replication",
           heading: "Telemetri Langsung, Webhook, Backup & Replikasi",
           blocks: [

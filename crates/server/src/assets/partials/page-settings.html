@@ -11,6 +11,7 @@
           <button type="button" class="tab is-active" data-settings-tab="account"><span class="ico" data-icon="shield"></span><span>Account &amp; Security</span></button>
           <button type="button" class="tab" data-settings-tab="cloudflare"><span class="ico" data-icon="globe"></span><span>Cloudflare Tunnel</span></button>
           <button type="button" class="tab" data-settings-tab="agent-support"><span class="ico" data-icon="plug"></span><span>Agent Support Bot</span></button>
+          <button type="button" class="tab" data-settings-tab="updates"><span class="ico" data-icon="download"></span><span>Updates &amp; Versions</span></button>
           <button type="button" class="tab" data-settings-tab="instance"><span class="ico" data-icon="cpu"></span><span>Instance &amp; Runtime</span></button>
         </div>
 
@@ -405,15 +406,217 @@
           </div>
         </div>
 
-        <!-- SETTINGS TAB 4: INSTANCE & RUNTIME INFO -->
+        <!-- SETTINGS TAB 4: UPDATES & VERSIONS (F45 / T-45.7) -->
+        <div id="settings-tab-updates" class="tab-panel" hidden>
+          <div class="stack-col">
+            <article class="card">
+              <div class="card-head-row">
+                <div>
+                  <h2>Version &amp; Update Status</h2>
+                  <p id="upd-status-msg" class="muted xs">Click Check for Updates to query GitHub Releases (cached for 15 minutes).</p>
+                </div>
+                <span id="upd-status-badge" class="badge badge-slate">Not checked</span>
+              </div>
+
+              <div class="upd-toolbar">
+                <button id="upd-btn-check" type="button" class="btn btn-primary btn-sm">
+                  <span class="ico" data-icon="refresh"></span>
+                  <span>Check for Updates</span>
+                </button>
+                <label class="checkbox-inline xs">
+                  <input id="upd-toggle-pre" type="checkbox">
+                  <span>Include prerelease (-pre)</span>
+                </label>
+                <label class="upd-size-label xs muted">
+                  <span>Page size</span>
+                  <select id="upd-page-size" class="select-sm" aria-label="Releases page size">
+                    <option value="10" selected>10</option>
+                    <option value="25">25</option>
+                    <option value="50">50</option>
+                    <option value="100">100</option>
+                  </select>
+                </label>
+                <button id="upd-btn-open-docs" type="button" class="btn btn-ghost btn-sm ml-auto">Read Update Guide &rarr;</button>
+              </div>
+
+              <div id="upd-rate-limit-box" class="modal-warn-box" role="status" aria-live="polite" hidden>
+                <p id="upd-rate-limit-msg" class="xs"></p>
+                <a id="upd-rate-limit-link" class="upd-row-link xs" target="_blank" rel="noopener noreferrer" hidden>Open GitHub Releases</a>
+              </div>
+
+              <dl id="upd-status-kv" class="kv-list"></dl>
+            </article>
+
+            <article id="upd-breaking-card" class="card upd-alert-minor" hidden>
+              <div class="card-head-row">
+                <div>
+                  <h2>Breaking Change &amp; Migration Notice</h2>
+                  <p id="upd-breaking-consequence" class="muted xs"></p>
+                </div>
+                <div class="meta-row">
+                  <span id="upd-breaking-tier-badge" class="badge badge-amber">minor-breaking</span>
+                  <span id="upd-breaking-source-badge" class="badge badge-slate">Release marker</span>
+                </div>
+              </div>
+              <div id="upd-breaking-schema-wrap" class="upd-section-box" hidden>
+                <strong class="xs">Schema Impact</strong>
+                <pre id="upd-breaking-schema" class="code-box upd-pre-scroll"></pre>
+              </div>
+              <div id="upd-breaking-notes-wrap" class="upd-section-box" hidden>
+                <strong class="xs">Merged Migration Notes</strong>
+                <pre id="upd-breaking-notes" class="code-box upd-pre-scroll"></pre>
+              </div>
+            </article>
+
+            <article class="card">
+              <div class="card-head-row">
+                <div>
+                  <h2>Available Releases</h2>
+                  <p class="muted xs">Non-draft GitHub releases with resolved 3-tier breaking-change classification.</p>
+                </div>
+                <div class="upd-pager">
+                  <button id="upd-btn-prev-page" type="button" class="btn btn-ghost btn-xs" disabled>Prev</button>
+                  <span id="upd-page-label" class="muted xs">Page 1</span>
+                  <button id="upd-btn-next-page" type="button" class="btn btn-ghost btn-xs" disabled>Next</button>
+                </div>
+              </div>
+              <p id="upd-releases-msg" class="muted xs" role="status" aria-live="polite" hidden></p>
+              <div class="upd-table-wrap">
+                <table class="upd-table">
+                  <thead>
+                    <tr>
+                      <th>Tag</th>
+                      <th>Channel</th>
+                      <th>Published</th>
+                      <th>Tier</th>
+                      <th>Status</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="upd-releases-tbody"></tbody>
+                </table>
+              </div>
+            </article>
+
+            <article id="upd-diff-card" class="card">
+              <div class="card-head-row">
+                <div>
+                  <h2>Diff &amp; Migration Inspector</h2>
+                  <p id="upd-diff-summary" class="muted xs">Select a release above or enter a target tag to inspect multi-hop tier risk and commit changes.</p>
+                </div>
+                <div class="meta-row">
+                  <span id="upd-diff-direction-badge" class="badge badge-slate">-</span>
+                  <span id="upd-diff-tier-badge" class="badge badge-slate">-</span>
+                  <span id="upd-diff-source-badge" class="badge badge-slate">-</span>
+                </div>
+              </div>
+
+              <form id="upd-diff-form" class="upd-toolbar">
+                <input id="upd-diff-target" class="upd-diff-input" type="text" placeholder="Target tag (e.g. v0.3.0)" autocomplete="off" spellcheck="false">
+                <button id="upd-btn-diff-run" type="submit" class="btn btn-secondary btn-sm">Inspect Diff</button>
+                <label class="checkbox-inline xs">
+                  <input id="upd-diff-files" type="checkbox">
+                  <span>Include changed files</span>
+                </label>
+                <a id="upd-diff-compare-link" class="btn btn-ghost btn-sm ml-auto" target="_blank" rel="noopener noreferrer" hidden>Open full compare on GitHub</a>
+              </form>
+
+              <div id="upd-diff-warnings" class="stack-col" hidden></div>
+
+              <div class="upd-section-box">
+                <strong class="xs">Releases in Range</strong>
+                <ul id="upd-diff-releases-list" class="upd-diff-list"></ul>
+              </div>
+
+              <div id="upd-diff-schema-wrap" class="upd-section-box" hidden>
+                <strong class="xs">Schema Impact</strong>
+                <pre id="upd-diff-schema" class="code-box upd-pre-scroll"></pre>
+              </div>
+
+              <div id="upd-diff-notes-wrap" class="upd-section-box" hidden>
+                <strong class="xs">Merged Migration Notes</strong>
+                <pre id="upd-diff-notes" class="code-box upd-pre-scroll"></pre>
+              </div>
+
+              <div id="upd-diff-commits-wrap" class="upd-section-box" hidden>
+                <strong class="xs">Commits</strong>
+                <ul id="upd-diff-commits-list" class="upd-diff-list"></ul>
+              </div>
+
+              <div id="upd-diff-files-wrap" class="upd-section-box" hidden>
+                <strong class="xs">Changed Files</strong>
+                <div class="upd-table-wrap">
+                  <table class="upd-table">
+                    <thead>
+                      <tr>
+                        <th>Status</th>
+                        <th>Path</th>
+                        <th>Delta</th>
+                      </tr>
+                    </thead>
+                    <tbody id="upd-diff-files-tbody"></tbody>
+                  </table>
+                </div>
+              </div>
+            </article>
+
+            <article class="card">
+              <div class="card-head">
+                <h2>CLI Command Helper</h2>
+                <p id="upd-cli-mode-note" class="muted xs">Run these commands in your shell to inspect or apply updates safely with SHA-256 verification and smoke testing.</p>
+              </div>
+
+              <div class="upd-cli-stack">
+                <div class="upd-cli-row">
+                  <span class="muted xs upd-cli-label">Diff</span>
+                  <code id="upd-cmd-diff" class="code-box upd-cli-code">mcp-studio update --diff</code>
+                  <button id="upd-copy-diff" type="button" class="btn btn-ghost btn-xs">
+                    <span class="ico" data-icon="copy"></span>
+                    <span>Copy</span>
+                  </button>
+                </div>
+                <div class="upd-cli-row">
+                  <span class="muted xs upd-cli-label">Update</span>
+                  <code id="upd-cmd-update" class="code-box upd-cli-code">mcp-studio update --version &lt;tag&gt;</code>
+                  <button id="upd-copy-update" type="button" class="btn btn-ghost btn-xs">
+                    <span class="ico" data-icon="copy"></span>
+                    <span>Copy</span>
+                  </button>
+                </div>
+                <div id="upd-cmd-rollback-row" class="upd-cli-row" hidden>
+                  <span class="muted xs upd-cli-label">Rollback</span>
+                  <code id="upd-cmd-rollback" class="code-box upd-cli-code">mcp-studio update --rollback</code>
+                  <button id="upd-copy-rollback" type="button" class="btn btn-ghost btn-xs">
+                    <span class="ico" data-icon="copy"></span>
+                    <span>Copy</span>
+                  </button>
+                </div>
+              </div>
+            </article>
+          </div>
+        </div>
+
+        <!-- SETTINGS TAB 5: INSTANCE & RUNTIME INFO -->
         <div id="settings-tab-instance" class="tab-panel" hidden>
-          <article class="card">
-            <div class="card-head">
-              <h2>Instance Info</h2>
-              <p class="muted xs">Global runtime configuration (read-only).</p>
-            </div>
-            <dl id="settings" class="kv-list"></dl>
-          </article>
+          <div class="stack-col">
+            <article class="card">
+              <div class="card-head-row">
+                <div>
+                  <h2>Version &amp; Database Schema</h2>
+                  <p class="muted xs">Cached release summary and current SQLite schema epoch (no external request).</p>
+                </div>
+                <button id="btn-instance-open-updates" type="button" class="btn btn-secondary btn-sm">Updates &amp; Versions &rarr;</button>
+              </div>
+              <dl id="settings-schema" class="kv-list"></dl>
+            </article>
+            <article class="card">
+              <div class="card-head">
+                <h2>Instance Info</h2>
+                <p class="muted xs">Global runtime configuration (read-only).</p>
+              </div>
+              <dl id="settings" class="kv-list"></dl>
+            </article>
+          </div>
         </div>
       </section>
 

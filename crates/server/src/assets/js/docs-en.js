@@ -1080,6 +1080,30 @@ window.MCP_STUDIO_DOCS_I18N.en = {
           ],
         },
         {
+          id: "versioning-and-self-update",
+          heading: "Versioning, 3-Tier Breaking Changes & CLI Self-Update (FR-20)",
+          blocks: [
+            {
+              type: "p",
+              text: "MCP Studio derives versions directly from Git Tags and public GitHub Releases (`five-zombie/mcp-stio`) with no static manifest file in Git. Operators can inspect versions, multi-hop diffs, and breaking-change tiers from both **Global Settings -> Updates & Versions** (backed by a 15-minute bounded in-memory cache) and the `mcp-studio update` CLI command.",
+            },
+            {
+              type: "table",
+              headers: ["Tier", "Release Body Marker (Line 1)", "Default SemVer Rule", "CLI Gate & Data Protection"],
+              rows: [
+                ["`safe`", "`<!-- mcp-studio-update: safe -->`", "Patch (`0.2.5 -> 0.2.6` or `1.2 -> 1.3`)", "Proceeds after SHA-256 verify & `--help` smoke test; saves `mcp-studio.prev`."],
+                ["`minor-breaking`", "`<!-- mcp-studio-update: minor-breaking -->`", "Minor on `0.x` (`0.2.x -> 0.3.x`)", "Halts with exit `10`; creates WAL-safe `data_dir/backups/pre-update-*.db` snapshot; requires `--allow-minor-breaking`."],
+                ["`major-breaking`", "`<!-- mcp-studio-update: major-breaking -->`", "Major (`1.x -> 2.x`)", "Hard block with exit `10` even with `--yes`; override (`--allow-major-breaking`) archives `data_dir.bak-<old>`."],
+              ],
+            },
+            {
+              type: "code",
+              lang: "bash",
+              code: "# List non-draft releases (default limit 10, valid range 1..=100)\nmcp-studio update --list --limit 20 --page 1\n\n# Inspect commit diff, accumulated strictest tier & merged Migration Notes\nmcp-studio update --diff-to v0.3.0 --files\n\n# Self-update with checksum verification, smoke test & rollback backup\nmcp-studio update --version v0.3.0 --allow-minor-breaking\n\n# Roll back to mcp-studio.prev\nmcp-studio update --rollback",
+            },
+          ],
+        },
+        {
           id: "observability-backup-replication",
           heading: "Live Telemetry, Webhooks, Backup & Replication",
           blocks: [

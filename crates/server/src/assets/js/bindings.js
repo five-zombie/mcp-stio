@@ -43,7 +43,7 @@ function bind() {
         openDocsRoute(window.location.hash.startsWith("#docs") ? window.location.hash : "#docs", true);
       }
       if (target === "settings") {
-        await Promise.all([refreshSessions(), refreshSettings(), refreshMfaStatus(), refreshWebauthnList(), loadGlobalCfSettings(), loadAgentSupportSettings()]);
+        await Promise.all([refreshSessions(), refreshSettings(), refreshSystemInfoForUpdates(), refreshMfaStatus(), refreshWebauthnList(), loadGlobalCfSettings(), loadAgentSupportSettings()]);
       }
     });
   }
@@ -76,9 +76,12 @@ function bind() {
       for (const b of document.querySelectorAll("[data-settings-tab]")) {
         b.classList.toggle("is-active", b.getAttribute("data-settings-tab") === target);
       }
-      for (const t of ["account", "cloudflare", "agent-support", "instance"]) {
+      for (const t of ["account", "cloudflare", "agent-support", "updates", "instance"]) {
         const panel = $(`settings-tab-${t}`);
         if (panel) panel.hidden = t !== target;
+      }
+      if (target === "updates" && typeof loadUpdatesTab === "function") {
+        loadUpdatesTab(false);
       }
     });
   }
@@ -1818,5 +1821,6 @@ function bind() {
   if (typeof initOrphanDirs === "function") initOrphanDirs();
   if (typeof initWebauthn === "function") initWebauthn();
   bindTunnelHosts();
+  if (typeof bindUpdates === "function") bindUpdates();
 }
 

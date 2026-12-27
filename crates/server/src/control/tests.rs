@@ -4384,3 +4384,152 @@ async fn t45_6_system_updates_api_cache_csrf_diff_and_rate_limit() {
     assert_eq!(rl_j["data"]["rate_limit"]["retry_after_secs"], 45);
 }
 
+#[tokio::test]
+async fn t45_7_dashboard_updates_assets_served_and_csp_safe() {
+    let state = test_state(None);
+    let app = router(state);
+
+    let html_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/")
+                .header(header::HOST, "127.0.0.1:8787")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(html_res.status(), StatusCode::OK);
+    let html = String::from_utf8(
+        html_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    for needle in [
+        r#"id="sidebar-version-btn""#,
+        r#"id="sidebar-version-label""#,
+        r#"id="sidebar-update-badge""#,
+        r#"id="nav-settings-update-dot""#,
+        r#"data-settings-tab="updates""#,
+        r#"id="settings-tab-updates""#,
+        r#"id="upd-btn-check""#,
+        r#"id="upd-toggle-pre""#,
+        r#"id="upd-page-size""#,
+        r#"id="upd-breaking-card""#,
+        r#"id="upd-releases-tbody""#,
+        r#"id="upd-diff-card""#,
+        r#"id="upd-diff-form""#,
+        r#"id="upd-cmd-update""#,
+        r#"id="settings-schema""#,
+        r#"id="btn-instance-open-updates""#,
+        r#"/assets/js/updates.js""#,
+    ] {
+        assert!(html.contains(needle), "index.html missing {needle}");
+    }
+
+    let js_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/assets/js/updates.js")
+                .header(header::HOST, "127.0.0.1:8787")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(js_res.status(), StatusCode::OK);
+    assert_eq!(
+        js_res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/javascript; charset=utf-8")
+    );
+    let js = String::from_utf8(
+        js_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    for banned in [
+        "innerHTML",
+        "outerHTML",
+        "insertAdjacentHTML",
+        "document.write",
+        "localStorage",
+        "sessionStorage",
+        "eval(",
+        "new Function",
+        "http://",
+        "https://",
+        ".style.",
+        "catch {}",
+        "catch{}",
+    ] {
+        assert!(
+            !js.contains(banned),
+            "updates.js contains banned CSP token {banned}"
+        );
+    }
+    for needle in [
+        "/api/v1/system/info",
+        "/api/v1/system/updates/status",
+        "/api/v1/system/updates/check",
+        "/api/v1/system/updates/releases",
+        "/api/v1/system/updates/diff",
+        "refreshSystemInfoForUpdates",
+        "loadUpdatesTab",
+        "openUpdatesSettingsTab",
+        "bindUpdates",
+    ] {
+        assert!(js.contains(needle), "updates.js missing {needle}");
+    }
+
+    for (uri, needles) in [
+        (
+            "/assets/js/core.js",
+            vec!["refreshSystemInfoForUpdates", "#settings/updates"],
+        ),
+        (
+            "/assets/js/bindings.js",
+            vec!["loadUpdatesTab", "bindUpdates", r#""updates""#],
+        ),
+        (
+            "/assets/js/docs-en.js",
+            vec!["versioning-and-self-update", "mcp-studio update --diff-to"],
+        ),
+        (
+            "/assets/js/docs-id.js",
+            vec!["versioning-and-self-update", "mcp-studio update --diff-to"],
+        ),
+    ] {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header(header::HOST, "127.0.0.1:8787")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "asset {uri} failed");
+        let body = String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec())
+            .unwrap();
+        for needle in needles {
+            assert!(body.contains(needle), "asset {uri} missing {needle}");
+        }
+    }
+}

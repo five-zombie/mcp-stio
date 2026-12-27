@@ -738,9 +738,17 @@ async function applyHashRoute() {
     openDocsRoute(h, false);
     return;
   }
+  if (h === "#settings/updates") {
+    if (typeof openUpdatesSettingsTab === "function") {
+      await openUpdatesSettingsTab();
+    } else {
+      navigate("settings", false);
+    }
+    return;
+  }
   if (h === "#settings") {
     navigate("settings", false);
-    await Promise.all([refreshSessions(), refreshSettings(), refreshMfaStatus(), refreshWebauthnList(), loadGlobalCfSettings(), loadAgentSupportSettings()]);
+    await Promise.all([refreshSessions(), refreshSettings(), refreshSystemInfoForUpdates(), refreshMfaStatus(), refreshWebauthnList(), loadGlobalCfSettings(), loadAgentSupportSettings()]);
     return;
   }
   navigate("workspaces", false);
@@ -815,6 +823,7 @@ async function loadDashboard() {
     refreshSessions(),
     refreshMfaStatus(),
     refreshSettings(),
+    refreshSystemInfoForUpdates(),
     loadGlobalCfSettings(),
     loadAgentSupportSettings(),
     refreshAudit(),
