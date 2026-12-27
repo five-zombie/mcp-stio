@@ -94,6 +94,24 @@ To prevent context bloat, runaway processes, memory exhaustion, and multi-agent 
 
 ## How to Run
 
+### Quick Install & Update (`sh`)
+
+For faster installs and upgrades on Linux, use the POSIX `sh` installer (`scripts/install.sh` or the `stiosh` worker endpoint):
+
+```sh
+# Interactive install / update (local script or worker endpoint)
+sh scripts/install.sh
+curl -fsSL https://stiosh.fivezombies.org | sh
+
+# Non-interactive, stable-only, dry-run
+curl -fsSL https://stiosh.fivezombies.org | sh -s -- --yes --stable-only --dry-run
+
+# Pin a specific version and install into a user prefix via tarball
+curl -fsSL https://stiosh.fivezombies.org | sh -s -- --yes --version v0.3.6 --method tar --prefix "$HOME/.local/bin"
+```
+
+> **Notes:** `install.sh` reads release metadata from `release-index/releases.json` on `raw.githubusercontent.com` (falling back to `releases.atom` on `404`) and verifies archives against `SHA256SUMS.txt`. For WAL-safe SQLite backups and `.prev` rollbacks during upgrades, run `mcp-studio update --help`.
+
 ### Option A — Download, Verify SHA-256 & Install from GitHub Releases
 
 Download from GitHub Releases (`five-zombie/mcp-stio` → `releases/tag/<version>`):
