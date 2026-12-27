@@ -46,16 +46,6 @@ jobs:
             target: aarch64-unknown-linux-gnu
             os: ubuntu-latest
             kind: linux-arm64
-          - id: macos-arm64
-            asset_label: macos-arm64
-            target: aarch64-apple-darwin
-            os: macos-latest
-            kind: macos
-          - id: macos-amd64
-            asset_label: macos-amd64
-            target: x86_64-apple-darwin
-            os: macos-latest
-            kind: macos
           - id: windows-amd64
             asset_label: windows-amd64
             target: x86_64-pc-windows-msvc
@@ -164,16 +154,6 @@ jobs:
           Description: Single-binary Rust multi-agent MCP orchestration control plane
           EOF
           dpkg-deb --build "${CLI_DEB_ROOT}" "out/mcp-studio_${DEB_VERSION}_${{ matrix.deb_arch }}.deb"
-
-      - name: Package macOS (CLI tar.gz)
-        if: matrix.kind == 'macos'
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p out dist-cli
-          cp "target/${{ matrix.target }}/release/mcp-studio" dist-cli/
-          cp README.md docs/operator-guide.md dist-cli/
-          tar -czf "out/mcp-studio-${{ matrix.asset_label }}.tar.gz" -C dist-cli .
 
       - name: Package Windows (.exe + .zip)
         if: matrix.kind == 'windows'
