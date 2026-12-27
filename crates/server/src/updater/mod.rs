@@ -11,6 +11,7 @@
 
 pub mod cache;
 pub mod client;
+pub mod install;
 
 use std::fmt;
 use std::time::Duration;
@@ -23,6 +24,16 @@ pub use cache::{
     MAX_COMPARE_ENTRIES, MAX_RELEASE_PAGE_ENTRIES, UpdaterCache,
 };
 pub use client::{UpdaterClient, UpdaterEndpointConfig};
+pub use install::{
+    BACKUPS_DIRNAME, DB_FILENAME, InstallMode, InstallOutcome, InstallRequest,
+    MAX_EXTRACTED_BINARY_BYTES, MAX_TAR_HEADER_ENTRIES, MAX_TAR_STREAM_BYTES, PREV_BINARY_SUFFIX,
+    RollbackOutcome, SMOKE_TEST_TIMEOUT, WINDOWS_OLD_SUFFIX, archive_data_dir_for_major,
+    atomic_replace_binary, backup_binary, backup_sqlite_pre_update, check_target_dir_writable,
+    cleanup_windows_old_binary, compute_file_sha256, detect_install_mode, detect_install_mode_with,
+    extract_binary_from_tar_gz, install_verified_archive, is_container_environment,
+    prev_binary_path, resolve_canonical_exe, rollback_binary, smoke_test_binary,
+    verify_download_sha256, verify_file_sha256, windows_old_binary_path,
+};
 
 /// Official GitHub REST API base URL.
 pub const GITHUB_API_BASE: &str = "https://api.github.com";
@@ -85,6 +96,11 @@ pub enum UpdaterError {
     Io(String),
     Version(VersionError),
     CooldownActive { retry_after_ms: u64 },
+    InvalidArchive(String),
+    ChecksumMismatch { expected: String, actual: String },
+    SmokeTestFailed(String),
+    BackupFailed(String),
+    PermissionDenied(String),
 }
 
 impl fmt::Display for UpdaterError {
@@ -115,6 +131,18 @@ impl fmt::Display for UpdaterError {
                     retry_after_ms.div_ceil(1000)
                 )
             }
+            UpdaterError::InvalidArchive(msg) => write!(f, "invalid release archive: {msg}"),
+            UpdaterError::ChecksumMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "SHA-256 checksum mismatch (expected {expected}, got {actual})"
+                )
+            }
+            UpdaterError::SmokeTestFailed(msg) => {
+                write!(f, "staged binary smoke test failed: {msg}")
+            }
+            UpdaterError::BackupFailed(msg) => write!(f, "pre-update backup failed: {msg}"),
+            UpdaterError::PermissionDenied(msg) => write!(f, "permission denied: {msg}"),
         }
     }
 }

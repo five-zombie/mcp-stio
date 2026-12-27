@@ -525,6 +525,7 @@ pub enum DbError {
     MigrationFailed,
     BackupFailed,
     LegacySchemaEpoch(String),
+    UnsupportedNewerSchema(String),
 }
 
 impl std::fmt::Display for DbError {
@@ -537,6 +538,7 @@ impl std::fmt::Display for DbError {
             DbError::MigrationFailed => write!(f, "schema migration failed"),
             DbError::BackupFailed => write!(f, "pre-migration backup failed"),
             DbError::LegacySchemaEpoch(msg) => write!(f, "{msg}"),
+            DbError::UnsupportedNewerSchema(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -617,7 +619,11 @@ pub fn migrate(
         }
         let max_supported = MIGRATIONS.last().map(|m| m.version).unwrap_or(0);
         if report.from_version > max_supported {
-            return Err(DbError::MigrationFailed);
+            return Err(DbError::UnsupportedNewerSchema(format!(
+                "database schema_version {} is newer than supported version {max_supported} (epoch '{SCHEMA_EPOCH}'): upgrade to a newer mcp-studio binary or restore a pre-update backup from {}/pre-update-*.db",
+                report.from_version,
+                backup_dir.display()
+            )));
         }
     }
 
@@ -684,6 +690,40 @@ pub fn migrate(
     Ok(report)
 }
 
+/// Create a WAL-safe SQLite snapshot at `out_path` via a same-directory temp file
+/// and atomic rename so callers never observe a half-written backup database.
+pub fn backup_database_to_path(db: &Db, out_path: &Path) -> Result<String, DbError> {
+    let parent = out_path.parent().ok_or(DbError::BackupFailed)?;
+    std::fs::create_dir_all(parent).map_err(|_| DbError::BackupFailed)?;
+    let file_name = out_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or(DbError::BackupFailed)?;
+    let tmp_path = parent.join(format!(".{file_name}.tmp-{}", std::process::id()));
+    mcp_studio_core::remove_temp_file(&tmp_path);
+
+    let run = (|| -> Result<(), DbError> {
+        let mut dst = Connection::open(&tmp_path).map_err(|_| DbError::BackupFailed)?;
+        {
+            let backup = rusqlite::backup::Backup::new(db.conn(), &mut dst)
+                .map_err(|_| DbError::BackupFailed)?;
+            backup
+                .run_to_completion(64, std::time::Duration::from_millis(5), None)
+                .map_err(|_| DbError::BackupFailed)?;
+        }
+        drop(dst);
+        std::fs::rename(&tmp_path, out_path).map_err(|_| DbError::BackupFailed)?;
+        Ok(())
+    })();
+
+    if let Err(err) = run {
+        mcp_studio_core::remove_temp_file(&tmp_path);
+        return Err(err);
+    }
+
+    Ok(out_path.to_string_lossy().into_owned())
+}
+
 /// Backup using the SQLite backup API (not a file copy — WAL is active).
 fn backup_database(
     db: &Db,
@@ -691,21 +731,9 @@ fn backup_database(
     backup_dir: &Path,
     now_ms: i64,
 ) -> Result<String, DbError> {
-    std::fs::create_dir_all(backup_dir).map_err(|_| DbError::BackupFailed)?;
     let out_path = backup_dir.join(format!("pre-migrate-{now_ms}.db"));
-
-    let mut dst = Connection::open(&out_path).map_err(|_| DbError::BackupFailed)?;
-    {
-        let backup = rusqlite::backup::Backup::new(db.conn(), &mut dst)
-            .map_err(|_| DbError::BackupFailed)?;
-        backup
-            .run_to_completion(64, std::time::Duration::from_millis(5), None)
-            .map_err(|_| DbError::BackupFailed)?;
-    }
-    drop(dst);
-
     let _db_path = db_path; // kept for caller clarity; backup uses the active handle
-    Ok(out_path.to_string_lossy().into_owned())
+    backup_database_to_path(db, &out_path)
 }
 
 // ---------------------------------------------------------------------------
@@ -2351,6 +2379,47 @@ mod tests {
             matches!(&corrupt_err, BackupError::Sqlite(m) if m.contains("version")),
             "expected BackupError::Sqlite mentioning version, got {corrupt_err:?}"
         );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn t45_4_migrate_rejects_newer_schema_with_backup_hint_and_backup_to_path_is_atomic() {
+        let dir = temp_dir("t45-4-newer-schema");
+        let db_path = dir.join("mcp-studio.db");
+        let backup_dir = dir.join("backups");
+
+        let db = Db::open(&db_path).unwrap();
+        let rep = migrate(&db, &db_path, &backup_dir, 1_000).unwrap();
+        let future_ver = rep.to_version + 1;
+
+        // Write a pre-update snapshot via the reusable WAL-safe helper.
+        let snap_path = backup_dir.join("pre-update-v0.3.0-to-v0.4.0.db");
+        let written = backup_database_to_path(&db, &snap_path).unwrap();
+        assert_eq!(std::path::PathBuf::from(written), snap_path);
+        assert!(snap_path.exists());
+        let snap_db = Db::open(&snap_path).unwrap();
+        assert_eq!(
+            snap_db
+                .query_int("SELECT COALESCE(MAX(version), 0) FROM schema_migrations;")
+                .unwrap(),
+            Some(i64::from(rep.to_version))
+        );
+
+        // Simulate a database migrated by a newer binary.
+        db.exec(&format!(
+            "INSERT INTO schema_migrations (version, name, applied_at) VALUES ({future_ver}, 'future_table', 2000);"
+        ))
+        .unwrap();
+        let err = migrate(&db, &db_path, &backup_dir, 3_000).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            matches!(err, DbError::UnsupportedNewerSchema(_)),
+            "expected UnsupportedNewerSchema, got {err:?}"
+        );
+        assert!(msg.contains(&future_ver.to_string()), "{msg}");
+        assert!(msg.contains(&rep.to_version.to_string()), "{msg}");
+        assert!(msg.contains("pre-update-*.db"), "{msg}");
 
         std::fs::remove_dir_all(&dir).ok();
     }
