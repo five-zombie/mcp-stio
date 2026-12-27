@@ -2,8 +2,10 @@
 set -eu
 
 REPO="five-zombie/mcp-stio"
-API_BASE="https://api.github.com/repos/${REPO}"
+ATOM_URL="https://github.com/${REPO}/releases.atom"
 DL_BASE="https://github.com/${REPO}/releases/download"
+USER_AGENT="mcp-studio-installer/1.0"
+FETCH_STATUS=""
 
 VERSION="${MCP_STUDIO_VERSION:-}"
 METHOD="${MCP_STUDIO_METHOD:-}"
@@ -39,7 +41,6 @@ Environment variables:
   MCP_STUDIO_VERSION      Same as --version
   MCP_STUDIO_METHOD       Same as --method
   MCP_STUDIO_INSTALL_DIR  Same as --prefix
-  GITHUB_TOKEN            Optional GitHub token to raise API rate limits
 
 Examples:
   sh scripts/install.sh
@@ -73,19 +74,53 @@ has_tty() {
     ( : < /dev/tty ) 2>/dev/null
 }
 
-curl_api() {
+curl_fetch() {
     URL="$1"
     OUT="$2"
-    if [ -n "${GITHUB_TOKEN:-}" ]; then
-        curl --proto '=https' --tlsv1.2 -fsSL \
-            -H "Accept: application/vnd.github+json" \
-            -H "Authorization: Bearer ${GITHUB_TOKEN}" \
-            -o "${OUT}" "${URL}"
-    else
-        curl --proto '=https' --tlsv1.2 -fsSL \
-            -H "Accept: application/vnd.github+json" \
-            -o "${OUT}" "${URL}"
+    ACCEPT="${3:-*/*}"
+    FETCH_STATUS=""
+    HTTP_CODE="$(curl --proto '=https' --tlsv1.2 -sSL \
+        -A "${USER_AGENT}" \
+        -H "Accept: ${ACCEPT}" \
+        -o "${OUT}" \
+        -w '%{http_code}' \
+        "${URL}")" || {
+        FETCH_STATUS="network"
+        return 1
+    }
+    if [ "${HTTP_CODE}" = "200" ]; then
+        FETCH_STATUS="200"
+        return 0
     fi
+    FETCH_STATUS="${HTTP_CODE}"
+    return 1
+}
+
+describe_fetch_error() {
+    LABEL="$1"
+    FILE_PATH="$2"
+    if [ "${FETCH_STATUS}" = "network" ]; then
+        err "failed to fetch ${LABEL} (network or TLS error)"
+    fi
+    DETAIL=""
+    if [ -s "${FILE_PATH}" ]; then
+        DETAIL="$(python3 - "${FILE_PATH}" <<'PY'
+import sys
+
+with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as fh:
+    text = fh.read(512).strip()
+
+if not text or "<html" in text.lower() or "<!doctype" in text.lower():
+    sys.exit(0)
+first_line = " ".join(text.splitlines()[0].split())
+print(first_line[:160])
+PY
+)"
+    fi
+    if [ -n "${DETAIL}" ]; then
+        err "failed to fetch ${LABEL} (HTTP ${FETCH_STATUS}: ${DETAIL})"
+    fi
+    err "failed to fetch ${LABEL} (HTTP ${FETCH_STATUS})"
 }
 
 validate_tag() {
@@ -200,63 +235,111 @@ detect_platform() {
     fi
 }
 
-parse_releases_list() {
-    JSON_FILE="$1"
-    python3 - "${JSON_FILE}" "${STABLE_ONLY}" <<'PY'
-import json
+parse_releases_atom() {
+    ATOM_FILE="$1"
+    python3 - "${ATOM_FILE}" "${REPO}" "${STABLE_ONLY}" <<'PY'
+import re
 import sys
+import urllib.parse
+import xml.etree.ElementTree as ET
 
-with open(sys.argv[1], "r", encoding="utf-8") as fh:
-    releases = json.load(fh)
-stable_only = sys.argv[2] == "1"
+atom_path, repo, stable_only_flag = sys.argv[1:4]
+stable_only = stable_only_flag == "1"
 
-if not isinstance(releases, list):
-    sys.exit("error: unexpected GitHub Releases API response (expected list)")
+with open(atom_path, "r", encoding="utf-8") as fh:
+    raw_xml = fh.read()
 
-for rel in releases:
-    if not isinstance(rel, dict) or rel.get("draft"):
+upper_xml = raw_xml.upper()
+if "<!DOCTYPE" in upper_xml or "<!ENTITY" in upper_xml:
+    sys.exit("error: refusing Atom feed containing DOCTYPE or ENTITY declarations")
+
+try:
+    root = ET.fromstring(raw_xml)
+except ET.ParseError as exc:
+    sys.exit(f"error: failed to parse releases.atom XML: {exc}")
+
+ATOM_NS = "{http://www.w3.org/2005/Atom}"
+expected_prefix = f"/{repo}/releases/tag/"
+tag_re = re.compile(r"^[A-Za-z0-9._-]+$")
+prerelease_re = re.compile(r"-(?:pre|prerelease|alpha|beta|rc)(?:[._-]|$|\d)")
+repo_id_re = re.compile(r"/Repository/[0-9]+/([^/]+)$")
+
+
+def is_valid_tag(candidate):
+    return bool(candidate) and ".." not in candidate and bool(tag_re.match(candidate))
+
+
+def is_prerelease(tag_value, title_text):
+    tag_lc = tag_value.lower()
+    if tag_lc == "prerelease" or tag_lc.startswith("prerelease-"):
+        return True
+    if prerelease_re.search(tag_lc):
+        return True
+    return "(prerelease)" in title_text.lower()
+
+
+def extract_tag(entry):
+    for link in entry.findall(f"{ATOM_NS}link"):
+        href = link.attrib.get("href", "")
+        parsed = urllib.parse.urlparse(href)
+        if parsed.scheme == "https" and parsed.netloc == "github.com" and parsed.path.startswith(expected_prefix):
+            raw_tag = urllib.parse.unquote(parsed.path[len(expected_prefix):])
+            if is_valid_tag(raw_tag):
+                return raw_tag
+
+    entry_id = (entry.findtext(f"{ATOM_NS}id") or "").strip()
+    match = repo_id_re.search(entry_id)
+    if match:
+        raw_tag = match.group(1)
+        if is_valid_tag(raw_tag):
+            return raw_tag
+
+    return ""
+
+
+seen = set()
+entries = root.findall(f"{ATOM_NS}entry")
+for entry in entries:
+    tag = extract_tag(entry)
+    if not tag or tag in seen:
         continue
-    if stable_only and rel.get("prerelease"):
+    seen.add(tag)
+
+    title_text = (entry.findtext(f"{ATOM_NS}title") or "").strip()
+    pre = is_prerelease(tag, title_text)
+    if stable_only and pre:
         continue
-    tag = rel.get("tag_name")
-    if not isinstance(tag, str) or not tag:
-        continue
-    kind = "prerelease" if rel.get("prerelease") else "stable"
-    pub = rel.get("published_at")
-    date = pub[:10] if isinstance(pub, str) else "unknown"
+
+    kind = "prerelease" if pre else "stable"
+    updated = (entry.findtext(f"{ATOM_NS}updated") or entry.findtext(f"{ATOM_NS}published") or "").strip()
+    date = updated[:10] if len(updated) >= 10 else "unknown"
     print(f"{tag}\t{kind}\t{date}")
 PY
 }
 
 select_version() {
     if [ -n "${VERSION}" ]; then
-        SINGLE_JSON="${TMP_DIR}/release-tag.json"
-        if ! curl_api "${API_BASE}/releases/tags/${VERSION}" "${SINGLE_JSON}"; then
-            err "failed to fetch release '${VERSION}' from GitHub API (check tag name, network, or rate limit / GITHUB_TOKEN)"
-        fi
-        RELEASE_JSON="${SINGLE_JSON}"
         return 0
     fi
 
-    RELEASES_JSON="${TMP_DIR}/releases.json"
-    if ! curl_api "${API_BASE}/releases?per_page=30" "${RELEASES_JSON}"; then
-        err "failed to list releases from GitHub API (check network or set GITHUB_TOKEN if rate-limited)"
+    ATOM_FILE="${TMP_DIR}/releases.atom"
+    if ! curl_fetch "${ATOM_URL}" "${ATOM_FILE}" "application/atom+xml,application/xml,text/xml;q=0.9,*/*;q=0.8"; then
+        describe_fetch_error "releases feed (${ATOM_URL})" "${ATOM_FILE}"
     fi
 
     LIST_FILE="${TMP_DIR}/releases.tsv"
-    parse_releases_list "${RELEASES_JSON}" > "${LIST_FILE}"
-    [ -s "${LIST_FILE}" ] || err "no matching releases found in ${REPO}"
+    parse_releases_atom "${ATOM_FILE}" > "${LIST_FILE}"
+    [ -s "${LIST_FILE}" ] || err "no matching releases found in ${ATOM_URL}"
 
     if [ "${ASSUME_YES}" = "1" ] || ! has_tty; then
         VERSION="$(awk -F '\t' 'NR == 1 { print $1 }' "${LIST_FILE}")"
         validate_tag "${VERSION}"
         say "Non-interactive mode: selecting latest matching release ${VERSION}"
-        RELEASE_JSON="${RELEASES_JSON}"
         return 0
     fi
 
     say ""
-    say "Available releases for ${REPO}:"
+    say "Available releases for ${REPO} (via releases.atom):"
     awk -F '\t' '{ printf "  [%d] %-16s (%s, %s)\n", NR, $1, $2, $3 }' "${LIST_FILE}"
     TOTAL_COUNT="$(wc -l < "${LIST_FILE}" | tr -d ' ')"
 
@@ -278,8 +361,6 @@ select_version() {
                 ;;
         esac
     done
-
-    RELEASE_JSON="${RELEASES_JSON}"
 }
 
 choose_method() {
@@ -311,54 +392,53 @@ choose_method() {
 }
 
 resolve_assets() {
-    ASSET_INFO="$(python3 - "${RELEASE_JSON}" "${VERSION}" "${OS}" "${ARCH}" "${TRIPLE_ARCH}" "${METHOD}" "${DL_BASE}" <<'PY'
-import json
+    SUMS_FILE="${TMP_DIR}/SHA256SUMS.txt"
+    SUMS_URL="${DL_BASE}/${VERSION}/SHA256SUMS.txt"
+
+    if ! curl_fetch "${SUMS_URL}" "${SUMS_FILE}" "text/plain,*/*;q=0.8"; then
+        describe_fetch_error "SHA256SUMS.txt for release '${VERSION}' (${SUMS_URL})" "${SUMS_FILE}"
+    fi
+
+    ASSET_INFO="$(python3 - "${SUMS_FILE}" "${VERSION}" "${OS}" "${ARCH}" "${TRIPLE_ARCH}" "${METHOD}" "${DL_BASE}" <<'PY'
+import re
 import sys
 
-json_path, tag, os_name, arch, triple_arch, method, dl_base = sys.argv[1:8]
+sums_path, tag, os_name, arch, triple_arch, method, dl_base = sys.argv[1:8]
+name_re = re.compile(r"^[A-Za-z0-9._~-]+$")
 
 
 def strip_prefix(text, prefix):
     return text[len(prefix):] if text.startswith(prefix) else text
 
 
-def safe_asset_name(name):
-    return (
-        isinstance(name, str)
-        and bool(name)
-        and "/" not in name
-        and "\\" not in name
-        and ".." not in name
-        and "\t" not in name
-        and "\n" not in name
-    )
+def is_safe_asset_name(name):
+    return bool(name) and ".." not in name and bool(name_re.match(name))
 
 
-with open(json_path, "r", encoding="utf-8") as fh:
-    data = json.load(fh)
+entries = {}
+with open(sums_path, "r", encoding="utf-8") as fh:
+    for raw_line in fh:
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            continue
+        digest, name = parts
+        name = name.lstrip("*").strip()
+        if name.startswith("./"):
+            name = name[2:]
+        if not is_safe_asset_name(name):
+            continue
+        digest_lc = digest.lower()
+        if len(digest_lc) != 64 or any(c not in "0123456789abcdef" for c in digest_lc):
+            sys.exit(f"error: invalid SHA-256 format for {name} in SHA256SUMS.txt")
+        if name in entries and entries[name] != digest_lc:
+            sys.exit(f"error: conflicting checksum entries found for {name}")
+        entries[name] = digest_lc
 
-if isinstance(data, dict):
-    rel = data
-elif isinstance(data, list):
-    rel = next((r for r in data if isinstance(r, dict) and r.get("tag_name") == tag), None)
-else:
-    sys.exit("error: unexpected release metadata format")
-
-if not rel:
-    sys.exit(f"error: release metadata not found for {tag}")
-
-if rel.get("draft"):
-    sys.exit(f"error: refusing to install draft release {tag}")
-
-expected_url_prefix = f"{dl_base}/{rel.get('tag_name', tag)}/"
-assets = {}
-for item in rel.get("assets", []):
-    if not isinstance(item, dict):
-        continue
-    name = item.get("name")
-    url = item.get("browser_download_url")
-    if safe_asset_name(name) and isinstance(url, str) and url.startswith(expected_url_prefix):
-        assets[name] = url
+if not entries:
+    sys.exit(f"error: SHA256SUMS.txt for release {tag} contains no valid checksum entries")
 
 candidates = []
 if method == "deb":
@@ -367,13 +447,12 @@ if method == "deb":
     raw = strip_prefix(raw, "prerelease-")
     raw = strip_prefix(raw, "v")
     ver_tilde = raw.replace("-", "~")
-    # GitHub Releases normalizes '~' in uploaded .deb filenames to '.'.
     ver_dot = ver_tilde.replace("~", ".")
     candidates = [
-        f"mcp-studio_{ver_dot}_{arch}.deb",
         f"mcp-studio_{ver_tilde}_{arch}.deb",
+        f"mcp-studio_{ver_dot}_{arch}.deb",
     ]
-    for name in sorted(assets):
+    for name in sorted(entries):
         if name.startswith("mcp-studio_") and name.endswith(f"_{arch}.deb") and name not in candidates:
             candidates.append(name)
 else:
@@ -388,79 +467,37 @@ else:
             f"mcp-studio-{triple_arch}-apple-darwin.tar.gz",
         ]
 
-picked = next((c for c in candidates if c in assets), None)
-if not picked:
-    sys.exit(f"error: no compatible {method} asset for {os_name}/{arch} in release {tag}")
+sums_entry = next((c for c in candidates if c in entries), None)
+if not sums_entry:
+    sys.exit(f"error: no compatible {method} asset for {os_name}/{arch} in {tag} SHA256SUMS.txt")
 
-sums_url = assets.get("SHA256SUMS.txt")
-if not sums_url:
-    sys.exit(f"error: SHA256SUMS.txt missing in release {tag} (refusing unverified install)")
+# GitHub Releases normalizes '~' in uploaded .deb filenames to '.'.
+download_name = sums_entry.replace("~", ".") if method == "deb" else sums_entry
+if not is_safe_asset_name(download_name):
+    sys.exit(f"error: unsafe resolved download filename: {download_name}")
 
-print(f"{picked}\t{assets[picked]}\t{sums_url}")
+asset_url = f"{dl_base}/{tag}/{download_name}"
+print(f"{download_name}\t{sums_entry}\t{asset_url}\t{entries[sums_entry]}")
 PY
 )" || exit 1
 
     ASSET_NAME="$(printf '%s' "${ASSET_INFO}" | cut -f1)"
-    ASSET_URL="$(printf '%s' "${ASSET_INFO}" | cut -f2)"
-    SUMS_URL="$(printf '%s' "${ASSET_INFO}" | cut -f3)"
+    SUMS_ENTRY="$(printf '%s' "${ASSET_INFO}" | cut -f2)"
+    ASSET_URL="$(printf '%s' "${ASSET_INFO}" | cut -f3)"
+    EXPECTED_HASH="$(printf '%s' "${ASSET_INFO}" | cut -f4)"
 }
 
 verify_sha256() {
     FILE_PATH="$1"
-    SUMS_PATH="$2"
-    EXPECTED_ASSET="$3"
-    TAG="$4"
-    PKG_ARCH="$5"
+    TARGET_NAME="$2"
+    EXPECTED_DIGEST="$3"
 
-    EXPECTED_HASH="$(python3 - "${SUMS_PATH}" "${EXPECTED_ASSET}" "${TAG}" "${PKG_ARCH}" <<'PY'
-import sys
-
-sums_path, asset_name, tag, arch = sys.argv[1:5]
-
-
-def strip_prefix(text, prefix):
-    return text[len(prefix):] if text.startswith(prefix) else text
-
-
-accepted = {asset_name}
-if asset_name.endswith(".deb"):
-    # Match both GitHub's '.' filename and SHA256SUMS.txt's '~' Debian version.
-    accepted.add(asset_name.replace(".pre_", "~pre_").replace(".alpha_", "~alpha_").replace(".beta_", "~beta_").replace(".rc_", "~rc_"))
-    raw = strip_prefix(tag, "v")
-    raw = strip_prefix(raw, "release-")
-    raw = strip_prefix(raw, "prerelease-")
-    raw = strip_prefix(raw, "v")
-    ver_tilde = raw.replace("-", "~")
-    accepted.add(f"mcp-studio_{ver_tilde}_{arch}.deb")
-    accepted.add(f"mcp-studio_{ver_tilde.replace('~', '.')}_{arch}.deb")
-
-matches = []
-with open(sums_path, "r", encoding="utf-8") as fh:
-    for raw_line in fh:
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        parts = line.split(None, 1)
-        if len(parts) != 2:
-            continue
-        digest, name = parts
-        name = name.lstrip("*").strip()
-        if name.startswith("./"):
-            name = name[2:]
-        if name in accepted:
-            digest_lc = digest.lower()
-            if len(digest_lc) != 64 or any(c not in "0123456789abcdef" for c in digest_lc):
-                sys.exit(f"error: invalid SHA-256 format for {name}")
-            matches.append(digest_lc)
-
-if not matches:
-    sys.exit(f"error: checksum entry missing for {asset_name}")
-if len(set(matches)) > 1:
-    sys.exit(f"error: conflicting checksum entries found for {asset_name}")
-
-print(matches[0])
-PY
-)" || exit 1
+    case "${EXPECTED_DIGEST}" in
+        ""|*[!0-9a-f]*)
+            err "invalid expected SHA-256 digest for ${TARGET_NAME}"
+            ;;
+    esac
+    [ "${#EXPECTED_DIGEST}" -eq 64 ] || err "invalid expected SHA-256 digest length for ${TARGET_NAME}"
 
     if command -v sha256sum >/dev/null 2>&1; then
         ACTUAL_HASH="$(sha256sum "${FILE_PATH}" | awk '{ print tolower($1) }')"
@@ -470,8 +507,8 @@ PY
         err "sha256sum or shasum is required to verify SHA-256 checksums"
     fi
 
-    if [ "${ACTUAL_HASH}" != "${EXPECTED_HASH}" ]; then
-        err "SHA-256 mismatch for ${EXPECTED_ASSET} (expected ${EXPECTED_HASH}, got ${ACTUAL_HASH})"
+    if [ "${ACTUAL_HASH}" != "${EXPECTED_DIGEST}" ]; then
+        err "SHA-256 mismatch for ${TARGET_NAME} (expected ${EXPECTED_DIGEST}, got ${ACTUAL_HASH})"
     fi
     say "Checksum verified (SHA-256 OK)."
 }
@@ -532,13 +569,20 @@ install_release() {
     fi
 
     DEST_FILE="${TMP_DIR}/${ASSET_NAME}"
-    SUMS_FILE="${TMP_DIR}/SHA256SUMS.txt"
 
     say "Downloading ${ASSET_NAME} (${VERSION})..."
-    curl --proto '=https' --tlsv1.2 -fsSL -o "${DEST_FILE}" "${ASSET_URL}"
-    curl --proto '=https' --tlsv1.2 -fsSL -o "${SUMS_FILE}" "${SUMS_URL}"
+    if ! curl_fetch "${ASSET_URL}" "${DEST_FILE}" "application/octet-stream,*/*;q=0.8"; then
+        if [ "${FETCH_STATUS}" = "404" ] && [ "${SUMS_ENTRY}" != "${ASSET_NAME}" ]; then
+            ALT_URL="${DL_BASE}/${VERSION}/${SUMS_ENTRY}"
+            if ! curl_fetch "${ALT_URL}" "${DEST_FILE}" "application/octet-stream,*/*;q=0.8"; then
+                describe_fetch_error "${SUMS_ENTRY} (${ALT_URL})" "${DEST_FILE}"
+            fi
+        else
+            describe_fetch_error "${ASSET_NAME} (${ASSET_URL})" "${DEST_FILE}"
+        fi
+    fi
 
-    verify_sha256 "${DEST_FILE}" "${SUMS_FILE}" "${ASSET_NAME}" "${VERSION}" "${ARCH}"
+    verify_sha256 "${DEST_FILE}" "${ASSET_NAME}" "${EXPECTED_HASH}"
 
     if [ "${METHOD}" = "deb" ]; then
         # Make temp dir/file readable so apt's unprivileged _apt user does not warn or fail.
