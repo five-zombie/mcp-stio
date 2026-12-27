@@ -1498,6 +1498,7 @@ mod tests {
         UpdaterClient::new(UpdaterEndpointConfig {
             api_base: base_url.to_string(),
             web_base: base_url.to_string(),
+            raw_base: base_url.to_string(),
             repo: "five-zombie/mcp-stio".to_string(),
             ssrf_policy: SsrfPolicy {
                 allow_private_dev: true,

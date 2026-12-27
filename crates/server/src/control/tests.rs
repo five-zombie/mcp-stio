@@ -3915,8 +3915,10 @@ async fn t45_6_system_updates_api_cache_csrf_diff_and_rate_limit() {
 
     let hit_count = Arc::new(AtomicUsize::new(0));
     let force_429 = Arc::new(AtomicBool::new(false));
+    let include_v001 = Arc::new(AtomicBool::new(false));
     let hit_clone = Arc::clone(&hit_count);
     let rl_clone = Arc::clone(&force_429);
+    let v001_clone = Arc::clone(&include_v001);
 
     let asset_name = mcp_studio_core::versioning::current_platform_asset()
         .map(|a| a.asset_name.to_string())
@@ -3946,7 +3948,83 @@ async fn t45_6_system_updates_api_cache_csrf_diff_and_rate_limit() {
                     json!({ "message": "API rate limit exceeded" }).to_string(),
                 )
             } else {
+                let mut raw_releases = vec![
+                    json!({
+                        "tag_name": "v0.3.0",
+                        "name": "MCP Studio v0.3.0",
+                        "body": "<!-- mcp-studio-update: safe -->\n## Summary\n- Release 0.3.0.",
+                        "prerelease": false,
+                        "draft": false,
+                        "published_at": "2026-12-20T00:00:00Z",
+                        "html_url": "",
+                        "assets": [
+                            {
+                                "name": asset_clone,
+                                "size": 2048,
+                                "browser_download_url": "",
+                                "content_type": "application/gzip"
+                            },
+                            {
+                                "name": "other-platform.bin",
+                                "size": 512,
+                                "browser_download_url": "",
+                                "content_type": "application/octet-stream"
+                            }
+                        ]
+                    }),
+                    json!({
+                        "tag_name": "v0.2.8",
+                        "name": "MCP Studio v0.2.8",
+                        "body": "<!-- mcp-studio-update: minor-breaking -->\n## Migration Notes\n- Split session roles.\n## Schema Impact\n- v1-clean-8 -> v1-clean-9",
+                        "prerelease": false,
+                        "draft": false,
+                        "published_at": "2026-12-15T00:00:00Z",
+                        "html_url": "",
+                        "assets": []
+                    }),
+                    json!({
+                        "tag_name": "v0.3.1-pre",
+                        "name": "MCP Studio v0.3.1-pre",
+                        "body": "<!-- mcp-studio-update: safe -->",
+                        "prerelease": true,
+                        "draft": false,
+                        "published_at": "2026-12-22T00:00:00Z",
+                        "html_url": "",
+                        "assets": []
+                    }),
+                    json!({
+                        "tag_name": "v0.4.0-draft",
+                        "name": "Draft",
+                        "body": "",
+                        "prerelease": false,
+                        "draft": true,
+                        "published_at": "2026-12-25T00:00:00Z",
+                        "html_url": "",
+                        "assets": []
+                    }),
+                ];
+                if v001_clone.load(Ordering::SeqCst) {
+                    raw_releases.push(json!({
+                        "tag_name": "v0.0.1",
+                        "body": "<!-- mcp-studio-update: safe -->",
+                        "prerelease": false,
+                        "draft": false,
+                        "published_at": "2026-11-01T00:00:00Z",
+                        "html_url": "",
+                        "assets": []
+                    }));
+                }
+                let raw_index = json!({
+                    "schema_version": 1,
+                    "generated_at": "2026-12-27T16:00:00Z",
+                    "repo": "five-zombie/mcp-stio",
+                    "releases": raw_releases,
+                })
+                .to_string();
                 match path {
+                    "/five-zombie/mcp-stio/release-index/releases.json" => {
+                        (200, "OK", "", raw_index)
+                    }
                     "/repos/five-zombie/mcp-stio/releases/latest" => (
                         200,
                         "OK",
@@ -4185,7 +4263,7 @@ async fn t45_6_system_updates_api_cache_csrf_diff_and_rate_limit() {
             .contains("Split session roles.")
     );
     let hits_after_status = hit_count.load(Ordering::SeqCst);
-    assert_eq!(hits_after_status, 2);
+    assert_eq!(hits_after_status, 1);
 
     let st_cached_r = app
         .clone()
@@ -4271,6 +4349,7 @@ async fn t45_6_system_updates_api_cache_csrf_diff_and_rate_limit() {
         );
     }
 
+    let hits_before_releases = hit_count.load(Ordering::SeqCst);
     let rel_r = app
         .clone()
         .oneshot(req(
@@ -4283,7 +4362,13 @@ async fn t45_6_system_updates_api_cache_csrf_diff_and_rate_limit() {
         .await
         .unwrap();
     assert_eq!(rel_r.status(), StatusCode::OK);
+    assert_eq!(
+        hit_count.load(Ordering::SeqCst),
+        hits_before_releases,
+        "releases page 1 must reuse cached scan list with zero extra HTTP hits"
+    );
     let (_, rel_j) = cookie_and_json(rel_r).await;
+    assert_eq!(rel_j["data"]["has_more"], false);
     let items = rel_j["data"]["items"].as_array().unwrap();
     assert_eq!(items.len(), 2);
     assert_eq!(items[0]["tag_name"], "v0.3.0");
@@ -4330,6 +4415,7 @@ async fn t45_6_system_updates_api_cache_csrf_diff_and_rate_limit() {
     );
     assert_eq!(diff_j["data"]["schema_impacts"][0]["tag_name"], "v0.2.8");
 
+    include_v001.store(true, Ordering::SeqCst);
     let down_r = app
         .clone()
         .oneshot(req(

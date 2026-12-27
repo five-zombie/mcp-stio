@@ -269,6 +269,70 @@ jobs:
           body_path: ${{ steps.release_body.outputs.path }}
           files: artifacts/*
 
+      - name: Update release-index branch (releases.json)
+        if: startsWith(github.ref, 'refs/tags/') || inputs.tag != ''
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          RELEASE_NAME: "MCP Studio ${{ inputs.tag || github.ref_name }} (Prerelease)"
+          BODY_PATH: ${{ steps.release_body.outputs.path }}
+          REPO_SLUG: ${{ github.repository }}
+          IS_PRERELEASE: "true"
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORK_DIR="${RUNNER_TEMP}/release-index-work"
+          UPDATER="${RUNNER_TEMP}/update_release_index.py"
+          ARTIFACTS_ABS="${PWD}/artifacts"
+          PUBLISHED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          cp scripts/update_release_index.py "${UPDATER}"
+
+          AUTH_B64="$(printf 'x-access-token:%s' "${GITHUB_TOKEN}" | base64 -w0)"
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}"
+
+          for attempt in 1 2 3; do
+            rm -rf "${WORK_DIR}"
+            mkdir -p "${WORK_DIR}"
+            if git ls-remote --exit-code --heads "https://github.com/${REPO_SLUG}.git" release-index >/dev/null 2>&1; then
+              git clone --depth=1 --branch release-index "https://github.com/${REPO_SLUG}.git" "${WORK_DIR}"
+            else
+              git -C "${WORK_DIR}" init -q
+              git -C "${WORK_DIR}" checkout --orphan release-index -q
+              git -C "${WORK_DIR}" remote add origin "https://github.com/${REPO_SLUG}.git"
+            fi
+
+            git -C "${WORK_DIR}" config user.name "github-actions[bot]"
+            git -C "${WORK_DIR}" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+            python3 "${UPDATER}" upsert \
+              --index-file "${WORK_DIR}/releases.json" \
+              --repo "${REPO_SLUG}" \
+              --tag "${RELEASE_TAG}" \
+              --name "${RELEASE_NAME}" \
+              --prerelease "${IS_PRERELEASE}" \
+              --published-at "${PUBLISHED_AT}" \
+              --body-file "${BODY_PATH}" \
+              --artifacts-dir "${ARTIFACTS_ABS}" \
+              --sums-file "${ARTIFACTS_ABS}/SHA256SUMS.txt"
+
+            git -C "${WORK_DIR}" add releases.json
+            if git -C "${WORK_DIR}" diff --cached --quiet; then
+              echo "release-index unchanged for ${RELEASE_TAG}"
+              exit 0
+            fi
+            git -C "${WORK_DIR}" commit -m "chore(release-index): update releases.json for ${RELEASE_TAG} [skip ci]"
+            if git -C "${WORK_DIR}" push origin HEAD:release-index; then
+              echo "Published release-index for ${RELEASE_TAG}"
+              exit 0
+            fi
+            echo "Push to release-index failed (attempt ${attempt}/3); retrying..."
+            sleep $((attempt * 2))
+          done
+          echo "::error::Failed to push releases.json to release-index after 3 attempts."
+          exit 1
+
   publish-container:
     name: Publish Prerelease Container Image (GHCR)
     needs: build-and-package

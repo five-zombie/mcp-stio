@@ -2,10 +2,15 @@
 set -eu
 
 REPO="five-zombie/mcp-stio"
+RAW_HOST="raw.githubusercontent.com"
+INDEX_BRANCH="release-index"
+INDEX_URL="https://${RAW_HOST}/${REPO}/${INDEX_BRANCH}/releases.json"
 ATOM_URL="https://github.com/${REPO}/releases.atom"
 DL_BASE="https://github.com/${REPO}/releases/download"
 USER_AGENT="mcp-studio-installer/1.0"
 FETCH_STATUS=""
+INDEX_FILE=""
+LIST_SOURCE="direct"
 
 VERSION="${MCP_STUDIO_VERSION:-}"
 METHOD="${MCP_STUDIO_METHOD:-}"
@@ -235,6 +240,56 @@ detect_platform() {
     fi
 }
 
+parse_releases_index() {
+    JSON_FILE="$1"
+    python3 - "${JSON_FILE}" "${STABLE_ONLY}" <<'PY'
+import json
+import re
+import sys
+
+json_path, stable_only_flag = sys.argv[1:3]
+stable_only = stable_only_flag == "1"
+tag_re = re.compile(r"^[A-Za-z0-9._-]+$")
+
+try:
+    with open(json_path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+except (OSError, json.JSONDecodeError) as exc:
+    sys.exit(f"error: failed to parse releases.json: {exc}")
+
+if not isinstance(data, dict):
+    sys.exit("error: unexpected releases.json format (expected JSON object)")
+
+if data.get("schema_version") != 1:
+    sys.exit(f"error: unsupported releases.json schema_version: {data.get('schema_version')!r} (expected 1)")
+
+releases = data.get("releases")
+if not isinstance(releases, list):
+    sys.exit("error: releases.json missing 'releases' array")
+
+seen = set()
+for rel in releases:
+    if not isinstance(rel, dict) or rel.get("draft"):
+        continue
+    tag = rel.get("tag_name")
+    if not isinstance(tag, str):
+        continue
+    tag = tag.strip()
+    if not tag or ".." in tag or not tag_re.match(tag) or tag in seen:
+        continue
+    seen.add(tag)
+
+    pre = bool(rel.get("prerelease"))
+    if stable_only and pre:
+        continue
+
+    kind = "prerelease" if pre else "stable"
+    pub = rel.get("published_at") or rel.get("created_at") or ""
+    date = pub[:10] if isinstance(pub, str) and len(pub) >= 10 else "unknown"
+    print(f"{tag}\t{kind}\t{date}")
+PY
+}
+
 parse_releases_atom() {
     ATOM_FILE="$1"
     python3 - "${ATOM_FILE}" "${REPO}" "${STABLE_ONLY}" <<'PY'
@@ -322,24 +377,35 @@ select_version() {
         return 0
     fi
 
-    ATOM_FILE="${TMP_DIR}/releases.atom"
-    if ! curl_fetch "${ATOM_URL}" "${ATOM_FILE}" "application/atom+xml,application/xml,text/xml;q=0.9,*/*;q=0.8"; then
-        describe_fetch_error "releases feed (${ATOM_URL})" "${ATOM_FILE}"
-    fi
-
     LIST_FILE="${TMP_DIR}/releases.tsv"
-    parse_releases_atom "${ATOM_FILE}" > "${LIST_FILE}"
-    [ -s "${LIST_FILE}" ] || err "no matching releases found in ${ATOM_URL}"
+    RAW_INDEX_PATH="${TMP_DIR}/releases.json"
+    if curl_fetch "${INDEX_URL}" "${RAW_INDEX_PATH}" "application/json,*/*;q=0.8"; then
+        INDEX_FILE="${RAW_INDEX_PATH}"
+        LIST_SOURCE="releases.json"
+        parse_releases_index "${INDEX_FILE}" > "${LIST_FILE}"
+        [ -s "${LIST_FILE}" ] || err "no matching releases found in ${INDEX_URL}"
+    elif [ "${FETCH_STATUS}" = "404" ]; then
+        say "Note: release-index releases.json not found (HTTP 404); falling back to releases.atom."
+        ATOM_FILE="${TMP_DIR}/releases.atom"
+        if ! curl_fetch "${ATOM_URL}" "${ATOM_FILE}" "application/atom+xml,application/xml,text/xml;q=0.9,*/*;q=0.8"; then
+            describe_fetch_error "releases feed (${ATOM_URL})" "${ATOM_FILE}"
+        fi
+        LIST_SOURCE="releases.atom"
+        parse_releases_atom "${ATOM_FILE}" > "${LIST_FILE}"
+        [ -s "${LIST_FILE}" ] || err "no matching releases found in ${ATOM_URL}"
+    else
+        describe_fetch_error "releases index (${INDEX_URL})" "${RAW_INDEX_PATH}"
+    fi
 
     if [ "${ASSUME_YES}" = "1" ] || ! has_tty; then
         VERSION="$(awk -F '\t' 'NR == 1 { print $1 }' "${LIST_FILE}")"
         validate_tag "${VERSION}"
-        say "Non-interactive mode: selecting latest matching release ${VERSION}"
+        say "Non-interactive mode: selecting latest matching release ${VERSION} (via ${LIST_SOURCE})"
         return 0
     fi
 
     say ""
-    say "Available releases for ${REPO} (via releases.atom):"
+    say "Available releases for ${REPO} (via ${LIST_SOURCE}):"
     awk -F '\t' '{ printf "  [%d] %-16s (%s, %s)\n", NR, $1, $2, $3 }' "${LIST_FILE}"
     TOTAL_COUNT="$(wc -l < "${LIST_FILE}" | tr -d ' ')"
 
@@ -399,11 +465,12 @@ resolve_assets() {
         describe_fetch_error "SHA256SUMS.txt for release '${VERSION}' (${SUMS_URL})" "${SUMS_FILE}"
     fi
 
-    ASSET_INFO="$(python3 - "${SUMS_FILE}" "${VERSION}" "${OS}" "${ARCH}" "${TRIPLE_ARCH}" "${METHOD}" "${DL_BASE}" <<'PY'
+    ASSET_INFO="$(python3 - "${SUMS_FILE}" "${VERSION}" "${OS}" "${ARCH}" "${TRIPLE_ARCH}" "${METHOD}" "${DL_BASE}" "${INDEX_FILE}" <<'PY'
+import json
 import re
 import sys
 
-sums_path, tag, os_name, arch, triple_arch, method, dl_base = sys.argv[1:8]
+sums_path, tag, os_name, arch, triple_arch, method, dl_base, index_path = sys.argv[1:9]
 name_re = re.compile(r"^[A-Za-z0-9._~-]+$")
 
 
@@ -476,8 +543,25 @@ download_name = sums_entry.replace("~", ".") if method == "deb" else sums_entry
 if not is_safe_asset_name(download_name):
     sys.exit(f"error: unsafe resolved download filename: {download_name}")
 
+expected_sha = entries[sums_entry]
+if index_path:
+    with open(index_path, "r", encoding="utf-8") as fh:
+        idx_data = json.load(fh)
+    rel = next((r for r in idx_data.get("releases", []) if isinstance(r, dict) and r.get("tag_name") == tag), None)
+    if rel:
+        for item in rel.get("assets") or []:
+            if not isinstance(item, dict):
+                continue
+            item_name = item.get("name")
+            item_sha = item.get("sha256")
+            if item_name in (download_name, sums_entry) and isinstance(item_sha, str) and item_sha:
+                if item_sha.lower() != expected_sha:
+                    sys.exit(
+                        f"error: SHA-256 mismatch between releases.json and SHA256SUMS.txt for {item_name}"
+                    )
+
 asset_url = f"{dl_base}/{tag}/{download_name}"
-print(f"{download_name}\t{sums_entry}\t{asset_url}\t{entries[sums_entry]}")
+print(f"{download_name}\t{sums_entry}\t{asset_url}\t{expected_sha}")
 PY
 )" || exit 1
 
@@ -555,6 +639,7 @@ install_release() {
     if [ "${DRY_RUN}" = "1" ]; then
         say ""
         say "Dry run summary:"
+        say "  Source:    ${LIST_SOURCE}"
         say "  Release:   ${VERSION}"
         say "  Method:    ${METHOD}"
         say "  Asset:     ${ASSET_NAME}"

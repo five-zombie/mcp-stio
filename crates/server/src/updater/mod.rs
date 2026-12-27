@@ -46,6 +46,18 @@ pub const GITHUB_API_BASE: &str = "https://api.github.com";
 /// Official GitHub web base URL used for direct release downloads and compare links.
 pub const GITHUB_WEB_BASE: &str = "https://github.com";
 
+/// Official GitHub raw content base URL used for the static `releases.json` index.
+pub const GITHUB_RAW_BASE: &str = "https://raw.githubusercontent.com";
+
+/// Branch storing the static `releases.json` index (avoids `api.github.com` quotas).
+pub const RELEASE_INDEX_BRANCH: &str = "release-index";
+
+/// Filename of the static release metadata index published to `RELEASE_INDEX_BRANCH`.
+pub const RELEASE_INDEX_FILENAME: &str = "releases.json";
+
+/// Expected `schema_version` inside `releases.json`.
+pub const RELEASE_INDEX_SCHEMA_VERSION: u64 = 1;
+
 /// Per-phase connect timeout for updater requests.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 

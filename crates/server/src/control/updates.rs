@@ -165,25 +165,69 @@ pub(super) async fn system_updates_releases(
     let client = build_updater_client(&state)?;
     let releases_url = client.releases_page_url();
 
-    let (cached_page, active_rl) = {
+    let (cached_page, cached_scan, active_rl) = {
         let mut cache = mcp_studio_core::lock(&state.control.updater_cache);
         let entry = cache.get_release_page(DEFAULT_RELEASE_REPO, per_page, valid_page, now);
+        let scan = if entry.as_ref().is_some_and(|hit| !hit.stale) {
+            None
+        } else {
+            cache.get_release_page(DEFAULT_RELEASE_REPO, RELEASE_SCAN_PER_PAGE, 1, now)
+        };
         let rl = cache.active_rate_limit(now).cloned();
-        (entry, rl)
+        (entry, scan, rl)
     };
 
-    let (raw_releases, checked_at_ms, stale, rate_limited, rl_info) = match cached_page {
-        Some(hit) if !hit.stale => (
-            hit.value,
-            Some(hit.checked_at_ms),
-            false,
-            active_rl.is_some(),
-            active_rl,
-        ),
-        stale_opt => {
-            let client_bg = client.clone();
-            let fetched =
-                tokio::task::spawn_blocking(move || client_bg.fetch_releases(per_page, valid_page))
+    let sliced_from_scan = cached_scan
+        .as_ref()
+        .filter(|scan| !scan.stale)
+        .and_then(|scan| {
+            let offset =
+                (valid_page.saturating_sub(1) as usize).saturating_mul(usize::from(per_page));
+            let scan_complete = scan.value.len() < usize::from(RELEASE_SCAN_PER_PAGE);
+            if offset < scan.value.len() || scan_complete {
+                let slice: Vec<GitHubRelease> = scan
+                    .value
+                    .iter()
+                    .skip(offset)
+                    .take(usize::from(per_page))
+                    .cloned()
+                    .collect();
+                let more = if scan_complete {
+                    offset.saturating_add(slice.len()) < scan.value.len()
+                } else {
+                    slice.len() >= usize::from(per_page)
+                };
+                Some((slice, scan.checked_at_ms, more))
+            } else {
+                None
+            }
+        });
+
+    let (raw_releases, checked_at_ms, stale, rate_limited, rl_info, has_more_override) =
+        match cached_page {
+            Some(hit) if !hit.stale => (
+                hit.value,
+                Some(hit.checked_at_ms),
+                false,
+                active_rl.is_some(),
+                active_rl,
+                None,
+            ),
+            stale_opt => {
+                if let Some((slice, scan_ts, more)) = sliced_from_scan {
+                    (
+                        slice,
+                        Some(scan_ts),
+                        false,
+                        active_rl.is_some(),
+                        active_rl,
+                        Some(more),
+                    )
+                } else {
+                    let client_bg = client.clone();
+                    let fetched = tokio::task::spawn_blocking(move || {
+                        client_bg.fetch_releases(per_page, valid_page)
+                    })
                     .await
                     .map_err(|e| {
                         ApiError::owned(
@@ -193,46 +237,55 @@ pub(super) async fn system_updates_releases(
                         )
                     })?;
 
-            match fetched {
-                Ok(list) => {
-                    let fetched_at = now_ms();
-                    let mut cache = mcp_studio_core::lock(&state.control.updater_cache);
-                    cache.put_release_page(
-                        DEFAULT_RELEASE_REPO,
-                        per_page,
-                        valid_page,
-                        list.clone(),
-                        fetched_at,
-                    );
-                    (list, Some(fetched_at), false, false, None)
-                }
-                Err(UpdaterError::RateLimited(info)) => {
-                    let mut cache = mcp_studio_core::lock(&state.control.updater_cache);
-                    cache.record_rate_limit(info.clone(), now_ms());
-                    if let Some(hit) = stale_opt {
-                        (hit.value, Some(hit.checked_at_ms), true, true, Some(info))
-                    } else {
-                        (Vec::new(), None, true, true, Some(info))
-                    }
-                }
-                Err(err) => {
-                    if let Some(hit) = stale_opt {
-                        (
-                            hit.value,
-                            Some(hit.checked_at_ms),
-                            true,
-                            active_rl.is_some(),
-                            active_rl,
-                        )
-                    } else {
-                        return Err(map_updater_error(err));
+                    match fetched {
+                        Ok(list) => {
+                            let fetched_at = now_ms();
+                            let mut cache = mcp_studio_core::lock(&state.control.updater_cache);
+                            cache.put_release_page(
+                                DEFAULT_RELEASE_REPO,
+                                per_page,
+                                valid_page,
+                                list.clone(),
+                                fetched_at,
+                            );
+                            (list, Some(fetched_at), false, false, None, None)
+                        }
+                        Err(UpdaterError::RateLimited(info)) => {
+                            let mut cache = mcp_studio_core::lock(&state.control.updater_cache);
+                            cache.record_rate_limit(info.clone(), now_ms());
+                            if let Some(hit) = stale_opt {
+                                (
+                                    hit.value,
+                                    Some(hit.checked_at_ms),
+                                    true,
+                                    true,
+                                    Some(info),
+                                    None,
+                                )
+                            } else {
+                                (Vec::new(), None, true, true, Some(info), None)
+                            }
+                        }
+                        Err(err) => {
+                            if let Some(hit) = stale_opt {
+                                (
+                                    hit.value,
+                                    Some(hit.checked_at_ms),
+                                    true,
+                                    active_rl.is_some(),
+                                    active_rl,
+                                    None,
+                                )
+                            } else {
+                                return Err(map_updater_error(err));
+                            }
+                        }
                     }
                 }
             }
-        }
-    };
+        };
 
-    let has_more = raw_releases.len() >= usize::from(per_page);
+    let has_more = has_more_override.unwrap_or(raw_releases.len() >= usize::from(per_page));
     let current_ver = SemVer::parse(VERSION).ok();
     let platform_asset_name = match current_platform_asset() {
         Ok(a) => Some(a.asset_name),
@@ -769,12 +822,7 @@ async fn fetch_or_cache_status(
 
     let client_bg = client.clone();
     let fetch_res = tokio::task::spawn_blocking(move || {
-        let latest = client_bg.fetch_latest_release(include_pre)?;
-        let (scan, scan_err) = match client_bg.fetch_releases(RELEASE_SCAN_PER_PAGE, 1) {
-            Ok(list) => (Some(list), None),
-            Err(e) => (None, Some(e.to_string())),
-        };
-        Ok::<_, UpdaterError>((latest, scan, scan_err))
+        client_bg.fetch_status_snapshot(include_pre, RELEASE_SCAN_PER_PAGE)
     })
     .await
     .map_err(|e| {
@@ -1056,7 +1104,8 @@ fn build_updater_client(state: &SharedState) -> Result<UpdaterClient, ApiError> 
         {
             return UpdaterClient::new(crate::updater::UpdaterEndpointConfig {
                 api_base: base_url.clone(),
-                web_base: base_url,
+                web_base: base_url.clone(),
+                raw_base: base_url,
                 repo: DEFAULT_RELEASE_REPO.to_string(),
                 github_token: None,
                 ssrf_policy: policy,

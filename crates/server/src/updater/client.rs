@@ -22,9 +22,10 @@ use crate::outbound::{resolve_redirect_url, verify_resolved_ips};
 
 use super::{
     DEFAULT_CONNECT_TIMEOUT, DownloadDigest, GITHUB_API_BASE, GITHUB_API_TIMEOUT,
-    GITHUB_DOWNLOAD_TIMEOUT, GITHUB_WEB_BASE, GitHubChangedFile, GitHubCommitSummary,
-    GitHubCompareResponse, GitHubRelease, GitHubReleaseAsset, MAX_API_RESPONSE_BYTES,
-    MAX_CHECKSUM_BYTES, MAX_DOWNLOAD_BYTES, RateLimitInfo, UpdaterError,
+    GITHUB_DOWNLOAD_TIMEOUT, GITHUB_RAW_BASE, GITHUB_WEB_BASE, GitHubChangedFile,
+    GitHubCommitSummary, GitHubCompareResponse, GitHubRelease, GitHubReleaseAsset,
+    MAX_API_RESPONSE_BYTES, MAX_CHECKSUM_BYTES, MAX_DOWNLOAD_BYTES, RELEASE_INDEX_BRANCH,
+    RELEASE_INDEX_FILENAME, RELEASE_INDEX_SCHEMA_VERSION, RateLimitInfo, UpdaterError,
 };
 
 const GITHUB_API_HOST: &str = "api.github.com";
@@ -34,11 +35,16 @@ const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 const COMPARE_TRUNCATION_FILES_THRESHOLD: usize = 300;
 const PRERELEASE_SCAN_PER_PAGE: u8 = 30;
 
+/// Latest release plus optional scan list and non-fatal scan error message.
+pub type StatusSnapshot = (GitHubRelease, Option<Vec<GitHubRelease>>, Option<String>);
+
 /// Configuration for connecting to GitHub Releases or an explicit mirror URL.
 #[derive(Clone)]
 pub struct UpdaterEndpointConfig {
     pub api_base: String,
     pub web_base: String,
+    pub raw_base: String,
+    pub release_index_branch: String,
     pub repo: String,
     /// Optional token read from `GITHUB_TOKEN`; forwarded only to official GitHub HTTPS hosts.
     pub github_token: Option<Zeroizing<String>>,
@@ -54,6 +60,8 @@ impl fmt::Debug for UpdaterEndpointConfig {
         f.debug_struct("UpdaterEndpointConfig")
             .field("api_base", &self.api_base)
             .field("web_base", &self.web_base)
+            .field("raw_base", &self.raw_base)
+            .field("release_index_branch", &self.release_index_branch)
             .field("repo", &self.repo)
             .field(
                 "github_token",
@@ -73,6 +81,8 @@ impl Default for UpdaterEndpointConfig {
         Self {
             api_base: GITHUB_API_BASE.to_string(),
             web_base: GITHUB_WEB_BASE.to_string(),
+            raw_base: GITHUB_RAW_BASE.to_string(),
+            release_index_branch: RELEASE_INDEX_BRANCH.to_string(),
             repo: DEFAULT_RELEASE_REPO.to_string(),
             github_token: None,
             ssrf_policy: SsrfPolicy::default(),
@@ -98,9 +108,14 @@ impl UpdaterClient {
             .map_err(|e| UpdaterError::InvalidConfig(format!("invalid repo slug: {e}")))?;
         cfg.api_base = cfg.api_base.trim().trim_end_matches('/').to_string();
         cfg.web_base = cfg.web_base.trim().trim_end_matches('/').to_string();
+        cfg.raw_base = cfg.raw_base.trim().trim_end_matches('/').to_string();
+        cfg.release_index_branch = cfg.release_index_branch.trim().to_string();
+        encode_path_segment(&cfg.release_index_branch)?;
         validate_upstream_url(&cfg.api_base, cfg.ssrf_policy)
             .map_err(|e| UpdaterError::UnsafeUrl(e.to_string()))?;
         validate_upstream_url(&cfg.web_base, cfg.ssrf_policy)
+            .map_err(|e| UpdaterError::UnsafeUrl(e.to_string()))?;
+        validate_upstream_url(&cfg.raw_base, cfg.ssrf_policy)
             .map_err(|e| UpdaterError::UnsafeUrl(e.to_string()))?;
         cfg.github_token = cfg
             .github_token
@@ -123,7 +138,8 @@ impl UpdaterClient {
         if let Some(base) = base_url.map(str::trim).filter(|s| !s.is_empty()) {
             let trimmed = base.trim_end_matches('/').to_string();
             cfg.api_base = trimmed.clone();
-            cfg.web_base = trimmed;
+            cfg.web_base = trimmed.clone();
+            cfg.raw_base = trimmed;
         }
         if let Ok(tok) = std::env::var("GITHUB_TOKEN") {
             let trimmed = tok.trim();
@@ -153,8 +169,106 @@ impl UpdaterClient {
         format!("{}/{}/compare/{f}...{t}", self.cfg.web_base, self.cfg.repo)
     }
 
-    /// Fetch `/repos/{repo}/releases/latest` (stable releases only).
+    /// URL of the static `releases.json` index served via `raw.githubusercontent.com`.
+    pub fn release_index_url(&self) -> String {
+        let branch_enc = encode_path_segment(&self.cfg.release_index_branch)
+            .unwrap_or_else(|_| self.cfg.release_index_branch.clone());
+        format!(
+            "{}/{}/{branch_enc}/{RELEASE_INDEX_FILENAME}",
+            self.cfg.raw_base, self.cfg.repo
+        )
+    }
+
+    /// Fetch the static `releases.json` index from `raw_base` (zero REST API quota cost).
+    pub fn fetch_release_index(&self) -> Result<Vec<GitHubRelease>, UpdaterError> {
+        let url = self.release_index_url();
+        let value = self.get_json_raw(&url)?;
+        parse_release_index(&value)
+    }
+
+    /// Fetch latest release and full scan list in a single request when `raw` index is present.
+    /// Falls back to GitHub REST API only if `releases.json` returns HTTP 404.
+    pub fn fetch_status_snapshot(
+        &self,
+        include_prerelease: bool,
+        scan_per_page: u8,
+    ) -> Result<StatusSnapshot, UpdaterError> {
+        match self.fetch_release_index() {
+            Ok(releases) => {
+                let latest = select_latest_from_list(&releases, include_prerelease)?;
+                Ok((latest, Some(releases), None))
+            }
+            Err(UpdaterError::NotFound(_)) => {
+                let latest = self.fetch_latest_release_api(include_prerelease)?;
+                let (scan, scan_err) = match self.fetch_releases_api(scan_per_page, 1) {
+                    Ok(list) => (Some(list), None),
+                    Err(e) => (None, Some(e.to_string())),
+                };
+                Ok((latest, scan, scan_err))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Fetch latest stable release via `raw` `releases.json` (fallback to API on HTTP 404).
     pub fn fetch_latest_stable(&self) -> Result<GitHubRelease, UpdaterError> {
+        match self.fetch_release_index() {
+            Ok(releases) => select_latest_from_list(&releases, false),
+            Err(UpdaterError::NotFound(_)) => self.fetch_latest_stable_api(),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Fetch a paginated list of releases via `raw` `releases.json` (fallback to API on HTTP 404).
+    pub fn fetch_releases(
+        &self,
+        per_page: u8,
+        page: u32,
+    ) -> Result<Vec<GitHubRelease>, UpdaterError> {
+        let (valid_limit, valid_page) = validate_list_pagination(u32::from(per_page), page)?;
+        match self.fetch_release_index() {
+            Ok(releases) => {
+                let offset = (valid_page.saturating_sub(1) as usize)
+                    .saturating_mul(usize::from(valid_limit));
+                Ok(releases
+                    .into_iter()
+                    .skip(offset)
+                    .take(usize::from(valid_limit))
+                    .collect())
+            }
+            Err(UpdaterError::NotFound(_)) => self.fetch_releases_api(valid_limit, valid_page),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Resolve the latest non-draft release for the selected channel via `raw` `releases.json`
+    /// (fallback to API on HTTP 404).
+    pub fn fetch_latest_release(
+        &self,
+        include_prerelease: bool,
+    ) -> Result<GitHubRelease, UpdaterError> {
+        match self.fetch_release_index() {
+            Ok(releases) => select_latest_from_list(&releases, include_prerelease),
+            Err(UpdaterError::NotFound(_)) => self.fetch_latest_release_api(include_prerelease),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Fetch metadata for a specific Git release tag via `raw` `releases.json`
+    /// (fallback to API on HTTP 404).
+    pub fn fetch_release_by_tag(&self, tag: &str) -> Result<GitHubRelease, UpdaterError> {
+        let _ = encode_path_segment(tag)?;
+        match self.fetch_release_index() {
+            Ok(releases) => releases
+                .into_iter()
+                .find(|r| r.tag_name == tag)
+                .ok_or_else(|| UpdaterError::NotFound(format!("release tag {tag} not found"))),
+            Err(UpdaterError::NotFound(_)) => self.fetch_release_by_tag_api(tag),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn fetch_latest_stable_api(&self) -> Result<GitHubRelease, UpdaterError> {
         let url = format!(
             "{}/repos/{}/releases/latest",
             self.cfg.api_base, self.cfg.repo
@@ -163,13 +277,11 @@ impl UpdaterClient {
         parse_github_release(&value)
     }
 
-    /// Fetch a paginated list of releases (`/repos/{repo}/releases?per_page=N&page=P`).
-    pub fn fetch_releases(
+    fn fetch_releases_api(
         &self,
-        per_page: u8,
-        page: u32,
+        valid_limit: u8,
+        valid_page: u32,
     ) -> Result<Vec<GitHubRelease>, UpdaterError> {
-        let (valid_limit, valid_page) = validate_list_pagination(u32::from(per_page), page)?;
         let url = format!(
             "{}/repos/{}/releases?per_page={valid_limit}&page={valid_page}",
             self.cfg.api_base, self.cfg.repo
@@ -185,42 +297,18 @@ impl UpdaterClient {
         Ok(out)
     }
 
-    /// Resolve the latest non-draft release for the selected channel.
-    pub fn fetch_latest_release(
+    fn fetch_latest_release_api(
         &self,
         include_prerelease: bool,
     ) -> Result<GitHubRelease, UpdaterError> {
         if !include_prerelease {
-            return self.fetch_latest_stable();
+            return self.fetch_latest_stable_api();
         }
-        let releases = self.fetch_releases(PRERELEASE_SCAN_PER_PAGE, 1)?;
-        let non_draft: Vec<GitHubRelease> = releases.into_iter().filter(|r| !r.draft).collect();
-        if non_draft.is_empty() {
-            return Err(UpdaterError::NotFound(
-                "no published releases found".to_string(),
-            ));
-        }
-        let mut best: Option<(SemVer, GitHubRelease)> = None;
-        let fallback = non_draft.first().cloned();
-        for rel in non_draft {
-            if let Ok(ver) = SemVer::parse(&rel.tag_name) {
-                let replace = match &best {
-                    None => true,
-                    Some((prev, _)) => ver > *prev,
-                };
-                if replace {
-                    best = Some((ver, rel));
-                }
-            }
-        }
-        if let Some((_, rel)) = best {
-            return Ok(rel);
-        }
-        fallback.ok_or_else(|| UpdaterError::NotFound("no published releases found".to_string()))
+        let releases = self.fetch_releases_api(PRERELEASE_SCAN_PER_PAGE, 1)?;
+        select_latest_from_list(&releases, true)
     }
 
-    /// Fetch metadata for a specific Git release tag (`/repos/{repo}/releases/tags/{tag}`).
-    pub fn fetch_release_by_tag(&self, tag: &str) -> Result<GitHubRelease, UpdaterError> {
+    fn fetch_release_by_tag_api(&self, tag: &str) -> Result<GitHubRelease, UpdaterError> {
         let encoded = encode_path_segment(tag)?;
         let url = format!(
             "{}/repos/{}/releases/tags/{encoded}",
@@ -314,7 +402,15 @@ impl UpdaterClient {
     }
 
     fn get_json(&self, url: &str) -> Result<Value, UpdaterError> {
-        let resp = self.send_get(url, true, self.cfg.api_timeout)?;
+        self.get_json_with_mode(url, true)
+    }
+
+    fn get_json_raw(&self, url: &str) -> Result<Value, UpdaterError> {
+        self.get_json_with_mode(url, false)
+    }
+
+    fn get_json_with_mode(&self, url: &str, is_api_request: bool) -> Result<Value, UpdaterError> {
+        let resp = self.send_get(url, is_api_request, self.cfg.api_timeout)?;
         let bytes = read_capped_bytes(resp, MAX_API_RESPONSE_BYTES)?;
         let text = String::from_utf8(bytes).map_err(|_| UpdaterError::InvalidUtf8)?;
         serde_json::from_str::<Value>(&text)
@@ -510,6 +606,59 @@ fn encode_path_segment(raw: &str) -> Result<String, UpdaterError> {
         }
     }
     Ok(out)
+}
+
+fn parse_release_index(v: &Value) -> Result<Vec<GitHubRelease>, UpdaterError> {
+    let schema = v
+        .get("schema_version")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| {
+            UpdaterError::InvalidJson("release index missing schema_version".to_string())
+        })?;
+    if schema != RELEASE_INDEX_SCHEMA_VERSION {
+        return Err(UpdaterError::InvalidJson(format!(
+            "unsupported release index schema_version {schema} (expected {RELEASE_INDEX_SCHEMA_VERSION})"
+        )));
+    }
+    let arr = v.get("releases").and_then(Value::as_array).ok_or_else(|| {
+        UpdaterError::InvalidJson("release index missing releases array".to_string())
+    })?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        out.push(parse_github_release(item)?);
+    }
+    Ok(out)
+}
+
+fn select_latest_from_list(
+    releases: &[GitHubRelease],
+    include_prerelease: bool,
+) -> Result<GitHubRelease, UpdaterError> {
+    let candidates: Vec<&GitHubRelease> = releases
+        .iter()
+        .filter(|r| !r.draft && (include_prerelease || !r.prerelease))
+        .collect();
+    if candidates.is_empty() {
+        return Err(UpdaterError::NotFound(
+            "no published releases found".to_string(),
+        ));
+    }
+    let mut best: Option<(SemVer, &GitHubRelease)> = None;
+    for rel in &candidates {
+        if let Ok(ver) = SemVer::parse(&rel.tag_name) {
+            let replace = match &best {
+                None => true,
+                Some((prev, _)) => ver > *prev,
+            };
+            if replace {
+                best = Some((ver, *rel));
+            }
+        }
+    }
+    if let Some((_, rel)) = best {
+        return Ok(rel.clone());
+    }
+    Ok(candidates[0].clone())
 }
 
 fn parse_github_release(v: &Value) -> Result<GitHubRelease, UpdaterError> {
@@ -794,6 +943,7 @@ mod tests {
         UpdaterClient::new(UpdaterEndpointConfig {
             api_base: base_url.to_string(),
             web_base: base_url.to_string(),
+            raw_base: base_url.to_string(),
             repo: "five-zombie/mcp-stio".to_string(),
             github_token: token.map(|s| Zeroizing::new(s.to_string())),
             ssrf_policy: SsrfPolicy {
@@ -807,7 +957,8 @@ mod tests {
 
     #[test]
     fn fetches_latest_list_tag_and_compare_without_leaking_token_to_mirror() {
-        let (base, recorded) = spawn_mock(4, |path, _| match path {
+        // Simulates a mirror without release-index/releases.json (raw 404 -> API fallback).
+        let (base, recorded) = spawn_mock(7, |path, _| match path {
             "/repos/five-zombie/mcp-stio/releases/latest" => MockResp::json(
                 200,
                 json!({
@@ -889,23 +1040,39 @@ mod tests {
         assert_eq!(cmp.files.len(), 1);
 
         let reqs = mcp_studio_core::lock(&recorded);
-        assert_eq!(reqs.len(), 4);
-        assert_eq!(reqs[0].path, "/repos/five-zombie/mcp-stio/releases/latest");
+        assert_eq!(reqs.len(), 7);
         assert_eq!(
-            reqs[1].path,
-            "/repos/five-zombie/mcp-stio/releases?per_page=30&page=1"
+            reqs[0].path,
+            "/five-zombie/mcp-stio/release-index/releases.json"
         );
+        assert_eq!(reqs[1].path, "/repos/five-zombie/mcp-stio/releases/latest");
         assert_eq!(
             reqs[2].path,
-            "/repos/five-zombie/mcp-stio/releases/tags/v0.3.1-pre%2Bmeta"
+            "/five-zombie/mcp-stio/release-index/releases.json"
         );
         assert_eq!(
             reqs[3].path,
+            "/repos/five-zombie/mcp-stio/releases?per_page=30&page=1"
+        );
+        assert_eq!(
+            reqs[4].path,
+            "/five-zombie/mcp-stio/release-index/releases.json"
+        );
+        assert_eq!(
+            reqs[5].path,
+            "/repos/five-zombie/mcp-stio/releases/tags/v0.3.1-pre%2Bmeta"
+        );
+        assert_eq!(
+            reqs[6].path,
             "/repos/five-zombie/mcp-stio/compare/v0.2.5...v0.3.0"
         );
         for req in reqs.iter() {
             assert!(req.auth.is_none(), "token leaked to non-GitHub mirror");
-            assert_eq!(req.api_version.as_deref(), Some(GITHUB_API_VERSION));
+            if req.path.starts_with("/repos/") {
+                assert_eq!(req.api_version.as_deref(), Some(GITHUB_API_VERSION));
+            } else {
+                assert!(req.api_version.is_none());
+            }
         }
 
         assert!(client.fetch_releases(0, 1).is_err());
@@ -914,8 +1081,104 @@ mod tests {
     }
 
     #[test]
+    fn raw_release_index_serves_metadata_with_zero_api_calls_and_no_token() {
+        let index_body = json!({
+            "schema_version": 1,
+            "generated_at": "2026-12-27T16:00:00Z",
+            "repo": "five-zombie/mcp-stio",
+            "releases": [
+                {
+                    "tag_name": "v0.3.5-pre",
+                    "name": "MCP Studio v0.3.5-pre",
+                    "body": "<!-- mcp-studio-update: safe -->",
+                    "prerelease": true,
+                    "draft": false,
+                    "published_at": "2026-12-27T15:00:00Z",
+                    "html_url": "",
+                    "assets": []
+                },
+                {
+                    "tag_name": "v0.3.0",
+                    "name": "MCP Studio v0.3.0",
+                    "body": "<!-- mcp-studio-update: minor-breaking -->\n## Migration Notes\n- Test note.",
+                    "prerelease": false,
+                    "draft": false,
+                    "published_at": "2026-12-25T11:00:00Z",
+                    "html_url": "",
+                    "assets": [{
+                        "name": "mcp-studio-linux-amd64.tar.gz",
+                        "size": 123,
+                        "browser_download_url": "",
+                        "content_type": "application/gzip"
+                    }]
+                },
+                {
+                    "tag_name": "v0.2.0",
+                    "name": "MCP Studio v0.2.0",
+                    "body": "",
+                    "prerelease": false,
+                    "draft": false,
+                    "published_at": "2026-12-10T00:00:00Z",
+                    "html_url": "",
+                    "assets": []
+                }
+            ]
+        });
+        let (base, recorded) = spawn_mock(5, move |path, _| match path {
+            "/five-zombie/mcp-stio/release-index/releases.json" => {
+                MockResp::json(200, index_body.clone())
+            }
+            _ => panic!("unexpected API call when raw index succeeded: {path}"),
+        });
+
+        let client = dev_client(&base, Some("ghp_must_not_send"), MAX_DOWNLOAD_BYTES);
+        let (latest_stable, scan, scan_err) = client.fetch_status_snapshot(false, 100).unwrap();
+        assert_eq!(latest_stable.tag_name, "v0.3.0");
+        assert!(scan_err.is_none());
+        assert_eq!(scan.unwrap().len(), 3);
+
+        assert_eq!(
+            client.fetch_latest_release(true).unwrap().tag_name,
+            "v0.3.5-pre"
+        );
+        let page2 = client.fetch_releases(2, 2).unwrap();
+        assert_eq!(page2.len(), 1);
+        assert_eq!(page2[0].tag_name, "v0.2.0");
+        assert_eq!(
+            client.fetch_release_by_tag("v0.3.0").unwrap().assets.len(),
+            1
+        );
+        assert!(matches!(
+            client.fetch_release_by_tag("v9.9.9"),
+            Err(UpdaterError::NotFound(_))
+        ));
+
+        let reqs = mcp_studio_core::lock(&recorded);
+        assert_eq!(reqs.len(), 5);
+        for req in reqs.iter() {
+            assert_eq!(
+                req.path,
+                "/five-zombie/mcp-stio/release-index/releases.json"
+            );
+            assert!(req.auth.is_none());
+            assert!(req.api_version.is_none());
+        }
+
+        // Invalid schema_version fails closed without falling back to REST API.
+        let (bad_base, bad_reqs) = spawn_mock(1, |_, _| {
+            MockResp::json(200, json!({ "schema_version": 99, "releases": [] }))
+        });
+        let bad_client = dev_client(&bad_base, None, MAX_DOWNLOAD_BYTES);
+        assert!(matches!(
+            bad_client.fetch_latest_stable(),
+            Err(UpdaterError::InvalidJson(_))
+        ));
+        assert_eq!(mcp_studio_core::lock(&bad_reqs).len(), 1);
+    }
+
+    #[test]
     fn rate_limit_and_not_found_errors_are_typed() {
-        let (base, _) = spawn_mock(3, |_, idx| match idx {
+        let (base, _) = spawn_mock(4, |_, idx| match idx {
             0 => MockResp {
                 status: 403,
                 headers: vec![
