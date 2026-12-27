@@ -3906,3 +3906,481 @@ async fn mfa_remember_device_skips_mfa_and_revokes_on_logout_all() {
     let (_, after_j) = cookie_and_json(after_res).await;
     assert_eq!(after_j["error"]["code"], "mfa_required");
 }
+
+#[tokio::test]
+async fn t45_6_system_updates_api_cache_csrf_diff_and_rate_limit() {
+    use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, TcpListener};
+    use std::sync::atomic::AtomicUsize;
+
+    let hit_count = Arc::new(AtomicUsize::new(0));
+    let force_429 = Arc::new(AtomicBool::new(false));
+    let hit_clone = Arc::clone(&hit_count);
+    let rl_clone = Arc::clone(&force_429);
+
+    let asset_name = mcp_studio_core::versioning::current_platform_asset()
+        .map(|a| a.asset_name.to_string())
+        .unwrap_or_else(|_| "mcp-studio-linux-amd64.tar.gz".to_string());
+    let asset_clone = asset_name.clone();
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut stream = stream;
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            hit_clone.fetch_add(1, Ordering::SeqCst);
+            let text = String::from_utf8_lossy(&buf[..n]);
+            let first = text.lines().next().unwrap_or_default();
+            let path = first.split_whitespace().nth(1).unwrap_or("");
+
+            let (status, reason, extra_hdr, body) = if rl_clone.load(Ordering::SeqCst) {
+                (
+                    429,
+                    "Too Many Requests",
+                    "Retry-After: 45\r\n",
+                    json!({ "message": "API rate limit exceeded" }).to_string(),
+                )
+            } else {
+                match path {
+                    "/repos/five-zombie/mcp-stio/releases/latest" => (
+                        200,
+                        "OK",
+                        "",
+                        json!({
+                            "tag_name": "v0.3.0",
+                            "name": "MCP Studio v0.3.0",
+                            "body": "<!-- mcp-studio-update: safe -->\n## Summary\n- Release 0.3.0.",
+                            "prerelease": false,
+                            "draft": false,
+                            "published_at": "2026-12-20T00:00:00Z",
+                            "html_url": "",
+                            "assets": [{
+                                "name": asset_clone,
+                                "size": 2048,
+                                "browser_download_url": "",
+                                "content_type": "application/gzip"
+                            }]
+                        })
+                        .to_string(),
+                    ),
+                    "/repos/five-zombie/mcp-stio/releases?per_page=100&page=1"
+                    | "/repos/five-zombie/mcp-stio/releases?per_page=10&page=1" => (
+                        200,
+                        "OK",
+                        "",
+                        json!([
+                            {
+                                "tag_name": "v0.3.0",
+                                "name": "MCP Studio v0.3.0",
+                                "body": "<!-- mcp-studio-update: safe -->\n## Summary\n- Release 0.3.0.",
+                                "prerelease": false,
+                                "draft": false,
+                                "published_at": "2026-12-20T00:00:00Z",
+                                "html_url": "",
+                                "assets": [
+                                    {
+                                        "name": asset_clone,
+                                        "size": 2048,
+                                        "browser_download_url": "",
+                                        "content_type": "application/gzip"
+                                    },
+                                    {
+                                        "name": "other-platform.bin",
+                                        "size": 512,
+                                        "browser_download_url": "",
+                                        "content_type": "application/octet-stream"
+                                    }
+                                ]
+                            },
+                            {
+                                "tag_name": "v0.2.8",
+                                "name": "MCP Studio v0.2.8",
+                                "body": "<!-- mcp-studio-update: minor-breaking -->\n## Migration Notes\n- Split session roles.\n## Schema Impact\n- v1-clean-8 -> v1-clean-9",
+                                "prerelease": false,
+                                "draft": false,
+                                "published_at": "2026-12-15T00:00:00Z",
+                                "html_url": "",
+                                "assets": []
+                            },
+                            {
+                                "tag_name": "v0.3.1-pre",
+                                "name": "MCP Studio v0.3.1-pre",
+                                "body": "<!-- mcp-studio-update: safe -->",
+                                "prerelease": true,
+                                "draft": false,
+                                "published_at": "2026-12-22T00:00:00Z",
+                                "html_url": "",
+                                "assets": []
+                            },
+                            {
+                                "tag_name": "v0.4.0-draft",
+                                "name": "Draft",
+                                "body": "",
+                                "prerelease": false,
+                                "draft": true,
+                                "published_at": "2026-12-25T00:00:00Z",
+                                "html_url": "",
+                                "assets": []
+                            }
+                        ])
+                        .to_string(),
+                    ),
+                    "/repos/five-zombie/mcp-stio/releases/tags/v0.0.1" => (
+                        200,
+                        "OK",
+                        "",
+                        json!({
+                            "tag_name": "v0.0.1",
+                            "body": "<!-- mcp-studio-update: safe -->",
+                            "prerelease": false,
+                            "draft": false,
+                            "published_at": "2026-11-01T00:00:00Z"
+                        })
+                        .to_string(),
+                    ),
+                    "/repos/five-zombie/mcp-stio/compare/v0.1.0...v0.3.0" => (
+                        200,
+                        "OK",
+                        "",
+                        json!({
+                            "status": "ahead",
+                            "ahead_by": 2,
+                            "behind_by": 0,
+                            "total_commits": 4,
+                            "html_url": "",
+                            "commits": [{
+                                "sha": "abcdef1234567890",
+                                "html_url": "",
+                                "commit": {
+                                    "message": "feat(db): split session roles\n\nDetails",
+                                    "author": { "name": "dev", "date": "2026-12-15T00:00:00Z" }
+                                }
+                            }],
+                            "files": [{
+                                "filename": "crates/storage/src/db.rs",
+                                "status": "modified",
+                                "additions": 12,
+                                "deletions": 2,
+                                "changes": 14
+                            }]
+                        })
+                        .to_string(),
+                    ),
+                    _ => (
+                        404,
+                        "Not Found",
+                        "",
+                        json!({ "message": "not found" }).to_string(),
+                    ),
+                }
+            };
+
+            let resp = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let mock_base = format!("http://{addr}");
+    let dev_policy = mcp_studio_core::proxy::SsrfPolicy {
+        allow_private_dev: true,
+    };
+    let state = test_state(Some("tok-t45-6"));
+    *mcp_studio_core::lock(&state.control.updater_test_endpoint) = Some((mock_base, dev_policy));
+    let app = router(state.clone());
+    let (cookie, csrf) = setup_operator(&app, "tok-t45-6").await;
+
+    // 1. Auth required on info and all updates routes.
+    for path in [
+        "/api/v1/system/info",
+        "/api/v1/system/updates/status",
+        "/api/v1/system/updates/releases",
+        "/api/v1/system/updates/diff?to=v0.3.0",
+    ] {
+        let r = app
+            .clone()
+            .oneshot(req(Method::GET, path, None, None, None))
+            .await
+            .unwrap();
+        assert_eq!(
+            r.status(),
+            StatusCode::UNAUTHORIZED,
+            "expected 401 on {path}"
+        );
+    }
+    let no_csrf = app
+        .clone()
+        .oneshot(req(
+            Method::POST,
+            "/api/v1/system/updates/check",
+            Some(&cookie),
+            None,
+            Some(json!({ "include_prerelease": false })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+
+    // 2. /system/info returns schema info and unchecked cache summary with 0 HTTP hits.
+    let info_r = app
+        .clone()
+        .oneshot(req(
+            Method::GET,
+            "/api/v1/system/info",
+            Some(&cookie),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(info_r.status(), StatusCode::OK);
+    let (_, info_j) = cookie_and_json(info_r).await;
+    assert_eq!(
+        info_j["data"]["schema_epoch"],
+        mcp_studio_storage::db::SCHEMA_EPOCH
+    );
+    let expected_max = mcp_studio_storage::db::MIGRATIONS
+        .last()
+        .map_or(0, |m| m.version);
+    assert_eq!(info_j["data"]["schema_version"], expected_max);
+    assert_eq!(info_j["data"]["max_schema_version"], expected_max);
+    assert_eq!(
+        info_j["data"]["release_repo"],
+        mcp_studio_core::versioning::DEFAULT_RELEASE_REPO
+    );
+    assert_eq!(info_j["data"]["update_status"]["checked"], false);
+    assert_eq!(hit_count.load(Ordering::SeqCst), 0);
+
+    // 3. GET /updates/status populates cache; repeat call hits cache (no extra HTTP requests).
+    let st_r = app
+        .clone()
+        .oneshot(req(
+            Method::GET,
+            "/api/v1/system/updates/status",
+            Some(&cookie),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(st_r.status(), StatusCode::OK);
+    let (_, st_j) = cookie_and_json(st_r).await;
+    assert_eq!(st_j["data"]["has_update"], true);
+    assert_eq!(st_j["data"]["latest_tag"], "v0.3.0");
+    assert_eq!(st_j["data"]["releases_behind"], 2);
+    assert_eq!(st_j["data"]["effective_tier"], "minor-breaking");
+    assert_eq!(st_j["data"]["stale"], false);
+    assert_eq!(st_j["data"]["rate_limited"], false);
+    assert!(
+        st_j["data"]["migration_notes"]
+            .as_str()
+            .unwrap()
+            .contains("Split session roles.")
+    );
+    let hits_after_status = hit_count.load(Ordering::SeqCst);
+    assert_eq!(hits_after_status, 2);
+
+    let st_cached_r = app
+        .clone()
+        .oneshot(req(
+            Method::GET,
+            "/api/v1/system/updates/status",
+            Some(&cookie),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(st_cached_r.status(), StatusCode::OK);
+    assert_eq!(hit_count.load(Ordering::SeqCst), hits_after_status);
+
+    // /system/info now reflects cached update status without hitting GitHub.
+    let info2_r = app
+        .clone()
+        .oneshot(req(
+            Method::GET,
+            "/api/v1/system/info",
+            Some(&cookie),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    let (_, info2_j) = cookie_and_json(info2_r).await;
+    assert_eq!(info2_j["data"]["update_status"]["checked"], true);
+    assert_eq!(info2_j["data"]["update_status"]["has_update"], true);
+    assert_eq!(
+        info2_j["data"]["update_status"]["effective_tier"],
+        "minor-breaking"
+    );
+    assert_eq!(hit_count.load(Ordering::SeqCst), hits_after_status);
+
+    // 4. POST /updates/check forces refresh once then enforces 30s cooldown (429).
+    let chk1 = app
+        .clone()
+        .oneshot(req(
+            Method::POST,
+            "/api/v1/system/updates/check",
+            Some(&cookie),
+            Some(&csrf),
+            Some(json!({ "include_prerelease": false })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(chk1.status(), StatusCode::OK);
+    assert!(hit_count.load(Ordering::SeqCst) > hits_after_status);
+
+    let chk2 = app
+        .clone()
+        .oneshot(req(
+            Method::POST,
+            "/api/v1/system/updates/check",
+            Some(&cookie),
+            Some(&csrf),
+            Some(json!({ "include_prerelease": false })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(chk2.status(), StatusCode::TOO_MANY_REQUESTS);
+    let (_, chk2_j) = cookie_and_json(chk2).await;
+    assert_eq!(chk2_j["error"]["code"], "cooldown_active");
+
+    // 5. GET /updates/releases validates pagination and filters drafts/prereleases/assets.
+    for bad in [
+        "/api/v1/system/updates/releases?limit=0",
+        "/api/v1/system/updates/releases?limit=101",
+        "/api/v1/system/updates/releases?page=0",
+        "/api/v1/system/updates/releases?pre=maybe",
+    ] {
+        let br = app
+            .clone()
+            .oneshot(req(Method::GET, bad, Some(&cookie), None, None))
+            .await
+            .unwrap();
+        assert_eq!(
+            br.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "expected 422 on {bad}"
+        );
+    }
+
+    let rel_r = app
+        .clone()
+        .oneshot(req(
+            Method::GET,
+            "/api/v1/system/updates/releases?limit=10&page=1",
+            Some(&cookie),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rel_r.status(), StatusCode::OK);
+    let (_, rel_j) = cookie_and_json(rel_r).await;
+    let items = rel_j["data"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["tag_name"], "v0.3.0");
+    assert_eq!(items[0]["is_newer"], true);
+    assert_eq!(items[0]["assets"].as_array().unwrap().len(), 1);
+    assert_eq!(items[0]["assets"][0]["name"], asset_name);
+
+    let rel_pre_r = app
+        .clone()
+        .oneshot(req(
+            Method::GET,
+            "/api/v1/system/updates/releases?pre=true&limit=10&page=1",
+            Some(&cookie),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    let (_, rel_pre_j) = cookie_and_json(rel_pre_r).await;
+    assert_eq!(rel_pre_j["data"]["items"].as_array().unwrap().len(), 3);
+
+    // 6. GET /updates/diff returns merged notes, commits, files, and downgrade warning.
+    let diff_r = app
+        .clone()
+        .oneshot(req(
+            Method::GET,
+            "/api/v1/system/updates/diff?to=0.3.0&files=true",
+            Some(&cookie),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(diff_r.status(), StatusCode::OK);
+    let (_, diff_j) = cookie_and_json(diff_r).await;
+    assert_eq!(diff_j["data"]["direction"], "upgrade");
+    assert_eq!(diff_j["data"]["effective_tier"], "minor-breaking");
+    assert_eq!(diff_j["data"]["total_commits"], 4);
+    assert_eq!(diff_j["data"]["commits"].as_array().unwrap().len(), 1);
+    assert_eq!(diff_j["data"]["files"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        diff_j["data"]["files"][0]["filename"],
+        "crates/storage/src/db.rs"
+    );
+    assert_eq!(diff_j["data"]["schema_impacts"][0]["tag_name"], "v0.2.8");
+
+    let down_r = app
+        .clone()
+        .oneshot(req(
+            Method::GET,
+            "/api/v1/system/updates/diff?to=v0.0.1",
+            Some(&cookie),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(down_r.status(), StatusCode::OK);
+    let (_, down_j) = cookie_and_json(down_r).await;
+    assert_eq!(down_j["data"]["direction"], "downgrade");
+    assert_eq!(down_j["data"]["schema_downgrade_risk"], true);
+    assert!(
+        down_j["data"]["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "schema_downgrade_risk")
+    );
+    assert!(
+        down_j["data"]["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "dev_build_skip_compare")
+    );
+
+    // 7. Rate-limit fallback on fresh state surfaces rate_limited=true + stale=true.
+    force_429.store(true, Ordering::SeqCst);
+    let rl_state = test_state(Some("tok-t45-6-rl"));
+    *mcp_studio_core::lock(&rl_state.control.updater_test_endpoint) =
+        Some((format!("http://{addr}"), dev_policy));
+    let rl_app = router(rl_state);
+    let (rl_cookie, _) = setup_operator(&rl_app, "tok-t45-6-rl").await;
+    let rl_st = rl_app
+        .oneshot(req(
+            Method::GET,
+            "/api/v1/system/updates/status",
+            Some(&rl_cookie),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rl_st.status(), StatusCode::OK);
+    let (_, rl_j) = cookie_and_json(rl_st).await;
+    assert_eq!(rl_j["data"]["rate_limited"], true);
+    assert_eq!(rl_j["data"]["stale"], true);
+    assert_eq!(rl_j["data"]["rate_limit"]["retry_after_secs"], 45);
+}
+

@@ -34,12 +34,14 @@ mod profile_knowledges;
 mod system;
 #[cfg(test)]
 mod tests;
+mod updates;
 mod webauthn;
 mod workspace_config;
 
 use account::*;
 use profile_knowledges::*;
 use system::*;
+use updates::*;
 use workspace_config::*;
 
 pub const SESSION_COOKIE: &str = "mcp_studio_session";
@@ -176,9 +178,12 @@ pub struct ControlState {
         )>,
     >,
     pub request_traces: crate::logging::HttpTraceStore,
+    pub updater_cache: Mutex<crate::updater::UpdaterCache>,
     pub logger: Arc<Logger>,
     #[cfg(test)]
     pub(crate) cf_test_endpoint: Mutex<Option<(String, mcp_studio_core::proxy::SsrfPolicy)>>,
+    #[cfg(test)]
+    pub(crate) updater_test_endpoint: Mutex<Option<(String, mcp_studio_core::proxy::SsrfPolicy)>>,
 }
 
 pub struct SetupState {
@@ -282,9 +287,12 @@ impl ControlState {
             live_subscribers: Mutex::new(Vec::new()),
             live_workspaces_cache: Mutex::new(None),
             request_traces: crate::logging::HttpTraceStore::default(),
+            updater_cache: Mutex::new(crate::updater::UpdaterCache::default()),
             logger,
             #[cfg(test)]
             cf_test_endpoint: Mutex::new(None),
+            #[cfg(test)]
+            updater_test_endpoint: Mutex::new(None),
         }
     }
 
@@ -499,6 +507,13 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/v1/sessions/{id}", delete(session_delete))
         .route("/api/v1/system/info", get(system_info))
         .route("/api/v1/system/settings", get(system_settings))
+        .route("/api/v1/system/updates/status", get(system_updates_status))
+        .route("/api/v1/system/updates/check", post(system_updates_check))
+        .route(
+            "/api/v1/system/updates/releases",
+            get(system_updates_releases),
+        )
+        .route("/api/v1/system/updates/diff", get(system_updates_diff))
         .route(
             "/api/v1/system/cloudflare",
             get(crate::cloudflare_api::global_cf_settings_get)

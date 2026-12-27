@@ -21,6 +21,28 @@ pub(super) async fn system_info(
 ) -> Result<Response, ApiError> {
     let now = now_ms();
     session_from(&state, &headers, now)?;
+    let schema_version = {
+        let conn = mcp_studio_core::lock(&state.runtime.db);
+        match conn.query_int("SELECT COALESCE(MAX(version), 0) FROM schema_migrations;") {
+            Ok(Some(v)) => v.max(0) as u32,
+            Ok(None) => 0,
+            Err(e) => {
+                state.control.logger.warn(
+                    "failed querying schema_version for system/info",
+                    &[crate::logging::field("error", &e.to_string())],
+                );
+                return Err(ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "db_error",
+                    "failed to query database schema version",
+                ));
+            }
+        }
+    };
+    let max_schema_version = mcp_studio_storage::db::MIGRATIONS
+        .last()
+        .map_or(0, |m| m.version);
+    let update_status = super::updates::cached_update_status_summary(&state, now);
     Ok(Json(json!({
         "data": {
             "os": std::env::consts::OS,
@@ -28,6 +50,11 @@ pub(super) async fn system_info(
             "version": VERSION,
             "uptime_ms": now.saturating_sub(state.control.started_at_ms),
             "tls": state.control.tls_mode.label(),
+            "schema_epoch": mcp_studio_storage::db::SCHEMA_EPOCH,
+            "schema_version": schema_version,
+            "max_schema_version": max_schema_version,
+            "release_repo": mcp_studio_core::versioning::DEFAULT_RELEASE_REPO,
+            "update_status": update_status,
         }
     }))
     .into_response())
