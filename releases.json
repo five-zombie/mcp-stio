@@ -1,0 +1,546 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-27T16:04:42Z",
+  "repo": "five-zombie/mcp-stio",
+  "releases": [
+    {
+      "tag_name": "v0.3.5-pre",
+      "name": "MCP Studio v0.3.5-pre (Prerelease)",
+      "body": "<!-- mcp-studio-update: safe -->\n\nRelease v0.3.5-pre (F45: Versioning, CLI Self-Update & Dashboard Update Center)\n\n- Add pure SemVer, 3-tier marker, multi-hop diff, and SHA-256 checksum versioning module in core.\n- Add SSRF-hardened GitHub Releases client, bounded TTL cache, safe tar.gz staging, pre-update backups, smoke tests, and rollback.\n- Add `mcp-studio update` CLI subcommand (`--list`, `--select`, `--diff-to`, `--version`, `--rollback`).\n- Add `/api/v1/system/updates/{status,check,releases,diff}` endpoints, extend `/api/v1/system/info`, and add CSP-safe Dashboard Update Center UI.\n\n\n**Full Changelog**: https://github.com/five-zombie/mcp-stio/compare/v0.3.1-pre...v0.3.5-pre",
+      "prerelease": true,
+      "draft": false,
+      "published_at": "2026-12-27T15:07:25Z",
+      "html_url": "https://github.com/five-zombie/mcp-stio/releases/tag/v0.3.5-pre",
+      "assets": [
+        {
+          "name": "mcp-studio-linux-amd64.tar.gz",
+          "size": 8542086,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.3.5-pre/mcp-studio-linux-amd64.tar.gz",
+          "content_type": "application/gzip",
+          "sha256": "c166ad241ad2c3895e4aa595f263c27500683904832bada3b1f6f4c86fcb5191"
+        },
+        {
+          "name": "mcp-studio-linux-arm64.tar.gz",
+          "size": 8237962,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.3.5-pre/mcp-studio-linux-arm64.tar.gz",
+          "content_type": "application/gzip",
+          "sha256": "9b0e229b0fc1499d34be50e54240ec72e2b6360577d2dffc3a614e20ef666710"
+        },
+        {
+          "name": "mcp-studio-windows-amd64.exe",
+          "size": 27691008,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.3.5-pre/mcp-studio-windows-amd64.exe",
+          "content_type": "application/x-msdos-program",
+          "sha256": "e5947e50777089b0c7a43f6fc6f1e9d0cae38850534a3bf40113705ac7aa484f"
+        },
+        {
+          "name": "mcp-studio-windows-amd64.zip",
+          "size": 9048144,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.3.5-pre/mcp-studio-windows-amd64.zip",
+          "content_type": "application/zip",
+          "sha256": "61f280be46361dffd19f2a36b1245b9de2816864e66bb67df8be5ee57670b344"
+        },
+        {
+          "name": "mcp-studio_0.3.5.pre_amd64.deb",
+          "size": 6912418,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.3.5-pre/mcp-studio_0.3.5.pre_amd64.deb",
+          "content_type": "application/x-debian-package",
+          "sha256": "13d5e803a5e382ba7c0e68e9c7836d998aff99a898dc7777d539ddb60fb6c0e5"
+        },
+        {
+          "name": "mcp-studio_0.3.5.pre_arm64.deb",
+          "size": 7011748,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.3.5-pre/mcp-studio_0.3.5.pre_arm64.deb",
+          "content_type": "application/x-debian-package",
+          "sha256": "b197fc2ab0268d2ec5630257d09c8398869a0608f5315eae0f757bccd4d06b0e"
+        },
+        {
+          "name": "SHA256SUMS.txt",
+          "size": 576,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.3.5-pre/SHA256SUMS.txt",
+          "content_type": "text/plain"
+        }
+      ]
+    },
+    {
+      "tag_name": "v0.3.1-pre",
+      "name": "MCP Studio v0.3.1-pre (Prerelease)",
+      "body": "**Full Changelog**: https://github.com/five-zombie/mcp-stio/compare/v0.3.0-pre...v0.3.1-pre\n\n**Full Changelog**: https://github.com/five-zombie/mcp-stio/compare/v0.3.0-pre...v0.3.1-pre",
+      "prerelease": true,
+      "draft": false,
+      "published_at": "2026-12-25T13:45:01Z",
+      "html_url": "https://github.com/five-zombie/mcp-stio/releases/tag/v0.3.1-pre",
+      "assets": [
+        {
+          "name": "mcp-studio-linux-amd64.tar.gz",
+          "size": 7874253,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.3.1-pre/mcp-studio-linux-amd64.tar.gz",
+          "content_type": "application/gzip",
+          "sha256": "09a07ce2d085e87add10f33230bb2883d73b85e63f59bb87c84cd6abbd6583fb"
+        },
+        {
+          "name": "mcp-studio-linux-arm64.tar.gz",
+          "size": 7591869,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.3.1-pre/mcp-studio-linux-arm64.tar.gz",
+          "content_type": "application/gzip",
+          "sha256": "fccfb8135ba686abb1a499013df1b83f55853735daea2e9de6c1b74e40f7c292"
+        },
+        {
+          "name": "mcp-studio-macos-amd64.tar.gz",
+          "size": 7458326,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.3.1-pre/mcp-studio-macos-amd64.tar.gz",
+          "content_type": "application/gzip",
+          "sha256": "341b37f5e56a5854b37b10571d0931e77f99fd81d863649588d89a9d80c8fdf6"
+        },
+        {
+          "name": "mcp-studio-macos-arm64.tar.gz",
+          "size": 7131796,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.3.1-pre/mcp-studio-macos-arm64.tar.gz",
+          "content_type": "application/gzip",
+          "sha256": "32a9e0fdf0d2484034089c30e0abff4e1430391f3aa0aaa18753c62ae8487fb1"
+        },
+        {
+          "name": "mcp-studio-windows-amd64.exe",
+          "size": 25642496,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.3.1-pre/mcp-studio-windows-amd64.exe",
+          "content_type": "application/x-msdos-program",
+          "sha256": "8ffe34fa3f7596a73ef85ee6173844fa62bbbda85cdbee0ae4f1e1f4133af7e1"
+        },
+        {
+          "name": "mcp-studio-windows-amd64.zip",
+          "size": 8358685,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.3.1-pre/mcp-studio-windows-amd64.zip",
+          "content_type": "application/zip",
+          "sha256": "9d800243c4d1bd44e7adf7257093ecaa8e905602ea3450e13a19e6c04de57a2d"
+        },
+        {
+          "name": "mcp-studio_0.3.1.pre_amd64.deb",
+          "size": 6371964,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.3.1-pre/mcp-studio_0.3.1.pre_amd64.deb",
+          "content_type": "application/x-debian-package",
+          "sha256": "883558e0e3c15a3b275b523edcfbdcd45acdc5dd903b3dcd87111e9a76c7cea6"
+        },
+        {
+          "name": "mcp-studio_0.3.1.pre_arm64.deb",
+          "size": 6450630,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.3.1-pre/mcp-studio_0.3.1.pre_arm64.deb",
+          "content_type": "application/x-debian-package",
+          "sha256": "a1fc0ec7aa6271a648659856fc3c739195f8d8460d444bf65dfd6584965b5002"
+        },
+        {
+          "name": "SHA256SUMS.txt",
+          "size": 768,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.3.1-pre/SHA256SUMS.txt",
+          "content_type": "text/plain"
+        }
+      ]
+    },
+    {
+      "tag_name": "v0.3.0-pre",
+      "name": "MCP Studio v0.3.0-pre (Prerelease)",
+      "body": "**Full Changelog**: https://github.com/five-zombie/mcp-stio/compare/v0.2.5-pre...v0.3.0-pre",
+      "prerelease": true,
+      "draft": false,
+      "published_at": "2026-12-25T11:43:58Z",
+      "html_url": "https://github.com/five-zombie/mcp-stio/releases/tag/v0.3.0-pre",
+      "assets": [
+        {
+          "name": "mcp-studio-linux-amd64.tar.gz",
+          "size": 7874252,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.3.0-pre/mcp-studio-linux-amd64.tar.gz",
+          "content_type": "application/gzip",
+          "sha256": "226190e17f074dc11220801b47f83ff0861b838be966e2a2baf4ede6e7a163e9"
+        },
+        {
+          "name": "mcp-studio-linux-arm64.tar.gz",
+          "size": 7591870,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.3.0-pre/mcp-studio-linux-arm64.tar.gz",
+          "content_type": "application/gzip",
+          "sha256": "6e73a5c6534edbf6bcf37aad4eadae5411e8cc81ed34f60c23d73bb6b41401cf"
+        },
+        {
+          "name": "mcp-studio-macos-amd64.tar.gz",
+          "size": 7458327,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.3.0-pre/mcp-studio-macos-amd64.tar.gz",
+          "content_type": "application/gzip",
+          "sha256": "fafd8c8d4d3c503846cb6b0b47be704f0906d690b1549e1614d998980028bbf5"
+        },
+        {
+          "name": "mcp-studio-macos-arm64.tar.gz",
+          "size": 7131797,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.3.0-pre/mcp-studio-macos-arm64.tar.gz",
+          "content_type": "application/gzip",
+          "sha256": "cae1ec487bddd1ec433bc250a256428905c066fb7526bc93aaa48845acef3df8"
+        },
+        {
+          "name": "mcp-studio-windows-amd64.exe",
+          "size": 25642496,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.3.0-pre/mcp-studio-windows-amd64.exe",
+          "content_type": "application/x-msdos-program",
+          "sha256": "86beb92c8cf7d58a58c37110968987851f5d899ad1bf77b00278cd9cd8efa23f"
+        },
+        {
+          "name": "mcp-studio-windows-amd64.zip",
+          "size": 8358685,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.3.0-pre/mcp-studio-windows-amd64.zip",
+          "content_type": "application/zip",
+          "sha256": "368d92dc3b2f4bf07f12db92e41c7236cd83405ff74da316a4f1712447ae56de"
+        },
+        {
+          "name": "mcp-studio_0.3.0.pre_amd64.deb",
+          "size": 6372110,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.3.0-pre/mcp-studio_0.3.0.pre_amd64.deb",
+          "content_type": "application/x-debian-package",
+          "sha256": "6395f95a0e523a32ef0507558063e5cd377acb83f1247711b6e1c0eed23843a7"
+        },
+        {
+          "name": "mcp-studio_0.3.0.pre_arm64.deb",
+          "size": 6450646,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.3.0-pre/mcp-studio_0.3.0.pre_arm64.deb",
+          "content_type": "application/x-debian-package",
+          "sha256": "74f363c99104d547f34554c6334bd10c2a72aa9de78c96b142c085ffb706dde9"
+        },
+        {
+          "name": "SHA256SUMS.txt",
+          "size": 768,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.3.0-pre/SHA256SUMS.txt",
+          "content_type": "text/plain"
+        }
+      ]
+    },
+    {
+      "tag_name": "v0.3.0",
+      "name": "MCP Studio v0.3.0",
+      "body": "**Full Changelog**: https://github.com/five-zombie/mcp-stio/compare/v0.2.5-pre...v0.3.0",
+      "prerelease": false,
+      "draft": false,
+      "published_at": "2026-12-25T11:43:32Z",
+      "html_url": "https://github.com/five-zombie/mcp-stio/releases/tag/v0.3.0",
+      "assets": [
+        {
+          "name": "mcp-studio-linux-amd64.tar.gz",
+          "size": 7874256,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.3.0/mcp-studio-linux-amd64.tar.gz",
+          "content_type": "application/gzip",
+          "sha256": "c4638fd57e5b7ee6e5c7e80c39d3daa087e126c8edf5541411b155e569be72e3"
+        },
+        {
+          "name": "mcp-studio-linux-arm64.tar.gz",
+          "size": 7591850,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.3.0/mcp-studio-linux-arm64.tar.gz",
+          "content_type": "application/gzip",
+          "sha256": "986dbd3572f84218b5a029d6f8ce9a046a8f25638219a7e2894a0765b7078b3c"
+        },
+        {
+          "name": "mcp-studio-macos-amd64.tar.gz",
+          "size": 7458325,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.3.0/mcp-studio-macos-amd64.tar.gz",
+          "content_type": "application/gzip",
+          "sha256": "ff875968d658a85f9a7bd725d0d63762d54223e53db29d5d42ca1d4a3ec064c0"
+        },
+        {
+          "name": "mcp-studio-macos-arm64.tar.gz",
+          "size": 7131797,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.3.0/mcp-studio-macos-arm64.tar.gz",
+          "content_type": "application/gzip",
+          "sha256": "bca980131bdc0820e6aecbd11efc653f82efaa36a3b5cb7edd9a99328eccbc4e"
+        },
+        {
+          "name": "mcp-studio-windows-amd64.exe",
+          "size": 25642496,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.3.0/mcp-studio-windows-amd64.exe",
+          "content_type": "application/x-msdos-program",
+          "sha256": "530ac7e1bda22997520779c09249fdd6f5c1043bd83ec03d2afe98fea2c5ffc1"
+        },
+        {
+          "name": "mcp-studio-windows-amd64.zip",
+          "size": 8358686,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.3.0/mcp-studio-windows-amd64.zip",
+          "content_type": "application/zip",
+          "sha256": "9cea4040e7c4fdb3974bed79bbb84d0243ae4628bf1bb2d5adb155ed4702524f"
+        },
+        {
+          "name": "mcp-studio_0.3.0_amd64.deb",
+          "size": 6372092,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.3.0/mcp-studio_0.3.0_amd64.deb",
+          "content_type": "application/x-debian-package",
+          "sha256": "8d94452673f543b5d061440e3025f5289dc5b8514a8229e457d50a39a11edf3b"
+        },
+        {
+          "name": "mcp-studio_0.3.0_arm64.deb",
+          "size": 6450646,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.3.0/mcp-studio_0.3.0_arm64.deb",
+          "content_type": "application/x-debian-package",
+          "sha256": "94215abbccddb8d7f1359252c65f582586a7da29a136231934086098edc32f1a"
+        },
+        {
+          "name": "SHA256SUMS.txt",
+          "size": 760,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.3.0/SHA256SUMS.txt",
+          "content_type": "text/plain"
+        }
+      ]
+    },
+    {
+      "tag_name": "v0.2.5-pre",
+      "name": "MCP Studio v0.2.5-pre (Prerelease)",
+      "body": "**Full Changelog**: https://github.com/five-zombie/mcp-stio/compare/v0.2.0-pre...v0.2.5-pre",
+      "prerelease": true,
+      "draft": false,
+      "published_at": "2026-12-15T08:06:17Z",
+      "html_url": "https://github.com/five-zombie/mcp-stio/releases/tag/v0.2.5-pre",
+      "assets": [
+        {
+          "name": "mcp-studio-linux-amd64.tar.gz",
+          "size": 6391158,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.2.5-pre/mcp-studio-linux-amd64.tar.gz",
+          "content_type": "application/gzip",
+          "sha256": "1bfd14a48889e7d74b595330af2f4a52258d085bf690f8eb9ef7f6ca29964c57"
+        },
+        {
+          "name": "mcp-studio-linux-arm64.tar.gz",
+          "size": 6155415,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.2.5-pre/mcp-studio-linux-arm64.tar.gz",
+          "content_type": "application/gzip",
+          "sha256": "6f745135ab86f12f12ac3cbcc80cf09b62501d7deeb5ff59dcc08b4b0e0faaf9"
+        },
+        {
+          "name": "mcp-studio-macos-amd64.tar.gz",
+          "size": 6036166,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.2.5-pre/mcp-studio-macos-amd64.tar.gz",
+          "content_type": "application/gzip",
+          "sha256": "04589710c4b0917f9464fed8c152cc73f6ce3ac7423d8ca0b16b2a434e65bcdb"
+        },
+        {
+          "name": "mcp-studio-macos-arm64.tar.gz",
+          "size": 5777607,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.2.5-pre/mcp-studio-macos-arm64.tar.gz",
+          "content_type": "application/gzip",
+          "sha256": "fa3f410aed7cc36d2d21cc282d83e17996cc3f1238104c7b964859c783655fe2"
+        },
+        {
+          "name": "mcp-studio-windows-amd64.exe",
+          "size": 20926976,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.2.5-pre/mcp-studio-windows-amd64.exe",
+          "content_type": "application/x-msdos-program",
+          "sha256": "2c4abd04152e363ae5aed9dcced72b0266683245545fbe1c66b58b481b2d7ab6"
+        },
+        {
+          "name": "mcp-studio-windows-amd64.zip",
+          "size": 6738590,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.2.5-pre/mcp-studio-windows-amd64.zip",
+          "content_type": "application/zip",
+          "sha256": "9586b213289aefe785b9aea7215363900c39a4e71fcf62be8ad9271ba4429594"
+        },
+        {
+          "name": "mcp-studio_0.2.5.pre_amd64.deb",
+          "size": 5197186,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.2.5-pre/mcp-studio_0.2.5.pre_amd64.deb",
+          "content_type": "application/x-debian-package",
+          "sha256": "4779074bb262758d0faf2d71054f6a0470a4d5303e4be58aa390c9211a23647c"
+        },
+        {
+          "name": "mcp-studio_0.2.5.pre_arm64.deb",
+          "size": 5237684,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.2.5-pre/mcp-studio_0.2.5.pre_arm64.deb",
+          "content_type": "application/x-debian-package",
+          "sha256": "1d4bdeef226bfab4b43b31762d409e96115c9cc0b97dd0c16d9a6a541d9882ec"
+        },
+        {
+          "name": "SHA256SUMS.txt",
+          "size": 768,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.2.5-pre/SHA256SUMS.txt",
+          "content_type": "text/plain"
+        }
+      ]
+    },
+    {
+      "tag_name": "v0.2.0-pre",
+      "name": "MCP Studio v0.2.0-pre (Prerelease)",
+      "body": "**Full Changelog**: https://github.com/five-zombie/mcp-stio/compare/v0.1.0-pre...v0.2.0-pre\n\n**Full Changelog**: https://github.com/five-zombie/mcp-stio/compare/v0.1.0-pre...v0.2.0-pre\n\n**Full Changelog**: https://github.com/five-zombie/mcp-stio/compare/v0.1.0-pre...v0.2.0-pre",
+      "prerelease": true,
+      "draft": false,
+      "published_at": "2026-12-10T06:50:23Z",
+      "html_url": "https://github.com/five-zombie/mcp-stio/releases/tag/v0.2.0-pre",
+      "assets": [
+        {
+          "name": "mcp-studio-linux-amd64.tar.gz",
+          "size": 6007039,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.2.0-pre/mcp-studio-linux-amd64.tar.gz",
+          "content_type": "application/gzip",
+          "sha256": "514da74ae2cb5b06cc4827dd76eed30bc21ccaf4143cf0054ecc28b1a77b4aa2"
+        },
+        {
+          "name": "mcp-studio-linux-arm64.tar.gz",
+          "size": 5818838,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.2.0-pre/mcp-studio-linux-arm64.tar.gz",
+          "content_type": "application/gzip",
+          "sha256": "49cf6cbee743152088103c4a1ed4d0969c201b6ddd3d125c796390410a9db242"
+        },
+        {
+          "name": "mcp-studio-macos-amd64.tar.gz",
+          "size": 5689202,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.2.0-pre/mcp-studio-macos-amd64.tar.gz",
+          "content_type": "application/gzip",
+          "sha256": "5768786dfe9365547656066c32cdaf3674fd674e79a81ce2ec9594435314467c"
+        },
+        {
+          "name": "mcp-studio-macos-arm64.tar.gz",
+          "size": 5469067,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.2.0-pre/mcp-studio-macos-arm64.tar.gz",
+          "content_type": "application/gzip",
+          "sha256": "8aefb957b19324fe8a7558e17e07b62f2dbd15556c047b113de6375a8ff54705"
+        },
+        {
+          "name": "mcp-studio-windows-amd64.exe",
+          "size": 19861504,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.2.0-pre/mcp-studio-windows-amd64.exe",
+          "content_type": "application/x-msdos-program",
+          "sha256": "1ed8179558b50bc509a506a6b8162585a75b8df675f9874f5d11b4a24fd6d95b"
+        },
+        {
+          "name": "mcp-studio-windows-amd64.zip",
+          "size": 6321673,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.2.0-pre/mcp-studio-windows-amd64.zip",
+          "content_type": "application/zip",
+          "sha256": "0ef332adb6fd069201f13996fc319fac35cdc199a37c16a8663be6e5901749d2"
+        },
+        {
+          "name": "mcp-studio_0.2.0.pre_amd64.deb",
+          "size": 4885378,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.2.0-pre/mcp-studio_0.2.0.pre_amd64.deb",
+          "content_type": "application/x-debian-package",
+          "sha256": "6a4244b8d9b9162371868a2b60af9615caaa95bc30c17d9d372423a3d20f95c0"
+        },
+        {
+          "name": "mcp-studio_0.2.0.pre_arm64.deb",
+          "size": 4943262,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.2.0-pre/mcp-studio_0.2.0.pre_arm64.deb",
+          "content_type": "application/x-debian-package",
+          "sha256": "3c42a28a84c76315dd7ed60195b5f65d6a10fa44850319a13a0d3024008aaa03"
+        },
+        {
+          "name": "SHA256SUMS.txt",
+          "size": 768,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.2.0-pre/SHA256SUMS.txt",
+          "content_type": "text/plain"
+        }
+      ]
+    },
+    {
+      "tag_name": "v0.1.0-pre",
+      "name": "MCP Studio v0.1.0-pre (Prerelease)",
+      "body": "## What's Changed\n* Master by @rachmanzz in https://github.com/five-zombie/mcp-stio/pull/1\n\n## New Contributors\n* @rachmanzz made their first contribution in https://github.com/five-zombie/mcp-stio/pull/1\n\n**Full Changelog**: https://github.com/five-zombie/mcp-stio/commits/v0.1.0-pre",
+      "prerelease": true,
+      "draft": false,
+      "published_at": "2026-12-09T10:40:02Z",
+      "html_url": "https://github.com/five-zombie/mcp-stio/releases/tag/v0.1.0-pre",
+      "assets": [
+        {
+          "name": "mcp-studio-aarch64-apple-darwin.tar.gz",
+          "size": 5237445,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.1.0-pre/mcp-studio-aarch64-apple-darwin.tar.gz",
+          "content_type": "application/gzip",
+          "sha256": "ff4b3b4b49d5b1a69c8a0bb9238b0d55fa045c7648e74e5b808a480f9c007a0a"
+        },
+        {
+          "name": "mcp-studio-aarch64-unknown-linux-gnu.tar.gz",
+          "size": 5552983,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.1.0-pre/mcp-studio-aarch64-unknown-linux-gnu.tar.gz",
+          "content_type": "application/gzip",
+          "sha256": "64f7aee8187b4d9003e84e1f46c59d4e9efdaba85a83bdd8fb28ce853661494e"
+        },
+        {
+          "name": "mcp-studio-desktop-aarch64-apple-darwin-app.tar.gz",
+          "size": 5322947,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.1.0-pre/mcp-studio-desktop-aarch64-apple-darwin-app.tar.gz",
+          "content_type": "application/gzip",
+          "sha256": "4bddde6499c7d13fe28f181994b273db6d5812633debf891a23a09c856dfd748"
+        },
+        {
+          "name": "mcp-studio-desktop-aarch64-apple-darwin.dmg",
+          "size": 5862930,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.1.0-pre/mcp-studio-desktop-aarch64-apple-darwin.dmg",
+          "content_type": "application/x-apple-diskimage",
+          "sha256": "cdeda1ad2dd37f58c7cb6d411e0852d58390c6659750cad2f67b681a399d4d5b"
+        },
+        {
+          "name": "mcp-studio-desktop-x86_64-apple-darwin-app.tar.gz",
+          "size": 5522148,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.1.0-pre/mcp-studio-desktop-x86_64-apple-darwin-app.tar.gz",
+          "content_type": "application/gzip",
+          "sha256": "ef670bb0d8f0963b33227eac359b3489571accf9b2b6134d484e4e99babfd3c5"
+        },
+        {
+          "name": "mcp-studio-desktop-x86_64-apple-darwin.dmg",
+          "size": 6249150,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.1.0-pre/mcp-studio-desktop-x86_64-apple-darwin.dmg",
+          "content_type": "application/x-apple-diskimage",
+          "sha256": "bbef14abc3887e17c0083b2d4248391b7b5d80d5663f54497a6e756e58a74c2c"
+        },
+        {
+          "name": "mcp-studio-desktop-x86_64-pc-windows-msvc.exe",
+          "size": 19200512,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.1.0-pre/mcp-studio-desktop-x86_64-pc-windows-msvc.exe",
+          "content_type": "application/x-msdos-program",
+          "sha256": "ae4d956d9dcccb5f6a90e471a73c8d643deed92e44e7e03b85342aa458ea34d8"
+        },
+        {
+          "name": "mcp-studio-desktop-x86_64-pc-windows-msvc.zip",
+          "size": 6103232,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.1.0-pre/mcp-studio-desktop-x86_64-pc-windows-msvc.zip",
+          "content_type": "application/zip",
+          "sha256": "4c941e6273b1edd5de287bf5b466a1d3b8f5c5f0460ad85dbba4c9491672800c"
+        },
+        {
+          "name": "mcp-studio-desktop-x86_64-unknown-linux-gnu-AppDir.tar.gz",
+          "size": 5814804,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.1.0-pre/mcp-studio-desktop-x86_64-unknown-linux-gnu-AppDir.tar.gz",
+          "content_type": "application/gzip",
+          "sha256": "2a24d09511e458f8e54278176293ae6b1235b0107cccb351a4039ec7c0aa96c5"
+        },
+        {
+          "name": "mcp-studio-desktop-x86_64-unknown-linux-gnu.deb",
+          "size": 4770518,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.1.0-pre/mcp-studio-desktop-x86_64-unknown-linux-gnu.deb",
+          "content_type": "application/x-debian-package",
+          "sha256": "00e8e3561b536591cc8c0a1886f40557d2a3330c90525a878be34b88a4524703"
+        },
+        {
+          "name": "mcp-studio-x86_64-apple-darwin.tar.gz",
+          "size": 5426233,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.1.0-pre/mcp-studio-x86_64-apple-darwin.tar.gz",
+          "content_type": "application/gzip",
+          "sha256": "492b17461059287844c56dcb4fda09f5966f6ab401662314beb5c9f619373e14"
+        },
+        {
+          "name": "mcp-studio-x86_64-pc-windows-msvc.exe",
+          "size": 19061248,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.1.0-pre/mcp-studio-x86_64-pc-windows-msvc.exe",
+          "content_type": "application/x-msdos-program",
+          "sha256": "49e3d5b4e94642582689f82eab5a4240ce29f471a676df57e3ae34df45e114e4"
+        },
+        {
+          "name": "mcp-studio-x86_64-pc-windows-msvc.zip",
+          "size": 6011512,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.1.0-pre/mcp-studio-x86_64-pc-windows-msvc.zip",
+          "content_type": "application/zip",
+          "sha256": "e7add9188173f5ab0dc48250f2d248e95b09170c91ae1605aea098728485b967"
+        },
+        {
+          "name": "mcp-studio-x86_64-unknown-linux-gnu.tar.gz",
+          "size": 5720398,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.1.0-pre/mcp-studio-x86_64-unknown-linux-gnu.tar.gz",
+          "content_type": "application/gzip",
+          "sha256": "64cbb93385debcd05948cd24de64670e96bcc2bb81e5bf88e324216fefe6fb04"
+        },
+        {
+          "name": "SHA256SUMS.txt",
+          "size": 1550,
+          "browser_download_url": "https://github.com/five-zombie/mcp-stio/releases/download/v0.1.0-pre/SHA256SUMS.txt",
+          "content_type": "text/plain"
+        }
+      ]
+    }
+  ]
+}
