@@ -102,7 +102,6 @@ Download from GitHub Releases (`five-zombie/mcp-stio` → `releases/tag/<version
 | --- | --- | --- |
 | Ubuntu / Debian (`amd64` / `arm64`) | `mcp-studio_<ver>_amd64.deb`, `mcp-studio_<ver>_arm64.deb` | `/usr/bin/mcp-studio` |
 | Linux (`amd64` / `arm64`) | `mcp-studio-linux-amd64.tar.gz`, `mcp-studio-linux-arm64.tar.gz` | `/usr/local/bin/mcp-studio` |
-| macOS (`arm64` / `amd64`) | `mcp-studio-macos-arm64.tar.gz`, `mcp-studio-macos-amd64.tar.gz` | `/usr/local/bin/mcp-studio` |
 | Windows (`amd64`) | `mcp-studio-windows-amd64.exe`, `mcp-studio-windows-amd64.zip` | `mcp-studio.exe` |
 
 #### 1. Ubuntu / Debian (`.deb` — Recommended)
@@ -130,19 +129,19 @@ mcp-studio --trusted-dir /path/to/your/projects
 mcp-studio --install-service --trusted-dir /path/to/your/projects
 ```
 
-#### 2. Linux / macOS Tarball (`tar.gz`)
+#### 2. Linux Tarball (`tar.gz`)
 
 ```sh
 REPO="five-zombie/mcp-stio"
 VERSION="v0.1.0"                    # replace with release tag
-TARGET="linux-amd64"                # linux-amd64 | linux-arm64 | macos-arm64 | macos-amd64
+TARGET="linux-amd64"                # linux-amd64 | linux-arm64
 FILE="mcp-studio-${TARGET}.tar.gz"
 BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 
 # 1. Download archive & SHA256SUMS.txt
 curl -fL -O "${BASE_URL}/${FILE}" -O "${BASE_URL}/SHA256SUMS.txt"
 
-# 2. Verify SHA-256 checksum (Linux: sha256sum -c - | macOS: shasum -a 256 -c -)
+# 2. Verify SHA-256 checksum
 grep " ${FILE}\$" SHA256SUMS.txt | sha256sum -c -
 
 # 3. Extract & install binary
