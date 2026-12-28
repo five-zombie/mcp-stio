@@ -214,7 +214,7 @@ pub enum AstError {
     /// The parser returned `None` (usually OOM, not a syntax error — a syntax
     /// error still produces a tree containing `ERROR` nodes).
     ParseFailed,
-    /// Mandatory external symbol source (`knl-view`) is not installed or unreachable.
+    /// Mandatory external symbol source (e.g. LSP sidecar) is not installed or unreachable.
     ExternalUnavailable(String),
     /// Invalid tree-sitter S-expression query or target capture specification.
     Query(String),

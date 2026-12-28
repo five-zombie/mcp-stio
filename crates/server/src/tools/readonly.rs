@@ -1281,24 +1281,8 @@ impl ToolRuntime {
                 let (backend, sym) = resolver
                     .find_definition_with_backend(&source_text, name)
                     .map_err(|e| ToolFailure::new("ast_error", e.to_string()))?;
-                let graph = resolver
-                    .trace_symbol_graph(name)
-                    .map_err(|e| ToolFailure::new("ast_error", e.to_string()))?;
-                let graph_json = graph.map(|g| {
-                    json!({
-                        "center": g.center,
-                        "server": g.server,
-                        "as_of": g.as_of,
-                        "inbound_count": g.inbound.len(),
-                        "outbound_count": g.outbound.len(),
-                        "inbound": g.inbound.into_iter().take(16).map(|e| json!({
-                            "id": e.id, "hop": e.hop, "lineage": e.lineage
-                        })).collect::<Vec<_>>(),
-                        "outbound": g.outbound.into_iter().take(16).map(|e| json!({
-                            "id": e.id, "hop": e.hop, "lineage": e.lineage
-                        })).collect::<Vec<_>>(),
-                    })
-                });
+                // Keep `"graph": null` temporarily until Stage 4 removes the field from `symbol.find`.
+                let graph_json: Option<Value> = None;
                 let mut payload = match sym {
                     Some(s) => {
                         let snippet = source_text

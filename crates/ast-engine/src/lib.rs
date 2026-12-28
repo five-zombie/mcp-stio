@@ -6,19 +6,15 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod contract;
-pub mod knlview;
 pub mod lsp;
 pub mod parity;
+pub mod resolver;
 pub mod source;
 pub mod srp;
 pub mod symbol;
 pub mod treesitter;
 
 pub use contract::hash_signature;
-pub use knlview::{
-    CompositeSymbolSource, GraphEdge, GraphTraceSummary, KnlViewSource, SymbolSourceMode,
-    detect_knl_view_in_path,
-};
 pub use lsp::{
     DEFAULT_LSP_IDLE_TTL_SECS, DEFAULT_LSP_INIT_TIMEOUT_MS, DEFAULT_LSP_OVERLAY_WAIT_MS,
     DEFAULT_LSP_TIMEOUT_MS, LspDiagnostic, LspDocumentEdit, LspFormattingOptions, LspHoverInfo,
@@ -32,6 +28,7 @@ pub use parity::{
     ReExportEntry, SymbolVisibility, compare_json_parity, compare_json_str_parity,
     extract_file_parity_surface, extract_file_parity_surface_from_tree,
 };
+pub use resolver::{CompositeSymbolSource, SymbolSourceMode};
 pub use source::SymbolSource;
 pub use srp::{
     DEFAULT_MIN_MEANINGFUL_TOKENS, DEFAULT_MIN_STATEMENT_COUNT, DEFAULT_SHINGLE_NGRAM_SIZE,

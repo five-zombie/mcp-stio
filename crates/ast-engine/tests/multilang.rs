@@ -1,8 +1,6 @@
 //! Multi-language tree-sitter AST extraction, reference lookup, syntax check,
 //! and `public_contract_hash` tests (`T-15.1` / `D37`).
 
-use std::path::PathBuf;
-
 use mcp_studio_ast_engine::{
     AstLanguage, CompositeSymbolSource, ContractHash, SymbolKind, SymbolSource, SymbolSourceMode,
     TreeSitterSource, check_syntax_in, definition_name_range_in, public_contract_hash_detail_in,
@@ -163,9 +161,8 @@ function localHelper(x: number): number {
         .is_err()
     );
 
-    let comp = CompositeSymbolSource::new(SymbolSourceMode::Auto, ".")
-        .with_knl_view_binary(PathBuf::from("/nonexistent/knl-view"))
-        .with_file_path("src/Badge.tsx");
+    let comp =
+        CompositeSymbolSource::new(SymbolSourceMode::Auto, ".").with_file_path("src/Badge.tsx");
     let tsx_syms = comp.list_symbols(tsx_src).unwrap();
     assert_eq!(tsx_syms.len(), 1);
     assert_eq!(tsx_syms[0].name, "Badge");
