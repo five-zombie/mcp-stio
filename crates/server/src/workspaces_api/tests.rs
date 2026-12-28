@@ -193,9 +193,7 @@ async fn f4b_crud_lifecycle_port_fallback_identity_clone_and_delete() {
     let instr = init_resp["result"]["instructions"].as_str().unwrap();
     assert!(instr.starts_with("Use the mid-poly asset."));
     assert!(instr.contains("session_id"));
-    if crate::knowledges::is_knl_view_installed() {
-        assert!(instr.contains("knl-view"));
-    }
+    assert!(!instr.contains("knl-view"));
 
     // 5. Add a bearer token to the source workspace then CLONE → the clone does NOT carry the token (T-4.14)
     {

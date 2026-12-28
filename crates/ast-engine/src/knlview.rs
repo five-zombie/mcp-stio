@@ -21,6 +21,10 @@ use crate::symbol::{AstError, AstLanguage, Range, Reference, Symbol};
 use crate::treesitter::TreeSitterSource;
 
 const MAX_KNL_VIEW_OUTPUT_BYTES: usize = 512 * 1024;
+/// Temporary kill switch disabling runtime `knl-view` subprocess execution and detection
+/// pending upstream fixes (anchorwire-ts#1, anchordb#1, knl-view#1).
+const KNL_VIEW_RUNTIME_ENABLED: bool = false;
+const KNL_VIEW_DISABLED_MSG: &str = "knl-view integration is temporarily disabled";
 
 /// Configured workspace symbol resolution mode (`workspaces.symbol_source`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -120,7 +124,19 @@ impl KnlViewSource {
         self.resolve_binary().is_some()
     }
 
+    fn unavailable_error(&self) -> AstError {
+        let msg = if KNL_VIEW_RUNTIME_ENABLED {
+            "knl-view binary is not installed in PATH"
+        } else {
+            KNL_VIEW_DISABLED_MSG
+        };
+        AstError::ExternalUnavailable(msg.to_string())
+    }
+
     fn resolve_binary(&self) -> Option<PathBuf> {
+        if !KNL_VIEW_RUNTIME_ENABLED {
+            return None;
+        }
         if let Some(ref explicit) = self.bin_override {
             return fs::metadata(explicit)
                 .ok()
@@ -132,9 +148,14 @@ impl KnlViewSource {
 
     /// Query `knl-view sources trace --target=<target>` in `project_dir`.
     pub fn trace_target(&self, target: &str) -> Result<GraphTraceSummary, AstError> {
-        let bin = self.resolve_binary().ok_or_else(|| {
-            AstError::ExternalUnavailable("knl-view binary is not installed in PATH".to_string())
-        })?;
+        if !KNL_VIEW_RUNTIME_ENABLED {
+            return Err(AstError::ExternalUnavailable(
+                KNL_VIEW_DISABLED_MSG.to_string(),
+            ));
+        }
+        let bin = self
+            .resolve_binary()
+            .ok_or_else(|| self.unavailable_error())?;
         let trimmed = target.trim();
         if trimmed.is_empty() || trimmed.contains('\0') {
             return Err(AstError::ExternalUnavailable(
@@ -190,9 +211,7 @@ impl KnlViewSource {
 impl SymbolSource for KnlViewSource {
     fn list_symbols(&self, source: &str) -> Result<Vec<Symbol>, AstError> {
         if !self.is_installed() {
-            return Err(AstError::ExternalUnavailable(
-                "knl-view binary is not installed in PATH".to_string(),
-            ));
+            return Err(self.unavailable_error());
         }
         // Delegate byte-accurate AST range slicing to TreeSitterSource under the same contract.
         TreeSitterSource::for_language(self.lang).list_symbols(source)
@@ -200,36 +219,28 @@ impl SymbolSource for KnlViewSource {
 
     fn find_definition(&self, source: &str, name: &str) -> Result<Option<Symbol>, AstError> {
         if !self.is_installed() {
-            return Err(AstError::ExternalUnavailable(
-                "knl-view binary is not installed in PATH".to_string(),
-            ));
+            return Err(self.unavailable_error());
         }
         TreeSitterSource::for_language(self.lang).find_definition(source, name)
     }
 
     fn find_references(&self, source: &str, name: &str) -> Result<Vec<Reference>, AstError> {
         if !self.is_installed() {
-            return Err(AstError::ExternalUnavailable(
-                "knl-view binary is not installed in PATH".to_string(),
-            ));
+            return Err(self.unavailable_error());
         }
         TreeSitterSource::for_language(self.lang).find_references(source, name)
     }
 
     fn enclosing_symbol(&self, source: &str, offset: usize) -> Result<Option<Symbol>, AstError> {
         if !self.is_installed() {
-            return Err(AstError::ExternalUnavailable(
-                "knl-view binary is not installed in PATH".to_string(),
-            ));
+            return Err(self.unavailable_error());
         }
         TreeSitterSource::for_language(self.lang).enclosing_symbol(source, offset)
     }
 
     fn ast_boundaries(&self, source: &str) -> Result<Vec<Range>, AstError> {
         if !self.is_installed() {
-            return Err(AstError::ExternalUnavailable(
-                "knl-view binary is not installed in PATH".to_string(),
-            ));
+            return Err(self.unavailable_error());
         }
         TreeSitterSource::for_language(self.lang).ast_boundaries(source)
     }
@@ -345,6 +356,9 @@ impl CompositeSymbolSource {
 
     /// True when `knl-view` is active for this resolver.
     pub fn is_knl_view_active(&self) -> bool {
+        if !KNL_VIEW_RUNTIME_ENABLED {
+            return false;
+        }
         match self.mode {
             SymbolSourceMode::TreeSitter | SymbolSourceMode::Lsp => false,
             SymbolSourceMode::Auto | SymbolSourceMode::External => self.knl_view.is_installed(),
@@ -401,9 +415,16 @@ impl CompositeSymbolSource {
     ) -> Result<Option<GraphTraceSummary>, AstError> {
         match self.mode {
             SymbolSourceMode::TreeSitter | SymbolSourceMode::Lsp => Ok(None),
-            SymbolSourceMode::External => self.knl_view.trace_symbol(symbol_name),
+            SymbolSourceMode::External => {
+                if !KNL_VIEW_RUNTIME_ENABLED {
+                    return Err(AstError::ExternalUnavailable(
+                        KNL_VIEW_DISABLED_MSG.to_string(),
+                    ));
+                }
+                self.knl_view.trace_symbol(symbol_name)
+            }
             SymbolSourceMode::Auto => {
-                if !self.knl_view.is_installed() {
+                if !KNL_VIEW_RUNTIME_ENABLED || !self.knl_view.is_installed() {
                     return Ok(None);
                 }
                 match self.knl_view.trace_symbol(symbol_name) {
@@ -425,7 +446,8 @@ impl CompositeSymbolSource {
         {
             return Ok(("lsp+treesitter", res));
         }
-        if self.knl_view.is_installed()
+        if KNL_VIEW_RUNTIME_ENABLED
+            && self.knl_view.is_installed()
             && let Ok(res) = op(&self.knl_view)
         {
             return Ok(("knl-view+treesitter", res));
@@ -445,6 +467,11 @@ impl CompositeSymbolSource {
         match self.mode {
             SymbolSourceMode::TreeSitter => op(&self.tree_sitter).map(|res| ("treesitter", res)),
             SymbolSourceMode::External => {
+                if !KNL_VIEW_RUNTIME_ENABLED {
+                    return Err(AstError::ExternalUnavailable(
+                        KNL_VIEW_DISABLED_MSG.to_string(),
+                    ));
+                }
                 op(&self.knl_view).map(|res| ("knl-view+treesitter", res))
             }
             SymbolSourceMode::Lsp => op(&self.lsp).map(|res| ("lsp+treesitter", res)),
@@ -507,6 +534,9 @@ impl SymbolSource for CompositeSymbolSource {
 
 /// Detect `knl-view` binary on the system `PATH`.
 pub fn detect_knl_view_in_path() -> Option<PathBuf> {
+    if !KNL_VIEW_RUNTIME_ENABLED {
+        return None;
+    }
     let bin = if cfg!(windows) {
         "knl-view.exe"
     } else {
@@ -728,6 +758,103 @@ sys.exit(1)
         assert_eq!(refs_backend, "treesitter");
         assert!(refs.is_empty());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn knl_view_disabled_never_executes_even_when_binary_present() {
+        let dir = std::env::temp_dir().join(format!(
+            "mcp_studio_knl_disabled_{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("ran.marker");
+        let stub = dir.join(if cfg!(windows) {
+            "knl-view.cmd"
+        } else {
+            "knl-view"
+        });
+        if cfg!(windows) {
+            fs::write(
+                &stub,
+                format!(
+                    "@echo off\r\necho ran > \"{}\"\r\necho {{}}\r\n",
+                    marker.display()
+                ),
+            )
+            .unwrap();
+        } else {
+            fs::write(
+                &stub,
+                format!(
+                    "#!/bin/sh\necho ran > '{}'\nprintf '{{}}'\n",
+                    marker.display()
+                ),
+            )
+            .unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&stub).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&stub, perms).unwrap();
+        }
+
+        // Direct adapter calls stay fail-safe and never spawn the stub.
+        assert!(detect_knl_view_in_path().is_none());
+        let direct = KnlViewSource::new(&dir)
+            .with_binary(&stub)
+            .with_file_path("src/lib.rs");
+        assert!(!direct.is_installed());
+        let err = direct.trace_target("src/lib.rs#greet").unwrap_err();
+        assert!(matches!(
+            err,
+            AstError::ExternalUnavailable(ref m) if m.contains("temporarily disabled")
+        ));
+        let list_err = direct.list_symbols(SAMPLE_RUST).unwrap_err();
+        assert!(matches!(
+            list_err,
+            AstError::ExternalUnavailable(ref m) if m.contains("temporarily disabled")
+        ));
+
+        // Auto mode skips knl-view and falls back directly to tree-sitter.
+        let auto = CompositeSymbolSource::new(SymbolSourceMode::Auto, &dir)
+            .with_knl_view_binary(&stub)
+            .with_lsp_binary("/nonexistent-bin-dir/lsp-missing")
+            .with_file_path("src/lib.rs");
+        assert!(!auto.is_knl_view_active());
+        assert_eq!(auto.active_backend_label(), "treesitter");
+        assert!(auto.trace_symbol_graph("greet").unwrap().is_none());
+        let (backend, syms) = auto.list_symbols_with_backend(SAMPLE_RUST).unwrap();
+        assert_eq!(backend, "treesitter");
+        assert_eq!(syms.len(), 2);
+
+        // External mode fails explicitly without running the stub.
+        let ext = CompositeSymbolSource::new(SymbolSourceMode::External, &dir)
+            .with_knl_view_binary(&stub)
+            .with_file_path("src/lib.rs");
+        assert!(!ext.is_knl_view_active());
+        assert_eq!(ext.active_backend_label(), "treesitter");
+        let ext_trace_err = ext.trace_symbol_graph("greet").unwrap_err();
+        assert!(matches!(
+            ext_trace_err,
+            AstError::ExternalUnavailable(ref m) if m.contains("temporarily disabled")
+        ));
+        let ext_list_err = ext.list_symbols(SAMPLE_RUST).unwrap_err();
+        assert!(matches!(
+            ext_list_err,
+            AstError::ExternalUnavailable(ref m) if m.contains("temporarily disabled")
+        ));
+
+        assert!(
+            !marker.exists(),
+            "knl-view stub must never execute while disabled"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

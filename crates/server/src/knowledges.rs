@@ -1259,23 +1259,10 @@ pub fn scaffold_knowledge_in(
 }
 
 /// Detect whether `knl-view` is installed on `PATH`.
+///
+/// Temporarily returns `false` while `knl-view` integration is disabled pending
+/// upstream fixes (anchorwire-ts#1, anchordb#1, knl-view#1).
 pub fn is_knl_view_installed() -> bool {
-    let bin = if cfg!(windows) {
-        "knl-view.exe"
-    } else {
-        "knl-view"
-    };
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return false;
-    };
-    for dir in std::env::split_paths(&path_var) {
-        let cand = dir.join(bin);
-        if let Ok(md) = fs::metadata(&cand)
-            && md.is_file()
-        {
-            return true;
-        }
-    }
     false
 }
 
@@ -1875,6 +1862,41 @@ mod tests {
         let parsed: Value = serde_json::from_str(&fs::read_to_string(&map_path).unwrap()).unwrap();
         assert!(parsed["sections"]["features"]["docs"]["good-feat_prd.md"].is_object());
         assert!(parsed["sections"]["features"]["docs"]["good-feat_plan.md"].is_object());
+
+        fs::remove_dir_all(&proj).ok();
+    }
+
+    #[test]
+    fn knl_view_detection_disabled_returns_neutral_sync_hints() {
+        assert!(!is_knl_view_installed());
+
+        let proj = temp_proj("knl-view-disabled");
+        let write_res = write_knowledge_file_in(
+            &proj,
+            KNOWLEDGES_DIR,
+            ".knowledges/notes.md",
+            "# Notes\n",
+            false,
+        )
+        .unwrap();
+        assert_eq!(write_res["knl_view_detected"], false);
+        assert!(
+            !write_res["sync_hint"]
+                .as_str()
+                .unwrap_or("")
+                .contains("knl-view")
+        );
+
+        let scaffold_res =
+            scaffold_knowledge_in(&proj, KNOWLEDGES_DIR, "minimal", None, Some("Demo"), false)
+                .unwrap();
+        assert_eq!(scaffold_res["knl_view_detected"], false);
+        assert!(
+            !scaffold_res["sync_hint"]
+                .as_str()
+                .unwrap_or("")
+                .contains("knl-view")
+        );
 
         fs::remove_dir_all(&proj).ok();
     }
