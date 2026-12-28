@@ -109,7 +109,7 @@ run them according to the area touched by the sub-phase, not all of them every t
 
 | Skill | Audit function | Trigger (when to run) |
 | --- | --- | --- |
-| **knl-view** | Architecture navigation without grep: trace-before-edit, symbol connectivity verification (anti-dead-code), dependency coupling/circular detection, `sources sync` after edits | **Mandatory** before & after every edit (AGENTS.md protocol) |
+| **knl-view** | Architecture navigation without grep: trace-before-edit, symbol connectivity verification (anti-dead-code), dependency coupling/circular detection, `sources sync` after edits | *Removed (`D57`, 2026-12-28; `e149321..c9799dd`)* — use Serena/LSP or built-in `tree-sitter` navigation |
 | **architecture-and-config-hygiene** | SRP module boundaries, circular dependencies, dead code, logic duplication, unsafe config defaults, startup validation | After every sub-phase is completed; mandatory when touching `config/`, crate boundaries, or new module structure |
 | **business-logic-and-input-validation** | Domain correctness: ticket state transitions, boundary conditions (empty scope = deny), boundary input validation, calculations (deadlines, contract budgets) | When touching the task board, queue semantics, scope/enforcement, or live planning (D23/D24) |
 | **data-integrity-and-lifecycle** | Schema integrity (constraints, composite FKs), transaction safety (atomic claims), idempotent mutations, retention/lifecycle (janitor, expires_at) | When touching migrations, schema, SQL queries, or ticket/tool_call CRUD |
@@ -129,7 +129,7 @@ Environment skills (outside the project):
 
 | Skill | Audit function | Trigger |
 | --- | --- | --- |
-| **graphify** | Deep graph analysis as a fallback when knl-view cannot answer (e.g., cross-document relationships in `.knowledges`) | Only upon explicit request (AGENTS.md rule) |
+| **graphify** | Deep graph analysis (e.g., cross-document relationships in `.knowledges`) | Only upon explicit request |
 | **skill-creator** | Audits & optimizes skills themselves (trigger accuracy, evals) | When audit/skill rules change so the checklist remains accurate |
 
 **Usage rule:** a single change usually touches 1–3 skills — run the audit for
@@ -143,7 +143,7 @@ in `testing-strategy.md`.
 - Behavior changes → the related documents in `.knowledges/` must change as well.
 - New decisions → `docs/decisions.md` (Context/Decision/Consequences format).
 - `map.json` + `README.md` are updated when documents are added/removed.
-- `knl-view sources sync` is run after all edits.
+- `knl-view sources sync` is no longer required (`knl-view` integration removed per `D57`, 2026-12-28).
 
 ## 6. Audit Report Format
 
@@ -160,7 +160,7 @@ Every audit is closed with the following table:
 | 7 | Relevant domain skills | per-skill audit (§4) | ✅/❌ + findings |
 
 Gaps found: **record them in the table with a plan** (which sub-phase will fix them),
-then do not forget `knl-view sources sync` and the commit.
+then do not forget the commit (`knl-view` removed per `D57`).
 
 ## Acceptance criteria
 
