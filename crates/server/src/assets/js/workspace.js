@@ -759,7 +759,10 @@ function fillGeneralForm(d) {
   f.project_dir.value = d.project_dir || "";
   f.host.value = d.host || "127.0.0.1";
   f.preferred_port.value = d.preferred_port || "";
-  f.symbol_source.value = d.symbol_source || "auto";
+  const symSource = String(d.symbol_source || "auto").trim().toLowerCase();
+  f.symbol_source.value = ["auto", "lsp", "treesitter"].includes(symSource)
+    ? symSource
+    : "auto";
   if (f.tool_list_mode) {
     f.tool_list_mode.value = d.tool_list_mode === "flat" ? "flat" : "grouped";
     updateToolListModeSummary(f.tool_list_mode.value, d.tool_list_counts);

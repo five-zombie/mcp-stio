@@ -25,7 +25,8 @@ impl SymbolSourceMode {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "auto" => Some(Self::Auto),
-            // Temporary compatibility alias until Stage 5 DB migration removes `'knl-view'`.
+            // Legacy compatibility alias kept because Stage 5 DB migration was skipped;
+            // maps old `'knl-view'`/`'external'` values safely to `Auto`.
             "external" | "knl-view" | "knlview" => Some(Self::Auto),
             "lsp" => Some(Self::Lsp),
             "treesitter" | "tree-sitter" => Some(Self::TreeSitter),

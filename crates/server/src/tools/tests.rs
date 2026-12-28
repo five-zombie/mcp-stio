@@ -656,6 +656,8 @@ async fn f9_knowledges_virtual_editor_locks_pending_merge_and_delete_sync() {
             .iter()
             .any(|v| v == ".knowledges/docs/spec.md")
     );
+    assert!(ls.get("knl_view_detected").is_none());
+    assert!(ls.get("sync_hint").is_none());
 
     // 2. ticket.create requires explicit session delegation, then validates knowledge_refs
     let unauth_ticket = rt
@@ -1162,6 +1164,18 @@ pub fn caller() -> i32 { compute(5) }
             .unwrap();
     assert_eq!(found["found"], true);
     assert_eq!(found["symbol"]["kind"], "function");
+    assert!(found.get("graph").is_none());
+
+    let missing = rt
+        .call_in_workspace(
+            &ws_id,
+            "agent-1",
+            &json!({ "name": "symbol.find", "arguments": { "path": "src/lib.rs", "name": "nonexistent_sym" } }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing["found"], false);
+    assert!(missing.get("graph").is_none());
 
     let refs = rt
             .call_in_workspace(
@@ -1819,6 +1833,8 @@ async fn f12_guided_workflow_scaffold_plan_validate_promote_and_autocomplete() {
         st_prof["next_recommended_action"]["tool"],
         "profile.set_user"
     );
+    assert!(st_prof.get("knl_view_detected").is_none());
+    assert!(st_prof.get("sync_hint").is_none());
 
     // Complete Layer 1 (Global User Profile) & Layer 2 (Tier 0 project-profile.md).
     rt.call_in_workspace(
