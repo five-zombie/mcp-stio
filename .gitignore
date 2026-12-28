@@ -30,3 +30,4 @@ AGENTS.md
 GEMINI.md
 .agents/skills/knl-view/
 .serena/
+knl-config.json
