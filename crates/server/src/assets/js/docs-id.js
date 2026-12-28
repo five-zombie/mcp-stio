@@ -578,7 +578,7 @@ window.MCP_STUDIO_DOCS_I18N.id = {
             {
               type: "ul",
               items: [
-                "**Tree-Sitter Multi-Bahasa & LSP:** Mendukung Rust, TypeScript/TSX, JavaScript, Python, Go, dan GDScript secara bawaan, ditambah integrasi opsional `knl-view` serta LSP sidecar terdelegasi per sesi (`lsp_exec_delegated`).",
+                "**Tree-Sitter Multi-Bahasa & LSP:** Mendukung Rust, TypeScript/TSX, JavaScript, Python, Go, dan GDScript secara bawaan, ditambah LSP sidecar terdelegasi per sesi (`lsp_exec_delegated`).",
                 "**Tool Simbol Sadar Referensi:** `symbol.replace`, `symbol.insert`, `symbol.rename` (lengkap dengan pratinjau dampak lintas berkas), `symbol.delete` (ditolak bila simbol masih direferensikan), dan `symbol.transform` (codemod berbasis query S-expression tree-sitter).",
                 "**Cabang Virtual Copy-on-Write (CoW):** Agen dapat menguji refactor berisiko di dalam `buffer.branch`, memeriksa diff, lalu memilih `buffer.branch_promote` atau `buffer.branch_drop` tanpa residu di disk.",
                 "**Variable Piping `batch.exec`:** Rangkaikan beberapa operasi baca/cari/edit dalam satu panggilan MCP menggunakan `$step.<id>.<field_path>`, `filter`, `aggregate`, dan `return_only_final: true` untuk menghemat pemakaian token secara signifikan.",

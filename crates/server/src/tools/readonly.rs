@@ -671,7 +671,7 @@ impl ToolRuntime {
     }
 
     /// Read-only symbol queries (`symbol.list`, `symbol.find`, `symbol.references`) using
-    /// `knl-view`-first (`CompositeSymbolSource`) and incremental SQLite `symbol_index`
+    /// `CompositeSymbolSource` (LSP / `tree-sitter`) and incremental SQLite `symbol_index`
     /// with `symbol_info_budget` truncation (`T-10.1`, `T-10.4`, `T-15.2`).
     pub(super) fn handle_symbol_query(
         &self,

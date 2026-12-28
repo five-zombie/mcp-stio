@@ -894,7 +894,6 @@ pub(super) fn workspace_identity(
     workspace_id: &str,
 ) -> Result<(String, String, String, String), String> {
     let db = mcp_studio_core::lock(&runtime.db);
-    let knl_installed = crate::knowledges::is_knl_view_installed();
     let session_hint = "Session contract: every tool call requires `session_id` (string UUID or null). Pass `session_id: null` ONLY on your first tool call to claim a new session UUID; thereafter ALWAYS pass that exact returned `session_id` UUID on every subsequent tool call.";
     let default_kdir = crate::knowledges::KNOWLEDGES_DIR;
     match mcp_studio_storage::workspaces::get(db.conn(), workspace_id) {
@@ -909,16 +908,6 @@ pub(super) fn workspace_identity(
 5. BUILT-IN SKILLS: Read MCP prompts (`mcp-studio-workflow`, `mcp-studio-profile-onboarding`, `mcp-studio-ticket-rules`, `mcp-studio-coding-loop`, `mcp-studio-worker-sync`) or resources (`mcp-studio://skills/*`) for full examples."
             );
             let mut instructions = ws.mcp_instructions;
-            if knl_installed && ws.symbol_source != "treesitter" {
-                let hint = format!(
-                    "knl-view is installed: prioritize `knl-view` first for symbol/graph tracing (`knl-view sources trace`) and `{kdir}/` synchronization (`knl-view sources sync`, D22/D30)."
-                );
-                if instructions.is_empty() {
-                    instructions = hint;
-                } else if !instructions.contains("knl-view") {
-                    instructions = format!("{instructions}\n\n{hint}");
-                }
-            }
             if instructions.is_empty() {
                 instructions = workflow_hint;
             } else if !instructions.contains("workflow.status") {
@@ -1030,13 +1019,7 @@ pub(super) fn workspace_identity(
             mcp::SERVER_NAME.to_string(),
             mcp::SERVER_NAME.to_string(),
             VERSION.to_string(),
-            if knl_installed {
-                format!(
-                    "knl-view is installed: prioritize `knl-view` first for symbol/graph tracing (`knl-view sources trace`) and `{default_kdir}/` synchronization (`knl-view sources sync`, D22/D30).\n\n{session_hint}"
-                )
-            } else {
-                session_hint.to_string()
-            },
+            session_hint.to_string(),
         )),
         Err(e) => {
             runtime

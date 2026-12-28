@@ -287,7 +287,6 @@ pub fn write_knowledge_file(
 }
 
 /// Write or append a document strictly inside `<project_dir>/<knowledge_dir>/`.
-/// Detects whether `knl-view` is available in `PATH` and returns sync guidance.
 pub fn write_knowledge_file_in(
     project_dir: &Path,
     knowledge_dir: &str,
@@ -313,18 +312,14 @@ pub fn write_knowledge_file_in(
     };
 
     atomic_write(&path, final_content.as_bytes())?;
-    let knl_view = is_knl_view_installed();
     Ok(json!({
         "path": norm,
         "knowledge_dir": kdir,
         "bytes": final_content.len(),
         "append": append,
-        "knl_view_detected": knl_view,
-        "sync_hint": if knl_view && kdir == KNOWLEDGES_DIR {
-            "knl-view detected in PATH; run `knl-view sources sync` after finishing edits.".to_string()
-        } else {
-            format!("knowledge file written directly under {kdir}/.")
-        }
+        // Keep `"knl_view_detected": false` and neutral `sync_hint` until Stage 4 removes them.
+        "knl_view_detected": false,
+        "sync_hint": format!("knowledge file written directly under {kdir}/."),
     }))
 }
 
@@ -1243,27 +1238,15 @@ pub fn scaffold_knowledge_in(
         atomic_write(&map_path, content.as_bytes())?;
     }
 
-    let knl_view = is_knl_view_installed();
     Ok(json!({
         "preset": preset_norm,
         "knowledge_dir": kdir,
         "created": created,
         "skipped": skipped,
-        "knl_view_detected": knl_view,
-        "sync_hint": if knl_view && kdir == KNOWLEDGES_DIR {
-            format!("knl-view detected in PATH; run `knl-view sources sync` after editing {KNOWLEDGES_DIR}/.")
-        } else {
-            format!("knowledge scaffold written directly under {kdir}/.")
-        }
+        // Keep `"knl_view_detected": false` and neutral `sync_hint` until Stage 4 removes them.
+        "knl_view_detected": false,
+        "sync_hint": format!("knowledge scaffold written directly under {kdir}/."),
     }))
-}
-
-/// Detect whether `knl-view` is installed on `PATH`.
-///
-/// Temporarily returns `false` while `knl-view` integration is disabled pending
-/// upstream fixes (anchorwire-ts#1, anchordb#1, knl-view#1).
-pub fn is_knl_view_installed() -> bool {
-    false
 }
 
 /// Format epoch milliseconds as an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
@@ -1868,8 +1851,6 @@ mod tests {
 
     #[test]
     fn knl_view_detection_disabled_returns_neutral_sync_hints() {
-        assert!(!is_knl_view_installed());
-
         let proj = temp_proj("knl-view-disabled");
         let write_res = write_knowledge_file_in(
             &proj,

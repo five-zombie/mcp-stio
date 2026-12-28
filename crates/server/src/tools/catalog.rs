@@ -246,11 +246,11 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "symbol.list",
-        description: "List symbols in a workspace file using knl-view-first (when installed) with tree-sitter fallback, bounded by symbol_info_budget (T-10.1).",
+        description: "List symbols in a workspace file using configured LSP/tree-sitter resolution, bounded by symbol_info_budget (T-10.1).",
     },
     ToolDef {
         name: "symbol.find",
-        description: "Find a symbol definition and optional knl-view graph lineage in a workspace file (T-10.1).",
+        description: "Find a symbol definition in a workspace file using configured LSP/tree-sitter resolution (T-10.1).",
     },
     ToolDef {
         name: "symbol.references",

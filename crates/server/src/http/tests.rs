@@ -2856,7 +2856,7 @@ async fn mcp_lsp_exec_requires_session_delegation_across_direct_batch_revoke_and
         "lsp_not_delegated"
     );
 
-    // 5. Switching workspace to `symbol_source = "auto"` allows clean tree-sitter/knl-view fallback
+    // 5. Switching workspace to `symbol_source = "auto"` allows clean tree-sitter fallback
     //    for undelegated sessions without spawning LSP
     {
         let conn = mcp_studio_core::lock(&state.runtime.db);

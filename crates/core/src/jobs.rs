@@ -1,7 +1,7 @@
 //! Background Job Manager with Heartbeat & Completion Notice (A9).
 //!
 //! Designed for heavy/long-running operations (`cargo test`, `cargo clippy`, `verify`,
-//! `knl-view sources sync`, etc.) so that:
+//! etc.) so that:
 //! - `job.start` returns a `job_id` quickly (< 50ms) without blocking MCP.
 //! - The worker runs in the background (`spawn_blocking`), updates heartbeats
 //!   periodically, caps stdout/stderr size, and enforces timeout & cancel

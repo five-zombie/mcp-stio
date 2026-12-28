@@ -45,7 +45,8 @@ impl ToolRuntime {
                 Ok(json!({
                     "knowledge_dir": knowledge_dir,
                     "files": files,
-                    "knl_view_detected": crate::knowledges::is_knl_view_installed(),
+                    // Keep `"knl_view_detected": false` temporarily until Stage 4 removes it.
+                    "knl_view_detected": false,
                 }))
             }
             "knowledge.read" => {

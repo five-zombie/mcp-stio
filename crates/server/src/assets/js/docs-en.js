@@ -578,7 +578,7 @@ window.MCP_STUDIO_DOCS_I18N.en = {
             {
               type: "ul",
               items: [
-                "**Multi-Language Tree-Sitter & LSP:** Supports Rust, TypeScript/TSX, JavaScript, Python, Go, and GDScript natively, with optional `knl-view` and session-delegated LSP sidecar resolution (`lsp_exec_delegated`).",
+                "**Multi-Language Tree-Sitter & LSP:** Supports Rust, TypeScript/TSX, JavaScript, Python, Go, and GDScript natively, with optional session-delegated LSP sidecar resolution (`lsp_exec_delegated`).",
                 "**Reference-Aware Symbol Tools:** `symbol.replace`, `symbol.insert`, `symbol.rename` (with cross-file impact preview), `symbol.delete` (blocked if still referenced), and `symbol.transform` (tree-sitter S-expression codemods).",
                 "**Copy-on-Write Virtual Branches:** Agents can test risky refactors inside `buffer.branch`, inspect diffs, and either `buffer.branch_promote` or `buffer.branch_drop` with zero disk residue.",
                 "**`batch.exec` Variable Piping:** Chain multiple read/search/edit calls in a single MCP round-trip using `$step.<id>.<field_path>`, `filter`, `aggregate`, and `return_only_final: true` to cut token usage dramatically.",

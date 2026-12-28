@@ -8,7 +8,7 @@ MCP Studio is a native **Rust** MCP server (single binary, no Node.js runtime, n
 - **Guided Workflow, Built-in MCP Skills & Sprint/Milestone Plans (D32, D36):** role-aware `workflow.status` orientation (`lead_planner` vs `worker`, `bootstrap_knowledge` → `planning` → `execution` → `review_and_sync`), full JSON Schemas on `tools/list`, built-in MCP Prompts (`mcp-studio-*`) & Resources (`mcp-studio://skills/*`), 3-tier `.knowledges/` scaffolding (`knowledge.scaffold`), and multi-ticket `Plan` creation, cross-ticket readiness validation, operator approval gate, and atomic batch promotion (`plan.create` → `plan.validate` → `plan.promote`).
 - **Intent-Driven Task Board & Manifests (D23, D24, D27, D31):** declarative `ticket_type` (`feature` | `refactor` | `bugfix` | `cleanup`) and `files` manifest (`create` | `update` | `delete` + optional AST `symbol`), eager atomic locking on `ticket.claim`, dependency DAG, live symbol contracts, ping-pong detection, operator early-action notes, and automatic `.knowledges/` sync on deletion.
 - **Guarded Refactor Splits (D40, FR-18.10):** emergency worker `refactor` requests enforce depth-1 splits, deterministic blocked-ticket scope expansion applied atomically only on verified `B -> Done` completion, file-level split locks, foreign-lock escalation guards, priority-preserving lock handoff, and a per-session sub-quota of `2` active emergency `refactor` tickets within the global `5`-ticket ceiling.
-- **Zero-Conflict Virtual Editor (AST, D28, D30, D31):** multi-file `(ticket_id, path)` virtual sessions, Copy-on-Write (`CoW`) branches (`buffer.branch*`), `knl-view`-first optional symbol resolution with built-in `tree-sitter` fallback, Rust syntax preflight, atomic stitcher, commit-time public-contract preservation and dangling-module checks for active parallel tickets, and `QuiesceGate`-guarded atomic file deletion.
+- **Zero-Conflict Virtual Editor (AST, D28, D30, D31):** multi-file `(ticket_id, path)` virtual sessions, Copy-on-Write (`CoW`) branches (`buffer.branch*`), built-in `tree-sitter` and optional delegated LSP symbol resolution, Rust syntax preflight, atomic stitcher, commit-time public-contract preservation and dangling-module checks for active parallel tickets, and `QuiesceGate`-guarded atomic file deletion.
 - **Tool Call Queue, Batch Composition & Background Jobs (A9, D30):** worker pool with explicit backpressure, `batch.exec` multi-step execution, output budgeting (`symbol_info_budget`, `default_max_tool_answer_chars`), `line_ending` normalization, and background jobs (`job.start`, `job.status`, `job.wait`, `job.cancel`, `job.list`) with heartbeat and completion notices.
 - **Guarded Git & GitHub Actions Scopes (D33):** explicit `git:read`, `git:write`, `gh:read`, and `gh:write` scopes powering `git.*` (`status`, `diff`, `log`, `branch_list`, `add`, `commit`, `branch_create`, `checkout`, `push`) and `gh.*` (`actions_list`, `actions_view`, `actions_logs`, `pr_list`, `pr_view`, `actions_rerun`, `pr_create`, `pr_comment`) with safety guardrails and audit logging.
 - **Single-User Control Plane Dashboard & OAuth 2.1 + DCR (D29):** one-time setup token, cookie session + CSRF, multi-port workspace lifecycle, Bearer + built-in OAuth 2.1 / PKCE / RFC 7591 DCR, per-session `session_id` UUID tracking & `knowledge.write` / `ticket.create` delegation, headers/CORS, request inspector, and live SSE + headless TUI (`--status`).
@@ -54,7 +54,7 @@ When requirements and file/symbol boundaries are well-defined up front, multiple
 
 ### Programming Languages Matrix
 
-MCP Studio ships with **7 built-in `tree-sitter` grammars** compiled directly into the single binary (`mcp-studio-ast-engine`), plus optional `knl-view` graph tracing, optional stdio/loopback-TCP LSP sidecar delegation (`symbol_source = "lsp"` or `"auto"`), and structured compiler/linter checkers in `ticket.check`:
+MCP Studio ships with **7 built-in `tree-sitter` grammars** compiled directly into the single binary (`mcp-studio-ast-engine`), plus optional stdio/loopback-TCP LSP sidecar delegation (`symbol_source = "lsp"` or `"auto"`), and structured compiler/linter checkers in `ticket.check`:
 
 | Language | File Extensions | Built-in `tree-sitter` AST (`symbol.*` & `public_contract_hash`) | Commit Syntax Preflight | `ticket.check` Compiler / Linter | Default LSP Sidecar Discovery (`symbol_source = "lsp"` / `"auto"`) |
 | --- | --- | --- | --- | --- | --- |
@@ -243,8 +243,6 @@ cargo build --bin mcp-studio
 }
 ```
 
-> **`knl-view` Integration (Optional / First Option):** MCP Studio works standalone with its built-in Rust `tree-sitter` parser. When the `knl-view` CLI is installed in `PATH`, workspaces with `symbol_source = "auto"` automatically prioritize `knl-view` first for symbol graph tracing and `.knowledges/` synchronization.
-
 ---
 
 ## CLI Options & Environment Variables
@@ -311,7 +309,7 @@ All workspace tests (`ast-engine`, `core`, `storage`, `server`: unit, integratio
 
 ```text
 crates/
-  ast-engine/    tree-sitter (Rust) parser & semantic contract hashing + optional knl-view-first adapter
+  ast-engine/    tree-sitter (Rust) parser, semantic contract hashing, & LSP/tree-sitter resolver
   core/          queue, sessions, tickets, plans, virtual editor, policy, CORS, proxy, background jobs
   storage/       bundled SQLite, migrations 0001–0017, AEAD secrets, accounts, workspaces, plans, tickets, mcp_sessions, tunnels, upstreams
   server/        `mcp-studio` binary: CLI, HTTP/MCP listener, OAuth 2.1 + DCR, control plane API, git/gh ops, embedded dashboard assets
