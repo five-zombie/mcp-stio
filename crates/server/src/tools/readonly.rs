@@ -1281,8 +1281,6 @@ impl ToolRuntime {
                 let (backend, sym) = resolver
                     .find_definition_with_backend(&source_text, name)
                     .map_err(|e| ToolFailure::new("ast_error", e.to_string()))?;
-                // Keep `"graph": null` temporarily until Stage 4 removes the field from `symbol.find`.
-                let graph_json: Option<Value> = None;
                 let mut payload = match sym {
                     Some(s) => {
                         let snippet = source_text
@@ -1306,7 +1304,6 @@ impl ToolRuntime {
                             },
                             "source": bounded_snippet,
                             "truncated": snippet_truncated,
-                            "graph": graph_json,
                         })
                     }
                     None => json!({
@@ -1314,13 +1311,11 @@ impl ToolRuntime {
                         "path": rel_path,
                         "backend": backend,
                         "name": name,
-                        "graph": graph_json,
                     }),
                 };
                 if payload.to_string().len() > budget
                     && let Some(obj) = payload.as_object_mut()
                 {
-                    obj.remove("graph");
                     obj.insert("truncated".to_string(), json!(true));
                 }
                 Ok(payload)

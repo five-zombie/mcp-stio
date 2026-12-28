@@ -45,8 +45,6 @@ impl ToolRuntime {
                 Ok(json!({
                     "knowledge_dir": knowledge_dir,
                     "files": files,
-                    // Keep `"knl_view_detected": false` temporarily until Stage 4 removes it.
-                    "knl_view_detected": false,
                 }))
             }
             "knowledge.read" => {

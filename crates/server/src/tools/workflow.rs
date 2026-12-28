@@ -932,8 +932,6 @@ impl ToolRuntime {
             "workspace_id": workspace_id,
             "knowledge_dir": knowledge_dir,
             "current_stage": current_stage,
-            // Keep `"knl_view_detected": false` temporarily until Stage 4 removes it.
-            "knl_view_detected": false,
             "require_plan_approval": require_approval,
             "workspace_gates": workspace_gates_json,
             "active_profile": active_profile_json,

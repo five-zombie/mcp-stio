@@ -317,9 +317,6 @@ pub fn write_knowledge_file_in(
         "knowledge_dir": kdir,
         "bytes": final_content.len(),
         "append": append,
-        // Keep `"knl_view_detected": false` and neutral `sync_hint` until Stage 4 removes them.
-        "knl_view_detected": false,
-        "sync_hint": format!("knowledge file written directly under {kdir}/."),
     }))
 }
 
@@ -1243,9 +1240,6 @@ pub fn scaffold_knowledge_in(
         "knowledge_dir": kdir,
         "created": created,
         "skipped": skipped,
-        // Keep `"knl_view_detected": false` and neutral `sync_hint` until Stage 4 removes them.
-        "knl_view_detected": false,
-        "sync_hint": format!("knowledge scaffold written directly under {kdir}/."),
     }))
 }
 
@@ -1850,8 +1844,8 @@ mod tests {
     }
 
     #[test]
-    fn knl_view_detection_disabled_returns_neutral_sync_hints() {
-        let proj = temp_proj("knl-view-disabled");
+    fn knl_view_fields_removed_from_knowledge_responses() {
+        let proj = temp_proj("knl-view-removed");
         let write_res = write_knowledge_file_in(
             &proj,
             KNOWLEDGES_DIR,
@@ -1860,24 +1854,14 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!(write_res["knl_view_detected"], false);
-        assert!(
-            !write_res["sync_hint"]
-                .as_str()
-                .unwrap_or("")
-                .contains("knl-view")
-        );
+        assert!(write_res.get("knl_view_detected").is_none());
+        assert!(write_res.get("sync_hint").is_none());
 
         let scaffold_res =
             scaffold_knowledge_in(&proj, KNOWLEDGES_DIR, "minimal", None, Some("Demo"), false)
                 .unwrap();
-        assert_eq!(scaffold_res["knl_view_detected"], false);
-        assert!(
-            !scaffold_res["sync_hint"]
-                .as_str()
-                .unwrap_or("")
-                .contains("knl-view")
-        );
+        assert!(scaffold_res.get("knl_view_detected").is_none());
+        assert!(scaffold_res.get("sync_hint").is_none());
 
         fs::remove_dir_all(&proj).ok();
     }
