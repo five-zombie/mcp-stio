@@ -150,6 +150,69 @@ class CheckFailClosedTests(unittest.TestCase):
             hits, [("has_*_delegate + unwrap_or*", 3, "crates/demo/src/lib.rs")]
         )
 
+    def test_detects_rows_and_query_map_flatten_and_ignores_option_or_readdir(self) -> None:
+        src = """
+        pub fn demo(opt: Option<Option<i32>>, dir: &std::path::Path) {
+            let _o = opt.flatten();
+            for _e in std::fs::read_dir(dir).into_iter().flatten() {}
+            // rows.flatten()
+            for _r in rows.flatten() {}
+            let _items: Vec<_> = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .flatten()
+                .collect();
+        }
+        """
+        hits = gate.scan_source("crates/demo/src/lib.rs", src)
+        self.assertEqual(
+            hits,
+            [
+                ("rows.flatten()", 6, "crates/demo/src/lib.rs"),
+                (".query_map(...).flatten()", 8, "crates/demo/src/lib.rs"),
+            ],
+        )
+
+    def test_detects_let_ok_prepare_and_query_map(self) -> None:
+        src = """
+        pub fn load(conn: &Db) {
+            if let Ok(mut stmt) = conn.conn().prepare("SELECT 1")
+                && let Ok(rows) = stmt.query_map([], |r| r.get::<_, i64>(0))
+            {
+                let _ = rows;
+            }
+            let Ok(mut s2) = conn.prepare("SELECT 2") else { return; };
+            let _ = s2;
+        }
+        """
+        hits = gate.scan_source("crates/demo/src/lib.rs", src)
+        self.assertEqual(
+            hits,
+            [
+                ("let Ok(...) = *.prepare/query_map()", 3, "crates/demo/src/lib.rs"),
+                ("let Ok(...) = *.prepare/query_map()", 4, "crates/demo/src/lib.rs"),
+                ("let Ok(...) = *.prepare/query_map()", 8, "crates/demo/src/lib.rs"),
+            ],
+        )
+
+    def test_detects_plan_status_and_plan_json_unwrap_or(self) -> None:
+        src = """
+        pub fn parse(raw: &str) {
+            let _st = PlanStatus::parse(raw).unwrap_or(PlanStatus::Draft);
+            let _ms = serde_json::from_str::<Vec<MilestoneSpec>>(raw).unwrap_or_default();
+            let _dt = serde_json::from_str::<Vec<DraftTicketSpec>>(raw)
+                .unwrap_or_else(|_| Vec::new());
+        }
+        """
+        hits = gate.scan_source("crates/demo/src/lib.rs", src)
+        self.assertEqual(
+            hits,
+            [
+                ("PlanStatus::parse + unwrap_or*", 3, "crates/demo/src/lib.rs"),
+                ("plans json + unwrap_or*", 4, "crates/demo/src/lib.rs"),
+                ("plans json + unwrap_or*", 5, "crates/demo/src/lib.rs"),
+            ],
+        )
+
     def test_main_exit_codes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             src_dir = os.path.join(tmp, "crates", "demo", "src")

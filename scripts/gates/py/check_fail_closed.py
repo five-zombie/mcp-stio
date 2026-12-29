@@ -14,6 +14,13 @@ CFG_TEST_RE = re.compile(
 )
 OK_CALL_RE = re.compile(r"\.\s*ok\s*\(\s*\)")
 OK_FLATTEN_RE = re.compile(r"\.ok\(\s*\)\s*\.flatten\(\s*\)")
+ROWS_FLATTEN_RE = re.compile(r"\brows\s*\.\s*flatten\s*\(\s*\)")
+QUERY_MAP_CALL_RE = re.compile(r"\.\s*query_map\s*\(")
+FLATTEN_HEAD_RE = re.compile(r"\s*\.\s*flatten\s*\(\s*\)")
+LET_OK_SQL_RE = re.compile(
+    r"\b(?:if\s+)?let\s+Ok\s*\([^)]*\)\s*=\s*[^;{}]*?\.(?:prepare|query_map)\s*\(",
+    re.DOTALL,
+)
 COMBINATOR_RE = re.compile(r"\.\s*(and_then|filter_map|or_else)\s*\(")
 METHOD_HEAD_RE = re.compile(r"\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)\s*")
 UNWRAP_OR_METHODS = frozenset({"unwrap_or", "unwrap_or_else", "unwrap_or_default"})
@@ -58,6 +65,20 @@ CRITICAL_CALL_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         "workspace_allows_public_auth + unwrap_or*",
         re.compile(
             r"\bworkspace_allows_public_auth\s*\([^;{}]*?\)\s*\.unwrap_or(?:_else|_default)?\s*\(",
+            re.DOTALL,
+        ),
+    ),
+    (
+        "PlanStatus::parse + unwrap_or*",
+        re.compile(
+            r"\bPlanStatus::parse\s*\([^;{}]*?\)\s*\.unwrap_or(?:_else|_default)?\s*\(",
+            re.DOTALL,
+        ),
+    ),
+    (
+        "plans json + unwrap_or*",
+        re.compile(
+            r"\bserde_json::from_str\s*::\s*<\s*Vec\s*<\s*(?:MilestoneSpec|DraftTicketSpec)\s*>\s*>\s*\([^;{}]*?\)\s*\.unwrap_or(?:_else|_default)?\s*\(",
             re.DOTALL,
         ),
     ),
@@ -270,6 +291,21 @@ def scan_source(path: str, text: str) -> list[tuple[str, int, str]]:
     for m in OK_FLATTEN_RE.finditer(masked):
         line_no = masked.count("\n", 0, m.start()) + 1
         findings.append((".ok().flatten()", line_no, path))
+
+    for m in ROWS_FLATTEN_RE.finditer(masked):
+        line_no = masked.count("\n", 0, m.start()) + 1
+        findings.append(("rows.flatten()", line_no, path))
+
+    for m in QUERY_MAP_CALL_RE.finditer(masked):
+        open_paren = m.end() - 1
+        close_paren = _skip_balanced(masked, open_paren, "(", ")")
+        if FLATTEN_HEAD_RE.match(masked, close_paren):
+            line_no = masked.count("\n", 0, m.start()) + 1
+            findings.append((".query_map(...).flatten()", line_no, path))
+
+    for m in LET_OK_SQL_RE.finditer(masked):
+        line_no = masked.count("\n", 0, m.start()) + 1
+        findings.append(("let Ok(...) = *.prepare/query_map()", line_no, path))
 
     # Deduplicate by the terminal `unwrap_or*` open-paren offset so a nested chain
     # like `a.ok().and_then(|x| b(x).ok()).unwrap_or(0)` is reported once at the outermost `.ok()`.
