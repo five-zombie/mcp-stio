@@ -17,7 +17,7 @@ use mcp_studio_storage::tickets as repo;
 use super::{
     AddNoteBody, ApproveRequestBody, DeleteTicketBody, ExtendClaimBody, OverrideVerificationBody,
     RejectRequestBody, ReleaseOwnershipBody, ReviewRequestBody, SetPriorityBody, TicketDiffQuery,
-    TicketsQuery, ensure_workspace, list_ticket_srp_waivers_json, note_json,
+    TicketsQuery, db_error_logged, ensure_workspace, list_ticket_srp_waivers_json, note_json,
     resolve_actor_username, ticket_srp_split_json, ticket_summary_json, verification_gate_json,
 };
 
@@ -50,7 +50,8 @@ pub async fn tickets_list(
                 "database error",
             )
         })?;
-        let aliases = mcp_studio_storage::mcp_sessions::alias_map(conn.conn(), &ws.id);
+        let aliases = mcp_studio_storage::mcp_sessions::alias_map(conn.conn(), &ws.id)
+            .map_err(|e| db_error_logged(&state, "failed to load session aliases", e))?;
         let mut out = Vec::with_capacity(list.len());
         for t in &list {
             let contracts = repo::list_contracts(conn.conn(), &ws.id, &t.id).map_err(|_| {
@@ -149,7 +150,8 @@ pub async fn ticket_get(
             )
         })?;
         let pending = notes.iter().filter(|n| n.acked_at.is_none()).count();
-        let aliases = mcp_studio_storage::mcp_sessions::alias_map(conn.conn(), &ws.id);
+        let aliases = mcp_studio_storage::mcp_sessions::alias_map(conn.conn(), &ws.id)
+            .map_err(|e| db_error_logged(&state, "failed to load session aliases", e))?;
         let session_alias = t
             .mcp_session_id
             .as_ref()
@@ -162,38 +164,52 @@ pub async fn ticket_get(
             .map(String::as_str);
 
         let mut audit_rows = Vec::new();
-        if let Ok(mut stmt) = conn.conn().prepare(
-            "SELECT id, actor_type, actor_id, action, metadata_json, created_at
-             FROM audit_log
-             WHERE workspace_id = ?1 AND target_type = 'ticket' AND target_id = ?2
-             ORDER BY created_at DESC LIMIT 30",
-        ) && let Ok(rows) = stmt.query_map(rusqlite::params![&ws.id, &t.id], |r| {
-            Ok(json!({
-                "id": r.get::<_, String>(0)?,
-                "actor_type": r.get::<_, String>(1)?,
-                "actor_id": r.get::<_, Option<String>>(2)?,
-                "action": r.get::<_, String>(3)?,
-                "metadata": serde_json::from_str::<Value>(&r.get::<_, String>(4)?).unwrap_or(json!({})),
-                "created_at": r.get::<_, i64>(5)?,
-            }))
-        }) {
-            for row in rows.flatten() {
-                audit_rows.push(row);
-            }
+        let mut audit_stmt = conn
+            .conn()
+            .prepare(
+                "SELECT id, actor_type, actor_id, action, metadata_json, created_at
+                 FROM audit_log
+                 WHERE workspace_id = ?1 AND target_type = 'ticket' AND target_id = ?2
+                 ORDER BY created_at DESC LIMIT 30",
+            )
+            .map_err(|e| db_error_logged(&state, "failed to prepare ticket audit query", e))?;
+        let audit_iter = audit_stmt
+            .query_map(rusqlite::params![&ws.id, &t.id], |r| {
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "actor_type": r.get::<_, String>(1)?,
+                    "actor_id": r.get::<_, Option<String>>(2)?,
+                    "action": r.get::<_, String>(3)?,
+                    "metadata": serde_json::from_str::<Value>(&r.get::<_, String>(4)?).unwrap_or(json!({})),
+                    "created_at": r.get::<_, i64>(5)?,
+                }))
+            })
+            .map_err(|e| db_error_logged(&state, "failed to query ticket audit rows", e))?;
+        for row in audit_iter {
+            audit_rows.push(
+                row.map_err(|e| db_error_logged(&state, "failed to decode ticket audit row", e))?,
+            );
         }
 
         let mut locks = Vec::new();
-        if let Ok(mut stmt) = conn.conn().prepare(
-            "SELECT path, symbol FROM ticket_locks WHERE workspace_id = ?1 AND ticket_id = ?2 ORDER BY path, symbol",
-        ) && let Ok(rows) = stmt.query_map(rusqlite::params![&ws.id, &t.id], |r| {
-            Ok(json!({
-                "path": r.get::<_, String>(0)?,
-                "symbol": r.get::<_, String>(1)?,
-            }))
-        }) {
-            for row in rows.flatten() {
-                locks.push(row);
-            }
+        let mut lock_stmt = conn
+            .conn()
+            .prepare(
+                "SELECT path, symbol FROM ticket_locks WHERE workspace_id = ?1 AND ticket_id = ?2 ORDER BY path, symbol",
+            )
+            .map_err(|e| db_error_logged(&state, "failed to prepare ticket locks query", e))?;
+        let lock_iter = lock_stmt
+            .query_map(rusqlite::params![&ws.id, &t.id], |r| {
+                Ok(json!({
+                    "path": r.get::<_, String>(0)?,
+                    "symbol": r.get::<_, String>(1)?,
+                }))
+            })
+            .map_err(|e| db_error_logged(&state, "failed to query ticket locks", e))?;
+        for row in lock_iter {
+            locks.push(
+                row.map_err(|e| db_error_logged(&state, "failed to decode ticket lock row", e))?,
+            );
         }
 
         let verification_gates = mcp_studio_storage::commands::evaluate_ticket_verification_gates(

@@ -40,27 +40,34 @@ pub use sessions::{
     workspace_session_set_ticket_create_delegate, workspace_sessions_list,
 };
 
+pub(super) fn db_error_logged(
+    state: &SharedState,
+    context: &str,
+    err: impl std::fmt::Display,
+) -> ApiError {
+    state
+        .runtime
+        .metrics
+        .persist_errors
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    state
+        .control
+        .logger
+        .warn(context, &[crate::logging::field("error", &err.to_string())]);
+    ApiError::new(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "db_error",
+        "database error",
+    )
+}
+
 pub(super) fn resolve_actor_username(
     state: &SharedState,
     conn: &rusqlite::Connection,
     user_id: i64,
 ) -> Result<String, ApiError> {
-    let user = mcp_studio_storage::accounts::get_user(conn).map_err(|e| {
-        state
-            .runtime
-            .metrics
-            .persist_errors
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        state.control.logger.warn(
-            "failed to resolve operator username",
-            &[crate::logging::field("error", &e.to_string())],
-        );
-        ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "db_error",
-            "database error",
-        )
-    })?;
+    let user = mcp_studio_storage::accounts::get_user(conn)
+        .map_err(|e| db_error_logged(state, "failed to resolve operator username", e))?;
     Ok(user
         .map(|u| u.username)
         .unwrap_or_else(|| format!("user:{user_id}")))

@@ -524,7 +524,8 @@ fn build_workspace_entries(state: &SharedState) -> Result<Vec<Value>, ApiError> 
         let session_counts = mcp_studio_storage::mcp_sessions::count_active_sessions_by_workspace(
             conn.conn(),
             now_ms(),
-        );
+        )
+        .map_err(|e| map_ws_err(state, &e))?;
         (list, statuses, session_counts)
     };
 

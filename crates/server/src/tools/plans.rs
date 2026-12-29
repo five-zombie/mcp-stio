@@ -31,8 +31,20 @@ impl ToolRuntime {
         ToolFailure,
     > {
         use mcp_studio_core::plans::{PlanValidationIssue, validate_plan_structure};
-        let milestones = mcp_studio_storage::plans::parse_milestones(&plan.milestones_json);
-        let raw_drafts = mcp_studio_storage::plans::parse_draft_tickets(&plan.draft_tickets_json);
+        let milestones = mcp_studio_storage::plans::parse_milestones(&plan.milestones_json)
+            .map_err(|e| {
+                self.metrics
+                    .persist_errors
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                ToolFailure::new("db_error", e.to_string())
+            })?;
+        let raw_drafts = mcp_studio_storage::plans::parse_draft_tickets(&plan.draft_tickets_json)
+            .map_err(|e| {
+            self.metrics
+                .persist_errors
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            ToolFailure::new("db_error", e.to_string())
+        })?;
         let plan_krefs: Vec<String> =
             serde_json::from_str(&plan.knowledge_refs_json).map_err(|e| {
                 self.metrics
@@ -510,7 +522,13 @@ impl ToolRuntime {
                 let mut out = Vec::with_capacity(list.len());
                 for p in &list {
                     let prog = progress_map.get(&p.id).cloned().unwrap_or_default();
-                    let drafts = plan_repo::parse_draft_tickets(&p.draft_tickets_json);
+                    let drafts =
+                        plan_repo::parse_draft_tickets(&p.draft_tickets_json).map_err(|e| {
+                            self.metrics
+                                .persist_errors
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            ToolFailure::new("db_error", e.to_string())
+                        })?;
                     out.push(json!({
                         "plan_id": p.id,
                         "title": p.title,
@@ -561,8 +579,18 @@ impl ToolRuntime {
                             format!("corrupt plan knowledge_refs_json: {e}"),
                         )
                     })?,
-                    "milestones": plan_repo::parse_milestones(&p.milestones_json),
-                    "draft_tickets": plan_repo::parse_draft_tickets(&p.draft_tickets_json),
+                    "milestones": plan_repo::parse_milestones(&p.milestones_json).map_err(|e| {
+                        self.metrics
+                            .persist_errors
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        ToolFailure::new("db_error", e.to_string())
+                    })?,
+                    "draft_tickets": plan_repo::parse_draft_tickets(&p.draft_tickets_json).map_err(|e| {
+                        self.metrics
+                            .persist_errors
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        ToolFailure::new("db_error", e.to_string())
+                    })?,
                     "approved": p.approved_at.is_some(),
                     "approved_by": p.approved_by,
                     "approved_at": p.approved_at,

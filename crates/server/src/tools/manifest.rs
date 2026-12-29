@@ -109,15 +109,20 @@ pub(super) fn verify_ticket_holds_lock(
     lock_symbol: &str,
 ) -> Result<(), ToolFailure> {
     // Check if ticket holds a whole-file lock `(path, "")` or matching symbol lock on `path`.
-    let held_symbols: Vec<String> = if let Ok(mut stmt) = conn.prepare(
-        "SELECT symbol FROM ticket_locks WHERE workspace_id = ?1 AND ticket_id = ?2 AND path = ?3",
-    ) && let Ok(rows) =
-        stmt.query_map(params![workspace_id, ticket_id, path], |r| r.get(0))
-    {
-        rows.flatten().collect()
-    } else {
-        Vec::new()
-    };
+    let mut stmt = conn
+        .prepare(
+            "SELECT symbol FROM ticket_locks WHERE workspace_id = ?1 AND ticket_id = ?2 AND path = ?3",
+        )
+        .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
+    let rows = stmt
+        .query_map(params![workspace_id, ticket_id, path], |r| {
+            r.get::<_, String>(0)
+        })
+        .map_err(|e| ToolFailure::new("db_error", e.to_string()))?;
+    let mut held_symbols: Vec<String> = Vec::new();
+    for row in rows {
+        held_symbols.push(row.map_err(|e| ToolFailure::new("db_error", e.to_string()))?);
+    }
 
     if held_symbols.iter().any(|s| s.is_empty()) {
         return Ok(());
@@ -613,4 +618,17 @@ pub(super) fn build_reuse_candidates_json(
             })
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn p1_verify_ticket_holds_lock_returns_db_error_when_query_fails() {
+        let conn = rusqlite::Connection::open_in_memory().expect("open in-memory sqlite");
+        let err = verify_ticket_holds_lock(&conn, "ws-dev-0001", "t-1", "src/lib.rs", "")
+            .expect_err("missing ticket_locks table must return db_error, not scope_denied");
+        assert_eq!(err.code, "db_error");
+    }
 }

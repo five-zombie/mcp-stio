@@ -621,21 +621,27 @@ impl ToolRuntime {
         let draft_plans = plans.iter().filter(|p| p.status == "draft").count();
         let ready_plans = plans.iter().filter(|p| p.status == "ready").count();
         let promoted_plans = plans.iter().filter(|p| p.status == "promoted").count();
-        let active_plans_json: Vec<Value> = plans
+        let mut active_plans_json: Vec<Value> = Vec::new();
+        for p in plans
             .iter()
             .filter(|p| matches!(p.status.as_str(), "draft" | "ready" | "promoted"))
-            .map(|p| {
-                let drafts = mcp_studio_storage::plans::parse_draft_tickets(&p.draft_tickets_json);
-                json!({
-                    "plan_id": p.id,
-                    "title": p.title,
-                    "kind": p.kind,
-                    "status": p.status,
-                    "draft_ticket_count": drafts.len(),
-                    "approved": p.approved_at.is_some(),
-                })
-            })
-            .collect();
+        {
+            let drafts = mcp_studio_storage::plans::parse_draft_tickets(&p.draft_tickets_json)
+                .map_err(|e| {
+                    self.metrics
+                        .persist_errors
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    ToolFailure::new("db_error", e.to_string())
+                })?;
+            active_plans_json.push(json!({
+                "plan_id": p.id,
+                "title": p.title,
+                "kind": p.kind,
+                "status": p.status,
+                "draft_ticket_count": drafts.len(),
+                "approved": p.approved_at.is_some(),
+            }));
+        }
 
         let (current_stage, action_mode, next_tool, next_reason, poll_after_ms) =
             if can_manage_tickets && !requested_tickets.is_empty() {

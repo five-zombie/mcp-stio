@@ -529,36 +529,57 @@ pub fn has_lsp_exec_delegate(
 }
 
 /// Count non-expired sessions grouped by `workspace_id` (used in workspace list & detail views).
-pub fn count_active_sessions_by_workspace(conn: &Connection, now: i64) -> HashMap<String, u32> {
+pub fn count_active_sessions_by_workspace(
+    conn: &Connection,
+    now: i64,
+) -> Result<HashMap<String, u32>, DbError> {
     let mut map = HashMap::new();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT workspace_id, COUNT(*) FROM mcp_sessions
-         WHERE expires_at > ?1
-         GROUP BY workspace_id",
-    ) && let Ok(rows) = stmt.query_map(params![now], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u32))
-    }) {
-        for (ws_id, count) in rows.flatten() {
-            map.insert(ws_id, count);
-        }
+    let mut stmt = conn
+        .prepare(
+            "SELECT workspace_id, COUNT(*) FROM mcp_sessions
+             WHERE expires_at > ?1
+             GROUP BY workspace_id",
+        )
+        .map_err(db_err)?;
+    let rows = stmt
+        .query_map(params![now], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })
+        .map_err(db_err)?;
+    for row in rows {
+        let (ws_id, count_i64) = row.map_err(db_err)?;
+        let count = u32::try_from(count_i64).map_err(|_| {
+            DbError::Sql(format!(
+                "active session count out of u32 range for workspace '{ws_id}': {count_i64}"
+            ))
+        })?;
+        map.insert(ws_id, count);
     }
-    map
+    Ok(map)
 }
 
 /// Map `session_key -> non-empty alias` for a workspace (used to enrich ticket responses).
-pub fn alias_map(conn: &Connection, workspace_id: &str) -> HashMap<String, String> {
+pub fn alias_map(
+    conn: &Connection,
+    workspace_id: &str,
+) -> Result<HashMap<String, String>, DbError> {
     let mut map = HashMap::new();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT session_key, alias FROM mcp_sessions
-         WHERE workspace_id = ?1 AND session_key != '' AND alias != ''",
-    ) && let Ok(rows) = stmt.query_map(params![workspace_id], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-    }) {
-        for (k, v) in rows.flatten() {
-            map.insert(k, v);
-        }
+    let mut stmt = conn
+        .prepare(
+            "SELECT session_key, alias FROM mcp_sessions
+             WHERE workspace_id = ?1 AND session_key != '' AND alias != ''",
+        )
+        .map_err(db_err)?;
+    let rows = stmt
+        .query_map(params![workspace_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .map_err(db_err)?;
+    for row in rows {
+        let (k, v) = row.map_err(db_err)?;
+        map.insert(k, v);
     }
-    map
+    Ok(map)
 }
 
 /// Expire all idle sessions (`expires_at <= now`):
@@ -1971,5 +1992,20 @@ mod tests {
         assert!(r3.rolled_over);
         assert_ne!(r3.session_key, r0.session_key);
         assert_eq!(r3.expires_at, t_exp + SINGLE_SESSION_TTL_MS);
+    }
+
+    #[test]
+    fn p1_session_queries_fail_closed_when_table_missing() {
+        let (dir, db) = test_db();
+        let c = db.conn();
+        c.execute_batch("DROP TABLE mcp_sessions;").unwrap();
+
+        assert!(matches!(
+            count_active_sessions_by_workspace(c, 1_000),
+            Err(DbError::Sql(_))
+        ));
+        assert!(matches!(alias_map(c, "ws-dev-0001"), Err(DbError::Sql(_))));
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

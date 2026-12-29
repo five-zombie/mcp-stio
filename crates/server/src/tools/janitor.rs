@@ -46,15 +46,15 @@ impl ToolRuntime {
                 mcp_studio_storage::disputes::evaluate_due_disputes(conn.conn(), None, now)
                     .map_err(|e| e.to_string())?;
             let mut pairs: Vec<(String, String)> = Vec::new();
-            if let Ok(mut stmt) = conn
+            let mut stmt = conn
                 .conn()
                 .prepare("SELECT workspace_id, id FROM tickets WHERE state = 'pending'")
-                && let Ok(rows) =
-                    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-            {
-                for row in rows.flatten() {
-                    pairs.push(row);
-                }
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                pairs.push(row.map_err(|e| e.to_string())?);
             }
             (
                 (released + reopened.len() as u32, deleted),

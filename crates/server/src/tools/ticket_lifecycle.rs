@@ -590,7 +590,11 @@ impl ToolRuntime {
                 let state = arg("state");
                 let list =
                     repo::list_tickets(conn, workspace_id, state.as_deref()).map_err(fail)?;
-                let aliases = mcp_studio_storage::mcp_sessions::alias_map(conn, workspace_id);
+                let aliases = mcp_studio_storage::mcp_sessions::alias_map(conn, workspace_id)
+                    .map_err(|e| {
+                        self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                        ToolFailure::new("db_error", e.to_string())
+                    })?;
                 Ok(json!(
                     list.iter()
                         .map(|t| {
@@ -812,7 +816,11 @@ impl ToolRuntime {
                 let plan = repo::get_ticket(conn, workspace_id, &tid)
                     .map_err(fail)?
                     .ok_or_else(|| ToolFailure::new("not_found", "ticket not found"))?;
-                let aliases = mcp_studio_storage::mcp_sessions::alias_map(conn, workspace_id);
+                let aliases = mcp_studio_storage::mcp_sessions::alias_map(conn, workspace_id)
+                    .map_err(|e| {
+                        self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                        ToolFailure::new("db_error", e.to_string())
+                    })?;
                 let session_alias = plan
                     .mcp_session_id
                     .as_ref()
@@ -1097,7 +1105,11 @@ impl ToolRuntime {
         })? {
             Some(outcome) => {
                 let t = outcome.ticket;
-                let aliases = mcp_studio_storage::mcp_sessions::alias_map(conn, workspace_id);
+                let aliases = mcp_studio_storage::mcp_sessions::alias_map(conn, workspace_id)
+                    .map_err(|e| {
+                        self.metrics.persist_errors.fetch_add(1, Ordering::Relaxed);
+                        ToolFailure::new("db_error", e.to_string())
+                    })?;
                 let alias = t
                     .mcp_session_id
                     .as_ref()

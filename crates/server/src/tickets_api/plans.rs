@@ -10,7 +10,10 @@ use serde_json::{Value, json};
 use crate::control::{ApiError, ApiJson, now_ms, require_csrf, session_from};
 use crate::http::SharedState;
 
-use super::{ensure_workspace, parse_json_array, resolve_actor_username, ticket_summary_json};
+use super::{
+    db_error_logged, ensure_workspace, parse_json_array, resolve_actor_username,
+    ticket_summary_json,
+};
 
 // ---------------------------------------------------------------- Plans & Milestones API (D32 / T-12.6)
 
@@ -26,12 +29,15 @@ pub struct RejectPlanBody {
 }
 
 fn plan_summary_json(
+    state: &SharedState,
     p: &mcp_studio_storage::plans::Plan,
     prog: &mcp_studio_storage::plans::PlanProgress,
-) -> Value {
-    let milestones = mcp_studio_storage::plans::parse_milestones(&p.milestones_json);
-    let drafts = mcp_studio_storage::plans::parse_draft_tickets(&p.draft_tickets_json);
-    json!({
+) -> Result<Value, ApiError> {
+    let milestones = mcp_studio_storage::plans::parse_milestones(&p.milestones_json)
+        .map_err(|e| db_error_logged(state, "corrupt plan milestones_json", e))?;
+    let drafts = mcp_studio_storage::plans::parse_draft_tickets(&p.draft_tickets_json)
+        .map_err(|e| db_error_logged(state, "corrupt plan draft_tickets_json", e))?;
+    Ok(json!({
         "id": p.id,
         "workspace_id": p.workspace_id,
         "title": p.title,
@@ -53,7 +59,7 @@ fn plan_summary_json(
         },
         "created_at": p.created_at,
         "updated_at": p.updated_at,
-    })
+    }))
 }
 
 /// `GET /api/v1/workspaces/{id}/plans?status=&kind=`
@@ -101,7 +107,7 @@ pub async fn plans_list(
         let mut out = Vec::with_capacity(list.len());
         for p in &list {
             let prog = progress_map.get(&p.id).cloned().unwrap_or_default();
-            out.push(plan_summary_json(p, &prog));
+            out.push(plan_summary_json(&state, p, &prog)?);
         }
         out
     };
@@ -144,10 +150,12 @@ pub async fn plan_get(
             })?;
         let prog = mcp_studio_storage::plans::plan_progress(conn.conn(), &ws.id, &p.id)
             .unwrap_or_default();
-        let drafts = mcp_studio_storage::plans::parse_draft_tickets(&p.draft_tickets_json);
+        let drafts = mcp_studio_storage::plans::parse_draft_tickets(&p.draft_tickets_json)
+            .map_err(|e| db_error_logged(&state, "corrupt plan draft_tickets_json", e))?;
         let tickets = mcp_studio_storage::plans::list_plan_tickets(conn.conn(), &ws.id, &p.id)
             .unwrap_or_default();
-        let aliases = mcp_studio_storage::mcp_sessions::alias_map(conn.conn(), &ws.id);
+        let aliases = mcp_studio_storage::mcp_sessions::alias_map(conn.conn(), &ws.id)
+            .map_err(|e| db_error_logged(&state, "failed to load session aliases", e))?;
         let ticket_items: Vec<Value> = tickets
             .iter()
             .map(|t| {
@@ -160,7 +168,7 @@ pub async fn plan_get(
             })
             .collect();
         json!({
-            "plan": plan_summary_json(&p, &prog),
+            "plan": plan_summary_json(&state, &p, &prog)?,
             "draft_tickets": drafts,
             "tickets": ticket_items,
         })
@@ -213,7 +221,7 @@ pub async fn plan_approve(
 
     Ok((
         StatusCode::OK,
-        Json(json!({ "data": { "plan": plan_summary_json(&updated, &prog) } })),
+        Json(json!({ "data": { "plan": plan_summary_json(&state, &updated, &prog)? } })),
     )
         .into_response())
 }
@@ -275,7 +283,7 @@ pub async fn plan_reject(
 
     Ok((
         StatusCode::OK,
-        Json(json!({ "data": { "plan": plan_summary_json(&updated, &prog) } })),
+        Json(json!({ "data": { "plan": plan_summary_json(&state, &updated, &prog)? } })),
     )
         .into_response())
 }

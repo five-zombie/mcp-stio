@@ -135,12 +135,19 @@ const SELECT_PLAN_COLS: &str = "id, workspace_id, title, goal, kind, status, kno
     milestones_json, draft_tickets_json, approved_by, approved_at, created_by_agent,
     created_at, updated_at";
 
-pub fn parse_milestones(raw: &str) -> Vec<MilestoneSpec> {
-    serde_json::from_str::<Vec<MilestoneSpec>>(raw).unwrap_or_default()
+fn parse_plan_status(raw: &str) -> Result<PlanStatus, PlanError> {
+    PlanStatus::parse(raw)
+        .ok_or_else(|| PlanError::Db(DbError::Sql(format!("corrupt plan status: '{raw}'"))))
 }
 
-pub fn parse_draft_tickets(raw: &str) -> Vec<DraftTicketSpec> {
-    serde_json::from_str::<Vec<DraftTicketSpec>>(raw).unwrap_or_default()
+pub fn parse_milestones(raw: &str) -> Result<Vec<MilestoneSpec>, DbError> {
+    serde_json::from_str::<Vec<MilestoneSpec>>(raw)
+        .map_err(|e| DbError::Sql(format!("corrupt milestones_json: {e}")))
+}
+
+pub fn parse_draft_tickets(raw: &str) -> Result<Vec<DraftTicketSpec>, DbError> {
+    serde_json::from_str::<Vec<DraftTicketSpec>>(raw)
+        .map_err(|e| DbError::Sql(format!("corrupt draft_tickets_json: {e}")))
 }
 
 pub fn create_plan(
@@ -224,7 +231,7 @@ pub fn update_plan(
     now: i64,
 ) -> Result<Plan, PlanError> {
     let existing = get_plan(conn, ws, plan_id)?.ok_or(PlanError::NotFound)?;
-    let st = PlanStatus::parse(&existing.status).unwrap_or(PlanStatus::Draft);
+    let st = parse_plan_status(&existing.status)?;
     if !st.is_editable() {
         return Err(PlanError::NotEditable(existing.status));
     }
@@ -292,7 +299,7 @@ pub fn approve_plan(
     now: i64,
 ) -> Result<Plan, PlanError> {
     let existing = get_plan(conn, ws, plan_id)?.ok_or(PlanError::NotFound)?;
-    let st = PlanStatus::parse(&existing.status).unwrap_or(PlanStatus::Draft);
+    let st = parse_plan_status(&existing.status)?;
     if !st.can_promote() {
         return Err(PlanError::AlreadyPromoted);
     }
@@ -325,7 +332,7 @@ pub fn reject_plan(
     now: i64,
 ) -> Result<Plan, PlanError> {
     let existing = get_plan(conn, ws, plan_id)?.ok_or(PlanError::NotFound)?;
-    let st = PlanStatus::parse(&existing.status).unwrap_or(PlanStatus::Draft);
+    let st = parse_plan_status(&existing.status)?;
     if !st.can_promote() {
         return Err(PlanError::AlreadyPromoted);
     }
@@ -439,7 +446,7 @@ pub fn promote_plan_atomic(
     conn.execute_batch("BEGIN IMMEDIATE;").map_err(db_err)?;
     let res = (|| -> Result<(Plan, Vec<PromotedTicketResult>), PlanError> {
         let plan = get_plan(conn, ws, plan_id)?.ok_or(PlanError::NotFound)?;
-        let st = PlanStatus::parse(&plan.status).unwrap_or(PlanStatus::Draft);
+        let st = parse_plan_status(&plan.status)?;
         if !st.can_promote() {
             return Err(PlanError::AlreadyPromoted);
         }
@@ -451,14 +458,21 @@ pub fn promote_plan_atomic(
         let mut promoted = Vec::with_capacity(ordered_drafts.len());
 
         for draft in ordered_drafts {
-            let files_json =
-                serde_json::to_string(&draft.files).unwrap_or_else(|_| "[]".to_string());
+            let files_json = serde_json::to_string(&draft.files).map_err(|e| {
+                PlanError::Db(DbError::Sql(format!(
+                    "failed to serialize draft files: {e}"
+                )))
+            })?;
             let eff_krefs = if draft.knowledge_refs.is_empty() {
                 plan_knowledge_refs
             } else {
                 &draft.knowledge_refs
             };
-            let krefs_json = serde_json::to_string(eff_krefs).unwrap_or_else(|_| "[]".to_string());
+            let krefs_json = serde_json::to_string(eff_krefs).map_err(|e| {
+                PlanError::Db(DbError::Sql(format!(
+                    "failed to serialize draft knowledge_refs: {e}"
+                )))
+            })?;
             let ms = draft.milestone.as_deref().unwrap_or("");
 
             let created = create_ticket_for_plan(
@@ -860,6 +874,92 @@ mod tests {
 
         let p2_tickets = list_plan_tickets(c, DEFAULT_WORKSPACE, &p2.id).unwrap();
         assert!(p2_tickets.is_empty());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn p1_corrupt_plan_json_and_status_fail_closed() {
+        assert!(matches!(parse_milestones("{bad"), Err(DbError::Sql(_))));
+        assert!(matches!(parse_draft_tickets("{bad"), Err(DbError::Sql(_))));
+        assert_eq!(parse_milestones("[]").unwrap().len(), 0);
+        assert_eq!(parse_draft_tickets("[]").unwrap().len(), 0);
+
+        let (dir, db) = test_db();
+        let c = db.conn();
+        let now = 30_000;
+        let plan = create_plan(
+            c,
+            DEFAULT_WORKSPACE,
+            &NewPlan {
+                title: "Corrupt Status Plan",
+                goal: "Verify fail-closed status checks",
+                kind: PlanKind::Sprint,
+                knowledge_refs_json: "[]",
+                milestones_json: "[]",
+                draft_tickets_json: "[]",
+                created_by_agent: Some("agent-1"),
+            },
+            now,
+        )
+        .unwrap();
+
+        c.execute_batch("PRAGMA ignore_check_constraints = ON;")
+            .unwrap();
+        c.execute(
+            "UPDATE plans SET status = 'corrupt' WHERE workspace_id = ?1 AND id = ?2",
+            params![DEFAULT_WORKSPACE, plan.id],
+        )
+        .unwrap();
+        c.execute_batch("PRAGMA ignore_check_constraints = OFF;")
+            .unwrap();
+
+        assert!(matches!(
+            update_plan(
+                c,
+                DEFAULT_WORKSPACE,
+                &plan.id,
+                &UpdatePlan {
+                    title: Some("New Title"),
+                    goal: None,
+                    kind: None,
+                    knowledge_refs_json: None,
+                    milestones_json: None,
+                    draft_tickets_json: None,
+                },
+                Some("agent-1"),
+                now + 1,
+            ),
+            Err(PlanError::Db(DbError::Sql(_)))
+        ));
+        assert!(matches!(
+            approve_plan(c, DEFAULT_WORKSPACE, &plan.id, "operator", now + 2),
+            Err(PlanError::Db(DbError::Sql(_)))
+        ));
+        assert!(matches!(
+            reject_plan(
+                c,
+                DEFAULT_WORKSPACE,
+                &plan.id,
+                "operator",
+                "bad status",
+                now + 3,
+            ),
+            Err(PlanError::Db(DbError::Sql(_)))
+        ));
+        assert!(matches!(
+            promote_plan_atomic(
+                c,
+                DEFAULT_WORKSPACE,
+                &plan.id,
+                &[],
+                &[],
+                false,
+                Some("agent-1"),
+                now + 4,
+            ),
+            Err(PlanError::Db(DbError::Sql(_)))
+        ));
 
         std::fs::remove_dir_all(&dir).ok();
     }
